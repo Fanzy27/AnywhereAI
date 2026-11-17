@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.shots/
+*.tsbuildinfo
+.DS_Store
+*.log
+# Capacitor generated copies of the web build
+mobile/android/app/src/main/assets/public/
+mobile/ios/App/App/public/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/ios/App/Pods/

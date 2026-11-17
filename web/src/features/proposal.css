@@ -1,0 +1,19 @@
+.pc { transition: box-shadow var(--t-panel), border-color var(--t-panel); }
+.pc-focused { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-card); }
+.pc-impact { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); color: var(--text); }
+.pc-impact li { position: relative; padding-left: 14px; }
+.pc-impact li::before { content: ""; position: absolute; left: 3px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--text-3); }
+.pc-diff { border: 1px solid var(--line); border-radius: var(--r-control); background: var(--surface-2); padding: var(--s2) var(--s3); font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.6; overflow-x: auto; }
+.pc-diff-h { display: flex; align-items: center; gap: 6px; color: var(--text-3); margin-bottom: 2px; font-family: var(--font); }
+.pc-del { color: var(--danger); background: var(--danger-soft); border-radius: 4px; padding: 0 4px; }
+.pc-add { color: color-mix(in srgb, var(--ok) 82%, var(--text)); background: var(--ok-soft); border-radius: 4px; padding: 0 4px; margin-top: 2px; }
+.pc-more { padding-top: var(--s3); border-top: 1px dashed var(--line-strong); animation: fade-in var(--t-panel) var(--ease); }
+.pc-plan { margin: var(--s1) 0 0; padding-left: 20px; font-size: var(--fs-sm); display: flex; flex-direction: column; gap: 2px; }
+.pc-quote { display: flex; gap: 6px; align-items: flex-start; margin-top: var(--s1); padding: var(--s2) var(--s3); border-left: 2px solid var(--line-strong); color: var(--text-2); font-size: var(--fs-sm); }
+.pc-quote svg { margin-top: 3px; flex: none; }
+.pc-actions { margin-top: var(--s1); }
+.pc-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-size: var(--fs-sm); min-height: 32px; padding: 0 var(--s2); border-radius: var(--r-control); }
+.pc-toggle:hover { background: var(--surface-3); color: var(--text); }
+@media (pointer: coarse) { .pc-toggle { min-height: var(--tap); } }
+/* phone: card action buttons meet the 44px touch target (btn-sm is 40px on coarse pointers) */
+@media (max-width: 719px) { .pc .btn-sm { min-height: var(--tap); min-width: var(--tap); } }

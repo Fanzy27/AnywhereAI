@@ -1,0 +1,12 @@
+{
+  "appId": "app.anywhereai.mobile",
+  "appName": "AnywhereAI",
+  "webDir": "../web/dist",
+  "backgroundColor": "#f6f5f3",
+  "android": { "allowMixedContent": false },
+  "ios": { "contentInset": "never", "scrollEnabled": false },
+  "plugins": {
+    "SplashScreen": { "launchShowDuration": 0, "backgroundColor": "#f6f5f3" },
+    "LocalNotifications": { "smallIcon": "ic_stat_icon", "iconColor": "#4A56E2" }
+  }
+}

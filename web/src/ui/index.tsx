@@ -1,0 +1,161 @@
+import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import { Bot, Check, Cloud, Laptop, Monitor, Smartphone, Tablet, X, Cpu, Terminal, Server, Sparkles, type LucideIcon } from 'lucide-react'
+import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
+import { useT } from '../lib/i18n'
+
+const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
+export { cx }
+
+/* ---------- Button ---------- */
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; block?: boolean; icon?: LucideIcon }
+export function Button({ variant = 'secondary', size = 'md', block, icon: Icon, className, children, ...rest }: BtnProps) {
+  return (
+    <button className={cx('btn', `btn-${variant}`, size !== 'md' && `btn-${size}`, block && 'btn-block', className)} {...rest}>
+      {Icon && <Icon size={size === 'sm' ? 15 : 17} strokeWidth={1.9} aria-hidden />}
+      {children}
+    </button>
+  )
+}
+export function IconButton({ icon: Icon, label, size = 19, className, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { icon: LucideIcon; label: string; size?: number }) {
+  return (
+    <button className={cx('icon-btn', className)} aria-label={label} title={label} {...rest}>
+      <Icon size={size} strokeWidth={1.75} aria-hidden />
+    </button>
+  )
+}
+
+/* ---------- Surfaces ---------- */
+export function Card({ children, className, pad = true, flat, dashed, agent, attn, style, as: As = 'div', ...rest }: { children: ReactNode; className?: string; pad?: boolean; flat?: boolean; dashed?: boolean; agent?: boolean; attn?: boolean; style?: CSSProperties; as?: 'div' | 'section' | 'article' } & Record<string, unknown>) {
+  return <As className={cx('card', pad && 'card-pad', flat && 'card-flat', dashed && 'card-dashed', agent && 'card-agent', attn && 'card-attn', className)} style={style} {...rest}>{children}</As>
+}
+
+export function Pill({ tone, children, icon: Icon, outline }: { tone?: 'accent' | 'ok' | 'warn' | 'danger' | 'agent' | 'info'; children: ReactNode; icon?: LucideIcon; outline?: boolean }) {
+  return <span className={cx('pill', tone && `pill-${tone}`, outline && 'pill-outline')}>{Icon && <Icon size={12} strokeWidth={2} aria-hidden />}{children}</span>
+}
+export function Badge({ n, tone = 'count' }: { n: number; tone?: 'count' | 'alert' | 'plain' }) {
+  if (!n) return null
+  return <span className={cx('badge', tone === 'alert' && 'badge-alert', tone === 'count' && 'badge-count')}>{n > 9 ? '9+' : n}</span>
+}
+export const Kbd = ({ children }: { children: ReactNode }) => <kbd className="kbd">{children}</kbd>
+
+/* ---------- Status (color + text always paired) ---------- */
+export function Dot({ state }: { state: AgentState | DeviceState | 'ok' | 'warn' | 'danger' }) { return <span className={cx('dot', `dot-${state}`)} aria-hidden /> }
+export function StatusLabel({ state, kind = 'agent' }: { state: AgentState | DeviceState; kind?: 'agent' | 'device' }) {
+  const t = useT()
+  return <span className="row gap-2" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text-2)' }}><Dot state={state} />{t(`status.${kind}.${state}`)}</span>
+}
+
+/* ---------- Icons for platform / agent ---------- */
+export const platformIcon: Record<Platform, LucideIcon> = { macos: Laptop, windows: Monitor, linux: Monitor, android: Smartphone, ios: Tablet, web: Cloud }
+export function DeviceTile({ platform, size = 'md' }: { platform: Platform; size?: 'sm' | 'md' | 'lg' }) {
+  const I = platformIcon[platform]; return <span className={cx('tile', `tile-${size}`)} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
+}
+export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'>; size?: 'sm' | 'md' | 'lg' }) {
+  const I = agent.kind === 'super' ? Sparkles : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
+  return <span className={cx('tile', `tile-${size}`, 'tile-agent')} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
+}
+
+/* ---------- Segmented / Switch / Check ---------- */
+export function Segmented<T extends string>({ value, options, onChange, label }: { value: T; options: { value: T; label: ReactNode }[]; onChange: (v: T) => void; label: string }) {
+  return (
+    <div className="seg" role="tablist" aria-label={label}>
+      {options.map((o) => <button key={o.value} role="tab" aria-selected={o.value === value} onClick={() => onChange(o.value)}>{o.label}</button>)}
+    </div>
+  )
+}
+export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
+  return <button className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />
+}
+export function Check_({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
+  return <button className="check" role="checkbox" aria-checked={checked} aria-label={label} onClick={onChange}>{checked && <Check size={14} strokeWidth={3} aria-hidden />}</button>
+}
+
+/* ---------- Progress / Skeleton / Empty ---------- */
+export function Progress({ value, tone }: { value: number; tone?: 'ok' }) {
+  return <div className={cx('progress', tone === 'ok' && 'progress-ok')} role="progressbar" aria-valuenow={Math.round(value * 100)} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${Math.round(value * 100)}%` }} /></div>
+}
+export const Skeleton = ({ w = '100%', h = 14 }: { w?: number | string; h?: number }) => <div className="skeleton" style={{ width: w, height: h }} aria-hidden />
+export function EmptyState({ icon: Icon, title, body, action }: { icon: LucideIcon; title: string; body?: string; action?: ReactNode }) {
+  return <div className="empty"><span className="tile tile-accent"><Icon size={26} strokeWidth={1.6} aria-hidden /></span><h3>{title}</h3>{body && <p>{body}</p>}{action}</div>
+}
+export function SectionHeader({ title, sub, action }: { title: string; sub?: ReactNode; action?: ReactNode }) {
+  return <div className="section-h"><div className="row gap-3 wrap" style={{ alignItems: 'baseline' }}><h3>{title}</h3>{sub && <span className="sub">{sub}</span>}</div>{action}</div>
+}
+
+/* ---------- Overlays ---------- */
+function useLockAndEsc(onClose: () => void) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
+    document.addEventListener('keydown', k)
+    return () => document.removeEventListener('keydown', k)
+  }, [onClose])
+}
+function useFocusTrap(ref: React.RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const el = ref.current; if (!el) return
+    const prev = document.activeElement as HTMLElement | null
+    const focusables = () => Array.from(el.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])')).filter((x) => !x.hasAttribute('disabled'))
+    ;(el.querySelector<HTMLElement>('[data-autofocus]') ?? focusables()[0] ?? el).focus()
+    const trap = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
+      const f = focusables(); if (!f.length) return
+      const first = f[0], last = f[f.length - 1]
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+    }
+    el.addEventListener('keydown', trap)
+    return () => { el.removeEventListener('keydown', trap); prev?.focus?.() }
+  }, [ref])
+}
+
+/** Phone → bottom sheet; larger screens → centered modal. */
+export function Overlay({ open, onClose, title, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const t = useT()
+  useLockAndEsc(onClose)
+  useFocusTrap(ref)
+  const isPhone = typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches
+  if (!open) return null
+  const useSheet = phoneSheet && isPhone
+  return createPortal(
+    <>
+      <div className="scrim" onClick={onClose} />
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined} tabIndex={-1} className={useSheet ? 'sheet' : 'modal'} style={!useSheet && wide ? { width: 'min(760px, calc(100vw - 32px))' } : undefined}>
+        {useSheet && <div className="sheet-grip" />}
+        {title !== undefined && (
+          <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
+        )}
+        <div className="sheet-body" style={{ paddingTop: title === undefined ? 'var(--s4)' : 0 }}>{children}</div>
+      </div>
+    </>, document.body)
+}
+
+/** Confirm dialog for destructive actions: states the consequence in plain words. */
+export function ConfirmDialog({ open, title, body, confirmLabel, onConfirm, onClose, danger }: { open: boolean; title: string; body: string; confirmLabel: string; onConfirm: () => void; onClose: () => void; danger?: boolean }) {
+  const t = useT()
+  return (
+    <Overlay open={open} onClose={onClose} title={title}>
+      <p className="muted" style={{ marginBottom: 'var(--s5)' }}>{body}</p>
+      <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+        <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
+        <Button variant={danger ? 'danger' : 'primary'} data-autofocus onClick={() => { onConfirm(); onClose() }}>{confirmLabel}</Button>
+      </div>
+    </Overlay>
+  )
+}
+
+/* ---------- Toasts ---------- */
+export function Toasts({ items, onDismiss }: { items: { id: number; text: string; undo?: () => void; tone?: string }[]; onDismiss: (id: number) => void }) {
+  const t = useT()
+  return (
+    <div className="toasts" role="status" aria-live="polite">
+      {items.map((x) => (
+        <div key={x.id} className={cx('toast', x.tone === 'ok' && 'toast-ok')}>
+          <span className="grow">{x.text}</span>
+          {x.undo && <button onClick={() => { x.undo!(); onDismiss(x.id) }}>{t('common.undo')}</button>}
+        </div>
+      ))}
+    </div>
+  )
+}

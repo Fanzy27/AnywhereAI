@@ -1,0 +1,106 @@
+// Settings preferences: a tiny external store persisted to localStorage (demo).
+// Every change is applied immediately; `setPrefs(patch, flashId)` also lights the inline "saved" tick next to that control.
+import { useSyncExternalStore } from 'react'
+
+export type Autonomy = 'ask' | 'auto' | 'notify'
+export type TierPick = 'read' | 'act' | 'control'
+export type FontSize = 'sm' | 'md' | 'lg'
+export type DocType = 'project' | 'daily' | 'person' | 'paper' | 'note' | 'skip'
+
+export interface Prefs {
+  digests: 1 | 2 | 3
+  autonomy: Record<string, Autonomy>
+  tiers: Record<string, TierPick>            // `${deviceId}:${agentId}`
+  revokedDevices: string[]
+  models: Record<string, string>              // agentId -> model id
+  budgets: Record<string, number>             // agentId -> tokens / day
+  providers: Record<string, { url: string; keySet: boolean }>
+  screeningAll: boolean
+  screening: Record<string, boolean>
+  retention: 7 | 30 | 90
+  fontSize: FontSize
+  docLang: 'zh' | 'en' | 'ui'
+  agentLang: 'zh' | 'en' | 'ui'
+  importMap: Record<string, DocType>
+  archiveCleared: boolean
+  onboardingDone: boolean
+  pack: 'general' | 'researcher' | 'minimal'
+}
+
+export const defaults: Prefs = {
+  digests: 2,
+  autonomy: { tidy: 'ask', nextstep: 'ask', event: 'auto', draft: 'ask', script: 'ask' },
+  tiers: {},
+  revokedDevices: [],
+  models: {},
+  budgets: {},
+  providers: {
+    deepseek: { url: 'https://api.deepseek.com', keySet: true },
+    anthropic: { url: 'https://api.anthropic.com', keySet: true },
+    openai: { url: 'https://api.example.com/v1', keySet: false },
+    ccgw: { url: 'http://192.168.1.20:8080', keySet: true },
+  },
+  screeningAll: true,
+  screening: {},
+  retention: 30,
+  fontSize: 'md',
+  docLang: 'ui',
+  agentLang: 'ui',
+  importMap: { Projects: 'project', Daily: 'daily', People: 'person', Papers: 'paper', Misc: 'note' },
+  archiveCleared: false,
+  onboardingDone: false,
+  pack: 'general',
+}
+
+const KEY = 'aa.settings.v1'
+const load = (): Prefs => {
+  try { return { ...defaults, ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { return defaults }
+}
+let state: Prefs = load()
+const subs = new Set<() => void>()
+const emit = () => subs.forEach((f) => f())
+const subscribe = (f: () => void) => { subs.add(f); return () => { subs.delete(f) } }
+
+export const FONT_PX: Record<FontSize, string> = { sm: '14px', md: '16px', lg: '18px' }
+export const applyFontSize = (s: FontSize) => { document.documentElement.style.fontSize = FONT_PX[s] }
+
+/* ---- "saved" tick ---- */
+let savedId: string | null = null
+let savedTimer = 0
+const savedSubs = new Set<() => void>()
+const flash = (id: string) => {
+  savedId = id
+  savedSubs.forEach((f) => f())
+  window.clearTimeout(savedTimer)
+  savedTimer = window.setTimeout(() => { savedId = null; savedSubs.forEach((f) => f()) }, 1600)
+}
+export const useSaved = (id: string) =>
+  useSyncExternalStore((f) => { savedSubs.add(f); return () => { savedSubs.delete(f) } }, () => savedId === id)
+
+export function setPrefs(patch: Partial<Prefs>, flashId?: string) {
+  state = { ...state, ...patch }
+  try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* private mode: keep in memory */ }
+  emit()
+  if (flashId) flash(flashId)
+}
+export const usePrefs = () => useSyncExternalStore(subscribe, () => state)
+export const getPrefs = () => state
+
+/* ---- demo maths ---- */
+const toMin = (hm: string) => { const [h, m] = hm.split(':').map(Number); return (h || 0) * 60 + (m || 0) }
+/** Hours of "do not disturb" per day (handles ranges that wrap midnight). */
+export function quietHoursLen(from: string, to: string): number {
+  const a = toMin(from), b = toMin(to)
+  const d = b >= a ? b - a : 24 * 60 - a + b
+  return Math.round((d / 60) * 10) / 10
+}
+/**
+ * Demo estimate of how many times a day you'd be interrupted:
+ * blocking items (≈4/day) push immediately but only while you are not in quiet hours;
+ * pending items are merged into `digests` pushes. Known items are never pushed.
+ */
+export function estimateInterruptions(from: string, to: string, digests: number) {
+  const awake = 1 - quietHoursLen(from, to) / 24
+  const blocking = Math.round(4 * awake)
+  return { blocking, digests, total: blocking + digests, quiet: quietHoursLen(from, to) }
+}

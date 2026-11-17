@@ -1,0 +1,251 @@
+/**
+ * 日历 / Calendar
+ * 这一屏回答的单一问题：「这段时间我有什么安排，哪里有冲突？」
+ * The one question this screen answers: "What's on my plate in this period, and where does it clash?"
+ */
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { CalendarPlus, CalendarX2, ChevronLeft, ChevronRight, X } from 'lucide-react'
+import type { PageProps } from '../../App'
+import { NOW } from '../../data/mock'
+import { useBreakpoint } from '../../lib/router'
+import { useStore } from '../../lib/store'
+import { useLang, useT } from '../../lib/i18n'
+import { relTime, dayLabel } from '../../lib/format'
+import { Button, ConfirmDialog, EmptyState, IconButton, Overlay, Segmented, Skeleton, cx } from '../../ui'
+import { addDays, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
+import { DEFAULT_AGENT, PROVENANCE } from './data'
+import { MonthGrid, monthDays } from './MonthGrid'
+import { EvTags, TimeGrid } from './TimeGrid'
+import { EventDetail, EventForm, defaultSlot, findDocPath, type FormValues, type Provenance } from './parts'
+import './calendar.css'
+
+type DeskView = 'month' | 'week' | 'day'
+type PhoneView = 'three' | 'agenda'
+type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'create'; start: Date; end: Date }
+
+const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
+
+export default function Page({ param, go }: PageProps) {
+  const { events, inbox, agents, docs, toast } = useStore()
+  const t = useT(); const lang = useLang(); const bp = useBreakpoint()
+  const phone = bp === 'phone', desktop = bp === 'desktop'
+  const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
+
+  const [deskView, setDeskView] = useState<DeskView>('week')
+  const [phoneView, setPhoneView] = useState<PhoneView>('three')
+  const [anchor, setAnchor] = useState(() => startOfDay(NOW))
+  const [patches, setPatches] = useState<Record<string, Partial<Item>>>({})
+  const [created, setCreated] = useState<Item[]>([])
+  const [side, setSide] = useState<Side>(null)
+  const [onlyPending, setOnlyPending] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [cancelId, setCancelId] = useState<string | null>(null)
+  const view: DeskView | PhoneView = phone ? phoneView : deskView
+
+  useEffect(() => { const h = window.setTimeout(() => setLoading(false), 300); return () => window.clearTimeout(h) }, [])
+
+  /* ---------- data: store events + page-local overlay (patches / created) ---------- */
+  const items = useMemo(() => [...events.map(toItem), ...created].map((i) => ({ ...i, ...patches[i.id] })), [events, created, patches])
+  const live = useMemo(() => items.filter((i) => i.status !== 'cancelled'), [items])
+  const conflicts = useMemo(() => conflictMap(live), [live])
+  const pendingCount = live.filter((i) => i.status === 'pending').length
+  useEffect(() => { if (onlyPending && !pendingCount) setOnlyPending(false) }, [onlyPending, pendingCount])
+
+  /* ---------- range for the current view ---------- */
+  const { days, month } = useMemo(() => {
+    switch (view) {
+      case 'month': return monthDays(anchor)
+      case 'week': return { days: range(mondayOf(anchor), 7), month: anchor.getMonth() }
+      case 'day': return { days: [anchor], month: anchor.getMonth() }
+      case 'three': return { days: range(anchor, 3), month: anchor.getMonth() }
+      default: return { days: range(anchor, 14), month: anchor.getMonth() }
+    }
+  }, [view, anchor])
+  const hasEvents = live.some((i) => days.some((d) => onDay(i, d)))
+
+  const title = useMemo(() => {
+    const f = (d: Date, o: Intl.DateTimeFormatOptions) => d.toLocaleDateString(loc, o)
+    if (view === 'month') return f(anchor, { year: 'numeric', month: 'long' })
+    if (view === 'day') return f(anchor, { month: 'long', day: 'numeric', weekday: 'short' })
+    const a = days[0], b = days[days.length - 1]
+    const sameM = a.getMonth() === b.getMonth()
+    return lang === 'zh'
+      ? `${f(a, { month: 'long', day: 'numeric' })} – ${sameM ? b.getDate() + '日' : f(b, { month: 'long', day: 'numeric' })}`
+      : `${f(a, { month: 'short', day: 'numeric' })} – ${sameM ? b.getDate() : f(b, { month: 'short', day: 'numeric' })}`
+  }, [view, anchor, days, loc, lang])
+
+  const step = (dir: 1 | -1) => setAnchor((a) => (view === 'month' ? new Date(a.getFullYear(), a.getMonth() + dir, 1) : addDays(a, dir * ({ week: 7, day: 1, three: 3, agenda: 7 } as Record<string, number>)[view])))
+  const goToday = () => setAnchor(startOfDay(NOW))
+
+  /* ---------- mutations: all overlay state + a Toast with undo ---------- */
+  const restorePatch = (id: string, prev: Partial<Item> | undefined) => setPatches((s) => { const n = { ...s }; if (prev) n[id] = prev; else delete n[id]; return n })
+  const shortWhen = (d: Date) => `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleDateString(loc, { weekday: 'short' })} ${hm(d)}`
+  const kbdSeries = useRef<{ id: string; prev: Partial<Item> | undefined; timer: number; msg: string } | null>(null)
+
+  const patch = (id: string, p: Partial<Item>, msg: string, tone?: 'ok') => {
+    const prev = patches[id]
+    setPatches((s) => ({ ...s, [id]: { ...s[id], ...p } }))
+    toast(msg, { tone, undo: () => restorePatch(id, prev) })
+  }
+  const moveTo = (id: string, start: Date, end: Date, via: 'drag' | 'kbd' | 'form') => {
+    const next = items.map((i) => (i.id === id ? { ...i, start, end } : i)).filter((i) => i.status !== 'cancelled')
+    const hits = conflictMap(next).get(id) ?? []
+    const msg = hits.length ? t('calendar.toast.movedConflict', { when: shortWhen(start), other: hits[0].title }) : t('calendar.toast.moved', { when: shortWhen(start) })
+    if (via === 'kbd') {
+      // arrow-key nudges: apply instantly, announce once when the user pauses
+      const s = kbdSeries.current && kbdSeries.current.id === id ? kbdSeries.current : { id, prev: patches[id], timer: 0, msg }
+      window.clearTimeout(s.timer); s.msg = msg
+      s.timer = window.setTimeout(() => { toast(s.msg, { undo: () => restorePatch(id, s.prev) }); kbdSeries.current = null }, 900)
+      kbdSeries.current = s
+      setPatches((p) => ({ ...p, [id]: { ...p[id], start, end } }))
+      return
+    }
+    patch(id, { start, end }, msg)
+  }
+  const confirmItem = (it: Item) => patch(it.id, { status: 'confirmed' }, t('calendar.toast.confirmed', { title: it.title }), 'ok')
+  const cancelItem = (it: Item) => { patch(it.id, { status: 'cancelled' }, t('calendar.toast.cancelled', { title: it.title })); setSide(null) }
+  const createItem = (v: FormValues) => {
+    const item: Item = { id: `ev_new_${created.length + 1}`, title: v.title, start: v.start, end: v.end, allDay: v.allDay, status: 'confirmed', by: 'human', reminder: v.reminder, local: true }
+    setCreated((c) => [...c, item])
+    toast(t('calendar.toast.created', { title: v.title, when: shortWhen(v.start) }), { tone: 'ok', undo: () => { setCreated((c) => c.filter((x) => x.id !== item.id)); setSide(null) } })
+    if (!days.some((d) => sameDay(d, v.start))) setAnchor(startOfDay(v.start))
+    setSide({ kind: 'event', id: item.id })
+  }
+
+  /* ---------- selection ---------- */
+  useEffect(() => {
+    if (!param) return
+    const it = items.find((i) => i.id === param)
+    if (it) { setAnchor(startOfDay(it.start)); setSide({ kind: 'event', id: it.id }) }
+  }, [param]) // eslint-disable-line react-hooks/exhaustive-deps
+  const selected = side?.kind === 'event' ? items.find((i) => i.id === side.id && i.status !== 'cancelled') : undefined
+  const select = (id: string) => setSide({ kind: 'event', id })
+  const newSlot = () => {
+    const mins = sameDay(anchor, NOW) ? Math.min(22, NOW.getHours() + 1) * 60 : 9 * 60
+    setSide({ kind: 'create', ...defaultSlot(anchor, mins) })
+  }
+  useEffect(() => {
+    if (!desktop || !side || cancelId) return
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setSide(null) }
+    window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
+  }, [desktop, side, cancelId])
+
+  const provFor = (it: Item): Provenance => {
+    if (it.by !== 'agent') return {}
+    const inb = inbox.find((i) => i.attachedEvents?.includes(it.id))
+    const pv = PROVENANCE[it.id]
+    const agentId = inb?.agentId ?? pv?.agentId ?? DEFAULT_AGENT
+    const agent = agents.find((a) => a.id === agentId)?.name ?? t('common.agent')
+    const atIso = inb ? parseStoreISO(inb.createdAt).toISOString() : new Date(NOW.getTime() - (pv?.agoMin ?? 120) * 60000).toISOString()
+    return { agent, when: relTime(atIso, lang), viaSource: inb?.source.source, note: inb ? undefined : pv?.note?.[lang] }
+  }
+
+  /* ---------- side content (desktop panel / phone+tablet overlay) ---------- */
+  let sideTitle = '', sideBody: ReactNode = null, sideKey = ''
+  if (side?.kind === 'create') {
+    sideTitle = t('calendar.form.createTitle'); sideKey = `c${+side.start}`
+    sideBody = <EventForm key={sideKey} mode="create" initial={{ start: side.start, end: side.end, allDay: false }} onSubmit={createItem} onBack={() => setSide(null)} />
+  } else if (side?.kind === 'event' && selected) {
+    const cs = conflicts.get(selected.id) ?? []
+    const target = selected.status === 'pending' ? selected : cs.find((c) => c.status === 'pending') ?? selected
+    if (side.edit) {
+      sideTitle = t('calendar.form.rescheduleTitle', { title: selected.title }); sideKey = `r${selected.id}`
+      sideBody = <EventForm key={sideKey} mode="reschedule" initial={{ start: selected.start, end: selected.end, allDay: selected.allDay }}
+        onSubmit={(v) => { moveTo(selected.id, v.start, v.end, 'form'); setSide({ kind: 'event', id: selected.id }) }} onBack={() => setSide({ kind: 'event', id: selected.id })} />
+    } else {
+      sideTitle = selected.title; sideKey = `e${selected.id}`
+      sideBody = <EventDetail key={sideKey} item={selected} conflicts={cs} suggestFor={target} suggestion={cs.length ? suggestSlot(target, live) : null} prov={provFor(selected)}
+        docPath={findDocPath(docs, selected.project)} canKeys={desktop}
+        onConfirm={() => confirmItem(selected)} onReschedule={() => setSide({ kind: 'event', id: selected.id, edit: true })} onCancel={() => setCancelId(selected.id)}
+        onSuggest={(d) => moveTo(target.id, d, new Date(+d + (+target.end - +target.start)), 'form')} onDoc={(p) => go('docs', p)} />
+    }
+  }
+  const cancelTarget = items.find((i) => i.id === cancelId)
+
+  /* ---------- body ---------- */
+  const gridProps = { days, items: live, conflicts, selectedId: side?.kind === 'event' ? side.id : null, onlyPending }
+  let body: ReactNode
+  if (loading) {
+    body = <div className="calendar-skel" aria-busy="true" aria-label={t('common.loading')}>{Array.from({ length: 7 }, (_, i) => <Skeleton key={i} h={i % 2 ? 56 : 88} />)}</div>
+  } else if (!hasEvents) {
+    body = <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={t('calendar.empty.body')} action={<Button variant="primary" onClick={newSlot} icon={CalendarPlus}>{t('calendar.new')}</Button>} />
+  } else if (view === 'month') {
+    body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={(d) => { setAnchor(d); setDeskView('day') }} />
+  } else if (view === 'agenda') {
+    body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onSelect={select} />
+  } else {
+    body = <TimeGrid {...gridProps} phone={phone} canDrag={!phone && bp === 'desktop'} onSelect={select}
+      onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })} onMove={moveTo}
+      onDayClick={view === 'week' && !phone ? (d) => { setAnchor(d); setDeskView('day') } : undefined} />
+  }
+
+  return (
+    <div className="page-full calendar-page">
+      <header className="calendar-head">
+        <div className="calendar-nav">
+          <IconButton icon={ChevronLeft} label={t('calendar.prev')} onClick={() => step(-1)} />
+          <Button onClick={goToday}>{t('calendar.today')}</Button>
+          <IconButton icon={ChevronRight} label={t('calendar.next')} onClick={() => step(1)} />
+        </div>
+        <h2 className="calendar-title clamp-1" aria-live="polite">{title}</h2>
+        <div className="calendar-tools">
+          {pendingCount > 0 && (
+            <button className={cx('pill', 'pill-warn', 'calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
+              {t('calendar.pend', { n: pendingCount })}
+            </button>
+          )}
+          {phone
+            ? <Segmented<PhoneView> label={t('calendar.view')} value={phoneView} onChange={setPhoneView} options={[{ value: 'three', label: t('calendar.v.three') }, { value: 'agenda', label: t('calendar.v.agenda') }]} />
+            : <Segmented<DeskView> label={t('calendar.view')} value={deskView} onChange={setDeskView} options={[{ value: 'month', label: t('calendar.v.month') }, { value: 'week', label: t('calendar.v.week') }, { value: 'day', label: t('calendar.v.day') }]} />}
+          {!phone && <Button variant={hasEvents ? 'primary' : 'secondary'} icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
+        </div>
+      </header>
+
+      <div className="calendar-main">
+        <section className="calendar-view" aria-label={title}>{body}</section>
+        {desktop && side && sideBody && (
+          <aside className="panel calendar-side" aria-label={sideTitle}>
+            <div className="panel-head"><h3 className="clamp-1 grow">{sideTitle}</h3><IconButton icon={X} label={t('common.close')} onClick={() => setSide(null)} /></div>
+            <div className="panel-body">{sideBody}</div>
+          </aside>
+        )}
+      </div>
+
+      {phone && hasEvents && !loading && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
+
+      {!desktop && side && sideBody && <Overlay key={sideKey} open title={sideTitle} onClose={() => setSide(null)}>{sideBody}</Overlay>}
+      <ConfirmDialog open={!!cancelTarget} danger title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}
+        body={cancelTarget?.syncedTo ? t('calendar.cancel.bodySynced', { name: cancelTarget.syncedTo === 'Feishu' ? t('calendar.feishu') : cancelTarget.syncedTo }) : t('calendar.cancel.body')}
+        confirmLabel={t('calendar.cancel.confirm')} onClose={() => setCancelId(null)} onConfirm={() => cancelTarget && cancelItem(cancelTarget)} />
+    </div>
+  )
+}
+
+/* ---------- phone: agenda list, grouped by day (Miller: never a flat long list) ---------- */
+function Agenda({ days, items, conflicts, selectedId, onSelect }: { days: Date[]; items: Item[]; conflicts: Map<string, Item[]>; selectedId: string | null; onSelect: (id: string) => void }) {
+  const t = useT(); const lang = useLang()
+  const groups = days.map((d) => ({ d, list: items.filter((i) => onDay(i, d)).sort((a, b) => Number(b.allDay) - Number(a.allDay) || +a.start - +b.start) })).filter((g) => g.list.length)
+  if (!groups.length) return <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={t('calendar.empty.pendingNone')} />
+  return (
+    <div className="calendar-agenda">
+      {groups.map(({ d, list }) => (
+        <section key={+d} aria-label={dayLabel(d.toISOString(), lang)}>
+          <h3 className="calendar-agenda-h">{dayLabel(d.toISOString(), lang)}</h3>
+          <div className="card card-flat list">
+            {list.map((it) => (
+              <button key={it.id} className={cx('list-row', 'calendar-arow', it.status === 'pending' && 'is-pending', it.by === 'agent' && 'is-agent', conflicts.has(it.id) && 'is-conflict', selectedId === it.id && 'is-sel')} onClick={() => onSelect(it.id)}
+                aria-label={t('calendar.ev.aria', { title: it.title, when: it.allDay ? t('calendar.allDay') : `${hm(it.start)}–${hm(it.end)}`, status: t(`calendar.status.${it.status}`) + (conflicts.has(it.id) ? ` · ${t('calendar.conflict')}` : '') })}>
+                <span className="calendar-atime">{it.allDay ? t('calendar.allDay') : <>{hm(it.start)}<br /><span className="faint">{hm(it.end)}</span></>}</span>
+                <span className="grow">
+                  <span className="calendar-atitle clamp-1">{it.title}</span>
+                  {(it.location || it.status === 'pending') && <span className="sub clamp-1">{it.status === 'pending' && <b className="calendar-evtag">{t('calendar.pendingTag')}</b>}{it.location}</span>}
+                </span>
+                <EvTags it={it} conflict={conflicts.has(it.id)} />
+              </button>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  )
+}

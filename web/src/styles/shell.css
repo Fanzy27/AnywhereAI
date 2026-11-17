@@ -1,0 +1,68 @@
+.app { display: grid; grid-template-columns: var(--sidebar-w) 1fr; height: 100dvh; background: var(--bg); }
+.app-compact { grid-template-columns: var(--sidebar-w-compact) 1fr; }
+.app-phone { display: flex; flex-direction: column; grid-template-columns: none; }
+
+/* sidebar */
+.sidebar { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4) var(--s3); border-right: 1px solid var(--line); background: var(--surface-2); overflow: auto; }
+.app-compact .sidebar { align-items: center; padding: var(--s4) var(--s2); }
+.brand { display: flex; align-items: center; gap: var(--s2); padding: var(--s1) var(--s2); font-weight: 700; font-size: var(--fs-lg); letter-spacing: -.01em; }
+.brand-mark { width: 28px; height: 28px; border-radius: 9px; background: var(--accent); color: var(--on-accent); display: inline-flex; align-items: center; justify-content: center; }
+.capture-cta { display: flex; align-items: center; gap: var(--s2); min-height: 40px; padding: 0 var(--s3); border-radius: 10px; background: var(--surface); border: 1px solid var(--line-strong); font-weight: 560; transition: background var(--t-micro), border-color var(--t-micro); }
+.capture-cta:hover { border-color: var(--accent); }
+.side-nav { display: flex; flex-direction: column; gap: 2px; width: 100%; }
+.side-sep { height: 1px; background: var(--line); margin: var(--s2) var(--s2); }
+.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 40px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); font-weight: 540; transition: background var(--t-micro), color var(--t-micro); width: 100%; }
+.app-compact .side-item { justify-content: center; padding: 0; }
+.side-item:hover { background: var(--surface-3); color: var(--text); }
+.side-item.active { background: var(--accent-soft); color: var(--accent); }
+.side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
+.side-item:hover .side-hint { opacity: 1; }
+.cmdk { display: flex; align-items: center; gap: var(--s2); min-height: 38px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-3); border: 1px solid var(--line); background: var(--surface); }
+.cmdk:hover { color: var(--text-2); border-color: var(--line-strong); }
+
+/* content */
+.content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.topbar { display: flex; align-items: center; gap: var(--s3); height: var(--topbar-h); padding: 0 var(--s6); border-bottom: 1px solid var(--line); background: var(--bg); flex: none; }
+.topbar h2 { font-size: var(--fs-lg); }
+.body { display: flex; flex: 1; min-height: 0; }
+.main { flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: smooth; }
+.page { max-width: 1040px; margin: 0 auto; padding: var(--s6); display: flex; flex-direction: column; gap: var(--s6); }
+.page-narrow { max-width: 760px; }
+.page-full { max-width: none; height: 100%; padding: 0; gap: 0; }
+@media (max-width: 719px) { .page { padding: var(--s4); gap: var(--s5); } }
+
+.status-strip { display: flex; align-items: center; gap: var(--s4); min-height: 32px; padding: 0 var(--s3); border-radius: var(--r-pill); font-size: var(--fs-sm); color: var(--text-2); border: 1px solid var(--line); background: var(--surface); }
+.status-strip:hover { border-color: var(--line-strong); color: var(--text); }
+@media (max-width: 719px) { .status-strip { padding: 0 var(--s2); gap: var(--s2); } .status-strip .faint { display: none; } }
+
+/* phone */
+.topbar-phone { display: flex; align-items: center; gap: var(--s2); padding: calc(var(--safe-top) + var(--s2)) var(--s3) var(--s2) var(--s4); min-height: calc(var(--topbar-h) + var(--safe-top)); background: var(--bg); border-bottom: 1px solid var(--line); flex: none; }
+.topbar-phone h2 { font-size: var(--fs-lg); }
+.tabbar { display: grid; grid-template-columns: repeat(5, 1fr); align-items: center; height: calc(var(--tabbar-h) + var(--safe-bottom)); padding-bottom: var(--safe-bottom); background: var(--surface); border-top: 1px solid var(--line); flex: none; }
+.tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: var(--tabbar-h); font-size: 11px; font-weight: 560; color: var(--text-3); }
+.tab.active { color: var(--accent); }
+.tab-ic { position: relative; display: inline-flex; }
+.tab-badge { position: absolute; top: -6px; left: 14px; }
+.tab-capture { justify-self: center; width: 48px; height: 48px; border-radius: 16px; background: var(--accent); color: var(--on-accent); display: inline-flex; align-items: center; justify-content: center; margin-top: -14px; box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 40%, transparent); transition: transform var(--t-micro); }
+.tab-capture:active { transform: scale(.94); }
+
+/* command palette */
+.cmd { margin: 0 calc(var(--s4) * -1); }
+.cmd-input { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s4); border-bottom: 1px solid var(--line); color: var(--text-3); }
+.cmd-input input { flex: 1; min-height: 52px; border: 0; background: transparent; font-size: var(--fs-lg); outline: none; color: var(--text); }
+.cmd-list { padding: var(--s2); max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.cmd-item { display: flex; align-items: center; gap: var(--s3); min-height: 44px; padding: 0 var(--s3); border-radius: 10px; width: 100%; }
+.cmd-item.sel { background: var(--accent-soft); color: var(--accent); }
+.modal .sheet-body:has(.cmd) { padding: 0 var(--s4) var(--s2); }
+
+/* skip link */
+.skip { position: absolute; left: -999px; top: 8px; z-index: 100; background: var(--accent); color: var(--on-accent); padding: 8px 12px; border-radius: 8px; }
+.skip:focus { left: 8px; }
+
+/* page-level split: list + optional detail. Pages own their layout; on phone the detail is a bottom sheet (use <Overlay>). */
+.split { display: flex; height: 100%; min-height: 0; }
+.split-list { flex: 1; min-width: 0; overflow-y: auto; }
+.split-detail { width: var(--detail-w); flex: none; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+@media (max-width: 1099px) { .split-detail { display: none; } }
+
+@media (pointer: coarse) { .status-strip { min-height: var(--tap); } .tab, .cmd-item { min-height: var(--tap); } }
