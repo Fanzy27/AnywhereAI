@@ -8,12 +8,12 @@
   --bg: #f6f5f3;
   --surface: #ffffff;
   --surface-2: #faf9f7;
-  --surface-3: #f0eeeb;
+  --surface-3: #f1f0ed;
   --line: #e7e4df;
   --line-strong: #d6d2cb;
   --text: #1f2328;
   --text-2: #5d646d;
-  --text-3: #69707a;
+  --text-3: #646a73;
 
   /* accent (indigo) = the single primary action per screen */
   --accent: #4a56e2;
@@ -23,7 +23,7 @@
 
   /* semantic */
   --ok: #136c34;      --ok-soft: #e4f4ea;
-  --warn: #b45309;    --warn-soft: #fdf1dc;
+  --warn: #a64b06;    --warn-soft: #fdf1dc;
   --danger: #c42b2b;  --danger-soft: #fbe6e6;  --on-danger: #ffffff;
   --agent: #7c3aed;   --agent-soft: #f1eafd;   /* AI mark: written/proposed by an agent */
   --info: #0e7490;    --info-soft: #e0f2f6;

@@ -132,9 +132,30 @@ export interface Source {
   screening: boolean
 }
 
+/**
+ * A conversation thread inside one agent. Device CLIs (Claude Code, Codex, dsh…) are natively multi-session:
+ * each session = engine session id + working dir. Chief has exactly one long-lived session.
+ */
+export type SessionState = 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'
+export interface Session {
+  id: string
+  agentId: string
+  title: string
+  cwd?: string                      // working directory on the device (CLI agents)
+  engineRef?: string                // the CLI's own session id, used to resume (e.g. claude --resume <id>)
+  state: SessionState
+  startedBy: 'you' | 'chief' | 'device'   // 'device' = opened directly on the device, discovered & synced
+  writes: boolean                   // holds the write lease for its cwd (max one writer per directory)
+  taskId?: string
+  lastAt: string
+  queued?: number                   // messages waiting for the current turn to finish
+}
+
 export interface ChatMsg {
   id: string
   role: 'user' | 'agent'
+  sessionId?: string
+  from?: 'you' | 'chief'            // who sent a 'user'-role message into this session (Chief can message other agents' sessions)
   agentId?: string
   text: string
   at: string

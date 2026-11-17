@@ -1,5 +1,5 @@
 // Demo data (fictional). Language-aware so screenshots are stable in zh and en.
-import type { Agent, CalEvent, ChatMsg, DocNode, Device, InboxItem, Lang, Settled, Source, Task, TodoItem } from './types'
+import type { Agent, CalEvent, ChatMsg, DocNode, Device, InboxItem, Lang, Session, Settled, Source, Task, TodoItem } from './types'
 
 // Fixed "now" so every screenshot is deterministic (Wednesday).
 export const NOW = new Date('2026-11-18T09:20:00')
@@ -153,14 +153,40 @@ export function buildMock(lang: Lang) {
     { id: 'so_rss', name: L('论文 RSS（arXiv）', 'Paper RSS (arXiv)'), kind: 'protocol', state: 'error', last: ago(60 * 5), perDay: 0, note: L('连接超时，已重试 3 次', 'Timed out; retried 3 times'), screening: true },
   ]
 
-  const chat: ChatMsg[] = [
-    { id: 'm1', role: 'user', text: L('审稿人 2 要交叉实验，让 Mac 上的 Claude Code 先跑个小规模版本，结果整理进项目日志。', 'Reviewer 2 wants a cross experiment. Have Claude Code on the Mac run a small version and log the result in the project.'), at: ago(46) },
-    { id: 'm2', role: 'agent', agentId: 'ag_chief', text: L('收到。我读了「论文项目A」的 rebuttal 计划和决策，建了任务并派给 Mac 上的 Claude Code（在线、空闲、工作目录包含实验仓库）。', 'On it. I read the Paper-A rebuttal plan and decisions, created a task, and assigned it to Claude Code on your Mac (online, idle, its work dir contains the experiment repo).'), at: ago(45),
-      card: { type: 'steps', steps: [{ label: L('读取项目计划与决策', 'Read project plan & decisions'), state: 'done' }, { label: L('创建任务并写完成标准', 'Create task with done-criteria'), state: 'done' }, { label: L('派给 Mac·Claude Code', 'Assign to Mac · Claude Code'), state: 'done' }, { label: L('等待运行脚本的批准', 'Waiting for approval to run the script'), state: 'running' }, { label: L('结果写入项目日志', 'Log the result to the project'), state: 'pending' }] } },
-    { id: 'm3', role: 'agent', agentId: 'ag_cc', text: L('脚本已就绪，运行需要占用 GPU 约 40 分钟。', 'The script is ready; running it will use the GPU for ~40 minutes.'), at: ago(12), executedOn: { deviceId: 'dv_mac', summary: L('已检查 run_cross.sh 与依赖', 'Checked run_cross.sh and dependencies') }, card: { type: 'proposal', inboxId: 'in_2' } },
+  const sessions: Session[] = [
+    { id: 'se_chief', agentId: 'ag_chief', title: L('总管', 'Chief'), state: 'running', startedBy: 'you', writes: false, lastAt: ago(12) },
+    { id: 'se_cc1', agentId: 'ag_cc', title: L('交叉实验（小规模）', 'Cross experiment (small)'), cwd: '~/code/experiments', engineRef: '7f3c2a', state: 'waiting_user', startedBy: 'chief', writes: true, taskId: 'tk_2', lastAt: ago(12) },
+    { id: 'se_cc2', agentId: 'ag_cc', title: L('评测脚本加 seed 参数', 'Add a seed flag to eval script'), cwd: '~/code/eval-infra', engineRef: 'a91e04', state: 'idle', startedBy: 'you', writes: true, lastAt: ago(200) },
+    { id: 'se_cc3', agentId: 'ag_cc', title: L('读一下 trainer.py 的 loss 实现', 'Explain the loss in trainer.py'), cwd: '~/code/experiments', engineRef: '0bd77e', state: 'idle', startedBy: 'device', writes: false, lastAt: ago(60 * 26) },
+    { id: 'se_cc4', agentId: 'ag_cc', title: L('整理依赖版本', 'Pin dependency versions'), cwd: '~/code/experiments', engineRef: '55aa10', state: 'archived', startedBy: 'you', writes: false, lastAt: ago(60 * 24 * 4) },
+    { id: 'se_rs1', agentId: 'ag_research', title: L('周四对齐材料', 'Thursday sync pack'), state: 'running', startedBy: 'chief', writes: true, taskId: 'tk_1', lastAt: ago(3), queued: 1 },
+    { id: 'se_rs2', agentId: 'ag_research', title: L('上周会议纪要', 'Last week’s meeting notes'), state: 'idle', startedBy: 'chief', writes: false, taskId: 'tk_3', lastAt: ago(300) },
+    { id: 'se_ex1', agentId: 'ag_extract', title: L('信息源提取（常驻）', 'Source extraction (always on)'), state: 'idle', startedBy: 'chief', writes: false, lastAt: ago(35) },
+    { id: 'se_pc1', agentId: 'ag_pc', title: L('同步数据集索引', 'Sync dataset index'), cwd: 'D:\\data\\index', engineRef: 'c0d3x', state: 'queued', startedBy: 'chief', writes: true, lastAt: ago(140), queued: 1 },
   ]
 
-  return { devices, agents, tasks, inbox, events, todos, settled, docs, sources, chat }
+  const chat: ChatMsg[] = [
+    // Chief's own session
+    { id: 'm1', sessionId: 'se_chief', role: 'user', from: 'you', text: L('审稿人 2 要交叉实验，让 Mac 上的 Claude Code 先跑个小规模版本，结果整理进项目日志。', 'Reviewer 2 wants a cross experiment. Have Claude Code on the Mac run a small version and log the result in the project.'), at: ago(46) },
+    { id: 'm2', sessionId: 'se_chief', role: 'agent', agentId: 'ag_chief', text: L('收到。我读了「论文项目A」的 rebuttal 计划和决策，在 Mac 上的 Claude Code 里新开了一个会话（工作目录 ~/code/experiments），把任务和完成标准发过去了。', 'On it. I read the Paper-A rebuttal plan and decisions, opened a new Claude Code session on your Mac (in ~/code/experiments) and sent it the task with done-criteria.'), at: ago(45),
+      card: { type: 'steps', steps: [{ label: L('读取项目计划与决策', 'Read project plan & decisions'), state: 'done' }, { label: L('创建任务并写完成标准', 'Create task with done-criteria'), state: 'done' }, { label: L('在 Mac·Claude Code 新开会话并发送任务', 'Open a session in Mac · Claude Code and send the task'), state: 'done' }, { label: L('等待运行脚本的批准', 'Waiting for approval to run the script'), state: 'running' }, { label: L('结果写入项目日志', 'Log the result to the project'), state: 'pending' }] } },
+    { id: 'm2b', sessionId: 'se_chief', role: 'agent', agentId: 'ag_chief', text: L('Claude Code 已准备好脚本，运行需要你批准（会占用 GPU 约 40 分钟）。', 'Claude Code has the script ready and needs your approval to run it (GPU for ~40 min).'), at: ago(12), card: { type: 'proposal', inboxId: 'in_2' } },
+    // Claude Code session started by Chief
+    { id: 'c1', sessionId: 'se_cc1', role: 'user', from: 'chief', text: L('在 ~/code/experiments 跑交叉实验的小规模版本（每组 200 条）。完成标准：脚本可运行；输出小规模结果表；不要改 main 分支以外的东西。', 'In ~/code/experiments run a small version of the cross experiment (200 per group). Done when: the script runs; a small result table exists; touch nothing outside the main branch.'), at: ago(45) },
+    { id: 'c2', sessionId: 'se_cc1', role: 'agent', agentId: 'ag_cc', text: L('看了 run_cross.sh 和依赖，改了两处参数（样本数 200、关掉 wandb）。脚本已就绪，运行需要占用 GPU 约 40 分钟。', 'Checked run_cross.sh and its dependencies; changed two parameters (200 samples, wandb off). The script is ready; running it uses the GPU for ~40 minutes.'), at: ago(12), executedOn: { deviceId: 'dv_mac', summary: L('修改 2 个文件', 'Edited 2 files') }, card: { type: 'proposal', inboxId: 'in_2' } },
+    // A session you opened yourself
+    { id: 'c3', sessionId: 'se_cc2', role: 'user', from: 'you', text: L('给 eval.py 加一个 --seed 参数，默认 42。', 'Add a --seed flag to eval.py, default 42.'), at: ago(210) },
+    { id: 'c4', sessionId: 'se_cc2', role: 'agent', agentId: 'ag_cc', text: L('已加上，并在 README 里补了一行用法。改动在 eval.py 和 README.md。', 'Done, and added a usage line to the README. Changes are in eval.py and README.md.'), at: ago(200), executedOn: { deviceId: 'dv_mac', summary: L('修改 2 个文件', 'Edited 2 files') } },
+    // A session opened directly on the device (discovered)
+    { id: 'c5', sessionId: 'se_cc3', role: 'user', from: 'you', text: L('trainer.py 里的 loss 是怎么算的？', 'How is the loss computed in trainer.py?'), at: ago(60 * 26 + 5) },
+    { id: 'c6', sessionId: 'se_cc3', role: 'agent', agentId: 'ag_cc', text: L('loss 由两部分组成：token 级交叉熵，加上 verify 步骤上的加权项（权重 0.3）。具体在 trainer.py 第 212–240 行。', 'The loss has two parts: token-level cross-entropy plus a weighted term on verify steps (weight 0.3). See trainer.py lines 212–240.'), at: ago(60 * 26) },
+    // Research aide session (started by Chief), with a queued message
+    { id: 'r1', sessionId: 'se_rs1', role: 'user', from: 'chief', text: L('汇总三位审稿人的意见和当前回复进度，生成一页对齐提纲，写到「论文项目A」下。', 'Summarise the three reviewers’ comments and reply progress into a one-page outline under Paper-A.'), at: ago(9) },
+    { id: 'r2', sessionId: 'se_rs1', role: 'agent', agentId: 'ag_research', text: L('审稿人 1、2 已整理完，正在看审稿人 3。', 'Reviewers 1 and 2 done; working on reviewer 3.'), at: ago(3) },
+    { id: 'r3', sessionId: 'se_rs1', role: 'user', from: 'chief', text: L('补充：提纲里单独列出需要新实验的条目。', 'Also: list the items that need new experiments separately.'), at: ago(1) },
+  ]
+
+  return { devices, agents, tasks, inbox, events, todos, settled, docs, sources, chat, sessions }
 }
 
 export type Mock = ReturnType<typeof buildMock>

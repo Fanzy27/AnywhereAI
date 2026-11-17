@@ -94,7 +94,7 @@ export function Shell({ page, go, children, detail }: { page: PageId; go: (p: Pa
   return (
     <div className={cx('app', compact && 'app-compact')}>
       <aside className="sidebar" aria-label={t('shell.nav')}>
-        <div className="brand"><span className="brand-mark"><Sparkles size={16} strokeWidth={2} aria-hidden /></span>{!compact && <span>AnywhereAI</span>}</div>
+        <div className="brand"><span className="brand-mark"><Sparkles size={20} strokeWidth={2} aria-hidden /></span>{!compact && <span>AnywhereAI</span>}</div>
         {!compact && (
           <button className="capture-cta" onClick={() => setCaptureOpen(true)}>
             <Plus size={16} aria-hidden /> <span className="grow" style={{ textAlign: 'left' }}>{t('capture.title')}</span><Kbd>⌘J</Kbd>

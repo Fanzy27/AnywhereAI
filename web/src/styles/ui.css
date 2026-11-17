@@ -4,8 +4,8 @@
 .btn:active:not(:disabled) { transform: scale(.97); }
 .btn-primary { background: var(--accent); color: var(--on-accent); }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
-.btn-secondary { background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); }
-.btn-secondary:hover:not(:disabled) { background: var(--surface-3); }
+.btn-secondary { background: var(--surface-3); color: var(--text); }
+.btn-secondary:hover:not(:disabled) { background: var(--line); }
 .btn-ghost { color: var(--text-2); }
 .btn-ghost:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .btn-danger { background: var(--danger-soft); color: var(--danger); }
@@ -19,7 +19,7 @@
 @media (pointer: coarse) { .icon-btn { width: var(--tap); height: var(--tap); } }
 
 /* ---------- Card ---------- */
-.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow-card); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); }
 .card-pad { padding: var(--s4); }
 @media (min-width: 720px) { .card-pad { padding: var(--s5); } }
 .card-flat { box-shadow: none; }
@@ -27,19 +27,20 @@
 .card-interactive:hover { border-color: var(--line-strong); }
 .card-interactive:active { transform: scale(.995); }
 .card-dashed { border-style: dashed; border-color: var(--line-strong); box-shadow: none; background: var(--surface-2); }   /* = pending confirmation */
-.card-agent { border-left: 3px solid var(--agent); }                                                                    /* = written/proposed by an agent */
-.card-attn { border-left: 3px solid var(--warn); }
+.card-agent { box-shadow: inset 2px 0 0 var(--agent), var(--shadow-card); }                                                                    /* = written/proposed by an agent */
+.card-attn { box-shadow: inset 2px 0 0 var(--warn), var(--shadow-card); }
 
 /* ---------- Pills / badges ---------- */
-.pill { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 var(--s2); border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 560; background: var(--surface-3); color: var(--text-2); white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0; border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 560; background: none; color: var(--text-2); white-space: nowrap; }
+.pill:is(.pill-accent, .pill-ok, .pill-warn, .pill-danger, .pill-agent, .pill-info) { padding: 0 var(--s2); }
 .pill-accent { background: var(--accent-soft); color: var(--accent); }
 .pill-ok { background: var(--ok-soft); color: var(--ok); }
 .pill-warn { background: var(--warn-soft); color: var(--warn); }
 .pill-danger { background: var(--danger-soft); color: var(--danger); }
 .pill-agent { background: var(--agent-soft); color: var(--agent); }
 .pill-info { background: var(--info-soft); color: var(--info); }
-.pill-outline { background: transparent; border: 1px dashed var(--line-strong); }
-.badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill); font-size: 11px; font-weight: 650; background: var(--surface-3); color: var(--text-2); }
+.pill-outline { background: transparent; border: 1px dashed var(--line-strong); padding: 0 var(--s2); }
+.badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--r-pill); font-size: 12px; font-weight: 600; background: none; color: var(--text-3); }
 .badge-alert { background: var(--danger); color: var(--on-danger); }   /* red dot is reserved for BLOCKING items only */
 .badge-count { background: var(--accent); color: var(--on-accent); }
 
@@ -52,15 +53,14 @@
 .dot-intermittent { background: transparent; border: 2px solid var(--ok); }
 .dot-offline { background: var(--text-3); opacity: .6; }
 
-/* ---------- Avatar / icon tile ---------- */
-.tile { display: inline-flex; align-items: center; justify-content: center; flex: none; border-radius: 10px; background: var(--surface-3); color: var(--text-2); }
-.tile-sm { width: 28px; height: 28px; } .tile-md { width: 36px; height: 36px; } .tile-lg { width: 44px; height: 44px; border-radius: 12px; }
-.tile-agent { background: var(--agent-soft); color: var(--agent); }
-.tile-accent { background: var(--accent-soft); color: var(--accent); }
-.tile-ok { background: var(--ok-soft); color: var(--ok); }
-.tile-warn { background: var(--warn-soft); color: var(--warn); }
-.tile-danger { background: var(--danger-soft); color: var(--danger); }
-.tile-info { background: var(--info-soft); color: var(--info); }
+/* ---------- Avatar / icon tile ----------
+   De-noise rule (DESIGN.md §5.1): icons sit on NO coloured plate. Identity comes from the name, not a colour block.
+   Size classes only reserve the slot so text aligns. */
+.tile { display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--text-2); background: none; }
+.tile-sm { width: 20px; height: 20px; } .tile-md { width: 24px; height: 24px; } .tile-lg { width: 32px; height: 32px; }
+.tile-agent, .tile-accent, .tile-ok, .tile-warn, .tile-danger, .tile-info { background: none; }
+.tile-ok { color: var(--ok); } .tile-warn { color: var(--warn); } .tile-danger { color: var(--danger); }
+.empty .tile { width: 40px; height: 40px; color: var(--text-3); }
 
 /* ---------- Segmented / tabs ---------- */
 .seg { display: inline-flex; padding: 3px; gap: 2px; background: var(--surface-3); border-radius: 10px; }
@@ -85,8 +85,10 @@
 @media (pointer: coarse) { .input, .select { min-height: var(--tap); font-size: 16px; } }
 
 /* ---------- Kbd ---------- */
-.kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 5px; border: 1px solid var(--line-strong); border-bottom-width: 2px; background: var(--surface); font-size: 11px; color: var(--text-2); font-family: var(--font); }
-@media (pointer: coarse) { .kbd { display: none; } }
+.kbd { display: none; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 5px; border: 1px solid var(--line-strong); border-bottom-width: 2px; background: var(--surface); font-size: 11px; color: var(--text-2); font-family: var(--font); }
+:is(button, a, .cmdk, .capture-cta):is(:hover, :focus-visible) > .kbd, .kbd-show .kbd, .kbd.kbd-always { display: inline-flex; align-items: center; justify-content: center; }
+.kbd { min-width: 20px; height: 20px; padding: 0 5px; border-radius: 5px; border: 1px solid var(--line); background: transparent; }
+@media (pointer: coarse) { .kbd, :is(button, a):hover > .kbd { display: none !important; } }
 
 /* ---------- Section header ---------- */
 .section-h { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); margin: 0 0 var(--s3); }
