@@ -119,64 +119,86 @@ export default function Page({ param, go }: PageProps) {
   )
 }
 
-/* ---------------- session list: grouped by agent ---------------- */
+/* ---------------- session list ----------------
+ * Chief: one pinned row. Every other agent: a single-line, collapsible group header.
+ * Groups start open only if something needs attention (waiting / running) or contains the selection; the user's
+ * choice is remembered. A collapsed header still shows one status dot, so nothing important hides.
+ * Session rows are one line (state dot · title · time); who-started-it and cwd live in the conversation header.
+ */
+const FOLD_KEY = 'aa.chat.fold'
+const readFold = (): Record<string, boolean> => { try { return JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') } catch { return {} } }
+
 function SessionList({ agents, sessions, selectedId, loading, onPick, onNew }: { agents: Agent[]; sessions: Session[]; selectedId?: string; loading: boolean; onPick: (id: string) => void; onNew: (a: Agent) => void }) {
-  const t = useT()
+  const t = useT(); const lang = useLang()
   const { devices } = useStore()
-  const [showOld, setShowOld] = useState<Record<string, boolean>>({})
+  const [fold, setFold] = useState<Record<string, boolean>>(readFold)   // true = open, false = closed, undefined = auto
+  const toggle = (id: string, open: boolean) => setFold((f) => { const n = { ...f, [id]: !open }; localStorage.setItem(FOLD_KEY, JSON.stringify(n)); return n })
+  if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={`${85 - i * 9}%`} />)}</div></nav>
+
+  const chief = agents.find((a) => a.kind === 'super')
+  const chiefSession = chief && sessions.find((s) => s.agentId === chief.id)
   return (
     <nav className="chat-list" aria-label={t('chat.list.label')}>
-      {loading ? (
-        <div className="stack gap-4" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3].map((i) => <div key={i} className="stack gap-2"><Skeleton w="40%" h={12} /><Skeleton w="85%" /></div>)}</div>
-      ) : agents.map((a) => {
-        const mine = sessions.filter((s) => s.agentId === a.id && s.state !== 'archived').sort((x, y) => (x.lastAt < y.lastAt ? 1 : -1))
-        const active = mine.filter(isActive), older = mine.filter((s) => !isActive(s))
-        const dev = devices.find((d) => d.id === a.deviceId)
-        const multi = a.kind !== 'super'
-        return (
-          <section key={a.id} className="chat-group" aria-label={a.name}>
-            <div className="chat-group-h">
-              <Dot state={a.state} />
-              <span className="grow clamp-1"><b>{a.name}</b>{dev && <span className="chat-group-dev"> · {dev.name}</span>}{!dev && multi && <span className="chat-group-dev"> · {t('chat.server')}</span>}</span>
-              {multi && a.state !== 'offline' && <IconButton className="chat-group-add" icon={Plus} size={16} label={t('chat.new.for', { name: a.name })} onClick={() => onNew(a)} />}
-            </div>
-            <ul className="chat-sessions">
-              {(a.kind === 'super' ? mine.slice(0, 1) : active).map((s) => <SessionRow key={s.id} s={s} sel={s.id === selectedId} onPick={onPick} chief={a.kind === 'super'} />)}
-              {multi && !active.length && !older.length && <li className="chat-none">{a.state === 'offline' ? t('chat.list.offlineNone') : t('chat.list.none')}</li>}
-              {multi && older.length > 0 && (
-                <>
-                  <li><button className="chat-more" aria-expanded={!!showOld[a.id]} onClick={() => setShowOld((o) => ({ ...o, [a.id]: !o[a.id] }))}>
-                    {showOld[a.id] ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}{t('chat.list.older', { n: older.length })}</button></li>
-                  {showOld[a.id] && older.map((s) => <SessionRow key={s.id} s={s} sel={s.id === selectedId} onPick={onPick} />)}
-                </>
+      {chief && chiefSession && (
+        <button className={cx('chat-chief', chiefSession.id === selectedId && 'is-sel')} aria-current={chiefSession.id === selectedId ? 'true' : undefined} onClick={() => onPick(chiefSession.id)}>
+          <Sparkles size={16} aria-hidden className="chat-chief-ic" />
+          <span className="grow clamp-1">{chief.name}</span>
+          <StateDot s={chiefSession} />
+        </button>
+      )}
+      <div className="chat-groups">
+        {agents.filter((a) => a.kind !== 'super').map((a) => {
+          const mine = sessions.filter((s) => s.agentId === a.id && s.state !== 'archived').sort((x, y) => (x.lastAt < y.lastAt ? 1 : -1))
+          const hot = mine.filter((s) => s.state === 'waiting_user' || s.state === 'running')
+          const auto = hot.length > 0 || mine.some((s) => s.id === selectedId)
+          const hasSel = mine.some((s) => s.id === selectedId)
+          const open = hasSel || (fold[a.id] ?? (a.state !== 'offline' && auto))
+          const dev = devices.find((d) => d.id === a.deviceId)
+          const summary = mine.find((s) => s.state === 'waiting_user') ?? mine.find((s) => s.state === 'running') ?? mine.find((s) => s.state === 'queued')
+          const recent = mine.filter(isActive), older = mine.filter((s) => !isActive(s))
+          return (
+            <section key={a.id} className={cx('chat-group', a.state === 'offline' && 'is-off')}>
+              <div className="chat-gh">
+                <button className="chat-gh-btn" aria-expanded={open} onClick={() => toggle(a.id, open)}
+                  title={dev ? `${a.name} · ${dev.name}` : `${a.name} · ${t('chat.server')}`}>
+                  <ChevronRight size={14} aria-hidden className={cx('chat-gh-chev', open && 'is-open')} />
+                  <span className="chat-gh-name clamp-1">{a.name}</span>
+                  <span className="chat-gh-dev clamp-1">{a.state === 'offline' ? t('status.agent.offline') : dev ? dev.name : t('chat.server')}</span>
+                  <span className="grow" />
+                  {!open && summary ? <StateDot s={summary} /> : <span className="chat-gh-n">{mine.length || ''}</span>}
+                </button>
+                {a.state !== 'offline' && <IconButton className="chat-gh-add" icon={Plus} size={15} label={t('chat.new.for', { name: a.name })} onClick={() => onNew(a)} />}
+              </div>
+              {open && (
+                <ul className="chat-sessions">
+                  {[...recent, ...older].map((s) => (
+                    <li key={s.id}>
+                      <button className={cx('chat-srow', s.id === selectedId && 'is-sel', !isActive(s) && 'is-old')} aria-current={s.id === selectedId ? 'true' : undefined} onClick={() => onPick(s.id)}
+                        title={[s.startedBy === 'chief' ? t('chat.by.chief') : s.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), s.cwd].filter(Boolean).join(' · ')}>
+                        <StateDot s={s} />
+                        <span className="grow clamp-1">{s.title}</span>
+                        <time className="chat-srow-time" dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                      </button>
+                    </li>
+                  ))}
+                  {!mine.length && <li className="chat-none">{t('chat.list.none')}</li>}
+                </ul>
               )}
-            </ul>
-          </section>
-        )
-      })}
+            </section>
+          )
+        })}
+      </div>
     </nav>
   )
 }
 
-function SessionRow({ s, sel, onPick, chief }: { s: Session; sel: boolean; onPick: (id: string) => void; chief?: boolean }) {
-  const t = useT(); const lang = useLang()
-  const status = s.state === 'waiting_user' ? t('chat.s.waiting') : s.state === 'running' ? t('chat.s.running') : s.state === 'queued' ? t('chat.s.queued') : null
-  return (
-    <li>
-      <button className={cx('chat-srow', sel && 'chat-srow-sel')} aria-current={sel ? 'true' : undefined} onClick={() => onPick(s.id)}>
-        <span className="grow chat-srow-main">
-          <span className="chat-srow-title clamp-1">{chief ? t('chat.chief.title') : s.title}</span>
-          <span className="chat-srow-sub clamp-1">
-            {status && <span className={cx('chat-srow-state', s.state === 'waiting_user' && 'is-warn')}>{status}</span>}
-            {status && ' · '}
-            {s.startedBy === 'chief' ? t('chat.by.chief') : s.startedBy === 'device' ? t('chat.by.device') : chief ? t('chat.chief.sub') : t('chat.by.you')}
-            {s.cwd && <> · <span className="chat-mono">{s.cwd.replace(/^~\/code\//, '')}</span></>}
-          </span>
-        </span>
-        <time className="chat-srow-time" dateTime={s.lastAt}>{relTime(s.lastAt, lang)}</time>
-      </button>
-    </li>
-  )
+/** Session state as a single dot with an accessible label; idle sessions get an invisible spacer so titles align. */
+function StateDot({ s }: { s: Session }) {
+  const t = useT()
+  const map = { waiting_user: ['waiting_user', 'chat.s.waiting'], running: ['working', 'chat.s.running'], queued: ['offline', 'chat.s.queued'] } as const
+  const m = map[s.state as keyof typeof map]
+  if (!m) return <span className="chat-dot-spacer" aria-hidden />
+  return <span className="chat-sdot" role="img" aria-label={t(m[1])} title={t(m[1])}><Dot state={m[0]} /></span>
 }
 
 /* ---------------- conversation ---------------- */
@@ -206,6 +228,7 @@ function Conversation({ session, agent, sessions, msgs, loading, phone, streamin
             {!chief && <> · {agent.name}</>}
             {dev && <> · {dev.name}</>}
             {session.cwd && <> · <span className="chat-mono">{session.cwd}</span></>}
+            {!chief && session.startedBy === 'you' && <> · {t('chat.by.you')}</>}
             {chief && agent.doing && <> · {agent.doing}</>}
           </div>
         </div>
