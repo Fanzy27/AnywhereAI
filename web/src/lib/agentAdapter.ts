@@ -57,6 +57,9 @@ export const ENGINES: EngineSpec[] = [
   { id: 'acp', kind: 'acp', name: 'ACP', command: '<your-agent> --acp', loginHint: '', modes: { read: 'ask', write: 'accept-edits', full: 'bypass' }, efforts: false,
     models: [{ id: 'default', name: 'Agent default', window: 128000 }] },
 ]
+/** Built-in agents (chief, extractor, research assistant) run on the platform gateway: model + effort are selectable, no CLI permission modes. */
+export const PLATFORM_ENGINE: EngineSpec = { id: 'platform', kind: 'acp', name: 'Platform', command: '', loginHint: '', modes: { read: 'read', write: 'write', full: 'full' }, efforts: true,
+  models: [{ id: 'claude-opus-5.5', name: 'Opus 5.5', window: 200000 }, { id: 'claude-sonnet-5', name: 'Sonnet 5', window: 200000 }, { id: 'claude-sonnet-4.6', name: 'Sonnet 4.6', window: 200000 }, { id: 'gpt-5.5', name: 'GPT-5.5', window: 400000 }, { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', window: 128000 }] }
 export const engineById = (id: string) => ENGINES.find((e) => e.id === id)
 
 /** Which engine an existing store Agent runs on (mock: by name/model; real: `Agent.engine`). */

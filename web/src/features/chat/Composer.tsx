@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Paperclip, Send, Square, X, FileText, Mic } from 'lucide-react'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { EFFORTS, PERMISSIONS, ENGINES, type Effort, type PermissionMode } from '../../lib/agentAdapter'
+import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
@@ -39,7 +39,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const [slashIdx, setSlashIdx] = useState(0)
   const [confirmFull, setConfirmFull] = useState(false)
   const { text, attachments } = draft
-  const engine = ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
+  const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
   const set = (p: Partial<Draft>) => onDraft({ text, attachments, ...p })
 
   const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 180)}px` }
@@ -56,10 +56,10 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
     ]
     // skills: `/customize-docs …` — picking one puts the invocation prefix in the draft; the message is sent as `/<id> <your text>`
     for (const sk of SKILLS) all.push({ key: sk.id, labelKey: '', label: sk.label[lang as 'zh' | 'en'] ?? sk.label.en, run: () => set({ text: `/${sk.id} ` }) })
-    if (cli) {
+    {
       for (const m of engine.models) all.push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', run: () => onPrefs({ model: m.id }) })
       if (engine.efforts) for (const x of EFFORTS) all.push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', run: () => onPrefs({ effort: x }) })
-      for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
+      if (cli) for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
     }
     return all.filter((c) => c.key.startsWith(q))
   }, [text, cli, engine, prefs.plan, prefs.permission, lang]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -144,12 +144,14 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
         <div className="chat-box-row cx-box-row">
           <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
           <IconButton icon={Paperclip} label={t('cx.att.add')} onClick={() => file.current?.click()} disabled={disabled} />
-          {cli && <>
+          <>
             <select className="cx-select" aria-label={t('cx.pref.model')} value={prefs.model ?? engine.models[0].id} onChange={(e) => onPrefs({ model: e.target.value })}>{engine.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
             {engine.efforts && <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select>}
+          {cli && <>
             <select className="cx-select" aria-label={t('cx.pref.permission')} value={prefs.permission} onChange={(e) => { const v = e.target.value as PermissionMode; if (v === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: v }) }}>{PERMISSIONS.map((x) => <option key={x} value={x}>{t(`cx.perm.${x}`)}</option>)}</select>
             <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
           </>}
+          </>
           <span className="grow" />
           {SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
           {usage && usage.window > 0 && <span className={cx('cx-usage', usage.used / usage.window > 0.8 && 'is-hot')} role="img" aria-label={t('cx.usage', { pct: Math.round((usage.used / usage.window) * 100) })} title={t('cx.usage', { pct: Math.round((usage.used / usage.window) * 100) })}>{Math.round((usage.used / usage.window) * 100)}%</span>}

@@ -21,7 +21,7 @@ import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
 import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx } from '../../ui'
 import { useTodoLaunch } from '../../lib/todoSessions'
-import { ENGINES } from '../../lib/agentAdapter'
+import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, type UserAttachment } from '../../lib/agentEvents'
 import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
@@ -277,7 +277,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
   const todos = tl.todosOf(sid)
   const chief = agent.kind === 'super'
-  const engine = ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
+  const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
   const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
   const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
   const offline = agent.state === 'offline'
