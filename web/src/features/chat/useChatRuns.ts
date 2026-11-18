@@ -1,0 +1,123 @@
+/**
+ * Chat runtime for the page: per-session event logs, live (mock) runs, message queue, drafts, per-session prefs, unread.
+ * Everything persists to localStorage (one key); interrupted turns are sealed on load so nothing is stuck "running".
+ * A real hub client replaces `startMockRun` with an AgentAdapter stream; the shape of the state stays the same.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { Lang } from '../../data/types'
+import { appendEvent, foldEvents, sealInterrupted, type AgentEvent, type ApprovalDecision, type Transcript, type UserAttachment } from '../../lib/agentEvents'
+import { startMockRun, type MockRun } from '../../lib/mockAgentRun'
+import type { Effort, PermissionMode } from '../../lib/agentAdapter'
+
+export interface SessionPrefs { model?: string; effort: Effort; permission: PermissionMode; plan: boolean }
+export interface QueuedMsg { id: string; text: string; attachments?: UserAttachment[] }
+export interface Draft { text: string; attachments: UserAttachment[] }
+interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string, QueuedMsg[]>; drafts: Record<string, Draft>; prefs: Record<string, SessionPrefs>; unread: Record<string, true> }
+
+const KEY = 'anywhereai.chat.v2'
+const MAX_EVENTS = 600
+const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, unread: {} })
+function load(): Persisted {
+  try {
+    const v = JSON.parse(localStorage.getItem(KEY) || '{}') as Partial<Persisted>
+    const events = Object.fromEntries(Object.entries(v.events ?? {}).map(([k, list]) => [k, sealInterrupted(list)]))
+    return { ...empty(), ...v, events }
+  } catch { return empty() }
+}
+export const defaultPrefs = (writes: boolean): SessionPrefs => ({ effort: 'medium', permission: writes ? 'write' : 'read', plan: false })
+
+export interface RunTarget { kind: 'cli' | 'plain'; name: string; plainReply: (prompt: string) => string; writes: boolean }
+
+export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: string) => RunTarget | undefined; busyElsewhere: (sid: string) => boolean; onTouch: (sid: string) => void; baseEvents: (sid: string) => AgentEvent[] }) {
+  const [data, setData] = useState<Persisted>(load)
+  const dataRef = useRef(data); dataRef.current = data
+  const opts = useRef(o); opts.current = o
+  const runs = useRef(new Map<string, MockRun>())
+  const turns = useRef(new Map<string, number>())
+  const [live, setLive] = useState<string[]>([])           // session ids with a running mock run (state, for rendering)
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      try {
+        const events = Object.fromEntries(Object.entries(data.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
+        const drafts = Object.fromEntries(Object.entries(data.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, { text: d.text, attachments: d.attachments.filter((a) => a.kind !== 'image') }]))
+        localStorage.setItem(KEY, JSON.stringify({ ...data, events, drafts }))
+      } catch { /* storage full/unavailable: keep working in memory */ }
+    }, 250)
+    return () => window.clearTimeout(id)
+  }, [data])
+
+  const emit = useCallback((sid: string, ev: AgentEvent) => {
+    setData((d) => {
+      const notable = ev.t === 'turn.end' || ev.t === 'approval.request' || ev.t === 'question.request'
+      return { ...d, events: { ...d.events, [sid]: appendEvent(d.events[sid] ?? [], ev) }, unread: notable && sid !== opts.current.activeId ? { ...d.unread, [sid]: true } : d.unread }
+    })
+  }, [])
+
+  const eventsOf = useCallback((sid: string) => [...opts.current.baseEvents(sid), ...(dataRef.current.events[sid] ?? [])], [])
+
+  const start = useCallback((sid: string, text: string, attachments?: UserAttachment[]) => {
+    const tg = opts.current.target(sid); if (!tg) return
+    const prefs = dataRef.current.prefs[sid] ?? defaultPrefs(tg.writes)
+    const turn = (turns.current.get(sid) ?? foldEvents(eventsOf(sid)).turn) + 1
+    turns.current.set(sid, turn)
+    const now = Date.now()
+    emit(sid, { t: 'user', id: `u_${now}`, text, attachments, at: now })
+    opts.current.onTouch(sid)
+    const run = startMockRun({
+      lang: opts.current.lang, kind: tg.kind, agentName: tg.name, prompt: text, planMode: prefs.plan, turn, permission: prefs.permission, plainReply: tg.plainReply(text),
+      emit: (ev) => emit(sid, ev),
+      onDone: () => {
+        runs.current.delete(sid); setLive((l) => l.filter((x) => x !== sid))
+        const next = dataRef.current.queue[sid]?.[0]
+        if (next) {
+          setData((d) => ({ ...d, queue: { ...d.queue, [sid]: (d.queue[sid] ?? []).slice(1) } }))
+          window.setTimeout(() => { if (!runs.current.has(sid)) start(sid, next.text, next.attachments) }, 450)
+        }
+      },
+    })
+    runs.current.set(sid, run); setLive((l) => (l.includes(sid) ? l : [...l, sid]))
+  }, [emit, eventsOf])
+
+  const send = useCallback((sid: string, text: string, attachments?: UserAttachment[]): 'started' | 'queued' => {
+    if (runs.current.has(sid) || opts.current.busyElsewhere(sid)) {
+      setData((d) => ({ ...d, queue: { ...d.queue, [sid]: [...(d.queue[sid] ?? []), { id: `q_${Date.now()}`, text, attachments }] } }))
+      return 'queued'
+    }
+    start(sid, text, attachments); return 'started'
+  }, [start])
+
+  const stop = useCallback((sid: string) => { runs.current.get(sid)?.stop() }, [])
+  const hasRun = useCallback((sid: string) => runs.current.has(sid), [])
+  const answerApproval = useCallback((sid: string, id: string, d: ApprovalDecision) => runs.current.get(sid)?.answerApproval(id, d), [])
+  const answerQuestion = useCallback((sid: string, id: string, a: Record<string, string>) => runs.current.get(sid)?.answerQuestion(id, a), [])
+
+  const setQueue = useCallback((sid: string, f: (q: QueuedMsg[]) => QueuedMsg[]) => setData((d) => ({ ...d, queue: { ...d.queue, [sid]: f(d.queue[sid] ?? []) } })), [])
+  /** Send a queued message into the running turn. Falls back to leaving it queued when the run can't take guidance. */
+  const steer = useCallback((sid: string, qid: string): boolean => {
+    const q = dataRef.current.queue[sid]?.find((x) => x.id === qid); const r = runs.current.get(sid)
+    if (!q || !r || !r.steer(q.text)) return false
+    setQueue(sid, (l) => l.filter((x) => x.id !== qid)); return true
+  }, [setQueue])
+
+  const setDraft = useCallback((sid: string, dr: Draft) => setData((d) => ({ ...d, drafts: { ...d.drafts, [sid]: dr } })), [])
+  const setPrefs = useCallback((sid: string, writes: boolean, patch: Partial<SessionPrefs>) => setData((d) => ({ ...d, prefs: { ...d.prefs, [sid]: { ...(d.prefs[sid] ?? defaultPrefs(writes)), ...patch } } })), [])
+  const markRead = useCallback((sid: string) => setData((d) => (d.unread[sid] ? { ...d, unread: Object.fromEntries(Object.entries(d.unread).filter(([k]) => k !== sid)) } : d)), [])
+  const markResult = useCallback((sid: string, messageId: string, on: boolean) => emit(sid, { t: 'result', messageId, on, at: Date.now() }), [emit])
+  const compact = useCallback((sid: string) => {
+    emit(sid, { t: 'compaction', status: 'started', at: Date.now() })
+    window.setTimeout(() => { emit(sid, { t: 'compaction', status: 'done', at: Date.now() }); emit(sid, { t: 'usage', used: 9000, at: Date.now() }) }, 900)
+  }, [emit])
+
+  // Stop every run when the page unmounts: a half-run with no UI would otherwise keep emitting.
+  useEffect(() => () => { for (const r of runs.current.values()) r.stop() }, [])
+
+  const transcripts = useMemo(() => {
+    const m = new Map<string, Transcript>()
+    for (const sid of new Set([...Object.keys(data.events)])) m.set(sid, foldEvents([...opts.current.baseEvents(sid), ...data.events[sid]]))
+    return m
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.events, o.lang])
+
+  return { data, live, transcripts, eventsOf, send, stop, hasRun, answerApproval, answerQuestion, setQueue, steer, setDraft, setPrefs, markRead, markResult, compact }
+}

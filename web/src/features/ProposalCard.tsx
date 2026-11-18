@@ -70,7 +70,7 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
 
           {!isQuestion && (
             <div className="pc-actions row gap-2 wrap">
-              <Button variant={emphasis ? 'primary' : 'secondary'} size="sm" onClick={() => (isConflict && onOpen ? onOpen() : approve(item.id))} data-primary>
+              <Button variant={emphasis ? 'primary' : 'secondary'} size="sm" onClick={() => ((isConflict || item.external) && onOpen ? onOpen() : approve(item.id))} data-primary>
                 {primary} {focused && <Kbd>A</Kbd>}
               </Button>
               {!isConflict && <Button variant="ghost" size="sm" icon={Pencil} onClick={onOpen}>{t('inbox.editThenApprove')}</Button>}

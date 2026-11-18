@@ -1,0 +1,636 @@
+/**
+ * Widget components for the home workbench.
+ * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
+ */
+import { useCallback, useMemo, useRef, useState, useEffect, type KeyboardEvent } from 'react'
+import {
+  ArrowRight, ChevronLeft, ChevronRight as ChevronRightIc, Circle, Play,
+  Sparkles, Square, StopCircle, FileText, CalendarDays, Inbox, LayoutGrid,
+  TrendingUp, Bookmark, Loader2, type LucideIcon,
+} from 'lucide-react'
+import type { PageProps } from '../App'
+import type { WidgetId } from '../lib/workbench'
+import { useStore } from '../lib/store'
+import { useLang, useT } from '../lib/i18n'
+import { TodoSessionChip, TodoLaunchPopover } from '../features/todo-launch'
+import { BODIES } from '../pages/docs/data'
+import { documentArea, documentFiles } from '../features/DocumentHub'
+import { relTime, clock, dayLabel } from '../lib/format'
+import { ymd, NOW } from '../data/mock'
+import type { CalEvent, TodoItem, Task } from '../data/types'
+import { Button, Check_, Dot, EmptyState, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+
+// ---- shared helpers --------------------------------------------------------
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+function WidgetShell({
+  id, title, action, children, className,
+}: {
+  id?: WidgetId
+  title: string
+  action?: React.ReactNode
+  children: React.ReactNode
+  className?: string
+}) {
+  return (
+    <section className={cx('wb-widget', className)} aria-labelledby={id ? `wh-${id}` : undefined} data-widget={id}>
+      <SectionHeader title={title} action={action} />
+      {children}
+    </section>
+  )
+}
+
+// ---- WidgetSchedule --------------------------------------------------------
+
+export function WidgetSchedule({ go }: { go: PageProps['go'] }) {
+  const { events } = useStore()
+  const t = useT(); const lang = useLang()
+  const today = ymd(0)
+  const nowIso = `${today}T${pad2(NOW.getHours())}:${pad2(NOW.getMinutes())}:00`
+
+  const todayEvs = useMemo(
+    () =>
+      events
+        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) === today)
+        .sort((a, b) => (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start)))
+        .slice(0, 5),
+    [events, today],
+  )
+
+  const allDay = todayEvs.filter((e) => e.allDay)
+  const timed  = todayEvs.filter((e) => !e.allDay)
+
+  if (!todayEvs.length) return (
+    <WidgetShell id="schedule" title={t('home.widget.schedule')}>
+      <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="schedule"
+      title={t('home.widget.schedule')}
+      action={<button className="wb-link" onClick={() => go('calendar')} aria-label={t('home.widget.schedule')}><ChevronRightIc size={16} aria-hidden /></button>}
+    >
+      {allDay.length > 0 && (
+        <div className="wb-sch-allday">
+          {allDay.map((e) => <span key={e.id} className="wb-sch-allday-ev">{e.title}</span>)}
+        </div>
+      )}
+      <ol className="wb-sch-list" aria-label={t('today.tl.label')}>
+        {timed.map((e) => {
+          const ongoing = e.start <= nowIso && e.end > nowIso
+          return (
+            <li key={e.id}>
+              <button className="wb-sch-row" onClick={() => go('calendar', e.id)}>
+                <span className="wb-sch-time">{clock(e.start)}</span>
+                <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
+                <span className="wb-sch-title">
+                  {e.title}
+                  {ongoing && <span className="wb-badge-on">{t('today.tl.ongoing')}</span>}
+                  {e.status === 'pending' && <span className="wb-badge-warn">{t('today.tl.pending')}</span>}
+                  {e.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+                </span>
+              </button>
+            </li>
+          )
+        })}
+      </ol>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetTodos -----------------------------------------------------------
+
+export function WidgetTodos({ go }: { go: PageProps['go'] }) {
+  const { todos, toggleTodo } = useStore()
+  const t = useT()
+  const today = ymd(0)
+  // single call site for the ▶ Start affordance: chip -> controlled launch dialog
+  const [launching, setLaunching] = useState<TodoItem | null>(null)
+
+  const visible = useMemo(() => {
+    const prio = { high: 0, medium: 1, low: 2 } as const
+    return todos
+      .filter((x) => !x.done && x.due && x.due <= today)
+      .sort((a, b) => prio[a.priority ?? 'low'] - prio[b.priority ?? 'low'])
+      .slice(0, 7)
+  }, [todos, today])
+
+  if (!visible.length) return (
+    <WidgetShell id="todos" title={t('home.widget.todos')}>
+      <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="todos"
+      title={t('home.widget.todos')}
+      action={<button className="wb-link" onClick={() => go('inbox')} aria-label={t('home.widget.todos')}><ChevronRightIc size={16} aria-hidden /></button>}
+    >
+      <ul className="wb-todo-list">
+        {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
+      </ul>
+      {launching && (
+        <TodoLaunchPopover todo={launching} open onClose={() => setLaunching(null)} onLaunched={(r) => go('chat', r.sessionId)} />
+      )}
+    </WidgetShell>
+  )
+}
+
+function TodoRow({ todo, toggle, onStart, onOpenSession, t, today }: {
+  todo: TodoItem
+  toggle: () => void
+  onStart: () => void
+  onOpenSession: (id: string) => void
+  t: ReturnType<typeof useT>
+  today: string
+}) {
+  const overdue = !!todo.due && todo.due < today
+  return (
+    <li className="wb-todo-row">
+      <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
+      <span className="wb-todo-text">
+        {todo.text}
+        {overdue && <span className="wb-badge-warn">{t('today.tl.overdue')}</span>}
+        {todo.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+      </span>
+      <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
+    </li>
+  )
+}
+
+// ---- WidgetInbox -----------------------------------------------------------
+
+export function WidgetInbox({ go }: { go: PageProps['go'] }) {
+  const { inbox } = useStore()
+  const t = useT()
+  const blocking = inbox.filter((i) => i.urgency === 'blocking')
+  const pending  = inbox.filter((i) => i.urgency === 'pending')
+
+  if (!inbox.length) return (
+    <WidgetShell id="inbox" title={t('home.widget.inbox')}>
+      <p className="faint wb-empty">{t('home.inbox.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="inbox"
+      title={t('home.widget.inbox')}
+      action={
+        <Button variant="ghost" size="sm" onClick={() => go('inbox')}>
+          {t('home.inbox.review')} <ChevronRightIc size={14} aria-hidden />
+        </Button>
+      }
+    >
+      <div className="wb-inbox-counts">
+        {blocking.length > 0 && (
+          <Pill tone="warn">{t('home.inbox.blocking', { n: blocking.length })}</Pill>
+        )}
+        {pending.length > 0 && (
+          <Pill>{t('home.inbox.pending', { n: pending.length })}</Pill>
+        )}
+      </div>
+      {blocking.slice(0, 2).map((item) => (
+        <button key={item.id} className="wb-inbox-row" onClick={() => go('inbox', item.id)}>
+          <span className="wb-inbox-title">{item.title}</span>
+          <span className="wb-inbox-why">{item.why}</span>
+        </button>
+      ))}
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetAgents ----------------------------------------------------------
+
+export function WidgetAgents({ go }: { go: PageProps['go'] }) {
+  const { agents, stopAgent } = useStore()
+  const t = useT()
+  const active = agents.filter((a) => a.state === 'working' || a.state === 'waiting_user').slice(0, 3)
+
+  if (!active.length) return (
+    <WidgetShell id="agents" title={t('home.widget.agents')}>
+      <p className="faint wb-empty">{t('home.agents.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="agents"
+      title={t('home.widget.agents')}
+      action={
+        <button className="wb-link" onClick={() => go('console')} aria-label={t('home.agents.console')}>
+          {t('home.agents.console')} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      }
+    >
+      <ul className="wb-agent-list">
+        {active.map((agent) => (
+          <li key={agent.id} className="wb-agent-row">
+            <StatusLabel state={agent.state} kind="agent" />
+            <span className="wb-agent-name">{agent.name}</span>
+            {agent.doing && <span className="wb-agent-doing faint">{agent.doing}</span>}
+            <IconButton
+              icon={StopCircle}
+              label={t('home.agents.stop')}
+              size={15}
+              onClick={() => stopAgent(agent.id)}
+            />
+          </li>
+        ))}
+      </ul>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetProjects --------------------------------------------------------
+
+export function WidgetProjects({ go }: { go: PageProps['go'] }) {
+  const { docs, documentBodies, lang } = useStore()
+  const t = useT()
+
+  const files = useMemo(() => documentFiles(docs), [docs])
+  const projects = useMemo(
+    () => files.filter((n) => n.type === 'project' || n.type.startsWith('project')).slice(0, 4),
+    [files],
+  )
+
+  const nextAction = useCallback(
+    (path: string): string => {
+      const body = documentBodies[path] ?? BODIES[lang]?.[path] ?? ''
+      const m = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
+      return ((m?.[1] ?? m?.[2]) || '').replace(/^[-*]\s*/, '').trim()
+    },
+    [documentBodies, lang],
+  )
+
+  if (!projects.length) return (
+    <WidgetShell id="projects" title={t('home.widget.projects')}>
+      <p className="faint wb-empty">{t('home.projects.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="projects"
+      title={t('home.widget.projects')}
+      action={
+        <button className="wb-link" onClick={() => go('docs', '@projects')} aria-label={t('docs.hub.projects')}>
+          <ChevronRightIc size={16} aria-hidden />
+        </button>
+      }
+    >
+      <ul className="wb-proj-list">
+        {projects.map((node) => {
+          const next = nextAction(node.path)
+          return (
+            <li key={node.path}>
+              <button className="wb-proj-row" onClick={() => go('docs', node.path)}>
+                <span className="wb-proj-title">{node.title}</span>
+                {next && <span className="wb-proj-next"><span className="faint">{t('home.projects.next')}:</span> {next}</span>}
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetRecentDocs ------------------------------------------------------
+
+export function WidgetRecentDocs({ go }: { go: PageProps['go'] }) {
+  const { docs } = useStore()
+  const t = useT(); const lang = useLang()
+
+  const files = useMemo(() => documentFiles(docs), [docs])
+  const recent = useMemo(
+    () =>
+      [...files]
+        .filter((n) => n.updatedAt)
+        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+        .slice(0, 4),
+    [files],
+  )
+
+  if (!recent.length) return (
+    <WidgetShell id="recent_docs" title={t('home.widget.recent_docs')}>
+      <p className="faint wb-empty">{t('home.docs.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="recent_docs"
+      title={t('home.widget.recent_docs')}
+      action={
+        <button className="wb-link" onClick={() => go('docs')} aria-label={t('docs.hub.browse')}>
+          <ChevronRightIc size={16} aria-hidden />
+        </button>
+      }
+    >
+      <ul className="wb-doc-list">
+        {recent.map((node) => (
+          <li key={node.path}>
+            <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
+              <FileText size={15} className="wb-doc-ic" aria-hidden />
+              <span className="wb-doc-title">{node.title}</span>
+              {node.by === 'agent' && <Sparkles size={11} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+              {node.updatedAt && (
+                <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>
+              )}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetCapture ---------------------------------------------------------
+
+export function WidgetCapture() {
+  const { addCapture, settled } = useStore()
+  const t = useT()
+  const [text, setText] = useState('')
+  const ref = useRef<HTMLTextAreaElement>(null)
+
+  const submit = () => {
+    const v = text.trim()
+    if (!v) return
+    addCapture(v)
+    setText('')
+    ref.current?.focus()
+  }
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
+  }
+
+  const recent = useMemo(
+    () =>
+      settled
+        .filter((s) => s.kind === 'capture')
+        .slice(0, 2),
+    [settled],
+  )
+
+  return (
+    <WidgetShell id="capture" title={t('home.widget.capture')}>
+      <div className="wb-capture-box">
+        <textarea
+          ref={ref}
+          className="wb-capture-input"
+          rows={1}
+          placeholder={t('home.capture.ph')}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={onKey}
+          aria-label={t('home.widget.capture')}
+        />
+        <Button variant="primary" size="sm" onClick={submit} disabled={!text.trim()}>
+          {t('home.capture.send')}
+        </Button>
+      </div>
+      {recent.length > 0 && (
+        <ul className="wb-capture-recent">
+          {recent.map((s) => (
+            <li key={s.id} className="faint wb-capture-recent-row">{s.text}</li>
+          ))}
+        </ul>
+      )}
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetCalendar (mini month grid) -------------------------------------
+
+export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
+  const { events } = useStore()
+  const t = useT(); const lang = useLang()
+  const [offset, setOffset] = useState(0) // months from now
+
+  const { year, month, days, eventDays, monthLabel } = useMemo(() => {
+    const d = new Date(NOW)
+    d.setDate(1)
+    d.setMonth(d.getMonth() + offset)
+    const year = d.getFullYear()
+    const month = d.getMonth()
+    const firstDay = new Date(year, month, 1).getDay() // 0=Sun
+    const daysInMonth = new Date(year, month + 1, 0).getDate()
+
+    const monthLabel = d.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { year: 'numeric', month: 'long' })
+
+    // days array: nulls for leading empty cells
+    const days: (number | null)[] = [
+      ...Array(firstDay).fill(null),
+      ...Array.from({ length: daysInMonth }, (_, i) => i + 1),
+    ]
+
+    // which days have events
+    const eventDays = new Set(
+      events
+        .filter((e) => e.status !== 'cancelled')
+        .filter((e) => {
+          const s = e.start.slice(0, 7)
+          return s === `${year}-${String(month + 1).padStart(2, '0')}`
+        })
+        .map((e) => parseInt(e.start.slice(8, 10), 10)),
+    )
+
+    return { year, month, days, eventDays, monthLabel }
+  }, [offset, events, lang])
+
+  const todayD = NOW.getFullYear() === year && NOW.getMonth() === month ? NOW.getDate() : -1
+
+  const weekDays = lang === 'zh'
+    ? ['日', '一', '二', '三', '四', '五', '六']
+    : ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
+
+  return (
+    <WidgetShell
+      id="calendar"
+      title={t('home.widget.calendar')}
+      action={
+        <div className="row gap-1">
+          <IconButton icon={ChevronLeft} label="Previous month" size={15} onClick={() => setOffset((o) => o - 1)} />
+          <IconButton icon={ChevronRightIc} label="Next month" size={15} onClick={() => setOffset((o) => o + 1)} />
+        </div>
+      }
+    >
+      <p className="wb-cal-label">{monthLabel}</p>
+      <div className="wb-cal-grid" role="grid" aria-label={monthLabel}>
+        {weekDays.map((d) => (
+          <span key={d} className="wb-cal-wday" role="columnheader" aria-label={d}>{d}</span>
+        ))}
+        {days.map((d, i) => d === null
+          ? <span key={`e${i}`} role="gridcell" aria-hidden />
+          : (
+            <button
+              key={d}
+              role="gridcell"
+              className={cx('wb-cal-day', d === todayD && 'wb-cal-today', eventDays.has(d) && 'wb-cal-has-ev')}
+              onClick={() => {
+                const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+                go('calendar', iso)
+              }}
+              aria-label={`${d}${eventDays.has(d) ? ', has events' : ''}`}
+              aria-current={d === todayD ? 'date' : undefined}
+            >
+              {d}
+              {eventDays.has(d) && <span className="wb-cal-dot" aria-hidden />}
+            </button>
+          ),
+        )}
+      </div>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetWeekStats -------------------------------------------------------
+
+export function WidgetWeekStats({ go }: { go: PageProps['go'] }) {
+  const { events, todos } = useStore()
+  const t = useT()
+
+  const { weekStart, weekEnd } = useMemo(() => {
+    const d = new Date(NOW)
+    const dow = d.getDay()
+    const ws = new Date(d); ws.setDate(d.getDate() - dow); ws.setHours(0, 0, 0, 0)
+    const we = new Date(ws); we.setDate(ws.getDate() + 6); we.setHours(23, 59, 59, 999)
+    return { weekStart: ws.toISOString().slice(0, 10), weekEnd: we.toISOString().slice(0, 10) }
+  }, [])
+
+  const weekEvs = events.filter(
+    (e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= weekStart && e.start.slice(0, 10) <= weekEnd,
+  )
+  const weekTodos = todos.filter((x) => x.due && x.due >= weekStart && x.due <= weekEnd)
+  const done = weekTodos.filter((x) => x.done).length
+  const total = weekTodos.length
+
+  // progress: days elapsed / 7
+  const dayOfWeek = NOW.getDay()
+  const weekProgress = (dayOfWeek + 1) / 7
+
+  return (
+    <WidgetShell
+      id="week_stats"
+      title={t('home.widget.week_stats')}
+      action={
+        <button className="wb-link" onClick={() => go('calendar')} aria-label={t('home.widget.week_stats')}>
+          <ChevronRightIc size={16} aria-hidden />
+        </button>
+      }
+    >
+      <div className="wb-week-bar" aria-label={t('home.week.label')}>
+        <Progress value={weekProgress} />
+      </div>
+      <div className="wb-week-stats">
+        <span className="wb-week-stat"><CalendarDays size={13} aria-hidden /> {t('home.week.events', { n: weekEvs.length })}</span>
+        <span className="wb-week-stat"><Square size={13} aria-hidden /> {t('home.week.todos', { n: total })}</span>
+        {total > 0 && <span className="wb-week-stat wb-week-done"><Circle size={13} aria-hidden /> {t('home.week.done', { n: done })}</span>}
+      </div>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetPinned ----------------------------------------------------------
+
+export function WidgetPinned({ go }: { go: PageProps['go'] }) {
+  const { docs } = useStore()
+  const t = useT(); const lang = useLang()
+
+  const files = useMemo(() => documentFiles(docs), [docs])
+  const pinned = useMemo(
+    () =>
+      files
+        .filter((n) => n.type === 'project')
+        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+        .slice(0, 4),
+    [files],
+  )
+
+  if (!pinned.length) return (
+    <WidgetShell id="pinned" title={t('home.widget.pinned')}>
+      <p className="faint wb-empty">{t('home.pinned.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell id="pinned" title={t('home.widget.pinned')}>
+      <ul className="wb-doc-list">
+        {pinned.map((node) => (
+          <li key={node.path}>
+            <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
+              <Bookmark size={14} className="wb-doc-ic" aria-hidden />
+              <span className="wb-doc-title">{node.title}</span>
+              {node.updatedAt && <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </WidgetShell>
+  )
+}
+
+// ---- WidgetRunning ---------------------------------------------------------
+
+export function WidgetRunning({ go }: { go: PageProps['go'] }) {
+  const { tasks } = useStore()
+  const t = useT()
+
+  const running = tasks.filter((tk) => tk.state === 'running' || tk.state === 'waiting_user').slice(0, 4)
+
+  if (!running.length) return (
+    <WidgetShell id="running" title={t('home.widget.running')}>
+      <p className="faint wb-empty">{t('home.running.empty')}</p>
+    </WidgetShell>
+  )
+
+  return (
+    <WidgetShell
+      id="running"
+      title={t('home.widget.running')}
+      action={
+        <button className="wb-link" onClick={() => go('console')} aria-label={t('home.agents.console')}>
+          <ChevronRightIc size={16} aria-hidden />
+        </button>
+      }
+    >
+      <ul className="wb-run-list">
+        {running.map((tk) => (
+          <li key={tk.id} className="wb-run-row">
+            <span className="wb-run-title">{tk.title}</span>
+            {tk.state === 'running'
+              ? <Loader2 size={13} className="wb-spin" aria-hidden />
+              : <span className="wb-badge-warn" style={{ fontSize: 'var(--fs-xs)' }}>{t('today.tl.pending')}</span>}
+            {tk.progress !== undefined && (
+              <div className="wb-run-bar"><Progress value={tk.progress} /></div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </WidgetShell>
+  )
+}
+
+// ---- Widget renderer map (used by home page) --------------------------------
+
+export type WidgetComponent = (props: { go: PageProps['go']; settings?: Record<string, unknown> }) => React.JSX.Element | null
+
+export const WIDGET_COMPONENTS: Record<WidgetId, WidgetComponent> = {
+  schedule:    WidgetSchedule,
+  todos:       WidgetTodos,
+  inbox:       WidgetInbox,
+  agents:      WidgetAgents,
+  projects:    WidgetProjects,
+  recent_docs: WidgetRecentDocs,
+  capture:     WidgetCapture,
+  calendar:    WidgetCalendar,
+  week_stats:  WidgetWeekStats,
+  pinned:      WidgetPinned,
+  running:     WidgetRunning,
+}

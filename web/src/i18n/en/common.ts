@@ -13,7 +13,7 @@ export default {
   "common.all": "All",
   "common.none": "None",
   "common.loading": "Loading…",
-  "nav.today": "Today",
+  "nav.today": "Home",
   "nav.inbox": "Inbox",
   "nav.chat": "Chat",
   "nav.calendar": "Calendar",
@@ -57,6 +57,8 @@ export default {
   "toast.stopped": "Stopped",
   "toast.stoppedAll": "All agents stopped",
   "toast.captured": "Saved to your inbox tasks",
+  "shell.back": "Back",
+  "shell.forward": "Forward",
   "shell.reminderSoon": "Starts in 15 minutes",
   "shell.reminderDue": "Due today",
 } as Record<string, string>

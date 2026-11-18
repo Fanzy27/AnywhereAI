@@ -13,7 +13,7 @@ export default {
   "common.all": "全部",
   "common.none": "无",
   "common.loading": "加载中…",
-  "nav.today": "今天",
+  "nav.today": "首页",
   "nav.inbox": "收件箱",
   "nav.chat": "对话",
   "nav.calendar": "日历",
@@ -57,6 +57,8 @@ export default {
   "toast.stopped": "已停止",
   "toast.stoppedAll": "已停止所有 Agent",
   "toast.captured": "已记下，放进收件箱待办",
+  "shell.back": "后退",
+  "shell.forward": "前进",
   "shell.reminderSoon": "15 分钟后开始",
   "shell.reminderDue": "今天到期"
 } as Record<string, string>

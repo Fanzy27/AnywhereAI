@@ -1,6 +1,6 @@
-.app { display: grid; grid-template-columns: var(--sidebar-w) 1fr; height: 100dvh; background: var(--bg); }
+.app { display: grid; grid-template-columns: var(--sidebar-w) 1fr; grid-template-rows: var(--strip-h) 1fr; height: 100dvh; background: var(--bg); }
 .app-compact { grid-template-columns: var(--sidebar-w-compact) 1fr; }
-.app-phone { display: flex; flex-direction: column; grid-template-columns: none; }
+.app-phone { display: flex; flex-direction: column; grid-template-columns: none; grid-template-rows: none; }
 
 /* sidebar */
 .sidebar { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4) var(--s3); border-right: 1px solid var(--line); background: var(--bg); overflow: auto; }
@@ -22,10 +22,10 @@
 
 /* content */
 .content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.topbar { display: flex; align-items: center; gap: var(--s3); height: var(--topbar-h); padding: 0 var(--s6); border-bottom: 1px solid var(--line); background: var(--surface); flex: none; }
-.topbar h2 { font-size: var(--fs-lg); }
 .body { display: flex; flex: 1; min-height: 0; }
-.main { flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: smooth; }
+/* The main area is a stack of page slots (keep-alive). It never scrolls itself: each slot is its own scroller, which is
+   what keeps a hidden page's scroll position alive. */
+.main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
 .page { max-width: 1040px; margin: 0 auto; padding: var(--s6); display: flex; flex-direction: column; gap: var(--s6); }
 .page-narrow { max-width: 760px; }
 .page-full { max-width: none; height: 100%; padding: 0; gap: 0; }
@@ -36,8 +36,6 @@
 @media (max-width: 719px) { .status-strip { padding: 0 var(--s2); gap: var(--s2); } .status-strip .faint { display: none; } }
 
 /* phone */
-.topbar-phone { display: flex; align-items: center; gap: var(--s2); padding: calc(var(--safe-top) + var(--s2)) var(--s3) var(--s2) var(--s4); min-height: calc(var(--topbar-h) + var(--safe-top)); background: var(--bg); border-bottom: 1px solid var(--line); flex: none; }
-.topbar-phone h2 { font-size: var(--fs-lg); }
 .tabbar { display: grid; grid-template-columns: repeat(5, 1fr); align-items: center; height: calc(var(--tabbar-h) + var(--safe-bottom)); padding-bottom: var(--safe-bottom); background: var(--surface); border-top: 1px solid var(--line); flex: none; }
 .tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: var(--tabbar-h); font-size: 11px; font-weight: 560; color: var(--text-3); }
 .tab.active { color: var(--accent); }
@@ -69,3 +67,63 @@
 
 /* De-noise: content sits on the surface colour; the sidebar is the only grey area. Sections are separated by space and hairlines, not boxes. */
 .main { background: var(--surface); }
+
+/* One stable activity rail on every desktop/tablet page, like the AgentStore shell. */
+.app-compact .side-item { position: relative; flex-direction: column; gap: var(--s1); min-height: calc(var(--tap) + var(--s2)); }
+.side-label { font-size: var(--fs-xs); line-height: 1.3; }
+.side-badge { position: absolute; top: var(--s1); right: var(--s1); }
+.app-compact .sidebar { gap: var(--s2); }
+.shell-more { display: flex; flex-direction: column; gap: var(--s2); }
+.shell-more .btn { justify-content: flex-start; min-height: var(--tap); }
+.app-phone .main { min-height: 0; }
+
+/* ---------------- window top strip (frameless chrome) ----------------
+ * One continuous strip across the whole window: drag region, history, page title, capture/search. It replaces the old
+ * "AnywhereAI" text row and the per-layout top bars. Insets come from lib/native.ts (preload reports where the OS draws
+ * its own buttons): --strip-inset-left clears the macOS traffic lights, --strip-inset-right the Windows/Linux caption
+ * buttons. In a browser/PWA both are 0. `env(titlebar-area-*)` is honoured for Window Controls Overlay installs.
+ * Layout: grid over the same columns as .app, so the strip spans sidebar + content in one piece.
+ */
+.app > .topstrip { grid-column: 1 / -1; grid-row: 1; }
+.app-phone > .topstrip { flex: none; }
+.topstrip {
+  --tb-l: max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px));
+  --tb-r: var(--strip-inset-right, 0px);
+  display: flex; align-items: center; gap: var(--s2);
+  height: var(--strip-h, 44px); min-height: var(--strip-h, 44px);
+  padding: 0 var(--s3) 0 calc(var(--tb-l) + var(--s2));
+  padding-right: calc(var(--tb-r) + var(--s3));
+  background: var(--bg); border-bottom: 1px solid var(--line);
+  -webkit-app-region: drag; app-region: drag;
+  user-select: none; -webkit-user-select: none;
+}
+/* Anything clickable has to opt out of the drag region or it cannot be clicked at all. */
+.topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
+.topstrip .strip-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+.topstrip .strip-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: var(--r-control); color: var(--text-2); transition: background var(--t-micro), color var(--t-micro); }
+.topstrip .strip-btn:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.topstrip .strip-btn:active:not(:disabled) { transform: scale(.94); }
+.topstrip .strip-btn:disabled { opacity: .35; }
+.topstrip .strip-title { font-size: var(--fs-md); font-weight: 620; letter-spacing: -.005em; color: var(--text); min-width: 0; }
+.topstrip .strip-actions { display: flex; align-items: center; gap: var(--s1); flex: none; }
+/* Full screen: the OS hides its buttons, so the strip may use the whole width. (native.ts also zeroes the values.) */
+.topstrip.is-fullscreen { --tb-l: 0px; --tb-r: 0px; }
+:root[data-fullscreen="on"] .topstrip { --tb-l: 0px; --tb-r: 0px; }
+/* Phone: the strip is the only top bar left, so it carries the status-bar safe area and the title. */
+.app-phone > .topstrip { height: calc(var(--strip-h, 44px) + var(--safe-top)); min-height: calc(var(--strip-h, 44px) + var(--safe-top)); padding-top: var(--safe-top); padding-left: var(--s3); padding-right: var(--s2); }
+.app-phone > .topstrip .strip-title { font-size: var(--fs-lg); }
+
+/* ---------------- keep-alive page slots ----------------
+ * Each visited page is one .page-slot. Only the active one is visible; the rest stay in the DOM so their state and
+ * scroll survive. `display: none` would reset scroll, so hiding is done with visibility + content-visibility, which
+ * lets the browser skip painting and layout work for hidden pages entirely.
+ */
+.page-slot { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.page-slot[data-active="off"] { visibility: hidden; content-visibility: hidden; contain-intrinsic-size: auto 100%; pointer-events: none; position: absolute; inset: 0; flex: none; }
+@media (prefers-reduced-motion: no-preference) {
+  /* <=120ms: enough to signal "this is a new page", short enough to read as instant. */
+  .page-slot[data-active="on"] { animation: page-in 110ms var(--ease) both; }
+  @keyframes page-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+}
+/* Cold visit (chunk still downloading): a calm placeholder, not a skeleton theatre — the chrome is already painted. */
+.page-cold { min-height: 100%; }

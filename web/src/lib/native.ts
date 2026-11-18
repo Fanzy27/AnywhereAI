@@ -1,13 +1,29 @@
 // One bridge for the three runtimes: Electron desktop shell, Capacitor mobile shell, plain browser/PWA.
 // Pages never check the platform themselves; they call these functions and get the best available behaviour.
 // Contract with the shells:
-//   Electron preload exposes   window.aaNative = { platform, version, notify, setBadge, onCapture, onNavigate, openExternal }
+//   Electron preload exposes   window.aaNative = { platform, version, titleBar, isFullscreen, onFullscreen,
+//                                toggleMaximize, setTitleBarOverlay, notify, setBadge, onCapture, onNavigate, openExternal }
 //   Capacitor injects          window.Capacitor + plugins (LocalNotifications, Badge via app plugin) — loaded lazily by name.
 
 type Kind = 'electron' | 'capacitor' | 'web'
+export interface TitleBarInfo {
+  /** 'hiddenInset' = macOS traffic lights drawn inside the content; 'overlay' = Windows/Linux caption buttons on top. */
+  style: 'hiddenInset' | 'overlay'
+  /** px the UI must leave empty on the left (traffic lights). 0 in full screen. */
+  insetLeft: number
+  /** px the UI must leave empty on the right (Windows/Linux caption buttons). 0 in full screen. */
+  insetRight: number
+  /** height of the OS window-control area — the web top strip should be at least this tall. */
+  height: number
+}
 interface ElectronBridge {
   platform: 'darwin' | 'win32' | 'linux'
   version: string
+  titleBar?: TitleBarInfo
+  isFullscreen?: () => boolean
+  onFullscreen?: (cb: (on: boolean) => void) => () => void
+  toggleMaximize?: () => void
+  setTitleBarOverlay?: (opts: { color: string; symbolColor: string; height?: number }) => void
   notify(title: string, body: string): Promise<boolean>
   setBadge(n: number): void
   onCapture(cb: () => void): () => void
@@ -88,6 +104,65 @@ export function openExternal(url: string) { if (window.aaNative) window.aaNative
 /** Mobile: status-bar text colour follows the theme (dark UI → light icons). */
 export function setStatusBarDark(dark: boolean) {
   try { void cap('StatusBar')?.setStyle({ style: dark ? 'DARK' : 'LIGHT' }) } catch { /* best effort */ }
+}
+
+/* ---------------- window chrome (desktop title bar) ----------------
+ * The desktop shell hides the OS title bar; the web UI draws one continuous strip at the top that is the drag region.
+ * The shell reports where the OS still paints its own buttons (macOS traffic lights on the left, Windows/Linux caption
+ * buttons on the right) so CSS can pad around them instead of overlapping. In a browser/PWA there is nothing to pad.
+ * Pure web/PWA keeps working: `env(titlebar-area-*)` (Window Controls Overlay) is honoured in CSS on top of this.
+ */
+const ZERO_CHROME: TitleBarInfo = { style: 'overlay', insetLeft: 0, insetRight: 0, height: 44 }
+
+export function windowChrome(): TitleBarInfo {
+  const tb = window.aaNative?.titleBar
+  if (!tb) return ZERO_CHROME
+  const fullscreen = isFullscreen()
+  // Full screen: the OS hides its buttons, so the insets collapse and the strip may use the whole width.
+  return fullscreen ? { ...tb, insetLeft: 0, insetRight: 0 } : tb
+}
+export const isFullscreen = (): boolean => { try { return window.aaNative?.isFullscreen?.() === true } catch { return false } }
+export const onFullscreenChange = (cb: (on: boolean) => void) => window.aaNative?.onFullscreen?.(cb) ?? (() => {})
+/** Double-clicking the drag strip maximises the window. macOS does this natively; Windows/Linux need the IPC hop. */
+export const toggleMaximize = () => { try { window.aaNative?.toggleMaximize?.() } catch { /* browser */ } }
+/** Windows/Linux paint the caption buttons themselves — tell them the colours of the current theme. */
+export function syncTitleBarOverlay(theme: 'light' | 'dark') {
+  const b = window.aaNative
+  if (!b?.setTitleBarOverlay || !b.titleBar || b.titleBar.style === 'hiddenInset') return
+  const css = getComputedStyle(document.documentElement)
+  const read = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback
+  b.setTitleBarOverlay({
+    color: read('--bg', theme === 'dark' ? '#121315' : '#f6f5f3'),
+    symbolColor: read('--text', theme === 'dark' ? '#ecedee' : '#1f2328'),
+    height: b.titleBar.height,
+  })
+}
+
+/**
+ * Apply the chrome to the document once (idempotent): sets `data-chrome` on <html>, publishes the insets as
+ * custom properties, keeps them in sync with full screen and with the light/dark theme. Returns a teardown.
+ * Call it before render (main.tsx) so the first paint already has the right padding — no shift under the mouse.
+ */
+export function installChrome(): () => void {
+  const root = document.documentElement
+  const apply = () => {
+    const c = windowChrome()
+    root.dataset.chrome = window.aaNative ? c.style : 'web'
+    root.style.setProperty('--strip-inset-left', `${c.insetLeft}px`)
+    root.style.setProperty('--strip-inset-right', `${c.insetRight}px`)
+    root.style.setProperty('--strip-h', `${c.height}px`)
+    root.dataset.fullscreen = isFullscreen() ? 'on' : 'off'
+  }
+  apply()
+  const offFs = onFullscreenChange(() => apply())
+  // Theme switches (data-theme on <html>) and system dark mode both change the caption-button colours.
+  const mo = new MutationObserver(() => {
+    const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+    syncTitleBarOverlay(dark ? 'dark' : 'light')
+  })
+  mo.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+  syncTitleBarOverlay(root.dataset.theme === 'dark' ? 'dark' : 'light')
+  return () => { offFs(); mo.disconnect() }
 }
 
 /**

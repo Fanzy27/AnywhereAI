@@ -110,12 +110,20 @@ export function buildMock(lang: Lang) {
   ]
 
   const todos: TodoItem[] = [
-    { id: 't1', text: L('补交叉实验（小规模）', 'Run cross experiment (small)'), due: ymd(0), priority: 'high', project: L('论文项目A', 'Paper-A'), done: false, by: 'human' },
-    { id: 't2', text: L('回复审稿人 2 的两个问题', 'Answer reviewer 2’s two questions'), due: ymd(1), priority: 'high', project: L('论文项目A', 'Paper-A'), done: false, by: 'human' },
-    { id: 't3', text: L('整理评测环境路径', 'Write down eval environment paths'), due: ymd(0), priority: 'medium', project: L('评测基础设施', 'Eval infra'), done: false, by: 'agent' },
+    { id: 't1', text: L('补交叉实验（小规模）', 'Run cross experiment (small)'), due: ymd(0), priority: 'high', project: L('论文项目A', 'Paper-A'), done: false, by: 'human',
+      state: 'waiting_user', sessionIds: ['se_cc1'], activeSessionId: 'se_cc1', taskId: 'tk_2',
+      notes: L('审稿人 2 要求；先跑每组 200 条的小规模版本。', 'Requested by reviewer 2; start with the 200-per-group small version.'),
+      acceptance: [L('脚本可运行', 'Script runs'), L('小规模结果表', 'Small result table'), L('日志一条', 'One log entry')],
+      source: { source: L('审稿意见 · 审稿人 2', 'Review · Reviewer 2'), at: ago(2000), quote: L('请补充交叉实验', 'Please add the cross experiment') },
+      launch: { agentId: 'ag_cc', deviceId: 'dv_mac', cwd: '~/code/experiments', writes: true, approval: 'ask', budget: { minutes: 60, tokensK: 300 } } },
+    { id: 't2', text: L('回复审稿人 2 的两个问题', 'Answer reviewer 2’s two questions'), due: ymd(1), priority: 'high', project: L('论文项目A', 'Paper-A'), done: false, by: 'human',
+      state: 'ready', notes: L('两个问题：数据划分是否泄漏；为什么不用 baseline B。', 'Two questions: possible split leakage; why not baseline B.'),
+      acceptance: [L('每个问题一段回复草稿', 'One draft reply per question'), L('引用对应实验', 'Cite the matching experiments')],
+      links: ['projects/paper-a', 'projects/paper-a/decisions'], launch: { agentId: 'ag_research', approval: 'edits' } },
+    { id: 't3', text: L('整理评测环境路径', 'Write down eval environment paths'), due: ymd(0), priority: 'medium', project: L('评测基础设施', 'Eval infra'), done: false, by: 'agent', state: 'ready', launch: { agentId: 'ag_cc', deviceId: 'dv_mac', cwd: '~/code/eval-infra', writes: false, auto: true } },
     { id: 't4', text: L('预约体检', 'Book a health check'), due: ymd(5), priority: 'low', done: false, by: 'human' },
     { id: 't5', text: L('续订域名', 'Renew the domain'), due: ymd(9), priority: 'medium', done: false, by: 'agent' },
-    { id: 't6', text: L('读完两篇待读论文', 'Read two queued papers'), done: true, by: 'human' },
+    { id: 't6', text: L('读完两篇待读论文', 'Read two queued papers'), done: true, state: 'done', by: 'human' },
   ]
 
   const settled: Settled[] = [
@@ -155,7 +163,7 @@ export function buildMock(lang: Lang) {
 
   const sessions: Session[] = [
     { id: 'se_chief', agentId: 'ag_chief', title: L('总管', 'Chief'), state: 'running', startedBy: 'you', writes: false, lastAt: ago(12) },
-    { id: 'se_cc1', agentId: 'ag_cc', title: L('交叉实验（小规模）', 'Cross experiment (small)'), cwd: '~/code/experiments', engineRef: '7f3c2a', state: 'waiting_user', startedBy: 'chief', writes: true, taskId: 'tk_2', lastAt: ago(12) },
+    { id: 'se_cc1', agentId: 'ag_cc', title: L('交叉实验（小规模）', 'Cross experiment (small)'), cwd: '~/code/experiments', engineRef: '7f3c2a', state: 'waiting_user', startedBy: 'chief', writes: true, taskId: 'tk_2', lastAt: ago(12), todoIds: ['t1'] },
     { id: 'se_cc2', agentId: 'ag_cc', title: L('评测脚本加 seed 参数', 'Add a seed flag to eval script'), cwd: '~/code/eval-infra', engineRef: 'a91e04', state: 'idle', startedBy: 'you', writes: true, lastAt: ago(200) },
     { id: 'se_cc3', agentId: 'ag_cc', title: L('读一下 trainer.py 的 loss 实现', 'Explain the loss in trainer.py'), cwd: '~/code/experiments', engineRef: '0bd77e', state: 'idle', startedBy: 'device', writes: false, lastAt: ago(60 * 26) },
     { id: 'se_cc4', agentId: 'ag_cc', title: L('整理依赖版本', 'Pin dependency versions'), cwd: '~/code/experiments', engineRef: '55aa10', state: 'archived', startedBy: 'you', writes: false, lastAt: ago(60 * 24 * 4) },

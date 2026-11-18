@@ -66,7 +66,7 @@ export function Tree({ nodes, current, open, toggle, onOpen, recentAgent }: { no
             </button>
           ) : <span className="docs-tchev docs-tchev-0" aria-hidden />}
           <button className="docs-tlabel" role="treeitem" aria-selected={current === n.path} aria-current={current === n.path ? 'page' : undefined} aria-expanded={kids.length ? expanded : undefined}
-            onClick={() => (isFolder ? toggle(n.path) : onOpen(n.path))} onDoubleClick={() => isFolder && onOpen(n.path)}>
+            onClick={() => onOpen(n.path)}>
             <Ic size={16} strokeWidth={1.75} aria-hidden />
             <span className="clamp-1">{n.title}</span>
             <ZoneMark zone={n.zone} />

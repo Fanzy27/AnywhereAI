@@ -13,7 +13,10 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { clock, dayLabel } from '../../lib/format'
+import { useActivePage } from '../../lib/active'
 import type { CalEvent, InboxItem } from '../../data/types'
+import { localIso } from '../../data/mock'
+import { suggestSlot, toItem } from '../calendar/cal-utils'
 import { ProposalCard } from '../../features/ProposalCard'
 import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
 
@@ -31,6 +34,7 @@ function useFakeLoad(ms = 300) {
 }
 
 export default function Page({ param, go }: PageProps) {
+  const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { inbox, handledIds, inboxTotal, approve, reject } = useStore()
   const t = useT()
   const bp = useBreakpoint()
@@ -75,7 +79,7 @@ export default function Page({ param, go }: PageProps) {
 
   // Keyboard: only when no text field has focus and no dialog is open.
   useEffect(() => {
-    if (!kbd) return
+    if (!kbd || !onActive) return
     const on = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (e.key === 'Escape' && editId && desktop) { setEditId(null); return }
@@ -88,7 +92,7 @@ export default function Page({ param, go }: PageProps) {
       if (k === 'j') { e.preventDefault(); setFocusIdx(Math.min(fi + 1, flat.length - 1)) }
       else if (k === 'k') { e.preventDefault(); setFocusIdx(Math.max(fi - 1, 0)) }
       else if (!cur) return
-      else if (k === 'a') { if (cur.kind === 'question') return; e.preventDefault(); cur.kind === 'conflict' ? setEditId(cur.id) : approve(cur.id) }
+      else if (k === 'a') { if (cur.kind === 'question') return; e.preventDefault(); cur.kind === 'conflict' || cur.external ? setEditId(cur.id) : approve(cur.id) }
       else if (k === 'x') { e.preventDefault(); reject(cur.id) }
       else if (k === 'e') { if (cur.kind === 'question') return; e.preventDefault(); setEditId(cur.id) }
       else if (e.key === 'Enter') {
@@ -99,7 +103,7 @@ export default function Page({ param, go }: PageProps) {
     }
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
-  }, [kbd, desktop, editId, flat, fi, approve, reject])
+  }, [kbd, onActive, desktop, editId, flat, fi, approve, reject])
 
   if (loading) return (
     <div className="page page-narrow" role="status" aria-label={t('inbox.loading')}>
@@ -203,7 +207,16 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
 
   if (item.kind === 'conflict') {
     const evs = CONFLICT_IDS.map((id) => events.find((e) => e.id === id)).filter((e): e is CalEvent => !!e)
-    const choose = () => { approve(item.id); onClose() }
+    const moved = (id: string): CalEvent[] | undefined => {
+      const event = evs.find((e) => e.id === id)
+      if (!event) return
+      const start = suggestSlot(toItem(event), events.map(toItem))
+      if (!start) return
+      const end = new Date(start.getTime() + new Date(event.end).getTime() - new Date(event.start).getTime())
+      return evs.map((e) => ({ ...e, ...(e.id === id ? { start: localIso(start), end: localIso(end), by: 'human' as const } : {}), status: 'confirmed', conflictWith: undefined }))
+    }
+    const keepLab = moved(CONFLICT_IDS[1]), keepSync = moved(CONFLICT_IDS[0])
+    const choose = (updates: CalEvent[]) => { approve(item.id, { events: updates }); onClose() }
     return (
       <div className="stack gap-4">
         <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('inbox.conflict.intro')}</p>
@@ -216,9 +229,9 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
           ))}
         </div>
         <div className="stack gap-2" role="group" aria-label={t('inbox.conflict.title')}>
-          <Button block onClick={choose}>{t('inbox.conflict.keepLab')}</Button>
-          <Button block onClick={choose}>{t('inbox.conflict.keepSync')}</Button>
-          <Button block onClick={choose}>{t('inbox.conflict.keepBoth')}</Button>
+          <Button block disabled={!keepLab} onClick={() => keepLab && choose(keepLab)}>{t('inbox.conflict.keepLab')}{keepLab && <span className="faint"> · {clock(keepLab[1].start)}</span>}</Button>
+          <Button block disabled={!keepSync} onClick={() => keepSync && choose(keepSync)}>{t('inbox.conflict.keepSync')}{keepSync && <span className="faint"> · {clock(keepSync[0].start)}</span>}</Button>
+          <Button block onClick={() => choose(evs.map((e) => ({ ...e, status: 'confirmed' })))}>{t('inbox.conflict.keepBoth')}</Button>
         </div>
         <Button variant="ghost" block onClick={onClose}>{t('common.cancel')}</Button>
       </div>
@@ -228,7 +241,11 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
   const badTime = att.some((e) => { const x = times[e.id]; return !x || !x.s || !x.e || x.e <= x.s })
   const valid = title.trim().length > 0 && !badTime
   return (
-    <form className="stack gap-4" onSubmit={(ev) => { ev.preventDefault(); if (!valid) return; approve(item.id, { edited: true }); onClose() }}>
+    <form className="stack gap-4" onSubmit={(ev) => {
+      ev.preventDefault(); if (!valid) return
+      approve(item.id, { edited: true, title, agentId: exec, events: att.map((e) => ({ ...e, ...(att.length === 1 ? { title: title.trim() } : {}), start: times[e.id].s + ':00', end: times[e.id].e + ':00', status: 'confirmed', by: 'human' })) })
+      onClose()
+    }}>
       <div>
         <label className="field-label" htmlFor={`${uid}-title`}>{t('inbox.edit.titleField')}</label>
         <input id={`${uid}-title`} className="input" value={title} onChange={(e) => setTitle(e.target.value)} data-autofocus />

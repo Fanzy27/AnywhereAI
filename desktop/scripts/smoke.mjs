@@ -18,11 +18,25 @@ try {
 
   const info = await page.evaluate(() => ({ bridge: typeof window.aaNative, keys: window.aaNative ? Object.keys(window.aaNative).sort() : [], node: typeof require, proc: typeof process, plat: window.aaNative?.platform, ver: window.aaNative?.version }))
   ok('preload bridge exposed', info.bridge === 'object', info.keys.join(','))
-  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['notify', 'onCapture', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'version']))
+  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['isFullscreen', 'notify', 'onCapture', 'onFullscreen', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'setTitleBarOverlay', 'titleBar', 'toggleMaximize', 'version']))
   ok('no Node in the page (nodeIntegration off, isolated)', info.node === 'undefined' && info.proc === 'undefined')
 
   const wp = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; const p = w.webContents.getLastWebPreferences(); return { ci: p.contextIsolation, ni: p.nodeIntegration, sb: p.sandbox } })
   ok('contextIsolation + sandbox on, nodeIntegration off', wp.ci === true && wp.sb === true && wp.ni === false, JSON.stringify(wp))
+
+  // frameless chrome: the OS title bar is hidden and the web top strip is the drag region
+  const chrome = await page.evaluate(() => ({ tb: window.aaNative?.titleBar, fs: window.aaNative?.isFullscreen?.() }))
+  ok('preload reports window chrome geometry', !!chrome.tb && typeof chrome.tb.insetLeft === 'number' && typeof chrome.tb.insetRight === 'number', JSON.stringify(chrome.tb))
+  const drag = await page.evaluate(() => {
+    const strip = document.querySelector('.topstrip')
+    if (!strip) return { strip: false }
+    const cs = getComputedStyle(strip)
+    const btn = strip.querySelector('button')
+    return { strip: true, drag: cs.getPropertyValue('-webkit-app-region') || cs.webkitAppRegion || '', btnDrag: btn ? (getComputedStyle(btn).getPropertyValue('-webkit-app-region') || getComputedStyle(btn).webkitAppRegion || '') : 'none' }
+  })
+  ok('top strip exists and is a drag region', drag.strip === true && /drag/.test(drag.drag), JSON.stringify(drag))
+  ok('interactive children of the strip are no-drag', drag.btnDrag === '' || /no-drag/.test(drag.btnDrag), 'btn=' + drag.btnDrag)
+  ok('window is not full screen at launch', chrome.fs === false)
 
   // native bridge actually changes the UI mode
   ok('web layer detects native app (kind=electron)', await page.evaluate(() => !!window.aaNative))

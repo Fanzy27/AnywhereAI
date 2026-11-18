@@ -54,7 +54,7 @@ export default {
   "inbox.conflict.intro": "这两个安排撞在同一时间，选一种处理方式：",
   "inbox.conflict.keepLab": "保留实验室例会，把对齐改期",
   "inbox.conflict.keepSync": "保留对齐，把例会改期",
-  "inbox.conflict.keepBoth": "两个都保留",
+  "inbox.conflict.keepBoth": "保留原时间，接受重叠",
   "inbox.conflict.pending": "待确认",
   "inbox.conflict.confirmed": "已确认",
   "inbox.done.title": "收件箱清空了",

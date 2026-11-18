@@ -4,16 +4,19 @@
  * The one question this screen answers: "Where is the thing I wrote down? Let me find it, read it, and tweak it if needed."
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, Folder, Info, PanelLeft, PanelRightClose, PanelRightOpen, Pencil, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Folder, Info, PanelLeft, PanelRightClose, PanelRightOpen, Pencil, Plus, Sparkles, X } from 'lucide-react'
 import type { PageProps } from '../../App'
 import type { DocNode } from '../../data/types'
+import { ymd } from '../../data/mock'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, ConfirmDialog, IconButton, Overlay, Pill, SectionHeader, Skeleton } from '../../ui'
+import { DocumentHub, documentArea, type DocumentArea } from '../../features/DocumentHub'
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
 import { Markdown, type MdCtx } from './markdown'
+import { useActivePage } from '../../lib/active'
 import { AboutPanel, DocRow, Editor, NotFound, SearchBox, SearchResults, Tree, ZoneGuide, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit } from './parts'
 import { parseFrontmatter, validate } from './validate'
 import './docs.css'
@@ -23,13 +26,19 @@ type Meta = { by: 'human' | 'agent'; ago: number; agent?: string }
 const plain = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1').replace(/[*`>|#]/g, '').replace(/^\s*[-*+]\s*(\[[ xX]\]\s*)?/, '').trim()
 
 export default function Page({ param, go }: PageProps) {
-  const { docs, toast } = useStore()
+  const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
+  const { docs: baseDocs, toast, documentBodies: edits, putDocumentBody } = useStore()
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
 
   const [loading, setLoading] = useState(true)
+  // user-written notes: index kept locally (the store has no create-doc action), bodies via putDocumentBody
+  const [notes, setNotes] = useState<{ path: string; title: string; at: string }[]>(() => { try { return JSON.parse(localStorage.getItem('aa.userNotes') || '[]') } catch { return [] } })
+  useEffect(() => { try { localStorage.setItem('aa.userNotes', JSON.stringify(notes)) } catch {} }, [notes])
+  const [newOpen, setNewOpen] = useState(false)
+  const [newTitle, setNewTitle] = useState('')
+  const docs = useMemo<DocNode[]>(() => notes.length ? [...baseDocs, { id: 'my-notes', title: t('docs.notes.folder'), path: 'my-notes', type: 'folder', zone: 'open', children: notes.map((n) => ({ id: n.path, title: n.title, path: n.path, type: 'note', zone: 'open' as const, by: 'human' as const, updatedAt: n.at })) }] : baseDocs, [baseDocs, notes, t])
   const [q, setQ] = useState('')
-  const [edits, setEdits] = useState<Record<string, string>>({})
   const [metaEdits, setMetaEdits] = useState<Record<string, Meta>>({})
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [editing, setEditing] = useState<string | null>(null)
@@ -75,7 +84,8 @@ export default function Page({ param, go }: PageProps) {
   }, [byPath, files])
   const openDoc = useCallback((p: string) => { setQ(''); setDrawer(false); go('docs', p) }, [go])
 
-  const cur = param ? byPath.get(param) : undefined
+  const area: DocumentArea | undefined = ['projects', 'knowledge', 'life', 'journal', 'inbox'].includes(param?.slice(1) ?? '') && param?.startsWith('@') ? param.slice(1) as DocumentArea : undefined
+  const cur = param && !area ? byPath.get(param) : undefined
   const isDoc = !!cur && cur.node.type !== 'folder'
   const curBody = cur ? bodyOf(cur) : ''
   const backlinks = useMemo(() => {
@@ -103,14 +113,15 @@ export default function Page({ param, go }: PageProps) {
 
   /* `/` focuses search (captured before the shell's own "/" → command palette) */
   useEffect(() => {
+    if (!onActive) return
     const k = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement; const typing = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
       if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && searchRef.current) { e.preventDefault(); e.stopImmediatePropagation(); searchRef.current.focus() }
     }
     window.addEventListener('keydown', k, true); return () => window.removeEventListener('keydown', k, true)
-  })
+  }, [onActive])
   useEffect(() => { readRef.current?.scrollTo({ top: 0 }); setQ(''); if (param) setSeen((s) => (s.has(param) ? s : new Set(s).add(param))) }, [param])
-  useEffect(() => { if (!drawer) return; const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawer(false) }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k) }, [drawer])
+  useEffect(() => { if (!drawer || !onActive) return; const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawer(false) }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k) }, [drawer, onActive])
   useEffect(() => {
     if (!param) return
     const parts = param.split('/'); setOpen((o) => { const n = new Set(o); parts.forEach((_, i) => n.add(parts.slice(0, i + 1).join('/'))); return n })
@@ -119,9 +130,9 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- writes (all undoable) ---------- */
   const writeBody = (f: Flat, next: string, msg: string, by: Meta['by'] = 'human') => {
     const p = f.node.path; const prevBody = edits[p]; const prevMeta = metaEdits[p]
-    setEdits((e) => ({ ...e, [p]: next })); setMetaEdits((m) => ({ ...m, [p]: { by, ago: 0 } }))
+    putDocumentBody(p, next); setMetaEdits((m) => ({ ...m, [p]: { by, ago: 0 } }))
     toast(msg, { tone: 'ok', undo: () => {
-      setEdits((e) => { const n = { ...e }; if (prevBody === undefined) delete n[p]; else n[p] = prevBody; return n })
+      putDocumentBody(p, prevBody, { updatedAt: f.node.updatedAt, by: f.node.by })
       setMetaEdits((m) => { const n = { ...m }; if (prevMeta) n[p] = prevMeta; else delete n[p]; return n })
     } })
   }
@@ -151,6 +162,16 @@ export default function Page({ param, go }: PageProps) {
   const previewCtx: MdCtx = { resolve, open: () => {} }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const home = () => go('docs')
+  const createNote = () => {
+    const title = newTitle.trim() || t('docs.notes.untitled', { n: notes.length + 1 })
+    const path = `my-notes/${Date.now().toString(36)}`
+    const body = `---\ntype: note\ncreated: ${ymd(0)}\n---\n\n# ${title}\n\n`
+    putDocumentBody(path, body)
+    setNotes((n) => [...n, { path, title, at: new Date().toISOString() }])
+    setDrafts((d) => ({ ...d, [path]: body })); setEditing(path); setAttempted(false)
+    setNewOpen(false); setNewTitle(''); setOpen((o) => new Set(o).add('my-notes'))
+    go('docs', path)
+  }
 
   /* ---------- pieces ---------- */
   const tree = <Tree nodes={docs} current={param} open={open} toggle={toggle} onOpen={openDoc} recentAgent={recentAgent} />
@@ -159,15 +180,32 @@ export default function Page({ param, go }: PageProps) {
 
   const homeView = (
     <div className="docs-home stack gap-6">
+      <div className="docs-home-heading"><h2>{t('docs.hub.browse')}</h2><Button variant="ghost" onClick={() => go('today')}>{t('docs.hub.home')}</Button></div>
+      <section className="docs-newnote" aria-label={t('docs.notes.new')}>
+        {newOpen ? (
+          <form className="row gap-2 wrap" onSubmit={(e) => { e.preventDefault(); createNote() }}>
+            <input className="input grow" autoFocus value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder={t('docs.notes.ph')} aria-label={t('docs.notes.ph')} />
+            <Button variant="primary" type="submit">{t('docs.notes.create')}</Button>
+            <Button variant="ghost" type="button" onClick={() => setNewOpen(false)}>{t('common.cancel')}</Button>
+          </form>
+        ) : (
+          <div className="row gap-3 wrap"><Button variant="primary" icon={Plus} onClick={() => setNewOpen(true)}>{t('docs.notes.new')}</Button><span className="faint">{t('docs.notes.hint')}</span></div>
+        )}
+      </section>
+      <DocumentHub go={go} navigationOnly />
       <section aria-label={t('docs.home.recent')}>
-        <SectionHeader title={t('docs.home.recent')} sub={t('docs.home.recentSub')} />
+        <SectionHeader title={t('docs.home.recent')} />
         <div className="list docs-flat">{recent.map(({ f, m }) => <DocRow key={f.node.path} flat={f} by={m.by} ago={m.ago} agent={m.agent} onOpen={() => openDoc(f.node.path)} />)}</div>
       </section>
-      <section aria-label={t('docs.home.zones')}>
-        <SectionHeader title={t('docs.home.zones')} />
-        <ZoneGuide />
-      </section>
       {phone && <section aria-label={t('docs.home.all')}><SectionHeader title={t('docs.home.all')} /><div className="docs-treecard">{tree}</div></section>}
+    </div>
+  )
+  const areaView = area && (
+    <div className="docs-home stack gap-4">
+      <div className="docs-home-heading"><h2>{t('docs.hub.' + area)}</h2><Button variant="ghost" onClick={home}>{t('docs.hub.browse')}</Button></div>
+      <DocumentHub go={go} navigationOnly />
+      <div className="list docs-flat">{files.filter((f) => documentArea(f.node) === area).map((f) => { const m = metaOf(f); return <DocRow key={f.node.path} flat={f} by={m.by} ago={m.ago} agent={m.agent} onOpen={() => openDoc(f.node.path)} /> })}</div>
+      {!files.some((f) => documentArea(f.node) === area) && <p className="muted">{t('docs.hub.noDocuments')}</p>}
     </div>
   )
 
@@ -224,6 +262,7 @@ export default function Page({ param, go }: PageProps) {
   let center: ReactNode
   if (loading) center = <div className="docs-skel" aria-busy="true" aria-label={t('common.loading')}>{[60, 100, 90, 100, 70, 100].map((w, i) => <Skeleton key={i} w={`${w}%`} h={i === 0 ? 28 : 16} />)}</div>
   else if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
+  else if (area) center = <div className="docs-pad">{areaView}</div>
   else if (param && !cur) center = <NotFound path={param} onHome={home} />
   else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}
     onDiscard={() => (draft !== curBody ? setDiscardAsk(true) : discard())} ctx={previewCtx} dirty={draft !== curBody} />
@@ -256,7 +295,7 @@ export default function Page({ param, go }: PageProps) {
 
   return (
     <div className="page-full docs-page">
-      {desktop && <aside className="docs-side" aria-label={t('docs.tree.label')}><div className="docs-side-top">{search}</div><div className="docs-side-tree scroll-y">{tree}</div></aside>}
+      {desktop && <aside className="docs-side" aria-label={t('docs.tree.label')}><div className="docs-side-top">{search}<IconButton icon={Plus} label={t('docs.notes.new')} onClick={() => { setNewOpen(true); go('docs') }} /></div><div className="docs-side-tree scroll-y">{tree}</div></aside>}
       <div className="docs-main">
         {!desktop && <div className="docs-topsearch"><IconButton icon={PanelLeft} label={t('docs.tree.open')} onClick={() => setDrawer(true)} />{search}</div>}
         {showToolbar && toolbar(cur!)}

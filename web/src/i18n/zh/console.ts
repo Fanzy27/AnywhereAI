@@ -54,6 +54,8 @@ export default {
   "console.group.queued": "排队",
   "console.group.done": "已完成",
   "console.taskstate.running": "进行中",
+  "console.taskstate.paused": "已暂停",
+  "console.task.resume": "重新排队",
   "console.taskstate.waiting_user": "等你批准",
   "console.taskstate.waiting_device": "等设备",
   "console.taskstate.review": "待验收",

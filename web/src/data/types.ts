@@ -31,7 +31,7 @@ export interface Agent {
   docScope: { read: string; write: string }
 }
 
-export type TaskState = 'queued' | 'running' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'
+export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'
 export interface Task {
   id: string
   title: string
@@ -86,6 +86,8 @@ export interface CalEvent {
   people?: string[]
   location?: string
   syncedTo?: string
+  reminder?: string
+  local?: boolean
   by: 'human' | 'agent' | 'sync'
   conflictWith?: string
 }
@@ -98,10 +100,42 @@ export interface TodoItem {
   project?: string
   done: boolean
   by: 'human' | 'agent'
+  // --- todo ⇄ session binding (docs/todo-sessions.md). All optional: a plain todo has none of these. ---
+  state?: TodoState                  // lifecycle; absent = derived from `done` ('open' | 'done')
+  notes?: string                     // free-form context packed into the first prompt
+  acceptance?: string[]              // done-criteria packed into the first prompt (-> Task.doneWhen)
+  links?: string[]                   // linked document paths
+  source?: SourceRef                 // the message this todo was extracted from
+  sensitive?: boolean                // privacy: prefer device agents, never server agents
+  launch?: TodoLaunchConfig          // saved launch defaults (agent/device/cwd/mode/budget/auto)
+  sessionIds?: string[]              // every session ever bound (history, oldest first)
+  activeSessionId?: string           // the session currently driving the todo
+  taskId?: string                    // platform task created for the current run
+  blockedReason?: string
+  resultSummary?: string             // agent's result text written back on review/done
+  parentId?: string                  // subtask of
+  recur?: string                     // RRULE-ish, e.g. "weekly"; spawns a fresh todo on done
+}
+
+/** open → ready → launching → running ⇄ waiting_user → review → done; side exits blocked / failed / cancelled. */
+export type TodoState = 'open' | 'ready' | 'launching' | 'running' | 'waiting_user' | 'review' | 'done' | 'blocked' | 'failed' | 'cancelled'
+export type TodoApproval = 'ask' | 'edits' | 'auto'     // ask on every tool / auto-accept edits / full auto (still never `never`-tier)
+export type TodoLaunchMode = 'new' | 'resume' | 'attach'
+export interface TodoLaunchConfig {
+  agentId?: string
+  deviceId?: string
+  cwd?: string
+  writes?: boolean
+  mode?: TodoLaunchMode
+  sessionId?: string                 // resume / attach target
+  approval?: TodoApproval
+  budget?: { minutes?: number; tokensK?: number }
+  auto?: boolean                     // auto-launch rule: start without asking when ready
 }
 
 export interface Settled {
   id: string
+  kind?: 'capture' | 'approval'
   text: string
   docTitle: string
   docPath: string
@@ -134,7 +168,7 @@ export interface Source {
 
 /**
  * A conversation thread inside one agent. Device CLIs (Claude Code, Codex, dsh…) are natively multi-session:
- * each session = engine session id + working dir. Chief has exactly one long-lived session.
+ * each session = engine session id + working dir. Chief keeps a default long-lived session and supports new threads.
  */
 export type SessionState = 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'
 export interface Session {
@@ -149,6 +183,7 @@ export interface Session {
   taskId?: string
   lastAt: string
   queued?: number                   // messages waiting for the current turn to finish
+  todoIds?: string[]                // todos this session works on (a todo has many sessions over time; a session ≥ 0 todos)
 }
 
 export interface ChatMsg {
@@ -159,6 +194,8 @@ export interface ChatMsg {
   agentId?: string
   text: string
   at: string
+  todoId?: string                   // the todo whose launch produced this message (first prompt)
+  result?: boolean                  // marked as the session's "result" — written back to the todo
   executedOn?: { deviceId: string; summary: string }
   card?: { type: 'proposal'; inboxId: string } | { type: 'steps'; steps: { label: string; state: 'done' | 'running' | 'pending' }[] } | { type: 'write'; docTitle: string; docPath: string; summary: string }
 }

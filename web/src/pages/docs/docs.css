@@ -209,3 +209,8 @@ button.docs-wl:hover { text-decoration-color: var(--text); }
 .docs-about-who.is-agent { color: var(--agent); }
 .docs-meta-item { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); font-weight: 560; color: var(--text-2); }
 .docs-meta-item svg { color: var(--text-3); }
+
+.docs-home-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+.docs-home-heading h2 { font-size: var(--fs-xl); }
+.docs-side-top { display: flex; gap: var(--s2); align-items: center; } .docs-side-top > :first-child { flex: 1; min-width: 0; }
+.docs-newnote { padding-bottom: var(--s2); }

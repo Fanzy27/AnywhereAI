@@ -3,14 +3,14 @@
  * 「我想让总管 / 某个 Agent（的某个会话）做点什么，或者问它点什么」
  *
  * Model: Agent → Sessions. Device CLIs (Claude Code, Codex, dsh) are natively multi-session (session id + working dir);
- * Chief has one long-lived session. A session can be started by you, by Chief, or on the device itself (discovered).
+ * Chief keeps a default long-lived session and supports new threads. A session can be started by you, by Chief, or on the device itself (discovered).
  * Chief can message any session; those messages are labelled "Chief →" so you always know who said what.
  *
  * Visual rules (DESIGN.md §5.1 de-noise): no bubbles for agent text, no icon plates, no boxes for informational
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, ArrowLeft, Check, ChevronDown, ChevronRight, Circle, CornerDownRight, FileText, FolderGit2, Laptop, Lock, Mic, MoreHorizontal, Paperclip, Plus, Send, Sparkles, Square, Undo2 } from 'lucide-react'
+import { Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, CornerDownRight, Cpu, FileText, FolderGit2, FolderOpen, House, Laptop, Lock, Menu, MoreHorizontal, Plus, Search, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -19,15 +19,25 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
-import { ProposalCard } from '../../features/ProposalCard'
-import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, platformIcon, cx } from '../../ui'
+import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx } from '../../ui'
+import { useTodoLaunch } from '../../lib/todoSessions'
+import { ENGINES } from '../../lib/agentAdapter'
+import { chatToEvents, estimateTokens, foldEvents, type UserAttachment } from '../../lib/agentEvents'
+import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
+import { Transcript } from '../../features/chat/Transcript'
+import { Composer } from '../../features/chat/Composer'
+import { ConnectAgent } from '../../features/chat/ConnectAgent'
+import { ApprovalDock, QuestionDock, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { extraChat, reply, suggestions } from './data'
 
-type LocalMsg = ChatMsg & { stopped?: boolean; streaming?: boolean }
-const nowIso = () => localIso(NOW)
-const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
-const ACTIVE_MS = 24 * 3600 * 1000
-const isActive = (s: Session) => s.state === 'running' || s.state === 'waiting_user' || s.state === 'queued' || NOW.getTime() - new Date(s.lastAt).getTime() < ACTIVE_MS
+type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
+const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
+function readSavedChatState(): Partial<SavedChatState> {
+  try {
+    const value = JSON.parse(localStorage.getItem(CHAT_STATE_KEY) || '{}') as Partial<SavedChatState>
+    return value && typeof value === 'object' ? value : {}
+  } catch { return {} }
+}
 
 function useLoading(ms = 280) {
   const [l, setL] = useState(true)
@@ -36,160 +46,178 @@ function useLoading(ms = 280) {
 }
 
 export default function Page({ param, go }: PageProps) {
-  const { agents, sessions: baseSessions, chat, lang, stopAgent, toast } = useStore()
+  const { agents, sessions: baseSessions, chat, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
   const t = useT()
+  const tl = useTodoLaunch()
   const bp = useBreakpoint()
   const phone = bp === 'phone'
   const loading = useLoading()
-  const [extra, setExtra] = useState<Record<string, LocalMsg[]>>({})
-  const [created, setCreated] = useState<Session[]>([])
-  const [archived, setArchived] = useState<string[]>([])
+  const [saved] = useState(readSavedChatState)
+  const [created, setCreated] = useState<Session[]>(() => saved.created ?? [])
+  const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
+  const [activity, setActivity] = useState<Record<string, string>>(() => saved.activity ?? {})
+  const [showNavigation, setShowNavigation] = useState(false)
   const [newFor, setNewFor] = useState<Agent | null>(null)
-  const [streaming, setStreaming] = useState<{ sessionId: string; id: string } | null>(null)
-  const run = useRef<{ sessionId: string; id: string; full: string; pos: number; step: number; t1?: number; t2?: number } | null>(null)
 
-  const sessions = useMemo(() => [...baseSessions, ...created].map((s) => (archived.includes(s.id) ? { ...s, state: 'archived' as const } : s)), [baseSessions, created, archived])
+  useEffect(() => {
+    try { localStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ created, archived, activity })) } catch { /* Keep the current tab usable when storage is unavailable. */ }
+  }, [created, archived, activity])
+
+  const allSessions = useMemo(() => [...baseSessions, ...created], [baseSessions, created])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
 
-  // route param: a session id, or an agent id (→ its most recent session)
-  const bySession = sessions.find((s) => s.id === param)
-  const byAgent = !bySession && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1))[0] : undefined
-  const selected = bySession ?? byAgent ?? (phone ? undefined : sessions.find((s) => s.id === 'se_chief'))
-  const selAgent = selected ? agents.find((a) => a.id === selected.agentId) : undefined
-
-  const base = useCallback((s: Session): LocalMsg[] => {
+  const base = useCallback((s: Session): ChatMsg[] => {
     const all = [...chat, ...(s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
     return all.sort((x, y) => (x.at < y.at ? -1 : 1))
   }, [chat, lang])
-  const thread = useCallback((s: Session) => [...base(s), ...(extra[s.id] ?? [])], [base, extra])
 
-  const patch = (sid: string, id: string, f: (m: LocalMsg) => LocalMsg) => setExtra((e) => ({ ...e, [sid]: (e[sid] ?? []).map((m) => (m.id === id ? f(m) : m)) }))
-  const stopStream = useCallback((complete: boolean) => {
-    const r = run.current; if (!r) return
-    window.clearTimeout(r.t1); window.clearInterval(r.t2); run.current = null
-    patch(r.sessionId, r.id, (m) => ({ ...m, streaming: false, ...(complete ? { text: r.full } : { stopped: r.pos < r.full.length }) }))
-    setStreaming(null)
-  }, [])
-  useEffect(() => () => { const r = run.current; if (r) { window.clearTimeout(r.t1); window.clearInterval(r.t2) } }, [])
+  const touch = useCallback((sid: string) => setActivity((cur) => {
+    const prev = Math.max(NOW.getTime(), ...Object.values(cur).map((v) => new Date(v).getTime()).filter(Number.isFinite))
+    return { ...cur, [sid]: localIso(new Date(prev + 1000)) }
+  }), [])
+  const hasRunRef = useRef<(sid: string) => boolean>(() => false)
+  const runs = useChatRuns({
+    lang, activeId: param,
+    target: (sid) => { const s = allSessions.find((x) => x.id === sid); const a = agents.find((x) => x.id === s?.agentId); if (!s || !a) return undefined
+      return { kind: a.kind === 'cli' || a.kind === 'device-bot' ? 'cli' : 'plain', name: a.name, plainReply: () => reply(lang, a.kind, a.name), writes: !!s.writes } },
+    busyElsewhere: (sid) => { const s = allSessions.find((x) => x.id === sid); return !!s && s.state === 'running' && s.agentId !== 'ag_chief' && !hasRunRef.current(sid) },
+    onTouch: touch,
+    baseEvents: (sid) => { const s = allSessions.find((x) => x.id === sid); return s ? chatToEvents(base(s)) : [] },
+  })
+  hasRunRef.current = runs.hasRun
 
-  const send = (s: Session, a: Agent, text: string) => {
-    stopStream(true)
-    const stamp = Date.now()
-    const user: LocalMsg = { id: `u_${stamp}`, sessionId: s.id, role: 'user', from: 'you', text, at: nowIso() }
-    // A running turn is never interrupted by a new message: it queues (DESIGN.md / platform §6.2).
-    if (s.state === 'running' && s.agentId !== 'ag_chief') {
-      setExtra((e) => ({ ...e, [s.id]: [...(e[s.id] ?? []), { ...user, queuedMsg: true } as LocalMsg] }))
-      toast(t('chat.queued.toast'))
-      return
+  // Effective session state: a live local run overrides the seeded demo state.
+  const runState = useMemo(() => {
+    const m: Record<string, 'running' | 'waiting_user'> = {}
+    for (const [sid, evs] of Object.entries(runs.data.events)) { const st = foldEvents(evs).state; if (st !== 'idle') m[sid] = st }
+    return m
+  }, [runs.data.events])
+  const sessions = useMemo(() => allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events])
+
+  // Keep bound todos in step with what the session does (only for sessions this page drives).
+  const lastState = useRef<Record<string, string>>({})
+  const { syncSession } = tl
+  useEffect(() => {
+    for (const s of sessions) {
+      if (!runs.data.events[s.id]) continue
+      if (lastState.current[s.id] !== undefined && lastState.current[s.id] !== s.state) syncSession(s.id, s.state)
+      lastState.current[s.id] = s.state
     }
-    const full = reply(lang, a.kind, a.name)
-    const rid = `r_${stamp}`
-    const agentMsg: LocalMsg = { id: rid, sessionId: s.id, role: 'agent', agentId: a.id, text: reduced() ? full : '', at: nowIso(), streaming: !reduced() }
-    setExtra((e) => ({ ...e, [s.id]: [...(e[s.id] ?? []), user, agentMsg] }))
-    if (reduced()) return
-    const r = { sessionId: s.id, id: rid, full, pos: 0, step: lang === 'zh' ? 1 : 2 } as NonNullable<typeof run.current>
-    run.current = r; setStreaming({ sessionId: s.id, id: rid })
-    r.t1 = window.setTimeout(() => {
-      r.t2 = window.setInterval(() => {
-        r.pos = Math.min(r.full.length, r.pos + r.step)
-        patch(r.sessionId, r.id, (m) => ({ ...m, text: r.full.slice(0, r.pos) }))
-        if (r.pos >= r.full.length) stopStream(true)
-      }, 50)
-    }, 450)
-  }
+  }, [sessions, runs.data.events, syncSession])
+
+  // route param: a session id, or an agent id (→ its most recent session)
+  const bySession = sessions.find((s) => s.id === param)
+  const byAgent = !bySession && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
+  const selected = bySession && bySession.state !== 'archived' ? bySession : byAgent ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  const selAgent = selected ? agents.find((a) => a.id === selected.agentId) : undefined
+  const selectedAgentId = selected?.agentId ?? (agents.some((a) => a.id === param) ? param : undefined)
+  const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
+  const { markRead } = runs
+  const selId = selected?.id
+  useEffect(() => { if (selId) markRead(selId) }, [selId, markRead, runs.data.events])
+
+  useEffect(() => {
+    const openNew = () => { if (newSessionAgent) setNewFor(newSessionAgent) }
+    window.addEventListener('anywhereai:new-chat', openNew)
+    return () => window.removeEventListener('anywhereai:new-chat', openNew)
+  }, [newSessionAgent])
+
 
   const createSession = (a: Agent, title: string, cwd: string, writes: boolean) => {
-    const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd || undefined, state: 'idle', startedBy: 'you', writes, lastAt: nowIso() }
-    setCreated((c) => [...c, s]); setNewFor(null); go('chat', s.id)
+    const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
+    const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd || undefined, state: 'idle', startedBy: 'you', writes, lastAt: localIso(new Date(previous + 1000)) }
+    setCreated((c) => [...c, s]); setShowNavigation(false); setNewFor(null); go('chat', s.id)
   }
+
+  const previews = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const [sid, evs] of Object.entries(runs.data.events)) for (let i = evs.length - 1; i >= 0; i--) { const e = evs[i]; if ((e.t === 'text.delta' || e.t === 'user') && e.text.trim()) { m.set(sid, e.text.trim().replace(/\s+/g, ' ')); break } }
+    return m
+  }, [runs.data.events])
 
   return (
     <div className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
-      {(!phone || !selected) && (
-        <SessionList agents={ordered} sessions={sessions} selectedId={selected?.id} loading={loading} onPick={(id) => go('chat', id)} onNew={setNewFor} />
+      {(!phone || !selected || showNavigation) && (
+        <>
+        {phone && (!selected || showNavigation) && <div className="chat-nav-head"><ChatTools go={go} onNew={() => newSessionAgent && setNewFor(newSessionAgent)} />{selected && <IconButton icon={ArrowLeft} label={t('chat.back')} onClick={() => setShowNavigation(false)} />}</div>}
+        <SessionList agents={ordered} sessions={sessions} messages={chat} unread={runs.data.unread} previews={previews} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading}
+          onPick={(id) => { setShowNavigation(false); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); setNewFor(agent) } }} />
+        </>
       )}
-      {selected && selAgent && (
-        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} msgs={thread(selected)} loading={loading} phone={phone}
-          streaming={streaming?.sessionId === selected.id} onBack={() => go('chat')} onSend={(txt) => send(selected, selAgent, txt)}
-          onStopStream={() => stopStream(false)} onStopAgent={() => stopAgent(selAgent.id)} go={go}
-          onArchive={() => { setArchived((x) => [...x, selected.id]); toast(t('chat.archived.toast'), { undo: () => setArchived((x) => x.filter((y) => y !== selected.id)) }); go('chat', selAgent.id === 'ag_chief' ? 'se_chief' : undefined) }} />
+      {!phone && !selected && <section className="chat-no-selection"><div className="chat-empty-tools"><ChatTools go={go} onNew={() => newSessionAgent && setNewFor(newSessionAgent)} /></div><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
+      {selected && selAgent && (!phone || !showNavigation) && (
+        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={base(selected)} runs={runs} loading={loading} phone={phone}
+          onBack={() => setShowNavigation(true)} onNew={() => setNewFor(selAgent)} go={go}
+          onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
+          onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
+          onArchive={() => { const next = sessions.filter((session) => session.agentId === selAgent.id && session.id !== selected.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived'); toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } }); go('chat', next?.id ?? selAgent.id) }} />
       )}
       {newFor && <NewSession agent={newFor} sessions={sessions} onClose={() => setNewFor(null)} onCreate={createSession} />}
     </div>
   )
 }
 
-/* ---------------- session list ----------------
- * Chief: one pinned row. Every other agent: a single-line, collapsible group header.
- * Groups start open only if something needs attention (waiting / running) or contains the selection; the user's
- * choice is remembered. A collapsed header still shows one status dot, so nothing important hides.
- * Session rows are one line (state dot · title · time); who-started-it and cwd live in the conversation header.
- */
-const FOLD_KEY = 'aa.chat.fold'
-const readFold = (): Record<string, boolean> => { try { return JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') } catch { return {} } }
+function ChatTools({ go, onNew }: { go: PageProps['go']; onNew: () => void }) {
+  const t = useT(); const { setCommandOpen } = useStore()
+  return <div className="chat-tools">
+    <IconButton icon={House} label={t('nav.today')} onClick={() => go('today')} />
+    <IconButton icon={FolderOpen} label={t('nav.docs')} onClick={() => go('docs')} />
+    <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />
+    <IconButton icon={Plus} label={t('chat.new.button')} onClick={onNew} />
+  </div>
+}
 
-function SessionList({ agents, sessions, selectedId, loading, onPick, onNew }: { agents: Agent[]; sessions: Session[]; selectedId?: string; loading: boolean; onPick: (id: string) => void; onNew: (a: Agent) => void }) {
+/* ---------------- Compact Agent picker + one globally time-sorted session list ---------------- */
+function SessionList({ agents, sessions, messages, unread, previews, selectedId, selectedAgentId, loading, onPick, onPickAgent }: { agents: Agent[]; sessions: Session[]; messages: ChatMsg[]; unread: Record<string, boolean>; previews: Map<string, string>; selectedId?: string; selectedAgentId?: string; loading: boolean; onPick: (id: string) => void; onPickAgent: (agent: Agent) => void }) {
   const t = useT(); const lang = useLang()
-  const { devices } = useStore()
-  const [fold, setFold] = useState<Record<string, boolean>>(readFold)   // true = open, false = closed, undefined = auto
-  const toggle = (id: string, open: boolean) => setFold((f) => { const n = { ...f, [id]: !open }; localStorage.setItem(FOLD_KEY, JSON.stringify(n)); return n })
-  if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={`${85 - i * 9}%`} />)}</div></nav>
+  if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
-  const chief = agents.find((a) => a.kind === 'super')
-  const chiefSession = chief && sessions.find((s) => s.agentId === chief.id)
+  const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+  const previewBySession = new Map<string, string>()
+  for (const message of [...messages].sort((a, b) => b.at.localeCompare(a.at))) {
+    const id = message.sessionId ?? 'se_chief'
+    if (message.text.trim() && !previewBySession.has(id)) previewBySession.set(id, message.text.trim().replace(/\s+/g, ' '))
+  }
   return (
     <nav className="chat-list" aria-label={t('chat.list.label')}>
-      {chief && chiefSession && (
-        <button className={cx('chat-chief', chiefSession.id === selectedId && 'is-sel')} aria-current={chiefSession.id === selectedId ? 'true' : undefined} onClick={() => onPick(chiefSession.id)}>
-          <Sparkles size={16} aria-hidden className="chat-chief-ic" />
-          <span className="grow clamp-1">{chief.name}</span>
-          <StateDot s={chiefSession} />
-        </button>
-      )}
-      <div className="chat-groups">
-        {agents.filter((a) => a.kind !== 'super').map((a) => {
-          const mine = sessions.filter((s) => s.agentId === a.id && s.state !== 'archived').sort((x, y) => (x.lastAt < y.lastAt ? 1 : -1))
-          const hot = mine.filter((s) => s.state === 'waiting_user' || s.state === 'running')
-          const auto = hot.length > 0 || mine.some((s) => s.id === selectedId)
-          const hasSel = mine.some((s) => s.id === selectedId)
-          const open = hasSel || (fold[a.id] ?? (a.state !== 'offline' && auto))
-          const dev = devices.find((d) => d.id === a.deviceId)
-          const summary = mine.find((s) => s.state === 'waiting_user') ?? mine.find((s) => s.state === 'running') ?? mine.find((s) => s.state === 'queued')
-          const recent = mine.filter(isActive), older = mine.filter((s) => !isActive(s))
-          return (
-            <section key={a.id} className={cx('chat-group', a.state === 'offline' && 'is-off')}>
-              <div className="chat-gh">
-                <button className="chat-gh-btn" aria-expanded={open} onClick={() => toggle(a.id, open)}
-                  title={dev ? `${a.name} · ${dev.name}` : `${a.name} · ${t('chat.server')}`}>
-                  <ChevronRight size={14} aria-hidden className={cx('chat-gh-chev', open && 'is-open')} />
-                  <span className="chat-gh-name clamp-1">{a.name}</span>
-                  <span className="chat-gh-dev clamp-1">{a.state === 'offline' ? t('status.agent.offline') : dev ? dev.name : t('chat.server')}</span>
-                  <span className="grow" />
-                  {!open && summary ? <StateDot s={summary} /> : <span className="chat-gh-n">{mine.length || ''}</span>}
-                </button>
-                {a.state !== 'offline' && <IconButton className="chat-gh-add" icon={Plus} size={15} label={t('chat.new.for', { name: a.name })} onClick={() => onNew(a)} />}
-              </div>
-              {open && (
-                <ul className="chat-sessions">
-                  {[...recent, ...older].map((s) => (
-                    <li key={s.id}>
-                      <button className={cx('chat-srow', s.id === selectedId && 'is-sel', !isActive(s) && 'is-old')} aria-current={s.id === selectedId ? 'true' : undefined} onClick={() => onPick(s.id)}
-                        title={[s.startedBy === 'chief' ? t('chat.by.chief') : s.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), s.cwd].filter(Boolean).join(' · ')}>
-                        <StateDot s={s} />
-                        <span className="grow clamp-1">{s.title}</span>
-                        <time className="chat-srow-time" dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
-                      </button>
-                    </li>
-                  ))}
-                  {!mine.length && <li className="chat-none">{t('chat.list.none')}</li>}
-                </ul>
-              )}
-            </section>
-          )
-        })}
-      </div>
+      <section className="chat-agent-section" aria-label={t('chat.agents')}>
+        <div className="chat-list-heading"><h3>{t('chat.agents')}</h3></div>
+        <div className="chat-agent-list">
+          {agents.map((agent) => {
+            const latest = visibleSessions.find((session) => session.agentId === agent.id)
+            return <button key={agent.id} className={cx('chat-agent-row', selectedAgentId === agent.id && 'is-sel')} aria-label={`${agent.name} · ${t(`status.agent.${agent.state}`)}`} aria-current={selectedAgentId === agent.id ? 'true' : undefined} onClick={() => onPickAgent(agent)} title={`${agent.role} · ${t(`status.agent.${agent.state}`)}`}>
+              <AgentIcon agent={agent} />
+              <span className="chat-agent-copy"><span>{agent.name}</span><span className="chat-agent-status"><Dot state={agent.state} />{t(`status.agent.${agent.state}`)}</span></span>
+              {latest && <span className="chat-agent-session-dot"><StateDot s={latest} /></span>}
+            </button>
+          })}
+        </div>
+      </section>
+      <section className="chat-session-section" aria-label={t('chat.sessions.all')}>
+        <div className="chat-list-heading"><h3>{t('chat.sessions.all')}</h3><span>{visibleSessions.length}</span></div>
+        <ul className="chat-sessions-all">
+          {visibleSessions.map((session) => {
+            const agent = agents.find((item) => item.id === session.agentId)
+            const preview = previews.get(session.id) || previewBySession.get(session.id) || ''
+            return <li key={session.id}>
+              <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)}
+                title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
+                <AgentIcon agent={agent} />
+                {unread[session.id] && <span className="chat-unread" role="img" aria-label={t('cx.unread')} />}<span className="chat-session-copy"><span className="chat-session-title" style={unread[session.id] ? { fontWeight: 600 } : undefined}>{session.title}</span><span className="chat-session-preview">{agent?.name}{preview ? ' · ' + preview : ''}</span></span>
+                <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+              </button>
+            </li>
+          })}
+          {!visibleSessions.length && <li className="chat-none">{t('chat.list.none')}</li>}
+        </ul>
+      </section>
     </nav>
   )
+}
+
+function AgentIcon({ agent }: { agent?: Agent }) {
+  const Icon = agent?.kind === 'super' ? Sparkles : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
+  return <span className="chat-agent-icon" aria-hidden><Icon size={18} strokeWidth={1.75} /></span>
 }
 
 /** Session state as a single dot with an accessible label; idle sessions get an invisible spacer so titles align. */
@@ -202,214 +230,89 @@ function StateDot({ s }: { s: Session }) {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, msgs, loading, phone, streaming, onBack, onSend, onStopStream, onStopAgent, onArchive, go }: {
-  session: Session; agent: Agent; sessions: Session[]; msgs: LocalMsg[]; loading: boolean; phone: boolean; streaming: boolean
-  onBack: () => void; onSend: (t: string) => void; onStopStream: () => void; onStopAgent: () => void; onArchive: () => void; go: PageProps['go']
+function Conversation({ session, agent, sessions, base, runs, loading, phone, onBack, onNew, onStopExternal, onResult, onArchive, go }: {
+  session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
+  onBack: () => void; onNew: () => void; onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onArchive: () => void; go: PageProps['go']
 }) {
-  const t = useT()
-  const { devices } = useStore()
-  const scroller = useRef<HTMLDivElement>(null)
+  const t = useT(); const lang = useLang()
+  const { toast, online } = useStore()
+  const tl = useTodoLaunch()
+  const sid = session.id
   const [menu, setMenu] = useState(false)
-  const last = msgs[msgs.length - 1]
-  useEffect(() => { const el = scroller.current; if (el) el.scrollTop = el.scrollHeight }, [msgs.length, last?.text, loading])
-  const busy = session.state === 'running' || session.state === 'waiting_user' || agent.state === 'working' || agent.state === 'waiting_user'
-  const dev = devices.find((d) => d.id === agent.deviceId)
+  const menuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!menu) return
+    const outside = (e: PointerEvent) => { if (!menuRef.current?.contains(e.target as Node)) setMenu(false) }
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') { setMenu(false); menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus() } }
+    document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+  }, [menu])
+
+  const events = runs.data.events[sid]
+  const tr = useMemo(() => foldEvents([...chatToEvents(base), ...(events ?? [])]), [base, events])
+  const running = runs.live.includes(sid)
+  const extBusy = !running && session.state === 'running' && agent.kind !== 'super'
+  const queue = runs.data.queue[sid] ?? []
+  const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
+  const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
+  const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
+  const todos = tl.todosOf(sid)
   const chief = agent.kind === 'super'
-  const writer = session.cwd && sessions.find((x) => x.cwd === session.cwd && x.writes && x.id !== session.id && x.state !== 'archived')
+  const engine = ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
+  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
+  const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
+  const offline = agent.state === 'offline'
+  const notes = [
+    !online ? t('chat.netOffline', { name: agent.name }) : offline ? t('chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : '',
+  ].filter(Boolean)
+  const holder = cli && session.writes && session.cwd ? sessions.find((x) => x.cwd === session.cwd && x.writes && x.id !== session.id && x.state !== 'archived' && x.startedBy !== 'device') : undefined
+  const roReason = cli && offline ? t('cx.ro.offline', { name: agent.name }) : holder ? t('cx.ro.lease', { title: holder.title }) : ''
+  const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
+
+  const send = (text: string, attachments: UserAttachment[]) => {
+    const body = text || attachments.map((a) => a.name).join(', ')
+    if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
+  }
+  const stop = () => { if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
 
   return (
     <section className="chat-conv" aria-label={t('chat.conv.label', { name: chief ? agent.name : session.title })}>
       <header className="chat-head">
-        {phone && <IconButton icon={ArrowLeft} label={t('chat.back')} onClick={onBack} />}
-        <div className="grow chat-head-main">
-          <h3 className="clamp-1">{chief ? agent.name : session.title}</h3>
-          <div className="chat-head-meta clamp-1">
-            <Dot state={agent.state} /> {t(`status.agent.${agent.state}`)}
-            {!chief && <> · {agent.name}</>}
-            {dev && <> · {dev.name}</>}
-            {session.cwd && <> · <span className="chat-mono">{session.cwd}</span></>}
-            {!chief && session.startedBy === 'you' && <> · {t('chat.by.you')}</>}
-            {chief && agent.doing && <> · {agent.doing}</>}
-          </div>
+        {phone && <IconButton icon={Menu} label={t('chat.list.label')} onClick={onBack} />}
+        {session.cwd && <span className="chat-workspace clamp-1" title={session.cwd}><FolderGit2 size={14} aria-hidden />{session.cwd}</span>}
+        <span className="grow" />
+        <ChatTools go={go} onNew={onNew} />
+        <div className="chat-menu-wrap" ref={menuRef}>
+          <IconButton icon={MoreHorizontal} label={t('common.more')} aria-expanded={menu} onClick={() => setMenu(!menu)} />
+          {menu && <div className="chat-menu" role="menu">
+            {session.taskId && <button role="menuitem" onClick={() => { setMenu(false); go('console', 'tasks') }}>{t('chat.menu.task')}</button>}
+            <button role="menuitem" onClick={() => { setMenu(false); go('settings', 'agents') }}>{t('chat.menu.agent')}</button>
+            <button role="menuitem" onClick={() => { setMenu(false); onArchive() }}><Archive size={14} aria-hidden />{t('chat.menu.archive')}</button>
+          </div>}
         </div>
-        {busy && <Button size="sm" variant="ghost" icon={Square} onClick={onStopAgent} title={t('chat.stopAgent.hint')}>{t('chat.stop')}</Button>}
-        {!chief && (
-          <div className="chat-menu-wrap">
-            <IconButton icon={MoreHorizontal} label={t('common.more')} aria-expanded={menu} onClick={() => setMenu(!menu)} />
-            {menu && (
-              <div className="chat-menu" role="menu" onMouseLeave={() => setMenu(false)}>
-                {session.taskId && <button role="menuitem" onClick={() => go('console', 'tasks')}>{t('chat.menu.task')}</button>}
-                <button role="menuitem" onClick={() => go('console')}>{t('chat.menu.agent')}</button>
-                <button role="menuitem" onClick={() => { setMenu(false); onArchive() }}><Archive size={14} aria-hidden /> {t('chat.menu.archive')}</button>
-              </div>
-            )}
-          </div>
-        )}
       </header>
-
-      {(session.startedBy !== 'you' || writer || session.engineRef) && !chief && (
-        <div className="chat-context">
-          {session.startedBy === 'chief' && <span><Sparkles size={13} aria-hidden /> {t('chat.ctx.chief')}</span>}
-          {session.startedBy === 'device' && <span><Laptop size={13} aria-hidden /> {t('chat.ctx.device', { device: dev?.name ?? '' })}</span>}
-          {session.writes ? <span><FolderGit2 size={13} aria-hidden /> {t('chat.ctx.writer')}</span> : writer ? <span><Lock size={13} aria-hidden /> {t('chat.ctx.readonly', { title: writer.title })}</span> : null}
-        </div>
-      )}
-
-      <div className="chat-scroll" ref={scroller} role="log" aria-live="polite" aria-busy={streaming} aria-label={t('chat.log')}>
-        {loading ? (
-          <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div>
-        ) : msgs.length === 0 ? (
-          <EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />
-        ) : (
-          <div className="chat-msgs">{msgs.map((m, i) => <Message key={m.id} m={m} prev={msgs[i - 1]} chiefSession={chief} go={go} />)}</div>
-        )}
-      </div>
-      <Composer agent={agent} session={session} empty={msgs.length === 0} streaming={streaming} onSend={onSend} onStop={onStopStream} />
+      <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
+      <Transcript nodes={tr.nodes} running={running} chiefSession={chief} canResult={todos.length > 0} onResult={onResult} go={go}
+        loading={loading ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
+        empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
+      {tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d) => runs.answerApproval(sid, tr.pendingApproval!.id, d)} />
+        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(a) => runs.answerQuestion(sid, tr.pendingQuestion!.id, a)} />
+        : roReason && !running ? <ReadOnlyDock reason={roReason} actionLabel={holder ? t('cx.ro.open') : t('cx.ro.settings')} onAction={() => (holder ? go('chat', holder.id) : go('settings', 'agents'))} />
+        : <>
+          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
+            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+          <Composer name={chief ? agent.name : session.title} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+            onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli} disabled={!online} notes={notes} suggestions={suggest}
+            onSend={send} onStop={stop} onCommand={() => runs.compact(sid)} usage={usage} />
+        </>}
     </section>
-  )
-}
-
-/* ---------------- messages (no bubbles) ---------------- */
-function Message({ m, prev, chiefSession, go }: { m: LocalMsg & { queuedMsg?: boolean }; prev?: LocalMsg; chiefSession: boolean; go: PageProps['go'] }) {
-  const { agents, devices, lang } = useStore()
-  const t = useT()
-  const time = <time className="chat-time" dateTime={m.at} title={fullDate(m.at, lang)}>{relTime(m.at, lang)}</time>
-  if (m.role === 'user') {
-    if (m.from === 'chief') {
-      // Chief speaking into another agent's session — visibly not you.
-      return (
-        <div className="chat-msg chat-msg-chief">
-          <div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b>{time}</div>
-          <div className="chat-text">{m.text}</div>
-        </div>
-      )
-    }
-    return (
-      <div className="chat-msg chat-msg-you">
-        <div className="chat-you">{m.text}</div>
-        <div className="chat-you-meta">{m.queuedMsg ? <span className="chat-queued">{t('chat.queued')}</span> : time}</div>
-      </div>
-    )
-  }
-  const agent = agents.find((a) => a.id === m.agentId)
-  const device = m.executedOn ? devices.find((d) => d.id === m.executedOn!.deviceId) : undefined
-  const sameAuthor = prev && prev.role === 'agent' && prev.agentId === m.agentId
-  const showName = !sameAuthor && (chiefSession ? m.agentId !== 'ag_chief' : true)
-  const DevIcon = device ? platformIcon[device.platform] : null
-  return (
-    <div className="chat-msg chat-msg-agent">
-      {showName ? <div className="chat-who"><b>{agent?.name ?? t('common.agent')}</b>{time}</div> : null}
-      {(m.text || m.streaming) && (
-        <div className="chat-text">
-          {m.text || <span className="faint">{t('chat.thinking')}</span>}
-          {m.streaming && m.text && <span className="chat-caret" aria-hidden />}
-          {m.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
-        </div>
-      )}
-      {m.executedOn && device && DevIcon && (
-        <div className="chat-line" role="note" aria-label={t('chat.receipt')}><DevIcon size={14} aria-hidden />{t('chat.receipt.on', { device: device.name, summary: m.executedOn.summary })}</div>
-      )}
-      {m.card?.type === 'steps' && <Steps steps={m.card.steps} />}
-      {m.card?.type === 'write' && <WriteLine card={m.card} go={go} />}
-      {m.card?.type === 'proposal' && <ProposalSlot id={m.card.inboxId} />}
-    </div>
-  )
-}
-
-function Steps({ steps }: { steps: { label: string; state: 'done' | 'running' | 'pending' }[] }) {
-  const t = useT()
-  const [open, setOpen] = useState(false)
-  const done = steps.filter((s) => s.state === 'done').length
-  const run = steps.find((s) => s.state === 'running')
-  return (
-    <div className="chat-steps">
-      <button className="chat-line chat-line-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {run ? <Dot state="working" /> : <Check size={14} aria-hidden />}
-        <span>{run ? t('chat.steps.summary', { done, total: steps.length, now: run.label }) : t('chat.steps.summaryDone', { done, total: steps.length })}</span>
-        <ChevronDown size={14} className={cx('chat-chev', open && 'chat-chev-open')} aria-hidden />
-      </button>
-      {open && (
-        <ol className="chat-steps-list" aria-label={t('chat.steps.label')}>
-          {steps.map((s, i) => (
-            <li key={i} className={cx('chat-step', `chat-step-${s.state}`)}>
-              <span className="chat-step-ic">{s.state === 'done' ? <Check size={14} strokeWidth={2.5} aria-label={t('chat.steps.done')} /> : s.state === 'running' ? <Dot state="working" /> : <Circle size={12} aria-label={t('chat.steps.pending')} />}</span>
-              <span>{s.label}</span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </div>
-  )
-}
-
-function ProposalSlot({ id }: { id: string }) {
-  const { inbox } = useStore()
-  const t = useT()
-  const item = inbox.find((i) => i.id === id)
-  if (!item) return <div className="chat-line"><Check size={14} aria-hidden />{t('chat.proposal.handled')}</div>
-  return <div className="chat-proposal"><ProposalCard item={item} compact /></div>
-}
-
-function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; summary: string }; go: PageProps['go'] }) {
-  const { toast } = useStore()
-  const t = useT()
-  const [undone, setUndone] = useState(false)
-  return (
-    <div className={cx('chat-line chat-write', undone && 'chat-write-undone')}>
-      <FileText size={14} aria-hidden className="chat-write-ic" />
-      <span className="grow">
-        {t('chat.write.wrote')} <button className="chat-doc-link" onClick={() => go('docs', card.docPath)}>{card.docTitle}</button>
-        <span className="faint"> — {card.summary}</span>
-      </span>
-      {undone ? <span className="faint">{t('chat.write.undone')}</span>
-        : <button className="chat-undo" onClick={() => { setUndone(true); toast(t('toast.undone')) }}><Undo2 size={13} aria-hidden /> {t('common.undo')}</button>}
-    </div>
-  )
-}
-
-/* ---------------- composer ---------------- */
-function Composer({ agent, session, empty, streaming, onSend, onStop }: { agent: Agent; session: Session; empty: boolean; streaming: boolean; onSend: (t: string) => void; onStop: () => void }) {
-  const t = useT(); const lang = useLang()
-  const { toast, online } = useStore()
-  const [text, setText] = useState('')
-  const ta = useRef<HTMLTextAreaElement>(null)
-  const offline = agent.state === 'offline'
-  const disabled = !online
-  const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 160)}px` }
-  useEffect(fit, [text])
-  const submit = () => { const v = text.trim(); if (!v || streaming || disabled) return; onSend(v); setText('') }
-  const target = agent.kind === 'super' ? agent.name : session.title
-  return (
-    <div className="chat-composer">
-      {empty && !text && (
-        <div className="chat-suggest" role="group" aria-label={t('chat.suggest')}>
-          {suggestions(lang, agent.kind).slice(0, 3).map((c) => <button key={c} onClick={() => { setText(c); ta.current?.focus() }}>{c}</button>)}
-        </div>
-      )}
-      {(offline || session.state === 'running') && !disabled && (
-        <div className="chat-note" role="status">{offline ? t('chat.offlineQueue', { name: agent.name }) : agent.kind !== 'super' ? t('chat.runningQueue') : null}</div>
-      )}
-      {disabled && <div className="chat-note" role="status">{t('chat.netOffline', { name: agent.name })}</div>}
-      <div className={cx('chat-box', text && 'has-text')}>
-        <textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name: target })} placeholder={t('chat.input.ph2', { name: target })}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit() } }} />
-        <div className="chat-box-row">
-          <IconButton icon={Paperclip} size={17} label={t('chat.attach')} disabled={disabled} onClick={() => toast(t('chat.soon'))} />
-          <IconButton icon={Mic} size={17} label={t('chat.voice')} disabled={disabled} onClick={() => toast(t('chat.soon'))} />
-          <span className="grow" />
-          {streaming
-            ? <Button size="sm" icon={Square} onClick={onStop}>{t('chat.stopGen')}</Button>
-            : <Button size="sm" variant={text.trim() ? 'primary' : 'ghost'} icon={Send} disabled={disabled || !text.trim()} onClick={submit} title={t('chat.enterHint')}>{t('chat.send')}</Button>}
-        </div>
-      </div>
-    </div>
   )
 }
 
 /* ---------------- new session ---------------- */
 function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sessions: Session[]; onClose: () => void; onCreate: (a: Agent, title: string, cwd: string, writes: boolean) => void }) {
   const t = useT()
+  const [connect, setConnect] = useState(false)
   const { devices } = useStore()
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const dirs = Array.from(new Set(sessions.filter((s) => s.agentId === agent.id && s.cwd).map((s) => s.cwd!)))
@@ -420,6 +323,7 @@ function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sess
   const dev = devices.find((d) => d.id === agent.deviceId)
   return (
     <Overlay open onClose={onClose} title={t('chat.new.title', { name: agent.name })}>
+      <ConnectAgent open={connect} onClose={() => setConnect(false)} />
       <div className="stack gap-4">
         {dev && <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('chat.new.where', { device: dev.name })}</p>}
         <div><label className="field-label" htmlFor="chat-new-title">{t('chat.new.name')}</label>
@@ -437,6 +341,8 @@ function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sess
           </fieldset>
         )}
         <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+          <Button variant="ghost" onClick={() => setConnect(true)}>{t('cx.connect.open')}</Button>
+          <span className="grow" />
           <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
           <Button variant="primary" onClick={() => onCreate(agent, title.trim(), cwd.trim(), writes && !writer)}>{t('chat.new.create')}</Button>
         </div>

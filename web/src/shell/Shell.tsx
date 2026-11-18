@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bell, CalendarDays, FileText, Inbox, LayoutDashboard, MessageCircle, Mic, Plus, Search, Settings, Network, Sparkles, type LucideIcon } from 'lucide-react'
-import { PAGES, useBreakpoint, type PageId } from '../lib/router'
+import { CalendarDays, ChevronLeft, ChevronRight, FileText, Inbox, House, MessageCircle, Plus, Search, Settings, Network, Sparkles, type LucideIcon } from 'lucide-react'
+import { PAGES, useBreakpoint, type HistoryNav, type PageId } from '../lib/router'
+import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
-import { Badge, Button, IconButton, Kbd, Overlay, Toasts, cx, Dot } from '../ui'
-import { onNativeCapture, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
+import { Badge, Button, IconButton, Kbd, Overlay, Toasts, cx } from '../ui'
+import { isFullscreen, onNativeCapture, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { NOW } from '../data/mock'
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
-  { id: 'today', icon: LayoutDashboard, primary: true },
+  { id: 'today', icon: House, primary: true },
   { id: 'inbox', icon: Inbox, primary: true },
   { id: 'chat', icon: MessageCircle, primary: true },
   { id: 'calendar', icon: CalendarDays, primary: true },
@@ -17,23 +18,12 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'settings', icon: Settings, primary: false },
 ]
 
-/** Global status strip: "what are my agents doing" without opening anything (Nielsen #1). */
-function StatusStrip({ go }: { go: (p: PageId) => void }) {
-  const { agents, devices } = useStore(); const t = useT()
-  const working = agents.filter((a) => a.state === 'working').length
-  const waiting = agents.filter((a) => a.state === 'waiting_user').length
-  const onl = devices.filter((d) => d.state !== 'offline').length
-  return (
-    <button className="status-strip" onClick={() => go('console')} aria-label={t('shell.statusOpen')}>
-      <span className="row gap-2"><Dot state={working ? 'working' : 'idle'} />{t('shell.working', { n: working })}</span>
-      {waiting > 0 && <span className="row gap-2"><Dot state="waiting_user" />{t('shell.waiting', { n: waiting })}</span>}
-      <span className="row gap-2 faint">{t('shell.devices', { n: onl, m: devices.length })}</span>
-    </button>
-  )
-}
-
-export function Shell({ page, go, children, detail }: { page: PageId; go: (p: PageId, param?: string) => void; children: ReactNode; detail?: ReactNode }) {
+export function Shell({ page, go, nav, children, detail }: {
+  page: PageId; go: (p: PageId, param?: string) => void; nav: HistoryNav
+  children: ReactNode; detail?: ReactNode
+}) {
   const bp = useBreakpoint(); const t = useT()
+  const [moreOpen, setMoreOpen] = useState(false)
   const { inbox, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
   const pending = inbox.length
@@ -59,6 +49,8 @@ export function Shell({ page, go, children, detail }: { page: PageId; go: (p: Pa
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCommandOpen(true) }
       else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); setCaptureOpen(true) }
       else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        // A sheet owns the keyboard while it is open: don't switch pages underneath it.
+        if (document.querySelector('[role="dialog"]')) return
         const idx = Number(e.key); if (idx >= 1 && idx <= 5) go(PAGES[idx - 1])
         if (e.key === '/') { e.preventDefault(); setCommandOpen(true) }
         if (e.key === 'c') { e.preventDefault(); setCaptureOpen(true) }
@@ -69,49 +61,44 @@ export function Shell({ page, go, children, detail }: { page: PageId; go: (p: Pa
 
   const badgeFor = (id: PageId) => (id === 'inbox' ? (blocking ? <Badge n={blocking} tone="alert" /> : pending ? <Badge n={pending} tone="plain" /> : null) : null)
 
+  /* The top strip is shared by every layout: it is the window drag region, hosts history, the page title and the
+     two global actions. It is rendered once, above both the sidebar and the content column (see shell.css). */
+  const strip = <TopStrip page={page} go={go} nav={nav} phone={bp === 'phone'} />
+
   if (bp === 'phone') {
     return (
-      <div className="app app-phone">
-        <header className="topbar-phone">
-          <h2 className="grow clamp-1">{t(`nav.${page}`)}</h2>
-          <StatusStrip go={go} />
-          <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />
-        </header>
+      <div className={cx('app app-phone', page === 'chat' && 'app-chat')}>
+        {strip}
         <main className="main" id="main">{children}</main>
         <nav className="tabbar" aria-label={t('shell.nav')}>
-          {NAV.filter((n) => n.primary).slice(0, 2).map((n) => <TabItem key={n.id} n={n} active={page === n.id} go={go} badge={badgeFor(n.id)} />)}
-          <button className="tab-capture" onClick={() => setCaptureOpen(true)} aria-label={t('capture.title')}><Plus size={24} strokeWidth={2.2} aria-hidden /></button>
-          {NAV.filter((n) => n.primary).slice(2, 4).map((n) => <TabItem key={n.id} n={n} active={page === n.id} go={go} badge={badgeFor(n.id)} />)}
-          <TabItem n={{ id: 'settings', icon: Settings, primary: false }} active={['settings', 'console', 'docs'].includes(page)} go={() => go('console')} label={t('nav.more')} />
+          {NAV.filter((n) => n.primary).slice(0, 4).map((n) => <TabItem key={n.id} n={n} active={page === n.id} go={go} badge={badgeFor(n.id)} />)}
+          <TabItem n={{ id: 'settings', icon: Settings, primary: false }} active={['settings', 'console', 'docs'].includes(page)} go={() => setMoreOpen(true)} label={t('nav.more')} />
         </nav>
+        {moreOpen && <Overlay open title={t('nav.more')} onClose={() => setMoreOpen(false)}>
+          <nav className="shell-more" aria-label={t('shell.nav')}>
+            {NAV.filter((n) => ['docs', 'console', 'settings'].includes(n.id)).map((n) => <Button key={n.id} icon={n.icon} variant="ghost" onClick={() => { setMoreOpen(false); go(n.id) }}>{t('nav.' + n.id)}</Button>)}
+          </nav>
+        </Overlay>}
         <Overlays />
         <Toasts items={toasts} onDismiss={dismissToast} />
       </div>
     )
   }
 
-  const compact = bp === 'tablet'
   return (
-    <div className={cx('app', compact && 'app-compact')}>
+    <div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
+      {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
-        <div className="brand"><span className="brand-mark"><Sparkles size={20} strokeWidth={2} aria-hidden /></span>{!compact && <span>AnywhereAI</span>}</div>
-        {!compact && (
-          <button className="capture-cta" onClick={() => setCaptureOpen(true)}>
-            <Plus size={16} aria-hidden /> <span className="grow" style={{ textAlign: 'left' }}>{t('capture.title')}</span><Kbd>⌘J</Kbd>
-          </button>
-        )}
-        {compact && <IconButton icon={Plus} label={t('capture.title')} onClick={() => setCaptureOpen(true)} />}
+        <div className="brand" title="AnywhereAI" aria-hidden><Sparkles size={20} strokeWidth={2} /></div>
         <nav className="side-nav">
-          {NAV.filter((n) => n.primary).map((n, i) => <SideItem key={n.id} n={n} active={page === n.id} go={go} compact={compact} badge={badgeFor(n.id)} hint={String(i + 1)} />)}
-          <div className="side-sep" />
-          {NAV.filter((n) => !n.primary).map((n) => <SideItem key={n.id} n={n} active={page === n.id} go={go} compact={compact} badge={null} />)}
+          {NAV.filter((n) => n.primary).map((n) => <SideItem key={n.id} n={n} active={page === n.id} go={go} badge={badgeFor(n.id)} />)}
         </nav>
         <div className="grow" />
-        {!compact && <button className="cmdk" onClick={() => setCommandOpen(true)}><Search size={14} aria-hidden /><span className="grow" style={{ textAlign: 'left' }}>{t('shell.search')}</span><Kbd>⌘K</Kbd></button>}
-        {compact && <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />}
+        <nav className="side-nav" aria-label={t('nav.more')}>
+          {NAV.filter((n) => !n.primary).map((n) => <SideItem key={n.id} n={n} active={page === n.id} go={go} badge={null} />)}
+        </nav>
       </aside>
       <div className="content">
-        <header className="topbar"><h2 className="grow clamp-1">{t(`nav.${page}`)}</h2><StatusStrip go={go} /><IconButton icon={Bell} label={t('shell.notifications')} onClick={() => go('inbox')} /></header>
         <div className="body">
           <main className="main" id="main">{children}</main>
           {detail}
@@ -123,19 +110,57 @@ export function Shell({ page, go, children, detail }: { page: PageId; go: (p: Pa
   )
 }
 
-function SideItem({ n, active, go, compact, badge, hint }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; compact: boolean; badge: ReactNode; hint?: string }) {
+/* ---------------- the window top strip ----------------
+ * Frameless-window chrome. The whole strip is the drag region (-webkit-app-region: drag); every control inside it is
+ * made clickable again with `no-drag` (shell.css). Double-clicking empty strip space maximises: the OS does that itself
+ * for a drag region on macOS and Windows; Linux gets a small handler that asks the shell over IPC.
+ *
+ * Left inset leaves room for the macOS traffic lights, right inset for the Windows/Linux caption buttons: both are
+ * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
+ * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
+ */
+function TopStrip({ page, go, nav, phone }: { page: PageId; go: (p: PageId, param?: string) => void; nav: HistoryNav; phone: boolean }) {
+  const t = useT()
+  const { setCommandOpen, setCaptureOpen } = useStore()
+  const onDblClick = (e: React.MouseEvent) => {
+    // Only the empty strip background (not a button/input) maximises. macOS + Windows already do this natively for a
+    // drag region; asking again would cancel itself out, so we only nudge Linux.
+    if (e.target !== e.currentTarget) return
+    if (window.aaNative?.platform === 'linux') window.aaNative.toggleMaximize?.()
+  }
+  return (
+    <header className={cx('topstrip', isFullscreen() && 'is-fullscreen')} onDoubleClick={onDblClick}
+      // No landmark role duplication: the page title below is the real heading for assistive tech.
+      data-platform={window.aaNative?.platform ?? 'web'}>
+      <div className="strip-nav">
+        <button className="strip-btn" onClick={nav.back} disabled={!nav.canBack} aria-label={t('shell.back')} title={t('shell.back')}><ChevronLeft size={18} strokeWidth={1.9} aria-hidden /></button>
+        <button className="strip-btn" onClick={nav.forward} disabled={!nav.canForward} aria-label={t('shell.forward')} title={t('shell.forward')}><ChevronRight size={18} strokeWidth={1.9} aria-hidden /></button>
+      </div>
+      <h2 className="strip-title clamp-1">{t('nav.' + page)}</h2>
+      <span className="grow" />
+      <div className="strip-actions">
+        <IconButton icon={Plus} label={t('capture.title')} onClick={() => setCaptureOpen(true)} />
+        {!phone && <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />}
+      </div>
+    </header>
+  )
+}
+
+function SideItem({ n, active, go, badge }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badge: ReactNode }) {
   const t = useT(); const I = n.icon
   return (
-    <button className={cx('side-item', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} title={compact ? t(`nav.${n.id}`) : undefined}>
-      <I size={18} strokeWidth={1.8} aria-hidden />{!compact && <span className="grow" style={{ textAlign: 'left' }}>{t(`nav.${n.id}`)}</span>}
-      {badge}{!compact && hint && !badge && <span className="side-hint">{hint}</span>}
+    <button className={cx('side-item', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={t('nav.' + n.id)} title={t('nav.' + n.id)}
+      onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
+      <I size={20} strokeWidth={1.8} aria-hidden /><span className="side-label">{t('nav.' + n.id)}</span>
+      {badge && <span className="side-badge">{badge}</span>}
     </button>
   )
 }
 function TabItem({ n, active, go, badge, label }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badge?: ReactNode; label?: string }) {
   const t = useT(); const I = n.icon
   return (
-    <button className={cx('tab', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}>
+    <button className={cx('tab', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}
+      onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
       <span className="tab-ic"><I size={22} strokeWidth={active ? 2.1 : 1.7} aria-hidden />{badge && <span className="tab-badge">{badge}</span>}</span>
       <span>{label ?? t(`nav.${n.id}`)}</span>
     </button>
@@ -158,7 +183,7 @@ function CommandPalette() {
       ...NAV.map((n) => ({ k: n.id, label: t('cmd.goto', { page: t(`nav.${n.id}`) }), hint: '', run: () => nav(n.id) })),
       { k: 'stop', label: t('cmd.stopAll'), hint: '', run: () => { stopAll(); setCommandOpen(false) } },
     ]
-    const ag = agents.map((a) => ({ k: a.id, label: t('cmd.agent', { name: a.name }), hint: '', run: () => nav('console') }))
+    const ag = agents.map((a) => ({ k: a.id, label: t('cmd.agent', { name: a.name }), hint: '', run: () => nav('chat', a.id) }))
     const dc = flat.map((d) => ({ k: d.path, label: t('cmd.doc', { title: d.title }), hint: '', run: () => nav('docs', d.path) }))
     const all = [...acts, ...ag, ...dc]
     const s = q.trim().toLowerCase()
@@ -204,7 +229,7 @@ function CaptureSheet() {
           {!hints.length && <span className="field-hint">{t('capture.hint')}</span>}
         </div>
         <div className="row gap-2 between">
-          <div className="row gap-1"><IconButton icon={Mic} label={t('capture.voice')} /></div>
+          <span />
           <div className="row gap-2"><Button variant="ghost" onClick={() => setCaptureOpen(false)}>{t('common.cancel')}</Button><Button variant="primary" onClick={submit} disabled={!text.trim()}>{t('capture.save')} <Kbd>⌘↵</Kbd></Button></div>
         </div>
       </div>

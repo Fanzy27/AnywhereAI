@@ -54,6 +54,8 @@ export default {
   "console.group.queued": "Queued",
   "console.group.done": "Done",
   "console.taskstate.running": "In progress",
+  "console.taskstate.paused": "Paused",
+  "console.task.resume": "Queue again",
   "console.taskstate.waiting_user": "Needs approval",
   "console.taskstate.waiting_device": "Waiting for device",
   "console.taskstate.review": "Ready to review",

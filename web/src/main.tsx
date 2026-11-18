@@ -7,7 +7,8 @@ import './styles/shell.css'
 import './features/proposal.css'
 import { StoreProvider } from './lib/store'
 import { App } from './App'
-import { installBackButton } from './lib/native'
+import { installBackButton, installChrome } from './lib/native'
+installChrome()   // window chrome (drag strip insets) before the first paint, so nothing shifts under the mouse
 installBackButton()
 
 createRoot(document.getElementById('root')!).render(<StrictMode><StoreProvider><App /></StoreProvider></StrictMode>)

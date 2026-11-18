@@ -1,0 +1,52 @@
+import { BookOpen, Briefcase, CalendarDays, ChevronRight, FileText, Heart, Inbox, type LucideIcon } from 'lucide-react'
+import type { DocNode } from '../data/types'
+import type { PageProps } from '../App'
+import { useStore } from '../lib/store'
+import { useT } from '../lib/i18n'
+import { BODIES } from '../pages/docs/data'
+import './document-hub.css'
+
+export type DocumentArea = 'projects' | 'knowledge' | 'life' | 'journal' | 'inbox'
+const AREAS: { id: DocumentArea; icon: LucideIcon }[] = [
+  { id: 'projects', icon: Briefcase }, { id: 'knowledge', icon: BookOpen },
+  { id: 'life', icon: Heart }, { id: 'journal', icon: CalendarDays }, { id: 'inbox', icon: Inbox },
+]
+export const documentFiles = (nodes: DocNode[]): DocNode[] => nodes.filter((node) => node.zone !== 'sealed').flatMap((node) => node.type === 'folder' ? documentFiles(node.children ?? []) : [node, ...documentFiles(node.children ?? [])])
+export const documentArea = (node: DocNode): DocumentArea | undefined => {
+  if (node.path.startsWith('projects/') || node.type.startsWith('project')) return 'projects'
+  if (node.path.startsWith('journal/') || node.type === 'daily') return 'journal'
+  if (node.path.startsWith('inbox/') || node.type === 'tasks') return 'inbox'
+  if (node.path.startsWith('people/') || ['person', 'area', 'book', 'travel', 'wish', 'recipe', 'checklist'].includes(node.type)) return 'life'
+  if (node.zone !== 'system') return 'knowledge'
+}
+
+/** The homepage joins today's actions to the documents they belong to, like the Obsidian workbench. */
+export function DocumentHub({ go, navigationOnly = false, showNavigation = true }: { go: PageProps['go']; navigationOnly?: boolean; showNavigation?: boolean }) {
+  const { docs, documentBodies, lang } = useStore(); const t = useT()
+  const files = documentFiles(docs)
+  const recent = [...files].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 4)
+  const projects = files.filter((node) => node.type === 'project').slice(0, 3)
+  const nextAction = (node: DocNode) => {
+    const body = documentBodies[node.path] ?? BODIES[lang][node.path] ?? ''
+    const match = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
+    return (match?.[1] ?? match?.[2] ?? '').replace(/^[-*]\s*/, '').trim()
+  }
+  return <div className="document-hub">
+    {showNavigation && <nav className="document-areas" aria-label={t('docs.hub.areas')}>
+      {AREAS.map(({ id, icon: Icon }) => <button key={id} onClick={() => go('docs', '@' + id)}>
+        <Icon size={18} aria-hidden /><span>{t('docs.hub.' + id)}</span><span className="document-area-count">{files.filter((node) => documentArea(node) === id).length}</span>
+      </button>)}
+    </nav>}
+    {!navigationOnly && <>
+      <section aria-label={t('docs.hub.projects')}>
+        <div className="document-hub-heading"><h3>{t('docs.hub.continueProjects')}</h3><button onClick={() => go('docs', '@projects')} aria-label={t('docs.hub.projects')}><ChevronRight size={18} aria-hidden /></button></div>
+        {projects.length ? projects.map((node) => <button className="document-hub-row" key={node.path} onClick={() => go('docs', node.path)}><Briefcase size={16} aria-hidden /><span><strong>{node.title}</strong>{nextAction(node) && <small>{nextAction(node)}</small>}</span></button>) : <p className="muted">{t('docs.hub.noProjects')}</p>}
+      </section>
+      <section aria-label={t('docs.hub.recent')}>
+        <div className="document-hub-heading"><h3>{t('docs.hub.recent')}</h3><button onClick={() => go('docs')} aria-label={t('docs.hub.browse')}><ChevronRight size={18} aria-hidden /></button></div>
+        {recent.map((node) => <button className="document-hub-row" key={node.path} onClick={() => go('docs', node.path)}><FileText size={16} aria-hidden /><span><strong>{node.title}</strong><small>{node.path}</small></span></button>)}
+        {!recent.length && <p className="muted">{t('docs.hub.noDocuments')}</p>}
+      </section>
+    </>}
+  </div>
+}

@@ -1,0 +1,32 @@
+import { Play, MessageSquare } from 'lucide-react'
+import type { TodoItem } from '../../data/types'
+import { useStore } from '../../lib/store'
+import { useT } from '../../lib/i18n'
+import { todoDot, todoStateOf, TODO_LAUNCHABLE } from '../../lib/todoSessions'
+import { Dot, cx } from '../../ui'
+import './todo-launch.css'
+
+/**
+ * Live chip for a todo row. Bound & active/finished session → "● state · agent" (click opens the session).
+ * Not bound and launchable → a "▶ Start" button (only when `onStart` is given; the page opens <TodoLaunchPopover>).
+ * Renders nothing for done/cancelled todos without a session.
+ */
+export function TodoSessionChip({ todo, onOpenSession, onStart, className }: { todo: TodoItem; onOpenSession?: (sessionId: string) => void; onStart?: () => void; className?: string }) {
+  const { sessions, agents } = useStore()
+  const t = useT()
+  const state = todoStateOf(todo)
+  const session = todo.activeSessionId ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
+  if (!session) {
+    if (!onStart || !TODO_LAUNCHABLE.includes(state) || state === 'cancelled') return null
+    const label = todo.sessionIds?.length ? t('todoLaunch.reopen') : t('todoLaunch.start')
+    return <button type="button" className={cx('tl-start', className)} onClick={(e) => { e.stopPropagation(); onStart() }} aria-label={t('todoLaunch.startAria')}><Play size={11} aria-hidden fill="currentColor" />{label}</button>
+  }
+  const agent = agents.find((a) => a.id === session.agentId)
+  const attn = state === 'waiting_user' || state === 'review' || state === 'blocked' || state === 'failed'
+  const queued = session.state === 'queued' && (session.queued ?? 0) > 0
+  const body = <><Dot state={todoDot(state)} /><span className="tl-chip-label">{t(`todoLaunch.state.${state}`)}{agent ? ` · ${agent.name}` : ''}</span>{onOpenSession && <MessageSquare size={11} aria-hidden />}</>
+  const cls = cx('tl-chip', attn && 'tl-chip-attn', !onOpenSession && 'tl-chip-static', queued && 'tl-chip-queued', className)
+  return onOpenSession
+    ? <button type="button" className={cls} onClick={(e) => { e.stopPropagation(); onOpenSession(session.id) }} aria-label={`${t('todoLaunch.openSession')}: ${session.title}`}>{body}</button>
+    : <span className={cls}>{body}</span>
+}

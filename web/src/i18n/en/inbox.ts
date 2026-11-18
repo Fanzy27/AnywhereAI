@@ -54,7 +54,7 @@ export default {
   "inbox.conflict.intro": "These two overlap. Pick how to handle it:",
   "inbox.conflict.keepLab": "Keep Lab meeting, move the sync",
   "inbox.conflict.keepSync": "Keep the sync, move Lab meeting",
-  "inbox.conflict.keepBoth": "Keep both",
+  "inbox.conflict.keepBoth": "Keep original times, accept overlap",
   "inbox.conflict.pending": "Pending",
   "inbox.conflict.confirmed": "Confirmed",
   "inbox.done.title": "Inbox zero",

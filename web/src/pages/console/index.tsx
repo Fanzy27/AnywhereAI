@@ -15,6 +15,7 @@ import type { PageProps } from '../../App'
 import type { Agent, Device, Task, TaskState, Tier } from '../../data/types'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
+import { useActivePage } from '../../lib/active'
 import { NOW, localIso } from '../../data/mock'
 import { fmtTokens, relTime } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
@@ -35,31 +36,33 @@ function useLoading(ms = 320) {
 }
 
 export default function Page({ param, go }: PageProps) {
-  const { agents, devices, tasks, lang, stopAll, stopAgent, toast } = useStore()
+  const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
+  const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
   const t = useT()
   const bp = useBreakpoint()
   const loading = useLoading()
   const view: View = (VIEWS as string[]).includes(param ?? '') ? (param as View) : 'agents'
   const [sel, setSel] = useState<string | null>(null)
   const [confirm, setConfirm] = useState(false)
-  const [ov, setOv] = useState<Record<string, Ov>>({})
   const [reassign, setReassign] = useState<string | null>(null)
 
-  const allTasks = useMemo(() => [...tasks, ...extraTasks(lang)].map((x) => ({ ...x, ...(ov[x.id] ?? {}) } as Task & { state: TaskState | 'manual' })), [tasks, lang, ov])
+  const allTasks = useMemo(() => [...tasks, ...extraTasks(lang).filter((task) => !tasks.some((current) => current.id === task.id))], [tasks, lang])
   const selAgent = agents.find((a) => a.id === sel)
   const desktop = bp === 'desktop'
   const activeN = agents.filter(isActive).length
 
   useEffect(() => {
-    if (!sel || !desktop) return
+    if (!sel || !desktop || !onActive) return
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setSel(null) }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [sel, desktop])
+  }, [sel, desktop, onActive])
 
   const patchTask = (id: string, next: Ov, msg: string) => {
-    const prev = ov[id]
-    setOv((o) => ({ ...o, [id]: { ...o[id], ...next } }))
-    toast(msg, { undo: () => setOv((o) => { const n = { ...o }; if (prev) n[id] = prev; else delete n[id]; return n }) })
+    const prev = allTasks.find((task) => task.id === id)
+    if (!prev) return
+    const existed = tasks.some((task) => task.id === id)
+    putTask({ ...prev, ...next })
+    toast(msg, { undo: () => { if (existed) putTask(prev); else removeTask(id) } })
   }
   const nameOf = (id: string) => agents.find((a) => a.id === id)?.name ?? ''
 
@@ -248,11 +251,11 @@ function DeviceRow({ device: d, go }: { device: Device; go: PageProps['go'] }) {
 type TState = TaskState | 'manual'
 const GROUPS: { id: string; states: TState[] }[] = [
   { id: 'running', states: ['running'] },
-  { id: 'waiting', states: ['waiting_user', 'waiting_device', 'review', 'failed', 'manual'] },
+  { id: 'waiting', states: ['waiting_user', 'waiting_device', 'review', 'failed', 'manual', 'paused'] },
   { id: 'queued', states: ['queued'] },
   { id: 'done', states: ['done', 'cancelled'] },
 ]
-const stateDot: Record<TState, 'working' | 'warn' | 'danger' | 'ok' | 'offline'> = { running: 'working', waiting_user: 'warn', waiting_device: 'warn', review: 'warn', failed: 'danger', manual: 'offline', queued: 'offline', done: 'ok', cancelled: 'offline' }
+const stateDot: Record<TState, 'working' | 'warn' | 'danger' | 'ok' | 'offline'> = { running: 'working', paused: 'offline', waiting_user: 'warn', waiting_device: 'warn', review: 'warn', failed: 'danger', manual: 'offline', queued: 'offline', done: 'ok', cancelled: 'offline' }
 
 function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[]; go: PageProps['go']; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
   const t = useT()
@@ -307,6 +310,7 @@ function TaskRow({ task: x, onRetry, onReassign, onManual }: { task: BTask; onRe
             <Button size="sm" variant="ghost" onClick={() => onManual(x)}>{t('console.task.manual')}</Button>
           </div>
         )}
+        {x.state === 'paused' && <div><Button size="sm" onClick={() => onRetry(x)}>{t('console.task.resume')}</Button></div>}
       </article>
     </li>
   )

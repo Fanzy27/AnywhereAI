@@ -22,7 +22,7 @@ export const parseStoreISO = (s: string) => new Date(s)
 
 export const toItem = (e: CalEvent): Item => ({
   id: e.id, title: e.title, start: parseStoreISO(e.start), end: parseStoreISO(e.end), allDay: !!e.allDay, status: e.status,
-  project: e.project, people: e.people, location: e.location, syncedTo: e.syncedTo, by: e.by,
+  project: e.project, people: e.people, location: e.location, syncedTo: e.syncedTo, by: e.by, reminder: e.reminder, local: e.local,
 })
 
 export const DAY_MS = 86400000

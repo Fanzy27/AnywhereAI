@@ -84,16 +84,17 @@ export function SectionHeader({ title, sub, action }: { title: string; sub?: Rea
 }
 
 /* ---------- Overlays ---------- */
-function useLockAndEsc(onClose: () => void) {
+function useLockAndEsc(onClose: () => void, open: boolean) {
   useEffect(() => {
+    if (!open) return
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
     document.addEventListener('keydown', k)
     return () => document.removeEventListener('keydown', k)
-  }, [onClose])
+  }, [onClose, open])
 }
-function useFocusTrap(ref: React.RefObject<HTMLElement | null>) {
+function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
   useEffect(() => {
-    const el = ref.current; if (!el) return
+    const el = ref.current; if (!open || !el) return
     const prev = document.activeElement as HTMLElement | null
     const focusables = () => Array.from(el.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])')).filter((x) => !x.hasAttribute('disabled'))
     ;(el.querySelector<HTMLElement>('[data-autofocus]') ?? focusables()[0] ?? el).focus()
@@ -106,15 +107,15 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>) {
     }
     el.addEventListener('keydown', trap)
     return () => { el.removeEventListener('keydown', trap); prev?.focus?.() }
-  }, [ref])
+  }, [ref, open])
 }
 
 /** Phone → bottom sheet; larger screens → centered modal. */
 export function Overlay({ open, onClose, title, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
-  useLockAndEsc(onClose)
-  useFocusTrap(ref)
+  useLockAndEsc(onClose, open)
+  useFocusTrap(ref, open)
   const isPhone = typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches
   if (!open) return null
   const useSheet = phoneSheet && isPhone

@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CalendarPlus, CalendarX2, ChevronLeft, ChevronRight, X } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { NOW } from '../../data/mock'
+import { NOW, localIso } from '../../data/mock'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -16,6 +16,7 @@ import { addDays, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, star
 import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
+import { useActivePage } from '../../lib/active'
 import { EventDetail, EventForm, defaultSlot, findDocPath, type FormValues, type Provenance } from './parts'
 import './calendar.css'
 
@@ -26,7 +27,8 @@ type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'crea
 const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
 
 export default function Page({ param, go }: PageProps) {
-  const { events, inbox, agents, docs, toast } = useStore()
+  const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
+  const { events, inbox, agents, docs, toast, putEvent } = useStore()
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
   const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
@@ -34,8 +36,6 @@ export default function Page({ param, go }: PageProps) {
   const [deskView, setDeskView] = useState<DeskView>('week')
   const [phoneView, setPhoneView] = useState<PhoneView>('three')
   const [anchor, setAnchor] = useState(() => startOfDay(NOW))
-  const [patches, setPatches] = useState<Record<string, Partial<Item>>>({})
-  const [created, setCreated] = useState<Item[]>([])
   const [side, setSide] = useState<Side>(null)
   const [onlyPending, setOnlyPending] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -44,8 +44,8 @@ export default function Page({ param, go }: PageProps) {
 
   useEffect(() => { const h = window.setTimeout(() => setLoading(false), 300); return () => window.clearTimeout(h) }, [])
 
-  /* ---------- data: store events + page-local overlay (patches / created) ---------- */
-  const items = useMemo(() => [...events.map(toItem), ...created].map((i) => ({ ...i, ...patches[i.id] })), [events, created, patches])
+  /* ---------- data: shared store events ---------- */
+  const items = useMemo(() => events.map(toItem), [events])
   const live = useMemo(() => items.filter((i) => i.status !== 'cancelled'), [items])
   const conflicts = useMemo(() => conflictMap(live), [live])
   const pendingCount = live.filter((i) => i.status === 'pending').length
@@ -77,14 +77,16 @@ export default function Page({ param, go }: PageProps) {
   const step = (dir: 1 | -1) => setAnchor((a) => (view === 'month' ? new Date(a.getFullYear(), a.getMonth() + dir, 1) : addDays(a, dir * ({ week: 7, day: 1, three: 3, agenda: 7 } as Record<string, number>)[view])))
   const goToday = () => setAnchor(startOfDay(NOW))
 
-  /* ---------- mutations: all overlay state + a Toast with undo ---------- */
-  const restorePatch = (id: string, prev: Partial<Item> | undefined) => setPatches((s) => { const n = { ...s }; if (prev) n[id] = prev; else delete n[id]; return n })
-  const shortWhen = (d: Date) => `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleDateString(loc, { weekday: 'short' })} ${hm(d)}`
-  const kbdSeries = useRef<{ id: string; prev: Partial<Item> | undefined; timer: number; msg: string } | null>(null)
+  /* ---------- mutations: shared events + a Toast with undo ---------- */
+  const saveItem = (item: Item) => putEvent({ ...item, start: localIso(item.start), end: localIso(item.end) })
+  const restorePatch = (_id: string, prev: Item | undefined) => { if (prev) saveItem(prev) }
+  const shortWhen = (d: Date) => d.toLocaleDateString(loc, { month: 'numeric', day: 'numeric', weekday: 'short' }) + ' ' + hm(d)
+  const kbdSeries = useRef<{ id: string; prev: Item | undefined; timer: number; msg: string } | null>(null)
 
   const patch = (id: string, p: Partial<Item>, msg: string, tone?: 'ok') => {
-    const prev = patches[id]
-    setPatches((s) => ({ ...s, [id]: { ...s[id], ...p } }))
+    const prev = items.find((item) => item.id === id)
+    if (!prev) return
+    saveItem({ ...prev, ...p })
     toast(msg, { tone, undo: () => restorePatch(id, prev) })
   }
   const moveTo = (id: string, start: Date, end: Date, via: 'drag' | 'kbd' | 'form') => {
@@ -93,11 +95,11 @@ export default function Page({ param, go }: PageProps) {
     const msg = hits.length ? t('calendar.toast.movedConflict', { when: shortWhen(start), other: hits[0].title }) : t('calendar.toast.moved', { when: shortWhen(start) })
     if (via === 'kbd') {
       // arrow-key nudges: apply instantly, announce once when the user pauses
-      const s = kbdSeries.current && kbdSeries.current.id === id ? kbdSeries.current : { id, prev: patches[id], timer: 0, msg }
+      const s = kbdSeries.current && kbdSeries.current.id === id ? kbdSeries.current : { id, prev: items.find((item) => item.id === id), timer: 0, msg }
       window.clearTimeout(s.timer); s.msg = msg
       s.timer = window.setTimeout(() => { toast(s.msg, { undo: () => restorePatch(id, s.prev) }); kbdSeries.current = null }, 900)
       kbdSeries.current = s
-      setPatches((p) => ({ ...p, [id]: { ...p[id], start, end } }))
+      const item = items.find((item) => item.id === id); if (item) saveItem({ ...item, start, end })
       return
     }
     patch(id, { start, end }, msg)
@@ -105,9 +107,9 @@ export default function Page({ param, go }: PageProps) {
   const confirmItem = (it: Item) => patch(it.id, { status: 'confirmed' }, t('calendar.toast.confirmed', { title: it.title }), 'ok')
   const cancelItem = (it: Item) => { patch(it.id, { status: 'cancelled' }, t('calendar.toast.cancelled', { title: it.title })); setSide(null) }
   const createItem = (v: FormValues) => {
-    const item: Item = { id: `ev_new_${created.length + 1}`, title: v.title, start: v.start, end: v.end, allDay: v.allDay, status: 'confirmed', by: 'human', reminder: v.reminder, local: true }
-    setCreated((c) => [...c, item])
-    toast(t('calendar.toast.created', { title: v.title, when: shortWhen(v.start) }), { tone: 'ok', undo: () => { setCreated((c) => c.filter((x) => x.id !== item.id)); setSide(null) } })
+    const item: Item = { id: 'ev_new_' + Date.now(), title: v.title, start: v.start, end: v.end, allDay: v.allDay, status: 'confirmed', by: 'human', reminder: v.reminder, local: true }
+    saveItem(item)
+    toast(t('calendar.toast.created', { title: v.title, when: shortWhen(v.start) }), { tone: 'ok', undo: () => { saveItem({ ...item, status: 'cancelled' }); setSide(null) } })
     if (!days.some((d) => sameDay(d, v.start))) setAnchor(startOfDay(v.start))
     setSide({ kind: 'event', id: item.id })
   }
@@ -125,10 +127,10 @@ export default function Page({ param, go }: PageProps) {
     setSide({ kind: 'create', ...defaultSlot(anchor, mins) })
   }
   useEffect(() => {
-    if (!desktop || !side || cancelId) return
+    if (!desktop || !side || cancelId || !onActive) return
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setSide(null) }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [desktop, side, cancelId])
+  }, [desktop, side, cancelId, onActive])
 
   const provFor = (it: Item): Provenance => {
     if (it.by !== 'agent') return {}
