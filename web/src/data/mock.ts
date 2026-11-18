@@ -136,12 +136,14 @@ export function buildMock(lang: Lang) {
     { id: 'd_inbox', title: L('收件箱', 'Inbox'), path: 'inbox', type: 'folder', zone: 'open', children: [
       { id: 'd_tasks', title: L('杂事待办', 'Loose tasks'), path: 'inbox/tasks', type: 'tasks', zone: 'open', updatedAt: ago(20), by: 'agent' } ] },
     { id: 'd_journal', title: L('日记', 'Journal'), path: 'journal', type: 'folder', zone: 'open', children: [
-      { id: 'd_today', title: '2026-11-18', path: 'journal/2026-11-18', type: 'daily', zone: 'open', updatedAt: ago(6), by: 'agent' },
-      { id: 'd_yday', title: '2026-11-17', path: 'journal/2026-11-17', type: 'daily', zone: 'open', updatedAt: ago(700), by: 'human' } ] },
+      { id: 'd_journal_guide', title: 'AGENTS.md', path: 'journal/AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
+      { id: 'd_today', title: '2026-11-18', path: 'journal/2026/11/2026-11-18', type: 'daily', zone: 'open', updatedAt: ago(6), by: 'agent' },
+      { id: 'd_yday', title: '2026-11-17', path: 'journal/2026/11/2026-11-17', type: 'daily', zone: 'open', updatedAt: ago(700), by: 'human' } ] },
     { id: 'd_calendar', title: L('日历', 'Calendar'), path: 'calendar', type: 'folder', zone: 'open', children: [
       { id: 'd_cal_guide', title: 'AGENTS.md', path: 'calendar/AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
       { id: 'd_cal_2026_11', title: L('2026-11 日历', '2026-11 calendar'), path: 'calendar/2026-11', type: 'calendar', zone: 'open', updatedAt: ago(50), by: 'agent' } ] },
     { id: 'd_projects', title: L('项目', 'Projects'), path: 'projects', type: 'folder', zone: 'open', children: [
+      { id: 'd_projects_guide', title: 'AGENTS.md', path: 'projects/AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
       { id: 'd_pa', title: L('论文项目A', 'Paper-A'), path: 'projects/paper-a', type: 'project', zone: 'open', updatedAt: ago(35), by: 'agent', children: [
         { id: 'd_pa_log', title: L('论文项目A - 日志', 'Paper-A – Log'), path: 'projects/paper-a/log', type: 'project-log', zone: 'open', updatedAt: ago(35), by: 'agent' },
         { id: 'd_pa_dec', title: L('论文项目A - 决策', 'Paper-A – Decisions'), path: 'projects/paper-a/decisions', type: 'project-decisions', zone: 'open', updatedAt: ago(2000), by: 'human' } ] },
@@ -155,7 +157,8 @@ export function buildMock(lang: Lang) {
     { id: 'd_system', title: L('系统', 'System'), path: 'system', type: 'folder', zone: 'system', children: [
       { id: 'd_sys_guide', title: 'AGENTS.md', path: 'system/AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
       { id: 'd_rules', title: L('Agent 写作规则', 'Agent writing rules'), path: 'system/rules', type: 'system', zone: 'system', updatedAt: ago(9000), by: 'human' },
-      { id: 'd_home', title: L('首页工作台', 'Home workbench'), path: 'system/home', type: 'workbench', zone: 'system' } ] },
+      { id: 'd_home', title: L('首页工作台', 'Home workbench'), path: 'system/home', type: 'workbench', zone: 'system' },
+      { id: 'd_nav', title: L('导航', 'Navigation'), path: 'system/nav', type: 'nav', zone: 'system' } ] },
     { id: 'd_root_guide', title: 'AGENTS.md', path: 'AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
   ]
 

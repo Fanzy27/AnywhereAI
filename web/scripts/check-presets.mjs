@@ -17,6 +17,16 @@ const { validate } = await load('../src/pages/docs/validate.ts')
 const { parseWorkbench } = await load('../src/lib/workbenchDoc.ts')
 const { WIDGET_IDS } = await load('../src/lib/workbench.ts')
 const S = await load('../src/lib/skills.ts')
+const { parseShardPath } = await load('../src/lib/shard.ts')
+const { shapeTree } = await load('../src/lib/docTree.ts')
+// the PackNode list nested by folders only (documents under a document stay siblings, as scanned files would)
+const ownerTree = (pack) => {
+  const nodes = pack.tree.map((t) => ({ id: t.path, title: t.title.zh, path: t.path, type: t.type, zone: t.zone ?? 'open' }))
+  const by = new Map(nodes.map((n) => [n.path, n])), roots = []
+  for (const n of nodes) { let parent = n.path, pn; while (parent.includes('/') && !pn) { parent = parent.slice(0, parent.lastIndexOf('/')); const c = by.get(parent); if (c?.type === 'folder') pn = c }   // nearest FOLDER ancestor only: owners must be derived by shapeTree, not pre-nested
+    if (pn) (pn.children ??= []).push(n); else roots.push(n) }
+  return roots
+}
 
 let bad = 0, n = 0
 const ok = (name, fn) => { try { fn(); n++; console.log('✓', name) } catch (e) { bad++; console.log('✗', name, '\n   ', e.message.slice(0, 700)) } }
@@ -63,7 +73,7 @@ ok('tree and docs agree; dir guides are type guide; paths unique and inside the 
   }
 })
 ok('every directory a pack adds has an AGENTS.md', () => {
-  for (const pack of P.PACKS) for (const t of pack.tree.filter((x) => x.type === 'folder' && !x.path.includes('/') && x.path !== 'research')) assert.ok(`${t.path}/AGENTS.md` in pack.docs, `${pack.id}: ${t.path}/ lacks AGENTS.md`)
+  for (const pack of P.PACKS) for (const t of pack.tree.filter((x) => x.type === 'folder' && !x.path.includes('/') && x.path !== 'research')) assert.ok(`${t.path}/AGENTS.md` in pack.docs || Object.values(GUIDE_PATHS).includes(`${t.path}/AGENTS.md`), `${pack.id}: ${t.path}/ lacks AGENTS.md`)
 })
 ok('guides mention what they should: root points at /restore-pack and the pack tools; pack dir guides name their folder rules', () => {
   for (const lang of ['zh', 'en']) {
@@ -74,6 +84,39 @@ ok('guides mention what they should: root points at /restore-pack and the pack t
 })
 ok('the packs differ from each other in home layout', () => {
   const homes = P.PACKS.map((p) => p.home.zh); assert.equal(new Set(homes).size, homes.length)
+})
+
+ok('hierarchy: every pack seeds a sharded journal note for today; shard paths valid; journal/projects rules ship as resident guides', () => {
+  for (const pack of P.PACKS) for (const lang of ['zh', 'en']) {
+    const j = Object.keys(pack.docs).filter((p) => p.startsWith('journal/') && !p.endsWith('AGENTS.md'))
+    assert.deepEqual(j, ['journal/2026/11/2026-11-18'], `${pack.id}: journal seed`)
+    assert.ok(parseShardPath(j[0])?.ok); assert.ok(!Object.keys(pack.docs).some((p) => /^journal\/\d{4}-\d{2}-\d{2}$/.test(p)), 'flat journal path')
+    assert.match(pack.docs[j[0]][lang], /^---\ntype: daily\ncreated: 2026-11-18\n---\n# 2026-11-18 /)
+    assert.ok(pack.tree.some((t) => t.path === 'journal/2026' && t.type === 'folder') && pack.tree.some((t) => t.path === 'journal/2026/11' && t.type === 'folder'))
+    const guides = P.packDocs(pack.id, lang).filter((d) => d.kind === 'guide').map((d) => d.path)
+    for (const g of ['journal/AGENTS.md', 'projects/AGENTS.md']) assert.ok(guides.includes(g), g)
+    assert.ok(GUIDES[lang]['journal/AGENTS.md'].includes('journal/YYYY/MM/YYYY-MM-DD'))
+  }
+})
+ok('hierarchy: a pack project is an owner doc projects/<id>.md with sub-docs under projects/<id>/ (researcher, developer); no pack doc is flat under journal/', () => {
+  for (const id of ['researcher', 'developer']) {
+    const pack = P.PACKS.find((p) => p.id === id)
+    const owners = pack.tree.filter((t) => t.type === 'project'); assert.equal(owners.length, 1, id)
+    const o = owners[0].path
+    assert.match(o, /^projects\/[a-z0-9-]+$/)
+    const kids = Object.keys(pack.docs).filter((p) => p.startsWith(o + '/'))
+    assert.deepEqual(kids.sort(), [o + '/decisions', o + '/log'])
+    assert.ok(pack.docs[o].zh.includes('type: project')); assert.ok(pack.docs[o].zh.includes(`[[${o}/log]]`))
+    const shaped = shapeTree(ownerTree(pack), 'zh')
+    const proj = shaped.find((n) => n.path === 'projects').children.find((n) => n.path === o)
+    assert.deepEqual(proj.children.map((c) => c.path).sort(), kids)             // nested under its owner, not siblings
+    assert.ok(!shaped.find((n) => n.path === 'projects').children.some((n) => n.path.startsWith(o + '/')))
+  }
+})
+ok('hierarchy: shaped pack tree groups the journal as year → month', () => {
+  const pack = P.PACKS[0], tree = shapeTree(ownerTree(pack), 'en')
+  const jr = tree.find((n) => n.path === 'journal'); assert.deepEqual(jr.children.map((c) => c.path), ['journal/2026']); assert.equal(jr.children[0].virtual, true)
+  assert.deepEqual(jr.children[0].children.map((c) => c.path), ['journal/2026/11']); assert.deepEqual(jr.children[0].children[0].children.map((c) => c.path), ['journal/2026/11/2026-11-18'])
 })
 
 /* ------------------------------------------------------------------ reset logic */

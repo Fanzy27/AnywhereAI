@@ -47,7 +47,7 @@ export const SearchBox = forwardRef<HTMLInputElement, { value: string; onChange:
 })
 
 /* ---------- tree ---------- */
-export function Tree({ nodes, current, open, toggle, onOpen, recentAgent }: { nodes: DocNode[]; current?: string; open: Set<string>; toggle: (p: string) => void; onOpen: (p: string) => void; recentAgent: (n: DocNode) => boolean }) {
+export function Tree({ nodes, current, open, toggle, onOpen, recentAgent, iconOf }: { nodes: DocNode[]; current?: string; open: Set<string>; toggle: (p: string) => void; onOpen: (p: string) => void; recentAgent: (n: DocNode) => boolean; iconOf?: (n: DocNode) => LucideIcon | undefined }) {
   const t = useT()
   const visible = nodes.filter((n) => n.zone !== 'sealed')
   const hasAgent = (n: DocNode): boolean => recentAgent(n) || !!n.children?.some(hasAgent)
@@ -55,7 +55,7 @@ export function Tree({ nodes, current, open, toggle, onOpen, recentAgent }: { no
     const isFolder = n.type === 'folder'
     const kids = (n.children ?? []).filter((c) => c.zone !== 'sealed')
     const expanded = open.has(n.path)
-    const Ic = isFolder ? (expanded ? FolderOpen : Folder) : typeIcon(n.type)
+    const Ic = isFolder ? (iconOf?.(n) ?? (expanded ? FolderOpen : Folder)) : typeIcon(n.type)
     const dot = isFolder ? (!expanded && hasAgent(n)) : recentAgent(n)
     return (
       <li key={n.id} role="none">

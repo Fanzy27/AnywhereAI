@@ -17,6 +17,7 @@ import { Markdown, QueryBlock, type MdCtx } from '../docs/markdown'
 import { SectionHeader, cx } from '../../ui'
 import '../docs/docs.css'
 import type { DocNode } from '../../data/types'
+import { redirectPath } from '../../lib/shard'
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
 
@@ -26,7 +27,7 @@ export function useDocLookup() {
   const files = useMemo(() => flat(docs).filter((n) => n.type !== 'folder'), [docs])
   const find = useCallback((target: string) => {
     const lc = target.toLowerCase()
-    return files.find((n) => n.path === target) ?? files.find((n) => n.title.toLowerCase() === lc) ?? null
+    return files.find((n) => n.path === redirectPath(target)) ?? files.find((n) => n.title.toLowerCase() === lc) ?? null
   }, [files])
   const bodyOf = useCallback((path: string) => documentBodies[path] ?? BODIES[lang][path], [documentBodies, lang])
   return { find, bodyOf }

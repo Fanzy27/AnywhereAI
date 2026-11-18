@@ -66,7 +66,8 @@ export function startMockRun(o: MockRunOptions): MockRun {
     // `/<skill> …`: the agent reads the guide chain first (doc_read attaches it), then plans. The mock never writes documents.
     const inv = matchSkill(o.prompt)
     if (inv) {
-      const target = 'system/home'
+      // customize-docs edits the home page; docs-structure works on directories (the mock reads a project path so the projects/ guide shows up in the chain)
+      const target = inv.skill.id === 'docs-structure' ? 'projects/paper-a' : 'system/home'
       const chain = attachGuides(target, (p) => BODIES[o.lang][p])
       for (const g of chain.guides) {
         const id = `g_${g.path}_${uid}`
@@ -80,8 +81,8 @@ export function startMockRun(o: MockRunOptions): MockRun {
       emit({ t: 'tool.update', callId: rid, status: 'done', output: L('已读取，并附带规则链：', 'Read, with its guide chain attached: ') + chain.guides.map((g) => g.path).join(' → ') })
       emit({ t: 'plan', entries: inv.skill.steps[o.lang].map((text, k) => ({ text, status: k === 0 ? 'done' as const : k === 1 ? 'running' as const : 'pending' as const })) })
       yield* streamText(`a_${uid}`, L(
-        `已按 /${inv.skill.id} 读完规则链（${chain.guides.map((g) => g.path).join(' → ')}）。${inv.rest ? `你的要求：「${inv.rest}」。` : ''}下一步我会先告诉你要改哪些卡片、等你确认，再写入 ${target} 并校验。演示环境里我没有真的改文档。`,
-        `I read the guide chain for /${inv.skill.id} (${chain.guides.map((g) => g.path).join(' → ')}). ${inv.rest ? `Your request: “${inv.rest}”. ` : ''}Next I will tell you which cards I would change, wait for your OK, then write ${target} and validate it. In this demo I did not change any document.`))
+        `已按 /${inv.skill.id} 读完规则链（${chain.guides.map((g) => g.path).join(' → ')}）。${inv.rest ? `你的要求：「${inv.rest}」。` : ''}${inv.skill.id === 'docs-structure' ? '下一步我会先盘点现有目录与 system/nav，告诉你要建、移或挂哪些路径（涉及 system/nav 要你确认），再用 doc_create / doc_move 执行并校验。' : `下一步我会先告诉你要改哪些卡片、等你确认，再写入 ${target} 并校验。`}演示环境里我没有真的改文档。`,
+        `I read the guide chain for /${inv.skill.id} (${chain.guides.map((g) => g.path).join(' → ')}). ${inv.rest ? `Your request: “${inv.rest}”. ` : ''}${inv.skill.id === 'docs-structure' ? 'Next I will survey existing directories and system/nav, tell you which paths I would create, move or mount (system/nav needs your OK), then run doc_create / doc_move and validate. ' : `Next I will tell you which cards I would change, wait for your OK, then write ${target} and validate it. `}In this demo I did not change any document.`))
       emit({ t: 'turn.end', turn: o.turn, reason: 'done' })
       return
     }

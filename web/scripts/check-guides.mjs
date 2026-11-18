@@ -5,12 +5,13 @@
 //  - every guide passes the document validator
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
 
 const load = async (rel) => {
   const out = await build({ entryPoints: [new URL(rel, import.meta.url).pathname], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent' })
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
-const { GUIDES, GUIDE_PATHS } = await load('../src/pages/docs/guides.ts')
+const { GUIDES, GUIDE_PATHS, JOURNAL_SHARDS, NAV_ERROR_CODES } = await load('../src/pages/docs/guides.ts')
 const { WIDGET_SPECS } = await load('../src/lib/workbench.ts')
 const { TODO_STATES, TODO_META_KEYS } = await load('../src/lib/mdTodos.ts')
 const { EVENT_STATUSES, EVENT_BYS, EVENT_TAGS, EVENT_META_KEYS } = await load('../src/lib/mdEvents.ts')
@@ -36,6 +37,15 @@ for (const lang of ['zh', 'en']) {
   need(lang, GUIDE_PATHS.calendar, 'event by values', EVENT_BYS)
   need(lang, GUIDE_PATHS.calendar, 'event tags', EVENT_TAGS.map((t) => '@' + t))
   need(lang, GUIDE_PATHS.calendar, 'event machine keys', EVENT_META_KEYS)
+  need(lang, GUIDE_PATHS.root, 'structure rules', ['system/nav', 'E_GUIDE_UNREAD', 'doc_move', 'doc_create', 'E_SHARD_PATH', 'shard:', '/docs-structure', '/customize-docs', ...Object.values(JOURNAL_SHARDS)])
+  need(lang, GUIDE_PATHS.root, 'approval + undo sections', [lang === 'zh' ? '哪些动作要用户批准' : 'What needs the user', lang === 'zh' ? '撤销' : 'Undo', lang === 'zh' ? '分片' : 'Sharding', lang === 'zh' ? '所有者规则' : 'owner rule'])
+  need(lang, GUIDE_PATHS.journal, 'journal shard patterns', [...Object.values(JOURNAL_SHARDS), 'E_SHARD_PATH', 'doc_create', 'E_DOC_EXISTS'])
+  need(lang, GUIDE_PATHS.projects, 'projects owner rule', ['doc_move', 'E_MOVE_OWNER_SPLIT', 'projects/<'])
+  need(lang, GUIDE_PATHS.system, 'system/nav format + codes', ['system/nav', 'type: nav', '## mounted', '## core', 'order', 'area', ...NAV_ERROR_CODES])
+  // lib/navDoc.ts is added by another agent: when it exists, every E_NAV_* code it defines must be in system/AGENTS.md
+  const navSrc = new URL('../src/lib/navDoc.ts', import.meta.url).pathname
+  if (existsSync(navSrc)) need(lang, GUIDE_PATHS.system, 'E_NAV_* codes of lib/navDoc.ts', [...new Set(readFileSync(navSrc, 'utf8').match(/E_NAV_[A-Z_]+/g) ?? [])])
+  else console.log('- lib/navDoc.ts not present yet: skipped code cross-check')
   for (const [path, body] of Object.entries(GUIDES[lang])) {
     const issues = validate(body)
     if (issues.length) { bad++; console.log(`✗ ${lang} ${path} fails validation: ${JSON.stringify(issues.slice(0, 3))}`) } else console.log(`✓ ${lang} ${path} validates`)

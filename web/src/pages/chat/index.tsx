@@ -123,13 +123,25 @@ export default function Page({ param, go }: PageProps) {
   const selId = selected?.id
   useEffect(() => { if (selId) markRead(selId) }, [selId, markRead, runs.data.events])
 
+  const quickNewRef = useRef<(a?: Agent) => void>(() => {})
   useEffect(() => {
-    const openNew = () => { if (newSessionAgent) setNewFor(newSessionAgent) }
+    const openNew = () => quickNewRef.current(newSessionAgent)
     window.addEventListener('anywhereai:new-chat', openNew)
     return () => window.removeEventListener('anywhereai:new-chat', openNew)
   }, [newSessionAgent])
 
 
+  // One click = a new session with defaults (the agent/chief titles it after the first message). Already in a blank session: do nothing.
+  const quickNew = (a?: Agent) => {
+    if (!a) return
+    const blank = selected && (runs.data.events[selected.id]?.length ?? 0) === 0 && base(selected).length === 0 && !runs.data.queue[selected.id]?.length
+    if (blank) { document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(); return }
+    const mine = sessions.filter((s) => s.agentId === a.id && s.cwd && s.state !== 'archived').sort((x, y) => y.lastAt.localeCompare(x.lastAt))
+    const cwd = mine[0]?.cwd ?? ''
+    const taken = cwd ? sessions.some((s) => s.cwd === cwd && s.writes && s.state !== 'archived') : false
+    createSession(a, '', cwd, !taken)
+  }
+  quickNewRef.current = quickNew
   const createSession = (a: Agent, title: string, cwd: string, writes: boolean) => {
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
     const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd || undefined, state: 'idle', startedBy: 'you', writes, lastAt: localIso(new Date(previous + 1000)) }
@@ -146,20 +158,20 @@ export default function Page({ param, go }: PageProps) {
     <div className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
       {(!phone || !selected || showNavigation) && (
         <>
-        {phone && (!selected || showNavigation) && <div className="chat-nav-head"><ChatTools go={go} onNew={() => newSessionAgent && setNewFor(newSessionAgent)} />{selected && <IconButton icon={ArrowLeft} label={t('chat.back')} onClick={() => setShowNavigation(false)} />}</div>}
+        {phone && (!selected || showNavigation) && <div className="chat-nav-head"><ChatTools go={go} onNew={() => quickNew(newSessionAgent)} />{selected && <IconButton icon={ArrowLeft} label={t('chat.back')} onClick={() => setShowNavigation(false)} />}</div>}
         <SessionList agents={ordered} sessions={sessions} messages={chat} unread={runs.data.unread} previews={previews} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading}
           onPick={(id) => { setShowNavigation(false); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); setNewFor(agent) } }} />
         </>
       )}
-      {!phone && !selected && <section className="chat-no-selection"><div className="chat-empty-tools"><ChatTools go={go} onNew={() => newSessionAgent && setNewFor(newSessionAgent)} /></div><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
+      {!phone && !selected && <section className="chat-no-selection"><div className="chat-empty-tools"><ChatTools go={go} onNew={() => quickNew(newSessionAgent)} /></div><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
       {selected && selAgent && (!phone || !showNavigation) && (
         <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={base(selected)} runs={runs} loading={loading} phone={phone}
-          onBack={() => setShowNavigation(true)} onNew={() => setNewFor(selAgent)} go={go}
+          onBack={() => setShowNavigation(true)} onNew={() => quickNew(selAgent)} go={go}
+          onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && s.title === t('chat.new.untitled') ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
           onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
           onArchive={() => { const next = sessions.filter((session) => session.agentId === selAgent.id && session.id !== selected.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived'); toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } }); go('chat', next?.id ?? selAgent.id) }} />
       )}
-      {newFor && <NewSession agent={newFor} sessions={sessions} onClose={() => setNewFor(null)} onCreate={createSession} />}
     </div>
   )
 }
@@ -237,10 +249,10 @@ function StateDot({ s }: { s: Session }) {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, onBack, onNew, onStopExternal, onResult, onArchive, go }: {
+function Conversation({ session, agent, sessions, base, runs, loading, phone, onTitle, onBack, onNew, onStopExternal, onResult, onArchive, go }: {
   session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onBack: () => void; onNew: () => void; onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onArchive: () => void; go: PageProps['go']
-}) {
+; onTitle?: (title: string) => void}) {
   const t = useT(); const lang = useLang()
   const { toast, online } = useStore()
   const tl = useTodoLaunch()
@@ -278,6 +290,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
 
   const send = (text: string, attachments: UserAttachment[]) => {
     const body = text || attachments.map((a) => a.name).join(', ')
+    // The agent (or the chief) names an untitled session from its first message; mocked here as a short summary of it.
+    if (session.title === t('chat.new.untitled')) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
   const stop = () => { if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
@@ -323,7 +337,6 @@ function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sess
   const { devices } = useStore()
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const dirs = Array.from(new Set(sessions.filter((s) => s.agentId === agent.id && s.cwd).map((s) => s.cwd!)))
-  const [title, setTitle] = useState('')
   const [cwd, setCwd] = useState(dirs[0] ?? '')
   const [writes, setWrites] = useState(true)
   const writer = cwd ? sessions.find((s) => s.cwd === cwd && s.writes && s.state !== 'archived') : undefined
@@ -333,8 +346,6 @@ function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sess
       <ConnectAgent open={connect} onClose={() => setConnect(false)} />
       <div className="stack gap-4">
         {dev && <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('chat.new.where', { device: dev.name })}</p>}
-        <div><label className="field-label" htmlFor="chat-new-title">{t('chat.new.name')}</label>
-          <input id="chat-new-title" className="input" data-autofocus value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('chat.new.namePh')} /></div>
         {cli && (
           <div><label className="field-label" htmlFor="chat-new-cwd">{t('chat.new.cwd')}</label>
             <input id="chat-new-cwd" className="input chat-mono" list="chat-new-dirs" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="~/code/…" />
@@ -351,7 +362,7 @@ function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sess
           <Button variant="ghost" onClick={() => setConnect(true)}>{t('cx.connect.open')}</Button>
           <span className="grow" />
           <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button variant="primary" onClick={() => onCreate(agent, title.trim(), cwd.trim(), writes && !writer)}>{t('chat.new.create')}</Button>
+          <Button variant="primary" onClick={() => onCreate(agent, '', cwd.trim(), writes && !writer)}>{t('chat.new.create')}</Button>
         </div>
       </div>
     </Overlay>

@@ -1,4 +1,9 @@
+import { defaultNavText } from '../lib/navDoc'
 import { F3, md, type PackDef } from './types'
+import { journalSeed, projectSeed } from './shared'
+
+const jr = journalSeed()
+const pj = projectSeed('first-service', { zh: '我的第一个项目', en: 'My first project' }, { zh: '写清要交付什么、给谁用、什么时候算完成。', en: 'State what ships, for whom, and when it counts as done.' })
 
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: compact', 'accent: default', 'cards: bordered', 'greeting: false', '---', '',
@@ -53,6 +58,8 @@ export const developer: PackDef = {
   name: { zh: '开发者', en: 'Developer' },
   description: { zh: '待办与 Agent 任务优先，带决策记录和运行手册。', en: 'To-dos and agent tasks first, with a decision log and a runbook.' },
   persona: { zh: '写代码、跑脚本、让 Agent 跑任务的人：工程师、数据工程师、独立开发者。', en: 'People who write code and hand tasks to agents: engineers, data engineers, indie developers.' },
+  // `system/nav`: this pack mounts its starter directories in the navigation (a directory not listed there stays out of it)
+  nav: { zh: defaultNavText('zh', [{ dir: 'dev', label: '开发', label_en: 'Dev', icon: 'code', order: 110, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'dev', label: '开发', label_en: 'Dev', icon: 'code', order: 110, area: 'knowledge' }]) },
   home: { zh: homeZh, en: homeEn },
   tree: [
     { path: 'dev', type: 'folder', title: { zh: '开发', en: 'Dev' } },
@@ -60,9 +67,13 @@ export const developer: PackDef = {
     { path: 'dev/backlog', type: 'tasks', title: { zh: '开发待办', en: 'Dev backlog' } },
     { path: 'dev/decisions', type: 'note', title: { zh: '决策记录', en: 'Decision log' } },
     { path: 'dev/runbook', type: 'note', title: { zh: '运行手册', en: 'Runbook' } },
+    ...jr.tree,
+    ...pj.tree,
   ],
   docs: {
     'dev/AGENTS.md': { zh: devGuideZh, en: devGuideEn }, 'dev/backlog': { zh: backlogZh, en: backlogEn },
     'dev/decisions': { zh: decisionsZh, en: decisionsEn }, 'dev/runbook': { zh: runbookZh, en: runbookEn },
+    ...jr.docs,
+    ...pj.docs,
   },
 }

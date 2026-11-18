@@ -1,4 +1,8 @@
+import { defaultNavText } from '../lib/navDoc'
 import { F3, md, type PackDef } from './types'
+import { journalSeed } from './shared'
+
+const jr = journalSeed()
 
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: default', 'cards: bordered', 'greeting: true', '---', '',
@@ -41,11 +45,14 @@ export const general: PackDef = {
   name: { zh: '通用 / 极简', en: 'General / minimal' },
   description: { zh: '收件箱、项目、日记、笔记；首页只有五张卡片。', en: 'Inbox, projects, journal, notes; five cards on home.' },
   persona: { zh: '不确定怎么分类、想先用起来再说的人。目录少，随用随建。', en: 'For anyone who wants to start now and organise later. Few folders, add more as needed.' },
+  // `system/nav`: this pack mounts its starter directories in the navigation (a directory not listed there stays out of it)
+  nav: { zh: defaultNavText('zh', [{ dir: 'notes', label: '笔记', label_en: 'Notes', icon: 'notebook', order: 110, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'notes', label: '笔记', label_en: 'Notes', icon: 'notebook', order: 110, area: 'knowledge' }]) },
   home: { zh: homeZh, en: homeEn },
   tree: [
     { path: 'notes', type: 'folder', title: { zh: '笔记', en: 'Notes' } },
     { path: 'notes/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'notes/start', type: 'note', title: { zh: '从这里开始', en: 'Start here' } },
+    ...jr.tree,
   ],
-  docs: { 'notes/AGENTS.md': { zh: notesGuideZh, en: notesGuideEn }, 'notes/start': { zh: welcomeZh, en: welcomeEn } },
+  docs: { 'notes/AGENTS.md': { zh: notesGuideZh, en: notesGuideEn }, 'notes/start': { zh: welcomeZh, en: welcomeEn }, ...jr.docs },
 }

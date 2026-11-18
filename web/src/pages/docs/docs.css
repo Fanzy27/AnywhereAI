@@ -214,3 +214,12 @@ button.docs-wl:hover { text-decoration-color: var(--text); }
 .docs-home-heading h2 { font-size: var(--fs-xl); }
 .docs-side-top { display: flex; gap: var(--s2); align-items: center; } .docs-side-top > :first-child { flex: 1; min-width: 0; }
 .docs-newnote { padding-bottom: var(--s2); }
+
+/* ---- All files (AllFiles.tsx) ---- */
+.docs-all-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.docs-all-row { display: flex; align-items: center; gap: var(--s-2, 8px); padding: 2px 0 2px calc(var(--depth, 0) * 18px); min-height: 34px; }
+.docs-all-row.is-unmounted > .docs-all-name { opacity: .85; }
+.docs-all-name { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; text-align: left; background: none; border: 0; padding: 4px 6px; border-radius: 6px; color: inherit; cursor: pointer; }
+.docs-all-name:hover { background: var(--surface-2, rgba(127,127,127,.12)); }
+.docs-all-gap { width: 14px; flex: none; }
+.docs-all-path { margin-left: auto; font-size: 12px; }

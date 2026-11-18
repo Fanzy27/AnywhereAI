@@ -8,10 +8,10 @@
 
 | id | 名称 | 给谁 | 首页重点 | 起步目录 |
 |---|---|---|---|---|
-| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、最近文档、需要你、快速记录 | `notes/` |
-| `researcher` | 研究者 | 写论文、做实验 | 本周截止、在读清单、项目推进、Agent 状态 | `research/` `experiments/` |
-| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 待办、进行中的任务、常用命令、项目 | `dev/` |
-| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业、本周截止、课表、本周统计 | `courses/` |
+| `general` | 通用 / 极简 | 想先用起来的人（默认） | 日程、待办、最近文档、需要你、快速记录 | `notes/` `journal/`（分片） |
+| `researcher` | 研究者 | 写论文、做实验 | 本周截止、在读清单、项目推进、Agent 状态 | `research/` `experiments/` `journal/` `projects/first-paper`（所有者 + 子文档） |
+| `developer` | 开发者 | 写代码、让 Agent 跑任务 | 待办、进行中的任务、常用命令、项目 | `dev/` `journal/` `projects/first-service`（所有者 + 子文档） |
+| `student` | 学生 | 上课、交作业 | 日程（3 天）、作业、本周截止、课表、本周统计 | `courses/` `journal/` |
 
 每个包的每段文字都有 zh / en 两份。偏好 `aa.settings.v1` 里的 `pack` 记录当前包 id，`packApplied` 记录「包已写入过一次」（首次引导时写入，之后切换走 设置 → 首页）。旧值 `minimal` 读取时归并为 `general`。
 
@@ -36,6 +36,14 @@
 | `nav?` | 导航配置文档（`system/nav`）的占位；应用目前没有这篇文档，所有包都不设 |
 
 约定：包新增的每个顶层目录都要有 `AGENTS.md`（说明该目录的写作规则，开头让 Agent 先读根 `AGENTS.md`）；起步文档不放真实待办行（`- [ ] …`），免得污染首页待办；`@due` 只在行内代码之外写真实日期。
+
+### 3.0 层级与分片（custom-modules.md §5、§6）
+
+包里的骨架遵守两条结构规则，由 `src/presets/shared.ts` 的两个函数生成，`check-presets.mjs` 断言：
+
+- **日记分片**：每个包都带一篇今天的日记，路径 `journal/YYYY/MM/YYYY-MM-DD`（`journalSeed()` 用 `lib/shard.ts` 的 `journalPathOf`，不手拼；种子日期是应用的演示「今天」`NOW`）。`tree` 里含 `journal`、`journal/YYYY`、`journal/YYYY/MM` 三级文件夹节点。**不会**出现平铺的 `journal/2026-11-18`。导航树另按年/月自动分组（`lib/docTree.ts`），分组节点是虚拟节点，不来自包。
+- **项目所有者**：带项目的包（`researcher`、`developer`）用 `projectSeed()` 生成 `projects/<id>.md`（`type: project`）加 `projects/<id>/log`、`projects/<id>/decisions`。所有者 `x.md` 拥有同名目录 `x/`，树里子文档嵌在 `x` 下面；**所有者关系只由路径推导**，包里 `tree` 仍是平铺节点，由 `shapeTree` 嵌套。
+- **每个顶层目录的 AGENTS.md**：`journal/AGENTS.md`、`projects/AGENTS.md` 是三份之外的常驻指南（`GUIDE_PATHS`，所有包共用，描述分片/命名/所有者规则），包只为**自己新增**的目录写 `AGENTS.md`（`notes/`、`research/` …）。
 
 ### 3.1 包拥有哪些路径
 

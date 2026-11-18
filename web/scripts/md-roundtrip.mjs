@@ -5,6 +5,8 @@ import { parseTodos, serializeTodo, applyTodoPatch, appendTodo, removeTodo, vali
 import { parseEvents, serializeEvent, applyEventPatch, appendEvent, removeEvent, validateEvents, eventDocPath, newCalendarDoc } from '../src/lib/mdEvents.ts'
 import { seedMarkdown } from '../src/data/seedMd.ts'
 import { buildMock } from '../src/data/mock.ts'
+import { journalPathOf, weekPathOf, monthPathOf, shardOf, isoWeek, parseShardPath, legacyJournalRedirect, redirectPath, newJournalDoc } from '../src/lib/shard.ts'
+import { shapeTree, defaultOpenPaths, orderFromBody, pathIssues } from '../src/lib/docTree.ts'
 
 let n = 0
 const t = (name, fn) => { try { fn(); n++; console.log('✓', name) } catch (e) { console.log('✗', name, '\n ', e.message.split('\n').slice(0, 12).join('\n  ')); process.exitCode = 1 } }
@@ -147,7 +149,7 @@ t('events: parse all variants (timed, all-day, overnight, multi-day, plain line,
   assert.deepEqual([es[3].start, es[3].end, es[3].local, es[3].by], ['2026-11-23T00:00:00', '2026-11-25T23:59:00', true, 'sync'])
 })
 t('events: plain date lines outside calendar docs are ignored unless they carry an event comment', () => {
-  assert.equal(parseEvents('journal/2026-11-18', '- 2026-11-20 09:30-10:30 x\n- 2026-11-20 09:30-10:30 y <!-- event:z -->\n').length, 1)
+  assert.equal(parseEvents('journal/2026/11/2026-11-18', '- 2026-11-20 09:30-10:30 x\n- 2026-11-20 09:30-10:30 y <!-- event:z -->\n').length, 1)
 })
 t('events: patch one line; status / reschedule; unknown keys and agent marker survive', () => {
   assert.equal(applyEventPatch(CAL, 'e1', {}), CAL)
@@ -178,6 +180,65 @@ t('event validator: format, time order, status, meta, duplicate ids', () => {
   const is = validateEvents(bad, true)
   assert.deepEqual(is.map((i) => [i.code, i.line]), [['E_EVENT_TIME', 1], ['E_EVENT_TIME', 2], ['E_EVENT_STATUS', 2], ['E_DATE_FORMAT', 3], ['E_EVENT_FORMAT', 4], ['E_EVENT_META', 5], ['E_EVENT_ID_DUP', 5]])
   assert.ok(is.every((i) => i.expected && i.fix))
+})
+
+// ---- sharding + tree (spec custom-modules §5, §6) ----
+t('shard: paths of day / week / month, ISO week edge cases', () => {
+  assert.equal(journalPathOf('2026-11-18'), 'journal/2026/11/2026-11-18')
+  assert.equal(weekPathOf('2026-11-18'), 'journal/2026/2026-W47'); assert.equal(monthPathOf('2026-11-18'), 'journal/2026/2026-11')
+  assert.deepEqual(isoWeek('2027-01-01'), { year: 2026, week: 53 })          // a week belongs to the year of its Thursday
+  assert.equal(weekPathOf('2027-01-01'), 'journal/2026/2026-W53'); assert.equal(weekPathOf('2024-12-30'), 'journal/2025/2025-W01')
+  assert.equal(shardOf('fitness', '2026-11-18'), 'fitness/2026/11/2026-11-18'); assert.equal(shardOf('ledger', '2026-11-18', 'YYYY', 'food'), 'ledger/2026/food')
+})
+t('shard: parseShardPath accepts the layout, flags wrong folders / flat legacy, ignores guides', () => {
+  assert.equal(parseShardPath('journal/2026/11/2026-11-18').ok, true)
+  assert.equal(parseShardPath('journal/2026/10/2026-11-18').ok, false); assert.equal(parseShardPath('journal/2026/10/2026-11-18').expected, 'journal/2026/11/2026-11-18')
+  assert.equal(parseShardPath('journal/2026/2026-W47').ok, true); assert.equal(parseShardPath('journal/2026/2026-W60').ok, false); assert.equal(parseShardPath('journal/2026/2026-11').kind, 'month')
+  assert.equal(parseShardPath('journal/2026-11-18').legacy, true); assert.equal(parseShardPath('journal/AGENTS.md'), null); assert.equal(parseShardPath('projects/x'), null)
+})
+t('shard: old flat links redirect to the sharded path; a redirect table wins; other paths pass through', () => {
+  assert.equal(legacyJournalRedirect('journal/2026-11-17'), 'journal/2026/11/2026-11-17'); assert.equal(redirectPath('journal/2026-11-17'), 'journal/2026/11/2026-11-17')
+  assert.equal(legacyJournalRedirect('journal/2026/11/2026-11-17'), undefined); assert.equal(redirectPath('projects/paper-a'), 'projects/paper-a')
+  assert.equal(redirectPath('journal/2026-11-17', { 'journal/2026-11-17': 'journal/archive/x' }), 'journal/archive/x')
+  assert.match(newJournalDoc('2026-11-20', 'en'), /^---\ntype: daily\ncreated: 2026-11-20\n---\n# 2026-11-20 Friday\n\n## Focus/)
+})
+t('tree: journal groups by year → month (newest first, virtual nodes), latest year+month open, reviews after months', () => {
+  const leaf = (path, type = 'daily') => ({ id: path, title: path.split('/').pop(), path, type, zone: 'open' })
+  const docs = [{ id: 'j', title: 'Journal', path: 'journal', type: 'folder', zone: 'open', children: [leaf('journal/AGENTS.md', 'guide'),
+    leaf('journal/2026/11/2026-11-17'), leaf('journal/2026/11/2026-11-18'), leaf('journal/2026/10/2026-10-30'), leaf('journal/2026/2026-W47', 'review-week'), leaf('journal/2026/2026-11', 'review-month'), leaf('journal/2025/12/2025-12-31'),
+    leaf('journal/2026-11-16')] }]
+  const out = shapeTree(docs, 'zh'), j = out[0]
+  assert.equal(j.guide, 'journal/AGENTS.md')
+  const kids = j.children.map((c) => c.path)
+  assert.deepEqual(kids, ['journal/AGENTS.md', 'journal/2026', 'journal/2025'])
+  const y26 = j.children[1]; assert.equal(y26.virtual, true); assert.equal(y26.id, 'v:journal/2026')
+  assert.deepEqual(y26.children.map((c) => c.path), ['journal/2026/11', 'journal/2026/10', 'journal/2026/2026-W47', 'journal/2026/2026-11'])
+  assert.equal(y26.children[0].title, '11月'); assert.deepEqual(y26.children[0].children.map((c) => c.title), ['2026-11-18', '2026-11-17', '2026-11-16'])
+  assert.deepEqual(defaultOpenPaths(out), ['journal/2026', 'journal/2026/11'])
+  assert.deepEqual(shapeTree(out, 'zh'), out)                                   // idempotent
+})
+t('tree: x.md owns x/ (children nested under the parent), order then natural order, folders without owner stay folders', () => {
+  const n = (path, type = 'note', extra = {}) => ({ id: path, title: path, path, type, zone: 'open', ...extra })
+  const docs = [{ id: 'p', title: 'P', path: 'projects', type: 'folder', zone: 'open', children: [n('projects/b10', 'project'), n('projects/b2', 'project'), n('projects/a', 'project'), n('projects/a/log'), n('projects/a/log/day1'), n('projects/z', 'project', { order: 1 }), { id: 'f', title: 'F', path: 'projects/misc', type: 'folder', zone: 'open', children: [n('projects/misc/index'), n('projects/misc/q')] }] }]
+  const p = shapeTree(docs, 'en', { orderOf: (path) => (path === 'projects/b2' ? 0 : undefined) })[0]
+  assert.deepEqual(p.children.map((c) => c.path), ['projects/b2', 'projects/z', 'projects/a', 'projects/b10', 'projects/misc'])   // order 0,1 first; then natural a < b10 < misc
+  const a = p.children.find((c) => c.path === 'projects/a'); assert.deepEqual(a.children.map((c) => c.path), ['projects/a/log']); assert.deepEqual(a.children[0].children.map((c) => c.path), ['projects/a/log/day1'])
+  assert.equal(p.children.find((c) => c.path === 'projects/misc').landing, 'projects/misc/index')
+  assert.equal(orderFromBody('---\ntype: note\norder: 5\n---\n'), 5); assert.equal(orderFromBody('# x'), undefined)
+})
+t('tree: depth limits (§5.2)', () => {
+  assert.deepEqual(pathIssues('a/b/c/d/e/f/g/h'), []); assert.deepEqual(pathIssues('a/b/c/d/e/f/g/h/i'), ['E_TREE_DEPTH'])
+  assert.deepEqual(pathIssues('a/b/c/d/e', new Set(['a', 'a/b', 'a/b/c', 'a/b/c/d'])), ['E_TREE_OWNER_DEPTH']); assert.deepEqual(pathIssues('a/b', new Set(['a'])), [])
+})
+t('demo vault: no flat journal path remains; BODIES/tree/seed agree on the sharded paths; old flat link still resolves', () => {
+  for (const lang of ['zh', 'en']) {
+    const paths = Object.keys(BODIES[lang]).filter((p) => p.startsWith('journal/') && !p.endsWith('AGENTS.md'))
+    assert.ok(paths.length >= 2 && paths.every((p) => parseShardPath(p)?.ok), paths.join())
+    const tree = flatDocs(buildMock(lang).docs).map((d) => d.path)
+    for (const p of paths) assert.ok(tree.includes(p), p)
+    assert.ok(BODIES[lang]['projects/paper-a'].includes('[[journal/2026/11/2026-11-17|'))
+    assert.ok(BODIES[lang][redirectPath('journal/2026-11-17')])
+  }
 })
 
 console.log(`\n${n} checks passed${process.exitCode ? ' — with failures' : ''}`)

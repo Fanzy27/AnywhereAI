@@ -7,6 +7,7 @@
 import type { Lang } from '../../data/types'
 import { seedMarkdown } from '../../data/seedMd'
 import { defaultWorkbenchText } from '../../lib/workbenchDoc'
+import { defaultNavText } from '../../lib/navDoc'
 import { GUIDES } from './guides'
 
 const doc = (...lines: string[]) => lines.join('\n')
@@ -14,6 +15,7 @@ const Q = '```'
 
 const zh: Record<string, string> = {
   'system/home': defaultWorkbenchText('zh'),
+  'system/nav': defaultNavText('zh'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',
     '# 论文项目A', '',
@@ -26,7 +28,7 @@ const zh: Record<string, string> = {
     '## 待办', Q + 'query', 'tasks project=论文项目A', Q, '',
     '## 近期日志',
     '- [[projects/paper-a/log]]：评测环境已配好（今天）',
-    '- [[journal/2026-11-17|昨天的日记]]',
+    '- [[journal/2026/11/2026-11-17|昨天的日记]]',
     '- [[projects/paper-a/decisions]]：为什么先做小规模',
     '- 相关工作笔记：[[projects/paper-a/related-work]]',
   ),
@@ -59,7 +61,7 @@ const zh: Record<string, string> = {
     '## 待办', Q + 'query', 'tasks project=评测基础设施', Q, '',
     '## 近期日志', '- 评测环境已经配好（见 [[projects/paper-a/log]]）。',
   ),
-  'journal/2026-11-18': doc(
+  'journal/2026/11/2026-11-18': doc(
     '---', 'type: daily', 'created: 2026-11-18', '---',
     '# 2026-11-18 周三', '',
     '## 今日重点',
@@ -73,7 +75,7 @@ const zh: Record<string, string> = {
     '> 「今日重点」和「记录」是固定章节，Agent 会按它们写入，请不要删除。', '',
     '今天的待办在 [[projects/paper-a]] 里实时汇总。',
   ),
-  'journal/2026-11-17': doc(
+  'journal/2026/11/2026-11-17': doc(
     '---', 'type: daily', 'created: 2026-11-17', '---',
     '# 2026-11-17 周二', '',
     '## 今日重点',
@@ -138,6 +140,7 @@ const zh: Record<string, string> = {
 
 const en: Record<string, string> = {
   'system/home': defaultWorkbenchText('en'),
+  'system/nav': defaultNavText('en'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',
     '# Paper-A', '',
@@ -150,7 +153,7 @@ const en: Record<string, string> = {
     '## Open tasks', Q + 'query', 'tasks project=Paper-A', Q, '',
     '## Recent log',
     '- [[projects/paper-a/log]]: eval environment is ready (today)',
-    '- [[journal/2026-11-17|Yesterday’s journal]]',
+    '- [[journal/2026/11/2026-11-17|Yesterday’s journal]]',
     '- [[projects/paper-a/decisions]]: why we start small',
     '- Related-work notes: [[projects/paper-a/related-work]]',
   ),
@@ -183,7 +186,7 @@ const en: Record<string, string> = {
     '## Open tasks', Q + 'query', 'tasks project=Eval infra', Q, '',
     '## Recent log', '- The eval environment is ready (see [[projects/paper-a/log]]).',
   ),
-  'journal/2026-11-18': doc(
+  'journal/2026/11/2026-11-18': doc(
     '---', 'type: daily', 'created: 2026-11-18', '---',
     '# 2026-11-18 Wednesday', '',
     '## Focus',
@@ -197,7 +200,7 @@ const en: Record<string, string> = {
     '> “Focus” and “Notes” are fixed sections that agents write into — please keep them.', '',
     'Today’s tasks are collected live in [[projects/paper-a]].',
   ),
-  'journal/2026-11-17': doc(
+  'journal/2026/11/2026-11-17': doc(
     '---', 'type: daily', 'created: 2026-11-17', '---',
     '# 2026-11-17 Tuesday', '',
     '## Focus',
@@ -279,7 +282,7 @@ export const revisions = (path: string, lang: Lang): Revision[] | null => {
       { by: me, agent: false, ago: 2000, summary: L(lang, '改写「目标」', 'Rewrote “Goal”') },
       { by: me, agent: false, ago: 60 * 24 * 40, summary: L(lang, '创建项目', 'Created the project') },
     ]
-    case 'journal/2026-11-18': return [
+    case 'journal/2026/11/2026-11-18': return [
       { by: ex, agent: true, ago: 6, summary: L(lang, '新增待办「整理评测环境路径」', 'Added task “Write down the eval environment paths”') },
       { by: ex, agent: true, ago: 35, summary: L(lang, '记录评测环境已配好', 'Logged that the eval environment is ready') },
       { by: me, agent: false, ago: 60 * 3, summary: L(lang, '创建今天的日记', 'Created today’s journal') },

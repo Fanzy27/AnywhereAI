@@ -1,4 +1,8 @@
+import { defaultNavText } from '../lib/navDoc'
 import { F3, md, type PackDef } from './types'
+import { journalSeed } from './shared'
+
+const jr = journalSeed()
 
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: relaxed', 'accent: warm', 'cards: bordered', 'greeting: true', '---', '',
@@ -49,15 +53,19 @@ export const student: PackDef = {
   name: { zh: '学生', en: 'Student' },
   description: { zh: '课表、作业、笔记；首页突出本周截止。', en: 'Timetable, assignments, notes; home highlights this week’s deadlines.' },
   persona: { zh: '在校学生：上课、交作业、准备考试。', en: 'Students in school: classes, homework, exams.' },
+  // `system/nav`: this pack mounts its starter directories in the navigation (a directory not listed there stays out of it)
+  nav: { zh: defaultNavText('zh', [{ dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'courses', label: '课程', label_en: 'Courses', icon: 'graduation-cap', order: 110, area: 'knowledge' }]) },
   home: { zh: homeZh, en: homeEn },
   tree: [
     { path: 'courses', type: 'folder', title: { zh: '课程', en: 'Courses' } },
     { path: 'courses/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'courses/timetable', type: 'note', title: { zh: '课表', en: 'Timetable' } },
     { path: 'courses/assignments', type: 'tasks', title: { zh: '作业', en: 'Assignments' } },
+    ...jr.tree,
   ],
   docs: {
     'courses/AGENTS.md': { zh: courseGuideZh, en: courseGuideEn },
     'courses/timetable': { zh: ttZh, en: ttEn }, 'courses/assignments': { zh: asZh, en: asEn },
+    ...jr.docs,
   },
 }

@@ -3,13 +3,15 @@
 // Pure function, no React. Issues carry a code + line + params; the page turns them into localized text (docs.err.<CODE>.*).
 
 import { validateWorkbench, type WbIssueCode } from '../../lib/workbenchDoc'
+import { validateNav, type NavIssueCode } from '../../lib/navDoc'
+export { needsApproval } from '../../lib/approval'
 import { validateTodos } from '../../lib/mdTodos'
 import { validateEvents } from '../../lib/mdEvents'
 import type { MdIssueCode } from '../../lib/mdCore'
 import { fenceClose, fenceOpen } from '../../lib/mdCore'
 import { guideIssue, type GuideReceipt, type WriteSource } from '../../lib/guides'
 
-export type IssueCode = WbIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
+export type IssueCode = WbIssueCode | NavIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
   | 'E_DATE_FORMAT' | 'E_TASK_FORMAT' | 'E_SECTION_MISSING' | 'E_MARK_FORMAT' | 'E_QUERY_VERB' | 'E_FENCE_UNCLOSED'
 
@@ -17,9 +19,10 @@ export type IssueCode = WbIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
 export interface Issue { code: IssueCode; line: number; params: Record<string, string | number>; expected?: string; fix?: string }
 
 /** Who writes and what that session has read: enables the E_GUIDE_UNREAD rule (agent writes only). */
-export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined }
+export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined
+  /** vault lookup for `system/nav` (E_NAV_DIR_MISSING); omitted = that check is skipped */ hasDir?: (dir: string) => boolean }
 
-export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide']
+export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav']
 export const REQUIRED_KEYS = ['type', 'created']
 const DATE_KEYS = ['created', 'updated', 'date', 'due', 'deadline']
 
@@ -72,6 +75,7 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     for (const k of REQUIRED_KEYS) if (!fm.fields[k]) out.push({ code: 'E_FM_REQUIRED', line: fm.lineOf[k] ?? 1, params: { key: k } })
     if (fm.fields.type && !KNOWN_TYPES.includes(fm.fields.type)) out.push({ code: 'E_FM_TYPE', line: fm.lineOf.type, params: { value: fm.fields.type, list: KNOWN_TYPES.join(', ') } })
     if (fm.fields.type === 'workbench') out.push(...validateWorkbench(body))
+    if (fm.fields.type === 'nav') out.push(...validateNav(body, { hasDir: write?.hasDir }))
     for (const k of DATE_KEYS) {
       const v = fm.fields[k]
       if (v && !isRealDate(v)) out.push({ code: 'E_DATE_FORMAT', line: fm.lineOf[k], params: { where: k, value: v } })

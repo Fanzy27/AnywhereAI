@@ -1,0 +1,77 @@
+// "All files": every document path of the vault, not only what the navigation lists (spec custom-modules.md §3.5, safety net of docOrder in lib/mdIndex.ts).
+// Pure functions over the tree + the paths that have a body. No React.
+import type { DocNode, Lang } from '../data/types'
+import { isMounted, topDir, type NavView } from './navDoc'
+
+const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
+
+/** Normalise a path coming from outside (Finder, git, sync): no extension `.md`, no leading `./` or `/`. null = ignored (hidden, temp, not Markdown). */
+export function normalizeExternalPath(p: string): string | null {
+  const s = p.replace(/\\/g, '/').replace(/^\.?\//, '')
+  const parts = s.split('/').filter(Boolean)
+  if (!parts.length || parts.some((x) => x.startsWith('.') || x === 'node_modules')) return null
+  const last = parts[parts.length - 1]
+  if (!/\.md$/i.test(last) || /\.tmp$/i.test(last) || last.startsWith('~$')) return null
+  parts[parts.length - 1] = last.replace(/\.md$/i, '')
+  return parts.join('/')
+}
+
+const titleOf = (path: string, body: string | undefined) => body?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()!
+const typeOf = (body: string | undefined) => body?.match(/^---\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note'
+
+/**
+ * Bodies that have no tree node (user notes, docs created by agents or by an external scan) get a node; missing folders are created.
+ * Returns `docs` itself when nothing is missing.
+ */
+export function withBodyNodes(docs: DocNode[], bodyPaths: readonly string[], bodyOf: (path: string) => string | undefined, lang: Lang): DocNode[] {
+  const have = new Set(flat(docs).map((n) => n.path))
+  const want = [...new Set(bodyPaths)].filter((p) => !have.has(p)).sort()
+  if (!want.length) return docs
+  let tree = docs
+  const insert = (nodes: DocNode[], node: DocNode, parent: string): DocNode[] => {
+    if (!parent) return [...nodes, node]
+    if (nodes.some((n) => n.path === parent)) return nodes.map((n) => n.path === parent ? { ...n, children: [...(n.children ?? []), node] } : n)
+    return nodes.map((n) => n.children && parent.startsWith(n.path + '/') ? { ...n, children: insert(n.children, node, parent) } : n)
+  }
+  const folderName = (path: string) => path.split('/').pop()!
+  const addFolder = (path: string) => {
+    if (have.has(path)) return
+    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+    if (parent) addFolder(parent)
+    tree = insert(tree, { id: 'd_ext_' + path.replace(/[^\w]+/g, '_'), title: folderName(path), path, type: 'folder', zone: 'open' }, parent); have.add(path)
+  }
+  for (const p of want) {
+    const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''
+    if (parent) addFolder(parent)
+    const body = bodyOf(p)
+    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(body), zone: 'open', by: 'human' }, parent); have.add(p)
+  }
+  void lang
+  return tree
+}
+
+export interface FileRow { path: string; name: string; depth: number; isDir: boolean; title?: string; type?: string; top: string; mounted: boolean }
+
+/** Every directory and document path as a sorted tree-order list (directories first inside a directory is NOT applied: plain path order, like a file manager). */
+export function allFileRows(docs: DocNode[], view: NavView): FileRow[] {
+  const rows = new Map<string, FileRow>()
+  const add = (path: string, isDir: boolean, title?: string, type?: string) => {
+    const parts = path.split('/')
+    rows.set(path, { path, name: parts[parts.length - 1], depth: parts.length - 1, isDir, title, type, top: parts[0], mounted: isMounted(view, path) })
+  }
+  const walk = (nodes: DocNode[]) => {
+    for (const n of nodes) {
+      if (n.zone === 'sealed') continue
+      add(n.path, n.type === 'folder', n.title, n.type)
+      const parts = n.path.split('/')
+      for (let i = 1; i < parts.length; i++) { const d = parts.slice(0, i).join('/'); if (!rows.has(d)) add(d, true) }
+      if (n.children) walk(n.children)
+    }
+  }
+  walk(docs)
+  // a node with children (a document that owns a folder) is a document, not a directory; plain folders stay directories
+  return [...rows.values()].sort((a, b) => a.path.localeCompare(b.path))
+}
+
+export const unmountedTopDirs = (rows: FileRow[]) => [...new Set(rows.filter((r) => r.isDir && r.depth === 0 && !r.mounted).map((r) => r.path))]
+export { topDir }

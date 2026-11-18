@@ -157,6 +157,12 @@ export interface DocNode {
   children?: DocNode[]
   updatedAt?: string
   by?: 'human' | 'agent'
+  /** Optional tree fields (spec custom-modules §5.6; all derived by lib/docTree.ts, additive). */
+  landing?: string           // folder node whose `x/index` acts as the landing page (vault path)
+  virtual?: boolean          // auto group node (year / month of a sharded dir): no file behind it, `id` is `v:` + path
+  guide?: string             // path of the directory's AGENTS.md (shown as a small icon in the spec; still a child row today)
+  module?: string            // path of the directory's _module.md
+  order?: number             // frontmatter `order` (ascending, before natural order)
 }
 
 export interface Source {

@@ -4,6 +4,7 @@
 // Invoked from the chat composer as `/<id> …` (first-message prefix). The hub loads the same file for the agent.
 import type { Lang } from '../data/types'
 import customizeDocs from '../skills/customize-docs.md?raw'
+import docsStructure from '../skills/docs-structure.md?raw'
 import restorePack from '../skills/restore-pack.md?raw'
 
 export interface Skill {
@@ -45,7 +46,7 @@ export function parseSkill(raw: string): Skill {
   }
 }
 
-export const SKILLS: Skill[] = [parseSkill(customizeDocs), parseSkill(restorePack)]
+export const SKILLS: Skill[] = [parseSkill(customizeDocs), parseSkill(docsStructure), parseSkill(restorePack)]
 export const skillById = (id: string) => SKILLS.find((s) => s.id === id)
 
 /** `/customize-docs 请把…` → { skill, rest } ; null when the text does not start with a known skill invocation. */

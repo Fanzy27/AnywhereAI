@@ -1,4 +1,9 @@
+import { defaultNavText } from '../lib/navDoc'
 import { F3, md, type PackDef } from './types'
+import { journalSeed, projectSeed } from './shared'
+
+const jr = journalSeed()
+const pj = projectSeed('first-paper', { zh: '我的第一篇论文', en: 'My first paper' }, { zh: '写清这篇论文要回答的问题和截止日期。', en: 'State the question this paper answers and its deadline.' })
 
 const homeZh = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: cool', 'cards: bordered', 'greeting: true', '---', '',
@@ -61,6 +66,8 @@ export const researcher: PackDef = {
   name: { zh: '研究者', en: 'Researcher' },
   description: { zh: '论文、实验、阅读清单；首页突出本周截止与在读。', en: 'Papers, experiments, a reading list; home highlights deadlines and reading.' },
   persona: { zh: '写论文、做实验、追文献的人：研究生、博士后、研究员。', en: 'People who write papers, run experiments and follow the literature.' },
+  // `system/nav`: this pack mounts its starter directories in the navigation (a directory not listed there stays out of it)
+  nav: { zh: defaultNavText('zh', [{ dir: 'research', label: '研究', label_en: 'Research', icon: 'flask-conical', order: 110, area: 'knowledge' }, { dir: 'experiments', label: '实验', label_en: 'Experiments', icon: 'flask-conical', order: 120, area: 'knowledge' }]), en: defaultNavText('en', [{ dir: 'research', label: '研究', label_en: 'Research', icon: 'flask-conical', order: 110, area: 'knowledge' }, { dir: 'experiments', label: '实验', label_en: 'Experiments', icon: 'flask-conical', order: 120, area: 'knowledge' }]) },
   home: { zh: homeZh, en: homeEn },
   tree: [
     { path: 'research', type: 'folder', title: { zh: '研究', en: 'Research' } },
@@ -69,11 +76,15 @@ export const researcher: PackDef = {
     { path: 'experiments', type: 'folder', title: { zh: '实验', en: 'Experiments' } },
     { path: 'experiments/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
     { path: 'experiments/log', type: 'note', title: { zh: '实验日志', en: 'Experiment log' } },
+    ...jr.tree,
+    ...pj.tree,
   ],
   docs: {
     'research/AGENTS.md': { zh: researchGuideZh, en: researchGuideEn },
     'research/reading-list': { zh: readingZh, en: readingEn },
     'experiments/AGENTS.md': { zh: expGuideZh, en: expGuideEn },
     'experiments/log': { zh: logZh, en: logEn },
+    ...jr.docs,
+    ...pj.docs,
   },
 }

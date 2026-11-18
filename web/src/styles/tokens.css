@@ -5,7 +5,7 @@
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
 
   /* neutrals (warm gray) */
-  --bg: #f6f5f3;
+  --bg: #f5f4f1;
   --surface: #ffffff;
   --surface-2: #faf9f7;
   --surface-3: #f1f0ed;
@@ -16,17 +16,17 @@
   --text-3: #646a73;
 
   /* accent (indigo) = the single primary action per screen */
-  --accent: #4a56e2;
-  --accent-hover: #3d48cc;
-  --accent-soft: #eceefd;
+  --accent: #2f3e5c;
+  --accent-hover: #243049;
+  --accent-soft: #e9edf3;
   --on-accent: #ffffff;
 
   /* semantic */
-  --ok: #136c34;      --ok-soft: #e4f4ea;
-  --warn: #a64b06;    --warn-soft: #fdf1dc;
-  --danger: #c42b2b;  --danger-soft: #fbe6e6;  --on-danger: #ffffff;
-  --agent: #7c3aed;   --agent-soft: #f1eafd;   /* AI mark: written/proposed by an agent */
-  --info: #0e7490;    --info-soft: #e0f2f6;
+  --ok: #3f6b52;      --ok-soft: #e7efe9;
+  --warn: #8a6a2f;    --warn-soft: #f5eddb;
+  --danger: #a8453f;  --danger-soft: #f6e6e4;  --on-danger: #ffffff;
+  --agent: #6b5b95;   --agent-soft: #eeeaf5;   /* AI mark: written/proposed by an agent */
+  --info: #3d6b7d;    --info-soft: #e4edf1;
 
   /* spacing (4px grid) */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
@@ -66,16 +66,16 @@
   --text-2: #a7adb5;
   --text-3: #9097a1;
 
-  --accent: #8b94ff;
-  --accent-hover: #a1a8ff;
-  --accent-soft: #23264a;
-  --on-accent: #0f1030;
+  --accent: #9fb3d6;
+  --accent-hover: #b8c7e3;
+  --accent-soft: #232b3a;
+  --on-accent: #101827;
 
-  --ok: #4ade80;      --ok-soft: #14301f;
-  --warn: #fbbf24;    --warn-soft: #3a2c0d;
-  --danger: #f87171;  --danger-soft: #3d1a1a;  --on-danger: #1a0808;
-  --agent: #b794f6;   --agent-soft: #2a2040;
-  --info: #5bc7de;    --info-soft: #11323a;
+  --ok: #8fbf9f;      --ok-soft: #1a2a21;
+  --warn: #d4b36a;    --warn-soft: #2e2615;
+  --danger: #d98880;  --danger-soft: #331d1b;  --on-danger: #1a0808;
+  --agent: #b4a7d6;   --agent-soft: #262033;
+  --info: #86b3c4;    --info-soft: #17272d;
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, .4);
   --shadow-float: 0 10px 36px rgba(0, 0, 0, .55);

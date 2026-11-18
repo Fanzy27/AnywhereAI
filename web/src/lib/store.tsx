@@ -7,6 +7,8 @@ import { I18nProvider, translate } from './i18n'
 import { BODIES } from '../pages/docs/data'
 import { appendTodo, applyTodoPatch, removeTodo } from './mdTodos'
 import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendarDoc, removeEvent } from './mdEvents'
+import { normalizeExternalPath } from './allFiles'
+import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { setStatusBarDark } from './native'
 
@@ -25,11 +27,21 @@ function withCalendarNodes(docsIn: DocNode[], paths: string[], lang: Lang): DocN
   const docs = ensurePackNodes(docsIn, paths, lang)           // starter-pack documents (lib/presets.ts) get their tree nodes the same way
   const have = new Set(flatDocs(docs).map((n) => n.path))
   const missing = paths.filter((p) => CAL_RE.test(p) && !have.has(p)).sort()
-  if (!missing.length) return docs
+  if (!missing.length) return withJournalNodes(docs, paths, have, lang)
   const node = (path: string): DocNode => ({ id: 'd_cal_' + path.slice(9).replace('-', '_'), title: lang === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, path, type: 'calendar', zone: 'open', updatedAt: localIso(NOW), by: 'human' })
   const folder = docs.find((n) => n.path === 'calendar')
-  if (!folder) return [...docs, { id: 'd_calendar', title: lang === 'zh' ? '日历' : 'Calendar', path: 'calendar', type: 'folder', zone: 'open', children: missing.map(node) }]
-  return docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...missing.map(node)].sort((a, b) => a.path.localeCompare(b.path)) } : n)
+  if (!folder) return withJournalNodes([...docs, { id: 'd_calendar', title: lang === 'zh' ? '日历' : 'Calendar', path: 'calendar', type: 'folder', zone: 'open', children: missing.map(node) }], paths, have, lang)
+  return withJournalNodes(docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...missing.map(node)].sort((a, b) => a.path.localeCompare(b.path)) } : n), paths, have, lang)
+}
+/** Sharded journal documents created at runtime (journal/YYYY/MM/YYYY-MM-DD, weekly, monthly) need a tree node; the Docs page groups them by year / month (lib/docTree.ts). */
+function withJournalNodes(docs: DocNode[], paths: string[], have: Set<string>, lang: Lang): DocNode[] {
+  const want = paths.filter((p) => { const i = parseShardPath(p); return i?.ok && !have.has(p) }).sort()
+  if (!want.length) return docs
+  const type = (k: string) => k === 'daily' ? 'daily' : k === 'week' ? 'review-week' : 'review-month'
+  const nodes = want.map((path): DocNode => ({ id: 'd_jr_' + path.replace(/[^\w]+/g, '_'), title: path.slice(path.lastIndexOf('/') + 1), path, type: type(parseShardPath(path)!.kind), zone: 'open', updatedAt: localIso(NOW), by: 'human' }))
+  const folder = docs.find((n) => n.path === 'journal')
+  if (!folder) return [...docs, { id: 'd_journal', title: lang === 'zh' ? '日记' : 'Journal', path: 'journal', type: 'folder', zone: 'open', children: nodes }]
+  return docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...nodes] } : n)
 }
 /** An edit to one document: `update` rewrites its Markdown; `inverse` is how to take it back when the doc has been edited since (otherwise undo restores the prior text). */
 interface DocEdit { path: string; update: (md: string) => string; inverse?: (md: string) => string; create?: () => string }
@@ -37,6 +49,9 @@ const INBOX_TASKS = 'inbox/tasks'
 const without = <T extends object>(o: T, ...keys: string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k))) as T
 /** Patch that turns `a` into `b` (fields missing in `b` are cleared). */
 const fullPatch = <T extends object>(a: T, b: T): Partial<T> => { const out: Record<string, unknown> = {}; for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (k !== 'doc' && k !== 'id') out[k] = (b as Record<string, unknown>)[k]; return out as Partial<T> }
+
+/** One file reported by the scanner. `path` may carry `.md`; hidden / temp / non-Markdown files are ignored. */
+export interface ExternalFile { path: string; body?: string }
 
 interface Store extends Mock {
   lang: Lang; setLang: (l: Lang) => void
@@ -67,11 +82,15 @@ interface Store extends Mock {
   stopSession: (id: string) => void
   stopAll: () => void
   addCapture: (text: string) => void
+  /** The journal document of `date` (default: today) at its sharded path; created from the daily template when absent. Never builds the path by hand (lib/shard.ts). */
+  ensureJournalDoc: (date?: string) => { path: string; created: boolean; undo: () => void }
   putEvent: (event: CalEvent) => void
   putTask: (task: Task) => void
   removeTask: (id: string) => void
   documentBodies: Record<string, string>
   putDocumentBody: (path: string, body: string | undefined, metadata?: DocumentMeta) => void
+  /** Files that appeared outside the app (Finder / git / sync; the future vault scanner calls this). Unknown `.md` paths get a body, existing ones are left alone. Returns the new paths. */
+  syncExternalFiles: (files: ExternalFile[]) => string[]
   // prefs
   quietHours: { from: string; to: string }
   setQuietHours: (v: { from: string; to: string }) => void
@@ -130,6 +149,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setDocumentMeta((current) => ({ ...current, ...change }))
     setData((current) => ({ ...current, docs: applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
+  const syncExternalFiles = useCallback((files: ExternalFile[]): string[] => {
+    const added: string[] = []
+    for (const f of files) {
+      const path = normalizeExternalPath(f.path)
+      if (!path || bodyOf(path) !== undefined || added.includes(path)) continue
+      putDocumentBody(path, f.body ?? '', { updatedAt: localIso(NOW), by: 'human' }); added.push(path)
+    }
+    return added
+  }, [bodyOf, putDocumentBody])
+  useEffect(() => {
+    if (!import.meta.env.DEV) return
+    const w = window as unknown as { __aaDev?: Record<string, unknown> }
+    w.__aaDev = { ...w.__aaDev, syncExternalFiles }
+    return () => { if (w.__aaDev) delete w.__aaDev.syncExternalFiles }
+  }, [syncExternalFiles])
   /** One user gesture = one change per document, via putDocumentBody. Returns the undo (restores the prior text), or null when nothing changed. */
   const editDocs = useCallback((edits: DocEdit[]): (() => void) | null => {
     const rec: { path: string; before: string | undefined; after: string; meta?: DocumentMeta; inverses: ((md: string) => string)[] }[] = []
@@ -269,6 +303,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     createTodo({ ...todo, id, done: false, by: todo.by ?? 'human' })
     return id
   }, [createTodo])
+  const ensureJournalDoc = useCallback((date?: string) => {
+    const day = date ?? localIso(NOW).slice(0, 10), path = journalPathOf(day)
+    if (bodyOf(path) !== undefined) return { path, created: false, undo: () => {} }
+    putDocumentBody(path, newJournalDoc(day, langRef.current), { updatedAt: localIso(NOW), by: 'human' })
+    return { path, created: true, undo: () => putDocumentBody(path, undefined) }
+  }, [bodyOf, putDocumentBody])
   const addCapture = useCallback((text: string) => {
     const s = { id: `s_${Date.now()}`, kind: 'capture' as const, text, docTitle: tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(NOW), by: tr('common.you') }
     const undoDoc = createTodo({ id: s.id, text, done: false, by: 'human', due: localIso(NOW).slice(0, 10) })
@@ -394,11 +434,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const value: Store = useMemo(() => ({
     ...data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
-    toggleTodo, addTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, quietHours, setQuietHours,
-    putEvent, putTask, removeTask, documentBodies, putDocumentBody,
+    toggleTodo, addTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
+    putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody])
+  }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}</I18nProvider></Ctx.Provider>
 }

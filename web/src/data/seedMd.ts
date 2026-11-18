@@ -5,11 +5,12 @@ import type { DocNode, Lang } from './types.ts'
 import { buildMock } from './mock.ts'
 import { appendEvent, eventDocPath, newCalendarDoc } from '../lib/mdEvents.ts'
 import { serializeTodo } from '../lib/mdTodos.ts'
+import { journalPathOf } from '../lib/shard.ts'
 
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
 
 export const INBOX_TASKS_PATH = 'inbox/tasks'
-export const JOURNAL_TODAY_PATH = 'journal/2026-11-18'
+export const JOURNAL_TODAY_PATH = journalPathOf('2026-11-18')
 const TASK_LINE = /^- \[[ xX]\] (.*)$/
 
 export function seedMarkdown(base: Record<Lang, Record<string, string>>): Record<Lang, Record<string, string>> {

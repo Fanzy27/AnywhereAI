@@ -4,7 +4,7 @@
  * The one question this screen answers: "Where is the thing I wrote down? Let me find it, read it, and tweak it if needed."
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, Folder, Info, PanelLeft, PanelRightClose, PanelRightOpen, Pencil, Plus, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Folder, FolderTree, Info, PanelLeft, PanelRightClose, PanelRightOpen, Pencil, Plus, Sparkles, X } from 'lucide-react'
 import type { PageProps } from '../../App'
 import type { DocNode } from '../../data/types'
 import { ymd } from '../../data/mock'
@@ -14,9 +14,16 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, ConfirmDialog, IconButton, Overlay, Pill, SectionHeader, Skeleton } from '../../ui'
 import { DocumentHub, documentArea, type DocumentArea } from '../../features/DocumentHub'
+import { redirectPath } from '../../lib/shard'
+import { defaultOpenPaths, orderFromBody, shapeTree } from '../../lib/docTree'
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
 import { Markdown, type MdCtx } from './markdown'
 import { useActivePage } from '../../lib/active'
+import { applyNav, navView, NAV_PATH } from '../../lib/navDoc'
+import { allFileRows, withBodyNodes } from '../../lib/allFiles'
+import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
+import { AllFiles } from './AllFiles'
+import { NAV_ICON_MAP } from './navIcons'
 import { AboutPanel, DocRow, Editor, NotFound, SearchBox, SearchResults, Tree, ZoneGuide, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit } from './parts'
 import { parseFrontmatter, validate } from './validate'
 import './docs.css'
@@ -37,7 +44,13 @@ export default function Page({ param, go }: PageProps) {
   useEffect(() => { try { localStorage.setItem('aa.userNotes', JSON.stringify(notes)) } catch {} }, [notes])
   const [newOpen, setNewOpen] = useState(false)
   const [newTitle, setNewTitle] = useState('')
-  const docs = useMemo<DocNode[]>(() => notes.length ? [...baseDocs, { id: 'my-notes', title: t('docs.notes.folder'), path: 'my-notes', type: 'folder', zone: 'open', children: notes.map((n) => ({ id: n.path, title: n.title, path: n.path, type: 'note', zone: 'open' as const, by: 'human' as const, updatedAt: n.at })) }] : baseDocs, [baseDocs, notes, t])
+  const docsShaped = useMemo<DocNode[]>(() => shapeTree(notes.length ? [...baseDocs, { id: 'my-notes', title: t('docs.notes.folder'), path: 'my-notes', type: 'folder', zone: 'open', children: notes.map((n) => ({ id: n.path, title: n.title, path: n.path, type: 'note', zone: 'open' as const, by: 'human' as const, updatedAt: n.at })) }] : baseDocs, lang, { orderOf: (p) => orderFromBody(edits[p] ?? BODIES[lang][p]) }), [baseDocs, notes, t, lang, edits])
+  // every document of the vault: tree nodes + bodies without a node (created by agents / outside the app), so they open, search and show in "All files"
+  const docs = useMemo(() => withBodyNodes(docsShaped, [...Object.keys(BODIES[lang]), ...Object.keys(edits)], (p) => edits[p] ?? BODIES[lang][p], lang), [docsShaped, edits, lang])
+  // the navigation: only what `system/nav` lists (core directories always, system included)
+  const navV = useMemo(() => navView(edits[NAV_PATH] ?? BODIES[lang][NAV_PATH]), [edits, lang])
+  const navDocs = useMemo(() => applyNav(docs, navV, lang), [docs, navV, lang])
+  const fileRows = useMemo(() => allFileRows(docs, navV), [docs, navV])
   const [q, setQ] = useState('')
   const [metaEdits, setMetaEdits] = useState<Record<string, Meta>>({})
   const [drafts, setDrafts] = useState<Record<string, string>>({})
@@ -49,7 +62,7 @@ export default function Page({ param, go }: PageProps) {
   const [aboutOpen, setAboutOpen] = useState(true)
   const [aboutSheet, setAboutSheet] = useState(false)
   const [drawer, setDrawer] = useState(false)
-  const [open, setOpen] = useState<Set<string>>(() => new Set(['projects', 'journal', 'people']))
+  const [open, setOpen] = useState<Set<string>>(() => new Set(['projects', 'journal', 'people', ...defaultOpenPaths(docs)]))
   const [seen, setSeen] = useState<Set<string>>(() => new Set())   // docs whose agent change you've already opened
   const searchRef = useRef<HTMLInputElement>(null)
   const readRef = useRef<HTMLDivElement>(null)
@@ -79,13 +92,14 @@ export default function Page({ param, go }: PageProps) {
 
   const resolve = useCallback((target: string) => {
     const lc = target.toLowerCase()
-    const f = byPath.get(target) ?? files.find((x) => x.node.title.toLowerCase() === lc)
+    const f = byPath.get(redirectPath(target)) ?? files.find((x) => x.node.title.toLowerCase() === lc)
     return f && f.node.type !== 'folder' ? { path: f.node.path, title: f.node.title } : null
   }, [byPath, files])
   const openDoc = useCallback((p: string) => { setQ(''); setDrawer(false); go('docs', p) }, [go])
 
   const area: DocumentArea | undefined = ['projects', 'knowledge', 'life', 'journal', 'inbox'].includes(param?.slice(1) ?? '') && param?.startsWith('@') ? param.slice(1) as DocumentArea : undefined
-  const cur = param && !area ? byPath.get(param) : undefined
+  const showAll = param === '@all'
+  const cur = param && !area && !showAll ? byPath.get(redirectPath(param)) : undefined
   const isDoc = !!cur && cur.node.type !== 'folder'
   const curBody = cur ? bodyOf(cur) : ''
   const backlinks = useMemo(() => {
@@ -174,13 +188,15 @@ export default function Page({ param, go }: PageProps) {
   }
 
   /* ---------- pieces ---------- */
-  const tree = <Tree nodes={docs} current={param} open={open} toggle={toggle} onOpen={openDoc} recentAgent={recentAgent} />
+  const navIcon = useCallback((n: DocNode) => { const i = navV.shown.get(n.path)?.icon; return n.path.includes('/') || !i ? undefined : NAV_ICON_MAP[i] }, [navV])
+  const tree = <Tree nodes={navDocs} current={param} open={open} toggle={toggle} onOpen={openDoc} recentAgent={recentAgent} iconOf={navIcon} />
   const search = <SearchBox ref={searchRef} value={q} onChange={setQ} />
   const recent = useMemo(() => [...files].map((f) => ({ f, m: metaOf(f) })).sort((a, b) => a.m.ago - b.m.ago).slice(0, 6), [files, metaOf])
 
   const homeView = (
     <div className="docs-home stack gap-6">
-      <div className="docs-home-heading"><h2>{t('docs.hub.browse')}</h2><Button variant="ghost" onClick={() => go('today')}>{t('docs.hub.home')}</Button></div>
+      <div className="docs-home-heading"><h2>{t('docs.hub.browse')}</h2><span className="row gap-2"><Button variant="ghost" icon={FolderTree} onClick={() => go('docs', '@all')}>{t('docs.all.entry')}</Button><Button variant="ghost" onClick={() => go('today')}>{t('docs.hub.home')}</Button></span></div>
+      {!navV.ok && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.nav.broken')}</span></div>}
       <section className="docs-newnote" aria-label={t('docs.notes.new')}>
         {newOpen ? (
           <form className="row gap-2 wrap" onSubmit={(e) => { e.preventDefault(); createNote() }}>
@@ -262,6 +278,7 @@ export default function Page({ param, go }: PageProps) {
   let center: ReactNode
   if (loading) center = <div className="docs-skel" aria-busy="true" aria-label={t('common.loading')}>{[60, 100, 90, 100, 70, 100].map((w, i) => <Skeleton key={i} w={`${w}%`} h={i === 0 ? 28 : 16} />)}</div>
   else if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
+  else if (showAll) center = <div className="docs-pad"><AllFiles rows={fileRows} onOpen={openDoc} onBack={home} onAsk={(dir) => { prefillDraft(CHIEF_SESSION, t('docs.all.prefill', { dir })); go('chat', CHIEF_SESSION) }} /></div>
   else if (area) center = <div className="docs-pad">{areaView}</div>
   else if (param && !cur) center = <NotFound path={param} onHome={home} />
   else if (cur && isEditing) center = <Editor phone={phone} title={cur.node.title} body={curBody} draft={draft} setDraft={(v) => setDrafts((d) => ({ ...d, [cur.node.path]: v }))} attempted={attempted} issues={issues} onSave={save}

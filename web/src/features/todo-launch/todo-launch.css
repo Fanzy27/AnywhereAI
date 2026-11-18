@@ -4,9 +4,10 @@
 .tl-chip-static { cursor: default; }
 .tl-chip-static:hover { background: transparent; color: var(--text-2); }
 .tl-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tl-chip-attn { border-color: var(--warn); color: var(--warn); }
+.tl-chip-attn { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
 .tl-start { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 8px; border: 0; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent); font-size: var(--fs-xs); font-weight: 560; cursor: pointer; }
 .tl-start:hover { background: var(--accent); color: var(--on-accent); }
+.tl-start { font-weight: 540; letter-spacing: .01em; }
 @media (pointer: coarse) { .tl-chip, .tl-start { min-height: 32px; } }
 
 .tl { display: flex; flex-direction: column; gap: var(--s4); }
