@@ -5,7 +5,7 @@ import type { DocNode } from '../../data/types'
 import { NOW } from '../../data/mock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, EmptyState, Kbd, Pill, Segmented, cx } from '../../ui'
+import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
 import { validate, type Issue } from './validate'
@@ -70,7 +70,7 @@ export function Tree({ nodes, current, open, toggle, onOpen, recentAgent }: { no
             <Ic size={16} strokeWidth={1.75} aria-hidden />
             <span className="clamp-1">{n.title}</span>
             <ZoneMark zone={n.zone} />
-            {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')} />}
+            {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')}>•</span>}
           </button>
         </div>
         {kids.length > 0 && expanded && <ul role="group" className="docs-tlist">{kids.map((c) => row(c, depth + 1))}</ul>}
@@ -105,7 +105,7 @@ export function ZoneGuide() {
   return (
     <ul className="docs-zones">
       {rows.map((r) => (
-        <li key={r.z}><span className={cx('tile tile-md', r.z === 'personal' && 'tile-warn', r.z === 'system' && 'tile-info')}>{r.ic}</span>
+        <li key={r.z}><span className="tile tile-md">{r.ic}</span>
           <span><strong>{t(`docs.zone.${r.z}`)}</strong><span className="muted docs-zone-d">{t(`docs.zone.${r.z}.desc`)}</span></span></li>
       ))}
     </ul>
@@ -121,7 +121,7 @@ export function SearchResults({ q, hits, onOpen, onClear }: { q: string; hits: H
   return (
     <div className="docs-results">
       <p className="faint docs-results-n" aria-live="polite">{t('docs.search.count', { n: hits.length, q })}</p>
-      <div className="card card-flat list">
+      <div className="list docs-flat">
         {hits.map((h) => {
           const Ic = typeIcon(h.type)
           return (
@@ -160,7 +160,7 @@ export function AboutPanel({ node, zone, backlinks, revs, onOpen, hideTitle }: {
       <section aria-label={t('docs.about.authors')}>
         <div className="eyebrow">{t('docs.about.authors')}</div>
         <div className="row gap-2 wrap docs-about-b">
-          {authors.map(([name, agent]) => <Pill key={name} tone={agent ? 'agent' : undefined} icon={agent ? Sparkles : UserRound}>{name}</Pill>)}
+          {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <Sparkles size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
         </div>
       </section>
       <section aria-label={t('docs.about.backlinks')}>

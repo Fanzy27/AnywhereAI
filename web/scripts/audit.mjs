@@ -7,6 +7,7 @@ const { chromium } = require('playwright')
 const a = process.argv.slice(2)
 const arg = (n, d) => { const i = a.indexOf('--' + n); return i >= 0 ? a[i + 1] : d }
 const route = a[0]
+const batch = (arg('batch', '') || '').split(';').filter(Boolean).map((x) => { const [r, W, H, T, Lg] = x.split('|'); return { r, w: +W || 390, h: +H || 844, theme: T || 'light', lang: Lg || 'zh' } })
 const w = +arg('w', 390), h = +arg('h', 844), theme = arg('theme', 'light'), lang = arg('lang', 'zh'), shot = arg('shot', '')
 const clicks = a.flatMap((x, i) => (x === '--click' ? [a[i + 1]] : []))
 const phone = w < 720
@@ -22,6 +23,16 @@ const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
 try {
   await ready
   const browser = await chromium.launch()
+  const jobs = batch.length ? batch : [{ r: route, w, h, theme, lang }]
+  let bad = 0
+  for (const job of jobs) bad += await runOne(browser, job)
+  await browser.close()
+  if (batch.length) console.log(`\n${jobs.length - bad}/${jobs.length} clean`)
+  process.exitCode = bad ? 1 : 0
+} catch (e) { console.error(e.message); process.exitCode = 1 } finally { srv.kill() }
+
+async function runOne(browser, { r: route, w, h, theme, lang }) {
+  const phone = w < 720
   const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 2, hasTouch: phone, isMobile: phone, reducedMotion: 'reduce' })
   const page = await ctx.newPage()
   const errors = []
@@ -42,7 +53,8 @@ try {
     document.querySelectorAll('#main *').forEach((el) => {
       if (!vis(el)) return
       const b = el.getBoundingClientRect()
-      if (b.right > window.innerWidth + 1 && !el.closest('.pc-diff, pre, .scroll-x, [data-allow-overflow]')) { out.errors.push(`element overflows viewport: <${el.tagName.toLowerCase()} class="${(el.className || '').toString().slice(0, 40)}"> "${name(el)}" right=${Math.round(b.right)}`); }
+      const clipped = (() => { let e = el.parentElement; while (e && e !== document.body) { const cs = getComputedStyle(e); if (/(hidden|clip|auto|scroll)/.test(cs.overflowX) && e.getBoundingClientRect().right <= window.innerWidth + 1) return true; e = e.parentElement } return false })()
+      if (b.right > window.innerWidth + 1 && !clipped && !el.closest('.pc-diff, pre, .scroll-x, [data-allow-overflow]')) { out.errors.push(`element overflows viewport: <${el.tagName.toLowerCase()} class="${(el.className || '').toString().slice(0, 40)}"> "${name(el)}" right=${Math.round(b.right)}`); }
     })
     // 2 tap targets
     const min = phone ? 44 : 28
@@ -102,6 +114,6 @@ try {
   if (!process.argv.includes('--quiet')) { console.log('## outline (top left→right tag name)'); console.log(r.outline.join('\n')) }
   console.log(all.length || r.warns.length ? '## findings' : '## clean ✓')
   all.slice(0, 40).forEach((x) => console.log(x)); r.warns.slice(0, 25).forEach((x) => console.log('warn  ' + x))
-  await browser.close()
-  process.exitCode = all.length ? 1 : 0
-} catch (e) { console.error(e.message); process.exitCode = 1 } finally { srv.kill() }
+  await ctx.close()
+  return all.length ? 1 : 0
+}

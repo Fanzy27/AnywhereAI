@@ -18,6 +18,8 @@ export default {
   "today.tl.ongoing": "进行中",
   "today.tl.overdue": "逾期",
   "today.tl.agent": "Agent",
+  "today.tl.byAgent": "由 Agent 添加",
+  "today.tl.confirm": "去确认",
   "today.tl.check": "完成待办：{text}",
   "today.tl.empty.title": "今天没有安排，享受空档",
   "today.tl.empty.body": "没有日程也没有待办，这是件好事。想到什么，随手记一笔就行。",

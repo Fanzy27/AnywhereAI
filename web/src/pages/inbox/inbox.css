@@ -9,8 +9,12 @@
 .inbox-count { font-size: var(--fs-sm); font-weight: 560; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .inbox-item { scroll-margin: var(--s6); border-radius: var(--r-card); outline: none; animation: fade-in var(--t-panel) var(--ease); }
 
-.inbox-kbd { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); padding: var(--s3) 0; background: var(--bg); border-top: 1px solid var(--line); font-size: var(--fs-xs); color: var(--text-3); }
-.inbox-kbd span { display: inline-flex; align-items: center; gap: var(--s1); }
+.inbox-kbd { display: flex; flex-direction: column; gap: var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
+.inbox-kbd-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 var(--s2); margin-left: calc(var(--s2) * -1); border-radius: var(--r-control); font-size: var(--fs-xs); color: var(--text-3); }
+.inbox-kbd-toggle:hover { color: var(--text-2); background: var(--surface-3); }
+@media (pointer: coarse) { .inbox-kbd-toggle { min-height: var(--tap); } }
+.inbox-kbd-list { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); animation: fade-in var(--t-panel) var(--ease); }
+.inbox-kbd-list span { display: inline-flex; align-items: center; gap: var(--s1); }
 
 /* edit form */
 .inbox-fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
@@ -20,7 +24,8 @@
 .inbox-error { color: var(--danger); font-size: var(--fs-sm); }
 .inbox-form-actions { display: flex; flex-direction: row-reverse; gap: var(--s2); justify-content: flex-start; }
 @media (max-width: 719px) { .inbox-form-actions { flex-direction: column; } .inbox-form-actions .btn { width: 100%; } }
-.inbox-conflict-ev { padding: var(--s3) var(--s4); }
+.inbox-conflict-ev { padding: var(--s2) 0; border-bottom: 1px solid var(--line); }
+.inbox-conflict-ev.is-pending { padding: var(--s2) var(--s3); border: 1px dashed var(--line-strong); border-radius: var(--r-control); }
 
 /* done moment */
 .inbox-done { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s3); padding: var(--s12) var(--s4); }

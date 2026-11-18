@@ -41,6 +41,7 @@ export default function Page({ param, go }: PageProps) {
   const [aboutSheet, setAboutSheet] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [open, setOpen] = useState<Set<string>>(() => new Set(['projects', 'journal', 'people']))
+  const [seen, setSeen] = useState<Set<string>>(() => new Set())   // docs whose agent change you've already opened
   const searchRef = useRef<HTMLInputElement>(null)
   const readRef = useRef<HTMLDivElement>(null)
 
@@ -65,7 +66,7 @@ export default function Page({ param, go }: PageProps) {
     const r = revsOf(f)[0]
     return { by: f.node.by ?? 'human', ago: agoMin(f.node.updatedAt), agent: f.node.by === 'agent' ? r?.by : undefined }
   }, [metaEdits, revsOf])
-  const recentAgent = useCallback((n: DocNode) => { const f = byPath.get(n.path); if (!f || n.type === 'folder') return false; const m = metaOf(f); return m.by === 'agent' && m.ago <= 1440 }, [byPath, metaOf])
+  const recentAgent = useCallback((n: DocNode) => { const f = byPath.get(n.path); if (!f || n.type === 'folder') return false; const m = metaOf(f); return m.by === 'agent' && m.ago <= 1440 && !seen.has(n.path) }, [byPath, metaOf, seen])
 
   const resolve = useCallback((target: string) => {
     const lc = target.toLowerCase()
@@ -108,7 +109,7 @@ export default function Page({ param, go }: PageProps) {
     }
     window.addEventListener('keydown', k, true); return () => window.removeEventListener('keydown', k, true)
   })
-  useEffect(() => { readRef.current?.scrollTo({ top: 0 }); setQ('') }, [param])
+  useEffect(() => { readRef.current?.scrollTo({ top: 0 }); setQ(''); if (param) setSeen((s) => (s.has(param) ? s : new Set(s).add(param))) }, [param])
   useEffect(() => { if (!drawer) return; const k = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawer(false) }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k) }, [drawer])
   useEffect(() => {
     if (!param) return
@@ -160,20 +161,20 @@ export default function Page({ param, go }: PageProps) {
     <div className="docs-home stack gap-6">
       <section aria-label={t('docs.home.recent')}>
         <SectionHeader title={t('docs.home.recent')} sub={t('docs.home.recentSub')} />
-        <div className="card card-flat list">{recent.map(({ f, m }) => <DocRow key={f.node.path} flat={f} by={m.by} ago={m.ago} agent={m.agent} onOpen={() => openDoc(f.node.path)} />)}</div>
+        <div className="list docs-flat">{recent.map(({ f, m }) => <DocRow key={f.node.path} flat={f} by={m.by} ago={m.ago} agent={m.agent} onOpen={() => openDoc(f.node.path)} />)}</div>
       </section>
       <section aria-label={t('docs.home.zones')}>
         <SectionHeader title={t('docs.home.zones')} />
-        <div className="card card-flat card-pad"><ZoneGuide /></div>
+        <ZoneGuide />
       </section>
-      {phone && <section aria-label={t('docs.home.all')}><SectionHeader title={t('docs.home.all')} /><div className="card card-flat docs-treecard">{tree}</div></section>}
+      {phone && <section aria-label={t('docs.home.all')}><SectionHeader title={t('docs.home.all')} /><div className="docs-treecard">{tree}</div></section>}
     </div>
   )
 
   const folderView = cur && !isDoc && (
     <div className="stack gap-4">
       <h2 className="docs-folder-h"><Folder size={20} aria-hidden /> {cur.node.title}</h2>
-      <div className="card card-flat list">
+      <div className="list docs-flat">
         {(cur.node.children ?? []).filter((c) => c.zone !== 'sealed').map((c) => { const f = byPath.get(c.path)!; const m = metaOf(f); return <DocRow key={c.path} flat={f} by={m.by} ago={m.ago} agent={m.agent} onOpen={() => openDoc(c.path)} /> })}
       </div>
     </div>
@@ -187,7 +188,7 @@ export default function Page({ param, go }: PageProps) {
         <Pill icon={typeIcon(f.node.type)}>{typeLabel(t, f.node.type)}</Pill>
         {fields.created && <Pill>{t('docs.prop.created', { d: fields.created })}</Pill>}
         {fields.status && <Pill>{fields.status}</Pill>}
-        {f.node.zone !== 'open' && <Pill tone={f.node.zone === 'system' ? 'info' : 'warn'}><ZoneMark zone={f.node.zone} />{t(`docs.zone.${f.node.zone}`)}</Pill>}
+        {f.node.zone !== 'open' && <Pill><ZoneMark zone={f.node.zone} />{t(`docs.zone.${f.node.zone}`)}</Pill>}
         <span className="docs-upd faint">{m.by === 'agent' ? <span className="agent-mark"><Sparkles size={12} aria-hidden />{m.agent ?? t('common.agent')}</span> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
       </div>
     )

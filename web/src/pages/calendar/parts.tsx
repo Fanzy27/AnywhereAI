@@ -4,7 +4,7 @@ import { AlertTriangle, CalendarClock, Check, Cloud, FileText, MapPin, Sparkles,
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
-import { Button, Kbd, Pill, Switch } from '../../ui'
+import { Button, Dot, Kbd, Switch } from '../../ui'
 import { addDays, hm, pad, parseNL, startOfDay, ymdStr, type Item } from './cal-utils'
 
 export const findDocPath = (docs: DocNode[], title?: string): string | undefined => {
@@ -32,8 +32,8 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
   return (
     <div className="stack gap-4 calendar-detail">
       <div className="row gap-2 wrap">
-        {pending ? <Pill outline>{t('calendar.status.pending')}</Pill> : <Pill tone="ok" icon={Check}>{t('calendar.status.confirmed')}</Pill>}
-        {item.by === 'agent' && <Pill tone="agent" icon={Sparkles}>{t('calendar.byAgent')}</Pill>}
+        <span className="calendar-status"><Dot state={pending ? 'warn' : 'ok'} />{t(pending ? 'calendar.status.pending' : 'calendar.status.confirmed')}</span>
+        {item.by === 'agent' && <span className="calendar-status calendar-ic-agent"><Sparkles size={14} aria-hidden />{t('calendar.byAgent')}</span>}
       </div>
 
       <ul className="calendar-facts" aria-label={t('calendar.detail')}>

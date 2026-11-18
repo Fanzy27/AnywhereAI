@@ -2,10 +2,12 @@
  * INBOX — the single question this screen answers: "Which things need my decision? Let me clear them one by one, fast."
  * Progress bar (goal gradient) → filter → blocking group, then pending group, all as ProposalCards.
  * Desktop: J/K/A/X/E/Enter, edit panel on the right. Phone: edit sheet. Empty: a calm "done" moment.
+ * De-noise (DESIGN.md §5.1): cards are separated by space only; with a keyboard only the focused card's primary action
+ * is accent-filled (Von Restorff), the shortcut legend is folded behind one quiet toggle instead of a resident Kbd row.
  */
 import './inbox.css'
 import { useEffect, useId, useMemo, useState } from 'react'
-import { Inbox as InboxIcon, X } from 'lucide-react'
+import { ChevronDown, Inbox as InboxIcon, Keyboard, X } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -13,7 +15,7 @@ import { useBreakpoint } from '../../lib/router'
 import { clock, dayLabel } from '../../lib/format'
 import type { CalEvent, InboxItem } from '../../data/types'
 import { ProposalCard } from '../../features/ProposalCard'
-import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Pill, Progress, Segmented, Skeleton } from '../../ui'
+import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
 
 type Filter = 'all' | 'need' | 'proposal' | 'suggestion'
 const matches = (f: Filter, i: InboxItem) =>
@@ -38,6 +40,7 @@ export default function Page({ param, go }: PageProps) {
   const [filter, setFilter] = useState<Filter>('all')
   const [focusIdx, setFocusIdx] = useState(0)
   const [editId, setEditId] = useState<string | null>(null)
+  const [showKeys, setShowKeys] = useState(false)
 
   const visible = useMemo(() => inbox.filter((i) => matches(filter, i)), [inbox, filter])
   const groups = useMemo(() => ([
@@ -122,8 +125,8 @@ export default function Page({ param, go }: PageProps) {
       </div>
 
       {flat.length === 0 ? (
-        <Card flat><EmptyState icon={InboxIcon} title={t('inbox.filterEmpty')} body={t('inbox.filterEmptyBody')}
-          action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} /></Card>
+        <EmptyState icon={InboxIcon} title={t('inbox.filterEmpty')} body={t('inbox.filterEmptyBody')}
+          action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
       ) : (
         <div className="stack gap-6" aria-label={t('inbox.listLabel')}>
           {groups.filter((g) => g.items.length).map((g) => (
@@ -132,7 +135,7 @@ export default function Page({ param, go }: PageProps) {
               {g.items.map((it) => (
                 <div key={it.id} id={`inbox-item-${it.id}`} className="inbox-item" tabIndex={-1}
                   onClick={() => kbd && setFocusIdx(flat.findIndex((x) => x.id === it.id))}>
-                  <ProposalCard item={it} focused={kbd && it.id === focusedId} onOpen={() => setEditId(it.id)} />
+                  <ProposalCard item={it} focused={kbd && it.id === focusedId} emphasis={!kbd || it.id === focusedId} onOpen={() => setEditId(it.id)} />
                 </div>
               ))}
             </section>
@@ -141,12 +144,19 @@ export default function Page({ param, go }: PageProps) {
       )}
 
       {kbd && (
-        <div className="inbox-kbd" role="note" aria-label={t('inbox.kbd.label')}>
-          <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
-          <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
-          <span><Kbd>X</Kbd> {t('inbox.kbd.reject')}</span>
-          <span><Kbd>E</Kbd> {t('inbox.kbd.edit')}</span>
-          <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
+        <div className="inbox-kbd">
+          <button className="inbox-kbd-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+            <Keyboard size={14} aria-hidden />{t('inbox.kbd.label')}<ChevronDown size={14} style={{ transform: showKeys ? 'rotate(180deg)' : undefined }} aria-hidden />
+          </button>
+          {showKeys && (
+            <div className="inbox-kbd-list kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
+              <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
+              <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
+              <span><Kbd>X</Kbd> {t('inbox.kbd.reject')}</span>
+              <span><Kbd>E</Kbd> {t('inbox.kbd.edit')}</span>
+              <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
+            </div>
+          )}
         </div>
       )}
     </>
@@ -199,10 +209,10 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
         <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('inbox.conflict.intro')}</p>
         <div className="stack gap-2">
           {evs.map((e) => (
-            <Card key={e.id} flat dashed={e.status === 'pending'} className="inbox-conflict-ev">
-              <div className="row gap-2 wrap"><strong>{e.title}</strong><Pill outline={e.status === 'pending'}>{t(e.status === 'pending' ? 'inbox.conflict.pending' : 'inbox.conflict.confirmed')}</Pill></div>
+            <div key={e.id} className={cx('inbox-conflict-ev', e.status === 'pending' && 'is-pending')}>
+              <div className="row gap-2 wrap"><strong>{e.title}</strong><span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>{t(e.status === 'pending' ? 'inbox.conflict.pending' : 'inbox.conflict.confirmed')}</span></div>
               <div className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{dayLabel(e.start, lang)} {clock(e.start)}–{clock(e.end)}</div>
-            </Card>
+            </div>
           ))}
         </div>
         <div className="stack gap-2" role="group" aria-label={t('inbox.conflict.title')}>

@@ -18,6 +18,8 @@ export default {
   "today.tl.ongoing": "On now",
   "today.tl.overdue": "Overdue",
   "today.tl.agent": "Agent",
+  "today.tl.byAgent": "Added by an agent",
+  "today.tl.confirm": "Review",
   "today.tl.check": "Mark done: {text}",
   "today.tl.empty.title": "Nothing planned. Enjoy the open day",
   "today.tl.empty.body": "No events and no to-dos, which is a good thing. If something comes to mind, jot it down.",

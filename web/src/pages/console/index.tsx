@@ -4,6 +4,9 @@
  *
  * Top: one-line summary + the (only) emergency brake "全部停止" with a consequence-stating confirm.
  * Below: Agent / Devices / Tasks views. Permissions are shown read-only here — editing belongs to Settings.
+ * De-noise (DESIGN.md §5.1): plain-text summary; agents, devices and tasks are divided list rows (status = dot + word);
+ * a row only grows a detail area when expanded; tool tiers are headings + plain text, only "never" keeps a semantic colour;
+ * the one boxed item is a failed task (it needs your decision).
  */
 import { useEffect, useMemo, useState } from 'react'
 import { Battery, Check, ChevronDown, Circle, MessageCircle, OctagonX, Square, Info, ListChecks, Server, X } from 'lucide-react'
@@ -15,7 +18,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { NOW, localIso } from '../../data/mock'
 import { fmtTokens, relTime } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
-import { AgentTile, Button, Card, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Pill, Progress, SectionHeader, Segmented, Skeleton, StatusLabel, cx } from '../../ui'
+import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, Skeleton, StatusLabel, cx } from '../../ui'
 import { activity, extraTasks } from './data'
 
 type View = 'agents' | 'devices' | 'tasks'
@@ -72,11 +75,11 @@ export default function Page({ param, go }: PageProps) {
           <Segmented<View> label={t('console.views')} value={view} onChange={(v) => go('console', v)}
             options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
           {loading ? <SkeletonGrid /> : view === 'agents' ? (
-            <div className={cx('console-grid', desktop && selAgent && 'console-grid-narrow')}>
-              {agents.map((a) => <AgentCard key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
-            </div>
+            <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
+              {agents.map((a) => <AgentRow key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+            </ul>
           ) : view === 'devices' ? (
-            devices.length ? <div className="console-grid console-grid-top">{devices.map((d) => <DeviceCard key={d.id} device={d} go={go} />)}</div>
+            devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
               : <EmptyState icon={Server} title={t('console.dev.empty.title')} body={t('console.dev.empty.body')} />
           ) : (
             <TaskBoard tasks={allTasks} go={go}
@@ -102,7 +105,7 @@ export default function Page({ param, go }: PageProps) {
 }
 
 function SkeletonGrid() {
-  return <div className="console-grid" aria-hidden>{[0, 1, 2, 3].map((i) => <Card key={i}><div className="stack gap-3"><div className="row gap-3"><Skeleton w={36} h={36} /><div className="grow stack gap-2"><Skeleton w="45%" /><Skeleton w="70%" h={12} /></div></div><Skeleton h={12} /><Skeleton w="60%" h={12} /></div></Card>)}</div>
+  return <div className="console-list" aria-hidden>{[0, 1, 2, 3].map((i) => <div key={i} className="console-row"><div className="row gap-3 grow"><Skeleton w={24} h={24} /><div className="grow stack gap-2"><Skeleton w="35%" /><Skeleton w="70%" h={12} /></div></div></div>)}</div>
 }
 
 /* ---------------- summary + emergency brake ---------------- */
@@ -119,43 +122,48 @@ function Summary({ onStopAll, activeN }: { onStopAll: () => void; activeN: numbe
     { s: 'offline' as const, n: n((a) => a.state === 'offline') },
   ]
   return (
-    <Card as="section" className="console-sum" aria-label={t('console.sum.label')}>
-      <div className="console-sum-stats">
-        {stats.map((x) => <span key={x.s} className="console-stat"><Dot state={x.s} /><b>{x.n}</b>{t(`status.agent.${x.s}`)}</span>)}
-        <span className="console-stat console-stat-sep">{t('shell.devices', { n: online, m: devices.length })}</span>
+    <section className="console-sum" aria-label={t('console.sum.label')}>
+      <p className="console-sum-stats">
+        {stats.map((x) => <span key={x.s} className="console-stat"><b>{x.n}</b> {t(`status.agent.${x.s}`)}</span>)}
+        <span className="console-stat">{t('shell.devices', { n: online, m: devices.length })}</span>
         <span className="console-stat">{t('console.sum.tokens', { n: fmtTokens(tokens) })}</span>
-      </div>
+      </p>
       <Button variant="danger" icon={OctagonX} onClick={onStopAll} disabled={!activeN} title={activeN ? undefined : t('console.stopAll.none')}>{t('console.stopAll')}</Button>
-    </Card>
+    </section>
   )
 }
 
 /* ---------------- agents ---------------- */
-function AgentCard({ agent: a, selected, onOpen, go }: { agent: Agent; selected: boolean; onOpen: () => void; go: PageProps['go'] }) {
+function AgentRow({ agent: a, selected, onOpen, go }: { agent: Agent; selected: boolean; onOpen: () => void; go: PageProps['go'] }) {
   const { devices, stopAgent } = useStore()
   const t = useT()
   const dev = devices.find((d) => d.id === a.deviceId)
   return (
-    <Card as="article" pad={false} className={cx('console-agent', selected && 'console-agent-sel')} data-state={a.state}>
-      <button className="console-agent-main" onClick={onOpen} aria-label={t('console.agent.open', { name: a.name })} aria-expanded={selected}>
-        <span className="row gap-3" style={{ alignItems: 'flex-start' }}>
-          <AgentTile agent={a} />
-          <span className="grow stack"><b className="clamp-1">{a.name}</b><span className="faint clamp-1" style={{ fontSize: 'var(--fs-sm)' }}>{a.role}</span></span>
-          <StatusLabel state={a.state} />
-        </span>
-        <span className="console-doing clamp-1">{a.doing ?? t('console.agent.noTask')}</span>
-        <span className="console-meta">
-          <span>{dev ? t('console.agent.onDevice', { name: dev.name }) : t('console.agent.server')}</span>
-          <span>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</span>
-          <span className="console-model">{a.model}</span>
+    <li className={cx('console-row', selected && 'is-sel')} data-state={a.state}>
+      <button className="console-row-main" onClick={onOpen} aria-label={t('console.agent.open', { name: a.name })} aria-expanded={selected}>
+        <AgentTile agent={a} size="sm" />
+        <span className="console-row-body">
+          <span className="console-row-top"><b className="clamp-1">{a.name}</b><StatusLabel state={a.state} /></span>
+          <span className="console-doing clamp-1">{a.doing ?? t('console.agent.noTask')}</span>
+          <span className="console-meta">
+            <span>{a.role}</span>
+            <span>{dev ? t('console.agent.onDevice', { name: dev.name }) : t('console.agent.server')}</span>
+            <span>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</span>
+            <span className="console-model">{a.model}</span>
+          </span>
         </span>
       </button>
-      <div className="console-agent-actions">
+      <div className="console-row-actions">
         <IconButton icon={Square} label={t('console.agent.stop', { name: a.name })} disabled={!canStop(a)} onClick={() => stopAgent(a.id)} />
         <Button variant="ghost" size="sm" icon={MessageCircle} onClick={() => go('chat', a.id)}>{t('console.agent.chat')}</Button>
       </div>
-    </Card>
+    </li>
   )
+}
+
+/** Tool names of one tier as plain text; only the "never" tier keeps a semantic colour. */
+function ToolNames({ tier, names }: { tier: Tier; names: string[] }) {
+  return <span className={cx('console-tools', tier === 'never' && 'console-tools-never')}>{names.map((n, i) => <span key={n}>{i > 0 && <span className="console-sep" aria-hidden> · </span>}<code>{n}</code></span>)}</span>
 }
 
 const TIERS: Tier[] = ['read', 'act', 'control', 'never']
@@ -176,7 +184,7 @@ function AgentDetail({ agent: a, onClose, go, onPause, panel }: { agent: Agent; 
       <section className="stack gap-2"><div className="eyebrow">{t('console.detail.perm')}</div>
         {dev ? (<>
           <div className="row gap-2"><DeviceTile platform={dev.platform} size="sm" /><span>{dev.name}</span></div>
-          <div className="row gap-2 wrap">{counts.map((c) => <span key={c.k} className={cx('console-tool', `console-tool-${c.k}`)}>{t(`console.tier.${c.k}`)} · {c.n}</span>)}</div>
+          <p className="console-counts">{counts.map((c, i) => <span key={c.k} className={cx(c.k === 'never' && 'console-tools-never')}>{i > 0 && <span className="console-sep" aria-hidden> · </span>}{t(`console.tier.${c.k}`)} {c.n}</span>)}</p>
         </>) : <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('console.detail.noDevice')}</p>}
         <div><Button variant="ghost" size="sm" onClick={() => go('settings', 'devices')}>{t('console.manage')}</Button></div>
       </section>
@@ -198,26 +206,26 @@ function AgentDetail({ agent: a, onClose, go, onPause, panel }: { agent: Agent; 
 }
 
 /* ---------------- devices ---------------- */
-function DeviceCard({ device: d, go }: { device: Device; go: PageProps['go'] }) {
+function DeviceRow({ device: d, go }: { device: Device; go: PageProps['go'] }) {
   const t = useT(); const lang = useLang()
   const [open, setOpen] = useState(false)
   const hint = d.state === 'intermittent' ? t(d.platform === 'ios' ? 'console.dev.hint.ios' : 'console.dev.hint.inter') : d.state === 'offline' ? t('console.dev.hint.offline') : null
   return (
-    <Card as="article" pad={false} className="console-dev">
-      <button className="console-dev-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <DeviceTile platform={d.platform} size="lg" />
-        <span className="grow stack gap-1">
-          <span className="row gap-2 wrap"><b>{d.name}</b>{d.active && <span className="console-pill-ok"><Check size={12} strokeWidth={2.5} aria-hidden />{t('console.dev.inUse')}</span>}</span>
-          <span className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t(`console.platform.${d.platform}`)}</span>
-          <span className="row gap-3 wrap" style={{ fontSize: 'var(--fs-sm)' }}>
-            <StatusLabel kind="device" state={d.state} />
-            {d.battery !== undefined && <span className="row gap-1 muted"><Battery size={14} aria-hidden />{t('console.dev.battery', { n: Math.round(d.battery * 100) })}</span>}
-            <span className="muted">{t('console.dev.lastSeen', { time: relTime(d.lastSeen, lang) })}</span>
+    <li className={cx('console-row console-row-dev', open && 'is-open')}>
+      <button className="console-row-main" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <DeviceTile platform={d.platform} size="sm" />
+        <span className="console-row-body">
+          <span className="console-row-top"><b className="clamp-1">{d.name}</b><StatusLabel kind="device" state={d.state} /></span>
+          <span className="console-meta">
+            <span>{t(`console.platform.${d.platform}`)}</span>
+            {d.active && <span className="console-inuse"><Check size={13} strokeWidth={2.5} aria-hidden />{t('console.dev.inUse')}</span>}
+            {d.battery !== undefined && <span className="row gap-1"><Battery size={14} aria-hidden />{t('console.dev.battery', { n: Math.round(d.battery * 100) })}</span>}
+            <span>{t('console.dev.lastSeen', { time: relTime(d.lastSeen, lang) })}</span>
           </span>
+          {hint && <span className="console-hint"><Info size={14} aria-hidden /><span>{hint}</span></span>}
         </span>
         <ChevronDown size={18} className={cx('console-chev', open && 'console-chev-open')} aria-hidden />
       </button>
-      {hint && <p className="console-hint"><Info size={14} aria-hidden /><span>{hint}</span></p>}
       {open && (
         <div className="console-dev-body">
           {TIERS.map((k) => {
@@ -225,14 +233,14 @@ function DeviceCard({ device: d, go }: { device: Device; go: PageProps['go'] }) 
             return (
               <div key={k} className="console-tier">
                 <div className="row gap-2 wrap"><b>{t(`console.tier.${k}`)}</b><span className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t(`console.tier.${k}.desc`)}</span></div>
-                <div className="row gap-2 wrap">{tools.length ? tools.map((x) => <span key={x.name} className={cx('console-tool', `console-tool-${k}`)}>{x.name}</span>) : <span className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t('common.none')}</span>}</div>
+                {tools.length ? <ToolNames tier={k} names={tools.map((x) => x.name)} /> : <span className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t('common.none')}</span>}
               </div>
             )
           })}
           <div><Button variant="ghost" size="sm" onClick={() => go('settings', 'devices')}>{t('console.manage')}</Button></div>
         </div>
       )}
-    </Card>
+    </li>
   )
 }
 
@@ -244,7 +252,7 @@ const GROUPS: { id: string; states: TState[] }[] = [
   { id: 'queued', states: ['queued'] },
   { id: 'done', states: ['done', 'cancelled'] },
 ]
-const stateTone: Record<TState, 'info' | 'warn' | 'danger' | undefined> = { running: 'info', waiting_user: 'warn', waiting_device: 'warn', review: 'warn', failed: 'danger', manual: undefined, queued: undefined, done: undefined, cancelled: undefined }
+const stateDot: Record<TState, 'working' | 'warn' | 'danger' | 'ok' | 'offline'> = { running: 'working', waiting_user: 'warn', waiting_device: 'warn', review: 'warn', failed: 'danger', manual: 'offline', queued: 'offline', done: 'ok', cancelled: 'offline' }
 
 function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[]; go: PageProps['go']; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
   const t = useT()
@@ -257,7 +265,7 @@ function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[
         return (
           <section key={g.id} aria-label={t(`console.group.${g.id}`)}>
             <SectionHeader title={t(`console.group.${g.id}`)} sub={items.length} />
-            <div className="stack gap-3">{items.map((x) => <TaskCard key={x.id} task={x} onRetry={onRetry} onReassign={onReassign} onManual={onManual} />)}</div>
+            <ul className="console-list">{items.map((x) => <TaskRow key={x.id} task={x} onRetry={onRetry} onReassign={onReassign} onManual={onManual} />)}</ul>
           </section>
         )
       })}
@@ -265,7 +273,7 @@ function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[
   )
 }
 
-function TaskCard({ task: x, onRetry, onReassign, onManual }: { task: BTask; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
+function TaskRow({ task: x, onRetry, onReassign, onManual }: { task: BTask; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
   const { agents, devices } = useStore()
   const t = useT(); const lang = useLang()
   const [open, setOpen] = useState(false)
@@ -273,12 +281,12 @@ function TaskCard({ task: x, onRetry, onReassign, onManual }: { task: BTask; onR
   const dev = devices.find((d) => d.id === x.deviceId)
   const future = new Date(x.startedAt).getTime() > NOW.getTime()
   return (
-    <Card as="article" className={cx('console-task', x.state === 'failed' && 'console-task-failed')}>
-      <div className="stack gap-3">
-        <div className="row gap-2 wrap" style={{ alignItems: 'flex-start' }}><h3 className="grow" style={{ fontSize: 'var(--fs-lg)' }}>{x.title}</h3>{x.state === 'done' ? <span className="console-pill-ok"><Check size={12} strokeWidth={2.5} aria-hidden />{t(`console.taskstate.${x.state}`)}</span> : <Pill tone={stateTone[x.state]}>{t(`console.taskstate.${x.state}`)}</Pill>}</div>
-        <div className="row gap-3 wrap console-task-meta">
-          {agent && <span className="row gap-2"><AgentTile agent={agent} size="sm" />{agent.name}</span>}
-          <span className="row gap-2">{dev ? <><DeviceTile platform={dev.platform} size="sm" />{dev.name}</> : t('console.agent.server')}</span>
+    <li className={cx('console-task', x.state === 'failed' && 'console-task-failed')}>
+      <article className="stack gap-2" aria-label={x.title}>
+        <div className="console-row-top"><h3 className="grow console-task-title">{x.title}</h3><span className="console-state"><Dot state={stateDot[x.state]} />{t(`console.taskstate.${x.state}`)}</span></div>
+        <div className="console-meta">
+          {agent && <span>{agent.name}</span>}
+          <span>{dev ? dev.name : t('console.agent.server')}</span>
           <span className="faint">{t(future ? 'console.task.scheduled' : 'console.task.started', { time: relTime(x.startedAt, lang) })}</span>
         </div>
         {x.progress !== undefined && x.state !== 'done' && (
@@ -295,12 +303,12 @@ function TaskCard({ task: x, onRetry, onReassign, onManual }: { task: BTask; onR
         {x.state === 'failed' && (
           <div className="row gap-2 wrap" role="group" aria-label={t('console.task.failedOptions')}>
             <Button size="sm" onClick={() => onRetry(x)}>{t('common.retry')}</Button>
-            <Button size="sm" onClick={() => onReassign(x)}>{t('console.task.reassign')}</Button>
+            <Button size="sm" variant="ghost" onClick={() => onReassign(x)}>{t('console.task.reassign')}</Button>
             <Button size="sm" variant="ghost" onClick={() => onManual(x)}>{t('console.task.manual')}</Button>
           </div>
         )}
-      </div>
-    </Card>
+      </article>
+    </li>
   )
 }
 

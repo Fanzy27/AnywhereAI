@@ -1,7 +1,7 @@
 // 24-hour time grid used by the week / day / three-day views. Events are placed with percentages of the 24h body
 // (top = minutes/1440), overlapping events are split into side-by-side columns, and desktop mouse users can drag to reschedule.
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type PointerEvent as RPointerEvent } from 'react'
-import { AlertTriangle, Cloud, Sparkles } from 'lucide-react'
+import { AlertTriangle } from 'lucide-react'
 import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
 import { cx } from '../../ui'
@@ -24,15 +24,10 @@ export interface GridProps {
 interface DragState { id: string; sx: number; sy: number; origDay: number; origMin: number; dur: number; moved: boolean }
 interface Ghost { id: string; dayIdx: number; startMin: number; dur: number }
 
-export function EvTags({ it, conflict }: { it: Item; conflict: boolean }) {
+// §5.1: the only in-block marker is one small amber icon for a conflict. Agent = 2px purple line (CSS); sync state lives in the detail.
+export function EvTags({ conflict }: { it?: Item; conflict: boolean }) {
   const t = useT()
-  return (
-    <>
-      {conflict && <AlertTriangle size={12} strokeWidth={2.2} className="calendar-ic calendar-ic-warn" aria-label={t('calendar.conflict')} />}
-      {it.by === 'agent' && <Sparkles size={12} strokeWidth={2} className="calendar-ic calendar-ic-agent" aria-label={t('calendar.byAgent')} />}
-      {it.syncedTo && <Cloud size={12} strokeWidth={2} className="calendar-ic" aria-label={t('calendar.synced', { name: it.syncedTo === 'Feishu' ? t('calendar.feishu') : it.syncedTo })} />}
-    </>
-  )
+  return conflict ? <AlertTriangle size={12} strokeWidth={2.2} className="calendar-ic calendar-ic-warn" aria-label={t('calendar.conflict')} /> : null
 }
 
 export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phone, canDrag, onSelect, onBlank, onMove, onDayClick }: GridProps) {
@@ -178,7 +173,7 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
                     onPointerDown={(e) => down(e, orig, di)} onPointerMove={move} onPointerUp={() => finish(true)} onPointerCancel={() => finish(false)}
                     onKeyDown={(e) => keyDown(e, orig)}>
                     <span className="calendar-ev-t"><span className="clamp-1">{orig.title}</span><EvTags it={orig} conflict={conflict} /></span>
-                    <span className="calendar-ev-m"><span className="clamp-1">{hm(orig.start)}–{hm(orig.end)}</span>{orig.status === 'pending' && <b className="calendar-evtag">{t('calendar.pendingTag')}</b>}</span>
+                    <span className="calendar-ev-m"><span className="clamp-1">{hm(orig.start)}–{hm(orig.end)}{orig.status === 'pending' && <span className="calendar-pendword"> · {t('calendar.pendingTag')}</span>}</span></span>
                   </button>
                 )
               })}

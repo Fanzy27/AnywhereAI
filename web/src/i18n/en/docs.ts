@@ -12,7 +12,7 @@ export default {
   "docs.tree.open": "Open document tree",
   "docs.tree.expand": "Expand {name}",
   "docs.tree.collapse": "Collapse {name}",
-  "docs.tree.agentDot": "Recently changed by an agent",
+  "docs.tree.agentDot": "Unseen agent changes",
   "docs.home.recent": "Recently changed",
   "docs.home.recentSub": "and who changed them — you or an agent",
   "docs.home.zones": "How zones work",

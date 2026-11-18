@@ -12,7 +12,7 @@ export default {
   "docs.tree.open": "打开文档目录",
   "docs.tree.expand": "展开 {name}",
   "docs.tree.collapse": "收起 {name}",
-  "docs.tree.agentDot": "最近由 Agent 修改",
+  "docs.tree.agentDot": "有未查看的 Agent 修改",
   "docs.home.recent": "最近修改",
   "docs.home.recentSub": "含谁改的：你，还是 Agent",
   "docs.home.zones": "分区说明",

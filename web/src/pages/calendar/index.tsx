@@ -11,7 +11,7 @@ import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, dayLabel } from '../../lib/format'
-import { Button, ConfirmDialog, EmptyState, IconButton, Overlay, Segmented, Skeleton, cx } from '../../ui'
+import { Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Segmented, Skeleton, cx } from '../../ui'
 import { addDays, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
 import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
@@ -184,14 +184,14 @@ export default function Page({ param, go }: PageProps) {
       <header className="calendar-head">
         <div className="calendar-nav">
           <IconButton icon={ChevronLeft} label={t('calendar.prev')} onClick={() => step(-1)} />
-          <Button onClick={goToday}>{t('calendar.today')}</Button>
+          <Button variant="ghost" onClick={goToday}>{t('calendar.today')}</Button>
           <IconButton icon={ChevronRight} label={t('calendar.next')} onClick={() => step(1)} />
         </div>
         <h2 className="calendar-title clamp-1" aria-live="polite">{title}</h2>
         <div className="calendar-tools">
           {pendingCount > 0 && (
-            <button className={cx('pill', 'pill-warn', 'calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
-              {t('calendar.pend', { n: pendingCount })}
+            <button className={cx('calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
+              <Dot state="warn" />{t('calendar.pend', { n: pendingCount })}
             </button>
           )}
           {phone
@@ -231,14 +231,14 @@ function Agenda({ days, items, conflicts, selectedId, onSelect }: { days: Date[]
       {groups.map(({ d, list }) => (
         <section key={+d} aria-label={dayLabel(d.toISOString(), lang)}>
           <h3 className="calendar-agenda-h">{dayLabel(d.toISOString(), lang)}</h3>
-          <div className="card card-flat list">
+          <div className="list">
             {list.map((it) => (
               <button key={it.id} className={cx('list-row', 'calendar-arow', it.status === 'pending' && 'is-pending', it.by === 'agent' && 'is-agent', conflicts.has(it.id) && 'is-conflict', selectedId === it.id && 'is-sel')} onClick={() => onSelect(it.id)}
                 aria-label={t('calendar.ev.aria', { title: it.title, when: it.allDay ? t('calendar.allDay') : `${hm(it.start)}–${hm(it.end)}`, status: t(`calendar.status.${it.status}`) + (conflicts.has(it.id) ? ` · ${t('calendar.conflict')}` : '') })}>
                 <span className="calendar-atime">{it.allDay ? t('calendar.allDay') : <>{hm(it.start)}<br /><span className="faint">{hm(it.end)}</span></>}</span>
                 <span className="grow">
                   <span className="calendar-atitle clamp-1">{it.title}</span>
-                  {(it.location || it.status === 'pending') && <span className="sub clamp-1">{it.status === 'pending' && <b className="calendar-evtag">{t('calendar.pendingTag')}</b>}{it.location}</span>}
+                  {(it.location || it.status === 'pending') && <span className="sub clamp-1">{it.status === 'pending' && <span className="calendar-pendword">{t('calendar.pendingTag')}{it.location ? ' · ' : ''}</span>}{it.location}</span>}
                 </span>
                 <EvTags it={it} conflict={conflicts.has(it.id)} />
               </button>

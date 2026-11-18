@@ -2,10 +2,12 @@
  * TODAY — the single question this screen answers: "What do I need to care about right now?"
  * Four blocks, most important first: greeting + status pill → needs you (blocking only) → timeline → recently filed.
  * Quiet by default: with nothing blocking, the "needs you" block does not render at all.
+ * De-noise (DESIGN.md §5.1): only things that need an action get a box (blocking proposals, pending events);
+ * events are frameless rows, agent-written rows carry a purple rail segment + small icon, lists are divided by lines.
  */
 import './today.css'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Activity, ChevronRight, CircleAlert, CircleCheck, Sun } from 'lucide-react'
+import { Activity, ChevronRight, CircleAlert, CircleCheck, Sparkles, Sun } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -88,9 +90,9 @@ export default function Page({ go }: PageProps) {
         {blocking.length > 0 ? (
           <button className="today-pill" onClick={() => go('inbox')}><Pill tone="warn" icon={CircleAlert}>{t('today.pill.blocking', { n: blocking.length })}</Pill></button>
         ) : pending > 0 ? (
-          <button className="today-pill" onClick={() => go('inbox')}><Pill>{t('today.pill.pending', { n: pending })}</Pill></button>
+          <button className="today-pill today-pill-plain" onClick={() => go('inbox')}>{t('today.pill.pending', { n: pending })}</button>
         ) : (
-          <span className="today-pill"><Pill icon={CircleCheck}>{t('today.pill.ok')}</Pill></span>
+          <span className="today-pill today-pill-plain"><CircleCheck size={14} aria-hidden />{t('today.pill.ok')}</span>
         )}
       </header>
 
@@ -111,22 +113,20 @@ export default function Page({ go }: PageProps) {
       <section aria-label={t('today.tl.title')}>
         <SectionHeader title={t('today.tl.title')} sub={!empty && t('today.tl.sub', { e: eventCount, t: todos.length })} />
         {empty ? (
-          <Card flat>
-            <EmptyState icon={Sun} title={t('today.tl.empty.title')} body={t('today.tl.empty.body')}
-              action={<Button variant={blocking.length ? 'secondary' : 'primary'} onClick={() => s.setCaptureOpen(true)}>{t('today.tl.empty.cta')}</Button>} />
-          </Card>
+          <EmptyState icon={Sun} title={t('today.tl.empty.title')} body={t('today.tl.empty.body')}
+            action={<Button variant={blocking.length ? 'secondary' : 'primary'} onClick={() => s.setCaptureOpen(true)}>{t('today.tl.empty.cta')}</Button>} />
         ) : (
           <ol className="today-tl" aria-label={t('today.tl.label')}>
             {allDay.length > 0 && (
               <TlRow time={t('today.tl.allDay')} kind="allday">
-                <div className="stack gap-2">{allDay.map((e) => <EventCard key={e.id} ev={e} ongoing={false} />)}</div>
+                <div className="stack gap-2">{allDay.map((e) => <EventRow key={e.id} ev={e} ongoing={false} go={go} />)}</div>
               </TlRow>
             )}
             {rows.map((r, i) => {
               if (r.type === 'now') return (
                 <li key={r.key} className="today-now" aria-label={t('today.tl.nowAt', { time: nowLabel })}>
                   <span className="today-tl-time today-now-label">{t('today.tl.now')}</span>
-                  <span className="today-tl-rail" aria-hidden><i /></span>
+                  <span className="today-tl-rail" aria-hidden />
                   <span className="today-now-line"><span>{nowLabel}</span></span>
                 </li>
               )
@@ -134,11 +134,11 @@ export default function Page({ go }: PageProps) {
               const dup = prev && prev.type !== 'now' && prev.time === r.time
               if (r.type === 'event') return (
                 <TlRow key={r.key} time={r.time} dup={dup} kind={r.ev.by === 'agent' ? 'agent' : 'event'}>
-                  <EventCard ev={r.ev} ongoing={r.ongoing} />
+                  <EventRow ev={r.ev} ongoing={r.ongoing} go={go} />
                 </TlRow>
               )
               return (
-                <TlRow key={r.key} time={r.time} dup={dup} kind="todo">
+                <TlRow key={r.key} time={r.time} dup={dup} kind={r.todo.by === 'agent' ? 'todo is-agent' : 'todo'}>
                   <TodoRow todo={r.todo} today={today} />
                 </TlRow>
               )
@@ -171,7 +171,7 @@ export default function Page({ go }: PageProps) {
       <div className="today-cols">
         {main}
         <aside className="today-aside" aria-label={t('today.agents.title')}>
-          <Card>
+          <section>
             <SectionHeader title={t('today.agents.title')} />
             {active.length === 0 ? <p className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t('today.agents.empty')}</p> : (
               <div className="today-agents">
@@ -187,40 +187,52 @@ export default function Page({ go }: PageProps) {
                 ))}
               </div>
             )}
-          </Card>
+          </section>
         </aside>
       </div>
     </div>
   )
 }
 
-function TlRow({ time, dup, kind, children }: { time: string; dup?: boolean; kind: 'event' | 'agent' | 'todo' | 'allday'; children: ReactNode }) {
+function TlRow({ time, dup, kind, children }: { time: string; dup?: boolean; kind: 'event' | 'agent' | 'todo' | 'todo is-agent' | 'allday'; children: ReactNode }) {
   return (
     <li className={cx('today-tl-row', `is-${kind}`)}>
       <span className="today-tl-time">{dup ? <span className="sr-only">{time}</span> : time}</span>
-      <span className="today-tl-rail" aria-hidden><i /></span>
+      <span className="today-tl-rail" aria-hidden />
       <div className="today-tl-body">{children}</div>
     </li>
   )
 }
 
-function EventCard({ ev, ongoing }: { ev: CalEvent; ongoing: boolean }) {
+/** Agent mark = small purple icon with an accessible name (the rail segment next to it is purple too). */
+function AgentMark() {
   const t = useT()
+  return <span className="today-agent-ic" title={t('today.tl.byAgent')}><Sparkles size={13} strokeWidth={2} aria-hidden /><span className="sr-only">{t('today.tl.byAgent')}</span></span>
+}
+
+/** Frameless row: title + one grey meta line. Only a pending (needs-your-confirmation) event gets the dashed box + an action. */
+function EventRow({ ev, ongoing, go }: { ev: CalEvent; ongoing: boolean; go: PageProps['go'] }) {
+  const t = useT()
+  const { inbox } = useStore()
   const pendingEv = ev.status === 'pending'
+  const ask = pendingEv ? inbox.find((i) => i.attachedEvents?.includes(ev.id)) : undefined
   return (
-    <Card flat dashed={pendingEv} agent={ev.by === 'agent'} className="today-ev">
-      <div className="row gap-2 wrap">
-        <span className="today-ev-title">{ev.title}</span>
-        {pendingEv && <Pill outline>{t('today.tl.pending')}</Pill>}
-        {ongoing && <Pill tone="info">{t('today.tl.ongoing')}</Pill>}
-        {ev.by === 'agent' && <span className="agent-mark">{t('today.tl.agent')}</span>}
+    <div className={cx('today-ev', pendingEv && 'today-ev-pending')}>
+      <div className="grow" style={{ minWidth: 0 }}>
+        <div className="row gap-2 wrap">
+          <span className="today-ev-title">{ev.title}</span>
+          {ev.by === 'agent' && <AgentMark />}
+        </div>
+        <div className="today-ev-meta">
+          {pendingEv && <span className="today-ev-flag">{t('today.tl.pending')}</span>}
+          {ongoing && <span className="today-ev-now">{t('today.tl.ongoing')}</span>}
+          {!ev.allDay && <span>{clock(ev.start)}–{clock(ev.end)}</span>}
+          {ev.location && <span>{ev.location}</span>}
+          {ev.project && <span>{ev.project}</span>}
+        </div>
       </div>
-      <div className="today-ev-meta">
-        {!ev.allDay && <span>{clock(ev.start)}–{clock(ev.end)}</span>}
-        {ev.location && <span>{ev.location}</span>}
-        {ev.project && <span>{ev.project}</span>}
-      </div>
-    </Card>
+      {ask && <Button variant="ghost" size="sm" onClick={() => go('inbox', ask.id)}>{t('today.tl.confirm')}</Button>}
+    </div>
   )
 }
 
@@ -232,8 +244,8 @@ function TodoRow({ todo, today }: { todo: TodoItem; today: string }) {
     <div className={cx('today-todo', todo.done && 'is-done')}>
       <Check_ checked={todo.done} onChange={() => toggleTodo(todo.id)} label={t('today.tl.check', { text: todo.text })} />
       <span className="grow today-todo-text">{todo.text}</span>
-      {overdue && <Pill outline>{t('today.tl.overdue')}</Pill>}
-      {todo.by === 'agent' && <span className="agent-mark">{t('today.tl.agent')}</span>}
+      {overdue && <span className="today-overdue">{t('today.tl.overdue')}</span>}
+      {todo.by === 'agent' && <AgentMark />}
     </div>
   )
 }
@@ -244,8 +256,7 @@ function Settled({ go }: { go: PageProps['go'] }) {
   const items = [...settled].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 3)
   if (!items.length) return <p className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t('today.settled.empty')}</p>
   return (
-    <Card pad={false}>
-      <ul className="today-settled">
+    <ul className="today-settled">
         {items.map((x) => {
           const parts = t('today.settled.line', { by: '{{by}}', doc: '{{doc}}' }).split(/(\{\{by\}\}|\{\{doc\}\})/)
           return (
@@ -260,13 +271,12 @@ function Settled({ go }: { go: PageProps['go'] }) {
                 <div className="today-settled-text">{x.text}</div>
               </div>
               {x.undone
-                ? <Pill>{t('today.settled.undone')}</Pill>
+                ? <span className="faint today-settled-undone">{t('today.settled.undone')}</span>
                 : <Button variant="ghost" size="sm" onClick={() => undoSettled(x.id)} aria-label={t('today.settled.undoLabel', { text: x.text })}>{t('common.undo')}</Button>}
             </li>
           )
         })}
-      </ul>
-    </Card>
+    </ul>
   )
 }
 
