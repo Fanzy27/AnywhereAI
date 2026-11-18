@@ -9,8 +9,9 @@ import { Button, Pill, Progress, Segmented, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import type { Lang } from '../../data/types'
-import { ONBOARDING_PACKS } from './data'
-import { estimateInterruptions, setPrefs, usePrefs, type Prefs } from './prefs'
+import { BODIES } from '../docs/data'
+import { DEFAULT_PACK, PACKS, applyResetPlan, packById, packFolders, resetPlan, type PackId } from '../../lib/presets'
+import { estimateInterruptions, getPrefs, setPrefs, usePrefs } from './prefs'
 import { PairPanel } from './shared'
 
 const PRESETS = {
@@ -25,7 +26,7 @@ const URLS: Record<string, string> = { deepseek: 'https://api.deepseek.com', ant
 
 export default function Onboarding({ go }: { go: (p: PageId, param?: string) => void }) {
   const t = useT()
-  const { lang, setLang, setQuietHours, toast } = useStore()
+  const { lang, setLang, setQuietHours, toast, documentBodies, putDocumentBody } = useStore()
   const p = usePrefs()
   const [step, setStep] = useState(1)          // 1..4, 5 = ready
   const [provider, setProvider] = useState<(typeof PROVIDERS)[number]>('deepseek')
@@ -36,8 +37,17 @@ export default function Onboarding({ go }: { go: (p: PageId, param?: string) => 
   const root = useRef<HTMLDivElement>(null)
   const head = useRef<HTMLHeadingElement>(null)
 
-  const exit = (done: boolean) => { if (done) setPrefs({ onboardingDone: true }); go('settings') }
-  const finish = () => { setPrefs({ onboardingDone: true }); setStep(5) }
+  // First run only: the pack picker is shown while no pack has been written. Skipping = the General pack. Later switching: Settings → Home.
+  const pickerOn = !p.packApplied
+  const applyPack = (id: PackId) => {
+    if (getPrefs().packApplied) return
+    const plan = resetPlan(id, 'all-pack-docs', { ...BODIES[lang], ...documentBodies }, lang)
+    applyResetPlan(plan, documentBodies, putDocumentBody)
+    setPrefs({ pack: id, packApplied: true })
+  }
+  const exit = (done: boolean) => { if (done) setPrefs({ onboardingDone: true }); else applyPack(DEFAULT_PACK); go('settings') }
+  const skipRef = useRef(() => {}); skipRef.current = () => exit(false)
+  const finish = () => { applyPack(p.pack); setPrefs({ onboardingDone: true }); setStep(5) }
 
   // focus management + focus trap + Esc = skip
   useEffect(() => { head.current?.focus() }, [step])
@@ -45,7 +55,7 @@ export default function Onboarding({ go }: { go: (p: PageId, param?: string) => 
     const el = root.current; if (!el) return
     const prev = document.activeElement as HTMLElement | null
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !document.querySelector('.scrim')) { e.preventDefault(); go('settings'); return }
+      if (e.key === 'Escape' && !document.querySelector('.scrim')) { e.preventDefault(); skipRef.current(); return }
       if (e.key !== 'Tab') return
       const f = Array.from(el.querySelectorAll<HTMLElement>('button, input, select, [tabindex="0"]')).filter((x) => !x.hasAttribute('disabled') && x.offsetParent !== null)
       if (!f.length) return
@@ -95,16 +105,19 @@ export default function Onboarding({ go }: { go: (p: PageId, param?: string) => 
                 <span className="field-label" id="onb-lang-l">{t('onboarding.s1.lang')}</span>
                 <Segmented<Lang> label={t('onboarding.s1.lang')} value={lang} options={[{ value: 'zh', label: '中文' }, { value: 'en', label: 'English' }]} onChange={setLang} />
               </div>
-              <div className="onb-packs" role="radiogroup" aria-label={t('onboarding.s1.pack')}>
-                {(['general', 'researcher', 'minimal'] as const).map((k) => (
-                  <label key={k} className={cx('onb-pack', p.pack === k && 'is-on')}>
-                    <input type="radio" name="onb-pack" checked={p.pack === k} onChange={() => setPrefs({ pack: k } as Partial<Prefs>)} />
-                    <span className="row gap-2 between"><strong>{t(`onboarding.pack.${k}`)}</strong>{k === 'general' && <Pill tone="accent">{t('onboarding.recommended')}</Pill>}</span>
-                    <span className="muted">{t(`onboarding.pack.${k}.one`)}</span>
-                    <span className="onb-tree" aria-label={t('onboarding.s1.preview')}>{ONBOARDING_PACKS[k].map((d) => <code key={d}>{d}/</code>)}</span>
-                  </label>
-                ))}
-              </div>
+              {pickerOn ? (
+                <div className="onb-packs" role="radiogroup" aria-label={t('onboarding.s1.pack')}>
+                  {PACKS.map((k) => (
+                    <label key={k.id} className={cx('onb-pack', p.pack === k.id && 'is-on')}>
+                      <input type="radio" name="onb-pack" checked={p.pack === k.id} onChange={() => setPrefs({ pack: k.id })} />
+                      <span className="row gap-2 between"><strong>{k.name[lang]}</strong>{k.id === DEFAULT_PACK && <Pill tone="accent">{t('onboarding.recommended')}</Pill>}</span>
+                      <span className="muted">{k.description[lang]}</span>
+                      <span className="settings-hint">{k.persona[lang]}</span>
+                      <span className="onb-tree" aria-label={t('onboarding.s1.preview')}>{packFolders(k).map((d) => <code key={d}>{d}/</code>)}</span>
+                    </label>
+                  ))}
+                </div>
+              ) : <p className="settings-hint">{t('onboarding.s1.packDone', { name: packById(p.pack)?.name[lang] ?? p.pack })}</p>}
             </section>
           )}
 

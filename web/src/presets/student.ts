@@ -1,0 +1,63 @@
+import { F3, md, type PackDef } from './types'
+
+const homeZh = md(
+  '---', 'type: workbench', 'created: 2026-11-18', 'density: relaxed', 'accent: warm', 'cards: bordered', 'greeting: true', '---', '',
+  '# 首页工作台', '',
+  '> 学生包：课表、作业截止、本周统计。改之前先读 `system/AGENTS.md`。', '',
+  '## main', '',
+  '### 今天的课和日程', '', F3 + 'widget', 'schedule {days: 3}', F3, '',
+  '### 作业与待办', '', F3 + 'widget', 'todos {limit: 8}', F3, '',
+  '### 本周截止', '', F3 + 'query', 'tasks due=week', F3, '',
+  '### 课表', '', '![[courses/timetable#课表]]', '',
+  '## side', '',
+  '### 日历', '', F3 + 'widget', 'calendar', F3, '',
+  '### 本周统计', '', F3 + 'widget', 'week_stats', F3, '',
+  '### 快速记录', '', F3 + 'widget', 'capture', F3, '',
+)
+const homeEn = md(
+  '---', 'type: workbench', 'created: 2026-11-18', 'density: relaxed', 'accent: warm', 'cards: bordered', 'greeting: true', '---', '',
+  '# Home workbench', '',
+  '> Student pack: timetable, assignment deadlines, weekly stats. Read `system/AGENTS.md` before changing it.', '',
+  '## main', '',
+  '### Classes and events', '', F3 + 'widget', 'schedule {days: 3}', F3, '',
+  '### Assignments and to-dos', '', F3 + 'widget', 'todos {limit: 8}', F3, '',
+  '### Due this week', '', F3 + 'query', 'tasks due=week', F3, '',
+  '### Timetable', '', '![[courses/timetable#Timetable]]', '',
+  '## side', '',
+  '### Calendar', '', F3 + 'widget', 'calendar', F3, '',
+  '### This week', '', F3 + 'widget', 'week_stats', F3, '',
+  '### Quick capture', '', F3 + 'widget', 'capture', F3, '',
+)
+
+const courseGuideZh = md('---', 'type: guide', 'created: 2026-11-18', '---', '# courses/AGENTS.md · 课程规则', '',
+  '> 先读根 `AGENTS.md`。每门课一篇笔记放在 `courses/` 下，作业放在 `courses/assignments`。', '',
+  '- 作业截止日一定要用 `@due` 标记写成真实日期（括号内 YYYY-MM-DD）；不确定就问用户，不要猜。',
+  '- 课表只改用户明确说了的课；不要删旧学期的内容。',
+  '- 帮忙写作业时只做讲解、检查和整理，不替用户代写要提交的内容。')
+const courseGuideEn = md('---', 'type: guide', 'created: 2026-11-18', '---', '# courses/AGENTS.md · Course rules', '',
+  '> Read the root `AGENTS.md` first. One note per course under `courses/`; assignments in `courses/assignments`.', '',
+  '- Write every assignment deadline in an `@due` tag as a real date (YYYY-MM-DD in the parentheses); ask when unsure, never guess.',
+  '- Change only the classes the user named; never delete earlier terms.',
+  '- When helping with homework explain, check and organise; do not write the work the user must hand in.')
+const ttZh = md('---', 'type: note', 'created: 2026-11-18', '---', '# 课表', '', '## 课表', '- 周一 08:00 课程名 @ 教室', '- 按这个格式继续添加，一行一节课。')
+const ttEn = md('---', 'type: note', 'created: 2026-11-18', '---', '# Timetable', '', '## Timetable', '- Mon 08:00 Course name @ room', '- Keep adding in this format, one class per line.')
+const asZh = md('---', 'type: tasks', 'created: 2026-11-18', '---', '# 作业', '', '## 待办', '在这里按 `- [ ] 内容` 写作业，截止日用 `@due` 标记。')
+const asEn = md('---', 'type: tasks', 'created: 2026-11-18', '---', '# Assignments', '', '## Tasks', 'Write assignments here as `- [ ] text`, with the deadline in an `@due` tag.')
+
+export const student: PackDef = {
+  id: 'student',
+  name: { zh: '学生', en: 'Student' },
+  description: { zh: '课表、作业、笔记；首页突出本周截止。', en: 'Timetable, assignments, notes; home highlights this week’s deadlines.' },
+  persona: { zh: '在校学生：上课、交作业、准备考试。', en: 'Students in school: classes, homework, exams.' },
+  home: { zh: homeZh, en: homeEn },
+  tree: [
+    { path: 'courses', type: 'folder', title: { zh: '课程', en: 'Courses' } },
+    { path: 'courses/AGENTS.md', type: 'guide', title: { zh: 'AGENTS.md', en: 'AGENTS.md' }, zone: 'system' },
+    { path: 'courses/timetable', type: 'note', title: { zh: '课表', en: 'Timetable' } },
+    { path: 'courses/assignments', type: 'tasks', title: { zh: '作业', en: 'Assignments' } },
+  ],
+  docs: {
+    'courses/AGENTS.md': { zh: courseGuideZh, en: courseGuideEn },
+    'courses/timetable': { zh: ttZh, en: ttEn }, 'courses/assignments': { zh: asZh, en: asEn },
+  },
+}

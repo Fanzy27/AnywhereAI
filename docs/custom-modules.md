@@ -1,623 +1,660 @@
-# 自定义文档模块（Custom Modules）设计规格 v0.1
+# 自定义目录与文档结构（轻量模块）设计规格 v0.2
 
-状态：设计稿（只写规格，未改任何源码）。日期：2026-11-20。
-补充：平台方案 v1.3 §4（文档系统）、§5（内置功能与写入校验）、§11.2（可替换的部分：结构包 / 模块）；
-前端现状见 `web/src/pages/docs/{data,validate,index,parts,markdown}.ts(x)`、`features/DocumentHub.tsx`、`lib/{workbench,workbenchDoc,mdIndex,mdCore}.ts`、
-`docs/{home-workbench,todo-sessions}.md`。
+状态：设计稿，只写规格，未改任何源码。取代 v0.1（重型「定义文档 + 归档 + 生命周期」方案，已作废）。
+依据：平台方案 v1.3 §4（文档系统）、§5（内置功能与写入校验）、§11；`docs/home-workbench.md`；`docs/todo-sessions.md` §12；
+前端 `web/src/{lib/workbenchDoc.ts,lib/workbench.ts,lib/guides.ts,lib/mdIndex.ts,pages/docs/*,data/mock.ts,skills/customize-docs.md}`。
 
-> 一句话：**模块 = 一篇 `system/modules/<id>.md` 定义文档**（声明式，没有代码）。
-> 内置核心模块在代码里注册、锁定；预设模块以同格式的定义文档随结构包发布、可改；用户/Agent 新建的模块也是定义文档。
-> 三者进同一个 `ModuleRegistry`，同一条 `commit()` 管线，同一套五层校验与错误格式。
-
----
-
-## 0. 读了什么 / 集成点会动的地方（给并行改动的人）
-
-已读：`pages/docs/{data,validate,index,parts,markdown}`、`features/DocumentHub.tsx`、`lib/workbench.ts`、`lib/workbenchDoc.ts`、`lib/mdIndex.ts`、`lib/mdCore.ts`（前 60 行）、`shell/Shell.tsx` 的 `CommandPalette`、`i18n/zh/docs.ts` 的错误码约定、`data/mock.ts` 的文档树、`docs/home-workbench.md`、`docs/todo-sessions.md`（前 80 行）、v1.3 §4/§5/§11。
-
-下表是**本规格要接的现有点**。其他 Agent 正在改 store / widgets / 首页文档 / todos-events markdown，这些点**可能移动**，落地前先 grep 当前名字。
-
-| 现有点（文件 · 符号） | 现状 | 本规格要它变成 | 易变？ |
-|---|---|---|---|
-| `pages/docs/validate.ts` · `KNOWN_TYPES` `REQUIRED_KEYS` `FIXED_SECTIONS` `validate(body)` | 硬编码常量；`validate` 只收 body | 常量搬进 `CORE_MODULES`；`validate(body, {path, registry, actor, prev})` | 低（我方主改） |
-| `pages/docs/validate.ts` · `parseFrontmatter` | 平铺 `key: value`，值不去引号、不解析 `[a, b]` | 增 `parseValue()`：去引号、解析行内列表（见 §2.3） | 低 |
-| `pages/docs/validate.ts` · `E_QUERY_VERB` 只认 `tasks` | 其它动词报错 | 动词表来自 registry（`tasks` `docs`） | 中（todos/events 在改） |
-| `pages/docs/parts.tsx` · `TYPE_ICON` `typeIcon` `typeLabel` `flatten` `Tree` | 图标/标签硬编码，`docs.type.*` i18n | registry 查 `iconOf(type)` `labelOf(type, lang)`；`docs.type.*` 作为核心类型的 fallback | 低 |
-| `pages/docs/index.tsx` · `createNote` `notes` `docs` memo `area` `startEdit/save` | 笔记索引存 `localStorage('aa.userNotes')`；`@projects…` 五个固定 area；系统文档保存前确认 | 「新建」按 registry 出菜单；模块文件夹从 `documentBodies` 路径派生；`@m:<id>` 模块首页；`save()` 带 registry | **高**（home/store 在改） |
-| `pages/docs/markdown.tsx` · `QueryBlock` | 只会 `tasks` | 按动词分派；`docs` 动词走 `runQuery` | 中 |
-| `features/DocumentHub.tsx` · `AREAS` `documentArea` | 5 个固定 area；`life` 里硬编码 `book travel wish recipe checklist` 类型 | 由 registry 的 `nav.area` 决定；这 5 个类型 id 列入保留字（§3.5） | 低 |
-| `lib/workbench.ts` · `WidgetId` 联合类型 `WIDGET_IDS` `WIDGET_REGISTRY` `slotId` | 静态联合类型 | 加 `ModuleWidgetId = \`m:${string}.${string}\``；注册表支持动态项 | **高**（首页在改） |
-| `lib/workbenchDoc.ts` · `validateWorkbench` `E_WB_WIDGET_UNKNOWN` `ITEM_RE` | 未知组件 id 报错 | `m:` 开头的 id 去 registry 查；模块停用时降级为警告 `W_WB_MODULE_INACTIVE`；`ITEM_RE` 已允许 `:`（`[^\s{<]+`） | **高** |
-| `widgets/index.tsx` · `WIDGET_COMPONENTS` | `Record<WidgetId, …>` | `m:*` 统一走 `ModuleCardWidget` | **高** |
-| `lib/store.tsx` · `documentBodies` `putDocumentBody` `docs`（树） | store 无 createDoc；树来自 `mock.ts` | 模块文档只靠 `documentBodies` 的 key 存在即可入树（`docOrder` 已支持「无树节点的正文」） | **高** |
-| `lib/mdIndex.ts` · `buildIndex` `docOrder` | 产出 `{todos, events}` | 并列加 `records`（模块实例的 frontmatter 记录） | **高**（todos/events 在改） |
-| `shell/Shell.tsx` · `CommandPalette` | 仅 goto / agent / 文档 | 加「新建 <类型>」项（来自 `nav.palette`） | 低 |
-| `i18n/{zh,en}/docs.ts` · `docs.err.<CODE>.{msg,expect,fix}` | 错误码三件套 | 新增 `E_MOD_*` / `E_EXT_*`；新建 `i18n/{zh,en}/modules.ts` | 低 |
-| `pages/docs/data.ts` · `BODIES` · `data/seedMd.ts` `seedMarkdown` | demo 正文 | 增 `system/guide/*` `system/modules/*` 种子 | 中 |
-
-**没读 / 无法核实**：`backend/`、`collectors/`（仓库根，未读）；`lib/store.tsx` 全文；`features/ProposalCard.tsx`；`widgets/index.tsx` 实现细节；聊天适配层如何给 Agent 注入工具；服务端 `commit()` 是否已存在（v1.3 只是方案，我没看到前端之外的实现）。凡依赖这些的地方在 §11 标了「未核实」。
+> 一句话：**模块 = 一个目录**。默认就是一个普通 Markdown 文件夹，没有注册表、没有 schema、没有定义文档。
+> 想要结构，才在目录里放可选的 `AGENTS.md`（给 Agent 的常驻说明）和 `_module.md`（轻量字段声明）。
+> 想让目录出现在左侧导航，才在 `system/nav` 里挂一行。想让它出现在首页，才在 `system/home` 里加一张 `query` 卡片或 `![[…]]` 嵌入。
+> 每一步都是**可选、独立**的；文档**不归档**，要结束一件事就改状态字段（`status`），文档留在原处。
 
 ---
 
-## 1. 设计决策（先说结论）
+## 0. 最终决策（均已定，下文逐条落地）
 
-| # | 决策 | 理由 |
+| # | 决策 | 落在哪一节 |
 |---|---|---|
-| D1 | 模块是**文档**，不是代码。定义写在 `system/modules/<id>.md`，只有声明式语法，**不执行任何脚本/正则/HTML** | 人和 Agent 都能直接读写；安全面最小；同步/历史/撤销免费复用文档能力 |
-| D2 | 三层：`core`（代码注册、锁定）/ `preset`（定义文档随结构包发布、用户可改）/ `user`（用户或 Agent 新建） | 对「核心必须被代码约束」与「预设可定制」同时负责 |
-| D3 | 核心模块**只允许加可选字段、加视图、改标签/模板（模板仍须含全部固定章节）、收紧权限**，禁止删/改名/改类型/改必填/改枚举/改固定章节/放宽权限 | 代码里有解析器与提醒逻辑依赖它们 |
-| D4 | 类型 id、字段名是稳定英文标识（`[a-z][a-z0-9-]*` / `[a-z][a-z0-9_]*`），显示名随语言 | 同 v1.3 §11.3 |
-| D5 | **一条管线**：模块定义变更和实例文档写入都走 `commit()`；定义文档本身也被一个校验器（`type: module`）校验 | 复用 v1.3 §5.3 五层；不另造通道 |
-| D6 | Agent **只能写 `status: draft` 的定义**；转 `active`/`archived` 由人批准（`needs_review` 卡） | 模块定义在 system 分区，v1.3 §4.2 要求 Agent 不改 system |
-| D7 | 视图 = 「命名的保存查询」，与文档里的 ` ```query ` 块**同一套语法**；首页卡片 = 某个视图 + 条数 | 少一个概念；Agent 学一次 |
-| D8 | 模板里**不允许围栏代码块与机器注释**；需要查询块时用 `{{query:<视图名>}}` 占位，实例化时才展开 | 定义文档自身保持无围栏，渲染器/校验器都不会被嵌套围栏搞乱（现渲染器只识别 3 个反引号围栏） |
-| D9 | 破坏性变更必须带 `version+1` 和声明式迁移，迁移与定义同一个变更集提交、可整体撤销 | v1.3 §4.1 变更集 |
+| 1 | 模块 = 目录；默认纯 Markdown 文件夹，无注册表/schema/定义文档 | §1 |
+| 2 | 用户可建新顶级目录，但**默认不在导航**；只有 `system/nav` 列出它才挂载（label/icon/order）。一般由 Agent 编辑 | §2 |
+| 3 | 库是真实文件：Finder/终端里建的目录与文件必须出现在平台（扫描器/watcher/索引重建/无 id 文件/冲突）；未挂载目录在「全部文件」视图可见 | §3 |
+| 4 | 用户目录里的日期**不**投影到日历；只有真正的事件行才进 | §3.6 |
+| 5 | 可选 `AGENTS.md`（常驻说明，根→目录链自动读，没读写入被拒 `E_GUIDE_UNREAD`）与可选 `_module.md`（轻量字段声明）；**只有三类动作要批准**：带校验规则的 `_module.md`、`system/nav` 挂载、`system/home` 接线；普通建目录与写文档不需要；核心内置目录锁定（Agent 只能加可选字段） | §1.3、§4、§8 |
+| 6 | 层级：`x.md` 可拥有同级目录 `x/`（父文档即着陆页）；深度、排序、着陆页、导航树、面包屑、移动/改名后链接存活、与 `DocNode.children` 的映射 | §5 |
+| 7 | 时间序列模块按日期分片（`分片`）：`journal/YYYY/MM/YYYY-MM-DD`；周/月复盘、台账按年；树自动按年/月分组、最新展开；Agent 在正确分片建今天的日记；从平铺 `journal/2026-11-18` 迁移 | §6 |
+| 8 | 「Agent 修改规范」：改文档系统的逐步规则 + 可直接种入的根 `AGENTS.md` 补充、`docs-structure` skill 提纲、与 `customize-docs` 的衔接 | §7 |
+| 9 | 两个示例（读书、健身）、文件级改动清单、错误码表、分阶段实施、未决问题、未验证清单 | §9–§14 |
+
+**不引入的概念**：归档（目录或状态）、模块生命周期（draft/active/archived）、模块注册表、模块版本与迁移、扩展叠加层 `.ext.md`、类型全局唯一约束、`m:` 首页组件。v0.1 中保留的只有：**错误码风格**（`E_*` + `{code, line, params, expected, fix}`）与**校验器链**（全局体检 → 核心类型 → 目录声明 → 权限，§4.5）。
 
 ---
 
-## 2. 模块定义文档格式（规范）
+## 1. 模块 = 目录
 
-### 2.1 位置与总体
+### 1.1 默认形态
 
-```
-system/modules/<id>.md            用户/预设模块定义（type: module）
-system/modules/<core-id>.ext.md   核心模块的扩展叠加层（type: module-ext，见 §3.3）
-system/guide/*.md                 给 Agent 的指南（type: system，见附录 B）
-```
-
-- 全部在 `system` 分区：人可直接改（仍走校验器），Agent 只能写 `draft`（D6）。
-- 定义文档语法 = 现有 frontmatter（平铺 `key: value`）+ **固定英文关键字的二级标题** + 列表行。沿用 `workbenchDoc.ts` 的风格：`- 名字: 值 {k: v, 旗标}`。
-- 定义文档**不得含围栏代码块**（D8）；`>` 引用行、HTML 注释行、`#` 一级标题后的说明文字被忽略（`## labels` 之前的内容原样保留）。
-
-### 2.2 frontmatter
-
-```yaml
----
-type: module            # 固定
-spec: 1                 # 定义语法版本（整数）；校验器按它选语法
-id: books               # 模块 id：^[a-z][a-z0-9-]{1,23}$，全局唯一
-version: 1              # 模块 schema 版本，整数，只增不减（见 §2.11）
-status: draft           # draft | active | archived
-core: false             # 用户/预设恒为 false；写 true 被拒（E_MOD_CORE_FLAG）
-preset: false           # 随结构包发布的定义为 true（仅信息，影响升级合并）
-root: books             # 根文件夹：1–2 段，^[a-z][a-z0-9-]*(/[a-z][a-z0-9-]*)?$
-icon: book-open         # 图标白名单（见 doc-types 指南 §图标）
-created: 2026-11-20     # YYYY-MM-DD
----
-```
-
-必填：`type spec id version status root icon created`。`core` 缺省按 false。多余键报 `E_MOD_FM`（提示未知键）。
-
-### 2.3 字段语法（`### fields` 列表行）
+一个目录 `books/`，里面是任意 `.md` 文件和子目录，没有别的：
 
 ```
-- <key>: <type>[!] [{<选项>, ...}]
+books/
+  dune.md
+  three-body.md
 ```
 
-- `key`：`^[a-z][a-z0-9_]{0,31}$`；保留字：`type created updated source title path by id module version core zone __proto__ constructor`（`title/path/created/updated/by` 作为**伪字段**可在 `cols` `sort` 里用，但不能被定义）。
-- `type`：
+- 文件不需要 frontmatter 就能被看见（§3.4）；**经平台写入**的文档带最小 frontmatter：`type: note`、`created: YYYY-MM-DD`（`doc_create` 自动补）。
+- 目录名：推荐 `^[a-z0-9][a-z0-9_-]*$`；真实文件系统里用户可能建「读书」这样的中文目录，**也接受**。不允许 `\ : * ? " < > |`、首尾空格；`.` 开头视为隐藏、不入库；`_` 开头保留（`_module.md` 是唯一系统文件）。Agent 新建一律用小写英文目录名，显示名由 `system/nav` 的 label 提供。
+- 文件名：`.md`；Agent 新建用 `kebab-case` 或 `YYYY-MM-DD-标题`；人手建的中文名照常接受。
 
-| type | frontmatter 里怎么写 | 校验 |
-|---|---|---|
-| `string` | `author: 弗兰克·赫伯特` | 单行；`max` 默认 200 |
-| `number` | `rating: 4` | 有限数；`min` `max`；`int` 旗标要求整数 |
-| `bool` | `active: true` | 仅 `true` / `false` |
-| `date` | `started: 2026-11-18` | 真实日期 `YYYY-MM-DD`（复用 `isRealDate`） |
-| `enum` | `status: reading` | 必须是 `values` 之一；`values` 用 `\|` 分隔，2–50 个，每个 `^[a-z0-9][a-z0-9_-]*$` |
-| `link` | `routine: "[[fitness/routines/ppl]]"` | 值是带引号的 wikilink；L4 检查目标存在；`to: <类型id>` 限定目标类型（`to: *` 任意） |
-| `list` | `tags: [科幻, 经典]` | 行内列表，≤ 30 项；`of: string\|number\|link`；`of: link` 时可加 `to` |
+### 1.2 四个可选层（逐层叠加、互相独立）
 
-- 末尾 `!` = 必填。选项：`default`（类型必须匹配；`date` 可写 `today`）、`min` `max`、`values`、`to`、`of`、`int`、`zh` `en`（显示名）、`hint`（给 Agent 的一句话填写说明，≤120 字，要加引号）、`immutable`（创建后不可改）、`unique`（同类型内唯一）。
-- 选项里的值不能含 `,` `}` 换行；含空格或标点请加双引号。
-- 空值（`key:` 后面什么都没有）等于**未设置**，必填字段为空报缺失。
-- `parseFrontmatter` 现状返回原始字符串；落地时在其后加 `parseValue(raw, fieldDef)`：去外层引号、`[a, b]` 拆列表、`true/false`、数字。
-
-### 2.4 类型块 `## type <type-id>`
-
-类型 id：`^[a-z][a-z0-9-]{1,31}$`，**跨所有模块全局唯一**，不得与核心类型、保留类型（§3.5）重名。约定：易冲突的泛词加模块前缀。
-
-```
-## type <type-id>
-- label: {zh: 书, en: Book}          # 必填，zh/en 都要
-- icon: book                         # 白名单，缺省沿用模块 icon
-- path: books/{slug}                 # 新建路径模式，必填
-- expose: true                       # 是否进入全局搜索/doc_query，缺省 true
-
-### fields            # 至少 1 个字段，≤ 40
-### sections          # 可选
-### rules             # 可选，≤ 30 条
-### template.zh      # 必填（zh/en 至少一份；缺的那份回退另一份并警告）
-### template.en
-```
-
-**`### sections`**（固定章节，替代现在硬编码的 `FIXED_SECTIONS`）：
-
-```
-- <zh标题> | <en标题> {required, agent: free|append|readonly}
-```
-
-- `required`：缺失报 `E_SECTION_MISSING`（沿用现有码与 i18n）。
-- `agent`：Agent 对该章节的权限——`free` 自由改（默认）、`append` 只能追加行、`readonly` 不可直接写，只能写进 `> [!agent]` 草稿 callout（对应 v1.3 论文「一句话总结」规则）。L3 校验。
-- 标题匹配与现有 `FIXED_SECTIONS` 一致：大小写不敏感，中英任一均可。
-
-**路径模式 `path`**：根为 `root`，≤ 4 段，占位符 `{slug}`（H1 标题规整：去 `/\:*?"<>|#^[]`，空白变 `-`，≤ 60 字，CJK 保留）、`{date}`（有名为 `date` 的字段则取它，否则取创建日）、`{year}` `{month}`、`{field.<name>}`（必须是必填的 string/enum/date/number）。必须含 `{slug}` 或 `{date}` 或 `{field.*}` 之一以保证区分度；重名自动加 `-2`。**路径模式只在创建时用**；之后文档可在 `root` 内任意移动（只检查前缀，`E_MOD_OUT_OF_ROOT`）。
-
-**模板 `### template.<lang>`**：正文模板，每行以 `>` 开头（去掉一个 `> `），`>` 单独一行代表空行。frontmatter **不写**，由字段 schema 自动生成（`type`、`created`、再按声明顺序输出有值或有 default 的字段）。占位符（闭集）：`{{title}}` `{{date}}` `{{year}}` `{{month}}` `{{field.<name>}}` `{{query:<视图名>}}`。第一行必须是 `# {{title}}`；必须包含全部 `required` 章节的标题（用该语言那一份）；不得含围栏、`<!-- agent:` / `<!-- todo:` / `<!-- event:`。`module_validate` 会用合成的样例值实例化模板并跑一遍实例校验器，通不过报 `E_MOD_TEMPLATE_INVALID`。
-
-### 2.5 规则 `### rules`（声明式闭集，无表达式）
-
-```
-- <rule-id>: <kind> <args> [{warn: true, fix: "怎么改"}]
-```
-
-`rule-id`：`^[a-z][a-z0-9_]*$`，类型内唯一。`warn: true` 降级为警告；`fix` 给 Agent 的自定义修复建议（≤120 字）。
-
-| kind | 写法 | 层 | 含义 |
+| 层 | 在哪 | 作用 | 需要批准？ |
 |---|---|---|---|
-| `date-order` | `date-order started <= finished` | L2 | 两个 date 字段都有值时 a ≤ b |
-| `not-after-today` | `not-after-today finished` | L2 | 日期不得晚于今天 |
-| `required-when` | `required-when finished when status=done` | L2 | g 取值命中（`a\|b` 任一）时 f 必填 |
-| `forbidden-when` | `forbidden-when finished when status=want` | L2 | g 命中时 f 必须为空 |
-| `flow` | `flow status: want>reading, reading>done` | L3 | **更新**时枚举字段只能按列出的迁移走；创建不限 |
-| `immutable` | `immutable date, author` | L3 | 更新时不可改（等价于字段选项 `immutable`） |
-| `unique` | `unique isbn` | L4 | 同类型内唯一 |
+| 说明 | `<dir>/AGENTS.md`（`type: guide`） | 给 Agent 的常驻说明；根→目录链随 `doc_read` 附带；没读写入被拒 | 否（普通文档） |
+| 结构 | `<dir>/_module.md` | 轻量字段声明；可选校验规则 | 仅当含**校验规则**时 |
+| 导航 | `system/nav` 的一行 | 把顶级目录挂进左侧导航 | **是** |
+| 首页 | `system/home` 的 `query` 卡片 / `![[…]]` | 在首页显示该目录内容 | **是**（现状即如此） |
 
-规则不能引用不存在的字段（`E_MOD_RULE_REF`）；类型不符报 `E_MOD_RULE_FORMAT`。没有「自定义表达式」——要更复杂的逻辑，属于后续由核心提供新的 kind，而不是让模块写代码。
+没有 `AGENTS.md` / `_module.md` 的目录完全合法，不产生任何警告。
 
-### 2.6 视图与查询 `## views`
+### 1.3 核心内置目录（锁定）
 
-```
-- <view-name>: docs type=<type-id> [过滤…] [sort=…] [limit=N] [view=list|table|board|calendar] [cols=a,b] [group=f] [date=f] label.zh=… label.en=…
-```
+`inbox`、`journal`、`calendar`、`projects`、`people`、`system`（以及后续台账 `ledger`，待定）是代码里有解析/提醒/校验逻辑的目录（对应现有 `KNOWN_TYPES` / `REQUIRED_KEYS` / `FIXED_SECTIONS` 覆盖的类型：`daily`、`project`、`project-log`、`project-decisions`、`person`、`tasks`、`calendar`、`system`、`workbench`…）。规则：
 
-- 与文档里的查询块**逐字相同**（见 `queries.md` 指南）：块内第一个词是动词，`tasks`（现有）或 `docs`（新）。
-- 过滤 token：`<字段><op><值>`，op 为 `= != >= <= > < ~=`（`~=` 子串，仅 string）；`=a|b` 任一；日期值支持 `today`、`-6d`、`+3d`；`in=<子目录>`；`q=<关键词>`。
-- `sort=-updated`（`-` 降序）；`limit` ≤ 200，缺省 50；`cols` 缺省 `title`；`view` 缺省 `list`。
-- `view=board` 要求 `group=<enum 字段>`；`view=calendar` 要求 `date=<date 字段>`；`view=table` 用 `cols`。违反报 `E_MOD_VIEW_REF`。
-- 视图名 `^[a-z][a-z0-9-]*$`，模块内唯一；**第一条视图是模块首页（`@m:<id>`）的默认视图**。≤ 20 条。
-- 别处引用：`use=<模块id>.<视图名>`，例如 ` ```query ` 块内写 `use=books.reading-now`，或首页卡片。
+- 永远在导航里：不能从 `system/nav` 删（`E_NAV_CORE_REMOVED`）、不能改 path（`E_NAV_CORE_PATH`）；label / icon / order 可以改。
+- 文档类型、必填 frontmatter、固定章节、枚举取值**只读**。
+- 可以在这些目录放一份 `_module.md`（`extends: core`），只做一件事：**追加可选字段**。可选字段不带 `!`、`values`、`min`、`max`、规则，所以不需批准；带任何校验 → `E_MODULE_CORE_LOCKED`。
+- 其它预设目录（`research`、`areas`、`life`、`outputs`、`my-notes`…）**不锁定**，只是结构包带来的普通目录，用户可随意改（结构包升级策略见 §13）。
+- `system/` 遵循 v1.3 §4.2：Agent 只读，改动须用户明确要求并确认。
 
-### 2.7 导航 `## nav`
+### 1.4 `type` 的宽容化（对现有代码的唯一必要改动）
 
-```
-- tree: {order: 120}                                   # 文档树里的位置，数字小的靠前；用户模块缺省 100+，核心固定 10–90
-- area: knowledge                                      # 文档中心 DocumentHub 计数归哪一区：projects|knowledge|life|journal|inbox
-- card: {id: shelf, view: reading-now, size: main, limit: 5}   # 首页卡片，可多条，id 模块内唯一
-- palette: {new: book-entry}                           # 命令面板「新建 <类型>」
-```
+`pages/docs/validate.ts` 现对**所有**文档做 `KNOWN_TYPES` / `REQUIRED_KEYS` 检查（`E_FM_TYPE`、`E_FM_REQUIRED`、`E_FM_MISSING`）。要让「普通文件夹」成立：
 
-- 首页卡片的组件 id = `m:<模块id>.<card.id>`，在 `system/home` 里就写 `- m:books.shelf {limit: 5}`（设置项沿用「整数 + 范围」，只开放 `limit`，1–20）。
-- `size`：`main`（宽栏）| `side`（窄栏），仅作为「加入首页」时的默认栏位。
-- 缺省：无 `card` 则不出现在组件选择器；无 `palette` 则无新建命令。
-
-### 2.8 权限 `## permissions`
-
-```
-- zone: open                 # open | personal（system / sealed 不允许模块使用）
-- agent-create: true         # false = Agent 的新建走「修改建议」卡（needs_review）
-- agent-edit: free           # free | append | readonly（上限；章节级 agent: 只能更严）
-```
-
-- `zone` 决定实例文档的 `DocNode.zone`；`personal` 沿用 v1.3：Agent 只能追加或提建议。
-- 任何情况下 Agent **不能删除**实例；归档用状态字段或移动到 `archive/`（核心操作，未决，见 §11）。
-
-### 2.9 限额（`E_MOD_LIMIT`，参数里带哪一项超了）
-
-| 项 | 上限 |
-|---|---|
-| 启用中的用户/预设模块 | 30（草稿另计，≤ 30） |
-| 每模块类型数 | 8 |
-| 每类型字段数 | 40；枚举值 50；list 项 30 |
-| 每模块视图 / 卡片 / 每类型规则 | 20 / 6 / 30 |
-| 定义文档大小 | 32 KB；单个模板 8 KB |
-| 实例文档大小 | 256 KB（沿用全局限制，若无则新增；未核实） |
-| 标签 / 提示长度 | 名称 ≤ 40 字；`hint`/`fix` ≤ 120 字 |
-| 路径深度 | ≤ 4 段 |
-
-### 2.10 模块生命周期
-
-```
-draft ──人批准──▶ active ──▶ archived
-  ▲                 │            │
-  └── 仅无实例时 ───┘◀───────────┘（可重新激活）
-```
-
-| 状态 | 在 registry 里 | 能新建实例 | 能改已有实例 | 文档树 / 卡片 / 命令 |
-|---|---|---|---|---|
-| `draft` | 仅供 `module_validate/preview` | 否（实例校验报 `E_MOD_TYPE_INACTIVE`） | — | 不出现 |
-| `active` | 完整生效 | 是 | 是 | 出现 |
-| `archived` | 只读登记 | 否（`E_MOD_ARCHIVED`） | 是（按最后一个 active 版本校验） | 树里进「已归档模块」，卡片/命令移除；首页文档里的 `m:` 条目降级为警告并跳过 |
-
-- `active → draft` 仅当没有任何实例时允许；有实例只能 `archived`（`E_MOD_HAS_DOCS`）。
-- 删除定义文档：同样须无实例，否则拒绝，提示改成 `archived`。
-- 状态转换只能由「人」作者提交（D6）；Agent 写 `status: active` → 整笔 `needs_review`，转成「启用模块」卡。
-
-### 2.11 版本与迁移
-
-兼容性分类（校验器对比「已生效版本」与新文稿）：
-
-| 变更 | 分类 | 要求 |
-|---|---|---|
-| 加可选字段、加枚举值、加视图/卡片/命令、改标签/hint、加规则（`warn`） | 兼容 | `version` 可不变（建议 +1）；记 changelog 警告 `W_MOD_NO_CHANGELOG` |
-| 加必填字段（带 `default`）、加非 warn 规则、收紧 min/max、加 required 章节 | 需检查 | `version` +1；影响分析必须通过（既有实例全部合规）否则 `E_MOD_BREAKS_EXISTING`，或配迁移 |
-| 删字段、改名、改类型、删枚举值、加必填字段（无 default）、改 `root`、改类型 id | 破坏性 | `version` +1 **且**有对应 `## migrations`，否则 `E_MOD_BREAKING` |
-
-迁移 `## migrations`（声明式，闭集，按 `from>to` 顺序执行）：
-
-```
-- 1>2: rename-field type=book-entry old=pages new=page_count
-- 1>2: set-default type=book-entry field=format value=paper
-- 2>3: map-enum type=book-entry field=status from=paused to=dropped
-- 2>3: drop-field type=book-entry field=legacy_note
-- 3>4: move-root old=books new=reading
-```
-
-- `module_preview`/`module_validate` 做**干跑**：列出会改动的文档数与前 20 个路径、改动前后 frontmatter 片段。
-- 迁移与定义同一变更集提交；整体撤销 = 回到旧定义 + 旧实例文本（v1.3 §4.1：撤销前检查后续是否有人改过同一处）。
-- `## changelog`（可选，自由列表）：`- v2: 加 rating 字段`。
-- 离线设备带着旧 `registry_rev` 提交 → 服务端返回 `E_STALE_REGISTRY`（L1，提示重新拉取），不静默按旧 schema 通过。
-
----
-
-## 3. 核心 / 预设 / 用户模块
-
-### 3.1 三层对照
-
-| | core | preset | user |
+| 位置 | 无 frontmatter | `type` 不在 `KNOWN_TYPES` | 缺 `created` |
 |---|---|---|---|
-| 定义在哪 | **代码** `CORE_MODULES`（前端 + 服务端各一份，共用一组一致性夹具，§9 P6） | `system/modules/<id>.md`，`preset: true`，随结构包安装 | `system/modules/<id>.md` |
-| 用户/Agent 能改定义吗 | 不能；只能写 `<id>.ext.md` 扩展层 | 能改（整篇都是用户的）；升级时三方合并，冲突留 `.new`（未决） | 能 |
-| 有代码级行为 | 有（todos/events 解析、提醒、同步、首页组件） | 无 | 无 |
-| 文档树里能删吗 | 不能 | 能（须无实例） | 能（须无实例） |
-| 校验 | 代码校验器（权威） | 声明式 | 声明式 |
+| 核心目录 | 人/外部：警告 `W_FM_MISSING`（进「待修正」）；Agent：`E_FM_MISSING` | 人：警告；Agent：`E_FM_TYPE`（沿用） | 同左，`E_FM_REQUIRED` |
+| 其它目录 | 人/外部：**接受**（视为 `note`）；Agent 经 `doc_create` 自动补，`doc_write` 直写无 frontmatter → `E_FM_MISSING` | 接受，按 `note` 外观显示（目录有 `_module.md` 的 `doc_type` 则以它为准） | 接受（用文件创建时间） |
 
-### 3.2 用户那 10 个文件夹的归属（建议，未最终决定）
+其余全局体检（待办行、`@due`、日期、围栏、来源标记、`todo`/`event` 机器注释）对所有文档恒运行。
 
-| 你的模块 | 层 | 模块 id（根） | 类型 | 说明 |
-|---|---|---|---|---|
-| 收件箱 | core | `inbox` | `tasks` | 待办行语法归核心 |
-| 日记 / 复盘 | core | `journal` | `daily`（周/月复盘类型待定） | 固定章节、Agent 追加分区 |
-| 项目 | core | `projects` | `project` `project-log` `project-decisions` | `parent`、`next_action` 规则 |
-| 人物 | core | `people` | `person` | 生日/久未联系提醒 |
-| 日程 | core | `calendar` | `calendar` | 事件语法（`lib/mdEvents.ts`） |
-| 待办（跨文档） | core | `todos`（无根，无类型） | — | 行语法 + 启动/会话（`todo-sessions.md`） |
-| 系统 | core | `system` | `system` `workbench` `module` `module-ext` | 本模块自己也被锁 |
-| 笔记 | core | `notes`（根 `my-notes`） | `note` | 通用笔记 |
-| 台账 | core（待定） | `ledger` | 待定 | 到期提醒在服务端；前端无实现，**未核实**，先按 core 规划 |
-| 研究 | preset | `research` | `paper`（+ 概念卡等） | 目前 `paper` 的固定章节在 `FIXED_SECTIONS`，P5 迁成定义文档 |
-| 领域 | preset | `areas` | `area` | `personal` 分区默认 |
-| 生活 | preset | `life` | 目前仅是 `documentArea` 里预留的 `book travel wish recipe checklist` | 落地时挑选 |
-| 产出 | preset | `outputs` | `output` | 普通文档 |
-| 归档 | **操作而非模块** | — | — | 「移动到 `archive/` + 状态」；未决（§11） |
-
-### 3.3 核心模块的扩展叠加层 `system/modules/<core-id>.ext.md`
-
-```
 ---
-type: module-ext
-spec: 1
-extends: projects        # 核心模块 id
-version: 1
-status: active           # draft | active | archived
+
+## 2. 新建顶级目录与导航挂载 `system/nav`
+
+### 2.1 新目录默认不在导航
+
+用户（或 Agent）建 `books/`：
+
+1. 文件入库，索引收录；搜索、反链、`doc_query`、`[[链接]]` 立即可用。
+2. 左侧导航**不变**。
+3. 「全部文件」视图（§3.5）能看到它，带「挂到导航…」按钮（生成一条 `system/nav` 改动，走批准）。
+
+理由：避免 Agent 随手建目录污染导航；避免外部工具（同步盘、`.git`、脚本产物）建的目录自动冒出来。
+
+### 2.2 `system/nav` 文档格式
+
+风格与 `system/home` 相同：frontmatter + 二级标题 + 列表行 + `{k: v}` 设置。路径 `system/nav`，`type: nav`，`zone: system`。
+
+```markdown
+---
+type: nav
 created: 2026-11-20
 ---
-# 项目扩展
+# 导航
 
-## type project
-### fields
-- budget: number {min: 0, zh: 预算, en: Budget}
-- venue: string {zh: 会议/期刊, en: Venue}
-### sections
-- 风险 | Risks {agent: append}
-### template.zh
-> ……（完整替换模板，必须包含 project 的全部固定章节）
-## views
-- stalled: docs type=project status=active updated<=-30d label.zh=停滞项目 label.en=Stalled
-## nav
-- card: {id: stalled, view: stalled, size: side, limit: 5}
-## labels
-- type.project: {zh: 课题, en: Project}
+> 核心目录始终存在，下面只调整显示；新目录必须在这里列出才会出现在导航里。
+
+## core
+- inbox {order: 10}
+- journal {order: 20}
+- calendar {order: 30}
+- projects {order: 40}
+- people {order: 60}
+
+## mounted
+- books {label: 读书, label_en: Books, icon: book-open, order: 120, area: knowledge}
+- fitness {label: 健身, label_en: Fitness, icon: dumbbell, order: 130, area: life}
 ```
 
-允许 / 禁止（`E_EXT_*`，由 registry 对比核心定义逐条检查）：
+`validateNav`（纯函数，仿 `validateWorkbench`）：
 
-| 动作 | 允许 | 错误码 |
+| 项 | 约束 | 错误码 |
 |---|---|---|
-| 给核心类型加**可选**字段（非必填，或必填但有 `default`——后者按「需检查」走影响分析） | ✅ | — |
-| 字段名与核心字段同名 | ❌ | `E_EXT_REMOVE` / `E_EXT_RENAME` / `E_EXT_RETYPE`（视情况） |
-| 加必填且无 default 的字段 | ❌ | `E_EXT_REQUIRED` |
-| 给核心枚举加值 | ❌（核心代码会分支） | `E_EXT_RETYPE` |
-| 加**非固定**章节；`agent` 权限只能更严 | ✅ | — |
-| 改/删核心固定章节 | ❌ | `E_EXT_SECTION` |
-| 覆盖模板 | ✅，但须含全部核心固定章节标题；机器注释行（`<!-- todo:` 等）不得出现 | `E_EXT_TEMPLATE_CORE` |
-| 加视图、首页卡片、命令、改类型显示名 | ✅ | — |
-| 加规则 | ✅，只能 `warn: true`（不得新增阻断规则，避免拒绝核心 Agent 的写入） | `E_EXT_PERM_LOOSEN` 的同族：`E_EXT_RULE` |
-| 放宽 `zone` / `agent-edit` | ❌，只能收紧 | `E_EXT_PERM_LOOSEN` |
-| 改 `root` / 类型 id / 模块 id | ❌ | `E_EXT_TARGET` |
+| frontmatter | `type: nav`、`created` 必填 | `E_FM_*`、`E_NAV_TYPE` |
+| 小节 | 只有 `## core` 与 `## mounted`，各至多一次 | `E_NAV_SECTION_UNKNOWN` |
+| 行格式 | `- <顶级目录名> [{设置}]`，单段路径；子目录自动出现在父目录下，不可单独挂载 | `E_NAV_ITEM_FORMAT` |
+| 目录存在 | `mounted` 里的目录必须存在且至少含一份文档或子目录 | `E_NAV_DIR_MISSING` |
+| 不重复 | 一个目录只出现一次 | `E_NAV_DUP` |
+| 核心 | `## core` 必须列全 §1.3 的核心目录；核心目录不得放进 `mounted` | `E_NAV_CORE_REMOVED`、`E_NAV_CORE_PATH` |
+| 设置 | `label`（mounted 必填，≤ 20 字）、`label_en`（缺则用 `label`）、`icon`（白名单，缺省 `folder`）、`order`（整数 0–999，缺省 100）、`area`（`projects|knowledge|life|journal|inbox`，缺省 `knowledge`） | `E_NAV_SETTING_KEY`、`E_NAV_SETTING_VALUE` |
+| 图标 | 白名单与 `parts.tsx` 的静态 import 同步 | `E_NAV_ICON` |
+| 保留名 | 不得挂载 `system`、`.`/`_` 开头目录 | `E_NAV_RESERVED` |
+| 上限 | `mounted` ≤ 30 行，整篇 ≤ 8000 字 | `E_NAV_LIMIT` |
 
-扩展层字段的实例校验在核心校验之**后**运行，错误带 `origin: ext`。
+示例错误（形状同 `home-workbench.md`：`expected`/`fix` 是英文，文档页按 `docs.err.<CODE>.{msg,expect,fix}` 本地化）：
 
-### 3.4 冲突规则
+```json
+{ "code": "E_NAV_DIR_MISSING", "line": 14, "params": { "dir": "boks" },
+  "expected": "a top-level directory that exists in the vault",
+  "fix": "create `boks/` with at least one document, or correct the name (did you mean `books`?)" }
+```
 
-| 冲突 | 检测 | 错误 | 处理 |
+- **谁写**：一般是 Agent（经 `/docs-structure`）。`system/` 区 Agent 只读，所以**每次改 `system/nav` 都要用户确认**（「导航改动」卡，显示 diff）；人直接在文档页改沿用现有 `sysAsk` 确认。
+- **代码**：`lib/nav.ts`（新，纯函数）：`parseNav` / `serializeNav` / `validateNav` / `defaultNavText(lang)` / `navEntries(tree, navDoc)`。无法理解的行在写回时原样保留（同 `serializeWorkbench`）。
+- **损坏/缺失**：回退 `defaultNavText`（只有核心目录），文档页顶部提示「导航文档有错误」。
+- 未挂载目录**不是错误**。已挂载目录被删光 → 该行灰显并给 `E_NAV_DIR_MISSING`（不影响其它行生效）。
+
+### 2.3 排序与区
+
+- 顶级顺序：核心与已挂载合并，按 `order` 升序，同值按显示名 `localeCompare`。核心默认 `order` 10–90。
+- 显示名：`label`（zh）/ `label_en`（en），回落目录名。
+- `DocumentHub` 的 5 区（`documentArea()`）不变；挂载目录用 `area` 归区。
+
+---
+
+## 3. 库是真实文件：扫描、监视、索引
+
+> v1.3 §4.1 写的是「存储在中枢，Doc 有 ULID doc_id」。本节把它落成**中枢上的一个真实目录树**（vault root），数据库只是派生索引；这样 Finder/终端/Obsidian/Git 里的改动也算数。每日导出的只读 Git 镜像（v1.3 §4.3）是另一回事，仍是单向备份。
+
+### 3.1 事实来源
+
+- vault root 下 `*.md` 是文档本体；其它文件按附件（内容哈希，v1.3 Attachment）。
+- 索引（todos/events/links/全文/树/id 映射）可从文件**完全重建**。
+- 平台写入 = 原子写文件（临时文件 + rename）+ 写修订记录。修订表与 `doc_id` 映射存在 vault 外的 `.aa/`（SQLite），**不写进用户目录**。
+- 默认忽略：`.aa/`、`.git/`、`.obsidian/`、`node_modules/`、`.` 开头的文件与目录、`*.tmp`、`~$*`、`.DS_Store`；`.aa/ignore` 可追加 glob。
+
+### 3.2 扫描器与 watcher
+
+| 时机 | 做什么 |
+|---|---|
+| 启动 | **全量扫描**：遍历，与索引比对 `(path, size, mtime, 内容哈希)`；只对变化文件重解析；缺失的标记删除 |
+| 运行中 | watcher（macOS FSEvents / Linux inotify；具体库待选）收集事件，**去抖 300 ms 并按路径合并** |
+| 兜底 | 每 5 分钟一次轻量对账（只 stat）；watcher 丢事件、网络盘、容器卷时纠偏 |
+| 手动 | 设置 → 数据 →「重新扫描」。重建索引 = 清空派生表后全量扫描，`doc_id` 映射保留 |
+
+| 事件 | 处理 |
+|---|---|
+| 新建文件/目录 | 入库、分配 `doc_id`（§3.4）、解析 frontmatter/待办/事件/链接、更新索引、推送 `docs.changed` |
+| 内容变化 | 新修订 `by: external`；哈希相同（只改 mtime）忽略 |
+| 删除 | 标记 `deleted`，修订历史可恢复（这是「被删」，不是归档）；反链显示断链 |
+| 重命名/移动 | §3.3 |
+| 写入中的半成品 | 文件 1 秒无变化后才入库 |
+
+### 3.3 外部移动/改名的识别
+
+文件系统常给 `delete + create`。识别顺序：
+
+1. watcher 给了 rename 配对事件 → 直接认。
+2. 500 ms 窗口内「删除的」与「新建的」**内容哈希相同**（或 fileId/inode 相同）→ 认定移动，沿用 `doc_id`，写 `redirect(oldPath → doc_id)`。
+3. 整个目录改名：对其下每个文件按 2 匹配，多数匹配则整体认定为移动。
+4. 认不出来（改名同时改了内容）→ 当作「删除 + 新建」，新 `doc_id`；旧链接显示断链，提示「可能是改名，要合并吗？」，人确认后把旧 id 映射到新文档。
+
+链接处理见 §5.5。
+
+### 3.4 没有 id / 没有 frontmatter 的文件
+
+- **不改用户文件**。`doc_id` 先存在索引库，键为 `(path, 内容哈希, fileId)`（匹配逻辑同 §3.3）。
+- 第一次**经平台写入**时才把 `id: <ULID>` 固化进 frontmatter（无 frontmatter 就补 `type: note`、`created`、`id`）——与 `todo-sessions.md` §12.1「手写待办行第一次被 patch 才固化 id」同一思路。是否接受这一点见 §13。
+- 索引里的 `type`：有 frontmatter 取之；否则核心目录按位置推断（`journal/`→`daily`、`calendar/`→`calendar`…，推断不了为 `note`），其它目录为 `note`。
+- 标题：frontmatter `title` → 首个 `# ` 标题 → 文件名。
+- 无 frontmatter 的文件在普通目录里合法，**不进**「待修正」；只有核心目录里才进（给人一个批量修的入口，沿用导入器「导入待修正」的概念）。
+- 复制产生两个相同 `id`：mtime 较晚者分配新 `id` 并经平台写回；警告 `W_ID_DUP`。
+
+### 3.5 「全部文件」视图
+
+文档页新增入口「全部文件」（与「最近」「搜索」并列）：
+
+- 展示 vault 的**真实目录树**，不看 nav、不看 `type`：目录、`.md`、附件、被忽略项（灰显）。
+- 核心/已挂载目录有小圆点；**未挂载的顶级目录**标「未在导航」+「挂到导航…」按钮。
+- 点任一 `.md` 在文档页打开（按 `note` 外观渲染）。
+- 顶部状态：「上次扫描 2 分钟前 · 1,248 个文件 · 3 个待修正 · 0 个冲突」。
+- 数据来源是索引的 `path` 集合，**不引入新存储**（§5.7）。
+
+### 3.6 日期与日历
+
+- 用户目录里的文档，不论文件名或 frontmatter 有没有日期（`started: 2026-11-18`、`2026-11-18-腿部力量.md`），**一律不投影到日历**。
+- 进日历的只有：`calendar/YYYY-MM` 里的日程行，以及任意文档里**带 `<!-- event:… -->` 机器注释的日程行**（`todo-sessions.md` §12.2，`lib/mdEvents.ts` 现有行为，不变）。
+- `buildIndex(docs, bodyOf)` 对所有 `.md`（含用户目录）照常解析待办与事件行，不因目录是否挂载而变。想让某次训练进日历，就按事件语法写一行（Agent 用 `event_create`）。
+
+### 3.7 冲突
+
+| 情形 | 处理 |
+|---|---|
+| 平台有未落盘修订，磁盘文件同时被外部改动 | 以 `base_rev` 为基三方合并（v1.3 §4.3 段落级）；不重叠自动合并；真冲突**磁盘版本为准**，平台版本存为冲突修订并生成冲突卡 |
+| 外部与 Agent 同时写同一文件 | 落盘前比较磁盘哈希；不一致 → `E_STALE_BASE`，Agent 重新 `doc_read` 再写 |
+| 大小写冲突（macOS 不区分的 `Books/` vs `books/`） | 索引按小写键比较；后到者标「大小写冲突」不入库，提示人处理 |
+| 无扩展名文件 `x` 与目录 `x/` 同名 | `W_NAME_CLASH`（`x.md` 与 `x/` 是合法的所有者关系，§5） |
+| 外部写入不合规（格式坏、待办行坏） | 文件已在磁盘，不能拒绝；入库为「待修正」并列出错误；能解析的待办/事件照常建索引；Agent 之后写该文档才强制校验 |
+| 外部删除/改坏 `AGENTS.md` / `_module.md` / `system/nav` / `system/home` | 回退默认（无规则链、无声明、默认导航、默认首页），文档页顶部提示；修订历史可恢复 |
+| 同步盘产生 `xxx (conflicted copy).md` | 当普通文档入库，`W_CONFLICT_COPY` 提示，不自动合并 |
+
+---
+
+## 4. 目录说明与字段声明
+
+### 4.1 目录 `AGENTS.md`（常驻说明）
+
+沿用现有机制（`lib/guides.ts`），只补充与新目录相关的约定。
+
+- 位置：任意目录的 `AGENTS.md`，`type: guide`，建议 ≤ 60 行。
+- **读取链**：`requiredGuides(docPath)` = 根 `AGENTS.md` → 沿路径逐级目录的 `AGENTS.md`，最近的在最后。现有实现已按目录逐级，`books/AGENTS.md`、`projects/paper-a/AGENTS.md` 不需要改代码。
+- **强制**：`doc_read(path)` 附带链上所有指南并记 `GuideReceipt{path,hash,at}`；Agent `doc_write` 时链上有未读（或读后又改过，hash 不符）→ `E_GUIDE_UNREAD`（`params:{paths, doc}`，`fix:'read <paths> first'`）。人工与同步写入不受影响。
+- **建新目录时**：写 `books/dune.md` 的链是 `[AGENTS.md]`（加上 `books/AGENTS.md`，若已存在）。所以 Agent 建新目录前必须已读根 `AGENTS.md`——这是它读到 §7「Agent 修改规范」的保证。
+- **外部 CLI Agent 自动读取（未验证）**：
+  - 我的记忆：Claude Code 从 cwd 向上加载 `CLAUDE.md`，并在读取子目录文件时按需加载该子目录的 `CLAUDE.md`（它读的是 `CLAUDE.md` 而不是 `AGENTS.md`，需用 `@AGENTS.md` 引用或软链）；Codex 按「git 根 → cwd」合并 `AGENTS.md`，对 cwd 之下子目录是否按需加载不确定。**两者都没有在参考仓库里验证。**
+  - 参考仓库：`data/research/oar/experiments/sharing/*` 只记录了「项目 `AGENTS.md` 被读到」，并明确写「出现在历史里只说明文件被读过，不能说明哪条指令生效」；`DS-Bot` 只有项目级 `AGENTS.md` 维护流程（用户批准后才写入）；`deepseek-harness` 未找到相关结论。**没有找到嵌套 `AGENTS.md` 自动加载的证据。**
+  - 结论：中枢 `doc_read`/`doc_write` 的链式附带与 `E_GUIDE_UNREAD` 是**平台自己的保证**，不依赖外部 CLI；外部 CLI 当「尽力」。是否在 vault 根放一份内容为 `@AGENTS.md` 的 `CLAUDE.md` 见 §13。
+- **谁能改**：根与 `system/AGENTS.md` 在 system 区（Agent 只读需确认）；用户目录下的 `AGENTS.md` Agent 可写，**不需批准**。
+
+### 4.2 `_module.md`（可选，轻量字段声明）
+
+只有**想要结构**时才放。语法 = frontmatter + 固定二级标题 + 列表行（与 `workbenchDoc.ts` 同风格，**无围栏代码块**）。
+
+```markdown
+---
+type: module
+created: 2026-11-20
+doc_type: book          # 本目录文档的默认 type（缺省 note）
+shard: none             # none | YYYY | YYYY/MM（§6；缺省 none）
+order: 100              # 可选：目录在树里的排序
+---
+# 读书
+
+## fields
+- author: string {zh: 作者, hint: "只写作者名"}
+- status: string {default: want, zh: 状态, hint: "want|reading|done"}
+- rating: number {zh: 评分, hint: "1-5"}
+- started: date {zh: 开始}
+- tags: list {of: string, zh: 标签}
+```
+
+**字段行**：`- <key>: <type> [{选项}]`。`key` 为 `^[a-z][a-z0-9_]{0,31}$`；`type` ∈ `string | number | bool | date | enum | link | list`。选项：`default`、`zh`/`en`（显示名）、`hint`（≤ 120 字，给 Agent 的填写说明）、`values`（enum）、`min`/`max`/`int`（number）、`of`（list）、`to`（link 目标目录）、`!`（必填，写在类型后）、`unique`、`immutable`。保留键：`type created updated id title path by order source`。
+
+**两档效力**（决定是否需要批准）：
+
+| 档 | 判定 | 行为 | 需批准 |
 |---|---|---|---|
-| 模块 id 与 core/preset/保留字/其它模块相同 | 提交定义时 | `E_MOD_ID_CLASH` | 整笔拒绝，提示换 id |
-| 类型 id 全局重名 | 同上 | `E_MOD_TYPE_CLASH` | 提示加模块前缀 |
-| `root` 与其它模块的 root 互为前缀（含相等），或落入保留根 | 同上 | `E_MOD_ROOT_OVERLAP` | 提示换 root；保留根见 §3.5 |
-| 卡片 id 在模块内重复；`m:<mod>.<card>` 与已有重复 | 同上 | `E_MOD_CARD_CLASH` | — |
-| 实例 `type` 属于模块 A 但路径不在 A.root 下 | 写实例时 | `E_MOD_OUT_OF_ROOT` | 提示移动或改 type |
-| 实例位于模块 A.root 下却声明了别的模块的类型 | 写实例时 | `E_MOD_FOREIGN_TYPE` | 同上 |
-| 同步合并后出现两个同 id 定义（两台设备各自新建） | 同步冲突 | 冲突卡 | 保留先到服务端的，另一份存为冲突修订（沿用 v1.3 §4.3） |
+| **提示档** | 没有 `!`、`values`、`min`、`max`、`int`、`unique`、`immutable`，也没有 `## rules` | 字段只是说明与默认值；类型不符给**警告** `W_FIELD_VALUE`，未声明的键给 `W_FIELD_UNKNOWN`，不拒绝 | **否** |
+| **校验档** | 出现上述任一项 | 对 Agent 写入与经平台的人工保存按声明校验，不合规**拒绝**（`E_FIELD_REQUIRED`/`E_FIELD_VALUE`/`E_RULE`）；已在磁盘上的外部文件只警告（§3.7） | **是**（`needs_review` 卡） |
 
-### 3.5 保留字
+- 规则 `## rules`（校验档）：`- <rule-id>: <kind> <args> [{warn: true, fix: "…"}]`，闭集 `date-order`、`not-after-today`、`required-when`、`forbidden-when`、`flow`、`unique`（语法同 v0.1，不引入表达式）。例：`- r_done: required-when rating when status=done`。
+- 适用范围：本目录的文档及后代目录（后代有自己的 `_module.md` 时最近者生效）；`AGENTS.md`、`_module.md` 本身与 `type` 不等于 `doc_type` 的文档不受约束。
+- 核心目录里的 `_module.md`：`extends: core`，只允许提示档；校验档 → `E_MODULE_CORE_LOCKED`。
+- `_module.md` 本身是文档，写它走普通 `doc_write`（`validateModuleDef` 纯函数）；校验档由 L5 拦成 `needs_review`。
+- 限额：字段 ≤ 30、规则 ≤ 20、枚举值 ≤ 30、文件 ≤ 8 KB（`E_MODULE_LIMIT`）。
 
-- 模块 id / root：`inbox journal calendar projects research areas people life outputs archive system my-notes notes todos ledger guide modules` + DocumentHub 五个 area：`projects knowledge life journal inbox`。
-- 类型 id：`project project-log project-decisions daily person paper note tasks area system workbench calendar module module-ext folder` + `book travel wish recipe checklist output`（`documentArea` 已硬编码前五个）。
-- 组件 id：现有 `WIDGET_IDS`；`m:` 前缀归模块。
+### 4.3 查询：目录即数据源
+
+不新增视图/卡片概念。首页与任何文档里的 ` ```query ` 块是现有机制；需要把动词表从 `tasks` 扩展一个只读的 `docs`（P3）：
+
+```
+docs in=books status=reading sort=-updated limit=8 cols=title,author
+```
+
+- `in=<目录>` 取该目录子树；过滤 `<字段><op><值>`，op ∈ `= != >= <= > < ~=`；`sort`、`limit`（≤ 50）、`cols`；字段值读 frontmatter，类型按 `_module.md`（没有就当字符串）。无 `_module.md` 时可用 `title`、`created`、`updated`、`path` 与 frontmatter 里实际存在的键。
+- 这是 §9 里「接入首页」的数据通路；若 P3 未完成，退路是 `![[books/index#在读]]` 嵌入一节（现有机制）。
+
+### 4.4 三个文件各管一件事
+
+目录 `AGENTS.md`（给 Agent）、`_module.md`（字段声明）、所有者 `x.md` 或 `x/index.md`（着陆页，给人读）互不替代，且都可不存在。
+
+### 4.5 校验器链（保留自 v0.1，简化）
+
+按序执行，任何错误整笔拒绝（外部写入除外，§3.7），错误按 `(链序, 行号)` 排序：
+
+| 序 | 校验器 | 适用 | 可被目录声明绕过 |
+|---|---|---|---|
+| G | **全局体检**：frontmatter（§1.4 宽容规则）、`type`/`created`、日期真实、待办行/`@due`、来源标记、围栏闭合、机器注释 | 所有文档 | 否 |
+| C | **核心类型**：`workbench`→`validateWorkbench`、`nav`→`validateNav`、`daily` 固定章节、`project` 的 `next_action`、`FIXED_SECTIONS` | 核心目录与 `system/` | 否 |
+| M | **目录声明**：`_module.md` 的字段/规则（提示档只出警告） | 有 `_module.md` 的目录 | 仅限本目录 |
+| P | **权限/策略**：zone、Agent 范围、`E_GUIDE_UNREAD`、需批准的动作（§8）、改动行数/频率 | 所有写入 | 否 |
+
+有效权限 = 核心 ∩ 目录声明 ∩ Agent 注册表范围（v1.3 §9）；目录声明只能收紧。
 
 ---
 
-## 4. 写入管线：核心与模块校验器如何组合
+## 5. 层级：`x.md` 拥有 `x/`
 
-```
-commit(changeset, actor, registry_rev)
-  1 parse      每个文档：frontmatter + 块；路径在 system/modules/ → 解析为 ModuleDef，得到「候选 registry'」
-               （对同一变更集里的其它文档，用 registry' 而不是旧 registry）
-  2 validate   对每个文档按 resolveValidators(doc) 得到有序校验链，逐层执行（下表）
-  3 impact     若变更集里有定义文档：用 registry' 重验所有受影响类型的既有实例；跑迁移干跑
-  4 changeset  通过则一并落库：定义 + 迁移后的实例（一个变更集，可整体撤销）
-  5 index      registry_rev++；重建 registry 派生物：records 索引、树、卡片目录、命令目录；核心派生（todos/events）照旧
-  6 sync       作为普通修订下发 seq；各端用同一份纯函数从正文重建 registry
-```
+### 5.1 所有者规则
 
-### 4.1 校验链（`resolveValidators`）
+- `dir/x.md` 与同级目录 `dir/x/` 同名（不含 `.md`）时，`x.md` 是 `x/` 的**所有者/着陆页**：树里 `x` 是一个**文档节点**，`x/` 下内容是它的子节点；点击打开 `x.md`，展开箭头看子节点。
+- 现有 demo 已是这种形状：`projects/paper-a`（`type: project`）的 `children` 是 `projects/paper-a/log`、`projects/paper-a/decisions`。
+- 没有同名文档的目录 `y/` 是**虚拟文件夹节点**（`DocNode.type === 'folder'`）。
+- 着陆页优先级：**所有者 `x.md` > `x/index.md` > 自动生成的目录列表**。`x.md` 与 `x/index.md` 并存 → `x.md` 生效，`index.md` 当普通子文档，并给 `W_TREE_LANDING_DUP`。
+- 所有者关系**只由路径推导，不用 frontmatter**（真实文件系统里没有可维护的父子字段）。项目的语义 `parent`（v1.3 §4.4 项目层级）是另一回事，保留不变。
 
-对一个实例文档，按 `type` 找到所属模块，链条为：
+### 5.2 深度与数量
 
-| 序 | 校验器 | 来源 | 可被模块绕过吗 | `origin` |
-|---|---|---|---|---|
-| G | **全局体检**：frontmatter 存在/闭合、`type`+`created` 必填、日期合法、待办行格式、`@due`、来源标记、围栏闭合、`todo/event` 机器注释 | 现有 `validate.ts` 通用部分 + `mdTodos/mdEvents` | **不能**，对所有文档（含用户模块实例）恒运行 | `core` |
-| C | **核心类型校验器**（仅核心类型，如 `workbench`→`validateWorkbench`、`project` 的 `next_action`、`daily` 的 Agent 追加分区） | 代码 | **不能** | `core` |
-| X | **扩展层校验器**（`.ext.md` 的字段/章节/warn 规则） | 声明式 | 在 C 之后；只产出新增检查 | `ext` |
-| M | **模块校验器**（用户/预设类型：字段 schema、章节、规则） | 声明式 | 仅用户/预设类型 | `module` |
-| P | **权限与策略 L5**：分区、Agent 范围、`agent-create/edit`、章节 `agent:`、改动行数/频率、定义文档的 status 转换 | 代码 | 不能；取交集 | `core` |
-
-规则：
-- 错误按 `(layer, 链序, 行号)` 排序返回；同一文档**任何一条错误整笔拒绝**（v1.3 §5.3）。
-- 模块规则的 `warn: true` 与 `W_*` 只产生警告（`accepted+warn`）。
-- **有效权限 = 核心 ∩ 模块声明 ∩ Agent 注册表范围**（v1.3 §9）。模块只能收紧，不能放宽。
-- 用户模块类型永远不进入 C；用户不能让自己的类型冒充核心类型（类型 id 保留，§3.5）。
-- 未知 frontmatter 键：对 **Agent** 作者是错误 `E_MOD_FIELD_UNKNOWN`（防拼写错误悄悄入库），对**人**是警告 `W_MOD_FIELD_UNKNOWN`（手写友好）。核心类型沿用现状（不检查）。
-
-### 4.2 五层映射（模块相关）
-
-| 层 | 定义文档校验 | 实例文档校验 |
+| 项 | 上限 | 超出 |
 |---|---|---|
-| L1 语法 | 标题关键字、列表行语法、选项语法、围栏、`E_FM_*` | frontmatter 解析、值类型可解析、`E_STALE_REGISTRY` |
-| L2 Schema | id/类型/字段/路径/模板/视图的结构合法、限额、保留字、图标白名单 | 必填、类型、枚举、范围、`date-order` 等 L2 规则 |
-| L3 不变量 | 版本只增、破坏性变更需迁移、状态转换、模块有实例不可删 | `immutable`、`flow`、固定章节、Agent 章节权限、id 不可改 |
-| L4 语义/跨文档 | id/类型/root 冲突、视图/规则引用的字段存在、**影响分析**、模板能通过自身校验 | `link` 目标存在、`unique`、与外部同步一致 |
-| L5 权限/策略 | Agent 只能写 `draft`、zone 不得放宽、扩展层不得放宽 | 分区、`agent-create`、`agent-edit`、频率 |
+| 路径段数（含文件名） | 8 | Agent 写入 `E_TREE_DEPTH`；外部文件入库但警告，树里折叠为「…更深层」 |
+| 所有者嵌套（`a.md`→`a/b.md`→`a/b/c.md`…） | 4 层 | `E_TREE_OWNER_DEPTH` |
+| 单目录直接子项 | 500 | 警告 `W_TREE_WIDE`，树里分页（每页 100）；分片目录不计（§6） |
+| 路径总长 | 200 字符 | `E_TREE_PATH_LEN` |
 
-### 4.3 失败反馈（沿用 v1.3 §5.4，加两个字段）
+### 5.3 排序
 
-```json
-{
-  "status": "rejected",
-  "doc": "system/modules/books.md", "base_rev": 3, "registry_rev": 17,
-  "errors": [
-    { "code": "E_MOD_FIELD_TYPE", "layer": "L2", "origin": "module", "line": 31,
-      "path": "type book-entry › fields › rating",
-      "message": "字段 rating 的类型 “int” 不存在",
-      "expected": "string | number | bool | date | enum | link | list",
-      "fix": "改成 `- rating: number {min: 1, max: 5, int}`",
-      "see": "system/guide/custom-modules.md#错误码" }
-  ],
-  "warnings": [], "retry_left": 2
-}
-```
+同一层内：① frontmatter `order`（整数升序，有 `order` 的在前）；② 名称自然序（`localeCompare(…, undefined, {numeric: true})`）；③ 分片目录例外：按名称**降序**（最新在前）。虚拟文件夹没有 frontmatter，顺序取其着陆页的 `order`，或其 `_module.md` 的 `order`，缺省 100。`AGENTS.md`、`_module.md` 在树里**不作为子项显示**，而是目录行右侧的小图标「说明」「结构」（现 mock 里 `calendar/AGENTS.md`、`system/AGENTS.md` 是显式节点，落地时改成图标）。
 
-新增 `origin`（core|ext|module）与 `path`（定义内的逻辑位置，帮助 Agent 定位）。`message/expected/fix` 按「Agent 语言」出 zh 或 en（i18n：`docs.err.<CODE>.{msg,expect,fix}`），`params` 里带用户写的标签/字段名原文。重试上限与 v1.3 一致（同一变更集连拒 3 次 → 打包成卡片交给人）。
+### 5.4 导航树与面包屑
 
----
+- 导航树 = 以核心与已挂载目录为根的森林，逐级展开：目录 → 所有者/文件夹 → 子文档。
+- 展开状态沿用 `pages/docs/index.tsx` 的 `open: Set<string>`（现默认 `projects journal people`）；打开某文档自动展开祖先链。
+- 面包屑：`库 › 读书 › 沙丘 › 笔记`，每段解析为**着陆页**（所有者或 `index.md`）或虚拟文件夹（点击显示自动列表页）。标题取：着陆页标题 → nav label（顶级）→ 目录名。
+- 未挂载目录下的文档：面包屑从「全部文件」开始。
 
-## 5. 用 Agent 建模块的流程
+### 5.5 移动与改名：链接如何存活
 
-### 5.1 Agent 读哪些文档（`system/guide/`，种子见附录 B）
-
-| 文件 | 内容 | 本规格附录 |
+| 链接形态 | 例 | 解析 |
 |---|---|---|
-| `README.md` | 总入口：写文档的铁律、阅读顺序、工具清单 | B.1（全文） |
-| `custom-modules.md` | 怎么建/改模块：流程、定义语法、错误码、清单、回滚 | B.2（全文） |
-| `doc-types.md` | 字段类型、规则、章节、模板、路径、核心类型一览、图标白名单 | B.3（全文） |
-| `queries.md` | 查询/视图语法、动词、过滤、示例 | B.4（要点；落地前补全文） |
-| `home-workbench.md` | 首页工作台文档（**已存在** `docs/home-workbench.md`，复制进 guide，补 `m:` 组件一节） | B.5（要点） |
-| `todos-events.md` | 待办/日程行语法与机器注释（来自 `lib/mdTodos.ts` `lib/mdEvents.ts`，其他 Agent 在改，**落地时按当时代码生成**） | B.6（要点） |
+| 文本双链 | `[[books/dune]]`、`[[books/dune\|沙丘]]`、`![[books/dune#笔记]]` | 经 `path → doc_id` 映射解析，显示用当前标题 |
+| 相对 Markdown 链接 | `[x](../people/alex.md)` | 同上，按 vault 根路径解析 |
+| 机器引用 | `links` 机器 key、`@project(…)`、`system/home` 的嵌入与 `in=`、`system/nav` 的目录名 | 沿用索引 |
 
-Agent 的工具说明里只放一句话：「写任何文档之前先读 `system/guide/README.md`；建模块再读 `custom-modules.md` 与 `doc-types.md`」。
+**经平台移动/改名**（`doc_move(from, to)`，界面拖拽/重命名/Agent 工具）是一个**变更集**，原子地：
 
-### 5.2 工具契约
+1. 移动文件（所有者 `x.md` **同时移动 `x/`**；只移其一 → `E_MOVE_OWNER_SPLIT`）；
+2. 用反链索引**改写所有文本链接**（含嵌入、`system/home`、`system/nav`）；
+3. 写 `redirect(oldPath → doc_id)`（保留期见 §13），旧路径继续解析；
+4. 整体可撤销。
 
-所有工具只读/干跑，**除 `module_apply` 外都不写入**。
+约束：核心目录下的文档只能在同类型合法位置内移动（`E_MOVE_CORE_LOCKED`，如不能把 `daily` 搬出 `journal/`、不能改 `journal/YYYY/MM/` 的日期）；目标已存在 `E_MOVE_EXISTS`；目标在自身子树内 `E_MOVE_CYCLE`；目标同样受 §5.2 深度限制。改名目录若在 `system/nav` 里，同一变更集改那一行（这一笔因触及 system 区需要确认）。**Agent 禁止「新建 + 删除」手动搬文档**：删除本就不允许，且会丢 `doc_id`；检测到同变更集一删一近似新建 → `E_MOVE_MANUAL`。
 
-**`module_scaffold`** → 生成能通过校验的最小草稿文本（不写入）
+**外部移动**（Finder/终端）：平台不代改其它文件，但 §3.3 保住 `doc_id`、`redirect` 让旧链接继续解析；文档页对被重定向的链接提示「已移动到 …，要修正链接吗？」，一键批量改写（经变更集）；识别不出的当作「删除 + 新建」。
 
-```json
-{ "id": "books", "name": {"zh": "读书", "en": "Books"}, "root": "books", "icon": "book-open",
-  "types": [ { "id": "book-entry", "label": {"zh": "书", "en": "Book"},
-               "fields": ["author:string!", "status:enum!:want|reading|done|dropped", "rating:number:1-5"] } ] }
-→ { "content": "---\ntype: module\n…", "notes": ["已按字段简写生成 sections/template/views，请补全"] }
-```
+### 5.6 现有 `DocNode.children` 模型的映射
 
-**`module_validate`** → 只校验不写入（对应 v1.3 `doc_validate`）
+`data/types.ts` 的 `DocNode { id, title, path, type, zone, children?, updatedAt?, by? }` 已能表示所有者关系：`type !== 'folder'` 且有 `children` = 所有者文档；`type === 'folder'` = 虚拟文件夹。新增纯函数 `lib/docTree.ts: buildTree(files, nav) → DocNode[]`（与 `mdIndex.docOrder` 的 `flat()` 并列）：
 
-```json
-in : { "content": "…整篇定义…" }  或  { "path": "system/modules/books.md" }   // 可选 "base_rev"
-out: { "status": "accepted|accepted+warn|rejected",
-       "module": {"id": "books", "version": 1, "status": "draft"},
-       "errors": [ … §4.3 … ], "warnings": [ … ],
-       "impact": { "affected_docs": 0, "failing": [ {"path": "…", "codes": ["E_MOD_FIELD_REQUIRED"]} ],
-                   "migrations": [ {"op": "rename-field", "docs": 12} ] },
-       "limits": { "modules": "4/30", "fields": "7/40" },
-       "registry_rev": 17 }
-```
+| 输入（文件集） | `DocNode` |
+|---|---|
+| `a/b.md`，无 `a/b/` | 叶子文档节点 |
+| `a/b.md` + `a/b/*` | 文档节点，`children` = `a/b/` 内容 |
+| `a/c/*`，无 `a/c.md` | `{type:'folder', path:'a/c'}` + children |
+| `a/c/index.md`，无 `a/c.md` | 文件夹节点，新增可选 `landing: 'a/c/index'` |
+| 分片目录（§6） | 文件夹节点下插入**虚拟分组节点**（年/月），新增可选 `virtual: true`；`path` 取 `journal/2026`、`journal/2026/11`，与真实目录一致 |
+| `AGENTS.md` / `_module.md` | 不进 `children`；挂在目录节点的可选 `guide?` / `module?` |
 
-**`module_preview`** → 渲染「如果启用会长什么样」，让 Agent 和人都能核对
-
-```json
-in : { "content": "…", "lang": "zh", "samples": [ { "type": "book-entry", "title": "沙丘", "fields": {"author": "弗兰克·赫伯特"} } ] }
-out: { "tree":   [ "books/（读书）  ← 位置 120" ],
-       "samples": [ { "path": "books/沙丘.md", "markdown": "---\ntype: book-entry…", "valid": true, "issues": [] } ],
-       "views":  [ { "name": "reading-now", "source_count": 0, "rows": [] } ],      // 对现有文档干跑
-       "cards":  [ { "widget_id": "m:books.shelf", "title": "在读", "rows": [] } ],
-       "palette": [ "新建 书" ], "i18n_missing": [], "reserved_hits": [] }
-```
-
-**`module_apply`** → 唯一会写的工具
-
-```json
-in : { "path": "system/modules/books.md", "expect_version": 1, "activate": true }
-out: Agent 调用 → { "status": "needs_review", "proposal_id": "pr_…" }   // 变成「启用模块」卡，复用提案卡片
-     人在界面点「启用」→ 以人为作者提交一个变更集（含迁移）
-     仅保存 draft（activate=false）→ { "status": "accepted", "rev": 4 }
-```
-
-**配套通用工具（模块文档也走它们，不为每个模块生成新工具）**
-- `doc_schema(type)`：对模块类型返回字段表 + 规则 + 路径模式 + 样例（由 registry 生成）。
-- `doc_create(type, fields, title)`：按路径模式与模板生成并校验；这是写实例的**首选**。
-- `doc_fields_set(path, fields, base_rev)`（新增建议）：只改 frontmatter 字段，校验 `immutable`/`flow`；等价于现有语义工具里的 `task_complete` 之类，但对所有模块通用。
-- `doc_query(query)`：执行 `docs …` 查询；与 `use=<模块>.<视图>` 一致。
-
-### 5.3 Agent 建模块的步骤
-
-1. 读 `README.md`、`custom-modules.md`、`doc-types.md`；`doc_schema` 看一个相近的现有类型。
-2. 向用户确认（最多一轮，≤ 5 个问题）：模块名（中英）、一条记录是什么、要记哪些字段（哪些必填）、有无状态流转、放哪个区（普通/个人）、要不要首页卡片/日历视图。
-3. `module_scaffold` 起草；补 `fields / sections / rules / views / nav / template`。
-4. `doc_create` 把草稿写到 `system/modules/<id>.md`，`status: draft`（L5 允许 Agent 写 draft）。
-5. `module_validate`；按 `fix` 逐条改，**每轮改完整篇再验**；最多 3 轮（与 v1.3 重试上限一致）。
-6. `module_preview`，把「树位置 / 样例文档 / 视图 / 卡片」概括给用户看。
-7. `module_apply(activate: true)` → 生成「启用模块」卡；等用户批准。**不要自己把 status 改成 active。**
-8. 批准后：`doc_create` 建一份样例实例，`doc_query use=<模块>.<首个视图>` 验证能列出来；告诉用户怎么用、在哪找。
-9. 汇报：模块 id、类型、字段、视图、卡片 id、已知限制。
-
-### 5.4 自检清单（写进 `custom-modules.md`，Agent 提交前逐条过）
-
-见附录 B.2「提交前清单」。
-
-### 5.5 手写路径（同一校验器）
-
-1. 文档页 → 系统 → 模块 →「新建模块」：用 `module_scaffold` 的前端实现生成一份 `draft` 并打开编辑器（`startEdit` 对 system 区先弹 `sysAsk` 确认，现状已有）。
-2. 编辑器右侧「预览」页签对 `type: module` 文档换成**模块预览**（等价 `module_preview`：树位置、样例、视图空跑、卡片、命令）。
-3. 保存 = `validate(draft, {path, registry})`；有错误不能存（现有 `save()` 逻辑）；警告可存。
-4. 把 `status` 改为 `active` 的保存，弹确认框显示**影响分析**（现有 `ConfirmDialog`），点确认才提交。
-5. 「让 Agent 帮我建」按钮：跳聊天并预填一句话 + 让 Agent 先读 guide（聊天预填接口**未核实**）。
-
-### 5.6 回滚
-
-- 模块定义/迁移/启用都在一个变更集里 → 用现有「撤销变更集」。撤销前检查：撤销点之后是否有实例按新 schema 创建；有则拒绝并提示改用 `archived`（`E_MOD_HAS_DOCS`）。
-- 模块停用（archived）不删数据；重新激活即恢复。
-- 迁移出错：整变更集撤销，实例文本回到迁移前。
+要点：`path` 仍是 vault 相对路径且唯一；`id` 对真实文件是 `doc_id`，对虚拟节点是 `v:` + 路径；`zone` 取路径规则（`system/`→`system`，其它默认 `open`，`personal` 由结构包的 zone 表声明）。`docOrder(tree, bodyPaths)` 已把「树里没有的正文路径」排在后面，所以**新文件在树构建完成前也不会丢**（对外部新建文件的安全网）。`mock.ts` 里静态 `docs: DocNode[]` 保留为 demo 种子，落地后由 `buildTree` 取代。
 
 ---
 
-## 6. 两个完整示例
+## 6. 时间序列模块：分片（`分片`）
 
-示例类型 id 取 `book-entry`、`workout`、`routine`，避开 §3.5 的保留类型。
+### 6.1 结构约定
 
-### 6.1 读书（`books`）
+| 模块 | 路径 | 说明 |
+|---|---|---|
+| 日记（核心） | `journal/YYYY/MM/YYYY-MM-DD.md` | 一天一篇，`type: daily` |
+| 周复盘 | `journal/YYYY/YYYY-Www.md` | ISO 周，如 `2026-W47`；周属于**周四所在的年**；`type: review-week` |
+| 月复盘 | `journal/YYYY/YYYY-MM.md` | 与 `MM/` 目录同级；`type: review-month`。也允许放进月目录，不推荐（避免两处） |
+| 台账（核心，待定） | `ledger/YYYY/<name>.md` | 按**年**分片 |
+| 用户时间序列目录 | 如 `fitness/YYYY/MM/<date>-<name>.md` | `_module.md` 写 `shard: YYYY/MM`（或 `YYYY`） |
 
-**定义文档 `system/modules/books.md`**
+周复盘放年目录而不是月目录：周会跨月，放月里有「属于哪个月」的歧义。
+
+### 6.2 校验
+
+- **日期以路径为准**：`journal/2026/11/2026-11-18.md` 的文件名日期必须与 `YYYY/MM` 一致（`E_SHARD_PATH`）；`daily` 的 `created` 可以不等于文件日期（允许补记）。
+- 核心 `journal/` 分片由代码强制：Agent 写入拒绝 `E_SHARD_PATH`；人/外部只警告 `W_SHARD_PATH` 并列入「待修正」。
+- 用户目录的 `shard:` 只给**警告**（`W_SHARD_PATH`），不拒绝；Agent 的遵守靠目录 `AGENTS.md` 与 `doc_create`。
+- `W` 周号 01–53 且该年确有该周。
+
+### 6.3 导航树的自动分组
+
+对分片目录（核心 `journal`、`ledger`，或有 `shard:` 的目录），树按路径里的 `YYYY`、`MM` **自动分组**，无需额外配置：
+
+```
+日记
+ ▾ 2026
+    ▾ 11月                       ← 最新年 + 最新月默认展开
+        2026-11-18  周三
+        2026-11-17  周二
+      2026-11 月复盘
+      2026-W47 周复盘
+    ▸ 10月
+ ▸ 2025
+```
+
+- 排序：年、月降序；年节点下先月份组，再周/月复盘文件（降序）。
+- 默认展开：**最新的年 + 该年最新的月**；打开某文档时展开其祖先。
+- 分组节点是虚拟节点（§5.6），点击打开该分组的自动列表，**不创建文件**。展示名 `2026`、`11月 / Nov` 跟随语言。
+- 所有者规则同样适用（`journal/2026/11.md` 存在则是 11 月着陆页；不强制、不推荐，与 `YYYY-MM.md` 并存给 `W_TREE_LANDING_DUP`）。
+
+### 6.4 Agent 在正确分片里建今天的日记
+
+写进根 `AGENTS.md`（§7.2）与 `journal/AGENTS.md`：
+
+1. 取**用户时区**的今天 `YYYY-MM-DD`。
+2. 路径 = `journal/<YYYY>/<MM>/<today>.md`；目录是路径的副产品，`doc_create` 自动建，**不需批准**。
+3. 先 `doc_read`/`doc_query` 看是否已存在：存在就**追加**，不新建（`E_DOC_EXISTS`）。
+4. 一律 `doc_create(type:'daily', date:'today')`，它按模板生成固定章节「今日重点 / 记录」（现有 `FIXED_SECTIONS.daily`）并展开路径；**不要手拼路径**。
+5. 周/月复盘：`doc_create(type:'review-week'|'review-month', date:<该周/月任一天>)`；仅在用户要求或到点（周日/月末）时建。
+6. 前后端共用纯函数 `lib/shard.ts`：`journalPathOf(date)`、`weekPathOf(date)`、`monthPathOf(date)`、`shardOf(dir, date)`、`isoWeek(date)`、`parseShardPath(path)`。
+7. 凌晨几点算「今天」是产品选择，见 §13。
+
+### 6.5 从平铺 `journal/2026-11-18` 迁移
+
+已核实的触点（grep + 部分读取；其他 Agent 在改，落地前重新 grep）：
+
+| 触点 | 位置 | 改动 |
+|---|---|---|
+| demo 树节点 | `data/mock.ts:139-140`（`journal/2026-11-18`、`journal/2026-11-17`） | 路径改 `journal/2026/11/…`；落地 `buildTree` 后静态节点删除 |
+| demo 正文键与链接 | `pages/docs/data.ts`：`BODIES` 键（约 62/76/186/200 行，中英各一）、`[[journal/2026-11-17\|昨天的日记]]`（约 29/153 行）、修订表 `case 'journal/2026-11-18'`（约 282 行） | 改新路径 |
+| 种子常量 | `data/seedMd.ts:12` `JOURNAL_TODAY_PATH` | 改为 `journalPathOf('2026-11-18')`，不再写字面量 |
+| 文档区归类 | `features/DocumentHub.tsx:17`（`path.startsWith('journal/') \|\| type==='daily'`） | 前缀判断仍成立，无需改 |
+| 指南文案 | `pages/docs/guides.ts:41/82`「`journal/` 日记，一天一篇」 | 改为「按年/月分片：`journal/YYYY/MM/YYYY-MM-DD`」 |
+| 自检脚本 | `scripts/md-roundtrip.mjs:32,150` | 前缀断言不变；`parseEvents('journal/2026-11-18', …)` 的字面量改新路径 |
+| 默认展开集 | `pages/docs/index.tsx:52` | 由「最新年/月展开」逻辑代替硬编码 |
+| 结构包 | `presets/general.ts`（含 `journal` 字样，未逐行读） | 种子路径与说明改新结构 |
+
+**真实库迁移**（一次性，一个变更集，可撤销；新版本首次启动提示「整理日记目录」，用户确认后执行）：
+
+1. 扫描 `journal/` 下形如 `YYYY-MM-DD.md`（日期真实）的平铺文件。
+2. 对每个 `doc_move('journal/2026-11-18', 'journal/2026/11/2026-11-18')`（保 `doc_id`、改写全部链接、写 `redirect`，§5.5）。
+3. 不匹配的文件不动，列在报告里让用户决定。
+4. 先 dry-run：文件数、将改写的链接数与前 20 条；有目标冲突则整笔不执行。
+5. 过渡期（30 天）仍接受平铺日记并 `W_SHARD_PATH`，之后对 Agent 强制 `E_SHARD_PATH`。
+6. **旧链接**：文本已被改写；外部残留的 `[[journal/2026-11-17]]` 靠 `redirect` 兜底。
+7. **速记（quick capture）去向**：现在速记写到 `inbox/tasks`（`lib/store.tsx` 的 `INBOX_TASKS`、`addCapture`），**不写日记**，迁移不受影响。若以后改为追加到今日日记，路径必须走 `journalPathOf(today)`，不得再拼 `journal/${date}`。
+8. **日记查找**：凡按日期找日记的地方（目前仅 demo 的 `JOURNAL_TODAY_PATH` 与 `DocumentHub` 前缀判断）统一走 `lib/shard.ts`，禁止字符串拼接。
+
+---
+
+## 7. Agent 修改规范（改文档系统的规则）
+
+### 7.1 步骤（建目录 / 移动 / 嵌套 / 挂导航 / 接首页）
+
+1. **读规则链**：`doc_read` 根 `AGENTS.md` 与目标目录链上每级 `AGENTS.md`（`doc_read` 自动附带）。没读完写入被 `E_GUIDE_UNREAD` 拒绝。
+2. **看现状**：`doc_search` / 全部文件列表确认目录是否已存在、有无同类目录（别同时建 `book/` 与 `books/`）；`doc_read system/nav` 看是否已挂载。
+3. **决定放哪**（下表）。
+4. **命名**：目录小写英文 kebab/snake；文件 `kebab-case` 或 `YYYY-MM-DD-标题`；显示名放 `title` 与 nav label，不放文件名。
+5. **写**：`doc_create`（首选：按模板、补 frontmatter、展开路径）；改字段 `doc_fields_set`；改正文 `doc_patch`；分片文档**绝不**手拼路径。
+6. **移动/改名**：只用 `doc_move`；所有者 `x.md` 与 `x/` 一起搬；绝不用「新建 + 删除」。
+7. **校验**：每个改动文档 `doc_validate`；按 `fix` 一次改对；同一变更集连拒 3 次就停手并告诉用户。
+8. **需批准的动作**只有三类（§8）：提 `needs_review` 卡，不绕开。
+9. **汇报**：改了什么、前后差异、怎么撤销（一个变更集一键撤销）。
+
+| 要做的事 | 放哪 |
+|---|---|
+| 一次性笔记/想法 | 最合适的已有目录；拿不准 → `inbox/` |
+| 属于某项目 | `projects/<项目>/…`（所有者 + 子文档） |
+| 一类持续积累的新东西 | 新顶级目录（小写英文）+ 目录 `AGENTS.md` |
+| 某文档的细化 | 给它建所有者目录：`x.md` + `x/…` |
+| 按时间持续产生 | 分片目录，`_module.md` 写 `shard` |
+| 个人敏感（健康/财务） | `personal` 分区目录（由结构包 zone 表声明，Agent 不自己改 zone），Agent 只能追加 |
+
+### 7.2 可直接种入根 `AGENTS.md` 的补充（中文）
+
+追加在「总则」之后（原有内容不动）：
+
+~~~~markdown
+## 改文档系统的规则
+
+目录就是模块。默认一个目录就是一个普通 Markdown 文件夹，不需要注册、schema 或定义文档。
+
+### 铁律
+1. 先读：根 `AGENTS.md` + 目标目录链上所有 `AGENTS.md`，读完才能写。
+2. 不删除文档。要结束一件事就改 `status` 字段，文档留在原处，没有「归档」。
+3. 不要用「新建 + 删除」搬文档。移动/改名只用 `doc_move`，它会同时改写所有链接。
+4. 所有者文档 `x.md` 与目录 `x/` 一起移动；不要只搬其中一个。
+5. 日记与复盘用 `doc_create(type:'daily'|'review-week'|'review-month')`，不要手拼路径。路径形如
+   `journal/YYYY/MM/YYYY-MM-DD`；周复盘 `journal/YYYY/YYYY-Www`。先查今天的日记是否已存在，存在就追加。
+6. 新建顶级目录**不会**出现在导航里，也不会出现在首页。接入导航是单独一步（改 `system/nav`），
+   接入首页是另一步（改 `system/home`）；这两步都要用户确认，且只在用户要求时才做。
+7. 用户目录里的日期不会进日历。只有真正的日程行（`calendar/` 里，或带 `<!-- event:… -->` 的行）才进。
+8. 核心目录（inbox/journal/calendar/projects/people/system）的类型、必填字段、固定章节不可改；
+   只能在该目录放 `_module.md` 追加**可选**字段（不带 `!`、`values`、`min`、`max`、规则）。
+
+### 建一个新目录（读书、健身…）
+1. `doc_create` 第一篇文档到 `<dir>/…`（目录自动出现；无需批准）。
+2. 可选：写 `<dir>/AGENTS.md`（≤ 60 行：放什么、文件名约定、frontmatter 字段、禁忌）。
+3. 可选：写 `<dir>/_module.md` 声明字段。只有字段说明与默认值 → 无需批准；含 `!`/`values`/`min`/`max`/规则 → 需要批准。
+4. 用户要求时：在 `system/nav` 的 `## mounted` 加一行（需批准）。
+5. 用户要求时：在 `system/home` 加一张 `query` 卡片或 `![[…]]` 嵌入（需批准）。
+6. `doc_validate` 每个改动的文档；汇报差异与撤销方法。
+
+### 哪些动作要用户批准
+| 动作 | 批准 |
+|---|---|
+| 建目录、写/改/移动普通文档、写 `<dir>/AGENTS.md`、提示档 `_module.md` | 不需要 |
+| 带校验规则的 `_module.md` | 需要 |
+| 改 `system/nav`（挂载/改名/排序） | 需要 |
+| 改 `system/home`（接首页） | 需要 |
+| 改核心目录结构、改 `system/` 下其它文档 | 需要明确要求并确认 |
+| 删除文档 | 不允许 |
+~~~~
+
+### 7.3 `docs-structure` skill 提纲
+
+新增内置 skill（`web/src/skills/docs-structure.md`，格式同 `customize-docs.md`：frontmatter + `<!-- lang:zh/en -->` 分段）：
+
+```
+id: docs-structure
+label_zh: 调整文档结构      label_en: Restructure docs
+when_zh: 要新建目录、嵌套子文档、移动/改名文档、按日期分片、挂导航时
+guides: AGENTS.md
+tools: doc_read, doc_write, doc_validate, doc_create, doc_move, doc_search
+```
+
+正文提纲：
+
+1. **什么时候用 / 不用**：只改首页布局 → `customize-docs`；只写内容 → 直接 `doc_create`。
+2. **步骤**：读规则链 → 盘点现状（`doc_search`、`system/nav`）→ 分类（新目录 / 嵌套 / 分片 / 移动）→ 计划（两三句话，说明是否触发批准）→ 执行（`doc_create`/`doc_move`）→ 可选 `_module.md`、`system/nav`、`system/home` → 校验 → 汇报与撤销。
+3. **决策表**：§7.1 的「放哪」。
+4. **分支手册**：新目录；加所有者子目录；分片目录；移动/改名（必须 `doc_move`）；挂导航；接首页（`query` 卡片/嵌入，示例同 §9）。
+5. **错误码速查**：§11 精简版，含 `fix`。
+6. **检查清单**：已读链；没用「新建+删除」搬文档；没删文档；分片路径由工具生成；新目录没被自动挂导航/首页；`system/*` 改动经确认；`doc_validate` 全过；汇报含 diff 与撤销。
+
+`lib/skills.ts` 注册；聊天 `/` 菜单列出；`mockAgentRun.ts` 识别 `/docs-structure` 前缀（同 `/customize-docs`：先读规则链并给计划，不真写）。
+
+### 7.4 与 `customize-docs` 的衔接
+
+- 现状 `customize-docs` 含首页布局、「加目录或模块」、「接首页」三类。**瘦身**：「加目录或模块」整段交给 `docs-structure`；保留首页布局与「接首页」。`guides`（`AGENTS.md, system/AGENTS.md`）不变。
+- 衔接点：`docs-structure` 建完目录后用户要求接首页 → 引导改用 `/customize-docs`（或在同一 skill 内完成，二选一见 §13）。
+- `customize-docs` 检查清单第 4 条（「新目录没有被自动接入首页」）保留，新增「新目录也没有被自动挂进导航」。
+- `check-guides.mjs` 新增断言：根指南含「`system/nav`」「分片」「E_GUIDE_UNREAD」「批准」小节；`system/AGENTS.md` 含 `system/nav` 完整格式与错误码（由 `lib/nav.ts` 常量生成，类似现由 `WIDGET_SPECS` 生成组件表）。
+
+### 7.5 确认矩阵
+
+| 动作 | 人 | Agent | 备注 |
+|---|---|---|---|
+| 建目录/建文档/改文档（open 区） | 直接 | 直接（经校验） | 受 zone 约束 |
+| 写 `<dir>/AGENTS.md` | 直接 | 直接 | 普通文档 |
+| 写 `_module.md`（提示档） | 直接 | 直接 | |
+| 写 `_module.md`（校验档） | 保存前确认（影响分析） | `needs_review` 卡 | 影响分析 = 现有文档违反新规则的数量与前 20 条 |
+| 改 `system/nav` | `sysAsk` 确认 | `needs_review` 卡 | 卡显示 diff |
+| 改 `system/home` | `sysAsk` 确认（现状） | `needs_review` 卡 | |
+| 核心目录的类型/必填/固定章节 | 不可改（代码） | 不可改 | `E_MODULE_CORE_LOCKED` |
+| 移动/改名文档 | 直接（变更集） | 直接（`doc_move`） | 牵涉 `system/nav` 则同变更集确认 |
+| 删除文档 | 直接（可撤销，不是归档） | **不允许** | |
+| personal 分区写入 | 直接 | 只能追加/提建议 | v1.3 §4.2 |
+
+### 7.6 撤销
+
+- 所有结构改动（建目录、移动、`system/nav`、`system/home`）都是**一个变更集**：文档页「修订」一键撤销；撤销前检查其后是否有人改过同一处，有则拒绝并提示手工处理（v1.3 §4.1）。
+- 撤销「建目录」= 回退该变更集创建的文件（标删，修订可恢复），目录为空即消失。撤销移动 = 反向 `doc_move`（链接改写一并回退，redirect 保留）。
+- 首页另有 设置 → 首页 → 恢复默认；导航同样提供 设置 → 导航 → 恢复默认（`defaultNavText`，只含核心目录）。
+
+---
+
+## 8. 需要批准的三类动作：实现方式
+
+只有这三类走 L5 `needs_review`（复用提案卡 `kind=proposal` 与 `ConfirmDialog`）：
+
+| 动作 | 触发判定（纯函数） | 卡片内容 |
+|---|---|---|
+| 校验档 `_module.md` | `validateModuleDef(md).enforced === true` | 新旧 diff + 影响分析（既有文档违规数） |
+| `system/nav` | 路径 = `system/nav` | 挂载/改名/排序 diff；被挂目录文档数 |
+| `system/home` | 路径 = `system/home`（现状） | 布局 diff |
+
+- 批准绑定**内容哈希**（v1.3 §7.4）：批准后文本再变需重新批准；批准后以「人」作者提交同一变更集。
+- 人手写保存：`startEdit` 对 system 区已有确认；校验档 `_module.md` 保存前弹影响分析确认。
+- 其它一切不弹卡，避免确认疲劳。
+
+---
+
+## 9. 两个完整示例
+
+### 9.1 读书（`books/`）：说明 + 提示档结构 + 嵌套
+
+```
+books/
+  AGENTS.md
+  _module.md
+  dune.md             所有者
+  dune/
+    notes.md
+```
+
+`books/AGENTS.md`（Agent 建，无需批准）：
+
+~~~~markdown
+---
+type: guide
+created: 2026-11-20
+---
+# 读书（books/）
+
+放在读、想读、读完的书与读书笔记。一本书一篇文档。
+
+## 约定
+- 文件名：`kebab-case` 英文（`dune.md`）；标题写中文书名（`# 沙丘`）。
+- frontmatter：`type: book`、`created`、`author`、`status`（`want|reading|done`）；可选 `rating`（1–5）、`started`、`tags`。
+- 章节：`## 笔记`（可追加）与 `## 我的看法`（只写用户的观点；Agent 的草稿放进 `> [!agent]`）。
+- 笔记很长时给这本书建所有者目录：`dune.md` + `dune/notes.md`、`dune/quotes.md`。
+- 状态只改 `status`，不移走文档，不删除。
+- 这里的日期（`started` 等）**不会**出现在日历；想进日历请另写一行带 `<!-- event:… -->` 的日程。
+~~~~
+
+`books/_module.md`（提示档：无 `!`/`values`/`min`/`max`/规则，**无需批准**）：
 
 ~~~~markdown
 ---
 type: module
-spec: 1
-id: books
-version: 1
-status: draft
-core: false
-preset: false
-root: books
-icon: book-open
 created: 2026-11-20
+doc_type: book
 ---
-# 读书模块
+# 读书
 
-## labels
-- zh: 读书
-- en: Books
-- desc.zh: 在读、想读、读完的书，以及读书笔记
-- desc.en: Books I'm reading, want to read and have finished, with notes
-
-## nav
-- tree: {order: 120}
-- area: knowledge
-- card: {id: shelf, view: reading-now, size: main, limit: 5}
-- palette: {new: book-entry}
-
-## permissions
-- zone: open
-- agent-create: true
-- agent-edit: free
-
-## type book-entry
-- label: {zh: 书, en: Book}
-- icon: book
-- path: books/{slug}
-- expose: true
-
-### fields
-- author: string! {zh: 作者, en: Author, hint: "只写作者名，多个作者用顿号分隔"}
-- status: enum! {values: want|reading|done|dropped, default: want, zh: 状态, en: Status}
-- progress: number {min: 0, max: 100, int, default: 0, zh: 进度, en: Progress}
-- rating: number {min: 1, max: 5, int, zh: 评分, en: Rating}
-- started: date {zh: 开始, en: Started}
-- finished: date {zh: 读完, en: Finished}
-- tags: list {of: string, zh: 标签, en: Tags}
-
-### sections
-- 笔记 | Notes {required, agent: append}
-- 我的看法 | My take {required, agent: readonly}
-
-### rules
-- r_flow: flow status: want>reading, want>dropped, reading>done, reading>dropped, done>reading, dropped>want
-- r_done: required-when finished when status=done
-- r_rate: required-when rating when status=done {warn: true, fix: "读完后补一个 1-5 的评分"}
-- r_order: date-order started <= finished
-- r_future: not-after-today finished
-
-### template.zh
-> # {{title}}
->
-> ## 笔记
->
-> ## 我的看法
-
-### template.en
-> # {{title}}
->
-> ## Notes
->
-> ## My take
-
-## views
-- reading-now: docs type=book-entry status=reading sort=-updated limit=10 cols=title,author,progress label.zh=在读 label.en=Reading
-- shelf: docs type=book-entry view=board group=status cols=title,author label.zh=书架 label.en=Shelf
-- finished: docs type=book-entry status=done sort=-finished view=table cols=title,author,rating,finished label.zh=读完 label.en=Finished
-
-## changelog
-- v1: 初版
+## fields
+- author: string {zh: 作者, hint: "只写作者名"}
+- status: string {default: want, zh: 状态, hint: "want|reading|done"}
+- rating: number {zh: 评分, hint: "1-5"}
+- started: date {zh: 开始}
+- tags: list {of: string, zh: 标签}
 ~~~~
 
-**实例文档 `books/沙丘.md`**
+> 想强制取值（`status` 只能 `want|reading|done`、读完必须有 `rating`）：把 `status` 改成 `enum {values: want|reading|done, default: want}` 并加 `## rules` 一行 `- r_done: required-when rating when status=done`——这就变成**校验档**，Agent 写入会出批准卡。
+
+`books/dune.md`：
 
 ~~~~markdown
 ---
-type: book-entry
+type: book
 created: 2026-11-20
 author: 弗兰克·赫伯特
 status: reading
-progress: 35
 started: 2026-11-18
 tags: [科幻, 经典]
 ---
@@ -631,137 +668,73 @@ tags: [科幻, 经典]
 > 想对比它与《基地》对「长期规划」的态度，等你读完再确认。 <!-- agent:研究助理@2h -->
 ~~~~
 
-**在任意文档里列出它们（查询块）**
+**（可选）挂导航**，`system/nav` 的 `## mounted` 加一行（需批准）：
 
-~~~~markdown
-## 在读
-```query
-docs type=book-entry status=reading sort=-updated cols=title,author,progress
+```
+- books {label: 读书, label_en: Books, icon: book-open, order: 120, area: knowledge}
 ```
 
-## 同一个视图，按名字引用
-```query
-use=books.reading-now
-```
-~~~~
-
-**首页卡片**：定义里 `card: {id: shelf, view: reading-now, …}` → 组件 id `m:books.shelf`。在 `system/home` 里加一行：
+**（可选）首页卡片**，`system/home` 的 `## main` 加一张卡（需批准；需要 P3 的 `docs` 动词，否则改用嵌入）：
 
 ~~~~markdown
-## main
-- schedule {days: 2}
-- todos {limit: 8}
-- m:books.shelf {limit: 5}
-- recent_docs
+### 在读
+
+（query 围栏）docs in=books status=reading sort=-updated limit=5 cols=title,author
 ~~~~
 
-卡片渲染：标题取 `reading-now` 的 `label`（在读），行 = `title · author · progress`，点行打开文档，点标题去 `@m:books`（模块首页，默认视图 `reading-now`）。
+### 9.2 健身（`fitness/`）：分片 + 所有者
 
-### 6.2 健身（`fitness`，个人分区、带日历视图）
+```
+fitness/
+  AGENTS.md
+  _module.md                     shard: YYYY/MM（提示档）
+  routines.md                    所有者：训练计划
+  routines/
+    ppl.md
+  2026/
+    11/
+      2026-11-19-leg-day.md
+```
 
-**定义文档 `system/modules/fitness.md`**
+`fitness/AGENTS.md`：
+
+~~~~markdown
+---
+type: guide
+created: 2026-11-20
+---
+# 健身（fitness/）
+
+每次训练一篇文档，放在 `fitness/YYYY/MM/YYYY-MM-DD-<名称>.md`（按年/月分片）；训练计划放在 `routines/`。
+
+## 约定
+- 新建训练一律用 `doc_create(type:'workout', date:<日期>)`，它会展开分片路径；不要手拼。
+- frontmatter：`type: workout`、`created`、`date`、`kind`（strength|cardio|mobility|sport）、`duration_min`、可选 `rpe`（1–10）。
+- 章节：`## 内容`、`## 备注`（Agent 只追加）。
+- 本目录若设为 personal 分区，Agent 只能追加或提建议。
+- 这些日期不会进日历；想让某次训练出现在日历，另写一行带 `<!-- event:… -->` 的日程。
+- `routines.md` 拥有 `routines/`：新增计划放 `routines/<name>.md`，并在 `routines.md` 里列一行 `[[fitness/routines/ppl]]`。
+~~~~
+
+`fitness/_module.md`：
 
 ~~~~markdown
 ---
 type: module
-spec: 1
-id: fitness
-version: 1
-status: draft
-core: false
-preset: false
-root: fitness
-icon: dumbbell
 created: 2026-11-20
+doc_type: workout
+shard: YYYY/MM
 ---
-# 健身模块
+# 健身
 
-## labels
-- zh: 健身
-- en: Fitness
-- desc.zh: 每次训练一份记录，加上可复用的训练计划
-- desc.en: One note per workout, plus reusable routines
-
-## nav
-- tree: {order: 130}
-- area: life
-- card: {id: week, view: this-week, size: side, limit: 7}
-- palette: {new: workout}
-
-## permissions
-- zone: personal
-- agent-create: false
-- agent-edit: append
-
-## type workout
-- label: {zh: 训练, en: Workout}
-- icon: dumbbell
-- path: fitness/{year}/{date}-{slug}
-
-### fields
-- date: date! {default: today, immutable, zh: 日期, en: Date}
-- kind: enum! {values: strength|cardio|mobility|sport, zh: 类型, en: Kind}
-- duration_min: number! {min: 1, max: 600, int, zh: 时长(分钟), en: Minutes}
-- rpe: number {min: 1, max: 10, int, zh: 主观强度, en: RPE, hint: "1 很轻松，10 力竭"}
-- routine: link {to: routine, zh: 计划, en: Routine}
-- with: list {of: link, to: person, zh: 同练的人, en: With}
-
-### sections
-- 内容 | Log {required}
-- 备注 | Notes {agent: append}
-
-### rules
-- r_future: not-after-today date
-- r_rpe: required-when rpe when kind=strength {warn: true, fix: "力量训练请补 rpe（1-10）"}
-
-### template.zh
-> # {{title}}
->
-> ## 内容
->
-> ## 备注
-
-### template.en
-> # {{title}}
->
-> ## Log
->
-> ## Notes
-
-## type routine
-- label: {zh: 训练计划, en: Routine}
-- icon: clipboard-list
-- path: fitness/routines/{slug}
-
-### fields
-- goal: enum! {values: strength|fat-loss|endurance|mobility, zh: 目标, en: Goal}
-- days_per_week: number {min: 1, max: 7, int, default: 3, zh: 每周几练, en: Days/week}
-- active: bool {default: true, zh: 使用中, en: Active}
-
-### sections
-- 动作 | Moves {required}
-
-### template.zh
-> # {{title}}
->
-> ## 动作
-
-### template.en
-> # {{title}}
->
-> ## Moves
-
-## views
-- this-week: docs type=workout date>=-6d sort=-date cols=title,date,kind,duration_min label.zh=近 7 天 label.en=Last 7 days
-- calendar: docs type=workout view=calendar date=date label.zh=训练日历 label.en=Workout calendar
-- strength: docs type=workout kind=strength view=table cols=title,date,duration_min,rpe sort=-date limit=20 label.zh=力量训练 label.en=Strength
-- routines: docs type=routine active=true cols=title,goal,days_per_week label.zh=计划 label.en=Routines
-
-## changelog
-- v1: 初版
+## fields
+- date: date {zh: 日期, default: today}
+- kind: string {hint: "strength|cardio|mobility|sport"}
+- duration_min: number {zh: 时长(分钟)}
+- rpe: number {zh: 主观强度, hint: "1 很轻松，10 力竭"}
 ~~~~
 
-**实例文档 `fitness/2026/2026-11-19-腿部力量.md`**（`personal` 区，Agent 要建只能走建议卡）
+`fitness/2026/11/2026-11-19-leg-day.md`：
 
 ~~~~markdown
 ---
@@ -771,8 +744,6 @@ date: 2026-11-19
 kind: strength
 duration_min: 55
 rpe: 8
-routine: "[[fitness/routines/push-pull-legs]]"
-with: ["[[people/alex]]"]
 ---
 # 腿部力量
 
@@ -784,589 +755,137 @@ with: ["[[people/alex]]"]
 下蹲最后一组速度掉得明显，下周减 2.5kg 重做。
 ~~~~
 
-**查询块与首页卡片**
+**导航树**（挂载后）：`健身` → `2026` → `11月` → 当月训练；`routines`（所有者，children=`ppl`）在年份分组之后（分片目录内非分组项排在分组后，见 §6.3）。
+
+**（可选）挂导航**（需批准）：`- fitness {label: 健身, label_en: Fitness, icon: dumbbell, order: 130, area: life}`
+
+**（可选）首页卡片**（需批准）：
 
 ~~~~markdown
-```query
-docs type=workout date>=-6d sort=-date cols=title,date,kind,duration_min
-```
+### 近 7 天力量训练
 
-```query
-use=fitness.calendar
-```
+（query 围栏）docs in=fitness kind=strength date>=-6d sort=-date cols=title,date,duration_min limit=7
 ~~~~
-
-`system/home` 的 `## side` 里加 `- m:fitness.week {limit: 7}`。
-
-**这个例子演示的约束**：`zone: personal` → Agent 只能追加或提建议（`agent-create: false` 时 `doc_create` 返回 `needs_review`）；`date` 带 `immutable`；`routine` 是 `link {to: routine}`，指向不存在的计划报 `E_MOD_LINK_BROKEN`；`with` 的 `to: person` 指向**核心**类型，说明用户模块可以引用核心类型但不能改它。
 
 ---
 
-## 7. 前端架构（现有 React 应用内）
+## 10. 文件级改动清单
 
-### 7.1 `ModuleRegistry`
+> 其他 Agent 正在改 store / widgets / 首页文档 / todos-events；落地前先 grep 当前形态。
 
-新目录 `web/src/lib/modules/`（**纯函数，无 React，node 可跑**，仿 `workbenchDoc.ts` + `scripts/workbench-doc.mjs` 的自检方式）：
-
-| 文件 | 内容 |
+| 文件 | 改动 |
 |---|---|
-| `types.ts` | `ModuleDef` `TypeDef` `FieldDef` `RuleDef` `ViewDef` `NavDef` `PermDef` `Registry` `ModIssue`（`{code, layer, origin, line, path, params}`，与 `Issue` 兼容） |
-| `core.ts` | `CORE_MODULES: ModuleDef[]`：把 `KNOWN_TYPES` / `REQUIRED_KEYS` / `FIXED_SECTIONS` / `TYPE_ICON` / `documentArea` 的类型映射 / 现有 `docs.type.*` 搬进来；`core: true`；并挂代码级校验器钩子 `validators: {workbench: validateWorkbench, …}` |
-| `parse.ts` | `parseModuleDoc(md): {def, issues}`、`parseModuleExt(md)`；字段/规则/视图行解析；`parseValue()` |
-| `registry.ts` | `buildRegistry(core, defDocs, lang): Registry`（按 §3.4 解决冲突，坏定义被隔离，不影响别的模块）；查询：`typeOf(id)` `moduleOfType` `moduleOfPath` `fieldsOf(type)` `fixedSections(type)` `knownTypes()` `iconOf` `labelOf(type,lang)` `navTree()` `cards()` `palette()` `viewsOf(module)` |
-| `validateModule.ts` | 定义文档校验（L1–L5，§4.2 左列）、扩展层对比、影响分析、版本/迁移检查 |
-| `validateInstance.ts` | 实例校验链 G→C→X→M→P（§4.1）；输出与现有 `Issue` 同形 |
-| `template.ts` | `instantiate(type, {title, fields, lang, date})` 生成 frontmatter + 正文；路径模式展开 |
-| `query.ts` | `parseQuery(text)`、`runQuery(registry, records, spec)`；`tasks` 动词仍走现有实现 |
-| `records.ts` | 正文 → `{path, type, title, fields, updatedAt, by}`；缓存键 = 正文哈希 + `registry_rev` |
-| `migrate.ts` | 迁移干跑与执行（纯文本变换，保留未知字节） |
-| `preview.ts` | `module_preview` 的前端实现 |
-| `tools.ts` | `module_scaffold/validate/preview` 的前端 mock 实现，供聊天适配层或 mock Agent 调用 |
-| `context.tsx` | `ModuleProvider` + `useModules()`、`useModuleRecords(query)` |
+| `lib/nav.ts`（新） | `parseNav/serializeNav/validateNav/defaultNavText/navEntries`；`E_NAV_*`；图标白名单 |
+| `lib/docTree.ts`（新） | `buildTree(files, nav) → DocNode[]`；所有者/文件夹/分片分组；排序 |
+| `lib/shard.ts`（新） | `journalPathOf` `weekPathOf` `monthPathOf` `shardOf` `isoWeek` `parseShardPath` |
+| `lib/moduleDef.ts`（新） | `parseModuleDef/validateModuleDef`；`enforced` 判定；`E_MODULE_*` `E_FIELD_*` |
+| `lib/vault.ts`（新，后端对照实现） | 扫描、对账、移动识别、`doc_id` 映射、redirect（后端语言待定；前端放纯函数规格测试） |
+| `data/types.ts` | `DocNode` 加可选 `landing? virtual? guide? module?` |
+| `pages/docs/validate.ts` | §1.4 宽容化；接入 `validateNav`/`validateModuleDef`/分片路径；`IssueCode` 增码 |
+| `pages/docs/index.tsx` | 树由 `buildTree` 派生；新建菜单按目录；「全部文件」视图；面包屑；展开逻辑 |
+| `pages/docs/parts.tsx` | `Tree` 支持虚拟节点、说明/结构图标、分页 |
+| `features/DocumentHub.tsx` | `documentArea` 读 nav 的 `area` |
+| `lib/mdIndex.ts` | `docOrder` 复用 `docTree`；`buildIndex` 不变 |
+| `lib/guides.ts` | 无需改（链已逐级）；`isGuidePath` 加 `_module.md` 仅用于树隐藏 |
+| `lib/skills.ts`、`skills/docs-structure.md`（新）、`skills/customize-docs.md` | §7.3/7.4 |
+| `pages/docs/guides.ts`、`data/mock.ts`、`data/seedMd.ts`、`pages/docs/data.ts`、`presets/general.ts` | §6.5 |
+| `scripts/` | 新增 `docs-tree.mjs`、`nav-doc.mjs`、`module-def.mjs`、`shard.mjs`（照 `workbench-doc.mjs`）；扩 `check-guides.mjs` |
+| `i18n/{zh,en}/docs.ts` | 新码的 `docs.err.<CODE>.{msg,expect,fix}`；「全部文件」「导航」文案；`check:i18n` 通过 |
 
-`ModuleProvider` 的数据来源只有一个：store 的 `documentBodies` 里 `system/modules/*` 的正文（加种子里的 preset）。`useMemo` 依赖 = 这些正文拼接后的字符串键 + `lang`；**与其它文档的编辑完全无关**，所以打字不会重建 registry。
+---
 
-### 7.2 各消费方怎么用
+## 11. 错误码表
 
-| 消费方 | 现在 | 改成 |
+形状统一 `{ code, line, params, expected, fix }`。层：G 全局 / C 核心 / M 目录声明 / P 权限；`W_` 为警告。
+
+| 码 | 层 | 含义 / 典型 fix |
 |---|---|---|
-| 文档树（`Tree` / `flatten` / `docs` memo） | `mock.ts` 的静态树 + `my-notes` 本地笔记 | 保留静态树作为核心种子；对 `documentBodies` 里**不在树里**的路径，按路径段派生文件夹/文件节点（`docOrder` 已把这类路径排进来）；文件夹标题 = 模块标签（顶层）或路径段（子级）；`zone` 取模块声明；按 `nav.tree.order` 排序；archived 模块进「已归档模块」文件夹 |
-| 新建笔记（`createNote`） | 只能建 `type: note` 到 `my-notes/` | 「新建」变成菜单：笔记 + registry 里所有 active 类型（`palette.new` 或全部）；选类型 → 一个小表单（标题 + 必填字段，来自 `fieldsOf(type)`）→ `instantiate()` → `putDocumentBody` → 进入编辑器（和现状一样）。`aa.userNotes` 索引逐步由「路径即索引」取代（P2） |
-| 校验器（`validate` / `Editor` / `save`） | `validate(draft)` | `validate(draft, {path: cur.node.path, registry})`；`type: module`/`module-ext` 的文档额外跑 `validateModule`；错误展示不变，新码的文案在 `docs.err.E_MOD_*` |
-| 类型图标/标签（`typeIcon` `typeLabel`） | 硬编码 | `registry.iconOf/labelOf`，找不到才回落 `docs.type.*` 再回落 `FileText`/原 id |
-| 搜索（`hits`） | 标题 + 正文片段 | 加 `type:<id>` 与 `field=value` 前缀语法（走 `runQuery`）；`expose: false` 的类型不进全局搜索；字段值进入可搜索文本（frontmatter 当前被跳过） |
-| 文档中心（`DocumentHub` `documentArea`） | 5 区硬编码 | `documentArea(node)` = `registry.areaOf(type)`；`AREAS` 保持 5 个（不引入自定义区，未决） |
-| 模块首页 `@m:<id>` | 无 | `index.tsx` 的 `area` 判断扩展：`param` 以 `@m:` 开头 → `ModuleHome`（标题、描述、默认视图渲染、全部视图页签、「新建 X」按钮、「编辑定义」跳 `system/modules/<id>`） |
-| 查询块（`QueryBlock`） | 仅 `tasks` | 按动词分派；`docs`/`use=` → `ModuleQueryView`（list/table/board/calendar 四种渲染；calendar 复用迷你月历组件，**未核实**可复用性）；`E_QUERY_VERB` 用 registry 的动词表 |
-| 首页组件选择器 / `system/home` | `WIDGET_REGISTRY` 静态 | `widgetCatalog()` = 静态 + `registry.cards()`；`m:<mod>.<card>` 统一渲染 `ModuleCardWidget`；停用模块的条目：首页跳过 + 小提示，`validateWorkbench` 给警告 `W_WB_MODULE_INACTIVE` 而非错误 |
-| 命令面板（`CommandPalette`） | goto/agent/doc | 追加 `registry.palette()` → 「新建 书」；动作 = 打开新建表单 |
-| 待办/日程索引（`buildIndex`） | 全文档解析 | 不变——用户模块实例里的 `- [ ]` 待办与事件照常被核心解析（核心语法是全局的）。`defaultProjectOf` 仍只对 `project` 生效 |
-| i18n | `docs.type.*` | 用户标签直接从定义文档取，不进 i18n 文件；`check-i18n` 只管系统文案 |
+| `E_GUIDE_UNREAD` | P | 链上有未读指南（沿用）：先 `doc_read` |
+| `E_NAV_TYPE` | C | `system/nav` 的 `type` 不是 `nav` |
+| `E_NAV_SECTION_UNKNOWN` | C | `## core`/`## mounted` 之外的二级标题 |
+| `E_NAV_ITEM_FORMAT` | C | 行不是 `- 目录名 [{…}]`，或写了多段路径 |
+| `E_NAV_DIR_MISSING` | C | 挂载的目录不存在/为空 |
+| `E_NAV_DUP` | C | 目录重复挂载 |
+| `E_NAV_CORE_REMOVED` / `E_NAV_CORE_PATH` | C | 核心目录缺失或被放进 `mounted` / 试图改核心路径 |
+| `E_NAV_SETTING_KEY` / `E_NAV_SETTING_VALUE` | C | 设置键未知 / 值非法（`area`、`order`、`label`） |
+| `E_NAV_ICON` / `E_NAV_RESERVED` / `E_NAV_LIMIT` | C | 图标不在白名单 / 保留名或隐藏目录 / 超限 |
+| `E_MODULE_FM` | M | `_module.md` frontmatter 缺 `type: module`/`created` 或有未知键 |
+| `E_MODULE_SECTION_UNKNOWN` / `E_MODULE_LINE_FORMAT` | M | `## fields`/`## rules` 之外的标题 / 字段、规则行解析失败 |
+| `E_FIELD_RESERVED` / `E_FIELD_DUP` / `E_FIELD_TYPE` / `E_FIELD_OPT` | M | 字段名保留 / 重复 / 类型不存在 / 选项非法 |
+| `E_MODULE_RULE_REF` / `E_MODULE_LIMIT` | M | 规则引用不存在的字段 / 超限 |
+| `E_MODULE_CORE_LOCKED` | M/P | 核心目录的 `_module.md` 试图加校验、改类型、删字段 |
+| `E_FIELD_REQUIRED` / `E_FIELD_VALUE` / `E_RULE` | M | 校验档：必填缺失 / 值不符 / 规则触发 |
+| `W_FIELD_VALUE` / `W_FIELD_UNKNOWN` | M | 提示档：类型不符 / 未声明的键 |
+| `E_SHARD_PATH` / `W_SHARD_PATH` | C/M | 分片路径与日期不符（核心错误、用户目录警告） |
+| `E_TREE_DEPTH` / `E_TREE_OWNER_DEPTH` / `E_TREE_PATH_LEN` | G | 路径过深 / 所有者嵌套过深 / 路径过长 |
+| `W_TREE_LANDING_DUP` / `W_TREE_WIDE` | G | `x.md` 与 `x/index.md` 并存 / 单目录过宽 |
+| `E_MOVE_OWNER_SPLIT` | P | 只移动 `x.md` 或 `x/` |
+| `E_MOVE_CORE_LOCKED` / `E_MOVE_EXISTS` / `E_MOVE_CYCLE` | P | 搬出核心位置 / 目标已存在 / 目标在自身子树 |
+| `E_MOVE_MANUAL` | P | 用新建 + 删除代替 `doc_move` |
+| `E_DOC_EXISTS` | G | 新建路径已存在（分片日记等）：改为追加 |
+| `E_STALE_BASE` | P | `base_rev` 与磁盘不一致：重新 `doc_read` |
+| `E_FM_MISSING` / `E_FM_REQUIRED` / `E_FM_TYPE` | G | 沿用；§1.4 起对非核心目录的人/外部写入降为警告 |
+| `W_FM_MISSING` / `W_ID_DUP` / `W_NAME_CLASH` / `W_CONFLICT_COPY` | G | 核心目录缺 frontmatter / 重复 id / 同名文件与目录 / 同步冲突副本 |
 
-### 7.3 缓存与失效
-
-- `registryRev`：`system/modules/*` 正文集合的哈希；只有它变，registry 才重建。
-- 实例校验缓存：`Map<path, {bodyHash, registryRev, issues}>`；`registryRev` 变时仅让「属于变更类型」的条目失效（`diffRegistry` 给出变化的 type 集合）。
-- `records` 索引：与 `buildIndex` 同级，按文档增量更新（正文哈希 + 类型是否变化）；视图/卡片是 `useMemo(runQuery)`，依赖 `records` 版本号。
-- 树：依赖路径集合 + registry 的 nav；不依赖正文。
-- 坏定义隔离：某个模块定义校验失败（比如旧版同步来的）→ 该模块标记 `invalid`，registry 保留 `localStorage('aa.moduleCache')` 里的上一个有效版本继续服务；文档页顶部提示「模块 books 的定义有错误」+「去修改」（沿用首页工作台的做法）。核心模块永不受影响。
-- 服务端权威：前端校验只是即时反馈；`commit()` 带 `registry_rev`，服务端拒绝过期的（`E_STALE_REGISTRY`）。
-
-### 7.4 用户标签的多语言
-
-- 模块/类型必须同时有 `zh` 与 `en`（`E_MOD_LABEL_MISSING`）；字段的 `zh/en` 可选，缺则回落字段名并警告 `W_MOD_LABEL_MISSING`。
-- 取值顺序：当前界面语言 → 另一种语言 → id。
-- 模板有两份时按**文档语言**（v1.3 §11.3 的第二种语言设置）取；只有一份则两种语言共用并警告 `W_MOD_TEMPLATE_LANG`。
-- 路径、类型 id、字段名永远是英文标识，不随语言变（v1.3 §11.3）。
-- 错误文案走 `docs.err.*` 的中英两套；`params` 里的用户标签原样插入。
-
-### 7.5 安全
-
-- **不执行代码**：没有脚本、正则、表达式、HTML、外链加载。规则/过滤/占位符都是闭集语法；解析器遇到未知 token 一律报错而不是忽略。
-- 用户字符串（标签、hint、fix）按纯文本渲染，已有渲染器不插 HTML。
-- 图标、视图类型、字段类型、规则 kind 都是白名单。
-- 键名 `^[a-z][a-z0-9_]*$` + 保留字（含 `__proto__ constructor`），records 用 `Object.create(null)` 或 `Map`。
-- 模块不能声明 `sealed`/`system` 分区；查询只在调用者可见的分区里取数（`sealed` 永不进入 `records`）。
-- 限额见 §2.9；`module_validate` 对超限给出具体项。
-- 模块不能放宽核心权限（§3.3、§4.1）。
-- 模板不得含机器注释，防止伪造 Agent 来源标记或待办/事件 id。
-- 上限也是防滥用：一个 Agent 一次变更集最多触及 1 个模块定义 + 其迁移。
+沿用的现有码：`E_FM_UNCLOSED`、`E_DATE_FORMAT`、`E_TASK_FORMAT`、`E_SECTION_MISSING`、`E_MARK_FORMAT`、`E_QUERY_VERB`、`E_FENCE_UNCLOSED`、`E_WB_*`、`E_TODO_*`、`E_EVENT_*`。
 
 ---
 
-## 8. 分阶段实施（文件级任务 + 验收）
+## 12. 分阶段实施（文件级任务 + 验收）
 
-### P0 · 无行为变化的重构（先立 registry 骨架）
+### P0 · 宽容化与分片助手（无 UI 变化）
+- `validate.ts` §1.4；`lib/shard.ts` + `scripts/shard.mjs`。
+- **验收**：① demo 全部文档 `validate()` 结果与改前逐条一致（核心目录行为不变）；② 在 `books/x.md` 写无 frontmatter 文本：人→接受，Agent→`E_FM_MISSING`；③ `isoWeek` 对 2026-01-01、2026-12-31、2027-01-03 等边界与已知值一致；④ `tsc -b`、`check:i18n` 通过。
 
-- 新增 `lib/modules/{types,core,registry}.ts`，`CORE_MODULES` 里搬入 `KNOWN_TYPES`/`REQUIRED_KEYS`/`FIXED_SECTIONS`/图标/area 映射/`docs.type.*` 标签。
-- 改 `validate.ts`：常量改为从 `coreRegistry` 派生并继续导出（保持外部 import 不破）；`validate(body, opts?)` 的 `opts` 缺省等价旧行为。
-- 改 `parts.tsx` 的 `typeIcon/typeLabel`、`DocumentHub.tsx` 的 `documentArea` 走 registry。
-- **验收**：① `BODIES` 里每篇 demo 文档的 `validate()` 输出与改前**逐条相同**（脚本对比快照）；② `tsc -b`、`npm run check:i18n` 通过；③ 页面肉眼无变化。
+### P1 · 树、所有者、面包屑、全部文件
+- `lib/docTree.ts`、`DocNode` 扩字段、`index.tsx`/`parts.tsx` 改造、「全部文件」视图（先用 `documentBodies` 键集作文件集）。
+- **验收**：① 路径集合 `{projects/paper-a, projects/paper-a/log, projects/paper-a/decisions}` 产出与现 `mock.ts` 相同的 `children`；② `a/c/x.md` 无 `a/c.md` → 虚拟文件夹；③ `x.md`+`x/index.md` → 所有者优先并警告；④ 排序：`order` → 自然序；⑤ 面包屑逐级可点；⑥ 只存在于 `documentBodies` 的新路径在「全部文件」可见、导航不变。
 
-### P1 · 定义文档解析 + 校验（纯函数 + 表驱动测试）
+### P2 · `system/nav`
+- `lib/nav.ts`、`validate.ts` 接入、种子 `system/nav` 与 `defaultNavText`、`DocumentHub` 的 `area`、设置 → 导航（只读预览 + 恢复默认 + 「让 Agent 定制」预填 `/docs-structure`）。
+- **验收**：① 未列入的新目录不进导航，列入后出现并按 `order`；② 每个 `E_NAV_*` 有反例并命中；③ 删核心目录行 → `E_NAV_CORE_REMOVED`；④ 非法 `nav` → 回退默认并提示，不白屏；⑤ Agent 写 `system/nav` → `needs_review`，批准生效，撤销可还原；⑥ `node scripts/nav-doc.mjs` 全绿。
 
-- 新增 `parse.ts`、`validateModule.ts`、`parseValue`；`scripts/modules-doc.mjs`（照 `workbench-doc.mjs`：esbuild 内存打包后断言）；夹具 `platform/fixtures/modules/{ok,bad}/*.md`（每个 `E_MOD_*`/`E_EXT_*` 一个反例，外加 §6 两个示例为正例）。
-- `i18n/{zh,en}/docs.ts` 加全部新错误码三件套；新增 `i18n/{zh,en}/modules.ts`。
-- **验收**：① 6.1/6.2 两个示例 `accepted`；② 附录 B.2 错误码表里每个码都有且仅有对应的反例夹具并被命中；③ 极端输入（空文件、只有 frontmatter、超限、含围栏、`__proto__` 字段名）不抛异常；④ 解析→序列化→解析幂等（若提供 scaffold 输出）。
+### P3 · `_module.md` 与 `docs` 查询
+- `lib/moduleDef.ts`、`validate.ts` 的 M 层、`doc_schema(dir)`、`QueryBlock` 增 `docs` 动词（`E_QUERY_VERB` 动词表扩展）、新建菜单按 `doc_type`。
+- **验收**：① §9.1/§9.2 的 `_module.md` 判定为提示档，加 `values`/`## rules` 后判定为校验档；② 校验档 Agent 写入 → `needs_review`，人工保存 → 影响分析确认；③ 核心目录 `_module.md` 加 `!` → `E_MODULE_CORE_LOCKED`；④ `docs in=books status=reading` 实时列出，改 `status` 即时变化；⑤ 外部（`source=sync`）不合规写入 → 入库为「待修正」而非拒绝。
 
-### P2 · 实例校验、模板、树、新建流程
+### P4 · 分片落地与迁移
+- `journal/YYYY/MM/…` 全套（§6.5 触点）、`doc_create(type:'daily')` 展开路径、树自动分组、迁移工具（dry-run + 变更集）。
+- **验收**：① 迁移后 `[[journal/2026-11-17]]` 仍可点（redirect）且文本已被改写；② `md-roundtrip.mjs`、`check-guides.mjs`、`workbench-doc.mjs` 仍全绿；③ 树里最新年/月默认展开其余折叠；④ 2026-11-20 请求「建今天日记」→ `journal/2026/11/2026-11-20`，已存在则 `E_DOC_EXISTS` 并改追加；⑤ Agent 把日记写到错误月份 → `E_SHARD_PATH`，人/外部 → 警告 + 待修正；⑥ 周复盘 `2026-W47` 落在 `journal/2026/`。
 
-- `validateInstance.ts`、`template.ts`、`records.ts`、`context.tsx`；`validate.ts` 接入；`index.tsx`：树派生、新建菜单、`createNote` 泛化；`parts.tsx` `Tree` 支持模块文件夹；`BODIES` 种子加两个示例定义（`status: active`，仅 demo 模式）与各一份实例。
-- **验收**：① 按示例新建一本书/一次训练，生成的 frontmatter+正文通过校验；② 人手改坏（枚举取值、日期、缺章节、`flow` 非法迁移）都被拦并显示 `E_MOD_*`；③ 实例放在 root 外被拒；④ 草稿模块的类型不可建实例；⑤ 切语言后标签与模板语言随之切换，路径不变；⑥ 大量文档（1000）下打字不重建 registry（性能断言：`useModules` 重建次数 = 0）。
+### P5 · 移动/改名与外部文件
+- `doc_move`（改写链接、redirect、所有者同行）、`lib/vault.ts` 扫描/watcher/识别/冲突（后端）、`E_MOVE_*`。
+- **验收**：① 移动 `projects/paper-a.md` 连同 `paper-a/`，全库链接与 `system/home` 嵌入被改写，撤销全还原；② 只移 `x.md` → `E_MOVE_OWNER_SPLIT`；③ Finder 里改名一个文件（内容不变）→ `doc_id` 不变、旧链接仍解析；改名同时改内容 → 新 id + 合并提示；④ Finder 新建 `books2/a.md` 与无 frontmatter 的 `README.md` → 2 秒内出现在「全部文件」，不进导航；⑤ 外部与平台同时改同一文件 → 磁盘为准 + 冲突卡；⑥ 重建索引后 `doc_id`、反链、待办/事件与重建前一致。
 
-### P3 · 查询、模块首页、首页卡片、命令面板
-
-- `query.ts` + `QueryBlock` 分派 + `ModuleQueryView`（list/table/board/calendar）；`@m:<id>` 路由；`workbench.ts` 的类型/注册表动态化、`workbenchDoc.ts` 的 `m:` id 校验与 `W_WB_MODULE_INACTIVE`、`widgets/index.tsx` 的 `ModuleCardWidget`；`Shell.tsx` 命令面板。**先 grep 这几个文件的当前形态，其他 Agent 正在改。**
-- **验收**：① 示例 6.1 的 `use=books.reading-now` 在文档里实时列出实例，改一本书的 `status` 后列表即时变化；② `system/home` 加 `- m:books.shelf {limit: 5}` 校验通过并渲染；归档 `books` 后该行只给警告、首页不崩；③ board 按枚举分列、calendar 按日期落格；④ 未知动词/字段报 `E_QUERY_VERB`/`E_MOD_VIEW_REF`；⑤ `node scripts/workbench-doc.mjs` 仍全绿。
-
-### P4 · Agent 工具、指南种子、模块管理界面
-
-- `tools.ts`（scaffold/validate/preview/apply 的前端实现）；`system/guide/*` 种子写进 `data.ts` 与 `mock.ts` 的系统文件夹；`ModuleManager`（列表、状态、影响分析、启用/归档按钮，复用 `ProposalCard` 做「启用模块」卡——该组件未细读）；模块定义编辑器的「预览」页签。
-- **验收**：① 用 mock Agent 脚本按 §5.3 走一遍：scaffold → 写 draft → 故意写错 3 个地方 → 按 `fix` 修 → preview → apply 出卡 → 人批准 → 实例可建；② Agent 写 `status: active` 被转 `needs_review`；③ 连续 3 次被拒触发打包卡；④ 手写路径：改 `status` 弹影响分析确认；⑤ 撤销启用变更集在无实例时成功、有实例时被拒并提示归档。
-
-### P5 · 版本/迁移、核心扩展层、预设迁移
-
-- `migrate.ts`；`.ext.md` 解析与对比；把 `paper`/`area` 的 `FIXED_SECTIONS` 迁成 preset 定义（`research`、`areas`），`documentArea` 的 life 预留类型落成 `life` preset。
-- **验收**：① 重命名字段 `pages→page_count` 且带迁移：干跑列出受影响文档，应用后实例全部合规，撤销后复原；② 无迁移的破坏性变更 → `E_MOD_BREAKING`；③ `.ext.md` 每条允许/禁止行都有对应用例；④ P0 的快照仍一致（preset 迁移不改变既有文档的校验结果）。
-
-### P6 · 后端对齐与开源文档
-
-- 把 `core.ts` + 校验逻辑按同一份夹具移植到服务端（语言待定，`todo-sessions.md` 已把纯函数「可对照移植」作为约定）；`commit()` 带 `registry_rev`；`doc_schema/doc_create/doc_fields_set/doc_query` 通用工具；Module SDK 文档（v1.3 §11.6）以本文为底稿。
-- **验收**：前后端对同一批夹具产出**完全相同**的 `{code, layer, line}` 集合（一致性测试）；`module_*` 工具在真实 Agent 上完成 §5.3 全流程。
+### P6 · 指南与 skill
+- 根 `AGENTS.md` 补充（§7.2）、`system/AGENTS.md` 补 `system/nav`、`journal/AGENTS.md`、`docs-structure` skill、`customize-docs` 瘦身、`check-guides.mjs` 扩展、`mockAgentRun` 识别前缀。
+- **验收**：① `check-guides.mjs` 全绿；② mock Agent 按 §7.1 演练「建 books → 写文档 → 挂导航（出卡）→ 接首页（出卡）」；③ 未读链写入 `E_GUIDE_UNREAD`；④ Agent 删文档被拒；⑤ 中英指南内容一致。
 
 ---
 
-## 9. 明确未决 / 未核实
+## 13. 真正未决的问题
 
-**未决（需要你拍板）**
+1. **嵌套 `AGENTS.md` 的外部 CLI 行为**（§4.1）：是否在 vault 根放内容为 `@AGENTS.md` 的 `CLAUDE.md` 兼容 Claude Code，取决于验证结果。
+2. **日记「一天」的边界**：用户时区自然日，还是凌晨 N 点前算前一天？默认自然日，是否做成设置项？
+3. **`doc_id` 固化时机**：本规格选「首次经平台写入才把 `id:` 写进 frontmatter」；若你希望**永不改用户文件**，则只能靠索引库映射，外部「改名同时改内容」会丢 id。需拍板。
+4. **`docs-structure` 与 `customize-docs` 的边界**：「接首页」留在 `customize-docs`（跳转）还是在 `docs-structure` 内一并完成？
+5. **结构包升级**与用户改过的预设目录文件的合并策略（三方合并 / 旁路 `.new` / 只提示）。
+6. **多中枢/同步盘共用同一 vault**：本规格只处理单中枢单写者。
+7. **`redirect` 保留期**（暂定 180 天）与「`doc_id` 永久可解析」之间的取舍。
+8. **台账 `ledger`** 的类型、字段与到期提醒（只定了按年分片）；周/月复盘的固定章节。
+9. 导航是否允许自定义分组标题/分隔线（目前只有平铺 `order`）。
 
-1. 「归档」是模块、操作还是目录约定？实例的「软删除」如何统一（状态字段 vs 移到 `archive/`）。
-2. 是否允许模块自带 area（DocumentHub 现固定 5 区）；目前规格里只能挂到现有 5 区。
-3. 用户模块的日期字段是否投影到日历（只读叠加层）？目前不做；日程仍只由核心事件语法产生。
-4. preset 升级时与用户改动的合并策略（三方合并 / `.new` 旁路文件）。
-5. 指南文档升级策略：App 升级时覆盖未改过的、对改过的写 `.new`，还是只提示。
-6. `module_apply(activate)` 是否对「只含兼容变更的 active 模块更新」免批准（目前：任何 `status` 以外的字段变更对 active 模块都由人提交，Agent 走建议卡）。
-7. 视图 `calendar` / `board` 的渲染复用哪些现有组件；移动端是否降级为 list。
-8. 周/月复盘、台账的具体类型和字段（只列了归属）。
-9. 是否把模板里的 `{{query:…}}` 之外再开放「插入 callout」之类占位。
-10. Agent 对未知 frontmatter 键「错误」而人「警告」的非对称策略是否保留。
-11. 实例文档大小上限、`records` 的内存上限（无实测数据）。
-12. 指南的英文版：本规格只给中文全文；`BODIES` 是 zh/en 双份，英文版需补（CI 是否也检查指南的双语，未定）。
-
-**未核实（我没读到或没能运行）**
-
-- 服务端 `commit()`、五层校验是否已有实现；`backend/`、`collectors/` 未读。本规格里「服务端」均按 v1.3 方案书理解。
-- `lib/store.tsx` 全文：是否已有/将有 `createDoc`；`docs` 树的构建与 `applyDocumentMeta` 如何处理无树节点的文档（`home-workbench.md` 说 store 暂无创建文档的 action）。
-- `widgets/index.tsx` 与 `WIDGET_COMPONENTS` 的当前签名，是否会被其他 Agent 改为别的结构。
-- `ProposalCard`、聊天预填、`mockAgentRun` 的工具注入点。
-- 现有迷你月历组件是否能被 `calendar` 视图复用。
-- lucide-react 图标白名单里每个名字在当前版本（^0.468）是否都存在——只在 `parts.tsx` 里看到少量静态 import；落地时要在白名单里逐个确认并静态引入（不要用动态 import 全量图标）。
-- 我没有运行任何代码，也没有跑 `tsc`/`check-i18n`；规格里的所有示例都是手工对照本文语法检查的，**P1 的夹具测试才是真正的验证**。
+> 已决、不再问：模块是否目录、新目录默认是否上导航、日期是否进日历、哪些动作要批准、`x.md` 拥有 `x/`、分片结构、不做归档。
 
 ---
 
-## 附录 A · 错误码总表（与 `custom-modules.md` §错误码同源）
+## 14. 明确未验证清单
 
-层：L1 语法 / L2 Schema / L3 不变量 / L4 语义 / L5 权限。`@` = 定义文档（`module`/`module-ext`），`#` = 实例文档。
-
-| 码 | 层 | 对象 | 含义 |
-|---|---|---|---|
-| `E_MOD_FM` | L1/L2 | @ | frontmatter 缺必填键、值非法或有未知键 |
-| `E_MOD_ID_FORMAT` | L2 | @ | 模块/类型/视图/卡片/规则 id 不符合格式 |
-| `E_MOD_ID_CLASH` | L4 | @ | 模块 id 与已有/保留重复 |
-| `E_MOD_CORE_FLAG` | L5 | @ | 用户定义写了 `core: true` |
-| `E_MOD_SECTION_UNKNOWN` | L1 | @ | 出现未知 `##` 关键字标题 |
-| `E_MOD_SECTION_MISSING` | L1 | @ | 缺 `## labels` 或缺 `## type …` |
-| `E_MOD_LINE_FORMAT` | L1 | @ | 列表行/选项语法解析失败 |
-| `E_MOD_LABEL_MISSING` | L2 | @ | 模块或类型缺 zh 或 en 标签 |
-| `E_MOD_TYPE_CLASH` | L4 | @ | 类型 id 全局重复/保留 |
-| `E_MOD_FIELD_RESERVED` | L2 | @ | 字段名是保留字 |
-| `E_MOD_FIELD_DUP` | L2 | @ | 字段名重复 |
-| `E_MOD_FIELD_TYPE` | L2 | @ | 字段类型不存在 |
-| `E_MOD_FIELD_OPT` | L2 | @ | 选项不存在或值非法 |
-| `E_MOD_ENUM_VALUES` | L2 | @ | enum 缺 `values`、重复或越限 |
-| `E_MOD_DEFAULT_TYPE` | L2 | @ | `default` 与字段类型/取值不符 |
-| `E_MOD_PATH_PATTERN` | L2 | @ | 路径模式不以 root 开头、占位符未知、层级过深、缺区分度 |
-| `E_MOD_ROOT_OVERLAP` | L4 | @ | root 与其它模块/保留根重叠 |
-| `E_MOD_TEMPLATE` | L2 | @ | 模板缺失、不是 `>` 引用行、首行不是 `# {{title}}`、含围栏/机器注释、占位符未知 |
-| `E_MOD_TEMPLATE_INVALID` | L4 | @ | 模板实例化后过不了自身校验（缺固定章节等） |
-| `E_MOD_RULE_FORMAT` | L1 | @ | 规则 kind 未知或参数格式不对 |
-| `E_MOD_RULE_REF` | L4 | @ | 规则引用了不存在/类型不符的字段 |
-| `E_MOD_VIEW_FORMAT` | L1 | @ | 视图查询语法错误 |
-| `E_MOD_VIEW_REF` | L4 | @ | 视图引用了不存在的类型/字段，或 board 缺 group、calendar 缺 date |
-| `E_MOD_NAV` | L2 | @ | `nav` 行不合法（area 取值、card 的 view 不存在…） |
-| `E_MOD_CARD_CLASH` | L4 | @ | 卡片 id 重复 |
-| `E_MOD_PERM` | L5 | @ | zone/agent-* 取值非法（含用 system/sealed） |
-| `E_MOD_ICON` | L2 | @ | 图标不在白名单 |
-| `E_MOD_LIMIT` | L2 | @ | 超出限额（params 带哪项） |
-| `E_MOD_VERSION` | L3 | @ | `version` 小于已生效版本，或有变更但没加 |
-| `E_MOD_BREAKING` | L3 | @ | 破坏性变更缺迁移 |
-| `E_MOD_MIGRATION` | L1/L4 | @ | 迁移行语法错、引用不存在 |
-| `E_MOD_BREAKS_EXISTING` | L4 | @ | 既有实例在新 schema 下不合规（带前 20 条） |
-| `E_MOD_STATUS` | L3/L5 | @ | 非法状态转换；Agent 试图设 active/archived |
-| `E_MOD_HAS_DOCS` | L3 | @ | 有实例时删除或退回 draft |
-| `E_EXT_TARGET` | L4 | @ext | `extends` 指向不存在的核心模块，或改了 root/id |
-| `E_EXT_REMOVE` `E_EXT_RENAME` `E_EXT_RETYPE` | L3 | @ext | 动了核心字段 |
-| `E_EXT_REQUIRED` | L3 | @ext | 加了无 default 的必填字段 |
-| `E_EXT_SECTION` | L3 | @ext | 改/删核心固定章节 |
-| `E_EXT_TEMPLATE_CORE` | L4 | @ext | 覆盖模板缺核心固定章节 |
-| `E_EXT_RULE` | L3 | @ext | 加了阻断型规则（只能 warn） |
-| `E_EXT_PERM_LOOSEN` | L5 | @ext | 放宽权限 |
-| `E_MOD_TYPE_INACTIVE` | L2 | # | 类型所属模块是 draft |
-| `E_MOD_ARCHIVED` | L5 | # | 模块已归档，不能新建 |
-| `E_MOD_OUT_OF_ROOT` | L2 | # | 文档不在其类型所属模块的 root 下 |
-| `E_MOD_FOREIGN_TYPE` | L2 | # | root 下出现别的模块的类型 |
-| `E_MOD_FIELD_REQUIRED` | L2 | # | 必填字段缺失/为空 |
-| `E_MOD_FIELD_VALUE` | L2 | # | 值与类型/枚举/范围不符 |
-| `E_MOD_FIELD_UNKNOWN` | L2 | # | 未知字段（Agent 作者为错误） |
-| `E_MOD_RULE` | L2–L4 | # | 触发了某条规则（params: `rule` `kind`） |
-| `E_MOD_FLOW` | L3 | # | 状态迁移不在 `flow` 里 |
-| `E_MOD_IMMUTABLE` | L3 | # | 改了 `immutable` 字段 |
-| `E_MOD_SECTION_AGENT` | L3 | # | Agent 违反章节权限（readonly/append） |
-| `E_MOD_LINK_BROKEN` | L4 | # | `link` 目标不存在或类型不符 |
-| `E_MOD_UNIQUE` | L4 | # | `unique` 冲突 |
-| `E_STALE_REGISTRY` | L1 | # | 提交时 `registry_rev` 过期 |
-| `W_MOD_NO_CHANGELOG` `W_MOD_LABEL_MISSING` `W_MOD_TEMPLATE_LANG` `W_MOD_FIELD_UNKNOWN` | — | 警告 | 见各自含义 |
-| `W_WB_MODULE_INACTIVE` | — | 首页文档 | `m:` 组件所属模块非 active |
-
-复用现有码：`E_FM_MISSING/UNCLOSED/REQUIRED/TYPE`、`E_DATE_FORMAT`、`E_TASK_FORMAT`、`E_SECTION_MISSING`、`E_MARK_FORMAT`、`E_QUERY_VERB`、`E_FENCE_UNCLOSED`、`E_WB_*`、`E_TODO_*`、`E_EVENT_*`。
-
----
-
-## 附录 B · 种子指南全文
-
-以下三篇（B.1–B.3）可直接作为 `system/guide/*.md` 的正文种子（中文，祈使句，示例可复制）。文中示例**不含围栏嵌套**，避免被现有渲染器误解析；用 `text` 围栏展示单行示例。种子文档自己的 frontmatter 是 `type: system`，所以需要有 `## 规则` 章节才能通过现有 `FIXED_SECTIONS.system`——下面三篇都已带「## 规则」。
-
-### B.1 `system/guide/README.md`
-
-~~~~markdown
----
-type: system
-created: 2026-11-20
----
-# 写文档之前先读我
-
-这是 Agent 与人共用的写作入口。**先读这一页，再按任务读对应指南。**不要凭印象写文档：所有写入都要通过校验器，不合规整笔被拒。
-
-## 规则
-1. 只写你被授权的分区；`system` 分区只读，改它之前必须得到用户明确确认。
-2. 每次写入都带来源标记，放在行尾，例如 `<!-- agent:提取员@35m -->`（`m` 分钟、`h` 小时、`d` 天）。
-3. 日期一律 `YYYY-MM-DD`，并且是真实存在的日期。
-4. 固定章节标题不能删除、改名；不确定就先读该类型的说明（工具 `doc_schema`）。
-5. 待办只写 `- [ ] 内容` 或 `- [x] 内容`。
-6. 不删除文档；要结束一件事，改状态或归档。
-7. 先预检再写：大改之前用 `doc_validate`；建模块前用 `module_validate`。
-8. 被拒绝时按错误里的 `fix` 一次改对；同一变更集连续被拒 3 次就停手，把情况告诉用户。
-9. 带 `warn` 的警告也要在回复里告诉用户。
-10. 看不懂的格式不要猜：读下面对应的指南。
-
-## 我该读哪一篇
-| 你要做的事 | 读 |
-|---|---|
-| 新建/修改一个自定义模块（比如「读书」「健身」） | `custom-modules.md`，再读 `doc-types.md` |
-| 查字段类型、规则、章节、模板、路径、图标 | `doc-types.md` |
-| 写查询块、定义视图、首页卡片的数据 | `queries.md` |
-| 改首页工作台布局、加卡片 | `home-workbench.md` |
-| 写待办、日程、机器注释 | `todos-events.md` |
-| 只是往已有文档里追加内容 | 先 `doc_schema(类型)`，再用 `doc_create` / `doc_fields_set` / `doc_patch` |
-
-## 工具速查
-| 工具 | 用途 | 会写入吗 |
-|---|---|---|
-| `doc_read` `doc_search` `doc_query` `doc_backlinks` `doc_history` | 读 | 否 |
-| `doc_schema(type)` | 某类型的字段、规则、路径模式和一个正确样例 | 否 |
-| `doc_validate` | 预检一篇文档的改动 | 否 |
-| `doc_create(type, fields, title)` | 新建；按模板生成再校验 | 是 |
-| `doc_fields_set(path, fields, base_rev)` | 只改 frontmatter 字段 | 是 |
-| `doc_patch(section, base_rev, new_text)` | 按章节改正文 | 是 |
-| `module_scaffold` `module_validate` `module_preview` | 起草/校验/预览模块定义 | 否 |
-| `module_apply` | 保存草稿；请求启用 | 保存草稿 / 生成启用卡 |
-
-## 两条红线
-- **不要自己启用模块。** 你只能写 `status: draft`；启用由用户在卡片上批准。
-- **不要改核心模块的定义。** 想给核心类型加字段，写 `<核心id>.ext.md` 扩展层，规则见 `custom-modules.md`。
-~~~~
-
-### B.2 `system/guide/custom-modules.md`
-
-~~~~markdown
----
-type: system
-created: 2026-11-20
----
-# 自定义模块：怎么建、怎么改
-
-模块 = 一篇定义文档 `system/modules/<id>.md`。它声明：叫什么、根文件夹、有哪些文档类型、每个类型的字段/章节/规则/模板、有哪些视图、放在哪里显示、Agent 能写什么。**没有代码**，只有下面这套固定语法。
-
-## 规则
-1. 你只能把定义写成 `status: draft`。启用要用户批准。
-2. 定义文档里不能有围栏代码块；模板每行以 `>` 开头。
-3. id、字段名、类型名都是英文小写稳定标识；显示名放 `zh` / `en` 标签。
-4. 每次提交前先 `module_validate`，再 `module_preview`，最后才 `module_apply`。
-5. 不要改核心模块（项目、日记、人物、日程、待办、收件箱、系统）的定义；只能写扩展层 `<id>.ext.md`。
-6. 用户没说要个人隐私区就用 `zone: open`；健康、财务、人际类先问用户，默认 `personal`。
-
-## 建模块的步骤
-1. 读 `README.md`、本篇、`doc-types.md`。
-2. 问用户（一轮，最多 5 个问题）：模块中英文名；一条记录是什么；要记哪些字段、哪些必填；有没有状态流转；普通区还是个人区；要不要首页卡片或日历视图。
-3. `module_scaffold` 起草，再补全。
-4. 用 `doc_create` 写到 `system/modules/<id>.md`，`status: draft`。
-5. `module_validate`，读 `errors[].fix` 逐条修，整篇改完再验。最多 3 轮。
-6. `module_preview`，把树位置、样例文档、视图、卡片告诉用户。
-7. `module_apply` 并 `activate: true`，等用户在卡片上批准。
-8. 批准后用 `doc_create` 建一份样例，用 `doc_query` 确认能列出来，告诉用户在哪找。
-
-## 定义文档骨架（可整篇复制再改）
-```text
----
-type: module
-spec: 1
-id: myhabit
-version: 1
-status: draft
-core: false
-preset: false
-root: myhabit
-icon: sparkles
-created: 2026-11-20
----
-# 习惯模块
-
-## labels
-- zh: 习惯
-- en: Habits
-
-## nav
-- tree: {order: 140}
-- area: life
-- card: {id: today, view: recent, size: side, limit: 5}
-- palette: {new: habit-log}
-
-## permissions
-- zone: open
-- agent-create: true
-- agent-edit: free
-
-## type habit-log
-- label: {zh: 习惯记录, en: Habit log}
-- path: myhabit/{date}-{slug}
-
-### fields
-- date: date! {default: today, immutable, zh: 日期, en: Date}
-- habit: string! {zh: 习惯, en: Habit}
-- done: bool {default: true, zh: 完成, en: Done}
-
-### sections
-- 备注 | Notes
-
-### template.zh
-> # {{title}}
->
-> ## 备注
-
-### template.en
-> # {{title}}
->
-> ## Notes
-
-## views
-- recent: docs type=habit-log sort=-date limit=10 cols=title,date,done label.zh=最近 label.en=Recent
-```
-上面这份能通过校验，可以直接当起点。
-
-## 各部分写法（细节与全部选项见 `doc-types.md`）
-- frontmatter：`type module`、`spec 1`、`id`、`version`、`status`、`core false`、`root`、`icon`、`created` 必填。
-- `## labels`：`- zh: …`、`- en: …`，可加 `- desc.zh:`、`- desc.en:`。
-- `## type <类型id>`：开头 4 行属性 `label` `icon` `path` `expose`；其下依次是 `### fields`、`### sections`、`### rules`、`### template.zh`、`### template.en`。
-- `## views`：每行 `- 视图名: docs type=… 过滤 sort=… cols=… label.zh=… label.en=…`，第一条是模块首页默认视图。
-- `## nav`：`tree` `area` `card` `palette`。首页卡片组件 id 是 `m:<模块id>.<card id>`。
-- `## migrations`、`## changelog`：改版本时写，见下。
-
-## 改已启用的模块
-- 兼容变更（加可选字段、加枚举值、加视图）：改定义，`version` 加 1，在 `## changelog` 写一行。仍须用户批准。
-- 破坏性变更（删字段、改名、改类型、删枚举值、加没有 default 的必填字段、改 root）：`version` 加 1，并写 `## migrations`，例如：
-```text
-- 1>2: rename-field type=book-entry old=pages new=page_count
-- 1>2: set-default type=book-entry field=format value=paper
-- 2>3: map-enum type=book-entry field=status from=paused to=dropped
-- 2>3: drop-field type=book-entry field=legacy_note
-- 3>4: move-root old=books new=reading
-```
-- 先 `module_validate`：看 `impact.affected_docs` 和 `impact.failing`，再 `module_preview`。
-
-## 给核心模块加字段（扩展层）
-文件 `system/modules/<核心id>.ext.md`，`type: module-ext`，`extends: <核心id>`。能做：加**可选**字段、加非固定章节、覆盖模板（必须保留全部固定章节）、加视图/卡片/命令、改类型显示名、加 `warn` 规则、收紧权限。不能：删/改名/改类型核心字段，改枚举，改固定章节，加无 default 的必填字段，放宽权限，加阻断规则。
-
-## 提交前清单
-1. frontmatter 九个键齐全，`status: draft`，`core: false`，`created` 是真实日期。
-2. `id`、`root` 没有和现有模块或保留字（见 `doc-types.md`「保留字」）重复；`root` 不与别的 root 互为前缀。
-3. 类型 id 全局唯一；常见泛词加前缀（用 `book-entry` 而不是 `book`）。
-4. 模块和每个类型都有 `zh` 与 `en` 标签。
-5. 每个类型至少 1 个字段；必填字段尽量少；枚举写全 `values` 并给 `default`。
-6. 路径模式以 `root/` 开头，含 `{slug}` 或 `{date}`。
-7. 每个 `required` 章节在两份模板里都有同名标题（中文模板用中文标题，英文模板用英文标题）。
-8. 模板首行是 `# {{title}}`，每行以 `>` 开头，没有围栏和 `<!-- … -->`。
-9. 规则只用允许的 kind，引用的字段都存在；日期先后用 `date-order`，状态流转用 `flow`。
-10. 视图：`board` 有 `group=<enum 字段>`，`calendar` 有 `date=<date 字段>`，`cols` 里的字段都存在。
-11. `nav` 的 `card.view` 指向存在的视图；`palette.new` 是本模块的类型。
-12. 健康、财务、人际类用 `zone: personal`。
-13. `module_validate` 无 errors；warnings 已读并告诉用户。
-14. `module_preview` 的样例文档 `valid: true`。
-
-## 回滚
-- 草稿不满意：直接再改，或让用户删除草稿（没有实例可删）。
-- 已启用后后悔：让用户在「变更历史」里撤销那次变更集。如果已经有按新定义创建的文档，撤销会被拒，改为把模块设成 `archived`。
-- 迁移出错：撤销整个变更集，实例文本会一并回到迁移前。
-
-## 错误码
-读 `errors[]` 时先看 `code`，再看 `fix`。下面是所有模块相关的码；其余（`E_FM_*`、`E_DATE_FORMAT`、`E_TASK_FORMAT`、`E_SECTION_MISSING` 等）见 `README.md` 与各指南。
-
-| 码 | 怎么改 |
-|---|---|
-| `E_MOD_FM` | 补齐必填键；删掉未知键；`status` 只能是 draft / active / archived |
-| `E_MOD_ID_FORMAT` | id 用小写字母、数字、连字符，字母开头；字段名和规则 id 用下划线 |
-| `E_MOD_ID_CLASH` | 换一个模块 id |
-| `E_MOD_CORE_FLAG` | 把 `core: true` 改成 `core: false` |
-| `E_MOD_SECTION_UNKNOWN` | 二级标题只能是 labels / nav / permissions / type <id> / views / migrations / changelog |
-| `E_MOD_SECTION_MISSING` | 补 `## labels` 和至少一个 `## type <id>` |
-| `E_MOD_LINE_FORMAT` | 列表行写成 `- 名字: 值 {选项}`；选项里的值含空格或逗号要加双引号 |
-| `E_MOD_LABEL_MISSING` | 模块和类型都要同时写 zh 和 en |
-| `E_MOD_TYPE_CLASH` | 类型 id 全局唯一；加模块前缀，如 `book-entry` |
-| `E_MOD_FIELD_RESERVED` | 换名；`type created updated source title path by id module version core zone` 不能当字段名 |
-| `E_MOD_FIELD_DUP` | 同一类型里字段名不能重复 |
-| `E_MOD_FIELD_TYPE` | 只能是 string number bool date enum link list |
-| `E_MOD_FIELD_OPT` | 只用该类型允许的选项（见 `doc-types.md`）；值格式要对 |
-| `E_MOD_ENUM_VALUES` | enum 必须写 `values: a|b|c`，2–50 个，不重复，小写 |
-| `E_MOD_DEFAULT_TYPE` | default 要符合字段类型；enum 的 default 必须在 values 里；date 可写 today |
-| `E_MOD_PATH_PATTERN` | 以 `<root>/` 开头；只用 `{slug} {date} {year} {month} {field.名}`；至多 4 段；至少含一个能区分文档的占位符 |
-| `E_MOD_ROOT_OVERLAP` | 换 root，不要等于或包含/被包含于别的模块 root |
-| `E_MOD_TEMPLATE` | 每行以 `>` 开头；首行 `# {{title}}`；去掉围栏和 HTML 注释；占位符只用允许的 |
-| `E_MOD_TEMPLATE_INVALID` | 模板缺了必填章节标题，或标题和 `### sections` 里的不一致 |
-| `E_MOD_RULE_FORMAT` | rule kind 只能是 date-order not-after-today required-when forbidden-when flow immutable unique |
-| `E_MOD_RULE_REF` | 规则里的字段必须存在，且类型对（date-order 两边都是 date） |
-| `E_MOD_VIEW_FORMAT` | 视图行：`- 名: docs type=… …`；token 之间空格分隔 |
-| `E_MOD_VIEW_REF` | type / 字段 / cols 要存在；board 要 `group=` enum 字段；calendar 要 `date=` date 字段 |
-| `E_MOD_NAV` | area 只能是 projects knowledge life journal inbox；card 的 view 要存在；size 是 main 或 side |
-| `E_MOD_CARD_CLASH` | 同一模块里 card id 不能重复 |
-| `E_MOD_PERM` | zone 只能 open 或 personal；agent-edit 只能 free append readonly |
-| `E_MOD_ICON` | 图标只能用 `doc-types.md` 白名单里的名字 |
-| `E_MOD_LIMIT` | 按提示减少数量或拆成两个模块 |
-| `E_MOD_VERSION` | 有变更就把 version 加 1；不能减小 |
-| `E_MOD_BREAKING` | 加 `## migrations` 并把 version 加 1；或改成兼容写法（如加可选字段） |
-| `E_MOD_MIGRATION` | 迁移行写成 `- 1>2: 操作 键=值`；引用的类型和字段要存在 |
-| `E_MOD_BREAKS_EXISTING` | 看 `impact.failing`：给新必填字段加 default，或写迁移，或改为可选 |
-| `E_MOD_STATUS` | 你只能写 draft；有实例的模块不能退回 draft，只能 archived |
-| `E_MOD_HAS_DOCS` | 有实例的模块不能删；改成 archived |
-| `E_EXT_TARGET` | `extends` 必须是已存在的核心模块 id；不能改 root/类型 id |
-| `E_EXT_REMOVE` `E_EXT_RENAME` `E_EXT_RETYPE` | 不要动核心字段；只加新字段，用新名字 |
-| `E_EXT_REQUIRED` | 新字段不能必填，或必填但给 default（并通过影响分析） |
-| `E_EXT_SECTION` | 不要改核心固定章节；只加新章节 |
-| `E_EXT_TEMPLATE_CORE` | 覆盖模板时保留核心类型全部固定章节标题 |
-| `E_EXT_RULE` | 扩展层规则只能带 `warn: true` |
-| `E_EXT_PERM_LOOSEN` | 只能收紧 zone 和 agent-edit |
-| `E_MOD_TYPE_INACTIVE` | 模块还是 draft；等用户启用后再建实例 |
-| `E_MOD_ARCHIVED` | 模块已归档；请用户重新启用，或换用其它模块 |
-| `E_MOD_OUT_OF_ROOT` | 把文档放到模块 root 下，或改 type |
-| `E_MOD_FOREIGN_TYPE` | root 下只放本模块的类型 |
-| `E_MOD_FIELD_REQUIRED` | 补上必填字段 |
-| `E_MOD_FIELD_VALUE` | 值要符合类型、枚举、范围；用 `doc_schema(type)` 查合法值 |
-| `E_MOD_FIELD_UNKNOWN` | 字段名拼错？用 `doc_schema(type)` 看有哪些字段 |
-| `E_MOD_RULE` | 看 `params.rule` 和 `fix`，按规则改值 |
-| `E_MOD_FLOW` | 状态只能按定义的流转走；看 `expected` 列出的下一个状态 |
-| `E_MOD_IMMUTABLE` | 这个字段创建后不能改；要改请提建议给用户 |
-| `E_MOD_SECTION_AGENT` | 该章节你只能追加，或只写进 `> [!agent]` 草稿 |
-| `E_MOD_LINK_BROKEN` | 链接目标不存在或类型不对；先 `doc_search` 找到正确路径 |
-| `E_MOD_UNIQUE` | 同类型里已有相同的值；改值或改去编辑已有文档 |
-| `E_STALE_REGISTRY` | 模块定义刚被改过；重新读 `doc_schema(type)` 再提交 |
-~~~~
-
-### B.3 `system/guide/doc-types.md`
-
-~~~~markdown
----
-type: system
-created: 2026-11-20
----
-# 文档类型参考
-
-每篇文档开头有 frontmatter，其中 `type` 决定它属于哪个类型、遵守哪些规则。想知道某个类型要写什么，**先调 `doc_schema(类型id)`**，它返回字段表、规则、路径模式和一个正确样例。本篇是语法与取值的完整参考。
-
-## 规则
-1. frontmatter 必须有 `type` 和 `created`，`created` 是 `YYYY-MM-DD`。
-2. 字段名与类型名是英文标识，不要翻译；显示名只写在标签里。
-3. 空值等于没写；必填字段不能为空。
-4. 链接值要加引号：`"[[路径或标题]]"`；列表写成 `[甲, 乙]`。
-5. 未知字段名对 Agent 是错误；拿不准先 `doc_schema`。
-6. 不要把秘密写进文档，只写「在哪个密码库条目」。
-
-## 核心类型一览（不能改，可加可选字段）
-| 类型 id | 用途 | 固定章节（中 / 英） |
-|---|---|---|
-| `project` | 项目主页 | 目标 / Goal、下一步 / Next steps、待办 / Open tasks、近期日志 / Recent log |
-| `project-log` | 项目日志 | 日志 / Log |
-| `project-decisions` | 项目决策 | 决策 / Decisions |
-| `daily` | 日记 | 今日重点 / Focus、记录 / Notes |
-| `person` | 人物 | 基本信息 / Basics、最近互动 / Recent contact |
-| `tasks` | 待办清单 | 待办 / Tasks |
-| `calendar` | 月度日程 | 见 `todos-events.md` |
-| `system` | 系统文档 | 规则 / Rules |
-| `workbench` | 首页工作台 | 见 `home-workbench.md` |
-| `note` | 通用笔记 | 无 |
-
-预设类型（可被用户改定义）：`paper`（一句话摘要 / One-line summary、笔记 / Notes）、`area`。
-
-## 字段类型
-| type | 写法 | 可用选项 |
-|---|---|---|
-| `string` | `author: 刘慈欣` | `max`（默认 200，单行） |
-| `number` | `rating: 4` | `min` `max` `int` |
-| `bool` | `active: true` | — |
-| `date` | `started: 2026-11-18` | `default: today` |
-| `enum` | `status: reading` | `values`（必填，`a|b|c`） |
-| `link` | `routine: "[[fitness/routines/ppl]]"` | `to`（目标类型 id，或 `*`） |
-| `list` | `tags: [科幻, 经典]` | `of: string|number|link`；`of: link` 可加 `to`；最多 30 项 |
-
-通用选项：`default` `zh` `en` `hint`（给你看的一句话填写说明，加引号）`immutable`（创建后不可改）`unique`（同类型内唯一）。必填在类型后加 `!`。
-
-字段行写法：
-```text
-- <字段名>: <类型>[!] {选项, 选项}
-- rating: number {min: 1, max: 5, int, zh: 评分, en: Rating}
-- status: enum! {values: want|reading|done|dropped, default: want}
-```
-字段名：小写字母开头，只含小写字母、数字、下划线，最长 32。**保留字**：`type created updated source title path by id module version core zone`。
-
-## 章节
-```text
-- 笔记 | Notes {required, agent: append}
-- 我的看法 | My take {required, agent: readonly}
-```
-`required`：缺了就拒。`agent`：`free` 自由改（默认）、`append` 只能追加、`readonly` 只能写进 `> [!agent]` 草稿。标题中英任一都算匹配。
-
-## 规则（只有这几种）
-```text
-- r_order: date-order started <= finished
-- r_future: not-after-today finished
-- r_done: required-when finished when status=done
-- r_nofin: forbidden-when finished when status=want
-- r_flow: flow status: want>reading, reading>done
-- r_fixed: immutable date, author
-- r_uniq: unique isbn
-- r_soft: required-when rating when status=done {warn: true, fix: "读完后补评分"}
-```
-`warn: true` 只警告；`fix` 是出错时给你的修复提示。`flow` 只管**更新**，新建不限。
-
-## 路径与模板
-路径模式：以模块 `root/` 开头，最多 4 段；占位符 `{slug}`（标题规整后）、`{date}`（有 `date` 字段取它，否则取创建日）、`{year}` `{month}`、`{field.名}`（必须是必填的 string/enum/date/number 字段）。重名自动加 `-2`。
-
-模板：`### template.zh` / `### template.en` 下每行以 `>` 开头。首行 `# {{title}}`。可用占位符 `{{title}}` `{{date}}` `{{year}}` `{{month}}` `{{field.名}}` `{{query:视图名}}`（实例化时展开为该视图的查询块）。不能有围栏代码块，不能有 `<!-- agent:` `<!-- todo:` `<!-- event:`。frontmatter 不写在模板里，系统按字段自动生成。必填章节的标题两份模板里都要有。
-
-## 保留字
-- 模块 id / root：inbox journal calendar projects research areas people life outputs archive system my-notes notes todos ledger guide modules knowledge
-- 类型 id：project project-log project-decisions daily person paper note tasks area system workbench calendar module module-ext folder book travel wish recipe checklist output
-- 首页组件 id：schedule todos inbox agents projects recent_docs capture calendar week_stats pinned running；`m:` 开头归模块
-
-## 图标白名单
-`book-open` `book` `briefcase` `calendar-days` `clipboard-list` `dumbbell` `heart` `heart-pulse` `home` `inbox` `list-checks` `scroll-text` `scale` `sparkles` `user-round` `users` `wallet` `receipt` `plane` `utensils` `film` `music` `camera` `graduation-cap` `flask-conical` `code` `lightbulb` `target` `trophy` `shopping-cart` `car` `pill` `baby` `paw-print` `leaf` `coffee` `gamepad-2` `file-text` `folder`
-（落地时以代码里的 `MODULE_ICONS` 为准；不在表里报 `E_MOD_ICON`。）
-
-## 权限
-- `zone: open` 普通；`zone: personal` 个人（你只能追加或提建议）。模块不能用 `system` / `sealed`。
-- `agent-create: false`：你新建文档会变成建议卡，等用户批准。
-- `agent-edit`：`free` > `append` > `readonly`，章节上的 `agent:` 只能更严。
-
-## 限额
-启用的模块 ≤ 30；每模块类型 ≤ 8；每类型字段 ≤ 40、规则 ≤ 30；枚举值 ≤ 50；视图 ≤ 20；卡片 ≤ 6；定义文档 ≤ 32 KB；模板 ≤ 8 KB。
-~~~~
-
-### B.4 `queries.md`（要点；落地前补全文）
-
-必须覆盖：① 动词 `tasks`（现有：`project= due=today|week|overdue done=false|true|any by=agent`）与 `docs`；② `docs` 过滤 token（`type=` 必填、`字段op值`、`in=` `q=`、日期宏 `today -6d +3d`、`a|b`）；③ `sort= limit= cols= view= group= date=`；④ `use=<模块>.<视图>`；⑤ 四种 `view` 的要求与渲染；⑥ 在文档里写查询块的方法（` ```query ` 围栏）与「错误会在块内显示，不会让页面崩」；⑦ 5 个复制即用的例子（本周训练、在读的书、逾期台账……）；⑧ 与 `E_QUERY_VERB` / `E_MOD_VIEW_*` 的对应。
-
-### B.5 `home-workbench.md`（要点）
-
-把现有 `platform/docs/home-workbench.md` 复制为指南，新增一节「模块卡片」：`- m:<模块id>.<card id> {limit: N}`，`limit` 1–20；模块非 active 时该行被跳过并给警告；Agent 改首页布局只改 `## main`/`## side` 列表，不动说明文字。（该文件正被他人改动，落地时以当时版本为准。）
-
-### B.6 `todos-events.md`（要点）
-
-由 `lib/mdTodos.ts`、`lib/mdEvents.ts`、`lib/mdCore.ts` 的当前语法生成：待办行格式、`@due()` `@prio()` `@project()`、`<!-- todo:… -->` / `<!-- event:… -->` 机器注释（由平台生成，Agent 不得编造或修改 id）、日程行与 `calendar` 月文档格式、相关错误码（`E_TODO_*` `E_EVENT_*`）。**该部分其他 Agent 正在改，本规格不复述语法，避免写出过期内容。**
+- **没有运行任何代码**：`tsc`、`check:i18n`、`md-roundtrip.mjs`、`check-guides.mjs`、`workbench-doc.mjs` 均未跑；示例文档只做手工语法检查，§12 的验收用例才是真正验证。
+- **外部 CLI 自动加载嵌套 `AGENTS.md`/`CLAUDE.md`**：未验证。参考仓库 `oar`、`DS-Bot` 里只看到项目级 `AGENTS.md` 的观察与维护流程；`deepseek-harness` 没找到相关内容；`Agents-Anywhere` 没细读。关于 Claude Code / Codex 的行为描述来自记忆，**不能当作已确认事实**。
+- **v1.3 方案书**：本次读了 §4 主要内容与 §5 的开头（5.1），§5.3–5.5、§11 没有重读，仅引用其标题与 v0.1 稿里的转述。
+- **后端**：`backend/`、`collectors/` 未读；扫描器、watcher、`doc_move`、`doc_id` 映射、redirect、`E_STALE_BASE` 是否已有实现不知道，本规格视为**待建**。「vault 是真实目录、数据库是派生索引」是我对 v1.3 存储模型的**解释/调整**，需与方案作者确认。
+- **前端**：`lib/store.tsx` 全文、`widgets/index.tsx`、`ProposalCard`、`mockAgentRun.ts`、`lib/skills.ts`、`presets/general.ts` 细节、`DocumentHub` 全文未读；§6.5 的行号来自 grep/片段，其他 Agent 在改，落地前重新 grep。`validate.ts` 对全体文档做 `KNOWN_TYPES`/`REQUIRED_KEYS` 检查是由 grep 与片段推断，§1.4 可能触及我没看到的调用点。
+- `docs` 查询动词、「全部文件」视图、虚拟分组节点是新增设计，未与现有 `QueryBlock`/`Tree` 的实际实现对照；`lucide-react` 图标白名单未核对。
+- ISO 周与跨年分片边界只按定义推理，没有测试。
+- 性能与数字（watcher 去抖 300 ms、5 分钟对账、redirect 180 天、各限额、深度 8/所有者 4 层）都是**占位建议**，没有数据支持。

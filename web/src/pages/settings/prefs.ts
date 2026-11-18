@@ -1,6 +1,7 @@
 // Settings preferences: a tiny external store persisted to localStorage (demo).
 // Every change is applied immediately; `setPrefs(patch, flashId)` also lights the inline "saved" tick next to that control.
 import { useSyncExternalStore } from 'react'
+import { DEFAULT_PACK, PACK_IDS, type PackId } from '../../presets'
 
 export type Autonomy = 'ask' | 'auto' | 'notify'
 export type TierPick = 'read' | 'act' | 'control'
@@ -24,7 +25,10 @@ export interface Prefs {
   importMap: Record<string, DocType>
   archiveCleared: boolean
   onboardingDone: boolean
-  pack: 'general' | 'researcher' | 'minimal'
+  /** chosen starter pack (src/presets); the pack is the source of truth for "reset to defaults" */
+  pack: PackId
+  /** the pack's documents were written once (first run / skip). Switching later goes through Settings → Home. */
+  packApplied: boolean
 }
 
 export const defaults: Prefs = {
@@ -49,12 +53,17 @@ export const defaults: Prefs = {
   importMap: { Projects: 'project', Daily: 'daily', People: 'person', Papers: 'paper', Misc: 'note' },
   archiveCleared: false,
   onboardingDone: false,
-  pack: 'general',
+  pack: DEFAULT_PACK,
+  packApplied: false,
 }
 
 const KEY = 'aa.settings.v1'
 const load = (): Prefs => {
-  try { return { ...defaults, ...JSON.parse(localStorage.getItem(KEY) || '{}') } } catch { return defaults }
+  try {
+    const p = { ...defaults, ...JSON.parse(localStorage.getItem(KEY) || '{}') } as Prefs
+    if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
+    return p
+  } catch { return defaults }
 }
 let state: Prefs = load()
 const subs = new Set<() => void>()

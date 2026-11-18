@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ensurePackNodes } from './presets'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
 import type { Lang, ThemePref, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
@@ -20,7 +21,8 @@ const applyDocumentMeta = (nodes: DocNode[], metadata: Record<string, DocumentMe
 const flatDocs = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flatDocs(n.children) : [])])
 const CAL_RE = /^calendar\/\d{4}-\d{2}$/
 /** Calendar docs created at runtime (one per month) need a tree node, or the Docs page cannot list them. */
-function withCalendarNodes(docs: DocNode[], paths: string[], lang: Lang): DocNode[] {
+function withCalendarNodes(docsIn: DocNode[], paths: string[], lang: Lang): DocNode[] {
+  const docs = ensurePackNodes(docsIn, paths, lang)           // starter-pack documents (lib/presets.ts) get their tree nodes the same way
   const have = new Set(flatDocs(docs).map((n) => n.path))
   const missing = paths.filter((p) => CAL_RE.test(p) && !have.has(p)).sort()
   if (!missing.length) return docs
