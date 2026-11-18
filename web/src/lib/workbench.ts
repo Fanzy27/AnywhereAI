@@ -35,17 +35,17 @@ const WIDGETS: WidgetDef[] = [
   { id: 'inbox',       defaultSize: 'sm', defaultOn: true },
   { id: 'agents',      defaultSize: 'sm', defaultOn: true },
   { id: 'projects',    defaultSize: 'md', defaultOn: true },
-  { id: 'recent_docs', defaultSize: 'sm', defaultOn: true },
-  { id: 'capture',     defaultSize: 'sm', defaultOn: true },
-  { id: 'calendar',    defaultSize: 'md', defaultOn: true },
+  { id: 'recent_docs', defaultSize: 'md', defaultOn: true },
+  { id: 'capture',     defaultSize: 'sm', defaultOn: false },
+  { id: 'calendar',    defaultSize: 'sm', defaultOn: true },
   { id: 'week_stats',  defaultSize: 'sm', defaultOn: false },
   { id: 'pinned',      defaultSize: 'sm', defaultOn: false },
-  { id: 'running',     defaultSize: 'sm', defaultOn: true },
+  { id: 'running',     defaultSize: 'sm', defaultOn: false },
 ]
 export const WIDGET_REGISTRY = WIDGETS
 
 const DEFAULT_LAYOUT: WorkbenchLayout = {
-  v: 1, cols: 2, density: 'normal', showGreeting: true, accent: 'default',
+  v: 1, cols: 1, density: 'normal', showGreeting: true, accent: 'default',
   slots: WIDGETS.filter((w) => w.defaultOn).map((w, i) => ({
     id: `slot_${w.id}`, widgetId: w.id, size: w.defaultSize, order: i,
   })),
@@ -63,7 +63,7 @@ const PRESETS: Record<string, { label: string; patch: Partial<WorkbenchLayout> }
   },
   full: {
     label: 'home.preset.full',
-    patch: { cols: 2, density: 'normal', slots: DEFAULT_LAYOUT.slots },
+    patch: { cols: 1, density: 'normal', slots: DEFAULT_LAYOUT.slots },
   },
   minimal: {
     label: 'home.preset.minimal',
@@ -78,7 +78,7 @@ const PRESETS: Record<string, { label: string; patch: Partial<WorkbenchLayout> }
 export const WORKBENCH_PRESETS = PRESETS
 export type PresetName = keyof typeof PRESETS
 
-const KEY = 'aa.workbench.v1'
+const KEY = 'aa.workbench.v2'
 
 export function loadLayout(): WorkbenchLayout {
   try {

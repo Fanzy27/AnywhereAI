@@ -73,3 +73,8 @@
 .cx-confirm-actions { display: flex; gap: var(--s2); justify-content: flex-end; }
 .chat-unread { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, currentColor); flex: none; }
 @media (max-width: 719px) { .cx-select, .cx-toggle, .cx-icon, .cx-act, .cx-queue-btn, .cx-fold-btn { min-height: 44px; min-width: 44px; } .cx-select { max-width: 110px; } }
+
+.cx-slash code { min-width: 7em; } .cx-slash .faint { margin-left: auto; font-size: var(--fs-sm); }
+.is-recording { color: var(--danger, #c0392b); animation: cx-pulse 1.2s ease-in-out infinite; }
+@keyframes cx-pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .is-recording { animation: none; } }

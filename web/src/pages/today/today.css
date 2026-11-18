@@ -122,16 +122,15 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 /* Grid */
 .wb-grid {
   display: grid;
-  grid-template-columns: repeat(var(--wb-cols, 2), minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--wb-gap, var(--s4));
   align-items: start;
 }
-@media (max-width: 719px) { .wb-grid { grid-template-columns: 1fr !important; } }
+.wb-grid.has-side { grid-template-columns: minmax(0, 1fr) 300px; }
+.wb-main-col, .wb-side-col { display: flex; flex-direction: column; gap: var(--wb-gap, var(--s4)); min-width: 0; }
 
 /* Slot */
 .wb-slot { min-width: 0; }
-.wb-slot-lg { grid-column: span 2; }
-@media (max-width: 1099px) { .wb-slot-lg { grid-column: span 1; } }
 
 /* Edit mode slot */
 .wb-slot-edit { border: 1px dashed var(--line-strong); border-radius: var(--r-card); padding: var(--s2); }

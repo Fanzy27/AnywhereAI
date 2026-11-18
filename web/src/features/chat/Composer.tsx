@@ -1,6 +1,6 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Paperclip, Send, Square, X, FileText } from 'lucide-react'
+import { Paperclip, Send, Square, X, FileText, Mic } from 'lucide-react'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, type Effort, type PermissionMode } from '../../lib/agentAdapter'
@@ -14,8 +14,11 @@ const PASTE_AS_ATTACHMENT = 2000
 let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
 
-export interface SlashCmd { id: 'plan' | 'compact'; labelKey: string }
-const COMMANDS: SlashCmd[] = [{ id: 'plan', labelKey: 'cx.cmd.plan' }, { id: 'compact', labelKey: 'cx.cmd.compact' }]
+export interface SlashCmd { id: 'plan' | 'compact' | 'stop' | 'new'; labelKey: string }
+interface Entry { key: string; labelKey: string; run: () => void }
+type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: (() => void) | null; start(): void; stop(): void }
+const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
+
 
 export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, suggestions, onSend, onStop, onCommand, usage }: {
   name: string; cli: boolean; engineId?: string; draft: Draft; onDraft: (d: Draft) => void
@@ -25,7 +28,10 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   usage?: { used: number; window: number }
 }) {
   const t = useT()
-  const { toast } = useStore()
+  const { toast, agents, sessions, lang } = useStore()
+  const [recording, setRecording] = useState(false)
+  const rec = useRef<SR | null>(null)
+  const [mentionIdx, setMentionIdx] = useState(0)
   const ta = useRef<HTMLTextAreaElement>(null)
   const file = useRef<HTMLInputElement>(null)
   const [drag, setDrag] = useState(false)
@@ -38,7 +44,50 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 180)}px` }
   useEffect(fit, [text])
 
-  const slash = useMemo(() => (text.startsWith('/') && !text.includes(' ') ? COMMANDS.filter((c) => c.id.startsWith(text.slice(1).toLowerCase())) : []), [text])
+  const slash = useMemo<Entry[]>(() => {
+    if (!text.startsWith('/')) return []
+    const q = text.slice(1).toLowerCase()
+    const all: Entry[] = [
+      { key: 'plan', labelKey: 'cx.cmd.plan', run: () => onPrefs({ plan: !prefs.plan }) },
+      { key: 'compact', labelKey: 'cx.cmd.compact', run: () => onCommand('compact') },
+      { key: 'stop', labelKey: 'cx.cmd.stop', run: () => onCommand('stop') },
+      { key: 'new', labelKey: 'cx.cmd.new', run: () => onCommand('new') },
+    ]
+    if (cli) {
+      for (const m of engine.models) all.push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', run: () => onPrefs({ model: m.id }) })
+      if (engine.efforts) for (const x of EFFORTS) all.push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', run: () => onPrefs({ effort: x }) })
+      for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
+    }
+    return all.filter((c) => c.key.startsWith(q))
+  }, [text, cli, engine, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // @ menu: agents and recent sessions; inserts a plain "@name " reference.
+  const mention = useMemo(() => {
+    const m = /(?:^|\s)@([^\s@]*)$/.exec(text)
+    if (!m) return null
+    const q = m[1].toLowerCase()
+    const items = [
+      ...agents.map((a) => ({ id: a.id, label: a.name, hint: 'agent' as const })),
+      ...sessions.filter((x) => x.state !== 'archived').slice(0, 12).map((x) => ({ id: x.id, label: x.title, hint: 'session' as const })),
+    ].filter((i) => i.label.toLowerCase().includes(q)).slice(0, 8)
+    return items.length ? { start: text.length - m[1].length - 1, items } : null
+  }, [text, agents, sessions])
+  useEffect(() => setMentionIdx(0), [mention?.items.length])
+  const pickMention = (label: string) => { if (!mention) return; set({ text: `${text.slice(0, mention.start)}@${label} ` }); ta.current?.focus() }
+
+  const SR = speechCtor()
+  const toggleVoice = () => {
+    if (recording) { rec.current?.stop(); return }
+    if (!SR) return
+    const r = new SR(); r.lang = lang === 'zh' ? 'zh-CN' : 'en-US'; r.interimResults = false; r.continuous = true
+    const base = text
+    r.onresult = (e: any) => { const said = Array.from(e.results as ArrayLike<any>).map((x) => x[0].transcript).join(''); onDraft({ text: base + (base && !/\s$/.test(base) ? ' ' : '') + said, attachments }) }
+    r.onend = () => { setRecording(false); rec.current = null }
+    r.onerror = () => { toast(t('cx.voice.fail')) }
+    rec.current = r; setRecording(true)
+    try { r.start() } catch { setRecording(false) }
+  }
+  useEffect(() => () => rec.current?.stop(), [])
   useEffect(() => setSlashIdx(0), [text])
 
   const addFiles = async (files: FileList | File[]) => {
@@ -52,10 +101,10 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
     if (next.length) onDraft({ text, attachments: [...attachments, ...next] })
   }
 
-  const run = (id: SlashCmd['id']) => { set({ text: '' }); if (id === 'plan') onPrefs({ plan: !prefs.plan }); else onCommand(id) }
+  const run = (e: Entry) => { set({ text: '' }); e.run() }
   const submit = () => {
     const v = text.trim()
-    if (slash.length && !disabled) { run(slash[slashIdx]?.id ?? slash[0].id); return }
+    if (slash.length && !disabled) { run(slash[slashIdx] ?? slash[0]); return }
     if ((!v && !attachments.length) || disabled) return
     onSend(v, attachments); onDraft({ text: '', attachments: [] })
   }
@@ -66,7 +115,8 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
       {!text && !attachments.length && suggestions?.length ? <div className="chat-suggest" role="group" aria-label={t('chat.suggest')}>{suggestions.map((c) => <button key={c} onClick={() => { set({ text: c }); ta.current?.focus() }}>{c}</button>)}</div> : null}
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
-      {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.id} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c.id) }}><code>/{c.id}</code><span>{t(c.labelKey)}</span></button></li>)}</ul>}
+      {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{t(c.labelKey)}</span></button></li>)}</ul>}
+      {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
         {attachments.length > 0 && (
           <div className="cx-att-row cx-att-draft">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span><button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => onDraft({ text, attachments: attachments.filter((x) => x.id !== a.id) })}><X size={12} aria-hidden /></button></span>)}</div>
@@ -80,6 +130,11 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
             if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
+            if (mention && !slash.length) {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : mention.items.length - 1)) % mention.items.length); return }
+              if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
+              if (e.key === 'Escape') { e.preventDefault(); set({ text: text.slice(0, mention.start) }); return }
+            }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
           }} />
@@ -93,6 +148,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
             <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
           </>}
           <span className="grow" />
+          {SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
           {usage && usage.window > 0 && <span className={cx('cx-usage', usage.used / usage.window > 0.8 && 'is-hot')} role="img" aria-label={t('cx.usage', { pct: Math.round((usage.used / usage.window) * 100) })} title={t('cx.usage', { pct: Math.round((usage.used / usage.window) * 100) })}>{Math.round((usage.used / usage.window) * 100)}%</span>}
           {busy && <IconButton className="chat-submit" icon={Square} label={t('chat.stop')} onClick={onStop} />}
           {(!busy || canSend) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={Send} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={submit} title={t('chat.enterHint')} />}

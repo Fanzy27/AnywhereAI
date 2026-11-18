@@ -64,3 +64,31 @@ interface AgentAdapter {
 ## 许可
 
 逻辑参考 DSH（MIT）、DS-Bot 与 Agents-Anywhere（Apache-2.0）；未拷贝 AGPL 项目代码。若后续直接复制代码，需保留原版权声明。
+
+## OAR：接入其他 Agent 的首选底座（2026-11-18 补充）
+
+参考仓库 `botiverse/oar`（Apache-2.0，已克隆到 `data/research/oar`）。OAR 是「所有 Agent harness 的统一编程接口」，dsh 文档里也有 dsh runtime 适配（`docs/runtimes/dsh.md`）。覆盖 Claude Code、Codex、DSH、Cursor、OpenCode、Pi、Kimi、Qwen、Grok、CodeBuddy、Devin、Factory 等。
+
+**结论：设备节点不再自己写每个 CLI 的驱动，改为在节点里用 `@botiverse/oar`，把它的事件转成我们的 `AgentEvent`。** 这取代前文「用 TypeScript 重写 DS-Bot local-agents」的方案（DS-Bot 仍作为权限档位映射、CLI 探测的参考）。
+
+| 我们的需求 | OAR 对应 |
+|---|---|
+| 探测引擎是否安装/登录 | `runtime.installation()`、`inventory`、`login`（`docs/spec/install.md`、`login.md`） |
+| `node.session.open` + `engineRef` 恢复 | `runtime.session(installation, { cwd, model, resume: session.id })`，可跨进程恢复 |
+| 一轮不被打断、排队、steer | `session.deliver()`：能 steer 就插话，不能就排队；`prompt/steer/queue/withdraw/abort` 都返回 accepted/rejected + 类型化错误码 |
+| 停止 | `abort` |
+| 压缩 | `compact`（运行时原生支持时） |
+| 事件流 | `session.events()`：每条带 `seq` 与 `agentPath`（`[]` 为根，子智能体带路径），`rawEvents()` 保留原生载荷 |
+| 不支持的选项 | 打开前即拒绝（`refusedSessionOptions`），不会静默丢弃——前端据此隐藏选择器，不按引擎名判断 |
+| 我们自己的工具（doc_*、task_*） | `serveMcpTools` 把宿主工具挂给任何运行时 |
+| 总管派活给其他 Agent | `@botiverse/oar/agents` |
+| 前端折叠视图 | `@botiverse/oar/observe`（浏览器内可用）；我们自己有 `foldEvents`，两者可对照 |
+| 测试 | `@botiverse/oar/testing`：脚本化运行时，无需二进制或登录 |
+
+**事件映射**：`web/src/lib/oarBridge.ts`（纯函数 `createOarMapper`）。`turn_started/turn_ended` → `turn.start/end` + `state`；`text_delta` → `text.delta`；`reasoning` → `thought.delta`（redacted 不显示）；`tool_call_started/ended` → `tool.start/update`；`app_request` → `approval.request`；`usage`、`compaction_*` 直通。`agentPath` 非空（子智能体）的事件不进根转写。
+
+**未核实 / 需要在接真实后端时处理**
+- `app_request` 只带 `requestId` 与原生 `type`，审批/提问的具体内容要由节点从原生请求里解析后再转发。
+- `tool_call_input`（完整参数）与 `tool_call_input_delta` 目前不映射，由节点合并进 `tool.start` 再转发。
+- OAR 的 `session.list`（发现设备上直接打开的会话）能力因运行时而异，未逐个核对；sessions.md 第 5 条的扫描规则仍需确认每个运行时是否支持。
+- 以上映射依据 `contracts/records.ts` 的类型阅读，没有实际跑过 OAR。

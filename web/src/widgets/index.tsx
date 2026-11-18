@@ -262,7 +262,7 @@ export function WidgetProjects({ go }: { go: PageProps['go'] }) {
     (path: string): string => {
       const body = documentBodies[path] ?? BODIES[lang]?.[path] ?? ''
       const m = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
-      return ((m?.[1] ?? m?.[2]) || '').replace(/^[-*]\s*/, '').trim()
+      return ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^[-*]\s*/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
     },
     [documentBodies, lang],
   )

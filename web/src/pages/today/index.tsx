@@ -32,7 +32,7 @@ function HomeSkeleton({ label }: { label: string }) {
   return (
     <div className="page page-narrow" role="status" aria-label={label}>
       <div className="stack gap-2 mb-4"><Skeleton w={180} h={30} /><Skeleton w={130} h={16} /></div>
-      <div className="wb-grid" style={{ '--wb-cols': 2 } as React.CSSProperties}>
+      <div className="wb-grid">
         {[1, 2, 3, 4].map((i) => (
           <div key={i} className="wb-widget"><Skeleton h={120} /></div>
         ))}
@@ -89,7 +89,8 @@ export default function Page({ go }: PageProps) {
 
   // keyboard move
   const moveSlot = (slotId: string, dir: -1 | 1) => {
-    const slots = [...layout.slots].sort((a, b) => a.order - b.order)
+    const self = layout.slots.find((s) => s.id === slotId)
+    const slots = [...layout.slots].filter((s) => (s.size === 'sm') === (self?.size === 'sm')).sort((a, b) => a.order - b.order)
     const idx = slots.findIndex((s) => s.id === slotId)
     const tgt = idx + dir
     if (tgt < 0 || tgt >= slots.length) return
@@ -134,11 +135,12 @@ export default function Page({ go }: PageProps) {
   const pending  = s.inbox.length
 
   // effective cols: phone always 1, tablet max 2
-  const maxCols = phone ? 1 : tablet ? 2 : 3
-  const effectiveCols = Math.min(layout.cols, maxCols) as 1 | 2 | 3
+  const hasSide = !phone && !tablet   // one main column + at most one side column, only on wide screens
 
   // sorted slots
   const sortedSlots = [...layout.slots].sort((a, b) => a.order - b.order)
+  const mainSlots = sortedSlots.filter((x) => x.size !== 'sm')
+  const sideSlots = sortedSlots.filter((x) => x.size === 'sm')
 
   // widgets not yet on board (for add menu)
   const activeWidgetIds = new Set(layout.slots.map((s) => s.widgetId))
@@ -149,7 +151,7 @@ export default function Page({ go }: PageProps) {
   return (
     <div
       className={cx('page', 'wb-page', editing && 'wb-editing', `wb-density-${layout.density}`)}
-      style={{ '--wb-cols': effectiveCols } as React.CSSProperties}
+      
     >
       {/* ---- header ---- */}
       <header className="wb-head">
@@ -195,21 +197,6 @@ export default function Page({ go }: PageProps) {
       {/* ---- edit controls bar ---- */}
       {editing && (
         <div className="wb-controls" role="toolbar" aria-label={t('home.edit')}>
-          {/* column count */}
-          <div className="wb-ctl-group">
-            <span className="wb-ctl-label">{t('home.edit.cols')}</span>
-            {([1, 2, 3] as const).map((n) => (
-              <button
-                key={n}
-                className={cx('wb-ctl-btn', layout.cols === n && 'is-active')}
-                onClick={() => persist({ ...layout, cols: n })}
-                aria-pressed={layout.cols === n}
-              >
-                {t(`home.edit.cols.${n}`)}
-              </button>
-            ))}
-          </div>
-
           {/* density */}
           <div className="wb-ctl-group">
             <span className="wb-ctl-label">{t('home.edit.density')}</span>
@@ -255,12 +242,15 @@ export default function Page({ go }: PageProps) {
       )}
 
       {/* ---- widget grid ---- */}
-      <main className="wb-grid" aria-label={t('today.home.title')}>
-        {sortedSlots.map((slot, idx) => {
+      <main className={cx('wb-grid', hasSide && sideSlots.length > 0 && 'has-side')} aria-label={t('today.home.title')}>
+        {[mainSlots, sideSlots].map((col, ci) => col.length === 0 && !(editing && ci === 0) ? null : (
+        <div key={ci} className={ci === 0 ? 'wb-main-col' : 'wb-side-col'}>
+        {col.map((slot) => {
+          const idx = col.indexOf(slot)
           const Comp = WIDGET_COMPONENTS[slot.widgetId]
           if (!Comp) return null
           const isFirst = idx === 0
-          const isLast  = idx === sortedSlots.length - 1
+          const isLast  = idx === col.length - 1
           return (
             <div
               key={slot.id}
@@ -281,15 +271,14 @@ export default function Page({ go }: PageProps) {
 
                   {/* size picker */}
                   <div className="wb-size-pick">
-                    {(['sm', 'md', 'lg'] as WidgetSize[]).map((sz) => (
+                    {(['md', 'sm'] as WidgetSize[]).map((sz) => (
                       <button
                         key={sz}
                         className={cx('wb-size-btn', slot.size === sz && 'is-active')}
                         onClick={() => setSlotSize(slot.id, sz)}
                         aria-pressed={slot.size === sz}
-                        aria-label={sz}
                       >
-                        {sz}
+                        {t(sz === 'sm' ? 'home.edit.side' : 'home.edit.main')}
                       </button>
                     ))}
                   </div>
@@ -303,6 +292,8 @@ export default function Page({ go }: PageProps) {
             </div>
           )
         })}
+        </div>
+        ))}
 
         {/* add widget button (edit mode only) */}
         {editing && availableToAdd.length > 0 && (
