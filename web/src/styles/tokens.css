@@ -32,6 +32,7 @@
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
 
   /* shape */
+  --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 12px; --shadow-1: var(--shadow-card);
   --r-control: 8px; --r-card: 14px; --r-sheet: 20px; --r-pill: 999px;
 
   /* type scale */

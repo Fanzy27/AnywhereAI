@@ -44,7 +44,7 @@
 .cx-select { font-size: var(--fs-sm); background: transparent; border: 0; color: var(--text-muted, inherit); padding: 2px; max-width: 150px; cursor: pointer; }
 .cx-usage { font-size: var(--fs-xs, 11px); color: var(--text-muted, inherit); padding: 0 var(--s1); }
 .cx-usage.is-hot { color: var(--danger, #d64545); }
-.cx-slash { list-style: none; margin: 0 0 var(--s1); padding: var(--s1); border: 1px solid var(--border); border-radius: var(--r2, 8px); background: var(--surface); }
+.cx-slash { box-shadow: var(--shadow-float); max-height: 280px; overflow: auto; list-style: none; margin: 0 0 var(--s1); padding: var(--s1); border: 1px solid var(--border); border-radius: var(--r2, 8px); background: var(--surface); }
 .cx-slash button { display: flex; gap: var(--s3); width: 100%; padding: var(--s1) var(--s2); background: none; border: 0; color: var(--text); cursor: pointer; border-radius: var(--r1, 6px); text-align: left; }
 .cx-slash button.is-on, .cx-slash button:hover { background: var(--surface-2, transparent); }
 .cx-dock { border: 1px solid var(--border); border-radius: var(--r3, 12px); background: var(--surface); padding: var(--s3) var(--s4); margin: 0 var(--s4) var(--s3); display: flex; flex-direction: column; gap: var(--s3); }
