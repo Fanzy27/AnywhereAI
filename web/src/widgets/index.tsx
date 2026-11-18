@@ -9,7 +9,8 @@ import {
   TrendingUp, Bookmark, Loader2, type LucideIcon,
 } from 'lucide-react'
 import type { PageProps } from '../App'
-import type { WidgetId } from '../lib/workbench'
+import { numSetting, type WidgetId } from '../lib/workbench'
+import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
 import { useLang, useT } from '../lib/i18n'
 import { TodoSessionChip, TodoLaunchPopover } from '../features/todo-launch'
@@ -43,19 +44,23 @@ function WidgetShell({
 
 // ---- WidgetSchedule --------------------------------------------------------
 
-export function WidgetSchedule({ go }: { go: PageProps['go'] }) {
+export function WidgetSchedule({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
   const { events } = useStore()
   const t = useT(); const lang = useLang()
   const today = ymd(0)
+  const days = numSetting('schedule', settings, 'days')
+  const lastDay = ymd(days - 1)
   const nowIso = `${today}T${pad2(NOW.getHours())}:${pad2(NOW.getMinutes())}:00`
 
   const todayEvs = useMemo(
     () =>
       events
-        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) === today)
-        .sort((a, b) => (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start)))
-        .slice(0, 5),
-    [events, today],
+        .filter((e) => e.status !== 'cancelled' && e.start.slice(0, 10) >= today && e.start.slice(0, 10) <= lastDay)
+        .sort((a, b) => days === 1
+          ? (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start))
+          : a.start.slice(0, 10).localeCompare(b.start.slice(0, 10)) || (a.allDay ? -1 : b.allDay ? 1 : a.start.localeCompare(b.start)))
+        .slice(0, days === 1 ? 5 : 5 * days),
+    [events, today, lastDay, days],
   )
 
   const allDay = todayEvs.filter((e) => e.allDay)
@@ -75,7 +80,7 @@ export function WidgetSchedule({ go }: { go: PageProps['go'] }) {
     >
       {allDay.length > 0 && (
         <div className="wb-sch-allday">
-          {allDay.map((e) => <span key={e.id} className="wb-sch-allday-ev">{e.title}</span>)}
+          {allDay.map((e) => <span key={e.id} className="wb-sch-allday-ev">{e.start.slice(0, 10) !== today && `${dayLabel(e.start, lang)} · `}{e.title}</span>)}
         </div>
       )}
       <ol className="wb-sch-list" aria-label={t('today.tl.label')}>
@@ -87,6 +92,7 @@ export function WidgetSchedule({ go }: { go: PageProps['go'] }) {
                 <span className="wb-sch-time">{clock(e.start)}</span>
                 <span className={cx('wb-sch-dot', ongoing && 'wb-sch-dot-on')} aria-hidden />
                 <span className="wb-sch-title">
+                  {e.start.slice(0, 10) !== today && <span className="wb-sch-day">{dayLabel(e.start, lang)}</span>}
                   {e.title}
                   {ongoing && <span className="wb-badge-on">{t('today.tl.ongoing')}</span>}
                   {e.status === 'pending' && <span className="wb-badge-warn">{t('today.tl.pending')}</span>}
@@ -103,10 +109,11 @@ export function WidgetSchedule({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetTodos -----------------------------------------------------------
 
-export function WidgetTodos({ go }: { go: PageProps['go'] }) {
+export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
   const { todos, toggleTodo } = useStore()
   const t = useT()
   const today = ymd(0)
+  const limit = numSetting('todos', settings, 'limit')
   // single call site for the ▶ Start affordance: chip -> controlled launch dialog
   const [launching, setLaunching] = useState<TodoItem | null>(null)
 
@@ -115,8 +122,8 @@ export function WidgetTodos({ go }: { go: PageProps['go'] }) {
     return todos
       .filter((x) => !x.done && x.due && x.due <= today)
       .sort((a, b) => prio[a.priority ?? 'low'] - prio[b.priority ?? 'low'])
-      .slice(0, 7)
-  }, [todos, today])
+      .slice(0, limit)
+  }, [todos, today, limit])
 
   if (!visible.length) return (
     <WidgetShell id="todos" title={t('home.widget.todos')}>
@@ -248,14 +255,15 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetProjects --------------------------------------------------------
 
-export function WidgetProjects({ go }: { go: PageProps['go'] }) {
+export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
   const { docs, documentBodies, lang } = useStore()
   const t = useT()
 
+  const limit = numSetting('projects', settings, 'limit')
   const files = useMemo(() => documentFiles(docs), [docs])
   const projects = useMemo(
-    () => files.filter((n) => n.type === 'project' || n.type.startsWith('project')).slice(0, 4),
-    [files],
+    () => files.filter((n) => n.type === 'project' || n.type.startsWith('project')).slice(0, limit),
+    [files, limit],
   )
 
   const nextAction = useCallback(
@@ -302,18 +310,20 @@ export function WidgetProjects({ go }: { go: PageProps['go'] }) {
 
 // ---- WidgetRecentDocs ------------------------------------------------------
 
-export function WidgetRecentDocs({ go }: { go: PageProps['go'] }) {
+export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
   const { docs } = useStore()
   const t = useT(); const lang = useLang()
 
+  const limit = numSetting('recent_docs', settings, 'limit')
   const files = useMemo(() => documentFiles(docs), [docs])
   const recent = useMemo(
     () =>
       [...files]
-        .filter((n) => n.updatedAt)
+        // the layout document itself is rewritten on every home edit; keep it out of "recent"
+        .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH)
         .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
-        .slice(0, 4),
-    [files],
+        .slice(0, limit),
+    [files, limit],
   )
 
   if (!recent.length) return (

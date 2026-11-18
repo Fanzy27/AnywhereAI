@@ -98,27 +98,6 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
 button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 @media (max-width: 719px) { .wb-pill-btn { min-height: var(--tap); } }
 
-/* Controls toolbar (edit mode) */
-.wb-controls {
-  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3) var(--s4);
-  padding: var(--s3) var(--s4); margin-bottom: var(--s4);
-  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-card);
-  font-size: var(--fs-sm);
-}
-.wb-ctl-group { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
-.wb-ctl-label { color: var(--text-2); white-space: nowrap; }
-.wb-ctl-btn {
-  padding: 2px var(--s3); min-height: 28px; border-radius: var(--r-control);
-  font-size: var(--fs-sm); border: 1px solid var(--line); background: var(--surface);
-  cursor: pointer; transition: background var(--t-micro), border-color var(--t-micro);
-}
-.wb-ctl-btn:hover { background: var(--surface-3); }
-.wb-ctl-btn.is-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
-.wb-ctl-danger { color: var(--danger); border-color: var(--line); }
-.wb-ctl-danger:hover { background: var(--danger-soft); border-color: var(--danger); }
-.wb-ctl-sw-label { display: flex; align-items: center; gap: var(--s2); cursor: pointer; }
-@media (max-width: 719px) { .wb-ctl-btn { min-height: var(--tap); } }
-
 /* Grid */
 .wb-grid {
   display: grid;
@@ -131,36 +110,6 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 
 /* Slot */
 .wb-slot { min-width: 0; }
-
-/* Edit mode slot */
-.wb-slot-edit { border: 1px dashed var(--line-strong); border-radius: var(--r-card); padding: var(--s2); }
-.wb-slot-edit:hover { border-color: var(--accent); }
-.wb-slot-edit[draggable="true"] { cursor: grab; }
-.wb-slot-edit[draggable="true"]:active { cursor: grabbing; }
-
-/* Slot toolbar (edit mode) */
-.wb-slot-toolbar {
-  display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap;
-  padding: var(--s1) var(--s2) var(--s2); font-size: var(--fs-sm); color: var(--text-2);
-  border-bottom: 1px solid var(--line); margin-bottom: var(--s2);
-}
-.wb-slot-drag { font-size: 16px; cursor: grab; color: var(--text-3); line-height: 1; padding: 0 2px; }
-.wb-slot-name { font-weight: 600; color: var(--text); flex: 1; min-width: 0; }
-.wb-size-pick { display: flex; gap: 2px; }
-.wb-size-btn { padding: 1px var(--s2); border-radius: 4px; font-size: var(--fs-xs); border: 1px solid var(--line); cursor: pointer; background: var(--surface); }
-.wb-size-btn.is-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-
-/* Add widget cell */
-.wb-add-cell { position: relative; border: 1px dashed var(--line); border-radius: var(--r-card); display: flex; align-items: center; justify-content: center; min-height: 80px; }
-.wb-add-btn { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); padding: var(--s3) var(--s4); border-radius: var(--r-control); cursor: pointer; transition: color var(--t-micro), background var(--t-micro); min-height: var(--tap); }
-.wb-add-btn:hover { color: var(--text); background: var(--surface-3); }
-.wb-add-menu {
-  position: absolute; top: calc(100% + var(--s2)); left: 0; z-index: 20;
-  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card);
-  box-shadow: var(--shadow-float); list-style: none; padding: var(--s2); min-width: 160px;
-}
-.wb-add-menu button { display: block; width: 100%; text-align: left; padding: var(--s2) var(--s3); border-radius: var(--r-control); font-size: var(--fs-sm); cursor: pointer; min-height: var(--tap); transition: background var(--t-micro); }
-.wb-add-menu button:hover { background: var(--surface-3); }
 
 /* Widget shell */
 .wb-widget { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); }
@@ -260,3 +209,33 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-run-bar { width: 100%; padding-left: var(--s1); }
 @keyframes wb-spin { to { transform: rotate(360deg); } }
 .wb-spin { animation: wb-spin 1.2s linear infinite; color: var(--text-3); flex-shrink: 0; }
+
+/* ============================================================
+   Workbench-as-document additions
+   ============================================================ */
+
+/* invalid-document banner (non-blocking) */
+.wb-banner { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; margin-bottom: var(--s4); padding: var(--s2) var(--s4); border: 1px solid var(--warn); border-radius: var(--r-card); background: var(--surface-2); font-size: var(--fs-sm); color: var(--text); }
+/* validation banner: the only chrome on the read-only home */
+.wb-banner-btn { padding: 2px var(--s3); min-height: 28px; border-radius: var(--r-control); border: 1px solid var(--line); background: var(--surface); cursor: pointer; font-size: var(--fs-sm); }
+.wb-banner-btn:hover { background: var(--surface-3); }
+@media (max-width: 719px) { .wb-banner-btn { min-height: var(--tap); } }
+
+/* a card that holds text / query / embed / several blocks (a card that is just one widget renders the widget itself) */
+.wb-card .wb-card-body { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+.wb-card .wb-card-body .wb-widget { border: 0; padding: 0; background: transparent; }
+.wb-card .docs-md { font-size: var(--fs-md); }
+.wb-embed-src { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); color: var(--text-2); }
+.wb-embed-src:hover { color: var(--accent); }
+.wb-embed-missing { font-size: var(--fs-sm); color: var(--text-3); }
+.wb-errcard { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s3) var(--s4); border: 1px dashed var(--warn); border-radius: var(--r-card); background: var(--surface-2); font-size: var(--fs-sm); }
+.wb-errcard-h { display: flex; align-items: center; gap: var(--s2); font-weight: 600; color: var(--text); }
+.wb-errcard-fix { color: var(--text-2); }
+.wb-errcard code { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
+.wb-sch-day { font-size: var(--fs-xs); color: var(--text-3); margin-right: var(--s2); flex-shrink: 0; }
+
+/* card styles: `bordered` is the default look (.wb-widget above) */
+.wb-cards-plain .wb-widget { border-color: transparent; background: transparent; padding: var(--s2) 0; }
+.wb-cards-divided .wb-widget { border-width: 1px 0 0; border-radius: 0; background: transparent; padding: var(--s4) 0 var(--s2); }
+.wb-cards-divided .wb-main-col > .wb-slot:first-child .wb-widget,
+.wb-cards-divided .wb-side-col > .wb-slot:first-child .wb-widget { border-top-color: transparent; }

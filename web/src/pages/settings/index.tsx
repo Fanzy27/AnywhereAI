@@ -8,7 +8,7 @@
  * `#/settings/onboarding` renders the first-run wizard (Onboarding.tsx) as a full-screen layer.
  */
 import { useEffect, useState, type ReactNode } from 'react'
-import { Bell, Bot, ChevronLeft, ChevronRight, Database, Info, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
+import { Bell, Bot, ChevronLeft, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { Card, IconButton, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -21,27 +21,29 @@ import { Devices } from './Devices'
 import { Agents } from './Agents'
 import { Sources } from './Sources'
 import { Appearance } from './Appearance'
+import { Home } from './Home'
 import { DataPrivacy } from './DataPrivacy'
 import { About } from './About'
 import Onboarding from './Onboarding'
 import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { APP_VERSION } from './data'
+import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'notifications' | 'autonomy' | 'devices' | 'agents' | 'sources' | 'appearance' | 'data' | 'about'
+type SectionId = 'notifications' | 'autonomy' | 'devices' | 'agents' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }] },
   { id: 'data', items: [{ id: 'sources', icon: Radio }, { id: 'data', icon: Database }] },
-  { id: 'app', items: [{ id: 'appearance', icon: Palette }, { id: 'about', icon: Info }] },
+  { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'appearance', icon: Palette }, { id: 'about', icon: Info }] },
 ]
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
-const BODY: Record<SectionId, () => ReactNode> = {
+const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   notifications: () => <Notifications />, autonomy: () => <Autonomy />, devices: () => <Devices />, agents: () => <Agents />,
-  sources: () => <Sources />, appearance: () => <Appearance />, data: () => <DataPrivacy />, about: () => <About />,
+  home: (go) => <Home go={go} />, sources: () => <Sources />, appearance: () => <Appearance />, data: () => <DataPrivacy />, about: () => <About />,
 }
 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
-  const { quietHours, devices, sources, agents, theme, lang } = useStore()
+  const { quietHours, devices, sources, agents, theme, lang, documentBodies } = useStore()
   const p = usePrefs()
   const live = devices.filter((d) => !p.revokedDevices.includes(d.id))
   const autoN = Object.values(p.autonomy).filter((v) => v === 'auto').length
@@ -52,6 +54,7 @@ function useSummaries(): Record<SectionId, string> {
     devices: t('settings.sum.devices', { n: live.length, m: live.filter((d) => d.state === 'online').length }),
     agents: t('settings.sum.agents', { n: agents.length }),
     sources: bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
+    home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
     appearance: t('settings.sum.appearance', { theme: t(`settings.look.theme.${theme}`), lang: lang === 'zh' ? '中文' : 'English' }),
     data: t('settings.sum.data', { n: p.retention }),
     about: `v${APP_VERSION.split(' ')[0]}`,
@@ -112,7 +115,7 @@ export default function Page({ param, go }: PageProps) {
           <div className="grow stack"><h2>{t(`settings.sec.${section}`)}</h2></div>
         </div>
         <p className="muted">{t(`settings.sec.${section}.sub`)}</p>
-        <div className="settings-content">{loading ? <Loading /> : BODY[section]()}</div>
+        <div className="settings-content">{loading ? <Loading /> : BODY[section](go)}</div>
       </div>
     )
   }
@@ -137,7 +140,7 @@ export default function Page({ param, go }: PageProps) {
         </nav>
         <section className="settings-pane" aria-labelledby="settings-title">
           <header className="settings-pane-head"><h2 id="settings-title">{t(`settings.sec.${cur}`)}</h2><p className="muted">{t(`settings.sec.${cur}.sub`)}</p></header>
-          <div className="settings-content">{loading ? <Loading /> : BODY[cur]()}</div>
+          <div className="settings-content">{loading ? <Loading /> : BODY[cur](go)}</div>
         </section>
       </div>
     </div>

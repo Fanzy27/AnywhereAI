@@ -1,30 +1,27 @@
 /**
- * HOME / 首页 — personal workbench.
+ * HOME / 首页 — a calm, READ-ONLY personal workbench.
  * Route id stays 'today'; nav label is "首页 / Home".
  *
  * Design contract (DESIGN.md):
  *   - Quiet by default: status pill only highlights when something needs you.
- *   - Each widget answers exactly one question. No widget embeds raw markdown.
- *   - Cards only for things that need an action. Widgets use frameless rows.
- *   - ≤1 accent fill per screen. Purple = agent mark only.
- *   - Edit mode: add/remove/reorder widgets, choose cols/density/presets.
- *     Persisted to localStorage via lib/workbench.ts.
+ *   - No edit mode, no drag, no size/add controls: customizing the home is a Settings matter (Settings → Home), done by
+ *     asking the agent (skill /customize-docs) or editing the document `system/home` (lib/workbenchDoc.ts) by hand.
+ *   - The layout is that Markdown document: it is parsed on every change, so edits made anywhere show up at once.
+ *     Invalid parts render as inline error cards; a banner says where the first error is.
+ *   - Cards only for things that need an action. Widgets use frameless rows. ≤1 accent fill per screen.
  */
 import './today.css'
-import { useEffect, useRef, useState, type DragEvent } from 'react'
-import { CircleAlert, CircleCheck, Pencil, X, ChevronUp, ChevronDown, Plus } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { CircleAlert, CircleCheck } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { NOW } from '../../data/mock'
-import {
-  loadLayout, saveLayout, resetLayout, applyPreset,
-  WIDGET_REGISTRY, WORKBENCH_PRESETS,
-  type WorkbenchLayout, type WidgetSlot, type WidgetId, type WidgetSize,
-} from '../../lib/workbench'
-import { WIDGET_COMPONENTS } from '../../widgets'
-import { Button, IconButton, Pill, Skeleton, Switch, cx } from '../../ui'
+import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
+import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
+import { Pill, Skeleton, cx } from '../../ui'
+import { HomeCardView, useHomeCtx } from './Cards'
 
 // ---- loading skeleton -------------------------------------------------------
 
@@ -48,80 +45,25 @@ export default function Page({ go }: PageProps) {
   const t = useT()
   const lang = useLang()
   const bp = useBreakpoint()
-  const phone  = bp === 'phone'
-  const tablet = bp === 'tablet'
+  const ctx = useHomeCtx(go)
 
   // fake load
   const [loading, setLoading] = useState(true)
   useEffect(() => { const id = setTimeout(() => setLoading(false), 280); return () => clearTimeout(id) }, [])
 
-  // workbench layout (persisted)
-  const [layout, setLayout] = useState<WorkbenchLayout>(loadLayout)
-  const persist = (next: WorkbenchLayout) => { setLayout(next); saveLayout(next) }
+  // layout = the document system/home, parsed on every change (the page never writes it)
+  const { documentBodies, putDocumentBody } = s
+  const source = documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)
+  const parsed = useMemo(() => parseWorkbench(source), [source])
+  const layout = parsed.layout
+  const docError = parsed.errors[0]
 
-  // edit mode
-  const [editing, setEditing] = useState(false)
-  const [addOpen, setAddOpen] = useState(false)
-
-  // drag-and-drop (HTML5, no extra deps)
-  const dragId = useRef<string | null>(null)
-
-  const onDragStart = (e: DragEvent, slotId: string) => {
-    dragId.current = slotId
-    e.dataTransfer.effectAllowed = 'move'
-  }
-  const onDrop = (e: DragEvent, targetId: string) => {
-    e.preventDefault()
-    const srcId = dragId.current
-    if (!srcId || srcId === targetId) return
-    const slots = [...layout.slots]
-    const srcIdx = slots.findIndex((s) => s.id === srcId)
-    const tgtIdx = slots.findIndex((s) => s.id === targetId)
-    if (srcIdx < 0 || tgtIdx < 0) return
-    // swap order values
-    const srcOrd = slots[srcIdx].order
-    slots[srcIdx] = { ...slots[srcIdx], order: slots[tgtIdx].order }
-    slots[tgtIdx] = { ...slots[tgtIdx], order: srcOrd }
-    persist({ ...layout, slots })
-    dragId.current = null
-  }
-  const onDragOver = (e: DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move' }
-
-  // keyboard move
-  const moveSlot = (slotId: string, dir: -1 | 1) => {
-    const self = layout.slots.find((s) => s.id === slotId)
-    const slots = [...layout.slots].filter((s) => (s.size === 'sm') === (self?.size === 'sm')).sort((a, b) => a.order - b.order)
-    const idx = slots.findIndex((s) => s.id === slotId)
-    const tgt = idx + dir
-    if (tgt < 0 || tgt >= slots.length) return
-    const srcOrd = slots[idx].order
-    const newSlots = layout.slots.map((s) => {
-      if (s.id === slots[idx].id) return { ...s, order: slots[tgt].order }
-      if (s.id === slots[tgt].id) return { ...s, order: srcOrd }
-      return s
-    })
-    persist({ ...layout, slots: newSlots })
-  }
-
-  const removeSlot = (slotId: string) =>
-    persist({ ...layout, slots: layout.slots.filter((s) => s.id !== slotId) })
-
-  const addWidget = (widgetId: WidgetId) => {
-    const def = WIDGET_REGISTRY.find((w) => w.id === widgetId)
-    if (!def) return
-    const maxOrder = layout.slots.reduce((m, s) => Math.max(m, s.order), -1)
-    const newSlot: WidgetSlot = {
-      id: `slot_${widgetId}_${Date.now()}`,
-      widgetId,
-      size: def.defaultSize,
-      order: maxOrder + 1,
-    }
-    persist({ ...layout, slots: [...layout.slots, newSlot] })
-    setAddOpen(false)
-  }
-
-  const setSlotSize = (slotId: string, size: WidgetSize) =>
-    persist({ ...layout, slots: layout.slots.map((s) => s.id === slotId ? { ...s, size } : s) })
+  // one-off: move the old localStorage layout into the document
+  useEffect(() => {
+    const legacy = takeLegacyLayout()
+    if (legacy && documentBodies[WORKBENCH_PATH] === undefined) putDocumentBody(WORKBENCH_PATH, serializeWorkbench(legacy, undefined, lang))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // greeting
   const hour = NOW.getHours()
@@ -134,34 +76,21 @@ export default function Page({ go }: PageProps) {
   const blocking = s.inbox.filter((i) => i.urgency === 'blocking')
   const pending  = s.inbox.length
 
-  // effective cols: phone always 1, tablet max 2
-  const hasSide = !phone && !tablet   // one main column + at most one side column, only on wide screens
-
-  // sorted slots
-  const sortedSlots = [...layout.slots].sort((a, b) => a.order - b.order)
-  const mainSlots = sortedSlots.filter((x) => x.size !== 'sm')
-  const sideSlots = sortedSlots.filter((x) => x.size === 'sm')
-
-  // widgets not yet on board (for add menu)
-  const activeWidgetIds = new Set(layout.slots.map((s) => s.widgetId))
-  const availableToAdd = WIDGET_REGISTRY.filter((w) => !activeWidgetIds.has(w.id))
+  // one main column + at most one side column, side only on wide screens (otherwise it stacks under main)
+  const stacked = bp === 'phone' || bp === 'tablet'
+  const capped = (cards: typeof layout.main, used: number) => cards.slice(0, Math.max(0, HOME_LIMITS.cards - used))
+  const mainCards = capped(layout.main, 0)
+  const sideCards = capped(layout.side, mainCards.length)
+  const cols: [string, typeof mainCards][] = stacked ? [['main', [...mainCards, ...sideCards]]] : [['main', mainCards], ['side', sideCards]]
 
   if (loading) return <HomeSkeleton label={t('today.loading')} />
 
   return (
-    <div
-      className={cx('page', 'wb-page', editing && 'wb-editing', `wb-density-${layout.density}`)}
-      
-    >
+    <div className={cx('page', 'wb-page', `wb-density-${layout.density}`, `wb-cards-${layout.cards}`)}>
       {/* ---- header ---- */}
       <header className="wb-head">
         <div className="wb-head-left">
-          {layout.showGreeting && (
-            <h1 className="wb-title">{t(`today.greet.${greetKey}`)}</h1>
-          )}
-          {!layout.showGreeting && (
-            <h1 className="wb-title">{t('today.home.title')}</h1>
-          )}
+          <h1 className="wb-title">{layout.showGreeting ? t(`today.greet.${greetKey}`) : t('today.home.title')}</h1>
           <p className="wb-date">{dateText}</p>
         </div>
 
@@ -182,138 +111,23 @@ export default function Page({ go }: PageProps) {
               <CircleCheck size={14} aria-hidden /> {t('today.pill.ok')}
             </span>
           )}
-
-          {/* edit toggle */}
-          {editing ? (
-            <Button variant="primary" size="sm" onClick={() => setEditing(false)}>
-              {t('home.edit.done')}
-            </Button>
-          ) : (
-            <IconButton icon={Pencil} label={t('home.edit')} onClick={() => setEditing(true)} />
-          )}
         </div>
       </header>
 
-      {/* ---- edit controls bar ---- */}
-      {editing && (
-        <div className="wb-controls" role="toolbar" aria-label={t('home.edit')}>
-          {/* density */}
-          <div className="wb-ctl-group">
-            <span className="wb-ctl-label">{t('home.edit.density')}</span>
-            {(['compact', 'normal', 'relaxed'] as const).map((d) => (
-              <button
-                key={d}
-                className={cx('wb-ctl-btn', layout.density === d && 'is-active')}
-                onClick={() => persist({ ...layout, density: d })}
-                aria-pressed={layout.density === d}
-              >
-                {t(`home.edit.density.${d}`)}
-              </button>
-            ))}
-          </div>
-
-          {/* greeting toggle */}
-          <div className="wb-ctl-group">
-            <label className="wb-ctl-sw-label">
-              <Switch checked={layout.showGreeting} onChange={(v) => persist({ ...layout, showGreeting: v })} label={t('home.edit.greeting')} />
-              <span className="wb-ctl-label">{t('home.edit.greeting')}</span>
-            </label>
-          </div>
-
-          {/* presets */}
-          <div className="wb-ctl-group">
-            <span className="wb-ctl-label">{t('home.edit.presets')}</span>
-            {Object.keys(WORKBENCH_PRESETS).map((name) => (
-              <button
-                key={name}
-                className="wb-ctl-btn"
-                onClick={() => persist(applyPreset(layout, name))}
-              >
-                {t(`home.preset.${name}`)}
-              </button>
-            ))}
-          </div>
-
-          {/* reset */}
-          <button className="wb-ctl-btn wb-ctl-danger" onClick={() => persist(resetLayout())}>
-            {t('home.edit.reset')}
-          </button>
+      {docError && (
+        <div className="wb-banner" role="status">
+          <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
+          <button className="wb-banner-btn" onClick={() => go('docs', WORKBENCH_PATH)}>{t('home.doc.source')}</button>
         </div>
       )}
 
-      {/* ---- widget grid ---- */}
-      <main className={cx('wb-grid', hasSide && sideSlots.length > 0 && 'has-side')} aria-label={t('today.home.title')}>
-        {[mainSlots, sideSlots].map((col, ci) => col.length === 0 && !(editing && ci === 0) ? null : (
-        <div key={ci} className={ci === 0 ? 'wb-main-col' : 'wb-side-col'}>
-        {col.map((slot) => {
-          const idx = col.indexOf(slot)
-          const Comp = WIDGET_COMPONENTS[slot.widgetId]
-          if (!Comp) return null
-          const isFirst = idx === 0
-          const isLast  = idx === col.length - 1
-          return (
-            <div
-              key={slot.id}
-              className={cx(
-                'wb-slot',
-                `wb-slot-${slot.size}`,
-                editing && 'wb-slot-edit',
-              )}
-              draggable={editing}
-              onDragStart={editing ? (e) => onDragStart(e, slot.id) : undefined}
-              onDrop={editing ? (e) => onDrop(e, slot.id) : undefined}
-              onDragOver={editing ? onDragOver : undefined}
-            >
-              {editing && (
-                <div className="wb-slot-toolbar" aria-label={t(`home.widget.${slot.widgetId}`)}>
-                  <span className="wb-slot-drag" aria-hidden title="Drag to reorder">⠿</span>
-                  <span className="wb-slot-name">{t(`home.widget.${slot.widgetId}`)}</span>
-
-                  {/* size picker */}
-                  <div className="wb-size-pick">
-                    {(['md', 'sm'] as WidgetSize[]).map((sz) => (
-                      <button
-                        key={sz}
-                        className={cx('wb-size-btn', slot.size === sz && 'is-active')}
-                        onClick={() => setSlotSize(slot.id, sz)}
-                        aria-pressed={slot.size === sz}
-                      >
-                        {t(sz === 'sm' ? 'home.edit.side' : 'home.edit.main')}
-                      </button>
-                    ))}
-                  </div>
-
-                  <IconButton icon={ChevronUp}   label={t('home.edit.moveUp')}   size={14} onClick={() => moveSlot(slot.id, -1)} disabled={isFirst} />
-                  <IconButton icon={ChevronDown} label={t('home.edit.moveDown')} size={14} onClick={() => moveSlot(slot.id,  1)} disabled={isLast}  />
-                  <IconButton icon={X}           label={t('home.edit.removeWidget')} size={14} onClick={() => removeSlot(slot.id)} />
-                </div>
-              )}
-              <Comp go={go} settings={slot.settings} />
-            </div>
-          )
-        })}
-        </div>
-        ))}
-
-        {/* add widget button (edit mode only) */}
-        {editing && availableToAdd.length > 0 && (
-          <div className="wb-add-cell">
-            <button className="wb-add-btn" onClick={() => setAddOpen((v) => !v)} aria-expanded={addOpen} aria-label={t('home.edit.addWidget')}>
-              <Plus size={16} aria-hidden /> {t('home.edit.addWidget')}
-            </button>
-            {addOpen && (
-              <ul className="wb-add-menu" role="menu">
-                {availableToAdd.map((w) => (
-                  <li key={w.id} role="none">
-                    <button role="menuitem" onClick={() => addWidget(w.id)}>
-                      {t(`home.widget.${w.id}`)}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+      {/* ---- cards ---- */}
+      <main className={cx('wb-grid', !stacked && sideCards.length > 0 && 'has-side')} aria-label={t('today.home.title')}>
+        {cols.map(([name, cards]) => cards.length === 0 ? null : (
+          <div key={name} className={name === 'main' ? 'wb-main-col' : 'wb-side-col'}>
+            {cards.map((card, k) => <div key={`${card.line}-${k}`} className="wb-slot"><HomeCardView card={card} go={go} ctx={ctx} /></div>)}
           </div>
-        )}
+        ))}
       </main>
     </div>
   )

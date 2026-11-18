@@ -396,3 +396,57 @@ mock 与真实实现都应只写一处：监听 `node.session.event`（中枢）
 
 ## 11. 后续（不在 v1）
 排队接力租约（§6.7）、一个待办多 Agent 并行对比、自动验收的完成标准可机检语法、待办的批量启动（「今天 ready 的都跑」）。
+
+## 12. Markdown 表示（文档为事实来源，2026-11-18）
+
+v1.3 的原则落到待办与日程：**文档是事实来源，`store.todos` / `store.events` 只是对所有文档正文解析出来的派生索引**。人、Agent 改的是同一份文本；任何 store 动作（勾选、启动、绑定、确认日程……）都是对某个文档的一次 patch（经 `putDocumentBody`，一次用户手势 = 每个文档一次改动，撤销即恢复改前文本）。在文档页（或 Agent）直接改正文，会立刻反映到首页 / 日历 / 聊天待办条。
+
+### 12.1 待办行
+
+```md
+- [ ] 补交叉实验 @due(2026-11-20) @prio(high) <!-- todo:t1 state=running sessions=se_cc1 active=se_cc1 task=tk_2 by=agent launch={"agentId":"ag_cc","cwd":"~/code/experiments","writes":true} -->
+```
+
+- 可见部分是普通 GFM：`- [ ]` / `- [x]` 决定 `done`；`@due(YYYY-MM-DD)` `@prio(high|medium|low)` `@project(名)`（在项目文档里默认就是该项目，不写）；行尾可有 `<!-- agent:名字@35m -->` 来源标记（保持在最末，校验器要求）。
+- 行尾机器注释 `<!-- todo:ID key=value … -->` 存稳定 id 与机器字段，**本文 §2.2 的绑定状态靠它在“文档 → 索引 → 文档”之间无损往返**：
+
+| key | 对应字段 | 备注 |
+|---|---|---|
+| `state` | `state` | 缺省 = 由勾选推导（已勾 → `done`，未勾 → `open`）；已勾选时忽略 |
+| `by` | `by` | 缺省 `human`；有 `agent:` 来源标记也视为 `agent` |
+| `sessions` `active` `task` | `sessionIds`（逗号分隔）`activeSessionId` `taskId` | §3、§5 的绑定 |
+| `launch` | `launch` | JSON：`agentId deviceId cwd writes approval budget auto …` |
+| `notes` `accept` `links` `src` | `notes` `acceptance` `links` `source` | 值含空格 / 引号时写成 JSON；`>` 转义为 `\u003e`，永远不会提前闭合注释 |
+| `sensitive` `blocked` `result` `parent` `recur` | 同名字段 | |
+
+- 值是**裸词**（无空白）或 **JSON 字面量**（`"…"` / `[…]` / `{…}`）。不认识的 key 原样保留。
+- 没有注释的行（人手写的 `- [ ] 买牛奶`）同样是待办：id = `md_` + hash(文档路径 + 文本)；第一次被 patch 且需要落机器字段（或改了文字）时才把 id 固化进注释，所以勾选一条手写行不会多出任何注释。
+- 同一文档里 id 重复，后出现的不进索引（校验 `E_TODO_ID_DUP`）。围栏代码块与 frontmatter 里的行不算待办。
+- 新待办的去向：有 `project` 且存在同名项目文档 → 该项目文档；否则 `inbox/tasks`（不存在则创建）。追加位置：「待办 / Open tasks / Tasks」章节里最后一条任务之后，没有该章节则文末。
+
+### 12.2 日程行
+
+```md
+- 2026-11-20 09:30-10:30 组会 @loc(会议室) @with(张三,李四) @project(论文项目A) <!-- event:e1 status=confirmed by=agent -->
+- 2026-11-20 all-day 讨论期截止 <!-- event:e6 status=confirmed by=human -->
+- 2026-11-20..2026-11-22 all-day 会议周 <!-- event:e9 status=pending by=agent -->
+- 2026-11-21 23:00-2026-11-22 01:00 夜班
+```
+
+- 每月一篇 `calendar/YYYY-MM`（frontmatter `type: calendar`），行按开始时间排序；也可内嵌在任意文档里——**非日历文档里只有带 `<!-- event:… -->` 的行才算日程**。
+- `status`：`pending | confirmed | cancelled`（缺省 `confirmed`）；`by`：`human | agent | sync`；其他机器 key：`synced` `local` `conflict`。时间为本地时间、分钟精度。
+- 全部动作都是 patch：确认 = `status=confirmed`；改期 = 改时间段（跨月则从旧月文档删行、在新月文档追加）；新建 = 追加到当月文档（不存在则创建并挂到「日历」目录下）。
+
+### 12.3 代码与校验
+
+| 位置 | 说明 |
+|---|---|
+| `lib/mdCore.ts` | 注释 / 标签 / 行操作的共用纯函数；`MdIssue { code line params expected fix }` |
+| `lib/mdTodos.ts` | `parseTodos(docPath, md)` `serializeTodo` `applyTodoPatch(md, id, patch)` `appendTodo` `removeTodo` `validateTodos` |
+| `lib/mdEvents.ts` | `parseEvents` `serializeEvent` `applyEventPatch` `appendEvent` `removeEvent` `validateEvents` `eventDocPath` |
+| `lib/mdIndex.ts` | `buildIndex(docs, bodyOf)`：所有文档 → `{ todos, events }` |
+| `data/seedMd.ts` | 演示数据（`data/mock.ts`）转成 Markdown 行写进演示文档，id 不变，所以 §10 的绑定用例照常可跑 |
+| `pages/docs/validate.ts` | 编辑保存时附加调用：`E_TODO_META` `E_TODO_PRIO` `E_TODO_STATE` `E_TODO_ID_DUP`、`E_EVENT_FORMAT` `E_EVENT_TIME` `E_EVENT_STATUS` `E_EVENT_META` `E_EVENT_ID_DUP`（`type: calendar` 的文档里，日期开头却不合语法的行也报错） |
+| `scripts/md-roundtrip.mjs` | `node scripts/md-roundtrip.mjs`：解析 / patch / 追加 / 往返 / 校验自检（含真实演示文档） |
+
+patch 的无损约定：只改目标那一行；其余字节原样返回；行内未知文字、未知机器 key、`agent:` 来源标记、缩进与项目符号样式、CRLF 都保留；patch 不改变任何东西时返回原字符串。

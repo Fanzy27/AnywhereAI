@@ -23,6 +23,7 @@ import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx } from '../.
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, type UserAttachment } from '../../lib/agentEvents'
+import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { Composer } from '../../features/chat/Composer'
@@ -85,6 +86,12 @@ export default function Page({ param, go }: PageProps) {
     baseEvents: (sid) => { const s = allSessions.find((x) => x.id === sid); return s ? chatToEvents(base(s)) : [] },
   })
   hasRunRef.current = runs.hasRun
+  // text queued by other pages (Settings → Home → Ask the agent): becomes the composer draft of that session
+  const { setDraft } = runs
+  useEffect(() => {
+    const apply = () => { for (const [sid, text] of takePrefills()) setDraft(sid, { text, attachments: [] }) }
+    apply(); return onPrefill(apply)
+  }, [setDraft])
 
   // Effective session state: a live local run overrides the seeded demo state.
   const runState = useMemo(() => {

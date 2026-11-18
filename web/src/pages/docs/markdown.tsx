@@ -11,6 +11,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Check_, cx } from '../../ui'
 import { MARK_RE, parseFrontmatter } from './validate'
+import { fenceClose, fenceOpen } from '../../lib/mdCore'
 
 export interface MdCtx {
   resolve: (target: string) => { path: string; title: string } | null
@@ -21,7 +22,10 @@ export interface MdCtx {
 
 interface Mark { name: string; min: number }
 const UNIT: Record<string, number> = { m: 1, h: 60, d: 1440 }
+// machine comments of Markdown-native todos / events (lib/mdTodos.ts, lib/mdEvents.ts) are data, not prose: never rendered
+const MACHINE_RE = /\s*<!--\s*(?:todo|event):[\s\S]*?-->/g
 const takeMark = (line: string): { text: string; mark?: Mark } => {
+  line = line.replace(MACHINE_RE, '')
   const m = line.match(MARK_RE)
   return m ? { text: line.replace(MARK_RE, ''), mark: { name: m[1], min: +m[2] * UNIT[m[3]] } } : { text: line }
 }
@@ -52,13 +56,13 @@ export function parseBlocks(body: string): Block[] {
     const line = lines[i]
     if (!line.trim()) { i++; continue }
 
-    const fence = line.match(/^\s*```\s*([\w-]*)\s*$/)
-    if (fence) {
-      const from = i; const buf: string[] = []; i++
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) buf.push(lines[i++])
+    const fo = fenceOpen(line)
+    if (fo) {
+      const buf: string[] = []; i++
+      while (i < lines.length && !fenceClose(lines[i], fo.len)) buf.push(lines[i++])
       i++
-      out.push(fence[1] === 'query' ? { k: 'query', text: buf.join('\n') } : { k: 'code', lang: fence[1], text: buf.join('\n') })
-      void from; continue
+      out.push(fo.info === 'query' ? { k: 'query', text: buf.join('\n') } : { k: 'code', lang: fo.info, text: buf.join('\n') })
+      continue
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
     if (h) { const { text, mark } = takeMark(h[2]); out.push({ k: 'h', level: h[1].length, text, mark, from: i, to: i }); i++; continue }
@@ -105,7 +109,7 @@ export function parseBlocks(body: string): Block[] {
 }
 
 /* ============================== inline ============================== */
-const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@due\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
+const INLINE_RE = /(`[^`\n]+`)|(\*\*(?:(?!\*\*).)+\*\*)|(\[\[[^\]\n]+\]\])|(\[[^\]\n]+\]\([^)\n]+\))|(@(?:due|prio|project|loc|with|remind)\([^)\n]*\))|(\*[^*\s][^*\n]*\*)/g
 
 export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
   const t = useT()
@@ -125,7 +129,7 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
     } else if (m[4]) {
       const mm = s.match(/^\[([^\]]+)\]\(([^)]+)\)$/)!
       parts.push(/^https?:/.test(mm[2]) ? <a key={key} href={mm[2]} target="_blank" rel="noreferrer">{mm[1]}</a> : <Fragment key={key}>{mm[1]}</Fragment>)
-    } else if (m[5]) parts.push(<span key={key} className="docs-due">{s.slice(5, -1)}</span>)
+    } else if (m[5]) parts.push(<span key={key} className="docs-due">{s.slice(s.indexOf('(') + 1, -1)}</span>)
     else parts.push(<em key={key}>{s.slice(1, -1)}</em>)
     last = idx + s.length
   }

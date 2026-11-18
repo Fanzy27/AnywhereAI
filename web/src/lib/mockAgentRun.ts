@@ -5,6 +5,9 @@
  */
 import type { AgentEvent, ApprovalDecision } from './agentEvents'
 import type { Lang } from '../data/types'
+import { matchSkill } from './skills'
+import { attachGuides } from './guides'
+import { BODIES } from '../pages/docs/data'
 
 export interface MockRunOptions {
   lang: Lang
@@ -59,6 +62,29 @@ export function startMockRun(o: MockRunOptions): MockRun {
       ? L('用户要先看方案：只读代码、不改文件，列出步骤即可。', 'The user wants a plan first: read only, no edits, just list the steps.')
       : L('先读相关文件，确认改动范围，再动手。涉及运行命令时需要先请求批准。', 'Read the relevant files, confirm the scope, then make the change. Running commands needs approval first.'))
     yield 300
+
+    // `/<skill> …`: the agent reads the guide chain first (doc_read attaches it), then plans. The mock never writes documents.
+    const inv = matchSkill(o.prompt)
+    if (inv) {
+      const target = 'system/home'
+      const chain = attachGuides(target, (p) => BODIES[o.lang][p])
+      for (const g of chain.guides) {
+        const id = `g_${g.path}_${uid}`
+        emit({ t: 'tool.start', callId: id, name: 'doc_read', kind: 'read', title: g.path, input: { path: g.path } })
+        yield 350
+        emit({ t: 'tool.update', callId: id, status: 'done', output: g.body.split('\n').slice(0, 6).join('\n') + '\n…' })
+      }
+      const rid = `g_doc_${uid}`
+      emit({ t: 'tool.start', callId: rid, name: 'doc_read', kind: 'read', title: target, input: { path: target }, locations: [{ path: target, line: 1 }] })
+      yield 350
+      emit({ t: 'tool.update', callId: rid, status: 'done', output: L('已读取，并附带规则链：', 'Read, with its guide chain attached: ') + chain.guides.map((g) => g.path).join(' → ') })
+      emit({ t: 'plan', entries: inv.skill.steps[o.lang].map((text, k) => ({ text, status: k === 0 ? 'done' as const : k === 1 ? 'running' as const : 'pending' as const })) })
+      yield* streamText(`a_${uid}`, L(
+        `已按 /${inv.skill.id} 读完规则链（${chain.guides.map((g) => g.path).join(' → ')}）。${inv.rest ? `你的要求：「${inv.rest}」。` : ''}下一步我会先告诉你要改哪些卡片、等你确认，再写入 ${target} 并校验。演示环境里我没有真的改文档。`,
+        `I read the guide chain for /${inv.skill.id} (${chain.guides.map((g) => g.path).join(' → ')}). ${inv.rest ? `Your request: “${inv.rest}”. ` : ''}Next I will tell you which cards I would change, wait for your OK, then write ${target} and validate it. In this demo I did not change any document.`))
+      emit({ t: 'turn.end', turn: o.turn, reason: 'done' })
+      return
+    }
 
     if (o.kind === 'plain') {
       yield* streamText(`a_${uid}`, o.plainReply)

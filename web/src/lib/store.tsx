@@ -1,8 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
-import type { Lang, ThemePref, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoState } from '../data/types'
+import type { Lang, ThemePref, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
 import { I18nProvider, translate } from './i18n'
+import { BODIES } from '../pages/docs/data'
+import { appendTodo, applyTodoPatch, removeTodo } from './mdTodos'
+import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendarDoc, removeEvent } from './mdEvents'
+import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { setStatusBarDark } from './native'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
@@ -12,6 +16,25 @@ const readDocumentMeta = (): Record<string, DocumentMeta> => {
   try { return JSON.parse(localStorage.getItem('aa.documentMeta') || '{}') } catch { return {} }
 }
 const applyDocumentMeta = (nodes: DocNode[], metadata: Record<string, DocumentMeta>): DocNode[] => nodes.map((node) => ({ ...node, ...metadata[node.path], ...(node.children ? { children: applyDocumentMeta(node.children, metadata) } : {}) }))
+
+const flatDocs = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flatDocs(n.children) : [])])
+const CAL_RE = /^calendar\/\d{4}-\d{2}$/
+/** Calendar docs created at runtime (one per month) need a tree node, or the Docs page cannot list them. */
+function withCalendarNodes(docs: DocNode[], paths: string[], lang: Lang): DocNode[] {
+  const have = new Set(flatDocs(docs).map((n) => n.path))
+  const missing = paths.filter((p) => CAL_RE.test(p) && !have.has(p)).sort()
+  if (!missing.length) return docs
+  const node = (path: string): DocNode => ({ id: 'd_cal_' + path.slice(9).replace('-', '_'), title: lang === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, path, type: 'calendar', zone: 'open', updatedAt: localIso(NOW), by: 'human' })
+  const folder = docs.find((n) => n.path === 'calendar')
+  if (!folder) return [...docs, { id: 'd_calendar', title: lang === 'zh' ? '日历' : 'Calendar', path: 'calendar', type: 'folder', zone: 'open', children: missing.map(node) }]
+  return docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...missing.map(node)].sort((a, b) => a.path.localeCompare(b.path)) } : n)
+}
+/** An edit to one document: `update` rewrites its Markdown; `inverse` is how to take it back when the doc has been edited since (otherwise undo restores the prior text). */
+interface DocEdit { path: string; update: (md: string) => string; inverse?: (md: string) => string; create?: () => string }
+const INBOX_TASKS = 'inbox/tasks'
+const without = <T extends object>(o: T, ...keys: string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k))) as T
+/** Patch that turns `a` into `b` (fields missing in `b` are cleared). */
+const fullPatch = <T extends object>(a: T, b: T): Partial<T> => { const out: Record<string, unknown> = {}; for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (k !== 'doc' && k !== 'id') out[k] = (b as Record<string, unknown>)[k]; return out as Partial<T> }
 
 interface Store extends Mock {
   lang: Lang; setLang: (l: Lang) => void
@@ -25,6 +48,8 @@ interface Store extends Mock {
   handledIds: string[]
   // other mutations
   toggleTodo: (id: string) => void
+  /** Add a task line to the project's doc (when `project` names an existing project doc) or to `inbox/tasks`. Returns the new todo's id. */
+  addTodo: (todo: Omit<TodoItem, 'id' | 'done' | 'by' | 'doc'> & { id?: string; by?: TodoItem['by'] }) => string
   // todo ⇄ session binding (docs/todo-sessions.md). Prefer the `useTodoLaunch()` hook in lib/todoSessions.ts over calling these directly.
   launchTodo: (todoId: string, opts?: LaunchOptions) => LaunchResult
   bindSession: (todoId: string, sessionId: string) => boolean
@@ -81,19 +106,57 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(initialLang)
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
   const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
-  const [data, setData] = useState<Mock>(() => { const mock = buildMock(initialLang()); return { ...mock, docs: applyDocumentMeta(mock.docs, readDocumentMeta()) } })
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
     try { return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
   })
+  const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
+  // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang].
+  // `todos` / `events` below are a derived index of those bodies; every mutation is a patch of a doc.
+  const overridesRef = useRef(documentBodies)
+  const langRef = useRef(lang); langRef.current = lang
+  const dataRef = useRef(data); dataRef.current = data
+  const bodyOf = useCallback((path: string): string | undefined => overridesRef.current[path] ?? BODIES[langRef.current][path], [])
+  const docInfos = useCallback((): DocInfo[] => docOrder(dataRef.current.docs, [...Object.keys(BODIES[langRef.current]), ...Object.keys(overridesRef.current)]), [])
+  const liveIndex = useCallback(() => buildIndex(docInfos(), bodyOf), [docInfos, bodyOf])
+  const { todos, events } = useMemo(() => buildIndex(docOrder(data.docs, [...Object.keys(BODIES[lang]), ...Object.keys(documentBodies)]), (p) => documentBodies[p] ?? BODIES[lang][p]), [data.docs, documentBodies, lang])
   useEffect(() => { try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies])
   useEffect(() => { try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta])
   const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
-    setDocumentBodies((current) => { const next = { ...current }; if (body === undefined) delete next[path]; else next[path] = body; return next })
+    const next = { ...overridesRef.current }; if (body === undefined) delete next[path]; else next[path] = body
+    overridesRef.current = next; setDocumentBodies(next)
     const change = { [path]: metadata ?? { updatedAt: localIso(NOW), by: 'human' as const } }
     setDocumentMeta((current) => ({ ...current, ...change }))
-    setData((current) => ({ ...current, docs: applyDocumentMeta(current.docs, change) }))
+    setData((current) => ({ ...current, docs: applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
-  const putEvent = useCallback((event: CalEvent) => setData((current) => ({ ...current, events: current.events.some((item) => item.id === event.id) ? current.events.map((item) => item.id === event.id ? event : item) : [...current.events, event] })), [])
+  /** One user gesture = one change per document, via putDocumentBody. Returns the undo (restores the prior text), or null when nothing changed. */
+  const editDocs = useCallback((edits: DocEdit[]): (() => void) | null => {
+    const rec: { path: string; before: string | undefined; after: string; meta?: DocumentMeta; inverses: ((md: string) => string)[] }[] = []
+    for (const path of new Set(edits.map((e) => e.path))) {
+      const mine = edits.filter((e) => e.path === path)
+      const cur = bodyOf(path), before = overridesRef.current[path]
+      const after = mine.reduce((md, e) => e.update(md), cur ?? mine.find((e) => e.create)?.create?.() ?? '')
+      if (after === cur) continue
+      const node = flatDocs(dataRef.current.docs).find((n) => n.path === path)
+      rec.push({ path, before, after, meta: node ? { updatedAt: node.updatedAt, by: node.by } : undefined, inverses: mine.map((e) => e.inverse).filter((f): f is (md: string) => string => !!f).reverse() })
+      putDocumentBody(path, after, { updatedAt: localIso(NOW), by: 'human' })
+    }
+    if (!rec.length) return null
+    return () => { for (const r of rec) { const now = bodyOf(r.path); if (now === r.after) putDocumentBody(r.path, r.before, r.meta); else if (r.inverses.length && now !== undefined) putDocumentBody(r.path, r.inverses.reduce((md, f) => f(md), now)) } }
+  }, [bodyOf, putDocumentBody])
+  const todoEdit = useCallback((todo: TodoItem, patch: Partial<TodoItem>): DocEdit => {
+    const path = todo.doc?.path ?? INBOX_TASKS, defaultProject = defaultProjectOf(docInfos().find((d) => d.path === path))
+    return { path, update: (md) => applyTodoPatch(md, todo.id, patch, { docPath: path, defaultProject }) }
+  }, [docInfos])
+  /** Edits that make `next` true in the calendar docs (create / patch in place / move to another month's doc). */
+  const eventEdits = useCallback((prev: CalEvent | undefined, next: CalEvent): DocEdit[] => {
+    const ev = without(next, 'doc') as CalEvent
+    const add = (path: string): DocEdit => ({ path, create: () => newCalendarDoc(path.slice(9), langRef.current === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, localIso(NOW).slice(0, 10)), update: (md) => appendEvent(md, ev, { docPath: path }), inverse: (md) => removeEvent(md, ev.id, { docPath: path }) })
+    if (!prev) return [add(eventDocPath(ev))]
+    const from = prev.doc?.path ?? eventDocPath(prev), to = isCalendarPath(from) ? eventDocPath(ev) : from
+    if (from === to) return [{ path: from, update: (md) => applyEventPatch(md, prev.id, fullPatch(prev, ev), { docPath: from }), inverse: (md) => applyEventPatch(md, prev.id, fullPatch(ev, without(prev, 'doc') as CalEvent), { docPath: from }) }]
+    return [{ path: from, update: (md) => removeEvent(md, prev.id, { docPath: from }), inverse: (md) => appendEvent(md, without(prev, 'doc') as CalEvent, { docPath: from }) }, add(to)]
+  }, [])
+  const putEvent = useCallback((event: CalEvent) => { editDocs(eventEdits(liveIndex().events.find((e) => e.id === event.id), event)) }, [editDocs, eventEdits, liveIndex])
   const putTask = useCallback((task: Task) => setData((current) => ({ ...current, tasks: current.tasks.some((item) => item.id === task.id) ? current.tasks.map((item) => item.id === task.id ? task : item) : [...current.tasks, task] })), [])
   const removeTask = useCallback((id: string) => setData((current) => ({ ...current, tasks: current.tasks.filter((task) => task.id !== id) })), [])
   const [handledIds, setHandled] = useState<string[]>([])
@@ -112,7 +175,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     localStorage.setItem('aa.lang', l); setLangState(l)
     setData((prev) => {
       const fresh = buildMock(l)
-      return { ...fresh, docs: applyDocumentMeta(fresh.docs, documentMeta), inbox: fresh.inbox.filter((i) => prev.inbox.some((p) => p.id === i.id)), todos: [...fresh.todos.map((t) => { const p = prev.todos.find((x) => x.id === t.id); return p ? { ...t, done: p.done, state: p.state, launch: p.launch, sessionIds: p.sessionIds, activeSessionId: p.activeSessionId, taskId: p.taskId, blockedReason: p.blockedReason, resultSummary: p.resultSummary } : t }), ...prev.todos.filter((p) => p.sessionIds?.length && !fresh.todos.some((t) => t.id === p.id))], sessions: [...fresh.sessions.map((x) => { const p = prev.sessions.find((y) => y.id === x.id); return p ? { ...x, state: p.state, writes: p.writes, todoIds: p.todoIds } : x }), ...prev.sessions.filter((p) => p.id.startsWith('se_td_'))], chat: [...fresh.chat, ...prev.chat.filter((m) => m.todoId || m.id.startsWith('td_'))], tasks: [...fresh.tasks, ...prev.tasks.filter((k) => k.id.startsWith('tk_td_'))] }
+      return { ...fresh, docs: applyDocumentMeta(withCalendarNodes(fresh.docs, Object.keys(overridesRef.current), l), documentMeta), inbox: fresh.inbox.filter((i) => prev.inbox.some((p) => p.id === i.id)), sessions: [...fresh.sessions.map((x) => { const p = prev.sessions.find((y) => y.id === x.id); return p ? { ...x, state: p.state, writes: p.writes, todoIds: p.todoIds } : x }), ...prev.sessions.filter((p) => p.id.startsWith('se_td_'))], chat: [...fresh.chat, ...prev.chat.filter((m) => m.todoId || m.id.startsWith('td_'))], tasks: [...fresh.tasks, ...prev.tasks.filter((k) => k.id.startsWith('tk_td_'))] }
     })
   }, [documentMeta])
   const setTheme = useCallback((t: ThemePref) => { localStorage.setItem('aa.theme', t); setThemeState(t) }, [])
@@ -149,10 +212,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const approve = useCallback((id: string, opts?: ApproveOptions) => {
     const item = data.inbox.find((i) => i.id === id)
     if (!item) return
+    const events = liveIndex().events
     const affectedIds = new Set([...(item.attachedEvents ?? []), ...(opts?.events ?? []).map((event) => event.id)])
-    const before = data.events.filter((event) => affectedIds.has(event.id))
     const after = new Map((opts?.events ?? []).map((event) => [event.id, event]))
-    setData((d) => ({ ...d, events: d.events.map((event) => after.get(event.id) ?? (affectedIds.has(event.id) ? { ...event, status: 'confirmed' as const } : event)) }))
+    // events are Markdown lines: approving = patching those lines (one change per calendar doc)
+    const edits = [...affectedIds].flatMap((eid) => { const prev = events.find((event) => event.id === eid); const next = after.get(eid) ?? (prev && { ...prev, status: 'confirmed' as const }); return next ? eventEdits(prev, next) : [] })
+    const undoDocs = editDocs(edits)
     const restore = removeInbox(id)
     const receipt = { id: 'approval_' + id, kind: 'approval' as const, text: opts?.title?.trim() || item.title, docTitle: tr('capture.inboxDoc'), docPath: 'inbox/tasks', at: localIso(NOW), by: data.agents.find((agent) => agent.id === (opts?.agentId ?? item.agentId))?.name ?? tr('common.agent') }
     setData((d) => ({ ...d, settled: [receipt, ...d.settled.filter((entry) => entry.id !== receipt.id)] }))
@@ -160,11 +225,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!settledUndos.current.has(receipt.id)) return
       settledUndos.current.delete(receipt.id)
       restore()
-      setData((d) => ({ ...d, events: d.events.map((event) => before.find((previous) => previous.id === event.id) ?? event), settled: d.settled.filter((entry) => entry.id !== receipt.id) }))
+      undoDocs?.()
+      setData((d) => ({ ...d, settled: d.settled.filter((entry) => entry.id !== receipt.id) }))
     }
     settledUndos.current.set(receipt.id, undo)
     toast(tr(opts?.edited ? 'toast.approvedEdited' : 'toast.approved'), { tone: 'ok', undo })
-  }, [data.inbox, data.events, data.agents, removeInbox, toast, tr])
+  }, [data.inbox, data.agents, removeInbox, toast, tr, liveIndex, editDocs, eventEdits])
   const reject = useCallback((id: string) => { const restore = removeInbox(id); toast(tr('toast.rejected'), { undo: restore }) }, [removeInbox, toast, tr])
   const snooze = useCallback((id: string) => {
     const item = data.inbox.find((i) => i.id === id); if (item) snoozed.current.push(item)
@@ -172,7 +238,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [data.inbox, removeInbox, toast, tr])
   const answer = useCallback((id: string, option: string) => { const restore = removeInbox(id); toast(tr('toast.answered', { option }), { tone: 'ok', undo: restore }) }, [removeInbox, toast, tr])
 
-  const toggleTodo = useCallback((id: string) => setData((d) => ({ ...d, todos: d.todos.map((t) => (t.id === id ? { ...t, done: !t.done, state: !t.done ? 'done' as const : t.sessionIds?.length ? 'ready' as const : 'open' as const } : t)) })), [])
+  const toggleTodo = useCallback((id: string) => {
+    const todo = liveIndex().todos.find((t) => t.id === id); if (!todo) return
+    const done = !todo.done
+    editDocs([todoEdit(todo, { done, state: done ? 'done' : todo.sessionIds?.length ? 'ready' : 'open' })])
+  }, [liveIndex, editDocs, todoEdit])
   const undoSettled = useCallback((id: string) => { settledUndos.current.get(id)?.(); setData((d) => ({ ...d, settled: d.settled.map((s) => (s.id === id ? { ...s, undone: true } : s)) })); toast(tr('toast.undone')) }, [toast, tr])
   const stopAgent = useCallback((id: string) => { setData((d) => ({ ...d, agents: d.agents.map((a) => (a.id === id && a.state !== 'offline' ? { ...a, state: 'idle', doing: undefined } : a)), sessions: d.sessions.map((s) => s.agentId === id && s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => task.agentId === id && ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) })); toast(tr('toast.stopped')) }, [toast, tr])
   const stopSession = useCallback((id: string) => {
@@ -185,39 +255,60 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     toast(tr('toast.stopped'))
   }, [toast, tr])
   const stopAll = useCallback(() => { setData((d) => ({ ...d, agents: d.agents.map((a) => (a.state === 'offline' ? a : { ...a, state: 'idle', doing: undefined })), sessions: d.sessions.map((s) => s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) })); toast(tr('toast.stoppedAll')) }, [toast, tr])
+  /** New todo → a task line. Destination: the project's doc when `project` names an existing project doc, else `inbox/tasks` (created if absent). Returns the undo. */
+  const createTodo = useCallback((todo: TodoItem): (() => void) | null => {
+    const proj = todo.project ? docInfos().find((d) => d.type === 'project' && d.title === todo.project && bodyOf(d.path) !== undefined) : undefined
+    const path = proj?.path ?? INBOX_TASKS
+    const defaultProject = defaultProjectOf(proj)
+    return editDocs([{ path, create: () => `---\ntype: tasks\ncreated: ${localIso(NOW).slice(0, 10)}\n---\n# ${tr('capture.inboxDoc')}\n\n## ${langRef.current === 'zh' ? '待办' : 'Tasks'}\n`, update: (md) => appendTodo(md, todo, { defaultProject }), inverse: (md) => removeTodo(md, todo.id, { docPath: path, defaultProject }) }])
+  }, [docInfos, bodyOf, editDocs, tr])
+  const addTodo = useCallback((todo: Omit<TodoItem, 'id' | 'done' | 'by' | 'doc'> & { id?: string; by?: TodoItem['by'] }) => {
+    const id = todo.id ?? `td_${Date.now().toString(36)}`
+    createTodo({ ...todo, id, done: false, by: todo.by ?? 'human' })
+    return id
+  }, [createTodo])
   const addCapture = useCallback((text: string) => {
-    const s = { id: `s_${Date.now()}`, kind: 'capture' as const, text, docTitle: tr('capture.inboxDoc'), docPath: 'inbox/tasks', at: localIso(NOW), by: tr('common.you') }
-    setData((d) => ({ ...d, settled: [s, ...d.settled], todos: [{ id: s.id, text, done: false, by: 'human', due: localIso(NOW).slice(0, 10) }, ...d.todos] }))
+    const s = { id: `s_${Date.now()}`, kind: 'capture' as const, text, docTitle: tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(NOW), by: tr('common.you') }
+    const undoDoc = createTodo({ id: s.id, text, done: false, by: 'human', due: localIso(NOW).slice(0, 10) })
+    setData((d) => ({ ...d, settled: [s, ...d.settled] }))
     const undo = () => {
       if (!settledUndos.current.has(s.id)) return
       settledUndos.current.delete(s.id)
-      setData((d) => ({ ...d, todos: d.todos.filter((todo) => todo.id !== s.id), settled: d.settled.filter((entry) => entry.id !== s.id) }))
+      undoDoc?.()
+      setData((d) => ({ ...d, settled: d.settled.filter((entry) => entry.id !== s.id) }))
     }
     settledUndos.current.set(s.id, undo)
     toast(tr('toast.captured'), { tone: 'ok', undo })
-  }, [toast, tr])
+  }, [toast, tr, createTodo])
 
   // ---- todo ⇄ session binding (mock backend: simulates queued → running → review) ----
   const launching = useRef(new Set<string>())
   const settleSession = useCallback((d: Mock, sessionId: string, state: SessionState): Mock => {
     const s = d.sessions.find((x) => x.id === sessionId); if (!s) return d
     const sessions = d.sessions.map((x) => x.id === sessionId ? { ...x, state, lastAt: localIso(NOW), queued: state === 'queued' ? x.queued : 0, ...(state === 'archived' ? { writes: false } : {}) } : x)
-    const todos = d.todos.map((t) => {
-      if (t.activeSessionId !== sessionId) return t
-      if (state === 'archived') return { ...t, activeSessionId: undefined, state: TODO_ACTIVE.includes(todoStateOf(t)) ? 'ready' as const : t.state }
-      return { ...t, state: deriveTodoState(state, todoStateOf(t)) }
-    })
     const agents = d.agents.map((a) => a.id !== s.agentId || a.state === 'offline' ? a : sessions.some((x) => x.agentId === a.id && x.state === 'waiting_user') ? { ...a, state: 'waiting_user' as const } : sessions.some((x) => x.agentId === a.id && x.state === 'running') ? { ...a, state: 'working' as const } : { ...a, state: 'idle' as const, doing: undefined })
     const tasks = d.tasks.map((k) => k.id === s.taskId && k.id.startsWith('tk_td_') ? { ...k, state: state === 'running' ? 'running' as const : state === 'waiting_user' ? 'waiting_user' as const : state === 'idle' ? 'review' as const : k.state } : k)
-    return { ...d, sessions, todos, agents, tasks }
+    return { ...d, sessions, agents, tasks }
   }, [])
-  const syncTodoFromSession = useCallback((sessionId: string, state?: SessionState) => setData((d) => settleSession(d, sessionId, state ?? d.sessions.find((x) => x.id === sessionId)?.state ?? 'idle')), [settleSession])
+  /** The todo half of a session state change: the todos it drives are task lines, so this patches their docs (docs/todo-sessions.md §3.2). */
+  const settleTodos = useCallback((sessionId: string, state: SessionState, extra: Partial<TodoItem> = {}) => {
+    const edits = liveIndex().todos.filter((t) => t.activeSessionId === sessionId).map((t) => todoEdit(t, state === 'archived'
+      ? { ...extra, activeSessionId: undefined, ...(TODO_ACTIVE.includes(todoStateOf(t)) ? { state: 'ready' as const } : {}) }
+      : { ...extra, state: deriveTodoState(state, todoStateOf(t)) }))
+    editDocs(edits)
+  }, [liveIndex, todoEdit, editDocs])
+  const syncTodoFromSession = useCallback((sessionId: string, state?: SessionState) => {
+    const st = state ?? dataRef.current.sessions.find((x) => x.id === sessionId)?.state ?? 'idle'
+    if (!dataRef.current.sessions.some((x) => x.id === sessionId)) return
+    setData((d) => settleSession(d, sessionId, st)); settleTodos(sessionId, st)
+  }, [settleSession, settleTodos])
 
   const launchTodo = useCallback((todoId: string, o: LaunchOptions = {}): LaunchResult => {
-    const todo = data.todos.find((x) => x.id === todoId)
+    const todos = liveIndex().todos
+    const todo = todos.find((x) => x.id === todoId)
     if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
     if (launching.current.has(todoId)) return { ok: false, code: 'E_ALREADY_LAUNCHED', sessionId: todo.activeSessionId }
-    const pv = resolveLaunchPreview(data, todo, o)
+    const pv = resolveLaunchPreview({ agents: data.agents, devices: data.devices, sessions: data.sessions, todos }, todo, o)
     if (pv.blocker) return { ok: false, code: pv.blocker, sessionId: pv.blocker === 'E_WRITE_LEASE_TAKEN' ? pv.lease?.id : pv.activeSession?.id }
     const agent = pv.agent!
     const target = pv.mode === 'attach' ? data.sessions.find((x) => x.id === o.sessionId) : pv.mode === 'resume' ? data.sessions.find((x) => x.id === (o.sessionId ?? pv.boundSession?.id)) : undefined
@@ -238,72 +329,74 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setData((d) => ({
       ...d, tasks: [...d.tasks, task],
       sessions: target ? d.sessions.map((x) => x.id === sessionId ? session : x) : [session, ...d.sessions],
-      todos: d.todos.map((x) => x.id === todoId ? { ...x, done: false, state: 'launching' as const, activeSessionId: sessionId, taskId, blockedReason: undefined, sessionIds: Array.from(new Set([...(x.sessionIds ?? []), sessionId])), launch: { ...x.launch, agentId: agent.id, deviceId: agent.deviceId ?? undefined, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval, budget: pv.budget } } : x),
       chat: o.sendContext === false && mode === 'attach' ? d.chat : [...d.chat, { id: `td_${stamp}`, sessionId, role: 'user', from: o.startedBy ?? 'you', text, at: now, todoId }],
     }))
+    // the todo's launch / binding state lives in its task line's machine comment (one doc patch)
+    editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, taskId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: agent.deviceId ?? undefined, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval, budget: pv.budget } })])
     window.setTimeout(() => launching.current.delete(todoId), 600)
     if (!queued) {
-      window.setTimeout(() => setData((d) => {
-        const cur = d.sessions.find((x) => x.id === sessionId)
-        if (cur?.state !== 'queued') return d
-        const next = settleSession(d, sessionId, 'running')
-        return { ...next, sessions: next.sessions.map((x) => x.id === sessionId && !x.engineRef && agent.kind === 'cli' ? { ...x, engineRef: stamp.slice(-6) } : x), agents: next.agents.map((a) => a.id === agent.id ? { ...a, doing: todo.text } : a) }
-      }), 700)
-      window.setTimeout(() => setData((d) => {
-        if (d.sessions.find((x) => x.id === sessionId)?.state !== 'running') return d
+      window.setTimeout(() => {
+        if (dataRef.current.sessions.find((x) => x.id === sessionId)?.state !== 'queued') return
+        setData((d) => {
+          const next = settleSession(d, sessionId, 'running')
+          return { ...next, sessions: next.sessions.map((x) => x.id === sessionId && !x.engineRef && agent.kind === 'cli' ? { ...x, engineRef: stamp.slice(-6) } : x), agents: next.agents.map((a) => a.id === agent.id ? { ...a, doing: todo.text } : a) }
+        })
+        settleTodos(sessionId, 'running')
+      }, 700)
+      window.setTimeout(() => {
+        if (dataRef.current.sessions.find((x) => x.id === sessionId)?.state !== 'running') return
         const summary = tr('todoLaunch.sim.result', { text: todo.text })
-        const next = settleSession(d, sessionId, 'idle')
-        return { ...next, todos: next.todos.map((x) => x.activeSessionId === sessionId ? { ...x, resultSummary: summary } : x), chat: [...next.chat, { id: `td_r_${stamp}`, sessionId, role: 'agent', agentId: agent.id, text: summary, at: localIso(NOW), result: true, card: { type: 'write', docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: 'inbox/tasks', summary: tr('todoLaunch.sim.write') } }] }
-      }), 4700)
+        setData((d) => {
+          const next = settleSession(d, sessionId, 'idle')
+          return { ...next, chat: [...next.chat, { id: `td_r_${stamp}`, sessionId, role: 'agent', agentId: agent.id, text: summary, at: localIso(NOW), result: true, card: { type: 'write', docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: 'inbox/tasks', summary: tr('todoLaunch.sim.write') } }] }
+        })
+        settleTodos(sessionId, 'idle', { resultSummary: summary })
+      }, 4700)
     }
     toast(tr(queued ? 'todoLaunch.toast.queued' : mode === 'attach' ? 'todoLaunch.toast.attached' : 'todoLaunch.toast.started', { agent: agent.name }), { tone: 'ok' })
     return { ok: true, sessionId, queued, mode }
-  }, [data, tr, toast, settleSession])
+  }, [data, tr, toast, settleSession, settleTodos, liveIndex, editDocs, todoEdit])
 
   const bindSession = useCallback((todoId: string, sessionId: string) => {
-    const s = data.sessions.find((x) => x.id === sessionId), todo = data.todos.find((x) => x.id === todoId)
+    const s = data.sessions.find((x) => x.id === sessionId), todo = liveIndex().todos.find((x) => x.id === todoId)
     if (!s || !todo || s.state === 'archived') return false
-    setData((d) => ({
-      ...d,
-      sessions: d.sessions.map((x) => x.id === sessionId ? { ...x, todoIds: Array.from(new Set([...(x.todoIds ?? []), todoId])) } : x),
-      todos: d.todos.map((x) => x.id === todoId ? { ...x, activeSessionId: sessionId, taskId: s.taskId ?? x.taskId, sessionIds: Array.from(new Set([...(x.sessionIds ?? []), sessionId])), state: s.state === 'idle' ? 'ready' as const : deriveTodoState(s.state, 'ready') } : x),
-    }))
+    setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sessionId ? { ...x, todoIds: Array.from(new Set([...(x.todoIds ?? []), todoId])) } : x) }))
+    editDocs([todoEdit(todo, { activeSessionId: sessionId, taskId: s.taskId ?? todo.taskId, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), state: s.state === 'idle' ? 'ready' : deriveTodoState(s.state, 'ready') })])
     toast(tr('todoLaunch.toast.bound'), { tone: 'ok' })
     return true
-  }, [data.sessions, data.todos, tr, toast])
+  }, [data.sessions, liveIndex, editDocs, todoEdit, tr, toast])
   const unbindSession = useCallback((todoId: string, sessionId?: string) => {
-    setData((d) => {
-      const todo = d.todos.find((x) => x.id === todoId); const sid = sessionId ?? todo?.activeSessionId
-      if (!todo || !sid) return d
-      return {
-        ...d,
-        sessions: d.sessions.map((x) => x.id === sid ? { ...x, todoIds: (x.todoIds ?? []).filter((id) => id !== todoId) } : x),
-        todos: d.todos.map((x) => x.id === todoId ? { ...x, activeSessionId: x.activeSessionId === sid ? undefined : x.activeSessionId, state: x.activeSessionId === sid && TODO_ACTIVE.includes(todoStateOf(x)) ? 'ready' as const : x.state } : x),
-      }
-    })
+    const todo = liveIndex().todos.find((x) => x.id === todoId); const sid = sessionId ?? todo?.activeSessionId
+    if (!todo || !sid) return
+    setData((d) => ({ ...d, sessions: d.sessions.map((x) => x.id === sid ? { ...x, todoIds: (x.todoIds ?? []).filter((id) => id !== todoId) } : x) }))
+    editDocs([todoEdit(todo, { activeSessionId: todo.activeSessionId === sid ? undefined : todo.activeSessionId, state: todo.activeSessionId === sid && TODO_ACTIVE.includes(todoStateOf(todo)) ? 'ready' : todo.state })])
     toast(tr('todoLaunch.toast.unbound'))
-  }, [tr, toast])
+  }, [liveIndex, editDocs, todoEdit, tr, toast])
   const markTodo = useCallback((todoId: string, to: Extract<TodoState, 'done' | 'review' | 'cancelled' | 'blocked'>, reason?: string) => {
-    const todo = data.todos.find((x) => x.id === todoId); if (!todo) return
-    setData((d) => {
-      const base = d.todos.map((x) => x.id === todoId ? { ...x, state: to, done: to === 'done', blockedReason: to === 'blocked' ? reason : undefined } : x)
-      const spawn = to === 'done' && todo.recur ? [{ ...todo, id: `${todoId}_r${Date.now().toString(36)}`, done: false, state: 'open' as const, sessionIds: undefined, activeSessionId: undefined, taskId: undefined, resultSummary: undefined }] : []
-      const receipt = to === 'done' && todo.resultSummary ? [{ id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: 'inbox/tasks', at: localIso(NOW), by: d.agents.find((a) => a.id === d.sessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }] : []
-      return { ...d, todos: [...spawn, ...base], settled: [...receipt, ...d.settled] }
-    })
+    const todo = liveIndex().todos.find((x) => x.id === todoId); if (!todo) return
+    const path = todo.doc?.path ?? INBOX_TASKS, defaultProject = defaultProjectOf(docInfos().find((d) => d.path === path))
+    const patch = todoEdit(todo, { state: to, done: to === 'done', blockedReason: to === 'blocked' ? reason : undefined })
+    // a recurring todo spawns its next occurrence in the same doc, in the same change
+    const spawn: TodoItem | undefined = to === 'done' && todo.recur ? { ...without(todo, 'doc'), id: `${todoId}_r${Date.now().toString(36)}`, done: false, state: 'open', sessionIds: undefined, activeSessionId: undefined, taskId: undefined, resultSummary: undefined } : undefined
+    editDocs([{ ...patch, update: (md) => { const next = patch.update(md); return spawn ? appendTodo(next, spawn, { defaultProject }) : next } }])
+    if (to === 'done' && todo.resultSummary) {
+      const receipt = { id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(NOW), by: data.agents.find((a) => a.id === data.sessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }
+      setData((d) => ({ ...d, settled: [receipt, ...d.settled] }))
+    }
     if (to === 'review') toast(tr('todoLaunch.toast.review'))
-  }, [data.todos, tr, toast])
+  }, [liveIndex, docInfos, editDocs, todoEdit, data.agents, data.sessions, tr, toast])
   const markResult = useCallback((sessionId: string, msg: { id: string; text: string }, on = true) => {
-    setData((d) => ({ ...d, chat: d.chat.map((m) => m.id === msg.id ? { ...m, result: on } : m), todos: d.todos.map((x) => x.activeSessionId === sessionId ? { ...x, resultSummary: on ? msg.text : undefined } : x) }))
-  }, [])
+    setData((d) => ({ ...d, chat: d.chat.map((m) => m.id === msg.id ? { ...m, result: on } : m) }))
+    editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
+  }, [liveIndex, editDocs, todoEdit])
 
   const value: Store = useMemo(() => ({
-    ...data, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
-    toggleTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, quietHours, setQuietHours,
+    ...data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
+    toggleTodo, addTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, putDocumentBody,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [data, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody])
+  }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}</I18nProvider></Ctx.Provider>
 }

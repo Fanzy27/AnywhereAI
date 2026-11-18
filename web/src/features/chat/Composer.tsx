@@ -7,6 +7,7 @@ import { EFFORTS, PERMISSIONS, ENGINES, type Effort, type PermissionMode } from 
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
+import { SKILLS } from '../../lib/skills'
 import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
@@ -15,7 +16,7 @@ let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
 
 export interface SlashCmd { id: 'plan' | 'compact' | 'stop' | 'new'; labelKey: string }
-interface Entry { key: string; labelKey: string; run: () => void }
+interface Entry { key: string; labelKey: string; label?: string; run: () => void }
 type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: (() => void) | null; start(): void; stop(): void }
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
@@ -53,13 +54,15 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       { key: 'stop', labelKey: 'cx.cmd.stop', run: () => onCommand('stop') },
       { key: 'new', labelKey: 'cx.cmd.new', run: () => onCommand('new') },
     ]
+    // skills: `/customize-docs …` — picking one puts the invocation prefix in the draft; the message is sent as `/<id> <your text>`
+    for (const sk of SKILLS) all.push({ key: sk.id, labelKey: '', label: sk.label[lang as 'zh' | 'en'] ?? sk.label.en, run: () => set({ text: `/${sk.id} ` }) })
     if (cli) {
       for (const m of engine.models) all.push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', run: () => onPrefs({ model: m.id }) })
       if (engine.efforts) for (const x of EFFORTS) all.push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', run: () => onPrefs({ effort: x }) })
       for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
     }
     return all.filter((c) => c.key.startsWith(q))
-  }, [text, cli, engine, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [text, cli, engine, prefs.plan, prefs.permission, lang]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: agents and recent sessions; inserts a plain "@name " reference.
   const mention = useMemo(() => {
@@ -115,7 +118,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
       {!text && !attachments.length && suggestions?.length ? <div className="chat-suggest" role="group" aria-label={t('chat.suggest')}>{suggestions.map((c) => <button key={c} onClick={() => { set({ text: c }); ta.current?.focus() }}>{c}</button>)}</div> : null}
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
-      {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{t(c.labelKey)}</span></button></li>)}</ul>}
+      {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{c.label ?? t(c.labelKey)}</span></button></li>)}</ul>}
       {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
         {attachments.length > 0 && (

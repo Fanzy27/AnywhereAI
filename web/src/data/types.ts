@@ -90,6 +90,8 @@ export interface CalEvent {
   local?: boolean
   by: 'human' | 'agent' | 'sync'
   conflictWith?: string
+  /** Where this event lives: the Markdown doc (path + 1-based line). Set by lib/mdEvents.ts; the doc is the source of truth. */
+  doc?: { path: string; line: number }
 }
 
 export interface TodoItem {
@@ -115,6 +117,8 @@ export interface TodoItem {
   resultSummary?: string             // agent's result text written back on review/done
   parentId?: string                  // subtask of
   recur?: string                     // RRULE-ish, e.g. "weekly"; spawns a fresh todo on done
+  /** Where this todo lives: the Markdown doc (path + 1-based line). Set by lib/mdTodos.ts; the doc is the source of truth. */
+  doc?: { path: string; line: number }
 }
 
 /** open → ready → launching → running ⇄ waiting_user → review → done; side exits blocked / failed / cancelled. */

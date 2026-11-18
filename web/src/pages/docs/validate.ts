@@ -2,13 +2,24 @@
 // reject non-compliant edits and say exactly what is wrong, where, what was expected and how to fix it (DESIGN.md §3 #9).
 // Pure function, no React. Issues carry a code + line + params; the page turns them into localized text (docs.err.<CODE>.*).
 
-export type IssueCode =
+import { validateWorkbench, type WbIssueCode } from '../../lib/workbenchDoc'
+import { validateTodos } from '../../lib/mdTodos'
+import { validateEvents } from '../../lib/mdEvents'
+import type { MdIssueCode } from '../../lib/mdCore'
+import { fenceClose, fenceOpen } from '../../lib/mdCore'
+import { guideIssue, type GuideReceipt, type WriteSource } from '../../lib/guides'
+
+export type IssueCode = WbIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
   | 'E_DATE_FORMAT' | 'E_TASK_FORMAT' | 'E_SECTION_MISSING' | 'E_MARK_FORMAT' | 'E_QUERY_VERB' | 'E_FENCE_UNCLOSED'
 
-export interface Issue { code: IssueCode; line: number; params: Record<string, string | number> }
+/** `expected` / `fix` (English prose for agents) are present on structured errors; the page localizes by code (docs.err.<CODE>.*). */
+export interface Issue { code: IssueCode; line: number; params: Record<string, string | number>; expected?: string; fix?: string }
 
-export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'person', 'paper', 'note', 'tasks', 'area', 'system']
+/** Who writes and what that session has read: enables the E_GUIDE_UNREAD rule (agent writes only). */
+export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined }
+
+export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide']
 export const REQUIRED_KEYS = ['type', 'created']
 const DATE_KEYS = ['created', 'updated', 'date', 'due', 'deadline']
 
@@ -46,8 +57,10 @@ export function parseFrontmatter(body: string): Frontmatter | { unclosed: true }
   return { unclosed: true }
 }
 
-export function validate(body: string): Issue[] {
+export function validate(body: string, write?: WriteCtx): Issue[] {
   const out: Issue[] = []
+  const gi = write && guideIssue(write.path, write.source, write.receipts, write.getBody)
+  if (gi) out.push(gi)
   const lines = body.split('\n')
   const fm = parseFrontmatter(body)
   let bodyStart = 0
@@ -58,6 +71,7 @@ export function validate(body: string): Issue[] {
     bodyStart = fm.end + 1
     for (const k of REQUIRED_KEYS) if (!fm.fields[k]) out.push({ code: 'E_FM_REQUIRED', line: fm.lineOf[k] ?? 1, params: { key: k } })
     if (fm.fields.type && !KNOWN_TYPES.includes(fm.fields.type)) out.push({ code: 'E_FM_TYPE', line: fm.lineOf.type, params: { value: fm.fields.type, list: KNOWN_TYPES.join(', ') } })
+    if (fm.fields.type === 'workbench') out.push(...validateWorkbench(body))
     for (const k of DATE_KEYS) {
       const v = fm.fields[k]
       if (v && !isRealDate(v)) out.push({ code: 'E_DATE_FORMAT', line: fm.lineOf[k], params: { where: k, value: v } })
@@ -65,19 +79,18 @@ export function validate(body: string): Issue[] {
   }
 
   // body scan
-  let fence: { line: number; lang: string } | null = null
+  let fence: { line: number; lang: string; len: number } | null = null
   const headings: { text: string; line: number }[] = []
   for (let i = bodyStart; i < lines.length; i++) {
     const raw = lines[i], ln = i + 1
-    const fenceM = raw.match(/^\s*```(.*)$/)
-    if (fenceM) {
-      if (!fence) {
-        fence = { line: ln, lang: fenceM[1].trim() }
-        if (fence.lang === 'query') {
-          const first = (lines[i + 1] ?? '').trim().split(/\s+/)[0]
-          if (first && first !== 'tasks' && !first.startsWith('```')) out.push({ code: 'E_QUERY_VERB', line: ln + 1, params: { verb: first } })
-        }
-      } else fence = null
+    if (fence) { if (fenceClose(raw, fence.len)) fence = null; continue }
+    const fo = fenceOpen(raw)
+    if (fo) {
+      fence = { line: ln, lang: fo.info, len: fo.len }
+      if (fence.lang === 'query') {
+        const first = (lines[i + 1] ?? '').trim().split(/\s+/)[0]
+        if (first && first !== 'tasks' && !first.startsWith('```')) out.push({ code: 'E_QUERY_VERB', line: ln + 1, params: { verb: first } })
+      }
       continue
     }
     if (fence) continue
@@ -97,6 +110,10 @@ export function validate(body: string): Issue[] {
     if (/<!--\s*agent:/.test(noCode) && !MARK_RE.test(noCode)) out.push({ code: 'E_MARK_FORMAT', line: ln, params: {} })
   }
   if (fence) out.push({ code: 'E_FENCE_UNCLOSED', line: fence.line, params: {} })
+
+  // Markdown-native todos / calendar events (lib/mdTodos.ts, lib/mdEvents.ts): machine comments, @prio, ids, event grammar
+  const docType = fm && !('unclosed' in fm) ? fm.fields.type : undefined
+  for (const i of [...validateTodos(body), ...validateEvents(body, docType === 'calendar')]) out.push({ code: i.code, line: i.line, params: i.params, expected: i.expected, fix: i.fix })
 
   // fixed sections
   const type = fm && !('unclosed' in fm) ? fm.fields.type : undefined

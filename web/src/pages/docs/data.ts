@@ -5,11 +5,15 @@
 //   - agent writes carry a trailing marker:  <!-- agent:名字@35m -->   (m = minutes, h = hours, d = days)
 //   - ```query fences:  tasks project=… due=today|week|overdue done=false|true|any by=agent
 import type { Lang } from '../../data/types'
+import { seedMarkdown } from '../../data/seedMd'
+import { defaultWorkbenchText } from '../../lib/workbenchDoc'
+import { GUIDES } from './guides'
 
 const doc = (...lines: string[]) => lines.join('\n')
 const Q = '```'
 
 const zh: Record<string, string> = {
+  'system/home': defaultWorkbenchText('zh'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',
     '# 论文项目A', '',
@@ -133,6 +137,7 @@ const zh: Record<string, string> = {
 }
 
 const en: Record<string, string> = {
+  'system/home': defaultWorkbenchText('en'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',
     '# Paper-A', '',
@@ -255,7 +260,8 @@ const en: Record<string, string> = {
   ),
 }
 
-export const BODIES: Record<Lang, Record<string, string>> = { zh, en }
+// todos / calendar events of the demo data are Markdown lines inside these docs (data/seedMd.ts) — the docs are the source of truth
+export const BODIES: Record<Lang, Record<string, string>> = seedMarkdown({ zh: { ...zh, ...GUIDES.zh }, en: { ...en, ...GUIDES.en } })
 
 /** Fallback for any node without a hand-written body. */
 export const fallbackBody = (title: string, type: string, lang: Lang) =>

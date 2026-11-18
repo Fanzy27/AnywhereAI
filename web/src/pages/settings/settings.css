@@ -234,3 +234,12 @@
 .onb-example svg { color: var(--text-3); flex: none; }
 .settings .list { margin: 0; padding: 0; list-style: none; }
 .onb .seg button { min-height: var(--tap); }
+
+/* Settings → Home: read-only layout preview */
+.settings-home-cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: var(--s4); }
+@media (max-width: 719px) { .settings-home-cols { grid-template-columns: minmax(0, 1fr); } }
+.settings-home-col { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.settings-home-card { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r-control); min-width: 0; }
+.settings-home-blocks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
+.settings-home-block { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); min-width: 0; }
+.settings-home-warn { color: var(--warn); }
