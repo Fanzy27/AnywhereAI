@@ -53,3 +53,31 @@ Y：约 2–3 人周（子进程+IPC+打包+computer-use 指示窗）。Z：+1�
 2. 用 `curl` + launch token 换 cookie，调用 ds-bot 创建 Bot/会话、订阅 `/feed` SSE（ds-bot/src/host/feed.js），验证不加载 DSH 页面即可驱动。
 3. 触发一次 local-agent（claude 引擎）与一次 computer-use 动作，验证在 Electron 33 与 44 Node 模式下均能起。
 通过 → 走 Y；若 API 无法脱离 DSH 页面使用或 computer-use 不可独立 → 退到 X 的缩减版（仅保留 DS-Bot 壳作 "设备窗口"，我们的壳主窗口通过 BrowserView 嵌入）。
+
+## 8 Spike 结果（2026-11-19）
+环境：`data/spike/dsh-host`（gitignored；DSH_HOME/HOME 隔离、mock 模型、未碰真实 ~/.dsh 等）。复现命令见该目录 `README.md`；原始输出 `results-drive.txt`。
+
+| # | 检查 | 结果 | 证据 |
+|---|---|---|---|
+| 1 | 纯 Node 子进程启动 DSH+ds-bot（`--no-open --port 0`） | PASS | `fork(src/host.mjs)` 收到 IPC `{type:'ready',url,injections:13}`，`http://127.0.0.1:58682/?token=…`；`GET /` 无 cookie → 401（服务在应答）；`shutdown` 消息后 `clean exit` |
+| 2 | 不加载页面取得鉴权 | PASS | `fetch(launchUrl,{redirect:'manual'})` → 303 + `Set-Cookie: dsh-auth-…`；带 cookie 的 `POST /api/bot {endpoint:'hello'}` → 200 ok；无 cookie → 401。注：同一 token 第二次换取仍 303+Set-Cookie（并非一次性，与 main.mjs 注释「spent」不同，未深究） |
+| 3 | 仅 API 驱动 Bot + /feed SSE | PASS | `hello`: api=1, plugin ds-bot 0.3.8, 28 项 capabilities；`state` 自动有 1 个 Main Bot；`create-bot` ok；`send`(sessionId,text) 200；`chat` 读到 user + mock 回复「收到：hello from spike…」；`GET /api/bot/feed` 200 `text/event-stream`，收到 hello×1、revision×4、live×2、message×4、stream×7(start/text/end)、notice×2 |
+| 4 | 本地 agent 探测（不开会话） | PASS | `local-agents` → `detected:[{route:'local-codex-cli',path:'/Users/alice/.local/bin/codex',version:'codex-cli 0.167.0-alpha.3.2',signIn:'codex login',signedIn:null}]`；claude 未出现（本机无）；`custom:[]` |
+| 5a | Electron 33（platform/desktop）node 模式 | **FAIL** | `ELECTRON_RUN_AS_NODE=1` 得 Node v20.18.3；DSH 要求 `engines node>=24.9`，且 host 准备阶段对 Electron 做运行时指纹校验：`fatal: node-addon-require-builtin unsupported … supported Electron versions: 43.0.0, 44.0.0, 44.7.0, 45.0.0-alpha.6` |
+| 5b | Electron 44.7.0 node 模式 | PASS | Node v24.21.0；同一 host 脚本 `ready` → token 换取 303 → `shutdown-complete` exit 0。（仅 `ELECTRON_RUN_AS_NODE` + child_process/fork；未实测 `utilityProcess.fork`，未实测 Electron 44 下完整 API 流程） |
+| 5c | 系统 Node 22.23.4 | FAIL（预期） | npm 报 EBADENGINE；用 npm 包 `node@24`（v24.22.3）装在 $SPIKE/node24 即可，未改系统 Node |
+| 6 | computer-use 静态分析（未运行） | 部分 | 引擎在插件内：`ds-bot/src/host/computer/{index,catalog,leases,mac-helper}.js`，只依赖 `dsh-llm`/`dsh-tools`；需 npm 包 `dsh-computer-use`、`dsh-cua`、`dsh-experimental-computer-use-cua-driver-native`（已随 npm install 装好）、optional `dsh-experimental-cua-macos`（含 `DSH Computer Use.app` 原生 helper）+ `@trycua/cua-driver-darwin-arm64`（.node）。无需 DS-Bot app 即可加载；`mac-helper.js` 要把 helper 复制到 bundle 外、需 `ditto/xattr/codesign` 与屏幕录制/辅助功能授权。壳侧只有「指示窗/光标覆盖层」（`computer-indicator.mjs`、`computer-cursor.mjs`，IPC `ds-bot:computer*`）是纯展示，可不要 |
+
+### 阻塞/发现
+- **Node/Electron 版本是硬约束**：DSH 需 Node>=24.9 且仅认 Electron 43/44/45；我们的 Electron 33 不行 → 壳须升到 ≥44（或自带独立 Node 24 子进程，`host-process.mjs` 在 Linux 就是这么做的）。README 里「Node 22.19+」与 package engines 不符，以 engines 为准。
+- pnpm 不需要：`runProfile` 的 `packageManager` 参数省略即可，npm install 的依赖图作为 install anchor，ds-bot 以 `file:` 依赖启动成功。
+- 未验证：真实模型、claude/codex 会话、computer-use 动作、`utilityProcess`、打包后（asar/签名）路径、profile 数据目录迁移。
+
+### 结论：**GO（有条件）**——Y 的前提成立
+host 可作为 pinned 子进程无页面运行，经 loopback cookie 鉴权 + `POST /api/bot` + `GET /api/bot/feed` 完整驱动 Bot。条件：(1) 壳 Electron ≥44.7（或随包 Node 24）；(2) 把 DSH/ds-bot 版本钉死（API 仅承诺 `hello.api` 1，靠 `capabilities` 协商）；(3) 后续还要用真实环境补验 local-agent 会话与 computer-use。
+
+### 设备节点应调用的 API 面
+传输：spawn host（`--no-open --port 0`，IPC 取 `ready.url`）→ `GET url` 取 cookie（用 `redirect:'manual'`）→ 之后全部带 `Cookie`。
+- `POST /api/bot` body `{endpoint,payload}` → `{ok,value|error}`：`hello`（握手/capabilities）、`state`、`models`、`create-bot`、`chat {botId}`、`send {sessionId,text}`、`room-chat`、`notices {boot,since}`、`approval-answer`、`stop-chat`、`stop-member-work`、`local-agents`/`local-agent-models`、`computer-system-status`、`computer-shot`、`memory-view` 等（READS 列表见 `ds-bot/src/host/channel.js:195`）。
+- `GET /api/bot/feed`（SSE）：`hello`（revision/api/boot/seq）、`revision`、`live`、`message`、`stream`（phase start/text/end）、`notice`、`room`；断线后用 `hello`+`notices` 补齐。
+- 避免 `phone-*`、`folder-pick`（仅本机原生弹窗）。
