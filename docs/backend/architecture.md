@@ -21,10 +21,10 @@
 │  ├ 写入租约仲裁（目录级，设备为最终裁决方）      │                   │
 │  └ 离线文档副本 + 本地校验（共享包）            │                   │
 └───────────────┬─────────────────────────────┘                   │
-                │ 设备主动连出（link：Noise 加密，WSS）             │
+                │ 设备主动连出（WSS + 设备令牌，双向调用）             │
                 ▼                                                 ▼
 ┌──────────────────────────── 服务器（你的域名，Docker）──────────────────────────┐
-│ caddy        443 证书；app./link./in. 子域                                        │
+│ caddy        443 证书；app./in. 子域                                        │
 │ core         TypeScript + Fastify + Zod：唯一事实来源和全部规则                    │
 │              · 文档库：Markdown + 修订 + 变更集 + 五层校验 + 分区权限 + 同步        │
 │              · 会话与时间线库：seq 游标、快照、分页、扇出（参考 AA 契约、dsh 快照）   │
@@ -32,7 +32,6 @@
 │              · 设备/Agent 注册表、任务、提案、消息账本                              │
 │              · 摄入 API、初筛 worker、调度器、推送路由、MCP 服务（总管的工具）       │
 │ postgres     16 + pgvector；中文检索 nodejieba 应用层分词 + tsvector               │
-│ link-relay   fork DS-Bot link 的中转，只转发密文                                   │
 │ agents       dsh + ds-bot fork：总管（Chief）和服务器 Bot；anywhere-bridge 插件     │
 │              通过 MCP 调 core；不对外暴露端口                                       │
 │ ntfy(可选)   web-push(npm) 为默认推送；backup：pg_dump + Markdown 镜像             │
@@ -45,7 +44,6 @@
 |---|---|---|---|
 | core | 自写（TS） | 新建 | 文档库、校验、会话/时间线库、摘要簿、任务/提案、摄入、调度、MCP。约 60% 工作量在这里，没有现成开源后端可替代（reuse-audit §7） |
 | 会话/时间线协议 | AA `contracts/protocol/1.1` JSON Schema（Apache-2.0） | 引入契约 + TS 重写 | 不采用 AA 的 Python 服务器：它没有文档库/校验/提案，用 Redis 写缓冲有丢数窗口 |
-| link-relay | DS-Bot `link/`（Apache-2.0，约 2400 行，有测试） | fork | 只转发密文；见 §3 的拓扑决策 |
 | agents 容器 | dsh（MIT）+ ds-bot（Apache-2.0） | fork + `anywhere-bridge` 外挂插件 | 总管 = Chief。ds-bot 只补 4 个加法补丁（工具白名单、回合钩子、摘要上报、无 UI 的 askSnapshot） |
 | postgres | 官方镜像 | 依赖 | 取代 ds-bot 的 `state.json` 作为任务/提案的事实来源，避免双写 |
 | 推送 | web-push（npm）、ntfy（Apache-2.0，可选） | 依赖 | iOS 用标准 Web Push，零配置 |
@@ -81,17 +79,20 @@
 - **agent_send**：映射 OAR `deliver(when: now|after_turn|when_idle|interrupt)`，带 `request_id` 幂等；与待办启动流程联动（`task` 参数，todo-sessions.md）。
 - **摘要簿**：core 库里两张表（head/entry，只追加，(session, turn) 幂等），只存每次提问的**最终回复**，不存中间轨迹；有字段上限和摘要 worker、新鲜度、隐私处理。每轮用 `agent.inject` 注入 ≤2.5k 字的看板块，**不进系统提示**（DS-Bot 要求系统提示逐字节稳定以保缓存）。
 
-## 3. 需要你拍板（调研结论 + 我的倾向）
+## 3. 已定决策（2026-11-19，你已回复）
 
-| # | 问题 | 选项 | 倾向 |
+| # | 问题 | 决定 | 备注 |
 |---|---|---|---|
-| 1 | link 的 RPC 方向 | DS-Bot link 只有 host 端处理请求（单向）。A：设备当 host、Hub 当 client，设备调 Hub 走 HTTPS+设备令牌，约 1–1.5 周；B：改 link 加反向 RPC，约 2.5–3.5 周 | A。代价：配对方向与 v1.3 文字相反 |
-| 2 | 是否仍坚持 Noise 端到端加密 | 中转与 Hub 同机时，Hub 本来就要读内容，端到端的增益只剩「中转看不到」。要「中转看不到」还是「整台服务器都看不到」？ | 先问你的威胁模型 |
-| 3 | CLI Agent 的真 fork | 补 OAR/自建适配（大）vs 先用「快照+摘要簿」降级，真 fork 只给 dsh 类 | 先降级，P3 再补 |
-| 4 | 设备壳 | 以 DS-Bot app 为壳 vs 沿用现有 `platform/desktop` | 需评估合并成本 |
-| 5 | 手机壳 | Expo（v1.3、DS-Bot mobile）vs 现有 Capacitor | 需评估 |
-| 6 | 项目目标许可证 | 决定能否用非 Apache-2.0 依赖 | 待你定。AGPL 项目（opcode、SiYuan、Cherry Studio）一律只读不拷 |
-| 7 | state.json 双写 | 任务/提案由 core 持有，ds-bot 的任务板只读镜像 | 采用 |
+| 1 | 设备 ↔ 中枢链路 | **每台设备主动用一条 WebSocket 连到服务器，同一连接上双向调用，设备令牌鉴权**（参照 Agents-Anywhere 的连接器）。不采用 DS-Bot link 的加密中转 | 总管在服务器上，任一设备离线都不影响其他设备使用总管。取代之前「设备当主机端」的方案 A |
+| 2 | 端到端加密 | 不要求，基本安全即可（HTTPS/WSS + 设备令牌） | 服务器在大厂商机房 |
+| 3 | 命令行 Agent 的 fork / ask | 接受降级：快照 → 摘要簿；真 fork 后补。**主路径保留 OAR，fork 与 ask 另起旁路进程**，不整体换 ACP（会丢 steer/queue/withdraw/崩溃恢复/attribution）。详见 `acp-fork-ask.md` | dsh 用宿主 side-chat 快照（需宿主新增工具），Claude Code 用 `--fork-session` 或 claude-agent-acp 的 session/fork，Codex 用 app-server thread/fork（均未实测） |
+| 4 | 桌面壳 | **Y：保留 `platform/desktop` 为壳，DSH + ds-bot 作为固定版本的子进程**，经 loopback API 与 `/feed` 调用；以 Z（直接复用库）为演进方向。详见 `desktop-shell-eval.md` | **有前提未验证**：不加载 DSH 页面只用 API 就能驱动 ds-bot。第一件事做 spike，失败则退 X 缩减版 |
+| 5 | 手机壳与定位 | 定位：看和批准、远程发消息与管理、日程管理。沿用 **Capacitor + 推送**，不改 Expo | 手机不跑命令行 Agent；若以后要后台执行设备工具再评估 |
+| 6 | 许可证 | 开源；依赖只用 Apache-2.0/MIT，AGPL/BSL 项目只读不拷 | 保留 NOTICE，改动文件标注 |
+| 7 | 任务与提案 | 由 core 持有，ds-bot 任务板只读镜像 | 避免 state.json 双写 |
+| 8 | 手机首页 | 单独文档 `system/home.mobile`，默认无日历卡片与控制台入口 | 已实现 |
+
+连带影响：link-relay 不再需要，服务器组件表去掉它；link 的 Noise 握手、配对流程不用 fork。设备配对改为：已登录设备或 Web 管理页生成一次性配对码，新设备凭码换设备令牌。
 
 ## 4. 外部 Agent 流畅性：必补的缺口
 
@@ -106,7 +107,7 @@
 
 1. 协议与事件模型：引入 AA 契约 + OAR 记录流，定 `@anywhereai/protocol`；补 §4 的 P0 缺口；用 OAR 的 testing 运行时做脚本化回归。
 2. core 骨架：会话/时间线库 + seq/快照/补发 + 设备注册；先打通「一个设备 + 一个 CLI Agent + 手机/Web 看会话」。
-3. link 与设备节点（按 §3 决策）。
+3. 设备节点与 WSS 连接（按 §3 决策）；**先做桌面壳 spike**（见 `desktop-shell-eval.md` §7），结果决定 Y 是否成立。
 4. 文档库：共享包解析/校验，提交管线，已有前端的 `system/home`、待办/日程 Markdown 约定直接作为契约。
 5. 总管：anywhere-bridge、MCP 工具、摘要簿、事件唤醒；`agent_ask` 先上降级档。
 6. 摄入、推送、调度；CLI fork 补齐；备份。
