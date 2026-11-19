@@ -144,3 +144,15 @@
 | 5 | 许可证：目标 **Apache-2.0**（与 DS-Bot、OAR 一致，便于合并上游）；包保持 `private:true`，开源发布阶段（v1.3 P5）再加 LICENSE | 开源按 v1.3 单独阶段 |
 | 6 | 事件原文（OAR native）不进协议事件；另存 `event_raw` 侧表，保留 30 天（与原始消息保留期一致），仅调试/回放用 | 协议保持精简，同时不丢排障信息 |
 | 7 | 本机无 Docker/Postgres：开发测试用 B 评估后选的内嵌方案；生产用官方 pgvector 镜像 | 不要求用户装系统软件 |
+
+## 9. 任务 F 后的决策（2026-11-19，按「流畅度与效果」由 lead 定）
+
+| # | 问题 | 决定 | 理由 |
+|---|---|---|---|
+| 1 | 核心目录对 agent 是否只能写 doc_scope | **改为：核心目录的「结构」锁定（不可删/改名/改 type、不可写 `AGENTS.md` 与 `system/*`），「内容」对 agent 可写**（日记、项目、人物、收件箱可直接写）；`system/*` 与各级 `AGENTS.md` 仍对 agent 只读，改动走 `/customize-docs` 与审批 | 否则 agent 连日记都写不了，体验断裂；与 custom-modules §1.3 一致。F2 实现 |
+| 2 | 新增 8 个错误码进协议 | 已加入（origin:'own'），协议 148 测试、core 77 测试通过 | |
+| 3 | `doc_written` 是否成为协议 SessionEvent kind | **是**：文档写入要进时间线并带 seq，客户端才能按游标补发；目前 SSE 额外事件无 seq，断线会丢。F2 实现 | 与「事件必须可补发」原则一致 |
+| 4 | device token 的 write/full scope | **要**：auth 加 scope（`read`/`write`/`full`），配对时由已登录设备或管理员选定，默认 `write`。F2 实现 | 设备越权写文档是安全底线 |
+| 5 | 相同正文再写 | **跳过**，返回 `unchanged:true`，不产生新 revision | 避免历史噪音与无谓的同步事件 |
+
+F2 待办：上述 1/3/4/5；X 步（`_module.md`）、`E_SHARD_PATH`（日记分片）；commit 限速测试；nodejieba 分词。

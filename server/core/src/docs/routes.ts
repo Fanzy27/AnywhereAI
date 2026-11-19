@@ -1,0 +1,128 @@
+/**
+ * HTTP routes under /api/v1/docs (+ /api/v1/search). Own work. Every body/query/param goes through Zod.
+ *  - auth: `Authorization: Bearer`. admin + client tokens act as `human`; device tokens act as `agent` (guide + core-lock checks apply, cannot use the
+ *    `system` session, cannot declare a doc_scope from the body, cannot mint approvals, cannot revert). The device token scope model ('write'/'full')
+ *    does not exist in auth/ yet: every device token may commit; see the report.
+ *  - rate limits: shared per-IP REST limiter + a per-principal write limiter on commit/revert/approvals.
+ *  - failures of a commit are returned as the CommitResult itself ({ok:false, code, issues}) with an HTTP status derived from `code`.
+ */
+import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { z } from 'zod'
+import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import type { Hub } from '../hub/hub.ts'
+import type { Config } from '../config.ts'
+import type { Log } from '../util/logger.ts'
+import type { Principal } from '../auth/service.ts'
+import { RateLimiter } from '../util/ratelimit.ts'
+import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+import { revert } from './revert.ts'
+import { markGuideRead } from './guides.ts'
+import { ApprovalStore } from './approvals.ts'
+import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
+import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type CommitFail, type DocEventSink } from './types.ts'
+
+const Limit = z.coerce.number().int().min(1).max(200)
+const ListQuery = z.object({ prefix: z.string().max(200).optional(), lang: Lang.optional(), limit: Limit.default(50), after: z.string().max(512).optional() })
+const GetQuery = z.object({ revision: z.coerce.number().int().min(1).optional() })
+const RevQuery = z.object({ limit: Limit.default(50), before: z.coerce.number().int().min(1).optional(), includeBody: z.enum(['true', 'false']).optional() })
+const SearchQuery = z.object({ q: z.string().min(1).max(200), limit: Limit.default(20), prefix: z.string().max(200).optional(), lang: Lang.optional() })
+const PathParam = z.object({ path: DocPath })
+const RevertParam = z.object({ changeset_id: z.string().min(1).max(100) })
+const RevertBody = z.object({ session: SessionStr.default('ui') })
+const MarkReadBody = z.object({ sessionId: SessionStr, session: SessionStr, guidePath: DocPath })
+const ApprovalBody = z.object({ session: SessionStr, items: z.array(z.object({ path: DocPath, body: z.string().max(MAX_BODY_CHARS).nullable() })).min(1).max(200), ttlSeconds: z.number().int().min(10).max(3_600).default(600) })
+
+const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
+
+export interface DocRoutesDeps {
+  hub: Hub; log: Log; cfg: Config
+  emit?: DocEventSink
+  approvals?: ApprovalStore
+  /** the agent's declared doc_scope; default none. Hook for the future agent registry (never read from the request body for device tokens). */
+  docScopeOf?: (p: Principal, session: string) => string[]
+  tokenize?: (text: string) => string
+  writesPerMin?: number
+}
+
+export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps): Promise<{ approvals: ApprovalStore }> {
+  const approvals = d.approvals ?? new ApprovalStore()
+  const rest = new RateLimiter(d.cfg.AA_REST_RATE_PER_MIN, 60_000)
+  const writes = new RateLimiter(d.writesPerMin ?? 120, 60_000)
+  const deps: DocDeps = { db: d.hub.db, log: d.log, emit: d.emit, approvals, tokenize: d.tokenize }
+
+  const bearer = (req: FastifyRequest): string | undefined => { const h = req.headers.authorization; return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined }
+  const auth = async (req: FastifyRequest, o: { write?: boolean } = {}): Promise<{ p: Principal; human: boolean }> => {
+    rest.hit(req.ip)
+    const p = await d.hub.auth.authenticate(bearer(req), req.ip)
+    if (o.write) writes.hit(p.kind === 'admin' ? 'admin' : p.tokenId)
+    return { p, human: p.kind === 'admin' || p.role === 'client' }
+  }
+  const humanOnly = (human: boolean, what: string): void => { if (!human) throw new ProtocolError('E_FORBIDDEN', `${what} requires a client or admin token`) }
+  const parse = <T extends z.ZodType>(schema: T, data: unknown): z.infer<T> => {
+    const r = schema.safeParse(data)
+    if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid request', { issues: issuesOf(r.error) as unknown as JsonValue })
+    return r.data
+  }
+
+  app.post('/api/v1/docs/commit', async (req, reply) => {
+    const { p, human } = await auth(req, { write: true })
+    const body = parse(CommitInputSchema, req.body)
+    if (!human && body.session === SYSTEM_SESSION) throw new ProtocolError('E_FORBIDDEN', 'the system session is reserved for client and admin tokens')
+    const result = await commit(
+      { ...body, source: human ? 'human' : 'agent', docScope: human ? [] : (d.docScopeOf?.(p, body.session) ?? []) },
+      deps)
+    if (!result.ok) void reply.status(FAIL_STATUS[result.code])
+    return result
+  })
+
+  app.post('/api/v1/docs/revert/:changeset_id', async (req, reply) => {
+    const { human } = await auth(req, { write: true })
+    humanOnly(human, 'revert')
+    const { changeset_id } = parse(RevertParam, req.params)
+    const b = parse(RevertBody, req.body ?? {})
+    const r = await revert(changeset_id, b.session, deps)
+    if (!r.ok) void reply.status(r.code === 'E_NOT_FOUND' ? 404 : 409)
+    return r
+  })
+
+  app.post('/api/v1/docs/guides/mark-read', async (req) => {
+    await auth(req, { write: true })
+    const b = parse(MarkReadBody, req.body)
+    return { ok: true, ...(await markGuideRead(b.sessionId, b.session, b.guidePath, d.hub.db)) }
+  })
+
+  app.post('/api/v1/docs/approvals', async (req) => {
+    const { human } = await auth(req, { write: true })
+    humanOnly(human, 'minting approvals')
+    const b = parse(ApprovalBody, req.body)
+    return approvals.mint(b.session, b.items, b.ttlSeconds * 1000)
+  })
+
+  app.get('/api/v1/docs', async (req) => {
+    await auth(req)
+    const q = parse(ListQuery, req.query)
+    return listDocs(d.hub.db, q)
+  })
+  app.get('/api/v1/docs/:path', async (req) => {
+    await auth(req)
+    const { path } = parse(PathParam, req.params)
+    const q = parse(GetQuery, req.query)
+    const doc = await getDoc(d.hub.db, path, q)
+    if (!doc) throw new ProtocolError('E_NOT_FOUND', 'document not found')
+    return { doc }
+  })
+  app.get('/api/v1/docs/:path/revisions', async (req) => {
+    await auth(req)
+    const { path } = parse(PathParam, req.params)
+    const q = parse(RevQuery, req.query)
+    return getRevisions(d.hub.db, path, { limit: q.limit, ...(q.before !== undefined ? { before: q.before } : {}), includeBody: q.includeBody === 'true' })
+  })
+  const search = async (req: FastifyRequest): Promise<unknown> => {
+    await auth(req)
+    const q = parse(SearchQuery, req.query)
+    return searchDocs(d.hub.db, q.q, q)
+  }
+  app.get('/api/v1/docs-search', search)
+  app.get('/api/v1/search', search)
+  return { approvals }
+}

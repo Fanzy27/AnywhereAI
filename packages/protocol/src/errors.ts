@@ -55,6 +55,14 @@ export const ERROR_REGISTRY = {
   E_UNSUPPORTED_METHOD: spec(501, false, 'own', 'Request method is not known to the receiver.'),
   E_PAIRING_INVALID: spec(401, false, 'own', 'Pairing code unknown, expired or already used.'),
   E_TOKEN_REVOKED: spec(401, false, 'own', 'Device token was revoked; re-pair the device.'),
+  E_APPROVAL_REQUIRED: spec(428, true, 'own', 'Approval token required for this path'),
+  E_CORE_LOCKED: spec(403, false, 'own', 'Path is a core-locked system document'),
+  E_DOC_INVALID: spec(422, false, 'own', 'Document body failed validation'),
+  E_DOC_NOT_FOUND: spec(404, false, 'own', 'Document path not found'),
+  E_ALREADY_REVERTED: spec(409, false, 'own', 'Changeset has already been reverted'),
+  E_AGENT_DELETE: spec(403, false, 'own', 'Agents may not delete documents'),
+  E_HTML_INJECTION: spec(422, false, 'own', 'HTML injection detected in document body'),
+  E_SHARD_PATH: spec(422, false, 'own', 'Path does not match the required shard pattern'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

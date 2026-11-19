@@ -1,0 +1,8 @@
+export { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
+export { revert } from './revert.ts'
+export { markGuideRead, hasReadGuides } from './guides.ts'
+export { getDoc, listDocs, getRevisions, searchDocs } from './query.ts'
+export { ApprovalStore, type ApprovalVerifier } from './approvals.ts'
+export { registerDocRoutes, type DocRoutesDeps } from './routes.ts'
+export { CORE_ROOTS, isCorePath } from './paths.ts'
+export * from './types.ts'

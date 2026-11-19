@@ -20,6 +20,7 @@ import type { Principal } from '../auth/service.ts'
 import { DeviceLink } from '../hub/link.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
+import { registerDocRoutes } from '../docs/routes.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
@@ -244,6 +245,9 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
   await app.register(async (scope) => {
     scope.get('/api/v1/link', { websocket: true }, (socket, req) => { new DeviceLink(socket, hub, req.ip).start() })
   })
+
+  // document write pipeline (docs/): doc_written goes out through the session fanout as an extra SSE event type (not a timeline event: no seq, docs are durable in their own tables)
+  await registerDocRoutes(app, { hub, log, cfg, emit: (e) => hub.fanout.publish(e.session, e as unknown as StreamMsg) })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

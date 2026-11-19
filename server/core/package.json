@@ -24,6 +24,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
+    "@anywhereai/docs": "0.1.0",
     "@anywhereai/protocol": "0.1.0",
     "@fastify/websocket": "11.3.7",
     "fastify": "5.12.8",
