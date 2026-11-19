@@ -132,3 +132,15 @@
 2. 给 OAR 提补丁增加宿主应答 API，计入 `upstream-patches.md`。工作量未知、上游接受度未知。
 
 倾向 1。
+
+## 8. 任务 A 后的决策（2026-11-19，用户授权「按流畅度和效果由我决定」）
+
+| # | 决定 | 理由 |
+|---|---|---|
+| 1 | **审批路径走自建薄适配（选项 1）**：节点内 Claude 用 `--permission-prompt-tool stdio`、Codex 用 app-server 审批桥、ACP 用 `session/request_permission`，参照 DS-Bot `local-agents/*.js`（Apache-2.0）重写为 TS，产出与 OAR 相同的协议事件。OAR 用于探测安装/登录/模型/用量与不需审批的会话 | 手机上批准是核心体验；等 OAR 上游补丁不可控 |
+| 2 | 事件 `seq` 由**中枢分配**，节点产出 draft 并带 `source`（OAR streamId/seq/index）用于重连去重 | OAR 的 seq 每次 resume 归零，不能做游标 |
+| 3 | HTTP 状态：`E_FORK_UNSUPPORTED` 422、`E_GUIDE_UNREAD` 428、`E_UNSUPPORTED_VERSION` 426 | 采纳 |
+| 4 | 保留任务 A 自加的 7 个错误码 | 均有用 |
+| 5 | 许可证：目标 **Apache-2.0**（与 DS-Bot、OAR 一致，便于合并上游）；包保持 `private:true`，开源发布阶段（v1.3 P5）再加 LICENSE | 开源按 v1.3 单独阶段 |
+| 6 | 事件原文（OAR native）不进协议事件；另存 `event_raw` 侧表，保留 30 天（与原始消息保留期一致），仅调试/回放用 | 协议保持精简，同时不丢排障信息 |
+| 7 | 本机无 Docker/Postgres：开发测试用 B 评估后选的内嵌方案；生产用官方 pgvector 镜像 | 不要求用户装系统软件 |
