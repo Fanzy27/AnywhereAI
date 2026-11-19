@@ -31,6 +31,18 @@ export const ConfigSchema = z.object({
   AA_RAW_RETENTION_DAYS: int(30, 1, 3_650),
   AA_IDEMPOTENCY_TTL_HOURS: int(48, 1, 8_760),
   AA_PAIRING_RETENTION_HOURS: int(24, 1, 8_760),
+  /** finished answer_ledger / deliveries / tool_requests rows older than this many days are deleted (maintenance job `ledgers`) */
+  AA_LEDGER_TTL_DAYS: int(7, 1, 3_650),
+  /** device is "degraded" in digest freshness after being offline this long */
+  AA_DIGEST_OFFLINE_DEGRADED_MIN: int(10, 1, 10_080),
+  /** Chief permission tier of a device that has no explicit tier row */
+  AA_CHIEF_DEFAULT_TIER: z.enum(['none', 'read', 'act']).default('act'),
+  AA_CHIEF_MAX_INFLIGHT: int(8, 1, 1_000),
+  AA_CHIEF_ASK_PER_HOUR: int(30, 1, 100_000),
+  AA_CHIEF_CALLS_PER_MIN: int(120, 1, 100_000),
+  /** a running session without new events for this long is reported to the Chief as stuck */
+  AA_CHIEF_STUCK_MIN: int(15, 1, 10_080),
+  AA_CHIEF_BOARD_CHARS: int(2_500, 500, 20_000),
   AA_PGVECTOR: bool.default(false),
   AA_SETUP_MAX_FAILURES: int(5, 1, 100),
   AA_SETUP_LOCK_SEC: int(900, 10, 86_400),

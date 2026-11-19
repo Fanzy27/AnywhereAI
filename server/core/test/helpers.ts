@@ -26,7 +26,7 @@ export interface Env {
   close(): Promise<void>
 }
 
-export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false } = {}): Promise<Env> {
+export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false; summarizer?: import('../src/digest/summarize.ts').Summarizer; chiefNow?: () => number } = {}): Promise<Env> {
   let url = process.env['AA_TEST_PG_URL']
   if (!url) { sharedPg ??= await startEmbedded(); url = sharedPg.url }
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))
@@ -68,10 +68,10 @@ export async function stopShared(): Promise<void> { if (sharedPg) { await shared
 export function deviceInfo(name: string) {
   return { id: 'local-' + name, name, platform: 'linux' as const, os: { name: 'linux' }, app: { name: 'test', version: '0' } }
 }
-export function nodeHello(name = 'test-dev', revision = 1): NodeHello {
+export function nodeHello(name = 'test-dev', revision = 1, agents?: unknown[]): NodeHello {
   return {
     device: deviceInfo(name), presence: { state: 'online' }, tools: [], revision,
-    agents: [{ id: 'agent-1', kind: 'cli', engine: { runtime: 'claude' }, state: 'ready', capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false } }],
+    agents: (agents as NodeHello['agents'] | undefined) ?? [{ id: 'agent-1', kind: 'cli', engine: { runtime: 'claude' }, state: 'ready', capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false } }],
     paths: { home: { path: '/tmp/h', source: 'default' }, vault: { path: '/tmp/v', source: 'default' }, workspace: { path: '/tmp/w', source: 'default' }, denied: ['~/.claude'] },
   }
 }
@@ -89,6 +89,8 @@ export class TestDevice {
   readonly env: Env
   readonly token: string
   readonly name: string
+  /** custom agent declarations sent in core.hello (default: one `agent-1`, fork none, ask digest) */
+  agents: unknown[] | undefined
   constructor(env: Env, token: string, name = 'test-dev') { this.env = env; this.token = token; this.name = name }
   async connect(opts: { hello?: boolean; revision?: number } = {}): Promise<any> {
     this.ws = new WebSocket(this.env.wsUrl, { maxPayload: 64 * 1024 * 1024 })
@@ -100,7 +102,7 @@ export class TestDevice {
     return this.hello(opts.revision)
   }
   hello(revision = 1) {
-    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node: nodeHello(this.name, revision) })
+    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node: nodeHello(this.name, revision, this.agents) })
   }
   private async onMsg(text: string): Promise<void> {
     const f = JSON.parse(text) as Frame

@@ -10,6 +10,18 @@ export const LIMITS = {
   defaultPageEvents: 100,
   /** Digest field caps (super-agent-tools §3.5). */
   digest: { queryText: 400, replyText: 4_000, querySummary: 120, replySummary: 300, rollingSummary: 600 },
+  /**
+   * One free-text value of a question answer (`POST /sessions/:id/answers` `answers[k]`, `node.session.answer`), UTF-8 bytes.
+   * Explicit constant (was derived from the digest reply cap x10); the numeric value is unchanged so existing clients keep working.
+   */
+  answerValueMaxBytes: 40_000,
+  /** Super-agent (Chief) tool surface (super-agent-tools §3.7/§4/§7). */
+  chief: {
+    /** Per-turn board injected into the Chief's context, in characters. */
+    boardChars: 2_500,
+    /** Default byte budget of one tool result (design: <= 8 KB). */
+    toolResultBytes: 8_192,
+  },
   /** Longest method name. */
   maxMethodLength: 64,
 } as const

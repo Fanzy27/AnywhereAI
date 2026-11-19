@@ -76,11 +76,13 @@ test('real jobs delete exactly the expired rows (raw > retention, pairing codes 
 })
 
 test('boot registers the timers and shutdown clears them; config has sane defaults and env overrides', async () => {
-  assert.equal(env.maint.active, 4)
+  assert.equal(env.maint.active, 5, 'pruneRaw, pairingCodes, idempotencyKeys, streamTickets, ledgers')
   const e2 = await makeEnv({ AA_MAINT_INTERVAL_MS: '5000' })
-  assert.equal(e2.maint.active, 4); await e2.close(); assert.equal(e2.maint.active, 0)
+  assert.equal(e2.maint.active, 5); await e2.close(); assert.equal(e2.maint.active, 0)
   const d = loadConfig({ AA_DATA_DIR: '/tmp/aa-x' })
   assert.deepEqual([d.AA_MAINT_INTERVAL_MS, d.AA_TICKET_SWEEP_MS, d.AA_RAW_RETENTION_DAYS, d.AA_IDEMPOTENCY_TTL_HOURS, d.AA_PAIRING_RETENTION_HOURS, d.AA_PGVECTOR], [3_600_000, 60_000, 30, 48, 24, false])
+  assert.equal(d.AA_LEDGER_TTL_DAYS, 7, 'ledger TTL default 7 days')
+  assert.equal(loadConfig({ AA_DATA_DIR: '/tmp/aa-x', AA_LEDGER_TTL_DAYS: '3' }).AA_LEDGER_TTL_DAYS, 3)
   const o = loadConfig({ AA_DATA_DIR: '/tmp/aa-x', AA_RAW_RETENTION_DAYS: '7', AA_PGVECTOR: '1' })
   assert.equal(o.AA_RAW_RETENTION_DAYS, 7); assert.equal(o.AA_PGVECTOR, true)
 })

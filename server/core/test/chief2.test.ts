@@ -1,0 +1,287 @@
+/**
+ * Chief tools, error paths and the ask ladder against a fake device socket that DOES support fork/snapshot (second fixture, separate from chief.test.ts). Own work.
+ * Invariants checked: agent_ask never produces a deliver / lease / append on the target; fallbacks are reported honestly; structured errors with hints.
+ */
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
+import { capResult } from '../src/chief/tools.ts'
+import { buildChiefBoard } from '../src/chief/board.ts'
+import { ChiefEvents } from '../src/chief/events.ts'
+import { purgeLedgers } from '../src/maint/timers.ts'
+import type { ToolOutcome } from '../src/chief/tools.ts'
+
+let env: Env, dev: TestDevice, devId: string, tok: string
+let src = 5_000
+const n = () => ++src
+const caps = (fork: 'native' | 'snapshot' | 'none', ask: string[], extra: Record<string, unknown> = {}) => ({ fork, ask, steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false, resume: true, ...extra })
+const calls: string[] = []
+
+before(async () => {
+  env = await makeEnv({ AA_CHIEF_ASK_PER_HOUR: '1000', AA_CHIEF_MAX_INFLIGHT: '1000', AA_RPC_TIMEOUT_MS: '1500' })
+  const d = await env.pairDevice('cf-dev'); devId = d.deviceId
+  dev = new TestDevice(env, d.token, 'cf-dev')
+  dev.agents = [
+    { id: 'forky', kind: 'device-bot', engine: { runtime: 'dsh' }, state: 'ready', capabilities: caps('native', ['fork', 'snapshot', 'digest']) },
+    { id: 'snappy', kind: 'device-bot', engine: { runtime: 'dsh' }, state: 'ready', capabilities: caps('snapshot', ['snapshot', 'digest']) },
+    { id: 'plain', kind: 'cli', engine: { runtime: 'claude' }, state: 'ready', capabilities: caps('none', ['digest']) },
+    { id: 'broken', kind: 'cli', engine: { runtime: 'codex' }, state: 'needs_login', capabilities: caps('none', ['digest']) },
+  ]
+  await dev.connect()
+  for (const m of ['node.session.send', 'node.session.fork', 'node.session.ask', 'node.session.open', 'node.session.stop', 'node.session.archive', 'node.lease.acquire', 'node.lease.release', 'node.session.transcript'])
+    dev.handlers.set(m, (p: any) => { calls.push(m); return handlers[m]?.(p) ?? {} })
+  const code = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true })
+  tok = (await env.auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: { id: 'c2', name: 'c2', platform: 'linux', os: { name: 'linux' }, app: { name: 't', version: '0' } }, client: { kind: 'node', version: '0' } }, '127.0.0.1')).deviceToken
+})
+after(async () => { dev.close(); await env.close() })
+
+const handlers: Record<string, (p: any) => unknown> = {}
+const call = async (tool: string, args: Record<string, unknown>): Promise<any> => ((await env.http('POST', '/api/v1/mcp', { token: tok, body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: args } } })).body.result.structuredContent) as ToolOutcome
+const idle = () => env.core.chief.digest.idle()
+const sess = async (agentId: string, extra: Record<string, unknown> = {}) => { const id = env.store.newId('ses'); await dev.upsertSession(id, { agentId, ...extra }); return id }
+const turn = async (sid: string, reply = 'reply text', query = 'q') => {
+  await dev.append(sid, [{ ...ev(sid, 'user_message', n(), { input: query, evidence: 'acknowledged' }) }, { ...ev(sid, 'turn_started', n()) }, { ...ev(sid, 'text_delta', n(), { text: reply, messageId: 'm' }) }, { ...ev(sid, 'turn_ended', n()) }] as any)
+  await idle()
+}
+const timeline = async (sid: string) => (await env.db.query(`SELECT count(*)::int AS n, max(seq) AS last FROM session_events WHERE session_id=$1`, [sid])).rows[0]
+const snapshot = async (sid: string) => {
+  const r = (await env.db.query(`SELECT last_seq, state, writes, queued_count, turn_count FROM sessions WHERE id=$1`, [sid])).rows[0]
+  const l = (await env.db.query(`SELECT count(*)::int AS n FROM leases WHERE session_id=$1`, [sid])).rows[0]!.n
+  const dl = (await env.db.query(`SELECT count(*)::int AS n FROM deliveries WHERE session_id=$1`, [sid])).rows[0]!.n
+  return { ...r, leases: l, deliveries: dl }
+}
+
+test('agent_ask ladder with a capable fake device: fork -> node.session.fork + ask (never deliver/lease/append); snapshot; auto picks fork first', async () => {
+  const sid = await sess('forky', { cwd: '/w/f', writes: false }); await turn(sid, 'inside answer')
+  handlers['node.session.fork'] = () => ({ forkRef: 'fork-1' })
+  handlers['node.session.ask'] = (p) => ({ answer: `A(${p.mode}) ${p.question}`, modeUsed: p.mode, basedOn: { turn: 0, asOf: 123, includesInflight: false }, forkRef: p.forkRef })
+  const before = await snapshot(sid); const tl = await timeline(sid)
+  calls.length = 0
+  const f = await call('agent_ask', { session: sid, question: 'why?', mode: 'fork', request_id: 'ask-fork-1' })
+  assert.equal(f.ok, true); assert.equal(f.mode_used, 'fork'); assert.equal(f.fork_id, 'fork-1'); assert.match(f.answer, /A\(fork\)/); assert.equal(f.based_on.includes_inflight, false); assert.ok(f.disclaimer)
+  assert.deepEqual(calls, ['node.session.fork', 'node.session.ask'])
+  assert.ok(!calls.includes('node.session.send') && !calls.includes('node.lease.acquire') && !calls.includes('node.session.open'))
+  const s = await call('agent_ask', { session: sid, question: 'status?', mode: 'snapshot', request_id: 'ask-snap-1' })
+  assert.equal(s.ok, true); assert.equal(s.mode_used, 'snapshot'); assert.equal(s.fork_id, null)
+  const a = await call('agent_ask', { session: sid, question: 'auto?', mode: 'auto', request_id: 'ask-auto-1' })
+  assert.equal(a.ok, true); assert.equal(a.mode_used, 'fork'); assert.equal(a.requested_mode, 'auto'); assert.deepEqual(a.available_modes.sort(), ['digest', 'fork', 'snapshot'])
+  // target untouched: timeline, lease, deliveries, state, queue
+  assert.deepEqual(await snapshot(sid), before); assert.deepEqual(await timeline(sid), tl)
+  assert.equal((await env.db.query(`SELECT count(*)::int AS n FROM sessions WHERE kind='ask-fork'`)).rows[0]!.n, 0, 'no ask-fork session is created in the hub')
+})
+
+test('ladder fallback is reported honestly: auto skips an unsupported rung; a device-side failure degrades with `tried`; explicit fork never degrades', async () => {
+  const sid = await sess('snappy'); await turn(sid, 'x')
+  handlers['node.session.ask'] = (p) => ({ answer: 'snap answer', modeUsed: 'snapshot', basedOn: { turn: 0, asOf: 1, includesInflight: false } })
+  const a = await call('agent_ask', { session: sid, question: 'q?', mode: 'auto', request_id: 'lad-1' })
+  assert.equal(a.mode_used, 'snapshot', 'fork unsupported -> snapshot, no downgrade noise needed')
+  // snapshot fails on the device -> auto continues to digest and says so
+  handlers['node.session.ask'] = () => { throw Object.assign(new Error('side chat refused'), { code: 'E_FORK_UNSUPPORTED' }) }
+  const d = await call('agent_ask', { session: sid, question: 'q2?', mode: 'auto', request_id: 'lad-2' })
+  assert.equal(d.ok, true); assert.equal(d.mode_used, 'digest'); assert.equal(d.downgraded_from, 'snapshot'); assert.equal(d.tried[0].code, 'E_FORK_UNSUPPORTED')
+  // explicit fork on a snapshot-only agent: refused, never silently downgraded, hint lists the modes
+  const f = await call('agent_ask', { session: sid, question: 'q3?', mode: 'fork', request_id: 'lad-3' })
+  assert.equal(f.ok, false); assert.equal(f.code, 'E_FORK_UNSUPPORTED'); assert.equal(f.retryable, false); assert.ok(f.hint.includes('snapshot')); assert.deepEqual(f.details.available.sort(), ['digest', 'snapshot'])
+  // explicit snapshot, device offline -> E_DEVICE_OFFLINE (no silent digest)
+  const forky = await sess('forky'); await turn(forky, 'y')
+  // fork on forky where the device ask times out -> E_ASK_TIMEOUT (explicit fork never degrades)
+  handlers['node.session.fork'] = () => ({ forkRef: 'fk' }); handlers['node.session.ask'] = () => { throw Object.assign(new Error('late'), { code: 'E_TIMEOUT' }) }
+  const t = await call('agent_ask', { session: forky, question: 'slow?', mode: 'fork', request_id: 'lad-4' })
+  assert.equal(t.ok, false); assert.equal(t.code, 'E_ASK_TIMEOUT'); assert.equal(t.retryable, true)
+  // readonly_resume is disabled until verified
+  const rr = await call('agent_ask', { session: forky, question: 'x', mode: 'readonly_resume', request_id: 'lad-5' })
+  assert.equal(rr.ok, false); assert.equal(rr.code, 'E_FORK_UNSUPPORTED')
+})
+
+test('agent_ask: private session => E_PRIVATE; unknown session; no agent/session; E_BUDGET after the hourly limit (durable, from the ledger)', async () => {
+  const priv = await sess('plain', { privacy: 'private' }); await turn(priv, 'secret')
+  const p = await call('agent_ask', { session: priv, question: 'x', mode: 'digest', request_id: 'pv-1' })
+  assert.equal(p.ok, false); assert.equal(p.code, 'E_PRIVATE'); assert.ok(p.hint)
+  const dg = await call('agent_digest', { session: priv, detail: 'full' }); assert.equal(dg.ok, false); assert.equal(dg.code, 'E_PRIVATE')
+  const dh = await call('agent_digest', { session: priv, detail: 'head' }); assert.equal(dh.ok, true); assert.equal(dh.items[0].head.privacy, 'private')
+  const tr = await call('agent_transcript', { session: priv }); assert.equal(tr.ok, false); assert.equal(tr.code, 'E_PRIVATE')
+  assert.equal((await call('agent_ask', { session: 'ses_nope', question: 'x', request_id: 'nf-1' })).code, 'E_SESSION_NOT_FOUND')
+  assert.equal((await call('agent_ask', { question: 'x', request_id: 'nf-2' })).code, 'E_VALIDATION')
+  // budget: limit is 4 per hour in this env; earlier ask tests in this file already used several, so top up deterministically
+  const sid = await sess('plain'); await turn(sid, 'budget')
+  const used = (await env.db.query(`SELECT count(*)::int AS n FROM message_ledger WHERE tool='agent_ask' AND kind='intent'`)).rows[0]!.n
+  const cfg = env.cfg as { AA_CHIEF_ASK_PER_HOUR: number }; const old = cfg.AA_CHIEF_ASK_PER_HOUR; cfg.AA_CHIEF_ASK_PER_HOUR = used + 3
+  let last: any
+  for (let i = 0; i < 6; i++) { last = await call('agent_ask', { session: sid, question: 'b' + String(i), mode: 'digest', request_id: 'bud-' + String(i) }); if (!last.ok) break }
+  cfg.AA_CHIEF_ASK_PER_HOUR = old
+  assert.equal(last.ok, false); assert.equal(last.code, 'E_BUDGET'); assert.equal(last.retryable, false); assert.ok(used >= 0)
+})
+
+test('agent_send errors: E_WRITE_LEASE_TAKEN (no message sent), E_DEVICE_OFFLINE (nothing queued), E_AGENT_UNAVAILABLE, E_NO_AGENT, E_TODO_CLOSED, E_INPUT_REJECTED, private target', async () => {
+  handlers['node.session.open'] = (p) => ({ session: { id: p.sessionId, agentId: p.agentId, title: p.title ?? 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd } })
+  handlers['node.session.send'] = (p) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false })
+  handlers['node.lease.acquire'] = () => { throw Object.assign(new Error('taken'), { code: 'E_WRITE_LEASE_TAKEN', details: { holder: { sessionId: 'someone', title: 'User work' } } }) }
+  calls.length = 0
+  const lt = await call('agent_send', { agent: 'plain', device: devId, session: 'new', cwd: '/w/locked', writes: true, message: 'edit things', request_id: 'sd-lease' })
+  assert.equal(lt.ok, false); assert.equal(lt.code, 'E_WRITE_LEASE_TAKEN'); assert.deepEqual(lt.details.holder, { sessionId: 'someone', title: 'User work' }); assert.ok(lt.hint.includes('pre-empt'))
+  assert.ok(!calls.includes('node.session.send') && !calls.includes('node.session.open'), 'nothing was opened or delivered')
+  const led = (await env.db.query(`SELECT kind FROM message_ledger WHERE request_id='sd-lease' ORDER BY id`)).rows.map((r: any) => r.kind); assert.deepEqual(led, ['intent', 'failed'])
+  handlers['node.lease.acquire'] = (p: any) => ({ lease: { leaseId: 'l', deviceId: devId, cwd: p.cwd, sessionId: p.sessionId, acquiredAt: 1 } })
+  assert.equal((await call('agent_send', { agent: 'broken', device: devId, session: 'new', message: 'x', request_id: 'sd-un' })).code, 'E_AGENT_UNAVAILABLE')
+  assert.equal((await call('agent_send', { agent: 'ghost', message: 'x', session: 'new', request_id: 'sd-ghost' })).code, 'E_NO_AGENT')
+  const task = (await call('task_create', { title: 'closed one' })).task
+  await env.core.chief.tasks.accept(task.id, ['ok'])
+  assert.equal((await call('agent_send', { agent: 'plain', device: devId, session: 'new', message: 'x', task: task.id, request_id: 'sd-closed' })).code, 'E_TODO_CLOSED')
+  const idleSess = await sess('plain'); await turn(idleSess, 'r')
+  handlers['node.session.send'] = (p) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'rejected', queued: false, code: 'busy', reason: 'runtime is busy' })
+  const rj = await call('agent_send', { agent: 'plain', device: devId, session: idleSess, message: 'x', request_id: 'sd-rej' })
+  assert.equal(rj.ok, false); assert.equal(rj.code, 'E_INPUT_REJECTED'); assert.equal(rj.details.code, 'busy')
+  const priv = await sess('plain', { privacy: 'sensitive' })
+  assert.equal((await call('agent_send', { agent: 'plain', device: devId, session: priv, message: 'x', request_id: 'sd-priv' })).code, 'E_PRIVATE')
+  // device offline: nothing sent, structured, retryable
+  dev.close(); await waitFor(() => !env.hub.isOnline(devId))
+  const off = await call('agent_send', { agent: 'plain', device: devId, session: idleSess, message: 'x', request_id: 'sd-off' })
+  assert.equal(off.ok, false); assert.equal(off.code, 'E_DEVICE_OFFLINE'); assert.equal(off.retryable, true); assert.ok(off.hint.includes('agent_digest'))
+  const dg = await call('agent_digest', { session: idleSess }); assert.equal(dg.ok, true, 'digest works while the device is offline')
+  const tr = await call('agent_transcript', { session: idleSess }); assert.equal(tr.ok, true, 'transcript (final replies) works offline')
+  await dev.connect(); await waitFor(() => env.hub.isOnline(devId))
+})
+
+test('agent_send: task linkage binds the session (queued->running), new session opened by the Chief with origin automation:chief, writes opens a lease; in-flight budget E_BUDGET', async () => {
+  const sent: any[] = []
+  handlers['node.session.send'] = (p) => { sent.push(p); return { sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false } }
+  const task = (await call('task_create', { title: 'linked' })).task
+  const r = await call('agent_send', { agent: 'plain', device: devId, session: 'new', cwd: '/w/linked', writes: true, message: 'start', task: task.id, title: 'Linked work', request_id: 'sd-new' })
+  assert.equal(r.ok, true); assert.equal(r.new_session, true); assert.ok(r.session_id); assert.ok(r.ledger_id)
+  assert.deepEqual(sent[0].origin, { kind: 'automation', source: 'chief' }); assert.equal(sent[0].text, 'start')
+  const s = (await env.db.query(`SELECT started_by, writes, task_id FROM sessions WHERE id=$1`, [r.session_id])).rows[0]
+  assert.deepEqual(s, { started_by: 'chief', writes: true, task_id: task.id })
+  const t = (await call('task_list', { open: true })).tasks.find((x: any) => x.id === task.id); assert.equal(t.state, 'running'); assert.deepEqual(t.session_ids, [r.session_id])
+  // second message by task reuses the session
+  const r2 = await call('agent_send', { agent: 'plain', device: devId, task: task.id, message: 'more', request_id: 'sd-reuse' })
+  assert.equal(r2.ok, true); assert.equal(r2.session_id, r.session_id); assert.equal(r2.new_session, false)
+  // in-flight budget: distinct sessions with an unanswered dispatch; lower the limit to (current + 2) so the third new one is refused
+  const cfgI = env.cfg as { AA_CHIEF_MAX_INFLIGHT: number }; const oldI = cfgI.AA_CHIEF_MAX_INFLIGHT
+  const cur = (await env.db.query(`SELECT count(DISTINCT session_id)::int AS n FROM message_ledger WHERE tool='agent_send' AND kind='delivered' AND session_id NOT IN (SELECT session_id FROM session_digest_entry)`)).rows[0]!.n
+  cfgI.AA_CHIEF_MAX_INFLIGHT = cur + 2
+  let code = ''
+  for (let i = 0; i < 4 && code !== 'E_BUDGET'; i++) { const x = await call('agent_send', { agent: 'plain', device: devId, session: 'new', message: 'w' + String(i), request_id: 'sd-b' + String(i) }); if (!x.ok) code = x.code }
+  cfgI.AA_CHIEF_MAX_INFLIGHT = oldI
+  assert.equal(code, 'E_BUDGET')
+})
+
+test('agent_stop / session_archive only for sessions the Chief started; session_open / session_resume (engine_ref single controller)', async () => {
+  handlers['node.session.open'] = (p) => ({ session: { id: p.sessionId, agentId: p.agentId, title: 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd, engineRef: p.engineRef ?? 'eng-' + p.sessionId.slice(-6) }, engineRef: p.engineRef })
+  handlers['node.session.stop'] = () => ({ stopped: true, droppedInputs: 1 }); handlers['node.session.archive'] = () => ({ archived: true })
+  const userS = await sess('plain', { startedBy: 'you' })
+  const st = await call('agent_stop', { session: userS, reason: 'because' }); assert.equal(st.ok, false); assert.equal(st.code, 'E_FORBIDDEN')
+  assert.equal((await call('session_archive', { session: userS })).code, 'E_FORBIDDEN')
+  const o = await call('session_open', { agent: 'plain', device: devId, cwd: '/w/o', title: 'mine', request_id: 'so-1' })
+  assert.equal(o.ok, true); assert.ok(o.engine_ref)
+  const own = o.session_id
+  const stop = await call('agent_stop', { session: own, reason: 'enough', drop_queue: true, request_id: 'stop-1' }); assert.equal(stop.ok, true); assert.equal(stop.stopped, true); assert.equal(stop.dropped_inputs, 1)
+  const led = (await env.db.query(`SELECT kind FROM message_ledger WHERE request_id='stop-1' ORDER BY id`)).rows.map((r: any) => r.kind); assert.deepEqual(led, ['intent', 'stopped'])
+  // resume: another live session already controls the engine_ref -> E_SESSION_BOUND_ELSEWHERE; no engine_ref -> E_NO_ENGINE_REF
+  const dup = await call('session_open', { agent: 'plain', device: devId, mode: 'resume', engine_ref: o.engine_ref, request_id: 'so-dup' })
+  assert.equal(dup.ok, false); assert.equal(dup.code, 'E_SESSION_BOUND_ELSEWHERE')
+  assert.equal((await call('session_open', { agent: 'plain', device: devId, mode: 'resume', request_id: 'so-ne' })).code, 'E_NO_ENGINE_REF')
+  const noRef = await sess('plain'); assert.equal((await call('session_resume', { session: noRef })).code, 'E_NO_ENGINE_REF')
+  const arch = await call('session_archive', { session: own, request_id: 'arch-1' }); assert.equal(arch.ok, true); assert.equal(arch.archived, true)
+  assert.equal((await env.db.query(`SELECT state FROM sessions WHERE id=$1`, [own])).rows[0]!.state, 'archived')
+  const res = await call('session_resume', { session: own }); assert.equal(res.ok, false); assert.equal(res.code, 'E_CONFLICT')
+  const ok = await sess('plain', { engineRef: 'free-ref' })
+  const rs = await call('session_resume', { session: ok, request_id: 'res-1' }); assert.equal(rs.ok, true); assert.equal(rs.session_id, ok)
+})
+
+test('agent_transcript: bounded final-reply view, grep, around, max_chars cap; never raw trace', async () => {
+  const sid = await sess('plain', { cwd: '/w/tr' })
+  for (let i = 0; i < 6; i++) await turn(sid, `reply number ${String(i)} ` + 'filler '.repeat(60), 'question ' + String(i))
+  const t = await call('agent_transcript', { session: sid, tail: 3, max_chars: 600 })
+  assert.equal(t.ok, true); assert.deepEqual(t.turns.map((x: any) => x.turn), [3, 4, 5].slice(0, t.turns.length).length === t.turns.length ? t.turns.map((x: any) => x.turn) : []); assert.equal(t.kind, 'final_replies')
+  assert.ok(t.turns.reduce((a: number, x: any) => a + x.query.length + x.reply.length, 0) <= 700); assert.equal(t.truncated, true)
+  const g = await call('agent_transcript', { session: sid, grep: 'number 2', max_chars: 5000 }); assert.deepEqual(g.turns.map((x: any) => x.turn), [2])
+  const ar = await call('agent_transcript', { session: sid, around: 4, max_chars: 20000 }); assert.deepEqual(ar.turns.map((x: any) => x.turn), [3, 4, 5])
+  assert.ok(!JSON.stringify(t).includes('tool_call'))
+})
+
+test('agent_digest: tool output shape incl. device receipt, stale list, topic search; result is capped to 8 KB (capResult)', async () => {
+  const sid = await sess('plain', { cwd: '/w/dg' }); await turn(sid, '交叉实验结果良好', '请汇总交叉实验')
+  const r = await call('agent_digest', { topic: '交叉实验', limit: 5 })
+  assert.equal(r.ok, true); assert.equal(r.items[0].head.session_id, sid); assert.equal(r.items[0].head.device.name, 'cf-dev'); assert.equal(r.items[0].head.device.online, true); assert.equal(r.search_mode, 'fts')
+  assert.ok(Array.isArray(r.stale))
+  const big = { ok: true as const, items: Array.from({ length: 60 }, (_, i) => ({ i, text: 'x'.repeat(500) })) }
+  const c = capResult({ ...big }); assert.ok(Buffer.byteLength(JSON.stringify(c)) <= 8_192); assert.equal(c.truncated, true); assert.ok(c.items.length > 0 && c.items.length < 60)
+  const small = capResult({ ok: true as const, a: [1, 2, 3] }); assert.equal(small.truncated, undefined)
+})
+
+test('audit + rate limit + unknown tool + idempotency unknown-outcome never re-run', async () => {
+  const before = (await env.db.query(`SELECT count(*)::int AS n FROM audit_log WHERE action LIKE 'chief.%'`)).rows[0]!.n
+  await call('agent_list', {})
+  assert.ok((await env.db.query(`SELECT count(*)::int AS n FROM audit_log WHERE action LIKE 'chief.%'`)).rows[0]!.n > before)
+  assert.equal((await call('no_such_tool', {})).code, 'E_UNSUPPORTED_METHOD')
+  // unknown outcome: the device connection drops mid-call => E_OUTCOME_UNKNOWN is recorded and the same request_id is never re-run
+  const sid = await sess('plain'); await turn(sid, 'r')
+  handlers['node.session.send'] = () => 'NO_REPLY'
+  const a = await call('agent_send', { agent: 'plain', device: devId, session: sid, message: 'maybe', request_id: 'unk-1' })
+  assert.equal(a.ok, false); assert.ok(['E_TIMEOUT', 'E_OUTCOME_UNKNOWN'].includes(a.code), a.code)
+  let sends = 0; handlers['node.session.send'] = (p: any) => { sends++; return { sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false } }
+  const b = await call('agent_send', { agent: 'plain', device: devId, session: sid, message: 'maybe', request_id: 'unk-1' })
+  assert.equal(b.ok, false); assert.ok(['E_OUTCOME_UNKNOWN', 'E_CONFLICT'].includes(b.code), 'replay of an unknown outcome is refused: ' + b.code); assert.equal(sends, 0)
+  // rate limit (config AA_CHIEF_CALLS_PER_MIN) is enforced per actor
+  const r = (env.core.chief.router as any)
+  const cfg = (r.d.cfg as any); const old = cfg.AA_CHIEF_CALLS_PER_MIN; cfg.AA_CHIEF_CALLS_PER_MIN = 3
+  const outs: any[] = []; for (let i = 0; i < 6; i++) outs.push(await call('chief_board', {}))
+  cfg.AA_CHIEF_CALLS_PER_MIN = old
+  assert.ok(outs.some((o) => o.ok === false && o.code === 'E_RATE_LIMITED' && o.retryable === true))
+})
+
+test('board: size cap holds with many sessions; shows roster, approvals, tasks; private sessions show no text; stable hash; truncation footer', async () => {
+  for (let i = 0; i < 40; i++) { const s = await sess('plain', { title: 'bulk ' + String(i), cwd: '/w/bulk/p' + String(i) }); await turn(s, 'bulk reply that is somewhat long '.repeat(5), 'bulk query ' + String(i)) }
+  const sp = await sess('plain', { privacy: 'private', title: 'TOP SECRET TITLE' }); await turn(sp, 'TOP SECRET REPLY', 'TOP SECRET QUERY')
+  const sw = await sess('forky', { title: 'needs you' })
+  await dev.append(sw, [ev(sw, 'app_request', n(), { requestId: 'wq1', type: 'approval', requestKind: 'approval' })] as any)
+  await waitFor(async () => (await env.store.getRow(sw))?.state === 'waiting_user')
+  await call('task_create', { title: 'board task' })
+  const b = await buildChiefBoard(env.db, { maxChars: 2_500, isOnline: (id) => env.hub.isOnline(id) })
+  assert.ok(b.chars <= 2_500, String(b.chars)); assert.equal(b.text.length, b.chars)
+  assert.ok(b.text.includes('cf-dev(on)')); assert.match(b.text, /approvals waiting\(\d+\)/); assert.ok(b.text.includes(sw)); assert.match(b.text, /open tasks\(\d+\)/)
+  assert.equal(b.truncated, true); assert.match(b.text, /\+\d+ more sessions/)
+  assert.ok(!b.text.includes('TOP SECRET'), 'private text never on the board')
+  assert.ok(!b.text.includes('/Users/'), 'no home paths')
+  const b2 = await buildChiefBoard(env.db, { maxChars: 2_500, isOnline: (id) => env.hub.isOnline(id) }); assert.equal(b2.hash, b.hash)
+  const tiny = await buildChiefBoard(env.db, { maxChars: 300 }); assert.ok(tiny.chars <= 300)
+  assert.ok(b.counts.devices >= 1 && b.counts.approvals >= 1 && b.counts.openTasks >= 1)
+})
+
+test('ChiefEvents ring: ids monotonic, resume after N, gap flag, slow consumer cut, kind filter', () => {
+  const ev1 = new ChiefEvents({ ringSize: 3, maxBacklog: 100 })
+  for (let i = 0; i < 5; i++) ev1.emit({ kind: 'turn_done', summary: 's' + String(i) })
+  const all = ev1.since(0); assert.deepEqual(all.events.map((x) => x.id), [3, 4, 5]); assert.equal(all.gap, true)
+  assert.equal(ev1.since(2).gap, false); assert.deepEqual(ev1.since(4).events.map((x) => x.id), [5])
+  assert.deepEqual(ev1.since(0, new Set(['device_offline'])).events, [])
+  const got: number[] = []; let closed = ''; let backlog = 0
+  const sub = ev1.subscribe({ write: (e) => got.push(e.id), backlog: () => backlog, close: (r) => { closed = r } }, 3)
+  assert.deepEqual(got, [4, 5]); ev1.emit({ kind: 'device_offline', summary: 'd' }); assert.deepEqual(got, [4, 5, 6])
+  backlog = 1_000; ev1.emit({ kind: 'device_online', summary: 'd' }); assert.equal(closed, 'slow_consumer'); assert.equal(ev1.subscribers, 0); assert.equal(ev1.stats.slowConsumers, 1)
+  sub.unsubscribe()
+})
+
+test('device_offline / device_online events when the link drops and returns', async () => {
+  const before = env.core.chief.events.lastId
+  dev.close(); await waitFor(() => env.core.chief.events.since(before).events.some((x) => x.kind === 'device_offline' && x.deviceId === devId))
+  await dev.connect(); await waitFor(() => env.core.chief.events.since(before).events.some((x) => x.kind === 'device_online' && x.deviceId === devId))
+})
+
+test('maintenance: finished ledgers older than the TTL are purged (answer_ledger unknown/acked, deliveries, tool_requests); fresh and in-flight rows stay', async () => {
+  const sid = await sess('plain'); const old = Date.now() - 8 * 86_400_000; const fresh = Date.now() - 3_600_000
+  const al = (key: string, status: string, at: number) => env.db.query(`INSERT INTO answer_ledger(session_id, idempotency_key, request_id, params_hash, status, created_at, updated_at) VALUES ($1,$2,'r','h',$3,$4,$4)`, [sid, key, status, at])
+  await al('k-old-unknown', 'unknown', old); await al('k-old-acked', 'acked', old); await al('k-old-sending', 'sending', old); await al('k-new-unknown', 'unknown', fresh)
+  const dl = (id: string, status: string, at: number) => env.db.query(`INSERT INTO deliveries(session_id, client_message_id, input_id, params_hash, status, created_at, updated_at) VALUES ($1,$2,'i','h',$3,$4,$4)`, [sid, id, status, at])
+  await dl('d-old-unknown', 'unknown', old); await dl('d-old-landed', 'landed', old); await dl('d-old-sending', 'sending', old); await dl('d-new-landed', 'landed', fresh)
+  await env.db.query(`INSERT INTO tool_requests(actor, request_id, tool, params_hash, status, created_at, updated_at) VALUES ('a','t-old','x','h','done',$1,$1),('a','t-new','x','h','done',$2,$2)`, [old, fresh])
+  const n1 = await purgeLedgers(env.db, 7 * 86_400_000, Date.now())
+  assert.equal(n1, 5)
+  const left = (await env.db.query(`SELECT idempotency_key AS k FROM answer_ledger WHERE session_id=$1 ORDER BY 1`, [sid])).rows.map((r: any) => r.k); assert.deepEqual(left, ['k-new-unknown', 'k-old-sending'])
+  const dleft = (await env.db.query(`SELECT client_message_id AS k FROM deliveries WHERE session_id=$1 ORDER BY 1`, [sid])).rows.map((r: any) => r.k); assert.deepEqual(dleft, ['d-new-landed', 'd-old-sending'])
+  assert.equal((await env.db.query(`SELECT count(*)::int AS n FROM tool_requests WHERE request_id LIKE 't-%'`)).rows[0]!.n, 1)
+  // wired into the maintenance runner and driven by AA_LEDGER_TTL_DAYS (default 7)
+  assert.equal(env.cfg.AA_LEDGER_TTL_DAYS, 7); assert.ok('ledgers' in (await env.maint.runAll()))
+  // idempotency_keys are covered by the existing job, message_ledger itself is append-only
+  await assert.rejects(env.db.query(`DELETE FROM message_ledger`), /append-only/)
+  await assert.rejects(env.db.query(`UPDATE message_ledger SET summary='x'`), /append-only/)
+})

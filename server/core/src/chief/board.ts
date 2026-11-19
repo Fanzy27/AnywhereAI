@@ -1,0 +1,94 @@
+/**
+ * `buildChiefBoard(db)`: the per-turn context block for the Chief (super-agent-tools §3.7 "每轮注入"), hard-capped at `maxChars` (default 2,500). Own work.
+ * Order of importance (what survives truncation first): device roster, pending approvals, open tasks, then one line per session (active first, then last 24 h,
+ * then task-related). The text is deterministic for unchanged state (durations are bucketed) so the bridge only re-injects when `hash` changes.
+ * Private sessions contribute state/title only; sensitive ones never show query/reply text (they have none stored).
+ */
+import { createHash } from 'node:crypto'
+import { LIMITS } from '@anywhereai/protocol'
+import type { Db } from '../db/pool.ts'
+import { truncateText } from '../digest/summarize.ts'
+
+export interface BoardOpts {
+  maxChars?: number
+  now?: number
+  /** live presence; without it the roster shows devices without an online flag */
+  isOnline?: (deviceId: string) => boolean
+  offlineSince?: (deviceId: string) => number | undefined
+}
+export interface Board { text: string; chars: number; hash: string; truncated: boolean; counts: { devices: number; sessions: number; approvals: number; openTasks: number } }
+
+const HOUR = 3_600_000
+const bucket = (ms: number): string => {
+  const m = Math.floor(ms / 60_000)
+  if (m < 5) return '<5m'
+  if (m < 60) return `${String(Math.floor(m / 5) * 5)}m`
+  const h = Math.floor(m / 60)
+  return h < 48 ? `${String(h)}h` : `${String(Math.floor(h / 24))}d`
+}
+/** Keep the last two path segments: enough to recognise a project, never a home directory. */
+export const shortPath = (p: string | null): string => {
+  if (!p) return '-'
+  const parts = p.split(/[\\/]+/).filter(Boolean)
+  return parts.length <= 2 ? p.replace(/^\/Users\/[^/]+|^\/home\/[^/]+|^[A-Za-z]:\\Users\\[^\\]+/, '~') : '…/' + parts.slice(-2).join('/')
+}
+
+export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board> {
+  const max = Math.max(300, o.maxChars ?? LIMITS.chief.boardChars)
+  const now = o.now ?? Date.now()
+  const devices = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; state?: string; engine?: { runtime?: string } }[] } | null }>(
+    `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`)).rows
+  const sessions = (await db.query<{
+    id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; privacy: string; task_id: string | null; last_at: number; pending_requests: string[]
+    live_query: string | null; live_since: number | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
+  }>(
+    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.last_at, s.pending_requests, h.live_query, h.live_since,
+            e.query_summary, e.reply_summary, e.outcome
+       FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
+       LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
+      WHERE s.kind = 'normal' AND s.state <> 'archived' ORDER BY s.last_at DESC, s.id LIMIT 300`)).rows
+  const tasks = (await db.query<{ id: string; title: string; state: string }>(
+    `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
+  const devName = new Map(devices.map((d) => [d.id, d.name]))
+
+  // header + roster
+  const roster = devices.map((d) => {
+    if (!o.isOnline) return d.name
+    if (o.isOnline(d.id)) return `${d.name}(on)`
+    const since = o.offlineSince?.(d.id)
+    return `${d.name}(off${since !== undefined ? ' ' + bucket(now - since) : ''})`
+  })
+  const agents = devices.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => `${a.engine?.runtime ?? a.id}@${d.name}:${a.state ?? '?'}`))
+  const approvals = sessions.filter((s) => s.state === 'waiting_user' || s.pending_requests.length > 0)
+  const head: string[] = ['== Chief board ==', `devices(${String(devices.length)}): ${roster.join(' ') || '-'}`]
+  if (agents.length > 0) head.push(`agents: ${agents.slice(0, 12).join(' ')}${agents.length > 12 ? ` +${String(agents.length - 12)}` : ''}`)
+  head.push(approvals.length > 0 ? `approvals waiting(${String(approvals.length)}): ${approvals.slice(0, 5).map((s) => `${s.id}${s.privacy === 'normal' ? ` "${truncateText(s.title, 24)}"` : ''}`).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
+  head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => `${t.id} ${t.state} "${truncateText(t.title, 28)}"`).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
+
+  // session lines, ranked: active -> last 24 h -> task related -> rest
+  const rank = (s: (typeof sessions)[number]): number => (s.state === 'running' || s.state === 'waiting_user' ? 0 : now - s.last_at < 24 * HOUR ? 1 : s.task_id ? 2 : 3)
+  const ranked = [...sessions].sort((a, b) => rank(a) - rank(b) || b.last_at - a.last_at || (a.id < b.id ? -1 : 1))
+  const line = (s: (typeof sessions)[number]): string => {
+    const base = `${s.id} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${s.state}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
+    if (s.privacy !== 'normal') return `${base} · [${s.privacy}]${s.task_id ? ` · task=${s.task_id}` : ''}`
+    const q = s.state === 'running' ? s.live_query ?? s.query_summary : s.query_summary
+    return `${base}${q ? ` · 「${truncateText(q, 36)}」` : ''}${s.reply_summary && s.state !== 'running' ? ` · last: ${truncateText(s.reply_summary, 60)}` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
+  }
+
+  let text = head.join('\n')
+  let shown = 0
+  const reserve = 90                                   // room for the "+N more" footer
+  for (const s of ranked) {
+    const l = line(s)
+    if (text.length + 1 + l.length + reserve > max) break
+    text += '\n' + l; shown++
+  }
+  const rest = ranked.length - shown
+  let truncated = false
+  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: use agent_digest / agent_sessions` }
+  if (text.length > max) { truncated = true; text = text.slice(0, max - 1) + '…' }
+  return {
+    text, chars: text.length, hash: createHash('sha256').update(text).digest('hex').slice(0, 16), truncated,
+    counts: { devices: devices.length, sessions: sessions.length, approvals: approvals.length, openTasks: tasks.length },
+  }
+}

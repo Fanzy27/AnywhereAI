@@ -15,7 +15,7 @@ import { newId, sha256hex, safeEqual, randomCode, normalizeCode, formatCode } fr
 export type Role = 'device' | 'client'
 export type Principal =
   | { kind: 'admin' }
-  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope }
+  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope; /** the Chief runtime's token: only usable where an endpoint opts in (`authenticate(..., {allowAgent:true})`) */ agent?: boolean }
 
 /** The admin token is always `full`. */
 export const scopeOf = (p: Principal): TokenScope => p.kind === 'admin' ? 'full' : p.scope
@@ -115,19 +115,21 @@ export class AuthService {
 
   // ── pairing ────────────────────────────────────────────────────────────────────────────────────────────────
   /** Issue a one-time pairing code. Authorisation (device/admin/client) is the caller's job. */
-  async createPairingCode(by: Principal, opts: { label?: string | undefined; ttlSeconds?: number | undefined; role?: Role | undefined; scope?: TokenScope | undefined }): Promise<{ pairingCode: string; expiresAt: number; scope: TokenScope }> {
+  async createPairingCode(by: Principal, opts: { label?: string | undefined; ttlSeconds?: number | undefined; role?: Role | undefined; scope?: TokenScope | undefined; /** mint an agent-scope (Chief) token: `client` role, scope stays 'read' */ agent?: boolean | undefined }): Promise<{ pairingCode: string; expiresAt: number; scope: TokenScope; agent?: true }> {
     requireScope(by, 'full', 'creating pairing codes')          // defence in depth: callers (HTTP, WS link) check too
-    const scope = opts.scope ?? DEFAULT_TOKEN_SCOPE
+    const agent = opts.agent === true
+    if (agent && (opts.role ?? 'device') !== 'client') throw new ProtocolError('E_VALIDATION', 'an agent-scope token must have the client role')
+    const scope = agent ? 'read' : (opts.scope ?? DEFAULT_TOKEN_SCOPE)
     const ttl = Math.min(3_600, Math.max(30, opts.ttlSeconds ?? this.cfg.pairingCodeTtlSec))
     const code = randomCode(10)
     const t = this.now()
     const createdBy = by.kind === 'token' ? by.deviceId : null
     await this.db.query(
-      `INSERT INTO pairing_codes(id, hash, role, prefix, created_by, created_at, expires_at, label, scope) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [newId('pc'), sha256hex(code), opts.role ?? 'device', code.slice(0, 4), createdBy, t, t + ttl * 1000, opts.label ?? null, scope],
+      `INSERT INTO pairing_codes(id, hash, role, prefix, created_by, created_at, expires_at, label, scope, agent_scope) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [newId('pc'), sha256hex(code), opts.role ?? 'device', code.slice(0, 4), createdBy, t, t + ttl * 1000, opts.label ?? null, scope, agent],
     )
-    await this.audit(by, 'pairing.create', 'pairing_code', code.slice(0, 4), { role: opts.role ?? 'device', ttl, scope })
-    return { pairingCode: formatCode(code), expiresAt: t + ttl * 1000, scope }
+    await this.audit(by, 'pairing.create', 'pairing_code', code.slice(0, 4), { role: opts.role ?? 'device', ttl, scope, ...(agent ? { agent: true } : {}) })
+    return { pairingCode: formatCode(code), expiresAt: t + ttl * 1000, scope, ...(agent ? { agent: true as const } : {}) }
   }
 
   /** Exchange a code for a device token. Single use is enforced by one atomic UPDATE. */
@@ -138,8 +140,8 @@ export class AuthService {
     const hash = sha256hex(normalizeCode(params.pairingCode))
     const t = this.now()
     const out = await this.db.tx(async (c) => {
-      const u = await c.query<{ role: Role; id: string; scope: TokenScope }>(
-        `UPDATE pairing_codes SET used_at=$2 WHERE hash=$1 AND used_at IS NULL AND expires_at > $2 RETURNING role, id, scope`, [hash, t])
+      const u = await c.query<{ role: Role; id: string; scope: TokenScope; agent_scope: boolean }>(
+        `UPDATE pairing_codes SET used_at=$2 WHERE hash=$1 AND used_at IS NULL AND expires_at > $2 RETURNING role, id, scope, agent_scope`, [hash, t])
       const row = u.rows[0]
       if (!row) return null
       const deviceId = newId('dev')
@@ -149,7 +151,7 @@ export class AuthService {
       await c.query(`UPDATE pairing_codes SET used_by_device=$2 WHERE id=$1`, [row.id, deviceId])
       const tok = this.mintToken()
       const tokenId = newId('tok')
-      await c.query(`INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope) VALUES ($1,$2,$3,$4,$5,$6,$7)`, [tokenId, deviceId, row.role, tok.hash, tok.prefix, t, row.scope])
+      await c.query(`INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [tokenId, deviceId, row.role, tok.hash, tok.prefix, t, row.scope, row.agent_scope])
       return { deviceId, tokenId, token: tok.raw, role: row.role, scope: row.scope }
     })
     if (!out) {
@@ -171,22 +173,24 @@ export class AuthService {
   }
 
   /** Verify a bearer secret: admin token or device/client token. Rate limited on failure per `ip`. */
-  async authenticate(secret: string | undefined, ip: string): Promise<Principal> {
+  async authenticate(secret: string | undefined, ip: string, opts: { allowAgent?: boolean } = {}): Promise<Principal> {
     this.failures.check('auth:' + ip)
     if (!secret || secret.length > 512) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'missing or malformed credentials') }
     const h = sha256hex(secret)
     if (this.adminHash !== undefined && safeEqual(h, this.adminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
     if (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
-    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
-      `SELECT t.id, t.device_id, t.role, t.scope, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
+    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
+      `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
          FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.hash = $1`, [h])
     const row = r.rows[0]
     if (!row || !safeEqual(row.hash, h)) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid token') }
     if (row.revoked_at !== null || row.dev_revoked !== null) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_TOKEN_REVOKED', 'token was revoked') }
     if (row.expires_at !== null && row.expires_at < this.now()) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'token expired') }
     this.failures.ok('auth:' + ip)
+    // default-deny: an agent-scope token is only valid on endpoints that explicitly opt in
+    if (row.agent_scope && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
     this.touch(row.id)
-    return { kind: 'token', role: row.role, deviceId: row.device_id, tokenId: row.id, scope: row.scope }
+    return { kind: 'token', role: row.role, deviceId: row.device_id, tokenId: row.id, scope: row.scope, ...(row.agent_scope ? { agent: true } : {}) }
   }
 
   /** last_used_at is best-effort and written at most once a minute per token. */

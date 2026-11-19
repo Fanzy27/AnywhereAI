@@ -1,0 +1,135 @@
+/**
+ * HTTP surface of the digest store and the Chief: /api/v1/digest, /sessions/:id/digest, /ledger, /chief/board, /chief/events (SSE), /mcp, /devices/:id/chief-tier. Own work.
+ * Auth: user routes need a normal client/admin token (an agent token is refused there by default); the Chief's own routes (/mcp, /chief/*) accept admin and
+ * agent tokens only. Agent tokens therefore cannot approve proposals, write documents, pair devices or use the client API.
+ */
+import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { z } from 'zod'
+import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
+import type { Hub } from '../hub/hub.ts'
+import type { Principal } from '../auth/service.ts'
+import { requireScope } from '../auth/service.ts'
+import type { RateLimiter } from '../util/ratelimit.ts'
+import type { ChiefService } from './service.ts'
+import { buildChiefBoard } from './board.ts'
+
+const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
+const DigestQ = z.object({
+  session: Id.optional(), agent: Id.optional(), device: Id.optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), q: z.string().max(200).optional(),
+  state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), since: z.coerce.number().int().min(0).optional(), limit: z.coerce.number().int().min(1).max(50).default(10),
+  detail: z.enum(['head', 'entries', 'full']).default('entries'),
+})
+const SessDigestQ = z.object({ limit: z.coerce.number().int().min(1).max(100).default(20), beforeTurn: z.coerce.number().int().min(0).optional() })
+const LedgerQ = z.object({ session: Id.optional(), actor: z.string().max(200).optional(), tool: z.string().max(64).optional(), kind: z.enum(['intent', 'delivered', 'answered', 'failed', 'stopped']).optional(),
+  since: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(0).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) })
+const EventsQ = z.object({ after: z.coerce.number().int().min(0).optional(), kinds: z.string().max(300).optional(), wait: Bool.optional() })
+const TierBody = z.object({ tier: PermissionTierSchema })
+const IdParam = z.object({ id: Id })
+
+export interface ChiefRouteDeps { hub: Hub; chief: ChiefService; rest: RateLimiter }
+
+export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDeps): Promise<void> {
+  const { hub, chief, rest } = d
+  const bearer = (req: FastifyRequest): string | undefined => { const h = req.headers.authorization; return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined }
+  const parse = <T extends z.ZodType>(schema: T, data: unknown): z.infer<T> => {
+    const r = schema.safeParse(data)
+    if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid request', { issues: issuesOf(r.error) as unknown as JsonValue })
+    return r.data
+  }
+  const userAuth = async (req: FastifyRequest, need: 'read' | 'write' | 'full' = 'read'): Promise<Principal> => {
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearer(req), req.ip)
+    if (p.kind === 'token' && p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client or admin token is required')
+    if (need !== 'read') requireScope(p, need, 'this operation')
+    return p
+  }
+  /** Chief runtime: admin or an agent-scope token. */
+  const chiefAuth = async (req: FastifyRequest): Promise<Principal> => {
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearer(req), req.ip, { allowAgent: true })
+    if (p.kind === 'token' && !(p.agent === true && p.role === 'client')) throw new ProtocolError('E_FORBIDDEN', 'an agent-scope (or admin) token is required for the Chief endpoints')
+    return p
+  }
+
+  app.get('/api/v1/digest', async (req) => {
+    await userAuth(req)
+    const q = parse(DigestQ, req.query)
+    return chief.digest.query({ session: q.session, agent: q.agent, device: q.device, cwd: q.cwd, task: q.task, q: q.q, state: q.state, since: q.since, limit: q.limit, detail: q.detail })
+  })
+  app.get('/api/v1/sessions/:id/digest', async (req) => {
+    await userAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(SessDigestQ, req.query)
+    return chief.digest.forSession(id, { limit: q.limit, ...(q.beforeTurn !== undefined ? { beforeTurn: q.beforeTurn } : {}) })
+  })
+  app.delete('/api/v1/sessions/:id/digest', async (req) => {
+    const p = await userAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    await hub.store.require(id)
+    await hub.auth.audit(p, 'digest.forget', 'session', id, {})
+    return chief.digest.forget(id)
+  })
+  app.get('/api/v1/ledger', async (req) => {
+    await userAuth(req)
+    const q = parse(LedgerQ, req.query)
+    return chief.ledger.list(q)
+  })
+  app.put('/api/v1/devices/:id/chief-tier', async (req) => {
+    const p = await userAuth(req, 'full')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(TierBody, req.body)
+    if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    await hub.db.query(`INSERT INTO device_agent_tier(device_id, tier, updated_at, updated_by) VALUES ($1,$2,$3,$4) ON CONFLICT (device_id) DO UPDATE SET tier=EXCLUDED.tier, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by`,
+      [id, b.tier, Date.now(), p.kind === 'token' ? p.deviceId : 'admin'])
+    await hub.auth.audit(p, 'chief.tier', 'device', id, { tier: b.tier })
+    return { deviceId: id, tier: b.tier }
+  })
+  app.get('/api/v1/devices/:id/chief-tier', async (req) => {
+    await userAuth(req)
+    const { id } = parse(IdParam, req.params)
+    return { deviceId: id, tier: await chief.router.tierOf(id) }
+  })
+
+  // ── Chief runtime ───────────────────────────────────────────────────────────────────────────────────────
+  app.get('/api/v1/chief/board', async (req) => {
+    await chiefAuth(req)
+    const b = await buildChiefBoard(hub.db, { maxChars: hub.cfg.AA_CHIEF_BOARD_CHARS, isOnline: (id) => hub.isOnline(id), offlineSince: (id) => hub.offlineSinceOf(id) })
+    return b
+  })
+
+  /** Wake-up feed. SSE by default; `?wait=false` returns the retained events after `after` as JSON (polling clients). Resume with Last-Event-ID or ?after=. */
+  app.get('/api/v1/chief/events', async (req, reply) => {
+    await chiefAuth(req)
+    const q = parse(EventsQ, req.query)
+    const kinds = q.kinds ? new Set(q.kinds.split(',').map((k) => ChiefEventKindSchema.parse(k.trim())) as ChiefEventKind[]) : undefined
+    const le = req.headers['last-event-id']
+    const after = q.after ?? (typeof le === 'string' && /^[0-9]{1,16}$/.test(le) ? Number(le) : undefined)
+    if (q.wait === false) return chief.events.since(after ?? 0, kinds)
+    reply.hijack()
+    const raw = reply.raw
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' })
+    raw.write(': ok\n\n')
+    const ka = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
+    ka.unref()
+    const sink = {
+      write: (e: { id: number; kind: string }) => { raw.write(`id: ${String(e.id)}\nevent: ${e.kind}\ndata: ${JSON.stringify(e)}\n\n`) },
+      backlog: () => raw.writableLength,
+      close: (reason: string) => { clearInterval(ka); try { raw.write(`event: closing\ndata: ${JSON.stringify({ reason })}\n\n`); raw.end() } catch { /* gone */ } },
+    }
+    const sub = chief.events.subscribe(sink, after, kinds)
+    if (sub.gap) raw.write(`event: gap\ndata: ${JSON.stringify({ lastId: chief.events.lastId })}\n\n`)
+    raw.on('close', () => { clearInterval(ka); sub.unsubscribe() })
+  })
+
+  // MCP: Streamable HTTP, stateless JSON responses (see chief/mcp.ts)
+  app.post('/api/v1/mcp', async (req, reply) => {
+    const p = await chiefAuth(req)
+    const out = await chief.mcp.handle(req.body, p)
+    void reply.status(out.status)
+    if (out.body === undefined) return reply.send()
+    return out.body
+  })
+  const noSse = async (_req: FastifyRequest, reply: import('fastify').FastifyReply): Promise<unknown> => { void reply.status(405).header('allow', 'POST'); return { error: { code: 'E_UNSUPPORTED_METHOD', message: 'this MCP endpoint is POST only (no server-initiated stream)' } } }
+  app.get('/api/v1/mcp', noSse)
+  app.delete('/api/v1/mcp', noSse)
+}

@@ -185,7 +185,7 @@ export class DeviceLink {
         }
         return { count }
       }
-      case 'core.digest.push': return { accepted: 0 } // P1: tables reserved, no logic yet
+      case 'core.digest.push': return { accepted: hub.digest ? await hub.digest.push(this.dev(), params as ParamsOf<'core.digest.push'>) : 0 }
       default: throw new ProtocolError('E_UNSUPPORTED_METHOD', 'method not handled by the hub', { method })
     }
   }

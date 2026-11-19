@@ -11,6 +11,8 @@ import type { TicketStore } from '../auth/tickets.ts'
 
 export interface MaintOpts {
   intervalMs: number; ticketSweepMs: number; rawRetentionDays: number; idempotencyTtlHours: number; pairingRetentionHours: number
+  /** finished answer_ledger / deliveries / tool_requests rows older than this are deleted; job is off when undefined */
+  ledgerTtlDays?: number | undefined
   now?: () => number
 }
 export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore }
@@ -18,6 +20,19 @@ export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthSe
 export async function purgeIdempotency(db: Db, ttlMs: number, now: number): Promise<number> {
   const r = await db.query(`DELETE FROM idempotency_keys WHERE created_at < $1`, [now - ttlMs])
   return r.rowCount ?? 0
+}
+
+/**
+ * Delete finished idempotency-ledger rows older than `ttlMs`: answer_ledger 'unknown'/'acked', deliveries 'unknown' and finished ('landed'/'rejected' = acked, 'failed'),
+ * and the Chief's tool_requests ('done'/'unknown'). In-flight ('sending') rows are never touched. After the TTL a replay of the same key is treated as new
+ * (the same window the idempotency_keys cleanup already uses).
+ */
+export async function purgeLedgers(db: Db, ttlMs: number, now: number): Promise<number> {
+  const cut = now - ttlMs
+  const a = await db.query(`DELETE FROM answer_ledger WHERE status IN ('unknown','acked') AND updated_at < $1`, [cut])
+  const d = await db.query(`DELETE FROM deliveries WHERE status IN ('unknown','landed','rejected','failed') AND updated_at < $1`, [cut])
+  const t = await db.query(`DELETE FROM tool_requests WHERE status IN ('done','unknown') AND updated_at < $1`, [cut])
+  return (a.rowCount ?? 0) + (d.rowCount ?? 0) + (t.rowCount ?? 0)
 }
 
 export class Maintenance {
@@ -35,6 +50,8 @@ export class Maintenance {
     this.every('pairingCodes', this.o.intervalMs, async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000))
     this.every('idempotencyKeys', this.o.intervalMs, async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now))
     this.every('streamTickets', this.o.ticketSweepMs, async () => this.d.tickets.sweep())
+    const ttl = this.o.ledgerTtlDays
+    if (ttl !== undefined) this.every('ledgers', this.o.intervalMs, async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now))
   }
   stop(): void { for (const t of this.timers) clearInterval(t); this.timers = [] }
   get active(): number { return this.timers.length }
@@ -46,7 +63,9 @@ export class Maintenance {
     return out
   }
   private jobs(): [string, () => Promise<number>][] {
+    const ttl = this.o.ledgerTtlDays
     return [
+      ...(ttl !== undefined ? [['ledgers', async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now)] as [string, () => Promise<number>]] : []),
       ['pruneRaw', async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000)],
       ['pairingCodes', async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000)],
       ['idempotencyKeys', async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now)],

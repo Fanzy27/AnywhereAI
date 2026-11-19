@@ -38,6 +38,12 @@ export class Hub {
   readonly metrics = { slowDeviceSockets: 0, connects: 0, replacedLinks: 0 }
   private readonly links = new Map<string, DeviceLink>()
   private readonly presence = new Map<string, Presence>()
+  /** wall-clock time this hub process started (a device never seen since then counts as offline since this instant) */
+  readonly startedAt = Date.now()
+  private readonly offlineSince = new Map<string, number>()
+  private readonly onlineListeners = new Set<(deviceId: string, online: boolean) => void>()
+  /** Digest store (core.digest.push); set by boot, undefined in unit setups that do not need it. */
+  digest: { push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number> } | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -58,11 +64,20 @@ export class Hub {
     this.metrics.connects++
     if (old && old !== link) { this.metrics.replacedLinks++; old.close(CLOSE.replaced, 'replaced by a newer connection') }
     this.presence.set(deviceId, { state: 'online' })
+    this.offlineSince.delete(deviceId)
+    this.fireOnline(deviceId, true)
   }
   detach(link: DeviceLink): void {
     const id = link.deviceId
-    if (id !== undefined && this.links.get(id) === link) { this.links.delete(id); this.presence.set(id, { state: 'offline' }) }
+    if (id !== undefined && this.links.get(id) === link) { this.links.delete(id); this.presence.set(id, { state: 'offline' }); this.offlineSince.set(id, Date.now()); this.fireOnline(id, false) }
   }
+  /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
+  onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
+  private fireOnline(deviceId: string, online: boolean): void {
+    for (const l of this.onlineListeners) { try { l(deviceId, online) } catch (e) { this.log.error({ err: (e as Error).message }, 'online listener failed') } }
+  }
+  /** Since when the device has been offline (epoch ms); undefined while online. */
+  offlineSinceOf(deviceId: string): number | undefined { return this.isOnline(deviceId) ? undefined : (this.offlineSince.get(deviceId) ?? this.startedAt) }
   isOnline(deviceId: string): boolean { return this.links.get(deviceId)?.isOpen === true }
   get onlineDevices(): string[] { return [...this.links.keys()] }
   presenceOf(deviceId: string): Presence { return this.presence.get(deviceId) ?? { state: this.isOnline(deviceId) ? 'online' : 'offline' } }
@@ -220,10 +235,10 @@ export class Hub {
     const pending: string[] = s.pending_requests
     if (!pending.includes(input.requestId)) throw new ProtocolError('E_CONFLICT', `requestId ${input.requestId} is not a pending app_request for this session (unknown or already resolved)`)
 
-    // Enforce answer text size limits (question answers: each value <= 10_000 bytes UTF-8)
+    // Enforce answer text size limits (question answers: each value <= LIMITS.answerValueMaxBytes bytes UTF-8)
     if (input.answers) {
       for (const [k, v] of Object.entries(input.answers)) {
-        if (utf8ByteLength(v) > LIMITS.digest.replyText * 10) throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `answer value for "${k}" exceeds the size limit`)
+        if (utf8ByteLength(v) > LIMITS.answerValueMaxBytes) throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `answer value for "${k}" exceeds the size limit`)
       }
     }
 

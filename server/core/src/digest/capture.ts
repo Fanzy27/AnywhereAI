@@ -1,0 +1,160 @@
+/**
+ * Fold one turn's root-agent events into the facts a digest entry needs (super-agent-tools §3.3). Own work. Pure (no I/O): `TurnFold`.
+ *  - query    = the first root `user_message` of the turn (fallback: `turn_started.input`)
+ *  - reply    = the LAST assistant text block of the root agent, and only if it came after the last root tool call (text before a tool call is narration);
+ *               phase `commentary` blocks (Codex) never win over a non-commentary block; intermediate blocks are never kept
+ *  - tools    = counts per tool name; files = distinct paths of root edit tools (cap 20 stored, total counted)
+ *  - sub-agent (agentPath non-empty) events are ignored entirely: sub-agent turns are not part of the root digest
+ */
+import { LIMITS } from '@anywhereai/protocol'
+import { headTail } from './summarize.ts'
+
+export interface TurnEvent { seq: number; kind: string; payload: Record<string, unknown>; agentPath: string[]; receivedAt: number }
+
+/** Keeps a text's first `HEAD` chars, last `TAIL` chars and total length: enough to build "first 3000 + last 800" without holding a huge reply. */
+class TextCollector {
+  len = 0
+  private head = ''
+  private tail = ''
+  static readonly HEAD = LIMITS.digest.replyText
+  static readonly TAIL = 800
+  add(s: string): void {
+    this.len += s.length
+    if (this.head.length < TextCollector.HEAD) this.head += s.slice(0, TextCollector.HEAD - this.head.length)
+    this.tail = (this.tail + s).slice(-TextCollector.TAIL)
+  }
+  /** The text capped at `max` characters (first 75% + `…` + last part when longer). */
+  value(max: number): { text: string; truncated: boolean } {
+    if (this.len <= TextCollector.HEAD) return headTail(this.head, max)
+    const keepTail = Math.min(TextCollector.TAIL, Math.floor((max - 1) * 0.2))
+    const keepHead = max - 1 - keepTail
+    return { text: this.head.slice(0, keepHead) + '…' + this.tail.slice(this.tail.length - keepTail), truncated: true }
+  }
+}
+
+interface Block { id: string | undefined; phase: string | undefined; text: TextCollector; toolsBefore: number }
+
+export interface TurnFacts {
+  queryText: string
+  queryOrigin: string
+  startedAt: number | undefined
+  endedAt: number | undefined
+  reply: { text: string; len: number; truncated: boolean } | null
+  outcome: 'done' | 'stopped' | 'failed' | 'interrupted' | 'waiting_user'
+  toolsUsed: Record<string, number>
+  files: { paths: string[]; total: number }
+  /** the window held at least one root event that is part of a turn (not just a bare `turn_ended`) */
+  hasContent: boolean
+  explicitTurn: number | undefined
+  turnRef: { fromSeq: number | undefined; toSeq: number | undefined; engineTurnId: string | undefined }
+}
+
+export function originLabel(o: unknown): string {
+  const origin = (o ?? {}) as { kind?: string; source?: string }
+  if (origin.kind === 'automation') return origin.source === 'chief' ? 'chief' : origin.source ? `automation:${origin.source.slice(0, 80)}` : 'automation'
+  if (origin.kind === 'notification') return 'notification'
+  return 'you'
+}
+
+export class TurnFold {
+  private query: string | undefined
+  private queryFromTurnStarted: string | undefined
+  private origin = 'you'
+  private startedAt: number | undefined
+  private cur: Block | undefined
+  private lastFinalish: Block | undefined
+  private lastAny: Block | undefined
+  private toolCount = 0
+  private tools: Record<string, number> = {}
+  private files = new Set<string>()
+  private content = false
+  private end: TurnEvent | undefined
+  private released = false
+  private firstSeq: number | undefined
+
+  feed(e: TurnEvent): void {
+    if (e.agentPath.length > 0) return
+    const p = e.payload
+    this.firstSeq ??= e.seq
+    switch (e.kind) {
+      case 'user_message': {
+        this.content = true; this.closeBlock()
+        if (this.query === undefined && typeof p['input'] === 'string') { this.query = p['input']; this.origin = originLabel(p['origin']) }
+        break
+      }
+      case 'turn_started': {
+        this.content = true; this.closeBlock()
+        this.startedAt ??= e.receivedAt
+        if (typeof p['input'] === 'string' && this.queryFromTurnStarted === undefined) this.queryFromTurnStarted = p['input']
+        break
+      }
+      case 'text_delta': {
+        this.content = true
+        const id = typeof p['messageId'] === 'string' ? p['messageId'] : undefined
+        const phase = typeof p['phase'] === 'string' ? p['phase'] : undefined
+        if (!this.cur || this.cur.id !== id) { this.closeBlock(); this.cur = { id, phase, text: new TextCollector(), toolsBefore: 0 } }
+        this.cur.text.add(String(p['text'] ?? ''))
+        break
+      }
+      case 'message': {
+        if (p['role'] !== 'agent') { if (p['role'] === 'user') this.content = true; break }
+        this.content = true; this.closeBlock()
+        const b: Block = { id: typeof p['id'] === 'string' ? p['id'] : undefined, phase: undefined, text: new TextCollector(), toolsBefore: 0 }
+        b.text.add(String(p['text'] ?? ''))
+        this.cur = b; this.closeBlock()
+        break
+      }
+      case 'text_end': this.closeBlock(); break
+      case 'tool_call_started': {
+        this.content = true
+        // a message with an id keeps accumulating across tool calls only if more deltas with that id arrive; the text so far is narration
+        this.closeBlock()
+        this.toolCount++
+        const name = String(p['toolName'] ?? p['tool'] ?? 'tool').slice(0, 100)
+        this.tools[name] = (this.tools[name] ?? 0) + 1
+        if (p['toolKind'] === 'edit' && Array.isArray(p['locations'])) {
+          for (const l of p['locations'] as { path?: unknown }[]) if (typeof l?.path === 'string' && this.files.size < 1_000) this.files.add(l.path)
+        }
+        break
+      }
+      case 'released': this.released = true; break
+      case 'turn_ended': this.closeBlock(); this.end = e; break
+      default: break
+    }
+  }
+
+  private closeBlock(): void {
+    const b = this.cur
+    if (!b) return
+    this.cur = undefined
+    if (b.text.len === 0) return
+    b.toolsBefore = this.toolCount
+    this.lastAny = b
+    if (b.phase !== 'commentary') this.lastFinalish = b
+  }
+
+  result(maxReply = LIMITS.digest.replyText): TurnFacts | undefined {
+    if (!this.end) return undefined
+    this.closeBlock()
+    const best = this.lastFinalish ?? this.lastAny
+    // text that precedes the turn's last tool call is narration, not a reply
+    const reply = best && best.toolsBefore === this.toolCount ? best : undefined
+    const out = this.end.payload['outcome'] as { kind?: string } | undefined
+    const outcome: TurnFacts['outcome'] = out?.kind === 'aborted' ? (this.released ? 'interrupted' : 'stopped') : out?.kind === 'failed' ? 'failed' : 'done'
+    const v = reply?.text.value(maxReply)
+    const paths = [...this.files]
+    return {
+      queryText: this.query ?? this.queryFromTurnStarted ?? '',
+      queryOrigin: this.origin,
+      startedAt: this.startedAt,
+      endedAt: this.end.receivedAt,
+      reply: reply && v ? { text: v.text, len: reply.text.len, truncated: v.truncated } : null,
+      outcome,
+      toolsUsed: this.tools,
+      files: { paths: paths.slice(0, 20), total: paths.length },
+      hasContent: this.content,
+      explicitTurn: typeof this.end.payload['turn'] === 'number' ? (this.end.payload['turn'] as number) : undefined,
+      turnRef: { fromSeq: this.firstSeq, toSeq: this.end.seq, engineTurnId: typeof this.end.payload['inputId'] === 'string' ? (this.end.payload['inputId'] as string) : undefined },
+    }
+  }
+}

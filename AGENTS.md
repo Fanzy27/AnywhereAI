@@ -41,11 +41,12 @@
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者补发；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
 | 中枢：文档写入管线 `commit()` | ✅ | 五层校验、变更集、撤销、指南已读、审批令牌、`doc_written` 进时间线、中文分词（nodejieba，可回退） |
 | 中枢：答案接口 | ✅ | `POST /sessions/:id/answers`，幂等、`E_OUTCOME_UNKNOWN` 不自动重试 |
-| 中枢测试总数 | ✅ | 105 |
+| 中枢测试总数 | ✅ | 150 |
 | 设备节点 | ✅ | 35 测试；假 CLI 端到端（配对/发现/租约/审批往返/断线去重） |
 | 桌面 IPC | ✅ | smoke 21/21 |
-| 摘要簿业务逻辑 | ⬜ | 只有表；P2 |
-| 总管桥接（anywhere-bridge、MCP 工具、`agent_ask` 降级阶梯） | ⬜ | 设计见 `docs/backend/super-agent-tools.md`；P2 |
+| 摘要簿业务逻辑 | ✅ | 每轮仅存最终回复、脱敏、隐私标记、可插拔摘要器、中英检索、新鲜度；`pullFromDevice` 已实现但**没有自动触发点** |
+| 总管工具（中枢侧 MCP：15 个工具、账本、看板、唤醒事件、`agent_ask` 降级阶梯） | ✅ | 手写 MCP（未引官方 SDK）；`agent_ask` 对目标会话零接触有测试；未连真实 MCP 客户端 |
+| 总管桥接插件 `anywhere-bridge`（dsh 侧） | ⏳ | G4 进行中 |
 | 摄入、推送、调度、飞书/CalDAV | ⬜ | P2+ |
 | 真 fork（Claude/Codex） | ⬜ | 先降级（快照/摘要）；见 `docs/backend/acp-fork-ask.md` |
 | 子智能体树渲染 | ✅ | 工具行下可折叠分组，运行中展开；不让子智能体结束根回合 |
@@ -74,7 +75,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-20 | （本次） | 前端 G1：实时模式解禁审批/提问（幂等键、结果未知、迟到连接快照卡）、子智能体可折叠分组渲染；web 脚本基线 live-api 51、live-integration 22 |
+| 2026-11-20 | （本次） | 中枢 G2：摘要簿、总管 MCP 工具与账本/看板/唤醒事件、agent 令牌作用域、维护清理（answer_ledger 等）、答案大小常量；protocol 158、core 150 |
+| 2026-11-20 | 158b994 | 前端 G1：实时模式解禁审批/提问（幂等键、结果未知、迟到连接快照卡）、子智能体可折叠分组渲染；web 脚本基线 live-api 51、live-integration 22 |
 | 2026-11-19 | 6d22352 | 新增本交接/进度文档与提交前检查（`scripts/check-handoff.mjs`、`scripts/install-hooks.sh`，仅写本仓库 `.git/hooks`）；公开前清理：文档里的个人路径换成占位符（`<REPO>`、`<SPIKE_DIR>`、`<SPIKE_NODE24_BIN>`、`<REFERENCE_REPOS>`、`<HOME>`）；`.claude/`、`.env*` 加入 `.gitignore` 并停止跟踪 `.claude/launch.json`；首次推送到远程 |
 | 2026-11-19 | b58ce89 | 前端第二轮：冲突弹窗、30s 退避＋立即重试、实时模式禁附件、TokenStore；修「横幅查看」按钮 |
 | 2026-11-19 | 03931af | 中枢：多段文档路径、答案接口、快照带待处理请求 |
@@ -105,7 +107,7 @@ cd web && for s in workbench-doc md-roundtrip check-guides check-presets nav-doc
 cd web && node scripts/live-integration.mjs       # 起内嵌 Postgres 中枢，约 90 秒；结束后确认无残留 postgres 进程
 cd desktop && node scripts/smoke.mjs               # 21/21
 ```
-期望基线：protocol 154、docs 88、core 105、node 35、web 脚本 27/31/38✓/51/35/51、live-integration 22、smoke 21/21。
+期望基线：protocol 158、docs 88、core 150、node 35、web 脚本 27/31/38✓/51/35/51、live-integration 22、smoke 21/21。
 
 ## 7. 提交流程与「每次提交前更新本文档」的强制方式
 
@@ -118,7 +120,8 @@ cd desktop && node scripts/smoke.mjs               # 21/21
 
 - 没有用真实 `claude`/`codex` 会话测过适配器（只有假 CLI）；Codex 审批字段名、Claude `tool_use` 行形态按文档推断。
 - 中枢只在内嵌 Postgres 16 上测过；pgvector 路径（`AA_PGVECTOR=1`）未验证；生产需官方 pgvector 镜像。
-- 单实例：事件扇出在进程内存里；多实例未做。
+- 单实例：事件扇出和 `/chief/events` 的 ring 都在进程内存里；重启后 `Last-Event-ID` 会收到 gap；多实例未做。
+- 总管工具：`pullFromDevice` 无自动触发点；`agent_stop`/`session_archive` 只允许停归档 chief 发起的会话（用户会话需确认卡，前端未做）；LLM 摘要器未做；默认设备权限档 `AA_CHIEF_DEFAULT_TIER=act` 偏宽松，待你定。
 - Windows/Linux 未测；nodejieba 原生构建仅验证 macOS arm64（缺失时回退子串匹配）。
 - 前端冲突对话框、连接徽标、审批弹窗、子智能体分组未在浏览器里连真实中枢目视验证。
 - 提问回答在实时模式发「选项 id」，适配器是否按 id 处理未核对（协议里 `answers` 只是字符串映射）。

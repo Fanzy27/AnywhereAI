@@ -25,10 +25,12 @@ import { registerDocRoutes } from '../docs/routes.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import { requireScope } from '../auth/service.ts'
+import type { ChiefService } from '../chief/service.ts'
+import { registerChiefRoutes } from '../chief/routes.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
-const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE) })
+const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false) })
 const MessageBody = z.object({
   text: LongText.min(1), when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
@@ -54,9 +56,9 @@ const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.default
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 
-export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined }
+export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -279,6 +281,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow }: ServerDep
   // document write pipeline (docs/): doc_written is appended to the writer session's timeline (durable seq, same path as every other event), so SSE
   // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
   await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) })
+
+  if (chief) await registerChiefRoutes(app, { hub, chief, rest })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

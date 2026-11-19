@@ -1,0 +1,28 @@
+/** Structured tool errors for the Chief surface: `{ok:false, code, message, retryable, hint?, details?}` (super-agent-tools §4/§8). Own work. */
+import { ProtocolError, isRetryable, type AgentToolError, type ErrorCode, type JsonValue } from '@anywhereai/protocol'
+
+const HINTS: Partial<Record<string, string>> = {
+  E_WRITE_LEASE_TAKEN: 'The directory already has a writer. Do not pre-empt: queue the work, open a read-only session (writes=false), or ask the user.',
+  E_DEVICE_OFFLINE: 'The device is not connected. agent_digest still works offline; agent_ask(mode=auto) falls back to the digest. Retry later or ask the user.',
+  E_FORK_UNSUPPORTED: "This agent cannot fork. Use mode 'snapshot' or 'digest', or 'auto' to pick the best available (the answer states mode_used).",
+  E_WAITING_LOOP: 'The target is waiting for the result of the session you are sending on behalf of. Do not message it; wait for the result.',
+  E_BUDGET: 'Budget exhausted. Ask the user or defer the call.',
+  E_PRIVATE: 'The target is private/sensitive: only its head metadata is readable. Ask the user.',
+  E_TODO_CLOSED: 'The task is done or cancelled. Create a new task.',
+  E_DEVICE_AMBIGUOUS: 'More than one device offers this agent id. Pass device=<id> (see details.candidates).',
+  E_ASK_TIMEOUT: 'The question timed out (the fork/snapshot was reclaimed). Retry once or use mode=digest.',
+  E_OUTCOME_UNKNOWN: 'The call may or may not have taken effect. Verify (agent_sessions / agent_digest) before retrying with a NEW request_id.',
+  E_FORBIDDEN: 'Not allowed for this token or device permission tier. Ask the user.',
+  E_RATE_LIMITED: 'Too many calls; slow down and retry after details.retryAfterMs.',
+}
+
+export function toToolError(e: unknown, extra: { hint?: string; details?: JsonValue } = {}): AgentToolError {
+  if (e instanceof ProtocolError) {
+    const hint = extra.hint ?? HINTS[e.code]
+    const details = extra.details ?? e.details
+    return { ok: false, code: e.code, message: e.message, retryable: isRetryable(e.code), ...(hint ? { hint } : {}), ...(details !== undefined ? { details } : {}) }
+  }
+  return { ok: false, code: 'E_INTERNAL', message: 'internal error', retryable: true }
+}
+
+export const fail = (code: ErrorCode, message: string, details?: JsonValue): ProtocolError => new ProtocolError(code, message, details)

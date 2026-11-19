@@ -1,0 +1,633 @@
+/**
+ * Chief tool router (super-agent-tools §4-§8): the tool implementations behind the MCP endpoint. Own work.
+ *  pipeline per call: schema (Zod) -> rate limit -> permission tier of the target device -> budget -> idempotency (request_id) -> ledger `intent` -> action ->
+ *                     ledger outcome -> audit_log. Errors are always `{ok:false, code, message, retryable, hint?}`; results are capped (default 8 KB).
+ *  invariants: agent_ask NEVER calls deliver / lease / append (it cannot change the target's timeline or lease); agent_send never pre-empts a write lease;
+ *              an unknown outcome is never retried automatically; private/sensitive sessions expose head metadata only.
+ */
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import {
+  ProtocolError, LIMITS, Id, tierAtLeast, isRetryable, TaskStateSchema, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliverWhen,
+} from '@anywhereai/protocol'
+import type { Hub } from '../hub/hub.ts'
+import type { Config } from '../config.ts'
+import type { Principal } from '../auth/service.ts'
+import type { SessionRow } from '../store/rows.ts'
+import type { DigestService, EntryView, DigestItem } from '../digest/service.ts'
+import { truncateText } from '../digest/summarize.ts'
+import { scrubText } from '../digest/scrub.ts'
+import { MessageLedger, ledgerText, type LedgerCtx } from './ledger.ts'
+import { TaskService, TERMINAL } from './tasks.ts'
+import type { ChiefEvents } from './events.ts'
+import { buildChiefBoard } from './board.ts'
+import { toToolError, fail } from './errors.ts'
+
+export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; now?: () => number }
+export interface ToolInfo { name: string; description: string; inputSchema: Record<string, unknown>; tier: 'none' | 'read' | 'act' }
+export type ToolOutcome = ({ ok: true } & Record<string, unknown>) | AgentToolError
+
+const RequestId = z.string().min(4).max(128).regex(/^[A-Za-z0-9._:\-]+$/)
+const Opt = {
+  agent: Id.optional().describe('agent id as returned by agent_list'),
+  device: Id.optional().describe('device id; needed only if several devices offer the same agent id'),
+}
+const DEVICE_RECEIPT = (id: string | null, name: string | undefined, online: boolean): JsonValue => (id ? { id, name: name ?? id, online } : null)
+
+interface DevRow { id: string; name: string; node_hello: { agents?: AgentDecl[] } | null }
+interface Ctx { actor: string; principal: Principal; tool: string }
+
+const snake = (v: unknown): unknown => {
+  if (Array.isArray(v)) return v.map(snake)
+  if (v && typeof v === 'object') {
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()), k === 'toolsUsed' || k === 'details' ? x : snake(x)]))
+  }
+  return v
+}
+
+const stable = (v: unknown): string => JSON.stringify(v, (_k, x: unknown) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x as object).sort(([a], [b]) => (a < b ? -1 : 1))) : x))
+const hashOf = (v: unknown): string => createHash('sha256').update(stable(v)).digest('hex')
+
+/** Shrink a result under `max` bytes: repeatedly halve the largest array; flag `truncated`. */
+export function capResult<T extends Record<string, unknown>>(res: T, max = LIMITS.chief.toolResultBytes): T & { truncated?: true } {
+  const size = (): number => Buffer.byteLength(JSON.stringify(res))
+  let out: Record<string, unknown> = res
+  for (let i = 0; i < 40 && size() > max; i++) {
+    let best: { arr: unknown[]; owner: Record<string, unknown>; key: string } | undefined
+    const walk = (o: unknown): void => {
+      if (!o || typeof o !== 'object') return
+      for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+        if (Array.isArray(v)) { if (v.length > 0 && (!best || JSON.stringify(v).length > JSON.stringify(best.arr).length)) best = { arr: v, owner: o as Record<string, unknown>, key: k }; for (const x of v) walk(x) }
+        else walk(v)
+      }
+    }
+    walk(out)
+    if (!best) break
+    best.owner[best.key] = best.arr.slice(0, Math.floor(best.arr.length / 2))
+    out['truncated'] = true
+  }
+  if (size() > max) {                                       // last resort: long strings
+    const cut = (o: unknown): void => { if (o && typeof o === 'object') for (const [k, v] of Object.entries(o as Record<string, unknown>)) { if (typeof v === 'string' && v.length > 600) (o as Record<string, unknown>)[k] = v.slice(0, 600) + '…'; else cut(v) } }
+    cut(out); out['truncated'] = true
+  }
+  return out as T & { truncated?: true }
+}
+
+export class ToolRouter {
+  private readonly d: ToolDeps
+  private readonly hub: Hub
+  private readonly calls = new Map<string, number[]>()
+  private readonly now: () => number
+  private readonly defs: { name: string; description: string; schema: z.ZodType; tier: 'none' | 'read' | 'act'; run: (c: Ctx, a: any) => Promise<Record<string, unknown>> }[]
+
+  constructor(d: ToolDeps) {
+    this.d = d; this.hub = d.hub; this.now = d.now ?? Date.now
+    const t = (name: string, description: string, tier: 'none' | 'read' | 'act', schema: z.ZodType, run: (c: Ctx, a: any) => Promise<Record<string, unknown>>): (typeof this.defs)[number] => ({ name, description, schema, tier, run })
+    this.defs = [
+      t('agent_list', 'List agents on all paired devices with state, device receipt, fork capability and ask modes.', 'read',
+        z.object({ kind: z.string().max(40).optional(), ...Opt, state: z.string().max(40).optional(), include_offline: z.boolean().default(true) }), (c, a) => this.agentList(c, a)),
+      t('agent_sessions', "List an agent's sessions (not archived by default) with digest freshness and a short rolling summary.", 'read',
+        z.object({ agent: Id, device: Id.optional(), active: z.boolean().optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), limit: z.number().int().min(1).max(50).default(20) }), (c, a) => this.agentSessions(c, a)),
+      t('agent_digest', 'Read the session digest ledger (last query + final reply per turn). Hub database only: works while the device is offline. topic = full-text search.', 'read',
+        z.object({ session: Id.optional(), ...Opt, cwd: z.string().max(4096).optional(), task: Id.optional(), topic: z.string().max(200).optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(),
+          since: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).default(10), detail: z.enum(['head', 'entries', 'full']).default('entries') }), (c, a) => this.agentDigest(c, a)),
+      t('agent_send', 'Dispatch work to an agent session (async). Idempotent by request_id. Never pre-empts a write lease. The result arrives as a turn_done event.', 'act',
+        z.object({ ...Opt, session: z.string().min(1).max(200).optional().describe("session id, or 'new'"), message: z.string().min(1).max(20_000), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(),
+          writes: z.boolean().default(false), task: Id.optional(), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now'), reply_to: z.enum(['chief', 'user']).default('chief'),
+          from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), request_id: RequestId }), (c, a) => this.agentSend(c, a)),
+      t('agent_ask', "Ask a question about a session without disturbing it. mode: auto|fork|snapshot|digest. 'digest' returns the retrieved entries for YOU to reason over (no model call). Never writes into the target.", 'read',
+        z.object({ ...Opt, session: Id.optional(), question: z.string().min(1).max(20_000), mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
+          timeout_s: z.number().int().min(1).max(600).default(90), max_reply_chars: z.number().int().min(1).max(20_000).default(2_000), allow_tools: z.boolean().default(false),
+          fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'), request_id: RequestId.optional() }), (c, a) => this.agentAsk(c, a)),
+      t('agent_transcript', 'Bounded view of a session: per turn the query and FINAL reply text (not the raw trace). Hub database only.', 'read',
+        z.object({ session: Id, tail: z.number().int().min(1).max(50).optional(), turns: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional(), around: z.number().int().min(0).optional(),
+          grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(20_000).default(6_000) }), (c, a) => this.agentTranscript(c, a)),
+      t('agent_stop', 'Stop the running turn of a session you started. Sessions started by the user need their confirmation (not available): ask the user.', 'act',
+        z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
+      t('session_open', 'Open a new or resumed session on a device (writes=true takes the directory write lease; refused if taken).', 'act',
+        z.object({ agent: Id, device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().default(false), task: Id.optional(),
+          mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
+      t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
+        z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
+      t('session_archive', 'Archive a session you started.', 'act', z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
+      t('task_create', 'Create a task (queued).', 'act',
+        z.object({ title: z.string().min(1).max(500), goal: z.string().max(20_000).default(''), done_when: z.array(z.string().max(2_000)).max(50).default([]), agent: Id.optional(), device: Id.optional(), request_id: RequestId.optional() }), (c, a) => this.taskCreate(c, a)),
+      t('task_update', "Update a task (state, progress, result, add_session). 'done' only through task_accept.", 'act',
+        z.object({ task: Id, state: TaskStateSchema.optional(), progress: z.number().min(0).max(1).optional(), result: z.string().max(20_000).optional(), title: z.string().max(500).optional(), goal: z.string().max(20_000).optional(), add_session: Id.optional() }), (c, a) => this.taskUpdate(c, a)),
+      t('task_list', 'List tasks.', 'read', z.object({ state: TaskStateSchema.optional(), open: z.boolean().optional(), limit: z.number().int().min(1).max(100).default(30) }), (c, a) => this.taskList(c, a)),
+      t('task_accept', 'Accept a task as done. evidence = digest entry ids and/or short statements; required.', 'act',
+        z.object({ task: Id, evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).min(1).max(50), result: z.string().max(20_000).optional() }), (c, a) => this.taskAccept(c, a)),
+      t('chief_board', 'The compact board of devices, agents, sessions, approvals and open tasks (<= 2,500 chars). `hash` changes only when the content changes.', 'read',
+        z.object({}), () => this.board()),
+    ]
+  }
+
+  list(): ToolInfo[] {
+    return this.defs.map((x) => ({ name: x.name, description: x.description, tier: x.tier, inputSchema: z.toJSONSchema(x.schema, { target: 'draft-7', io: 'input' }) as Record<string, unknown> }))
+  }
+
+  /** Run one tool call. Never throws: every failure is a structured error. */
+  async call(name: string, rawArgs: unknown, principal: Principal): Promise<ToolOutcome> {
+    const def = this.defs.find((x) => x.name === name)
+    const actor = principal.kind === 'admin' ? 'admin' : principal.tokenId
+    if (!def) return toToolError(new ProtocolError('E_UNSUPPORTED_METHOD', `unknown tool ${name}`))
+    const ctx: Ctx = { actor, principal, tool: name }
+    let status = 'ok'
+    let target: string | null = null
+    try {
+      const parsed = def.schema.safeParse(rawArgs ?? {})
+      if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'invalid arguments', { issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) })
+      const a = parsed.data as Record<string, unknown>
+      target = typeof a['session'] === 'string' ? a['session'] : typeof a['task'] === 'string' ? a['task'] : typeof a['agent'] === 'string' ? a['agent'] : null
+      this.rate(actor)
+      const res = await def.run(ctx, a)
+      return capResult({ ok: true as const, ...res })
+    } catch (e) {
+      status = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
+      if (!(e instanceof ProtocolError)) this.hub.log.error({ err: (e as Error).stack, tool: name }, 'chief tool failed')
+      return toToolError(e)
+    } finally {
+      // per-call audit (actor, tool, outcome; never the message text)
+      await this.hub.auth.audit(principal, `chief.${name}`, target ? 'chief_target' : null, target, { status }).catch(() => undefined)
+    }
+  }
+
+  // ── cross-cutting ─────────────────────────────────────────────────────────────────────────────────────────
+  private rate(actor: string): void {
+    const t = this.now(); const win = (this.calls.get(actor) ?? []).filter((x) => x > t - 60_000)
+    if (win.length >= this.d.cfg.AA_CHIEF_CALLS_PER_MIN) throw new ProtocolError('E_RATE_LIMITED', 'too many tool calls', { retryAfterMs: Math.max(1, win[0] as number + 60_000 - t) })
+    win.push(t); this.calls.set(actor, win)
+    if (this.calls.size > 1_000) for (const [k, v] of this.calls) if (v.every((x) => x <= t - 60_000)) this.calls.delete(k)
+  }
+
+  async tierOf(deviceId: string): Promise<PermissionTier> {
+    const r = await this.d.hub.db.query<{ tier: PermissionTier }>(`SELECT tier FROM device_agent_tier WHERE device_id=$1`, [deviceId])
+    return r.rows[0]?.tier ?? this.d.cfg.AA_CHIEF_DEFAULT_TIER
+  }
+  private async needTier(deviceId: string | null, need: PermissionTier, what: string): Promise<void> {
+    if (!deviceId) return
+    const have = await this.tierOf(deviceId)
+    if (!tierAtLeast(have, need)) throw new ProtocolError('E_FORBIDDEN', `the user has granted the Chief "${have}" on this device; ${what} needs "${need}"`, { deviceId, tier: have, required: need })
+  }
+
+  private async devices(): Promise<DevRow[]> {
+    return (await this.hub.db.query<DevRow>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
+  }
+  private async deviceOf(id: string | null): Promise<DevRow | undefined> {
+    return id ? (await this.hub.db.query<DevRow>(`SELECT id, name, node_hello FROM devices WHERE id=$1`, [id])).rows[0] : undefined
+  }
+  private receipt(d: DevRow | undefined, id: string | null): JsonValue { return DEVICE_RECEIPT(id, d?.name, id ? this.hub.isOnline(id) : false) }
+
+  private async resolveAgent(agent: string, device?: string): Promise<{ dev: DevRow; decl: AgentDecl }> {
+    const hits: { dev: DevRow; decl: AgentDecl }[] = []
+    for (const dev of await this.devices()) {
+      if (device && dev.id !== device) continue
+      for (const decl of dev.node_hello?.agents ?? []) if (decl.id === agent) hits.push({ dev, decl })
+    }
+    if (hits.length === 0) throw new ProtocolError('E_NO_AGENT', 'no such agent' + (device ? ' on that device' : ''))
+    if (hits.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several devices offer this agent id', { candidates: hits.map((h) => ({ id: h.dev.id, name: h.dev.name })) })
+    return hits[0] as { dev: DevRow; decl: AgentDecl }
+  }
+  private declOf(dev: DevRow | undefined, agentId: string): AgentDecl | undefined { return dev?.node_hello?.agents?.find((a) => a.id === agentId) }
+
+  private async session(id: string): Promise<SessionRow> {
+    const s = await this.hub.store.require(id)
+    if (s.kind === 'ask-fork') throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+    return s
+  }
+  private noPrivate(s: SessionRow, what: string): void {
+    if (s.privacy !== 'normal') throw new ProtocolError('E_PRIVATE', `${what} is not available for a ${s.privacy} session`, { sessionId: s.id, privacy: s.privacy })
+  }
+
+  /** Same actor + request_id + same params => the first response; different params => E_CONFLICT; unknown outcome => E_OUTCOME_UNKNOWN (never re-run). */
+  private async idem(c: Ctx, requestId: string | undefined, args: Record<string, unknown>, fn: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+    if (!requestId) return fn()
+    const { request_id: _r, ...rest } = args
+    const ph = hashOf(rest); const t = this.now(); const db = this.hub.db
+    const ins = await db.query(`INSERT INTO tool_requests(actor, request_id, tool, params_hash, status, created_at, updated_at) VALUES ($1,$2,$3,$4,'sending',$5,$5) ON CONFLICT DO NOTHING`, [c.actor, requestId, c.tool, ph, t])
+    if ((ins.rowCount ?? 0) === 0) {
+      const ex = (await db.query<{ tool: string; params_hash: string; status: string; response: Record<string, unknown> | null; updated_at: number }>(`SELECT tool, params_hash, status, response, updated_at FROM tool_requests WHERE actor=$1 AND request_id=$2`, [c.actor, requestId])).rows[0]
+      if (!ex) throw new ProtocolError('E_INTERNAL', 'tool ledger race')
+      if (ex.tool !== c.tool || ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'request_id reused with different parameters')
+      if (ex.status === 'done' && ex.response) return { ...ex.response, replayed: true }
+      if (ex.status === 'unknown' || (ex.status === 'sending' && ex.updated_at < t - 600_000)) throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier call with this request_id has an unknown outcome; verify, then retry with a new request_id')
+      throw new ProtocolError('E_CONFLICT', 'a call with this request_id is still in flight')
+    }
+    try {
+      const res = await fn()
+      await db.query(`UPDATE tool_requests SET status='done', response=$3::jsonb, updated_at=$4 WHERE actor=$1 AND request_id=$2`, [c.actor, requestId, JSON.stringify(res), this.now()])
+      return res
+    } catch (e) {
+      if (e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN') await db.query(`UPDATE tool_requests SET status='unknown', updated_at=$3 WHERE actor=$1 AND request_id=$2`, [c.actor, requestId, this.now()])
+      else await db.query(`DELETE FROM tool_requests WHERE actor=$1 AND request_id=$2`, [c.actor, requestId])
+      throw e
+    }
+  }
+
+  // ── read tools ────────────────────────────────────────────────────────────────────────────────────────────
+  private async agentList(c: Ctx, a: { kind?: string; agent?: string; device?: string; state?: string; include_offline: boolean }): Promise<Record<string, unknown>> {
+    const counts = new Map((await this.hub.db.query<{ device_id: string; agent_id: string; n: number; running: number }>(
+      `SELECT device_id, agent_id, count(*)::int AS n, count(*) FILTER (WHERE state IN ('running','waiting_user'))::int AS running FROM sessions WHERE state <> 'archived' AND kind='normal' GROUP BY device_id, agent_id`)).rows
+      .map((r) => [`${r.device_id}|${r.agent_id}`, r]))
+    const out: Record<string, unknown>[] = []
+    for (const dev of await this.devices()) {
+      if (a.device && dev.id !== a.device) continue
+      const online = this.hub.isOnline(dev.id)
+      if (!online && !a.include_offline) continue
+      if (!tierAtLeast(await this.tierOf(dev.id), 'read')) continue
+      for (const d of dev.node_hello?.agents ?? []) {
+        if (a.agent && d.id !== a.agent) continue
+        if (a.kind && d.kind !== a.kind) continue
+        const state = online ? d.state : 'offline'
+        if (a.state && state !== a.state) continue
+        const n = counts.get(`${dev.id}|${d.id}`)
+        out.push({
+          id: d.id, name: d.name ?? d.id, kind: d.kind, runtime: d.engine.runtime, model: d.engine.model ?? null, state, device: this.receipt(dev, dev.id),
+          sessions: n?.n ?? 0, active_sessions: n?.running ?? 0, fork: d.capabilities.fork, ask_modes: d.capabilities.ask, steer: d.capabilities.steer, queue: d.capabilities.queue.supported,
+          resume: d.capabilities.resume ?? false, capabilities: snake(d.capabilities) as JsonValue,
+        })
+      }
+    }
+    void c
+    return { agents: out }
+  }
+
+  private async agentSessions(c: Ctx, a: { agent: string; device?: string; active?: boolean; cwd?: string; task?: string; limit: number }): Promise<Record<string, unknown>> {
+    const { dev } = await this.resolveAgent(a.agent, a.device)
+    await this.needTier(dev.id, 'read', 'listing sessions')
+    const w = [`s.device_id = $1`, `s.agent_id = $2`, `s.kind = 'normal'`]; const args: unknown[] = [dev.id, a.agent]
+    if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`); else if (a.active === false) w.push(`s.state = 'idle'`); else w.push(`s.state <> 'archived'`)
+    if (a.task) { args.push(a.task); w.push(`s.task_id = $${String(args.length)}`) }
+    if (a.cwd) { args.push(a.cwd.replace(/[\\%_]/g, (m) => '\\' + m) + '%'); w.push(`s.cwd LIKE $${String(args.length)} ESCAPE '\\'`) }
+    args.push(a.limit)
+    const rows = (await this.hub.db.query<{ id: string; title: string; cwd: string | null; state: string; writes: boolean; queued_count: number; task_id: string | null; privacy: string; started_by: string; turn_count: number; last_at: number; digest_state: string | null; last_turn_at: number | null; rolling_summary: string | null }>(
+      `SELECT s.id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.privacy, s.started_by, s.turn_count, s.last_at, h.digest_state, h.last_turn_at, h.rolling_summary
+         FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id WHERE ${w.join(' AND ')} ORDER BY s.last_at DESC, s.id LIMIT $${String(args.length)}`, args)).rows
+    void c
+    return {
+      device: this.receipt(dev, dev.id),
+      sessions: rows.map((r) => ({ id: r.id, title: r.privacy === 'private' ? '' : r.title, cwd: r.cwd, state: r.state, writes: r.writes, queued: r.queued_count, task_id: r.task_id, privacy: r.privacy, started_by: r.started_by,
+        turn_count: r.turn_count, last_at: r.last_at, digest_state: r.digest_state ?? 'fresh', last_turn_at: r.last_turn_at, rolling_summary: r.privacy === 'normal' && r.rolling_summary ? truncateText(r.rolling_summary, 200) : null })),
+    }
+  }
+
+  private async agentDigest(c: Ctx, a: { session?: string; agent?: string; device?: string; cwd?: string; task?: string; topic?: string; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; since?: number; limit: number; detail: 'head' | 'entries' | 'full' }): Promise<Record<string, unknown>> {
+    if (a.session) {
+      const s = await this.session(a.session)
+      await this.needTier(s.device_id, 'read', 'reading the digest')
+      if (s.privacy === 'private' && a.detail === 'full') throw new ProtocolError('E_PRIVATE', 'detail=full is not available for a private session', { sessionId: s.id })
+    }
+    const res = await this.d.digest.query({ session: a.session, agent: a.agent, device: a.device, cwd: a.cwd, task: a.task, q: a.topic, state: a.state, since: a.since, limit: a.limit, detail: a.detail })
+    const devs = new Map((await this.devices()).map((d) => [d.id, d]))
+    const items: DigestItem[] = []
+    for (const it of res.items) {
+      if (it.head.deviceId && !tierAtLeast(await this.tierOf(it.head.deviceId), 'read')) continue
+      items.push(it)
+    }
+    void c
+    return snake({
+      items: items.map((it) => ({ head: { ...it.head, device: this.receipt(devs.get(it.head.deviceId ?? ''), it.head.deviceId) }, entries: it.entries, private: it.private })),
+      asOf: res.asOf, stale: res.stale, ...(res.mode ? { searchMode: res.mode } : {}),
+    }) as Record<string, unknown>
+  }
+
+  private async agentTranscript(c: Ctx, a: { session: string; tail?: number; turns?: [number, number]; around?: number; grep?: string; include_tools: boolean; max_chars: number }): Promise<Record<string, unknown>> {
+    const s = await this.session(a.session)
+    await this.needTier(s.device_id, 'read', 'reading a transcript')
+    this.noPrivate(s, 'agent_transcript')
+    const w = [`session_id = $1`]; const args: unknown[] = [s.id]
+    if (a.turns) { args.push(a.turns[0], a.turns[1]); w.push(`turn BETWEEN $2 AND $3`) }
+    else if (a.around !== undefined) { args.push(Math.max(0, a.around - 1), a.around + 1); w.push(`turn BETWEEN $2 AND $3`) }
+    if (a.grep) { args.push('%' + a.grep.replace(/[\\%_]/g, (m) => '\\' + m) + '%'); w.push(`(reply_text ILIKE $${String(args.length)} ESCAPE '\\' OR query_text ILIKE $${String(args.length)} ESCAPE '\\')`) }
+    args.push(a.tail ?? (a.turns || a.around !== undefined ? 50 : 5))
+    const rows = (await this.hub.db.query<{ turn: number; query_origin: string | null; query_text: string | null; reply_text: string | null; reply_truncated: boolean; reply_len: number; outcome: string; ended_at: number | null; files_touched: unknown; tools_used: unknown; redacted: boolean }>(
+      `SELECT turn, query_origin, query_text, reply_text, reply_truncated, reply_len, outcome, ended_at, files_touched, tools_used, redacted FROM session_digest_entry WHERE ${w.join(' AND ')} ORDER BY turn DESC LIMIT $${String(args.length)}`, args)).rows.reverse()
+    let budget = a.max_chars; let truncated = false
+    const turns: Record<string, unknown>[] = []
+    for (const r of rows) {
+      const q = truncateText(r.query_text ?? '', Math.min(400, Math.max(40, budget)))
+      const left = Math.max(0, budget - q.length)
+      let reply = r.reply_text ?? ''
+      if (reply.length > left) { reply = reply.slice(0, Math.max(0, left - 1)) + (left > 0 ? '…' : ''); truncated = true }
+      budget -= q.length + reply.length
+      turns.push({ turn: r.turn, origin: r.query_origin, query: q, reply, reply_truncated: r.reply_truncated || reply.length < (r.reply_text ?? '').length, reply_len: r.reply_len, outcome: r.outcome, ended_at: r.ended_at, redacted: r.redacted,
+        ...(a.include_tools ? { tools_used: r.tools_used, files_touched: r.files_touched } : {}) })
+      if (budget <= 0) { truncated = true; break }
+    }
+    const head = await this.d.digest.forSession(s.id, { limit: 1 })
+    void c
+    return { session_id: s.id, turns, truncated, kind: 'final_replies', note: 'Final reply text per turn; intermediate trace is not stored. Use the target session itself for raw detail.', freshness: snake(head.head.freshness) as JsonValue,
+      device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
+  }
+
+  private async board(): Promise<Record<string, unknown>> {
+    const b = await buildChiefBoard(this.hub.db, { maxChars: this.d.cfg.AA_CHIEF_BOARD_CHARS, now: this.now(), isOnline: (id) => this.hub.isOnline(id), offlineSince: (id) => this.hub.offlineSinceOf(id) })
+    return { board: b.text, hash: b.hash, chars: b.chars, truncated_board: b.truncated, counts: b.counts }
+  }
+
+  // ── agent_send ────────────────────────────────────────────────────────────────────────────────────────────
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; session?: string; message: string; cwd?: string; title?: string; writes: boolean; task?: string; when: DeliverWhen; reply_to: 'chief' | 'user'; from_session?: string; request_id: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      // 1) resolve the target
+      let sess: SessionRow | undefined
+      let dev: DevRow | undefined
+      let decl: AgentDecl | undefined
+      let agentId: string
+      let created = false
+      if (a.session && a.session !== 'new') {
+        sess = await this.session(a.session)
+        if (a.writes && !sess.writes) throw new ProtocolError('E_VALIDATION', 'writes applies when a session is opened; use session_open or session="new"')
+        dev = await this.deviceOf(sess.device_id); agentId = sess.agent_id; decl = this.declOf(dev, agentId)
+      } else {
+        if (!a.agent) throw new ProtocolError('E_VALIDATION', 'agent is required unless session is an existing session id')
+        const r = await this.resolveAgent(a.agent, a.device)
+        dev = r.dev; decl = r.decl; agentId = a.agent
+      }
+      const deviceId = sess?.device_id ?? dev?.id ?? null
+      await this.needTier(deviceId, 'act', 'dispatching work')
+      if (sess) this.noPrivate(sess, 'agent_send')
+      if (a.writes) await this.needTier(deviceId, 'act', 'a write session')
+      // 2) task
+      let task: Awaited<ReturnType<TaskService['get']>>
+      if (a.task) {
+        task = await this.d.tasks.get(a.task)
+        if (!task) throw new ProtocolError('E_NOT_FOUND', 'task not found')
+        if (TERMINAL.has(task.state)) throw new ProtocolError('E_TODO_CLOSED', `task is ${task.state}`, { taskId: task.id })
+      }
+      // 3) session selection when none was named: task hit -> same cwd idle -> new
+      if (!sess && a.session !== 'new' && dev) {
+        const byTask = a.task ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE task_id=$1 AND device_id=$2 AND agent_id=$3 AND state <> 'archived' AND kind='normal' AND privacy='normal' ORDER BY last_at DESC LIMIT 1`, [a.task, dev.id, agentId])).rows[0] : undefined
+        const byCwd = !byTask && a.cwd && !a.writes ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3 AND state='idle' AND kind='normal' AND privacy='normal' ORDER BY last_at DESC LIMIT 1`, [a.cwd, dev.id, agentId])).rows[0] : undefined
+        const hit = byTask ?? byCwd
+        if (hit) sess = await this.session(hit.id)
+      }
+      // 4) loop protection: never message a session that is waiting for the result of the session we send on behalf of
+      if (sess && a.from_session) await this.loopCheck(sess.id, a.from_session)
+      // 5) budget
+      await this.inflightCheck(c.actor)
+      if (!sess && decl && (decl.state === 'unavailable' || decl.state === 'needs_login')) throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
+      const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: a.task, fromSession: a.from_session }
+      const intent = await this.d.ledger.intent(lc, a.message, { when: a.when, reply_to: a.reply_to, new_session: !sess, writes: a.writes })
+      try {
+        if (!sess) {
+          if (!deviceId) throw new ProtocolError('E_NO_AGENT', 'no device for this agent')
+          const opened = await this.hub.openSession({ deviceId, agentId, mode: 'new', ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.title ? { title: a.title } : {}), writes: a.writes, ...(a.task ? { taskId: a.task } : {}), startedBy: 'chief' })
+          sess = await this.hub.store.require(opened.session.id)
+          created = true
+          lc.sessionId = sess.id
+        }
+        if (a.task && sess.task_id === null) await this.hub.db.query(`UPDATE sessions SET task_id=$2 WHERE id=$1 AND task_id IS NULL`, [sess.id, a.task])
+        const cmid = 'chief:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 40)
+        const res = await this.hub.deliver(sess.id, { text: a.message, when: a.when, clientMessageId: cmid, origin: { kind: 'automation', source: 'chief' } })
+        if (res.landed === 'rejected') {
+          await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null })
+          throw new ProtocolError('E_INPUT_REJECTED', res.reason ?? 'the runtime refused the input', { code: res.code ?? null, reason: res.reason ?? null })
+        }
+        const delivered = await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${res.landed}`, { landed: res.landed, input_id: res.inputId })
+        if (a.task) await this.d.tasks.bindSession(a.task, sess.id)
+        return { session_id: sess.id, input_id: res.inputId, queued: res.queued, landed: res.landed, ledger_id: intent, delivered_ledger_id: delivered, new_session: created, reply_to: a.reply_to, when: a.when,
+          device: this.receipt(await this.deviceOf(sess.device_id), sess.device_id) }
+      } catch (e) {
+        if (!(e instanceof ProtocolError && e.code === 'E_INPUT_REJECTED')) await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error', { code: e instanceof ProtocolError ? e.code : 'E_INTERNAL' }).catch(() => undefined)
+        throw e
+      }
+    })
+  }
+
+  /**
+   * E_WAITING_LOOP. `target` is the session we are about to message, `fromSession` the session we send on behalf of. A loop exists when `target` earlier
+   * dispatched `fromSession` (a delivered agent_send to `fromSession` with from_session = `target`) and `fromSession` has not finished a turn since:
+   * `target` is waiting for exactly that result, so messaging it now would cross the streams.
+   */
+  private async loopCheck(target: string, fromSession: string): Promise<void> {
+    if (target === fromSession) throw new ProtocolError('E_WAITING_LOOP', 'a session cannot be messaged on behalf of itself', { target })
+    const r = await this.hub.db.query<{ id: number }>(
+      `SELECT l.id FROM message_ledger l
+        WHERE l.tool='agent_send' AND l.kind='delivered' AND l.session_id = $2 AND l.from_session = $1
+          AND NOT EXISTS (SELECT 1 FROM session_digest_entry e WHERE e.session_id = $2 AND COALESCE(e.ended_at, 0) >= l.at)
+          AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = $2 AND s.state <> 'archived') LIMIT 1`, [target, fromSession])
+    if (r.rows[0]) throw new ProtocolError('E_WAITING_LOOP', 'the target is waiting for the result of the session you send on behalf of', { target, fromSession })
+  }
+
+  /** In flight = a delivered agent_send (last 6 h) to a live session that has not finished a turn since. Counted per distinct session. */
+  private async inflightCheck(actor: string): Promise<void> {
+    const n = (await this.hub.db.query<{ n: number }>(
+      `SELECT count(DISTINCT l.session_id)::int AS n FROM message_ledger l JOIN sessions s ON s.id = l.session_id
+        WHERE l.actor=$1 AND l.tool='agent_send' AND l.kind='delivered' AND l.at > $2 AND s.state <> 'archived'
+          AND NOT EXISTS (SELECT 1 FROM session_digest_entry e WHERE e.session_id = l.session_id AND COALESCE(e.ended_at, 0) >= l.at)`, [actor, this.now() - 6 * 3_600_000])).rows[0]?.n ?? 0
+    if (n >= this.d.cfg.AA_CHIEF_MAX_INFLIGHT) throw new ProtocolError('E_BUDGET', `too many dispatches in flight (${String(n)}/${String(this.d.cfg.AA_CHIEF_MAX_INFLIGHT)})`, { inflight: n, limit: this.d.cfg.AA_CHIEF_MAX_INFLIGHT })
+  }
+
+  // ── agent_ask: the ladder ─────────────────────────────────────────────────────────────────────────────────
+  private async agentAsk(c: Ctx, a: { agent?: string; device?: string; session?: string; question: string; mode: AskMode | 'auto'; timeout_s: number; max_reply_chars: number; allow_tools: boolean; fork_point: 'last_turn_end' | 'now'; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      let sess: SessionRow
+      if (a.session) sess = await this.session(a.session)
+      else {
+        if (!a.agent) throw new ProtocolError('E_VALIDATION', 'agent or session is required')
+        const { dev } = await this.resolveAgent(a.agent, a.device)
+        const r = (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND kind='normal' AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`, [dev.id, a.agent])).rows[0]
+        if (!r) throw new ProtocolError('E_SESSION_NOT_FOUND', 'the agent has no session to ask about')
+        sess = await this.session(r.id)
+      }
+      const dev = await this.deviceOf(sess.device_id)
+      await this.needTier(sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking')
+      this.noPrivate(sess, 'agent_ask')
+      // budget (durable: counted from the ledger)
+      const asked = (await this.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM message_ledger WHERE actor=$1 AND tool='agent_ask' AND kind='intent' AND at > $2`, [c.actor, this.now() - 3_600_000])).rows[0]?.n ?? 0
+      if (asked >= this.d.cfg.AA_CHIEF_ASK_PER_HOUR) throw new ProtocolError('E_BUDGET', `ask budget exhausted (${String(asked)}/${String(this.d.cfg.AA_CHIEF_ASK_PER_HOUR)} per hour)`, { limit: this.d.cfg.AA_CHIEF_ASK_PER_HOUR })
+      const decl = this.declOf(dev, sess.agent_id)
+      const caps = decl?.capabilities
+      const online = sess.device_id !== null && this.hub.isOnline(sess.device_id)
+      const supports = {
+        fork: caps?.fork === 'native' && caps.ask.includes('fork'),
+        snapshot: !!caps && (caps.ask.includes('snapshot') || caps.fork === 'snapshot'),
+        digest: true,
+        readonly_resume: caps?.resumeReadonlyVerified === true && caps.ask.includes('readonly_resume'),
+      }
+      const available = (Object.keys(supports) as (keyof typeof supports)[]).filter((m) => supports[m])
+      if (a.mode === 'fork' && !supports.fork) throw new ProtocolError('E_FORK_UNSUPPORTED', 'this agent cannot fork', { available, hint: 'use snapshot, digest or auto' })
+      if (a.mode === 'readonly_resume' && !supports.readonly_resume) throw new ProtocolError('E_FORK_UNSUPPORTED', 'readonly_resume is disabled until the runtime is verified (capabilities.resumeReadonlyVerified)', { available })
+      if ((a.mode === 'fork' || a.mode === 'readonly_resume') && !online) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: sess.device_id })
+      if (a.mode === 'snapshot' && supports.snapshot && !online) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: sess.device_id })
+
+      const lc: LedgerCtx = { actor: c.actor, tool: 'agent_ask', sessionId: sess.id, agentId: sess.agent_id, deviceId: sess.device_id ?? undefined, requestId: a.request_id }
+      const intent = await this.d.ledger.intent(lc, a.question, { mode: a.mode, allow_tools: a.allow_tools })
+      const tried: { mode: string; code: string; message: string }[] = []
+      try {
+        const order: ('fork' | 'snapshot' | 'digest')[] = a.mode === 'auto' ? ['fork', 'snapshot', 'digest'] : a.mode === 'digest' ? ['digest'] : a.mode === 'fork' ? ['fork'] : ['snapshot', 'digest']
+        let answered: Record<string, unknown> | undefined
+        for (const m of order) {
+          if (m === 'digest') { answered = await this.askDigest(sess, a); break }
+          if (!supports[m]) { if (a.mode === 'auto') continue; tried.push({ mode: m, code: 'E_FORK_UNSUPPORTED', message: `${m} not supported by this agent` }); continue }
+          if (!online) { if (a.mode === 'auto') { tried.push({ mode: m, code: 'E_DEVICE_OFFLINE', message: 'device is not connected' }); continue } throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: sess.device_id }) }
+          try { answered = await this.askDevice(sess, m, a); break }
+          catch (e) {
+            const code = e instanceof ProtocolError ? e.code : 'E_INTERNAL'
+            // explicit fork never degrades; auto / snapshot continue down the ladder and say so
+            if (a.mode === 'fork' || !(code === 'E_FORK_UNSUPPORTED' || code === 'E_DEVICE_OFFLINE' || code === 'E_ASK_TIMEOUT' || code === 'E_UNSUPPORTED_METHOD')) throw e
+            tried.push({ mode: m, code, message: e instanceof ProtocolError ? e.message : 'failed' })
+          }
+        }
+        if (!answered) throw new ProtocolError('E_FORK_UNSUPPORTED', 'no ask mode available', { available })
+        const res = { ...answered, ...(tried.length > 0 ? { tried, downgraded_from: tried[0]?.mode } : {}), requested_mode: a.mode, available_modes: available, device: this.receipt(dev, sess.device_id), session_id: sess.id, ledger_id: intent }
+        await this.d.ledger.outcome(lc, 'answered', intent, `mode_used=${String(answered['mode_used'])}`, {
+          mode_used: answered['mode_used'] as JsonValue, based_on: answered['based_on'] as JsonValue, answer: typeof answered['answer'] === 'string' ? ledgerText(answered['answer'] as string, 600) : null, tried: tried as unknown as JsonValue })
+        return res
+      } catch (e) {
+        await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error', { code: e instanceof ProtocolError ? e.code : 'E_INTERNAL' }).catch(() => undefined)
+        throw e
+      }
+    })
+  }
+
+  private async askDevice(s: SessionRow, mode: 'fork' | 'snapshot', a: { question: string; timeout_s: number; max_reply_chars: number; allow_tools: boolean; fork_point: 'last_turn_end' | 'now' }): Promise<Record<string, unknown>> {
+    const dev = s.device_id as string
+    const timeoutMs = a.timeout_s * 1_000
+    try {
+      let forkRef: string | undefined
+      if (mode === 'fork') forkRef = (await this.hub.callDevice(dev, 'node.session.fork', { sessionId: s.id, boundary: a.fork_point, writes: false }, 15_000)).forkRef
+      const r = await this.hub.callDevice(dev, 'node.session.ask', {
+        sessionId: s.id, ...(forkRef ? { forkRef } : {}), question: a.question, mode, timeoutMs: Math.max(1_000, timeoutMs), maxReplyChars: a.max_reply_chars, allowTools: a.allow_tools,
+      }, timeoutMs + 5_000)
+      return {
+        answer: truncateText(scrubText(r.answer).text, a.max_reply_chars), answer_kind: 'model_answer', mode_used: r.modeUsed, fork_id: r.forkRef ?? forkRef ?? null,
+        based_on: snake(r.basedOn), cost: null,
+        disclaimer: r.modeUsed === 'fork' ? 'Answered by a read-only fork at the last completed turn boundary; in-flight work is not visible.' : 'Answered from a snapshot at the last completed turn boundary without tools; in-flight work is not visible. Claims of having executed actions are not trustworthy.',
+      }
+    } catch (e) {
+      if (e instanceof ProtocolError && (e.code === 'E_TIMEOUT' || e.code === 'E_OUTCOME_UNKNOWN')) throw new ProtocolError('E_ASK_TIMEOUT', 'the question timed out', { mode })
+      throw e
+    }
+  }
+
+  private async askDigest(s: SessionRow, a: { question: string; max_reply_chars: number }): Promise<Record<string, unknown>> {
+    const r = await this.d.digest.forSession(s.id, { limit: 5 })
+    const entries: EntryView[] = r.entries
+    const latest = entries[0]
+    const live = r.head.freshness.live
+    return {
+      answer: null, answer_kind: 'retrieved_entries', mode_used: 'digest',
+      entries: entries.map((e) => snake({ turn: e.turn, queryOrigin: e.queryOrigin, querySummary: e.querySummary, replySummary: e.replySummary, replyExcerpt: truncateText(e.replyText ?? '', Math.min(700, a.max_reply_chars)), outcome: e.outcome, endedAt: e.endedAt, filesTouched: e.filesTouched })),
+      rolling_summary: r.head.rollingSummary, question: a.question,
+      based_on: { turn: latest?.turn ?? null, as_of: r.head.lastTurnAt, includes_inflight: false, freshness: r.head.freshness.state, running_now: live ? { query: live.query, since_ms: live.sinceMs } : null },
+      cost: { in: 0, out: 0 },
+      disclaimer: 'No model was asked. These are the most recent digest entries (query + final reply per turn); reason over them yourself. They may lag behind the live session' + (live ? ' (a turn is running right now)' : '') + '.',
+    }
+  }
+
+  // ── lifecycle tools ───────────────────────────────────────────────────────────────────────────────────────
+  /** Sessions the user started are theirs: the Chief may stop/archive only what it started itself (no confirmation channel exists yet). */
+  private ownedByChief(s: SessionRow, what: string): void {
+    if (s.started_by !== 'chief') throw new ProtocolError('E_FORBIDDEN', `${what} of a session the user started needs the user's confirmation; ask the user`, { sessionId: s.id, startedBy: s.started_by })
+  }
+
+  private async agentStop(c: Ctx, a: { session: string; reason: string; drop_queue: boolean; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const s = await this.session(a.session)
+      await this.needTier(s.device_id, 'act', 'stopping a session')
+      this.ownedByChief(s, 'stopping')
+      const lc: LedgerCtx = { actor: c.actor, tool: 'agent_stop', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
+      const intent = await this.d.ledger.intent(lc, a.reason, { drop_queue: a.drop_queue })
+      try {
+        const r = await this.hub.stopSession(s.id, a.drop_queue, a.reason)
+        await this.d.ledger.outcome(lc, 'stopped', intent, `stopped=${String(r.stopped)}`, { dropped: r.droppedInputs })
+        return { session_id: s.id, stopped: r.stopped, dropped_inputs: r.droppedInputs, ledger_id: intent, device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
+      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+    })
+  }
+
+  private async sessionOpen(c: Ctx, a: { agent: string; device?: string; cwd?: string; title?: string; writes: boolean; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const { dev, decl } = await this.resolveAgent(a.agent, a.device)
+      await this.needTier(dev.id, 'act', 'opening a session')
+      if (decl.state === 'unavailable' || decl.state === 'needs_login') throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
+      if (a.mode !== 'new' && !a.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engine_ref')
+      if (a.task) { const t = await this.d.tasks.get(a.task); if (!t) throw new ProtocolError('E_NOT_FOUND', 'task not found'); if (TERMINAL.has(t.state)) throw new ProtocolError('E_TODO_CLOSED', `task is ${t.state}`) }
+      if (a.engine_ref) await this.engineFree(dev.id, a.engine_ref)
+      const lc: LedgerCtx = { actor: c.actor, tool: 'session_open', agentId: a.agent, deviceId: dev.id, requestId: a.request_id, taskId: a.task }
+      const intent = await this.d.ledger.intent(lc, `open ${a.mode} ${a.cwd ?? ''}`, { writes: a.writes })
+      try {
+        const r = await this.hub.openSession({ deviceId: dev.id, agentId: a.agent, mode: a.mode, ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.title ? { title: a.title } : {}), writes: a.writes, ...(a.task ? { taskId: a.task } : {}), ...(a.engine_ref ? { engineRef: a.engine_ref } : {}), startedBy: 'chief' })
+        lc.sessionId = r.session.id
+        await this.d.ledger.outcome(lc, 'delivered', intent, `opened ${r.session.id}`, {})
+        if (a.task) await this.d.tasks.bindSession(a.task, r.session.id)
+        return { session_id: r.session.id, engine_ref: r.session.engineRef ?? null, writes: r.session.writes, ledger_id: intent, device: this.receipt(dev, dev.id) }
+      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+    })
+  }
+
+  /** One controller per engine_ref: another live session on the same device bound to it => E_SESSION_BOUND_ELSEWHERE. */
+  private async engineFree(deviceId: string, engineRef: string, exceptSession?: string): Promise<void> {
+    const r = await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE device_id=$1 AND engine_ref=$2 AND state <> 'archived' AND ($3::text IS NULL OR id <> $3) LIMIT 1`, [deviceId, engineRef, exceptSession ?? null])
+    if (r.rows[0]) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'this engine session is already controlled by another session', { sessionId: r.rows[0].id })
+  }
+
+  private async sessionResume(c: Ctx, a: { session: string; writes: boolean; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const s = await this.session(a.session)
+      if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+      await this.needTier(s.device_id, 'act', 'resuming a session')
+      this.noPrivate(s, 'session_resume')
+      if (!s.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'the session has no engine session id, so it cannot be resumed')
+      if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+      await this.engineFree(s.device_id, s.engine_ref, s.id)
+      const lc: LedgerCtx = { actor: c.actor, tool: 'session_resume', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id, requestId: a.request_id }
+      const intent = await this.d.ledger.intent(lc, `resume ${s.id}`, { writes: a.writes })
+      try {
+        const r = await this.hub.openSession({ deviceId: s.device_id, agentId: s.agent_id, mode: 'resume', ...(s.cwd ? { cwd: s.cwd } : {}), title: s.title, writes: a.writes, engineRef: s.engine_ref, sessionId: s.id, startedBy: 'chief' })
+        await this.d.ledger.outcome(lc, 'delivered', intent, `resumed ${r.session.id}`, {})
+        return { session_id: r.session.id, engine_ref: r.session.engineRef ?? s.engine_ref, writes: r.session.writes, ledger_id: intent, device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
+      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+    })
+  }
+
+  private async sessionArchive(c: Ctx, a: { session: string; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const s = await this.session(a.session)
+      await this.needTier(s.device_id, 'act', 'archiving a session')
+      this.ownedByChief(s, 'archiving')
+      const lc: LedgerCtx = { actor: c.actor, tool: 'session_archive', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
+      const intent = await this.d.ledger.intent(lc, `archive ${s.id}`)
+      try {
+        const r = await this.hub.archiveSession(s.id)
+        await this.d.ledger.outcome(lc, 'stopped', intent, `archived=${String(r.archived)}`)
+        return { session_id: s.id, archived: r.archived, ledger_id: intent, device: this.receipt(await this.deviceOf(s.device_id), s.device_id) }
+      } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
+    })
+  }
+
+  // ── tasks ─────────────────────────────────────────────────────────────────────────────────────────────────
+  private async taskCreate(c: Ctx, a: { title: string; goal: string; done_when: string[]; agent?: string; device?: string; request_id?: string }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      let deviceId: string | undefined
+      if (a.agent) { const r = await this.resolveAgent(a.agent, a.device); deviceId = r.dev.id }
+      const t = await this.d.tasks.create(c.actor, { title: a.title, goal: a.goal, doneWhen: a.done_when, agentId: a.agent, deviceId })
+      return { task: snake(t) as JsonValue }
+    })
+  }
+  private async taskUpdate(c: Ctx, a: { task: string; state?: z.infer<typeof TaskStateSchema>; progress?: number; result?: string; title?: string; goal?: string; add_session?: string }): Promise<Record<string, unknown>> {
+    void c
+    if (a.add_session) await this.session(a.add_session)
+    const { task, from } = await this.d.tasks.update(a.task, { state: a.state, progress: a.progress, result: a.result, title: a.title, goal: a.goal, addSession: a.add_session })
+    return { task: snake(task) as JsonValue, from_state: from }
+  }
+  private async taskList(c: Ctx, a: { state?: z.infer<typeof TaskStateSchema>; open?: boolean; limit: number }): Promise<Record<string, unknown>> {
+    void c
+    return { tasks: (await this.d.tasks.list({ state: a.state, open: a.open, limit: a.limit })).map((t) => snake(t) as JsonValue) }
+  }
+  private async taskAccept(c: Ctx, a: { task: string; evidence: (number | string)[]; result?: string }): Promise<Record<string, unknown>> {
+    void c
+    const ids = a.evidence.filter((x): x is number => typeof x === 'number')
+    if (ids.length > 0) {
+      const t = await this.d.tasks.require(a.task)
+      const ok = (await this.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM session_digest_entry e JOIN sessions s ON s.id = e.session_id WHERE e.id = ANY($1::bigint[]) AND (s.task_id = $2 OR s.id = ANY(SELECT jsonb_array_elements_text($3::jsonb)))`, [ids, a.task, JSON.stringify(t.sessionIds ?? [])])).rows[0]?.n ?? 0
+      if (ok !== ids.length) throw new ProtocolError('E_VALIDATION', 'evidence entry ids must be digest entries of sessions bound to this task')
+    }
+    const { task, from } = await this.d.tasks.accept(a.task, a.evidence, a.result)
+    return { task: snake(task) as JsonValue, from_state: from }
+  }
+}
+
+export { isRetryable }
+export type { Ctx as ToolCtx }
