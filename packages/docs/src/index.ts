@@ -1,0 +1,17 @@
+// @anywhereai/docs entry. Modules also have subpath exports (e.g. `@anywhereai/docs/mdTodos`).
+export * from './types.ts'
+export * from './workbench.ts'
+export * from './workbenchDoc.ts'
+export * from './navDoc.ts'
+export * from './mdCore.ts'
+export * from './mdTodos.ts'
+export * from './mdEvents.ts'
+export * from './mdIndex.ts'
+// `isRealDate` also exists in shard.ts (same name, different module); the root entry exposes mdCore's. Use '@anywhereai/docs/shard' for shard's.
+export { JOURNAL_DIR, isoWeek, weeksInYear, journalPathOf, weekPathOf, monthPathOf, shardOf, parseShardPath, legacyJournalRedirect, redirectPath, weekdayOf, newJournalDoc, type ShardKind, type ShardInfo } from './shard.ts'
+export * from './guides.ts'
+export * from './guideSeeds.ts'
+export * from './docTree.ts'
+export * from './approval.ts'
+export * from './allFiles.ts'
+export * from './validate.ts'

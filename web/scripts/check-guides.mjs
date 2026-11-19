@@ -43,7 +43,7 @@ for (const lang of ['zh', 'en']) {
   need(lang, GUIDE_PATHS.projects, 'projects owner rule', ['doc_move', 'E_MOVE_OWNER_SPLIT', 'projects/<'])
   need(lang, GUIDE_PATHS.system, 'system/nav format + codes', ['system/nav', 'type: nav', '## mounted', '## core', 'order', 'area', ...NAV_ERROR_CODES])
   // lib/navDoc.ts is added by another agent: when it exists, every E_NAV_* code it defines must be in system/AGENTS.md
-  const navSrc = new URL('../src/lib/navDoc.ts', import.meta.url).pathname
+  const navSrc = new URL('../../packages/docs/src/navDoc.ts', import.meta.url).pathname
   if (existsSync(navSrc)) need(lang, GUIDE_PATHS.system, 'E_NAV_* codes of lib/navDoc.ts', [...new Set(readFileSync(navSrc, 'utf8').match(/E_NAV_[A-Z_]+/g) ?? [])])
   else console.log('- lib/navDoc.ts not present yet: skipped code cross-check')
   for (const [path, body] of Object.entries(GUIDES[lang])) {
