@@ -1,0 +1,131 @@
+/**
+ * Typed REST client for the hub (`/api/v1`). Own work; pure fetch, no React, no zod (kept out of the main bundle).
+ *  - `Authorization: Bearer <token>`; the token is never logged and never part of an error message.
+ *  - Errors are mapped to the protocol error object `{code, message, details}` (`ApiError`). Server errors arrive as `{error:{...}}`;
+ *    transport failures become `E_NETWORK` (reads) or `E_OUTCOME_UNKNOWN` (writes: the outcome is unknown, never auto-retried);
+ *    timeouts `E_TIMEOUT`; caller aborts `E_ABORTED`.
+ *  - Only idempotent GETs are retried (network error, 429/502/503/504/500), with bounded exponential backoff.
+ */
+export type ClientErrorCode = string   // registry codes (`E_*`) + client-side `E_NETWORK` | `E_ABORTED`
+
+export class ApiError extends Error {
+  readonly code: ClientErrorCode
+  readonly details: unknown
+  readonly status: number
+  constructor(code: ClientErrorCode, message: string, status = 0, details?: unknown) { super(message); this.name = 'ApiError'; this.code = code; this.status = status; this.details = details }
+  toObject(): { code: string; message: string; details?: unknown } { return this.details === undefined ? { code: this.code, message: this.message } : { code: this.code, message: this.message, details: this.details } }
+}
+/** Duck-typed so it survives duplicated module instances (bundled scripts, HMR). */
+export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError || (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'ApiError' && typeof (e as { code?: unknown }).code === 'string')
+
+/** Mirror of ERROR_REGISTRY[*].retryable (packages/protocol/src/errors.ts); scripts/live-api.mjs cross-checks it against the registry. */
+export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_NETWORK'])
+/** Codes after which retrying with the same credentials is pointless: the app should ask the user to reconnect. */
+export const AUTH_CODES: ReadonlySet<string> = new Set(['E_UNAUTHENTICATED', 'E_TOKEN_REVOKED', 'E_FORBIDDEN'])
+
+export interface ClientOptions {
+  /** Called per request so a changed Settings entry applies immediately. */
+  hub: () => { url: string; token: string } | null
+  fetch?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+  random?: () => number
+  /** Extra attempts for idempotent GETs (default 2). */
+  retries?: number
+  timeoutMs?: number
+}
+export interface ReqOptions { query?: Record<string, string | number | boolean | undefined>; body?: unknown; signal?: AbortSignal; retries?: number; timeoutMs?: number; auth?: boolean }
+export interface RawResponse { status: number; ok: boolean; json: unknown }
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
+
+export function backoffMs(attempt: number, random: () => number, base = 250, cap = 4_000): number {
+  const d = Math.min(cap, base * 2 ** attempt)
+  return Math.round(d / 2 + random() * (d / 2))
+}
+
+export class HubClient {
+  private readonly o: Required<Pick<ClientOptions, 'retries' | 'timeoutMs'>> & ClientOptions
+  constructor(o: ClientOptions) { this.o = { retries: 2, timeoutMs: 15_000, ...o } }
+
+  /** Base URL + token of the current config, or throws E_UNAUTHENTICATED when none is set. */
+  private cfg(): { url: string; token: string } {
+    const h = this.o.hub()
+    if (!h) throw new ApiError('E_UNAUTHENTICATED', 'no hub configured', 0)
+    return h
+  }
+  urlOf(path: string, query?: ReqOptions['query']): string {
+    const { url } = this.cfg()
+    const qs = query ? Object.entries(query).filter(([, v]) => v !== undefined).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&') : ''
+    return `${url}${path}${qs ? `?${qs}` : ''}`
+  }
+
+  /** One HTTP exchange without error mapping of the body (used by endpoints whose failure body is a result, e.g. docs/commit). */
+  async raw(method: 'GET' | 'POST', path: string, o: ReqOptions = {}): Promise<RawResponse> {
+    const f = this.o.fetch ?? fetch
+    const sleep = this.o.sleep ?? defaultSleep
+    const random = this.o.random ?? Math.random
+    const idempotent = method === 'GET'
+    const maxAttempts = 1 + (idempotent ? (o.retries ?? this.o.retries) : 0)
+    let last: ApiError | undefined
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
+      const { token } = this.cfg()
+      const ctl = new AbortController()
+      const onAbort = () => ctl.abort()
+      o.signal?.addEventListener('abort', onAbort, { once: true })
+      let timedOut = false
+      const timer = setTimeout(() => { timedOut = true; ctl.abort() }, o.timeoutMs ?? this.o.timeoutMs)
+      try {
+        const headers: Record<string, string> = { accept: 'application/json' }
+        if (o.auth !== false) headers.authorization = `Bearer ${token}`
+        if (o.body !== undefined) headers['content-type'] = 'application/json'
+        const res = await f(this.urlOf(path, o.query), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })
+        let json: unknown = null
+        const text = await res.text()
+        if (text) { try { json = JSON.parse(text) } catch { json = null } }
+        const retryable = idempotent && (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)
+        if (retryable && attempt + 1 < maxAttempts) {
+          const wait = res.status === 429 && isObj(json) && isObj(json.error) && isObj(json.error.details) && typeof json.error.details.retryAfterMs === 'number' ? Math.min(5_000, json.error.details.retryAfterMs) : backoffMs(attempt, random)
+          await sleep(wait); continue
+        }
+        return { status: res.status, ok: res.ok, json }
+      } catch (e) {
+        if (isApiError(e)) throw e
+        if (o.signal?.aborted) throw new ApiError('E_ABORTED', 'request aborted')
+        last = timedOut ? new ApiError('E_TIMEOUT', 'request timed out') : idempotent ? new ApiError('E_NETWORK', 'hub unreachable') : new ApiError('E_OUTCOME_UNKNOWN', 'connection lost; the request may or may not have been applied')
+        if (idempotent && attempt + 1 < maxAttempts) { await sleep(backoffMs(attempt, random)); continue }
+        throw last
+      } finally { clearTimeout(timer); o.signal?.removeEventListener('abort', onAbort) }
+    }
+    throw last ?? new ApiError('E_NETWORK', 'hub unreachable')
+  }
+
+  /** Parsed JSON on success; throws `ApiError` mapped from `{error:{code,message,details}}` otherwise. */
+  async request<T>(method: 'GET' | 'POST', path: string, o: ReqOptions = {}): Promise<T> {
+    const r = await this.raw(method, path, o)
+    if (r.ok) return r.json as T
+    throw errorFromResponse(r.status, r.json)
+  }
+  get<T>(path: string, o?: ReqOptions): Promise<T> { return this.request<T>('GET', path, o) }
+  post<T>(path: string, body?: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('POST', path, { ...o, body: body ?? {} }) }
+
+  /** `/healthz` (unauthenticated). Resolves true when the hub answers `{ok:true}`. */
+  async health(signal?: AbortSignal): Promise<boolean> {
+    const r = await this.raw('GET', '/healthz', { auth: false, retries: 0, timeoutMs: 6_000, ...(signal ? { signal } : {}) })
+    return r.ok && isObj(r.json) && r.json.ok === true
+  }
+}
+
+export function errorFromResponse(status: number, json: unknown): ApiError {
+  if (isObj(json) && isObj(json.error) && typeof json.error.code === 'string') {
+    return new ApiError(json.error.code, typeof json.error.message === 'string' ? json.error.message : json.error.code, status, json.error.details)
+  }
+  // A result-shaped failure ({ok:false, code, ...}) or a bare proxy error page.
+  if (isObj(json) && json.ok === false && typeof json.code === 'string') return new ApiError(json.code, typeof json.message === 'string' ? json.message : json.code, status, json)
+  const code = status === 401 ? 'E_UNAUTHENTICATED' : status === 403 ? 'E_FORBIDDEN' : status === 404 ? 'E_NOT_FOUND' : status === 429 ? 'E_RATE_LIMITED' : status === 413 ? 'E_PAYLOAD_TOO_LARGE' : status >= 500 ? 'E_INTERNAL' : 'E_VALIDATION'
+  return new ApiError(code, `HTTP ${status}`, status)
+}
+
+/** Token-free UI text for any error: `error.<code>` i18n key with the server message as fallback. */
+export const errorKey = (code: string): string => `error.${code}`

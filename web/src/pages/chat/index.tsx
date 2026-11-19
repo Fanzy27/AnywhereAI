@@ -30,6 +30,12 @@ import { Composer } from '../../features/chat/Composer'
 import { ConnectAgent } from '../../features/chat/ConnectAgent'
 import { ApprovalDock, QuestionDock, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { extraChat, reply, suggestions } from './data'
+// live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
+import { useLiveMode, hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession } from '../../features/live/useLive'
+import { ConnBadge } from '../../features/live/ConnBadge'
+import { errText } from '../../features/live/errors'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
 const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
@@ -40,6 +46,7 @@ function readSavedChatState(): Partial<SavedChatState> {
   } catch { return {} }
 }
 
+const NO_CHAT: ChatMsg[] = []
 function useLoading(ms = 280) {
   const [l, setL] = useState(true)
   useEffect(() => { const id = window.setTimeout(() => setL(false), ms); return () => window.clearTimeout(id) }, [ms])
@@ -47,12 +54,17 @@ function useLoading(ms = 280) {
 }
 
 export default function Page({ param, go }: PageProps) {
-  const { agents, sessions: baseSessions, chat, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
+  const { agents: demoAgents, sessions: demoSessions, chat: demoChat, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
   const t = useT()
+  const liveOn = useLiveMode()
+  const liveAgents = useLiveAgents(), liveSessions = useLiveSessions()
+  const agents = liveOn ? liveAgents.data : demoAgents
+  const baseSessions = liveOn ? liveSessions.data : demoSessions
+  const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
   const bp = useBreakpoint()
   const phone = bp === 'phone'
-  const loading = useLoading()
+  const loading = useLoading() || (liveOn && liveSessions.loading)
   const [saved] = useState(readSavedChatState)
   const [created, setCreated] = useState<Session[]>(() => saved.created ?? [])
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
@@ -64,7 +76,7 @@ export default function Page({ param, go }: PageProps) {
     try { localStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ created, archived, activity })) } catch { /* Keep the current tab usable when storage is unavailable. */ }
   }, [created, archived, activity])
 
-  const allSessions = useMemo(() => [...baseSessions, ...created], [baseSessions, created])
+  const allSessions = useMemo(() => (liveOn ? baseSessions : [...baseSessions, ...created]), [baseSessions, created, liveOn])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
 
   const base = useCallback((s: Session): ChatMsg[] => {
@@ -143,6 +155,13 @@ export default function Page({ param, go }: PageProps) {
   }
   quickNewRef.current = quickNew
   const createSession = (a: Agent, title: string, cwd: string, writes: boolean) => {
+    if (liveOn) {
+      if (!a.deviceId) { toast(t('live.chat.noDevice')); return }
+      openLiveSession({ deviceId: a.deviceId, agentId: a.id, ...(cwd ? { cwd } : {}), writes, ...(title ? { title } : {}) })
+        .then((s) => { void liveSessions.refresh(); setShowNavigation(false); setNewFor(null); go('chat', s.id) })
+        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))   // E_WRITE_LEASE_TAKEN, E_DEVICE_OFFLINE, ...
+      return
+    }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
     const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd || undefined, state: 'idle', startedBy: 'you', writes, lastAt: localIso(new Date(previous + 1000)) }
     setCreated((c) => [...c, s]); setShowNavigation(false); setNewFor(null); go('chat', s.id)
@@ -170,7 +189,7 @@ export default function Page({ param, go }: PageProps) {
           onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && s.title === t('chat.new.untitled') ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
           onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
-          onArchive={() => { const next = sessions.filter((session) => session.agentId === selAgent.id && session.id !== selected.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived'); toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } }); go('chat', next?.id ?? selAgent.id) }} />
+          onArchive={() => { if (liveOn) void hubClient.post(`/api/v1/sessions/${encodeURIComponent(selected.id)}/archive`, {}).then(() => liveSessions.refresh()).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })); const next = sessions.filter((session) => session.agentId === selAgent.id && session.id !== selected.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived'); toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } }); go('chat', next?.id ?? selAgent.id) }} />
       )}
     </div>
   )
@@ -267,11 +286,13 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [menu])
 
-  const events = runs.data.events[sid]
+  const liveOn = useLiveMode()
+  const ls = useLiveSession(liveOn ? sid : undefined)
+  const events = liveOn ? ls.events : runs.data.events[sid]
   const tr = useMemo(() => foldEvents([...chatToEvents(base), ...(events ?? [])]), [base, events])
-  const running = runs.live.includes(sid)
+  const running = liveOn ? (ls.meta?.state ?? session.state) === 'running' || tr.state === 'running' : runs.live.includes(sid)
   const extBusy = !running && session.state === 'running' && agent.kind !== 'super'
-  const queue = runs.data.queue[sid] ?? []
+  const queue = liveOn ? [] : runs.data.queue[sid] ?? []   // live: the hub owns the queue (ls.queue / session.queued)
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
@@ -281,6 +302,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
   const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
   const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
   const offline = agent.state === 'offline'
+  const liveConn = liveOn ? ls.conn : undefined
   const notes = [
     !online ? t('chat.netOffline', { name: agent.name }) : offline ? t('chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : '',
   ].filter(Boolean)
@@ -292,9 +314,15 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
     const body = text || attachments.map((a) => a.name).join(', ')
     // The agent (or the chief) names an untitled session from its first message; mocked here as a short summary of it.
     if (session.title === t('chat.new.untitled')) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
+    if (liveOn) {
+      // attachments are not part of the hub message API yet (InputAttachment needs a blob ref): text only
+      ls.send(body).then((r) => { if (r.landed === 'queue') toast(t('chat.queued.toast')); else if (r.landed === 'rejected') toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' }) })
+        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      return
+    }
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
-  const stop = () => { if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
+  const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
 
   return (
     <section className="chat-conv" aria-label={t('chat.conv.label', { name: chief ? agent.name : session.title })}>
@@ -302,6 +330,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
         {phone && <IconButton icon={Menu} label={t('chat.list.label')} onClick={onBack} />}
         {session.cwd && <span className="chat-workspace clamp-1" title={session.cwd}><FolderGit2 size={14} aria-hidden />{session.cwd}</span>}
         <span className="grow" />
+        {liveConn && <ConnBadge state={liveConn} />}
         <ChatTools go={go} onNew={onNew} />
         <div className="chat-menu-wrap" ref={menuRef}>
           <IconButton icon={MoreHorizontal} label={t('common.more')} aria-expanded={menu} onClick={() => setMenu(!menu)} />
@@ -316,14 +345,14 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
       <Transcript nodes={tr.nodes} running={running} chiefSession={chief} canResult={todos.length > 0} onResult={onResult} go={go}
         loading={loading ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
-      {tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d) => runs.answerApproval(sid, tr.pendingApproval!.id, d)} />
-        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(a) => runs.answerQuestion(sid, tr.pendingQuestion!.id, a)} />
+      {tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d) => runs.answerApproval(sid, tr.pendingApproval!.id, d)} disabledReason={liveOn ? t('live.approval.todo') : undefined} />
+        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(a) => runs.answerQuestion(sid, tr.pendingQuestion!.id, a)} disabledReason={liveOn ? t('live.approval.todo') : undefined} />
         : roReason && !running ? <ReadOnlyDock reason={roReason} actionLabel={holder ? t('cx.ro.open') : t('cx.ro.settings')} onAction={() => (holder ? go('chat', holder.id) : go('settings', 'agents'))} />
         : <>
           <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
             onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
           <Composer name={chief ? agent.name : session.title} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
-            onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli} disabled={!online} notes={notes} suggestions={suggest}
+            onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
             onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage} />
         </>}
     </section>

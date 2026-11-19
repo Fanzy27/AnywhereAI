@@ -8,7 +8,7 @@
  * `#/settings/onboarding` renders the first-run wizard (Onboarding.tsx) as a full-screen layer.
  */
 import { useEffect, useState, type ReactNode } from 'react'
-import { Bell, Bot, ChevronLeft, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
+import { Bell, Bot, Cloud, ChevronLeft, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { Card, IconButton, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -18,6 +18,9 @@ import './settings.css'
 import { Notifications } from './Notifications'
 import { Autonomy } from './Autonomy'
 import { Devices } from './Devices'
+import { DevicesLive } from './DevicesLive'
+import { Server } from './Server'
+import { useLiveMode } from '../../lib/api'
 import { Agents } from './Agents'
 import { Sources } from './Sources'
 import { Appearance } from './Appearance'
@@ -29,22 +32,26 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'notifications' | 'autonomy' | 'devices' | 'agents' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
+type SectionId = 'server' | 'notifications' | 'autonomy' | 'devices' | 'agents' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }] },
-  { id: 'data', items: [{ id: 'sources', icon: Radio }, { id: 'data', icon: Database }] },
+  { id: 'data', items: [{ id: 'server', icon: Cloud }, { id: 'sources', icon: Radio }, { id: 'data', icon: Database }] },
   { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'appearance', icon: Palette }, { id: 'about', icon: Info }] },
 ]
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
 const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
-  notifications: () => <Notifications />, autonomy: () => <Autonomy />, devices: () => <Devices />, agents: () => <Agents />,
+  notifications: () => <Notifications />, autonomy: () => <Autonomy />, devices: () => <DevicesSection />, server: () => <Server />, agents: () => <Agents />,
   home: (go) => <Home go={go} />, sources: () => <Sources />, appearance: () => <Appearance />, data: () => <DataPrivacy />, about: () => <About />,
 }
+
+/** Live mode swaps the demo device list for the hub's; demo mode renders exactly the old Devices. */
+function DevicesSection() { return useLiveMode() ? <DevicesLive /> : <Devices /> }
 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
   const { quietHours, devices, sources, agents, theme, lang, documentBodies } = useStore()
   const p = usePrefs()
+  const hubOn = useLiveMode()
   const live = devices.filter((d) => !p.revokedDevices.includes(d.id))
   const autoN = Object.values(p.autonomy).filter((v) => v === 'auto').length
   const bad = sources.filter((s) => s.state === 'error').length
@@ -57,6 +64,7 @@ function useSummaries(): Record<SectionId, string> {
     home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
     appearance: t('settings.sum.appearance', { theme: t(`settings.look.theme.${theme}`), lang: lang === 'zh' ? '中文' : 'English' }),
     data: t('settings.sum.data', { n: p.retention }),
+    server: hubOn ? t('live.server.sum.on') : t('live.server.sum.off'),
     about: `v${APP_VERSION.split(' ')[0]}`,
   }
 }

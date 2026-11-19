@@ -11,7 +11,8 @@ import type { QueuedMsg } from './useChatRuns'
 import './chat-ext.css'
 
 /** Takes over the composer slot while the agent waits for a decision. Fail-closed: closing it never allows. */
-export function ApprovalDock({ node, onDecide }: { node: ApprovalNode; onDecide: (d: ApprovalDecision) => void }) {
+/** `disabledReason` (live mode): the hub has no endpoint to answer an app_request yet, so the buttons are shown disabled with this tooltip. */
+export function ApprovalDock({ node, onDecide, disabledReason }: { node: ApprovalNode; onDecide: (d: ApprovalDecision) => void; disabledReason?: string }) {
   const t = useT()
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => { ref.current?.querySelector<HTMLButtonElement>('button')?.focus() }, [node.id])
@@ -21,16 +22,17 @@ export function ApprovalDock({ node, onDecide }: { node: ApprovalNode; onDecide:
       <div className="cx-dock-head"><ShieldQuestion size={16} aria-hidden /><b id={`ap-${node.id}`}>{t('cx.approval.title')}</b></div>
       <pre className="cx-cmd" id={`apd-${node.id}`} tabIndex={0}>{node.action}</pre>
       {node.detail && <p className="cx-dock-note">{node.detail}</p>}
+      {disabledReason && <p className="cx-dock-note">{disabledReason}</p>}
       <div className="cx-dock-actions">
-        <Button variant="primary" onClick={() => onDecide('allow_once')}>{by('allow_once')?.name ?? t('cx.approval.once')}</Button>
-        {by('allow_always') && <Button onClick={() => onDecide('allow_always')}>{by('allow_always')!.name}</Button>}
-        <Button variant="ghost" onClick={() => onDecide('deny')}>{by('deny')?.name ?? t('cx.approval.deny')}</Button>
+        <Button variant="primary" disabled={!!disabledReason} title={disabledReason} onClick={() => onDecide('allow_once')}>{by('allow_once')?.name ?? t('cx.approval.once')}</Button>
+        {by('allow_always') && <Button disabled={!!disabledReason} title={disabledReason} onClick={() => onDecide('allow_always')}>{by('allow_always')!.name}</Button>}
+        <Button variant="ghost" disabled={!!disabledReason} title={disabledReason} onClick={() => onDecide('deny')}>{by('deny')?.name ?? t('cx.approval.deny')}</Button>
       </div>
     </div>
   )
 }
 
-export function QuestionDock({ node, onAnswer }: { node: QuestionNode; onAnswer: (a: Record<string, string>) => void }) {
+export function QuestionDock({ node, onAnswer, disabledReason }: { node: QuestionNode; onAnswer: (a: Record<string, string>) => void; disabledReason?: string }) {
   const t = useT()
   const [picked, setPicked] = useState<Record<string, string>>({})
   const [other, setOther] = useState<Record<string, string>>({})
@@ -49,7 +51,7 @@ export function QuestionDock({ node, onAnswer }: { node: QuestionNode; onAnswer:
             <span className="grow"><b>{t('cx.question.other')}</b>{picked[q.id] === '__other' && <input className="input cx-other" autoFocus value={other[q.id] ?? ''} onChange={(e) => setOther({ ...other, [q.id]: e.target.value })} aria-label={t('cx.question.other')} />}</span></label>
         </fieldset>
       ))}
-      <div className="cx-dock-actions"><Button variant="primary" type="submit" disabled={!ready}>{t('cx.question.submit')}</Button></div>
+      <div className="cx-dock-actions"><Button variant="primary" type="submit" disabled={!ready || !!disabledReason} title={disabledReason}>{t('cx.question.submit')}</Button></div>
     </form>
   )
 }

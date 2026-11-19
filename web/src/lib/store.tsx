@@ -11,6 +11,9 @@ import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { setStatusBarDark } from './native'
+import { docSync } from '../features/live/docSync'
+import { LiveDocDialogs } from '../features/live/LiveDocDialogs'
+import { useHub } from './api/hub'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
 interface ApproveOptions { edited?: boolean; title?: string; agentId?: string; events?: CalEvent[] }
@@ -142,13 +145,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const { todos, events } = useMemo(() => buildIndex(docOrder(data.docs, [...Object.keys(BODIES[lang]), ...Object.keys(documentBodies)]), (p) => documentBodies[p] ?? BODIES[lang][p]), [data.docs, documentBodies, lang])
   useEffect(() => { try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies])
   useEffect(() => { try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta])
-  const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
+  /** Apply a document change locally (state + persisted bodies). Everything else goes through `putDocumentBody`, which also hands the change to the DocBackend. */
+  const putLocal = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
     const next = { ...overridesRef.current }; if (body === undefined) delete next[path]; else next[path] = body
     overridesRef.current = next; setDocumentBodies(next)
     const change = { [path]: metadata ?? { updatedAt: localIso(NOW), by: 'human' as const } }
     setDocumentMeta((current) => ({ ...current, ...change }))
     setData((current) => ({ ...current, docs: applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
+  // DocBackend seam: demo mode = localBackend (docSync.push is a no-op, behaviour unchanged); live mode = POST /docs/commit (features/live/docSync.ts)
+  const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => { putLocal(path, body, metadata); docSync.push(path, body) }, [putLocal])
   const syncExternalFiles = useCallback((files: ExternalFile[]): string[] => {
     const added: string[] = []
     for (const f of files) {
@@ -237,6 +243,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [dismissToast])
 
   const tr = useCallback((k: string, p?: Record<string, string | number>) => translate(lang, k, p), [lang])
+  // live mode: wire the doc write-through to this store and pull the hub's documents when a hub is configured
+  const hub = useHub()
+  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
+  useEffect(() => { if (!hub) return; docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, lang: () => langRef.current, toast, t: tr }); void docSync.hydrate().catch(() => {}) }, [hub?.url, hub?.token]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const removeInbox = useCallback((id: string) => {
     let removed: InboxItem | undefined
@@ -440,5 +450,5 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
   }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
-  return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}</I18nProvider></Ctx.Provider>
+  return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

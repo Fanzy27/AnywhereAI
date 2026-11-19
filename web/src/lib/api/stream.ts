@@ -1,0 +1,181 @@
+/**
+ * Live session stream over SSE. Own work; protocol: packages/protocol/src/stream.ts + server/core/src/http/server.ts (GET /sessions/:id/stream).
+ *
+ *  - Auth: POST /stream-ticket (Bearer) -> one-shot ticket -> `EventSource(<base>/api/v1/sessions/:id/stream?ticket=…&after=seq:N)`.
+ *    The long-lived token never appears in a URL. A ticket is single use, so a dropped connection is NOT left to EventSource's own
+ *    auto-reconnect (it would replay the dead URL): on any error we close it and run our own loop with a fresh ticket.
+ *  - Cursor: `after=seq:<last seen seq>`; the server replays the gap then goes live. Events with seq <= cursor are dropped (dedupe).
+ *  - Reconnect: exponential backoff with jitter; the counter resets once the server says `subscribed`.
+ *  - `snapshot_required` (cursor unrecoverable): close, ask the owner to refetch the snapshot (`onSnapshotRequired` -> new cursor), then resume.
+ *  - Every frame is validated with the protocol StreamMsg schema (`validate`); invalid frames are counted and dropped.
+ *  - Connection state: connecting | live | reconnecting | offline (offline = 3+ consecutive failures, or fatal auth/not-found; keeps trying unless fatal).
+ */
+import type { HubClient } from './client'
+import { ApiError, backoffMs, AUTH_CODES, isApiError } from './client'
+import type { StreamMsg } from './protocol'
+
+export type ConnState = 'connecting' | 'live' | 'reconnecting' | 'offline'
+export interface SseSource {
+  addEventListener(type: string, cb: (ev: { data?: string; lastEventId?: string }) => void): void
+  onopen: ((ev: unknown) => void) | null
+  onerror: ((ev: unknown) => void) | null
+  close(): void
+}
+export const STREAM_TYPES = ['event', 'meta', 'queue', 'reset', 'subscribed', 'snapshot_required', 'closing'] as const
+
+export interface StreamOptions {
+  client: Pick<HubClient, 'post' | 'urlOf'>
+  sessionId: string
+  /** Last seq already applied by the owner (from the snapshot / previous events). */
+  after: number
+  validate: (raw: unknown) => StreamMsg | null
+  onMessage: (m: StreamMsg) => void
+  onState?: (s: ConnState, info?: { error?: ApiError; attempt: number }) => void
+  /** Refetch the snapshot; resolve with the seq to resume from. */
+  onSnapshotRequired: (reason: string, asOfSeq: number) => Promise<number>
+  makeSource?: (url: string) => SseSource
+  setTimer?: (fn: () => void, ms: number) => unknown
+  clearTimer?: (h: unknown) => void
+  random?: () => number
+  /** After this many consecutive failures the state is `offline` (default 3). */
+  offlineAfter?: number
+}
+
+const asApiError = (e: unknown): ApiError => (isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
+
+export class SessionStream {
+  private readonly o: StreamOptions
+  private cursor: number
+  private attempt = 0
+  private src: SseSource | null = null
+  private timer: unknown = null
+  private stopped = false
+  private everLive = false
+  private epoch = 0
+  state: ConnState = 'connecting'
+  invalid = 0
+  constructor(o: StreamOptions) { this.o = o; this.cursor = o.after }
+
+  get after(): number { return this.cursor }
+  /** Owner applied events out of band (e.g. a refetched snapshot). */
+  setCursor(seq: number): void { if (seq > this.cursor) this.cursor = seq }
+
+  start(): void { this.stopped = false; void this.connect() }
+  stop(): void {
+    this.stopped = true; this.epoch++
+    this.closeSource()
+    if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
+  }
+  /** Reconnect now (e.g. the tab became visible again or the network is back). */
+  kick(): void {
+    if (this.stopped || this.state === 'live') return
+    if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
+    void this.connect()
+  }
+
+  private set(s: ConnState, error?: ApiError): void {
+    if (this.state === s && !error) return
+    this.state = s
+    this.o.onState?.(s, { ...(error ? { error } : {}), attempt: this.attempt })
+  }
+  private closeSource(): void { const s = this.src; this.src = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
+
+  private schedule(delay: number): void {
+    if (this.stopped) return
+    this.timer = (this.o.setTimer ?? ((fn, ms) => setTimeout(fn, ms)))(() => { this.timer = null; void this.connect() }, delay)
+  }
+  private fail(error?: ApiError, immediate = false): void {
+    if (this.stopped) return
+    this.closeSource()
+    if (error && (AUTH_CODES.has(error.code) || error.code === 'E_NOT_FOUND' || error.code === 'E_SESSION_NOT_FOUND')) { this.set('offline', error); return }   // fatal: the user must act
+    this.attempt++
+    this.set(this.attempt >= (this.o.offlineAfter ?? 3) ? 'offline' : 'reconnecting', error)
+    this.schedule(immediate ? 0 : backoffMs(this.attempt - 1, this.o.random ?? Math.random, 500, 15_000))
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) return
+    const epoch = ++this.epoch
+    this.closeSource()
+    this.set(this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting')
+    let ticket: string
+    try {
+      const r = await this.o.client.post<{ ticket: string }>('/api/v1/stream-ticket', { sessionId: this.o.sessionId })
+      ticket = r.ticket
+    } catch (e) { if (epoch === this.epoch) this.fail(asApiError(e)); return }
+    if (this.stopped || epoch !== this.epoch) return
+    const url = this.o.client.urlOf(`/api/v1/sessions/${encodeURIComponent(this.o.sessionId)}/stream`, { ticket, after: `seq:${this.cursor}` })
+    const src = (this.o.makeSource ?? ((u) => new EventSource(u) as unknown as SseSource))(url)
+    this.src = src
+    src.onerror = () => { if (epoch === this.epoch) this.fail() }
+    for (const type of STREAM_TYPES) {
+      src.addEventListener(type, (ev) => { if (epoch === this.epoch && !this.stopped) void this.handle(ev.data, epoch) })
+    }
+  }
+
+  private async handle(data: string | undefined, epoch: number): Promise<void> {
+    let raw: unknown
+    try { raw = JSON.parse(data ?? '') } catch { this.invalid++; return }
+    const m = this.o.validate(raw)
+    if (!m) { this.invalid++; return }
+    switch (m.type) {
+      case 'event':
+        if (m.event.seq <= this.cursor) return              // dedupe (replay overlap)
+        this.cursor = m.event.seq
+        this.o.onMessage(m); return
+      case 'subscribed':
+        this.attempt = 0; this.everLive = true; this.set('live'); this.o.onMessage(m); return
+      case 'snapshot_required': {
+        this.closeSource()
+        try {
+          const seq = await this.o.onSnapshotRequired(m.reason, m.asOfSeq)
+          if (this.stopped || epoch !== this.epoch) return
+          this.cursor = seq
+          this.attempt = Math.min(this.attempt, 1)
+          void this.connect()
+        } catch (e) { if (epoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
+        return
+      }
+      case 'closing':
+        this.o.onMessage(m)
+        if (epoch === this.epoch) this.fail(undefined, m.reason === 'client_gone')
+        return
+      case 'reset':
+        this.o.onMessage(m); return
+      default:
+        this.o.onMessage(m)
+    }
+  }
+}
+
+/** Minimal fetch-based SSE source for environments without `EventSource` (Node integration checks). Same surface as SseSource. */
+export function fetchSseSource(url: string, fetchFn: typeof fetch = fetch): SseSource {
+  const listeners = new Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>()
+  const ctl = new AbortController()
+  const src: SseSource = { onopen: null, onerror: null, addEventListener: (t, cb) => { listeners.set(t, [...(listeners.get(t) ?? []), cb]) }, close: () => ctl.abort() }
+  void (async () => {
+    try {
+      const res = await fetchFn(url, { headers: { accept: 'text/event-stream' }, signal: ctl.signal })
+      if (!res.ok || !res.body) { src.onerror?.({}); return }
+      src.onopen?.({})
+      const dec = new TextDecoder(); let buf = ''
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        buf += dec.decode(chunk, { stream: true })
+        let i: number
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, i); buf = buf.slice(i + 2)
+          let type = 'message', id = '', data = ''
+          for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue
+            if (line.startsWith('event:')) type = line.slice(6).trim()
+            else if (line.startsWith('id:')) id = line.slice(3).trim()
+            else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /, '')
+          }
+          for (const cb of listeners.get(type) ?? []) cb({ data, lastEventId: id })
+        }
+      }
+      if (!ctl.signal.aborted) src.onerror?.({})
+    } catch { if (!ctl.signal.aborted) src.onerror?.({}) }
+  })()
+  return src
+}
