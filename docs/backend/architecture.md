@@ -120,3 +120,15 @@
 - 四个参考仓都是浅克隆，活跃度不可判断；OAR 接口易变，Windows 部分标「未实测」；Codex 的 ACP 适配层正在迁移。
 - ds-bot 依赖 dsh 0.2.2-rc.1 与 Node ≥ 24.9；ds-bot 的回合钩子、`agent.inject` 是否可替换、Claude fork 后如何取新 id、OAR `turn_ended` 字段，均未核实。
 - 没有运行任何后端代码。
+
+## 7. 任务 A 暴露的关键事实：OAR 无法让宿主应答审批（2026-11-19，已核对原文）
+
+- `oar/docs/runtimes/codex.md:73`：服务器发来的审批/提问请求被记录后**立即自动应答**（`decline`/`denied`/空授权），「`Session` 不给宿主应答的方法，否则请求会让回合挂起」。`claude.md:86`：Claude 的权限请求「只记录，不应答」，OAR 以 `--dangerously-skip-permissions` 运行（即全放行）。
+- DS-Bot 的适配层**能**做真实审批：`local-agents/claude.js:98-103,204` 用 `--permission-prompt-tool stdio` 收 `can_use_tool` 并生成审批卡；`codex.js:156-176` 桥接服务器审批请求；`acp.js` 有 `type:'permission'` 回复通道。
+- 因此 v1.3 §6.6 的核心场景（手机上批准 Claude Code 运行训练脚本）**不能只靠 OAR**。
+
+决定（待你确认，见下）：**审批路径走 DS-Bot local-agents 的做法；OAR 仍用于探测安装/登录/模型/用量与只读/无需审批的会话**。具体二选一：
+1. 节点内置一层薄适配：Claude 用 `--permission-prompt-tool stdio`、Codex 用 app-server 的审批桥，参照 `ds-bot/src/host/local-agents/{claude,codex,acp}.js`（Apache-2.0，保留 NOTICE）重写为 TS，产出与 OAR 相同的协议事件（`app_request`/`app_answered`）。
+2. 给 OAR 提补丁增加宿主应答 API，计入 `upstream-patches.md`。工作量未知、上游接受度未知。
+
+倾向 1。
