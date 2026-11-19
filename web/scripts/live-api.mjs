@@ -15,6 +15,9 @@ const P = await load('../src/lib/api/protocol.ts')
 const E = await load('../../packages/protocol/src/errors.ts')
 const F = await load('../src/lib/agentEvents.ts')
 const DS = await load('../src/features/live/docSync.ts')
+const A = await load('../src/lib/api/answers.ts')
+const MT = await load('../../packages/protocol/src/methods.ts')
+const AU = await load('../src/features/chat/answerUi.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -185,10 +188,171 @@ await ok('timeline: protocol events fold via foldEvents; seq kept; duplicates ig
   assert.ok(tl.events.every((e) => typeof e.seq === 'number'))
   const re = T.projectAll(proto, [...list].reverse()); assert.deepEqual(F.foldEvents(re.events).nodes.map((x) => x.k), ['user', 'assistant', 'tool'])
 })
-await ok('timeline: sub-agent events are projected by the protocol but kept out of the root timeline', () => {
-  const tl = new T.Timeline(proto)
-  tl.push({ ...base, seq: 1, kind: 'turn_started', turn: 1 }); tl.push({ ...base, agentPath: ['sub'], seq: 2, kind: 'text_delta', text: 'inner', messageId: 'z' })
-  assert.ok(F.foldEvents(tl.events).nodes.every((x) => x.k !== 'assistant')); assert.equal(tl.lastSeq, 2)
+
+// ── sub-agent grouping (task 2) ──
+const evs = (list) => list.map((e, i) => ({ ...base, receivedAt: 1000 + i * 10, seq: i + 1, ...e }))
+const foldOf = (list) => { const tl = T.projectAll(proto, evs(list)); return { tl, tr: F.foldEvents(tl.events) } }
+const agentsOf = (nodes) => nodes.filter((x) => x.k === 'agent')
+const claudeStream = (extra = [], ended = true) => [
+  { kind: 'turn_started', turn: 1 }, { kind: 'user_message', input: 'go', inputId: 'u1', evidence: 'conversation' },
+  { kind: 'tool_call_started', callId: 'toolu_1', tool: 'Task', toolKind: 'other', input: JSON.stringify({ description: 'Explore repo', subagent_type: 'Explore' }) },
+  { kind: 'tool_call_started', agentPath: ['toolu_1'], callId: 'r1', tool: 'Read', toolKind: 'read', input: 'a.ts' },
+  { kind: 'tool_call_ended', agentPath: ['toolu_1'], callId: 'r1', result: 'ok', content: [{ type: 'text', text: 'file' }] },
+  { kind: 'text_delta', agentPath: ['toolu_1'], text: 'found it', messageId: 'sm1' },
+  ...extra,
+  ...(ended ? [{ kind: 'tool_call_ended', callId: 'toolu_1', result: 'ok', content: [{ type: 'text', text: 'summary' }] }] : []),
+]
+await ok('sub-agent (claude-style agentPath): group sits right after the spawning tool row; nested tool rows inside; keys are callId-prefixed per agentPath', () => {
+  const { tr } = foldOf(claudeStream())
+  assert.deepEqual(tr.nodes.map((x) => x.k), ['user', 'tool', 'agent'])
+  const g = tr.nodes[2]
+  assert.equal(g.id, 'agent:toolu_1'); assert.equal(g.parentCallId, 'toolu_1'); assert.equal(g.name, 'Explore repo'); assert.equal(g.toolCount, 1)
+  assert.deepEqual(g.nodes.map((x) => x.k), ['tool', 'assistant']); assert.equal(g.nodes[0].id, 'toolu_1#r1'); assert.equal(g.nodes[0].status, 'done'); assert.equal(g.nodes[1].text, 'found it')
+  assert.equal(g.status, 'done'); assert.ok(g.endAt >= g.at); assert.equal(g.nodes[1].streaming, false)
+})
+await ok('sub-agent running: status running, lastTool shown, nodes still streaming; parent tool still running', () => {
+  const { tr } = foldOf(claudeStream([{ kind: 'tool_call_started', agentPath: ['toolu_1'], callId: 'r2', tool: 'Grep', toolKind: 'search', input: 'foo' }], false))
+  const g = agentsOf(tr.nodes)[0]
+  assert.equal(g.status, 'running'); assert.equal(g.endAt, undefined); assert.equal(g.toolCount, 2); assert.match(g.lastTool, /Grep/); assert.equal(tr.state, 'running')
+})
+await ok('root turn is NOT ended by a sub-agent turn_ended/usage/exited/state; the root turn end still closes everything', () => {
+  const sub = [{ kind: 'turn_ended', agentPath: ['toolu_1'], turn: 1, outcome: { kind: 'completed' } },
+    { kind: 'usage', agentPath: ['toolu_1'], usage: { context: { tokens: 99, contextWindow: 100, percent: 99 } } },
+    { kind: 'exited', agentPath: ['toolu_1'], code: 0 }, { kind: 'state_changed', agentPath: ['toolu_1'], state: 'idle' }]
+  const { tl, tr } = foldOf(claudeStream(sub, false))
+  assert.ok(!tl.events.some((e) => (!e.agentPath || !e.agentPath.length) && e.t === 'turn.end'), 'no root turn.end was projected')
+  assert.equal(tr.state, 'running'); assert.equal(tr.usage, undefined)
+  const done = foldOf([...claudeStream(sub, false), { kind: 'turn_ended', turn: 1, outcome: { kind: 'completed' } }])
+  assert.equal(done.tr.state, 'idle'); assert.equal(agentsOf(done.tr.nodes)[0].status, 'failed', 'a sub-agent that never ended follows its parent tool row (closed by the root turn end, same as the root fold does) and is not left spinning'); assert.ok(agentsOf(done.tr.nodes)[0].nodes.every((x) => x.k !== 'tool' || x.status !== 'running'))
+})
+await ok('sub-agent approval request still reaches the root pending approval (dock stays answerable)', () => {
+  const { tr } = foldOf(claudeStream([{ kind: 'app_request', agentPath: ['toolu_1'], requestId: 'rq1', type: 'can_use_tool', requestKind: 'approval', action: 'Bash ls' }], false))
+  assert.equal(tr.pendingApproval?.id, 'rq1'); assert.equal(tr.state, 'waiting_user')
+  const r = foldOf([...claudeStream([{ kind: 'app_request', agentPath: ['toolu_1'], requestId: 'rq1', type: 'can_use_tool', requestKind: 'approval', action: 'Bash ls' }], false), { kind: 'app_resolved', requestId: 'rq1', by: 'user', decision: 'allow_once' }])
+  assert.equal(r.tr.pendingApproval, undefined)
+})
+await ok('sub-agent (codex-style): session_linked + task_started{toolCallId,childSessionId} name and attach the child lane; task_ended sets status + summary', () => {
+  const { tr } = foldOf([
+    { kind: 'turn_started', turn: 1 },
+    { kind: 'tool_call_started', callId: 'call_9', tool: 'spawn_agent', toolKind: 'other', input: '{}' },
+    { kind: 'session_linked', parent: 'se_1', child: 'thr_2', via: 'tool_call' },
+    { kind: 'task_started', taskId: 'tk1', taskType: 'agent', description: 'Review diff', toolCallId: 'call_9', childSessionId: 'thr_2' },
+    { kind: 'tool_call_started', agentPath: ['thr_2'], callId: 'c1', tool: 'shell', toolKind: 'run', input: 'git diff' },
+    { kind: 'task_ended', taskId: 'tk1', status: 'completed', summary: 'LGTM' },
+  ])
+  const g = agentsOf(tr.nodes)[0]
+  assert.deepEqual(tr.nodes.map((x) => x.k), ['tool', 'agent']); assert.equal(g.parentCallId, 'call_9'); assert.equal(g.name, 'Review diff'); assert.equal(g.status, 'done'); assert.equal(g.summary, 'LGTM'); assert.equal(g.nodes[0].id, 'thr_2#c1')
+})
+await ok('sub-agent with an unknown parent: top-level group (chronological), name falls back to the lane leaf; never dropped', () => {
+  const { tr } = foldOf([{ kind: 'turn_started', turn: 1 }, { kind: 'user_message', input: 'x', inputId: 'u', evidence: 'conversation' },
+    { kind: 'tool_call_started', agentPath: ['ghost'], callId: 'a', tool: 'Read', toolKind: 'read', input: 'f' }, { kind: 'text_delta', text: 'later', messageId: 'm9' }])
+  const g = agentsOf(tr.nodes)[0]
+  assert.ok(g); assert.equal(g.parentCallId, undefined); assert.equal(g.name, 'ghost'); assert.equal(g.status, 'running')
+  assert.deepEqual(tr.nodes.map((x) => x.k), ['user', 'agent', 'assistant'])
+})
+await ok('nested sub-agents (path [a,b]): inner group hangs under the tool a#b inside the outer group', () => {
+  const { tr } = foldOf(claudeStream([
+    { kind: 'tool_call_started', agentPath: ['toolu_1'], callId: 'inner', tool: 'Task', toolKind: 'other', input: JSON.stringify({ description: 'Deeper' }) },
+    { kind: 'tool_call_started', agentPath: ['toolu_1', 'inner'], callId: 'x', tool: 'Bash', toolKind: 'run', input: 'ls' },
+  ]))
+  const outer = agentsOf(tr.nodes)[0], inner = agentsOf(outer.nodes)[0]
+  assert.ok(inner); assert.equal(inner.id, 'agent:toolu_1/inner'); assert.equal(inner.parentCallId, 'toolu_1#inner'); assert.equal(inner.name, 'Deeper'); assert.equal(inner.nodes[0].id, 'toolu_1/inner#x')
+})
+await ok('sub-agent folding is stable: streaming incrementally == projecting the whole list; ids/keys identical', () => {
+  const list = evs(claudeStream([{ kind: 'tool_call_started', agentPath: ['toolu_1'], callId: 'r2', tool: 'Grep', toolKind: 'search', input: 'foo' }]))
+  const inc = new T.Timeline(proto); const keys = []
+  for (const e of list) { inc.push(e); keys.push(F.foldEvents(inc.events).nodes.filter((x) => x.k === 'agent').map((x) => x.id).join()) }
+  const whole = F.foldEvents(T.projectAll(proto, list).events)
+  assert.deepEqual(F.foldEvents(inc.events), whole); assert.ok(keys.filter(Boolean).every((k) => k === 'agent:toolu_1'))
+})
+
+// ── answers (task 1): idempotency keys, error mapping, state machine ──
+const aRes = (status, body) => res(status, body)
+await ok('answers: key pattern matches the hub (8..128 of [A-Za-z0-9._:-]); newAnswerKey is unique', () => {
+  const a = A.newAnswerKey(), b = A.newAnswerKey()
+  assert.notEqual(a, b); assert.ok(A.isValidAnswerKey(a)); assert.ok(!A.isValidAnswerKey('short')); assert.ok(!A.isValidAnswerKey('has space in it')); assert.ok(!A.isValidAnswerKey('x'.repeat(129)))
+})
+await ok('answers: POST body = SessionAnswerParams (+idempotencyKey), by=user, only the chosen fields; question answers keyed by question id', async () => {
+  let seen
+  const c = mk(async (url, init) => { seen = { url, body: JSON.parse(init.body), method: init.method }; return aRes(202, { accepted: true }) })
+  const r = await A.submitAnswer(c, 'se_1', 'rq_1', { decision: 'allow_once', optionId: 'allow' }, 'ans_key_00001')
+  assert.deepEqual(r, { accepted: true, key: 'ans_key_00001' }); assert.equal(seen.method, 'POST'); assert.equal(seen.url, 'http://hub.test/api/v1/sessions/se_1/answers')
+  assert.deepEqual(seen.body, { requestId: 'rq_1', by: 'user', decision: 'allow_once', optionId: 'allow', idempotencyKey: 'ans_key_00001' })
+  await A.submitAnswer(c, 'se_1', 'rq_2', { answers: { q1: 'opt_a', q2: 'free text' } }, 'ans_key_00002')
+  assert.deepEqual(seen.body, { requestId: 'rq_2', by: 'user', answers: { q1: 'opt_a', q2: 'free text' }, idempotencyKey: 'ans_key_00002' })
+  for (const b of [{ requestId: 'rq_1', by: 'user', decision: 'allow_once', optionId: 'allow' }, seen.body]) assert.ok(MT.SessionAnswerParamsSchema.safeParse({ sessionId: 'se_1', ...b }).success, 'body (plus sessionId) validates against the protocol SessionAnswerParams')
+})
+await ok('answers: a network retry of the SAME click reuses the key (429 => one retry, same key); other errors are NOT auto-retried', async () => {
+  const keys = []; let calls = 0
+  const c429 = mk(async (_u, init) => { keys.push(JSON.parse(init.body).idempotencyKey); calls++; return calls === 1 ? aRes(429, { error: { code: 'E_RATE_LIMITED', message: 'slow', details: { retryAfterMs: 5 } } }) : aRes(202, { accepted: true }) })
+  assert.equal((await A.submitAnswer(c429, 's', 'r', { decision: 'deny' }, 'ans_same_key1', { sleep: async () => {} })).accepted, true); assert.deepEqual(keys, ['ans_same_key1', 'ans_same_key1'])
+  calls = 0
+  await assert.rejects(A.submitAnswer(mk(async () => { calls++; throw new TypeError('socket hang up') }), 's', 'r', { decision: 'deny' }, 'ans_same_key2'), (e) => e.code === 'E_OUTCOME_UNKNOWN'); assert.equal(calls, 1)
+  calls = 0
+  await assert.rejects(A.submitAnswer(mk(async () => { calls++; return aRes(503, { error: { code: 'E_DEVICE_OFFLINE', message: 'off' } }) }), 's', 'r', { decision: 'deny' }, 'ans_same_key3'), (e) => e.code === 'E_DEVICE_OFFLINE'); assert.equal(calls, 1)
+})
+await ok('answers: error mapping to UI kinds (offline / unknown / conflict / forbidden / auth / too_large / failed)', () => {
+  const k = (code, status = 0) => A.classifyAnswerError(new C.ApiError(code, 'm', status)).kind
+  assert.equal(k('E_DEVICE_OFFLINE', 503), 'offline'); assert.equal(k('E_OUTCOME_UNKNOWN', 502), 'unknown'); assert.equal(k('E_TIMEOUT'), 'unknown'); assert.equal(k('E_NETWORK'), 'unknown')
+  assert.equal(k('E_CONFLICT', 409), 'conflict'); assert.equal(k('E_FORBIDDEN', 403), 'forbidden'); assert.equal(k('X_WHATEVER', 403), 'forbidden'); assert.equal(k('E_UNAUTHENTICATED', 401), 'auth'); assert.equal(k('E_TOKEN_REVOKED', 401), 'auth')
+  assert.equal(k('E_PAYLOAD_TOO_LARGE', 413), 'too_large'); assert.equal(k('E_INTERNAL', 500), 'failed'); assert.equal(A.classifyAnswerError(new TypeError('x')).kind, 'unknown')
+})
+await ok('answers: a real read-scope 403 body maps to forbidden (E_FORBIDDEN from the hub)', async () => {
+  const c = mk(async () => aRes(403, { error: { code: 'E_FORBIDDEN', message: 'write scope required' } }))
+  await assert.rejects(A.submitAnswer(c, 's', 'r', { decision: 'allow_once' }, 'ans_forbid_01'), (e) => A.classifyAnswerError(e).kind === 'forbidden')
+})
+await ok('answers: tracker — double click while sending is a duplicate (no 2nd key); same click keeps ONE key; a retry after failure gets a NEW key', () => {
+  let n = 0; const tr = new A.AnswerTracker(() => 'ans_k' + String(++n).padStart(4, '0'))
+  const b1 = tr.begin('r1', { decision: 'allow_once' }); assert.deepEqual(b1, { duplicate: false, key: 'ans_k0001' })
+  assert.equal(tr.begin('r1', { decision: 'allow_once' }).duplicate, true); assert.equal(tr.begin('r1', { decision: 'deny' }).duplicate, true); assert.equal(n, 1)
+  tr.fail('r1', new C.ApiError('E_DEVICE_OFFLINE', 'x', 503))
+  assert.equal(A.canAnswer(tr.get('r1')), true, 'offline: nothing was sent, buttons come back')
+  assert.deepEqual(tr.begin('r1', { decision: 'allow_once' }), { duplicate: false, key: 'ans_k0002' })
+})
+await ok('answers: E_OUTCOME_UNKNOWN keeps buttons disabled until the event or "Check again"; a retry after a check uses a NEW key', () => {
+  let n = 0; const tr = new A.AnswerTracker(() => 'ans_k' + String(++n).padStart(4, '0'))
+  tr.begin('r1', { decision: 'allow_once' }); tr.fail('r1', new C.ApiError('E_OUTCOME_UNKNOWN', 'x', 502))
+  let s = tr.get('r1'); assert.equal(s.phase, 'error'); assert.equal(s.kind, 'unknown'); assert.equal(A.canAnswer(s), false); assert.equal(A.canRecheck(s), true)
+  assert.equal(tr.begin('r1', { decision: 'allow_once' }).duplicate, true, 'a stray click while unknown never sends'); assert.equal(n, 1)
+  tr.recheck('r1'); assert.equal(tr.get('r1').phase, 'rechecking'); assert.equal(A.canAnswer(tr.get('r1')), false)
+  tr.rechecked('r1', true); s = tr.get('r1'); assert.equal(s.phase, 'still_pending'); assert.equal(A.canAnswer(s), true)
+  assert.deepEqual(tr.begin('r1', { decision: 'allow_once' }), { duplicate: false, key: 'ans_k0002' })
+  // the other branch: the check finds it resolved
+  tr.fail('r1', new C.ApiError('E_OUTCOME_UNKNOWN', 'x', 502)); tr.recheck('r1'); tr.rechecked('r1', false); assert.equal(tr.get('r1').phase, 'idle')
+})
+await ok('answers: pending → acked → (event) resolved; ack alone never marks it resolved; E_CONFLICT lands in a refetch-able state; read-scope 403 stays disabled', () => {
+  const tr = new A.AnswerTracker(() => 'ans_ok_00001')
+  assert.equal(tr.get('r').phase, 'idle'); tr.begin('r', { decision: 'deny' }); assert.equal(tr.get('r').phase, 'sending'); assert.equal(A.canAnswer(tr.get('r')), false)
+  tr.ack('r'); assert.equal(tr.get('r').phase, 'acked'); assert.equal(A.canAnswer(tr.get('r')), false); assert.equal(A.canRecheck(tr.get('r')), true)
+  // resolution = the timeline event: fold shows no pending approval, so the dock is gone regardless of the tracker
+  const { tr: t1 } = foldOf([{ kind: 'turn_started', turn: 1 }, { kind: 'app_request', requestId: 'r', type: 'x', requestKind: 'approval', action: 'rm' }])
+  assert.equal(t1.pendingApproval?.id, 'r')
+  const { tr: t2 } = foldOf([{ kind: 'turn_started', turn: 1 }, { kind: 'app_request', requestId: 'r', type: 'x', requestKind: 'approval', action: 'rm' }, { kind: 'app_resolved', requestId: 'r', by: 'user', decision: 'deny' }])
+  assert.equal(t2.pendingApproval, undefined); assert.equal(t2.nodes.find((x) => x.k === 'approval').state, 'deny')
+  const c = new A.AnswerTracker(() => 'ans_ok_00002'); c.begin('q', { decision: 'deny' }); c.fail('q', new C.ApiError('E_CONFLICT', 'x', 409)); assert.equal(c.get('q').kind, 'conflict'); assert.equal(A.canRecheck(c.get('q')), true); assert.equal(A.canAnswer(c.get('q')), false)
+  const f = new A.AnswerTracker(() => 'ans_ok_00003'); f.begin('q', { decision: 'deny' }); f.fail('q', new C.ApiError('E_FORBIDDEN', 'x', 403)); assert.equal(f.get('q').kind, 'forbidden'); assert.equal(A.canAnswer(f.get('q')), false); assert.equal(A.canRecheck(f.get('q')), false)
+})
+await ok('answers: dockUi maps every state to text/disabled/recheck (no state without an explanation)', () => {
+  const t = (k, v) => k + (v ? JSON.stringify(v) : '')
+  const u = (s) => AU.dockUi(t, s, () => {})
+  assert.equal(u(A.IDLE).busy, false); assert.equal(u(A.IDLE).note, undefined)
+  assert.equal(u({ phase: 'sending' }).busy, true); assert.match(u({ phase: 'sending' }).note, /sending/); assert.match(u({ phase: 'acked' }).note, /acked/)
+  const un = u({ phase: 'error', kind: 'unknown', code: 'E_OUTCOME_UNKNOWN' }); assert.equal(un.busy, true); assert.match(un.note, /unknown/); assert.ok(un.recheck)
+  const off = u({ phase: 'error', kind: 'offline', code: 'E_DEVICE_OFFLINE' }); assert.equal(off.busy, false); assert.match(off.note, /offline/)
+  const fb = u({ phase: 'error', kind: 'forbidden', code: 'E_FORBIDDEN' }); assert.equal(fb.busy, true); assert.equal(fb.tone, 'danger'); assert.match(fb.note, /forbidden/)
+  assert.equal(u({ phase: 'still_pending', kind: 'unknown' }).busy, false); assert.match(u({ phase: 'still_pending', kind: 'unknown' }).note, /retry/)
+})
+await ok('unknown request kind: not a pendingApproval (no fake allow/deny); surfaces as pendingUnknown; the session is not waiting_user because of it', () => {
+  const { tr } = foldOf([{ kind: 'turn_started', turn: 1 }, { kind: 'app_request', requestId: 'rqu', type: 'weird', requestKind: 'unknown' }])
+  assert.equal(tr.pendingApproval, undefined); assert.equal(tr.pendingUnknown?.id, 'rqu'); assert.equal(tr.pendingUnknown.options.length, 0)
+})
+await ok('answers: late-joining client — snapshot pendingRequestDetails render real approval/question cards, unknown kinds degrade (no fake options)', () => {
+  const cards = A.pendingCards([
+    { id: 'a1', kind: 'approval', options: [{ id: 'allow', kind: 'allow_once', name: 'Allow' }, { id: 'deny', kind: 'deny', name: 'Deny' }] },
+    { id: 'a2', kind: 'approval' }, { id: 'q1', kind: 'question', questions: [{ id: 'q', text: 'Which?' }] }, { id: 'u1', kind: 'unknown' }, { id: 'u2', kind: 'permission_x', options: [] }, { id: 'seen', kind: 'approval', options: [{ id: 'allow', kind: 'allow_once', name: 'Allow' }] },
+  ], new Set(['seen']))
+  assert.deepEqual(cards.map((c) => [c.id, c.kind]), [['a1', 'approval'], ['a2', 'unknown'], ['q1', 'question'], ['u1', 'unknown'], ['u2', 'unknown']])
+  assert.equal(cards[0].options.length, 2)
 })
 
 // ── docSync: conflict classification + plan (pure, task 1) ──

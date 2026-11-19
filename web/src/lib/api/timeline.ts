@@ -2,8 +2,9 @@
  * Session timeline: protocol `SessionEvent[]` -> the web `AgentEvent[]` that `foldEvents` (lib/agentEvents.ts) renders.
  * Uses the protocol projector (`toAgentEvents` logic, incremental) so streamed events fold exactly like a full re-projection.
  *  - `seq` is kept on every projected event; the caller dedupes by raw `seq` (`Timeline.lastSeq`).
- *  - Sub-agent events (non-empty `agentPath`) are projected by the protocol but NOT shown yet: the v1 fold has no lane model.
- *  - AgentEvent v2 kinds the fold does not know (agent.link, task.*, input.state, retry, info, notice, session.state) are ignored by it.
+ *  - Sub-agent events (non-empty `agentPath`) are KEPT with their `agentPath`; `foldEvents` groups them under the spawning tool row
+ *    (`agent` nodes) and never lets them touch the root turn/state (the projector emits no turn events for them).
+ *  - AgentEvent v2 kinds the fold does not render (input.state, retry, info, notice, session.state) are ignored by it; agent.link / task.* feed the grouping.
  */
 import type { AgentEvent } from '../agentEvents'
 import { appendEvent } from '../agentEvents'
@@ -22,7 +23,7 @@ export class Timeline {
     if (e.seq <= this.lastSeq) return false
     this.lastSeq = e.seq
     if (this.firstSeq === null) this.firstSeq = e.seq
-    for (const a of this.proj.push(e)) if (!a.agentPath || a.agentPath.length === 0) this.events = appendEvent(this.events, a as unknown as AgentEvent)
+    for (const a of this.proj.push(e)) this.events = appendEvent(this.events, a as unknown as AgentEvent)
     return true
   }
   pushAll(list: readonly SessionEvent[]): number { let n = 0; for (const e of list) if (this.push(e)) n++; return n }

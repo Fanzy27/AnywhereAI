@@ -1,15 +1,16 @@
 /** Transcript: renders folded AgentEvent nodes. Quiet by default — one grey line per process step, detail on demand. */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, FilePen, FileText, Flag, Globe, ListChecks, Search, Sparkles, Terminal, Wrench, X } from 'lucide-react'
+import { AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot, FilePen, FileText, Flag, Globe, ListChecks, Search, Sparkles, Terminal, Wrench, X } from 'lucide-react'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
-import { isProcessNode, type DiffFile, type ToolNode, type TNode } from '../../lib/agentEvents'
+import { isProcessNode, type AgentGroupNode, type DiffFile, type ToolNode, type TNode } from '../../lib/agentEvents'
 import { Dot, cx, platformIcon } from '../../ui'
 import { ProposalCard } from '../ProposalCard'
 import type { PageProps } from '../../App'
 import './chat-ext.css'
 
+type ProcNode = Extract<TNode, { k: 'thought' | 'tool' | 'plan' | 'agent' }>
 const FOLD_CHARS = 1500, FOLD_LINES = 25
 
 /* ---------- tiny markdown: fenced code, inline code, bold. No HTML is ever injected. ---------- */
@@ -80,6 +81,34 @@ function ToolRow({ n }: { n: ToolNode }) {
   )
 }
 
+/** One sub-agent: a collapsible group under the tool row that spawned it. Open while running, closed once done (the user can toggle). */
+function AgentRow({ n }: { n: AgentGroupNode }) {
+  const t = useT()
+  const running = n.status === 'running'
+  const [open, setOpen] = useState<boolean | null>(null)       // null = follow status
+  const isOpen = open ?? running
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => { if (!running) return; const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id) }, [running])
+  const elapsed = secs(n.at, n.endAt ?? now)
+  const state = t(`cx.agent.${n.status}`)
+  const tail = running && n.lastTool ? t('cx.agent.last', { tool: n.lastTool }) : ''
+  return (
+    <div className="cx-step cx-agent" data-status={n.status}>
+      <button type="button" className="chat-line chat-line-btn cx-step-btn" aria-expanded={isOpen} onClick={() => setOpen(!isOpen)}>
+        {running ? <Dot state="working" /> : n.status === 'failed' ? <X size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
+        <span className="cx-step-name">{t('cx.agent.title', { name: n.name })}</span>
+        <span className="cx-mono clamp-1 cx-step-title">{t('cx.agent.summary', { state, n: n.toolCount, s: elapsed })}{tail ? ` · ${tail}` : ''}</span>
+        <ChevronDown size={14} className={cx('chat-chev', isOpen && 'chat-chev-open')} aria-hidden />
+      </button>
+      {isOpen && <div className="cx-agent-body"><ProcessList nodes={n.nodes} />{n.summary && !running && <div className="cx-thought">{n.summary}</div>}</div>}
+    </div>
+  )
+}
+/** Nodes inside a sub-agent: tool/thought/plan/nested agents as rows; the sub-agent's own text as plain quiet lines. */
+function ProcessList({ nodes }: { nodes: TNode[] }) {
+  return <div className="cx-group">{nodes.map((n) => n.k === 'tool' ? <ToolRow key={n.id} n={n} /> : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} /> : n.k === 'plan' ? <PlanRow key={n.id} n={n} /> : n.k === 'agent' ? <AgentRow key={n.id} n={n} /> : n.k === 'assistant' && n.text ? <div key={n.id} className="cx-thought"><Rich text={n.text} /></div> : null)}</div>
+}
+
 function ThoughtRow({ n }: { n: Extract<TNode, { k: 'thought' }> }) {
   const t = useT()
   const [open, setOpen] = useState(false)
@@ -111,7 +140,7 @@ function PlanRow({ n }: { n: Extract<TNode, { k: 'plan' }> }) {
 }
 
 /** Consecutive process nodes: shown inline while live or short; otherwise one summary line that expands. */
-function ProcessGroup({ nodes, live }: { nodes: Extract<TNode, { k: 'thought' | 'tool' | 'plan' }>[]; live: boolean }) {
+function ProcessGroup({ nodes, live }: { nodes: ProcNode[]; live: boolean }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const tools = nodes.filter((n) => n.k === 'tool')
@@ -120,7 +149,7 @@ function ProcessGroup({ nodes, live }: { nodes: Extract<TNode, { k: 'thought' | 
     const edits = tools.filter((n) => n.kind === 'edit').length
     return <div className="cx-step"><button type="button" className="chat-line chat-line-btn" aria-expanded={false} onClick={() => setOpen(true)}><Check size={14} aria-hidden /><span>{t('cx.group', { n: tools.length, edits })}</span><ChevronDown size={14} className="chat-chev" aria-hidden /></button></div>
   }
-  return <div className="cx-group">{nodes.map((n) => n.k === 'tool' ? <ToolRow key={n.id} n={n} /> : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} /> : <PlanRow key={n.id} n={n} />)}
+  return <div className="cx-group">{nodes.map((n) => n.k === 'tool' ? <ToolRow key={n.id} n={n} /> : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} /> : n.k === 'agent' ? <AgentRow key={n.id} n={n} /> : <PlanRow key={n.id} n={n} />)}
     {collapsible && <button type="button" className="chat-line chat-line-btn" onClick={() => setOpen(false)}>{t('cx.group.hide')}</button>}</div>
 }
 
@@ -188,7 +217,7 @@ function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; su
 }
 
 /* ---------- the list ---------- */
-type Block = { k: 'node'; n: TNode; prev?: TNode } | { k: 'proc'; nodes: Extract<TNode, { k: 'thought' | 'tool' | 'plan' }>[]; key: string }
+type Block = { k: 'node'; n: TNode; prev?: TNode } | { k: 'proc'; nodes: ProcNode[]; key: string }
 
 export function Transcript({ nodes, running, chiefSession, canResult, onResult, go, empty, loading }: {
   nodes: TNode[]; running: boolean; chiefSession: boolean; canResult: boolean; onResult: (id: string, text: string, on: boolean) => void; go: PageProps['go']; empty: ReactNode; loading: ReactNode
@@ -242,7 +271,7 @@ export function Transcript({ nodes, running, chiefSession, canResult, onResult, 
                   : <div key={n.id} className="chat-msg chat-msg-you"><div className="chat-you">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</div></div>
                 case 'assistant': return <AssistantMsg key={n.id} n={n} prev={b.prev} chiefSession={chiefSession} canResult={canResult} onResult={onResult} go={go} />
                 case 'approval': return n.state === 'pending' ? null : <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>
-                case 'question': return n.answers ? <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span>{n.questions.map((q) => q.text).join(' ')}</span><span className="faint">{Object.values(n.answers).join(', ')}</span></div></div> : n.expired ? <div key={n.id} className="cx-step"><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div> : null
+                case 'question': return n.answers ? <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span>{n.questions.map((q) => q.text).join(' ')}</span><span className="faint">{Object.entries(n.answers).map(([qid, v]) => n.questions.find((q) => q.id === qid)?.options.find((o) => o.id === v)?.label ?? v).join(', ')}</span></div></div> : n.expired ? <div key={n.id} className="cx-step"><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div> : null
                 case 'compaction': return <div key={n.id} className="cx-divider"><span>{n.status === 'started' ? t('cx.compact.running') : t('cx.compact.done')}</span></div>
                 case 'notice': return <div key={n.id} className={cx('cx-notice', n.tone === 'error' && 'is-error')}><AlertCircle size={14} aria-hidden />{n.tone === 'stopped' ? t('cx.notice.stopped') : n.tone === 'overflow' ? t('cx.notice.overflow') : n.text || t('cx.notice.error')}</div>
                 default: return null

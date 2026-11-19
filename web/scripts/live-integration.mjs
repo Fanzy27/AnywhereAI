@@ -49,7 +49,10 @@ try {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/link`)
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws')) })
   const pend = new Map(); let id = 1
-  ws.onmessage = (m) => { const f = JSON.parse(m.data); if (f.type === 'response') { const p = pend.get(f.id); pend.delete(f.id); f.ok ? p.res(f.result) : p.rej(Object.assign(new Error(f.error.message), { code: f.error.code })) } }
+  const deviceAnswers = []
+  ws.onmessage = (m) => { const f = JSON.parse(m.data)
+    if (f.type === 'request' && f.method === 'node.session.answer') { deviceAnswers.push(f.params); ws.send(JSON.stringify({ type: 'response', id: f.id, ok: true, result: { accepted: true } })); void rpc('core.events.append', { sessionId: f.params.sessionId, events: [{ sessionId: f.params.sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'ans', seq: 1000 + deviceAnswers.length, index: 0 }, kind: 'app_resolved', requestId: f.params.requestId, by: f.params.by, ...(f.params.decision ? { decision: f.params.decision } : {}), ...(f.params.optionId ? { optionId: f.params.optionId } : {}) }] }); return }
+    if (f.type === 'response') { const p = pend.get(f.id); pend.delete(f.id); f.ok ? p.res(f.result) : p.rej(Object.assign(new Error(f.error.message), { code: f.error.code })) } }
   const rpc = (method, params) => new Promise((res, rej) => { const i = 'd' + id++; pend.set(i, { res, rej }); ws.send(JSON.stringify({ type: 'request', id: i, method, params })) })
   await rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: devPair.deviceToken, client: { kind: 'node', version: '0' }, node: {
     device: { id: 'local-fake-dev', name: 'fake-dev', platform: 'linux', os: { name: 'linux' }, app: { name: 'it', version: '0' } }, presence: { state: 'online' }, tools: [], revision: 1,
@@ -112,6 +115,26 @@ try {
 
   // idempotent send (uses the real endpoint; the fake device refuses the deliver RPC, which must surface as a mapped error, not a crash)
   await assert.rejects(web.post(`/api/v1/sessions/${SID}/messages`, { text: 'ping', when: 'now', inputId: crypto.randomUUID() }), (e) => e instanceof C.ApiError && /^E_/.test(e.code)); ok('send message → hub error mapped to ApiError (' + 'device has no deliver handler' + ')')
+
+  // answering a pending request (lib/api/answers.ts against the real endpoint): late-joiner snapshot summary, idempotent replay, read-scope 403, event-driven resolution
+  const AN = await load('../src/lib/api/answers.ts')
+  await append([draft('app_request', { requestId: 'rq_it_1', type: 'can_use_tool', requestKind: 'approval', action: 'rm -rf build', options: [{ id: 'allow', kind: 'allow_once', name: 'Allow' }, { id: 'deny', kind: 'deny', name: 'Deny' }] }), draft('app_request', { requestId: 'rq_it_2', type: 'weird', requestKind: 'unknown' })])
+  const snapP = proto.SnapshotResponseSchema.parse(await web.get(`/api/v1/sessions/${SID}/snapshot`))
+  const cards = AN.pendingCards(snapP.pendingRequestDetails ?? [], new Set())
+  assert.deepEqual(cards.map((c) => [c.id, c.kind]), [['rq_it_1', 'approval'], ['rq_it_2', 'unknown']]); ok('late joiner: snapshot pendingRequestDetails → real approval card + generic card for the unknown kind')
+  const rtl = T.projectAll(proto, snapP.events); assert.equal(F.foldEvents(rtl.events).pendingApproval?.id, 'rq_it_1'); assert.equal(F.foldEvents(rtl.events).pendingUnknown?.id, 'rq_it_2')
+  const ro = await adminClient.post('/api/v1/pairing', { role: 'client', label: 'web-ro', scope: 'read' })
+  const roPair = await new C.HubClient({ hub: () => ({ url: base, token: 'x' }) }).post('/api/v1/pair', pairParams(ro.pairingCode, 'web-ro', 'web'), { auth: false })
+  const webRo = new C.HubClient({ hub: () => ({ url: base, token: roPair.deviceToken }) })
+  await assert.rejects(AN.submitAnswer(webRo, SID, 'rq_it_1', { decision: 'allow_once', optionId: 'allow' }, AN.newAnswerKey()), (e) => AN.classifyAnswerError(e).kind === 'forbidden'); assert.equal(deviceAnswers.length, 0); ok('read-scope token → 403 mapped to "forbidden"; the device was never called')
+  const key = AN.newAnswerKey()
+  const a1 = await AN.submitAnswer(web, SID, 'rq_it_1', { decision: 'allow_once', optionId: 'allow' }, key); assert.equal(a1.accepted, true)
+  const a2 = await AN.submitAnswer(web, SID, 'rq_it_1', { decision: 'allow_once', optionId: 'allow' }, key); assert.equal(a2.accepted, true); assert.equal(deviceAnswers.length, 1); ok('answer accepted; a replay with the same idempotency key does not reach the device again')
+  assert.deepEqual([deviceAnswers[0].requestId, deviceAnswers[0].by, deviceAnswers[0].decision, deviceAnswers[0].optionId], ['rq_it_1', 'user', 'allow_once', 'allow'])
+  { const t0 = Date.now(); while ((await web.get(`/api/v1/sessions/${SID}/snapshot`)).pendingRequests?.includes('rq_it_1')) { if (Date.now() - t0 > 8000) throw new Error('app_resolved never landed'); await sleep(50) } }
+  await assert.rejects(AN.submitAnswer(web, SID, 'rq_it_1', { decision: 'allow_once', optionId: 'allow' }, AN.newAnswerKey()), (e) => AN.classifyAnswerError(e).kind === 'conflict'); ok('answering an already-resolved request with a NEW key → E_CONFLICT mapped to "conflict" (refetch)')
+  const snapR = proto.SnapshotResponseSchema.parse(await web.get(`/api/v1/sessions/${SID}/snapshot`))
+  assert.ok(!(snapR.pendingRequestDetails ?? []).some((d) => d.id === 'rq_it_1')); assert.equal(F.foldEvents(T.projectAll(proto, snapR.events).events).nodes.find((x) => x.k === 'approval' && x.id === 'rq_it_1').state, 'allow_once'); ok('resolution is the timeline app_resolved event: the snapshot no longer lists it and the fold shows decision allow_once')
 
   // docs: commit with base_revision, stale base, validation issues, approval, revert
   const http = D.createHttpBackend(web)

@@ -9,6 +9,8 @@ import type { AgentEvent } from '../../lib/agentEvents'
 import { put, snapshot as cacheGet, useCached } from '../../lib/cache'
 import { hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
+import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
+import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { mapAgent, mapDevice, mapSession, visibleSession, type HubAgent, type HubDevice } from '../../lib/api/mappers'
 import { loadProtocol, type DeliverResult, type SessionEvent, type SessionMeta, type SessionQueueState, type SnapshotResponse, type StreamMsg } from '../../lib/api/protocol'
 import { SessionStream, type ConnState } from '../../lib/api/stream'
@@ -61,6 +63,10 @@ export interface LiveSession {
   stop: (dropQueue?: boolean) => Promise<void>
   archive: () => Promise<void>
   retry: () => void
+  /** Pending requests the snapshot reported (minus those resolved by later events): for clients that joined after the request was raised. */
+  pending: PendingRequestSummary[]
+  /** Answering (POST /answers): per-request state machine + idempotency-key handling, see lib/api/answers.ts. */
+  answers: { stateOf: (requestId: string) => AnswerState; submit: (requestId: string, p: AnswerPayload) => Promise<void>; recheck: (requestId: string) => Promise<void> }
 }
 interface Cached { events: AgentEvent[] }
 const FLUSH_MS = 33
@@ -77,6 +83,11 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const [loading, setLoading] = useState(!!key)
   const [error, setError] = useState<ApiError | null>(null)
   const [hasMoreBefore, setHasMoreBefore] = useState(false)
+  const [pending, setPending] = useState<PendingRequestSummary[]>([])
+  const pendingRef = useRef<PendingRequestSummary[]>([])
+  const tracker = useRef(new AnswerTracker())
+  const [, bump] = useState(0)
+  const snapRef = useRef<(() => Promise<number>) | null>(null)
   const raw = useRef<SessionEvent[]>([])
   const tl = useRef<Timeline | null>(null)
   const oldest = useRef<number | null>(null)
@@ -85,7 +96,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
 
   useEffect(() => {
     setEvents(key ? cacheGet<Cached>(key)?.value.events ?? [] : []); setMeta(null); setQueue(null); setError(null); setHasMoreBefore(false); setConn('connecting'); setLoading(!!key)
-    raw.current = []; tl.current = null; oldest.current = null
+    raw.current = []; tl.current = null; oldest.current = null; pendingRef.current = []; setPending([]); tracker.current = new AnswerTracker(); snapRef.current = null
     if (!id || !hub) return
     let dead = false
     let flush: number | null = null
@@ -103,6 +114,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
       tl.current = projectAll(proto, raw.current)
       oldest.current = snap.oldestOrderSeq
       setHasMoreBefore(snap.hasMoreBefore); setMeta(snap.session); setQueue(snap.queue ?? null)
+      pendingRef.current = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' })); setPending(pendingRef.current)
       setEvents(tl.current.events); setLoading(false)
       return Math.max(snap.asOfSeq, tl.current.lastSeq)
     }
@@ -110,12 +122,19 @@ export function useLiveSession(id: string | undefined): LiveSession {
       if (dead) return
       if (m.type === 'event') {
         if (!tl.current) return
-        if (tl.current.push(m.event)) { raw.current.push(m.event); schedule() }
+        if (tl.current.push(m.event)) {
+          raw.current.push(m.event); schedule()
+          const k = m.event.kind
+          if ((k === 'app_resolved' || k === 'app_answered' || k === 'app_request_cancelled') && pendingRef.current.some((p) => p.id === (m.event as { requestId?: string }).requestId)) {
+            pendingRef.current = pendingRef.current.filter((p) => p.id !== (m.event as { requestId?: string }).requestId); setPending(pendingRef.current)
+          }
+        }
       } else if (m.type === 'meta') setMeta(m.session)
       else if (m.type === 'queue') setQueue(m.queue)
       else if (m.type === 'reset') { void loadSnapshot().then((seq) => streamRef.current?.setCursor(seq)).catch((e) => setError(asErr(e))) }
     }
 
+    snapRef.current = loadSnapshot
     void (async () => {
       try {
         const proto = (protoRef.current = await loadProtocol())
@@ -171,7 +190,34 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
 
-  return { events, meta, queue, conn, lastLiveAt, loading, error, hasMoreBefore, loadOlder, send, stop, archive, retry }
+  /** Refetch the snapshot (new cursor for the stream) and report whether `requestId` is still pending on the hub. */
+  const recheck = useCallback(async (requestId: string) => {
+    const tr = tracker.current
+    tr.recheck(requestId); bump((n) => n + 1)
+    let still = true
+    try {
+      const seq = await snapRef.current?.()
+      if (seq !== undefined) streamRef.current?.setCursor(seq)
+      still = pendingRef.current.some((p) => p.id === requestId)
+    } catch { still = true }
+    tr.rechecked(requestId, still); bump((n) => n + 1)
+  }, [])
+  const submit = useCallback(async (requestId: string, p: AnswerPayload) => {
+    if (!id) return
+    const tr = tracker.current
+    const b = tr.begin(requestId, p)
+    if (b.duplicate) return                       // same click while in flight / buttons disabled: never a second POST
+    bump((n) => n + 1)
+    try {
+      const r = await submitAnswer(hubClient, id, requestId, p, b.key)
+      if (r.accepted) tr.ack(requestId); else tr.fail(requestId, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
+    } catch (e) { tr.fail(requestId, e) }
+    bump((n) => n + 1)
+    if (tr.get(requestId).kind === 'conflict') void recheck(requestId)   // already answered elsewhere: show the hub's truth
+  }, [id, recheck])
+  const answers = useMemo(() => ({ stateOf: (rid: string) => tracker.current.get(rid) ?? IDLE, submit, recheck }), [submit, recheck])
+
+  return { events, meta, queue, conn, lastLiveAt, loading, error, hasMoreBefore, loadOlder, send, stop, archive, retry, pending, answers }
 }
 export type { ConnState }
 

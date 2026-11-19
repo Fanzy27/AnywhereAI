@@ -78,3 +78,6 @@
 .is-recording { color: var(--danger, #c0392b); animation: cx-pulse 1.2s ease-in-out infinite; }
 @keyframes cx-pulse { 50% { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) { .is-recording { animation: none; } }
+.cx-agent-body { margin: 2px 0 var(--s2) var(--s4, 16px); padding-left: var(--s3); border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.cx-agent[data-status='failed'] .cx-step-name { color: var(--danger, #d64545); }
+.cx-dock-note.is-error { color: var(--danger, #d64545); }

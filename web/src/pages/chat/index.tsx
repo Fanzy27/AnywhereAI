@@ -28,7 +28,9 @@ import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { Composer } from '../../features/chat/Composer'
 import { ConnectAgent } from '../../features/chat/ConnectAgent'
-import { ApprovalDock, QuestionDock, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { ApprovalDock, GenericPendingDock, QuestionDock, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { dockUi } from '../../features/chat/answerUi'
+import { pendingCards } from '../../lib/api/answers'
 import { extraChat, reply, suggestions } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useLiveMode, hubClient } from '../../lib/api'
@@ -309,6 +311,19 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
   ].filter(Boolean)
   const holder = cli && session.writes && session.cwd ? sessions.find((x) => x.cwd === session.cwd && x.writes && x.id !== session.id && x.state !== 'archived' && x.startedBy !== 'device') : undefined
   const roReason = cli && offline ? t('cx.ro.offline', { name: agent.name }) : holder ? t('cx.ro.lease', { title: holder.title }) : ''
+  const liveUi = (rid: string) => dockUi(t, ls.answers.stateOf(rid), () => { void ls.answers.recheck(rid) })
+  // Live, late-joining client: the snapshot lists requests the folded transcript has no node for (raised before the window). Render what the summary
+  // holds (real options / question texts) or degrade to a generic "open it on the device" card; never invent options.
+  const knownIds = new Set(tr.nodes.flatMap((n) => (n.k === 'approval' || n.k === 'question' ? [n.id] : [])))
+  const lateCard = liveOn && !tr.pendingApproval && !tr.pendingQuestion ? pendingCards(ls.pending, knownIds)[0] : undefined
+  const unknownId = liveOn ? tr.pendingUnknown?.id ?? (lateCard?.kind === 'unknown' ? lateCard.id : undefined) : undefined
+  const dock = !lateCard ? null
+    : lateCard.kind === 'approval' ? <ApprovalDock node={{ k: 'approval', id: lateCard.id, action: '', options: lateCard.options.filter((o): o is { id: string; kind: 'allow_once' | 'allow_always' | 'deny'; name: string } => o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'deny'), state: 'pending', at: 0, turn: 0 }}
+        onDecide={(d, optionId) => void ls.answers.submit(lateCard.id, { decision: d, ...(optionId ? { optionId } : {}) })} ui={liveUi(lateCard.id)} />
+    : lateCard.kind === 'question' ? <QuestionDock node={{ k: 'question', id: lateCard.id, questions: lateCard.questions.map((q) => ({ ...q, options: [] })), at: 0, turn: 0 }} onAnswer={(_l, ids) => void ls.answers.submit(lateCard.id, { answers: ids })} ui={liveUi(lateCard.id)} />
+    : null
+  // an unknown kind cannot be answered here: a card above the composer (the composer stays usable; the request may be stale)
+  const generic = unknownId ? <GenericPendingDock id={unknownId} ui={{ ...liveUi(unknownId), busy: false, recheck: { label: t('live.answer.recheck'), busy: ls.answers.stateOf(unknownId).phase === 'rechecking', onClick: () => { void ls.answers.recheck(unknownId) } } }} /> : null
   const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
@@ -346,8 +361,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
       <Transcript nodes={tr.nodes} running={running} chiefSession={chief} canResult={todos.length > 0} onResult={onResult} go={go}
         loading={loading ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
-      {tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d) => runs.answerApproval(sid, tr.pendingApproval!.id, d)} disabledReason={liveOn ? t('live.approval.todo') : undefined} />
-        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(a) => runs.answerQuestion(sid, tr.pendingQuestion!.id, a)} disabledReason={liveOn ? t('live.approval.todo') : undefined} />
+      {generic}
+      {dock ?? (tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d, optionId) => (liveOn ? void ls.answers.submit(tr.pendingApproval!.id, { decision: d, ...(optionId ? { optionId } : {}) }) : runs.answerApproval(sid, tr.pendingApproval!.id, d))} ui={liveOn ? liveUi(tr.pendingApproval.id) : undefined} />
+        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(labels, ids) => (liveOn ? void ls.answers.submit(tr.pendingQuestion!.id, { answers: ids }) : runs.answerQuestion(sid, tr.pendingQuestion!.id, labels))} ui={liveOn ? liveUi(tr.pendingQuestion.id) : undefined} />
         : roReason && !running ? <ReadOnlyDock reason={roReason} actionLabel={holder ? t('cx.ro.open') : t('cx.ro.settings')} onAction={() => (holder ? go('chat', holder.id) : go('settings', 'agents'))} />
         : <>
           <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
@@ -356,7 +372,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
             onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
             onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
             attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
-        </>}
+        </>)}
     </section>
   )
 }

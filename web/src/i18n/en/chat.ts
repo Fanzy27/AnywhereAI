@@ -161,5 +161,12 @@ export default {
   "cx.todo.review": "Ask for review",
   "cx.tool.stopped": "Stopped",
   "cx.unread": "Unread",
-  "cx.usage": "Context {pct}% used"
+  "cx.usage": "Context {pct}% used",
+  "cx.agent.title": "Sub-agent {name}",
+  "cx.agent.summary": "{state} · {n} tools · {s}s",
+  "cx.agent.last": "last: {tool}",
+  "cx.agent.running": "running",
+  "cx.agent.done": "done",
+  "cx.agent.failed": "failed",
+  "cx.agent.stopped": "stopped",
 } as Record<string, string>

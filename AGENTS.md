@@ -10,7 +10,7 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-11-19
+- **最后更新**：2026-11-20
 - **阶段**：后端第一阶段（P1）骨架已建成并联调到「前端 ↔ 中枢」；待做：审批解禁、端到端冒烟、总管桥接（P2）。
 - **一句话**：协议、文档包、中枢（会话/时间线/文档写入）、设备节点、前端实时模式都已提交并各有测试；还没有跑过「真实 Claude/Codex 会话」，也没有在真实 Postgres+pgvector 上跑。
 
@@ -48,7 +48,7 @@
 | 总管桥接（anywhere-bridge、MCP 工具、`agent_ask` 降级阶梯） | ⬜ | 设计见 `docs/backend/super-agent-tools.md`；P2 |
 | 摄入、推送、调度、飞书/CalDAV | ⬜ | P2+ |
 | 真 fork（Claude/Codex） | ⬜ | 先降级（快照/摘要）；见 `docs/backend/acp-fork-ask.md` |
-| 子智能体树渲染 | 🟡 | 协议和投影已保留，界面还没渲染 |
+| 子智能体树渲染 | ✅ | 工具行下可折叠分组，运行中展开；不让子智能体结束根回合 |
 
 ### 3.2 前端
 | 项 | 状态 | 说明 |
@@ -59,13 +59,13 @@
 | 预设包（4 套）、`AGENTS.md` 常驻指南、`customize-docs`/`docs-structure`/`restore-pack` skill | ✅ | |
 | 对话页（事件模型、输入框、斜杠/@/语音、内置 Agent 选模型） | ✅ | 演示模式；实时模式只接了读和发 |
 | 实时模式（设置 › 服务器/设备、SSE、文档写透、冲突弹窗、重试） | ✅ | 集成测试 17 项（真实内嵌库中枢）；默认演示模式不变 |
-| 审批/提问 dock 在实时模式 | ⏳ | 中枢接口已就绪，前端按钮仍禁用；需处理「结果未知须换幂等键」与快照「未知类型」降级 |
+| 审批/提问 dock 在实时模式 | ✅ | 幂等键、结果未知须换新键、快照未知类型降级为通用卡；真实中枢目视未做 |
 | 附件 | 🟡 | 实时模式下禁用并说明原因；等对象存储接口 |
 
 ### 3.3 待办清单（按优先级）
-1. 解禁审批/提问 dock（前端）＋中枢小修（`answer_ledger` 中 `unknown` 行定时清理、答案大小显式常量）。
+1. （进行中，并行）G2 中枢摘要簿＋总管 MCP 工具、G3 真实 codex 隔离烟测＋设备端 ask/transcript/digest_pull、G4 `anywhere-bridge` 插件；中枢小修（`answer_ledger` 清理、答案大小常量）在 G2。
 2. **端到端冒烟**：设备节点（假 CLI）＋中枢＋前端；必须真实触发一次 `system/nav` 审批弹窗（目前仅代码审阅）。
-3. 子智能体分组渲染（工具行下可折叠）。
+3. （已完成）子智能体分组渲染。
 4. 桌面：令牌存系统钥匙串（`window.aaSecrets` 接口已留）。
 5. `packages/docs` 补 `review-week`/`review-month` 类型与 `W_SHARD_PATH` 警告通道；`fts_tokens` 回填脚本。
 6. P2：总管桥接与摘要簿；真实 Claude/Codex 会话烟测（隔离 HOME）；真 Postgres16＋pgvector 复跑迁移。
@@ -74,7 +74,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-19 | （本次） | 新增本交接/进度文档与提交前检查（`scripts/check-handoff.mjs`、`scripts/install-hooks.sh`，仅写本仓库 `.git/hooks`）；公开前清理：文档里的个人路径换成占位符（`<REPO>`、`<SPIKE_DIR>`、`<SPIKE_NODE24_BIN>`、`<REFERENCE_REPOS>`、`<HOME>`）；`.claude/`、`.env*` 加入 `.gitignore` 并停止跟踪 `.claude/launch.json`；首次推送到远程 |
+| 2026-11-20 | （本次） | 前端 G1：实时模式解禁审批/提问（幂等键、结果未知、迟到连接快照卡）、子智能体可折叠分组渲染；web 脚本基线 live-api 51、live-integration 22 |
+| 2026-11-19 | 6d22352 | 新增本交接/进度文档与提交前检查（`scripts/check-handoff.mjs`、`scripts/install-hooks.sh`，仅写本仓库 `.git/hooks`）；公开前清理：文档里的个人路径换成占位符（`<REPO>`、`<SPIKE_DIR>`、`<SPIKE_NODE24_BIN>`、`<REFERENCE_REPOS>`、`<HOME>`）；`.claude/`、`.env*` 加入 `.gitignore` 并停止跟踪 `.claude/launch.json`；首次推送到远程 |
 | 2026-11-19 | b58ce89 | 前端第二轮：冲突弹窗、30s 退避＋立即重试、实时模式禁附件、TokenStore；修「横幅查看」按钮 |
 | 2026-11-19 | 03931af | 中枢：多段文档路径、答案接口、快照带待处理请求 |
 | 2026-11-19 | 87a05a2 | 前端实时模式（设置、SSE、文档写透） |
@@ -104,7 +105,7 @@ cd web && for s in workbench-doc md-roundtrip check-guides check-presets nav-doc
 cd web && node scripts/live-integration.mjs       # 起内嵌 Postgres 中枢，约 90 秒；结束后确认无残留 postgres 进程
 cd desktop && node scripts/smoke.mjs               # 21/21
 ```
-期望基线：protocol 154、docs 88、core 105、node 35、web 脚本 27/31/38✓/51/35/33、live-integration 17、smoke 21/21。
+期望基线：protocol 154、docs 88、core 105、node 35、web 脚本 27/31/38✓/51/35/51、live-integration 22、smoke 21/21。
 
 ## 7. 提交流程与「每次提交前更新本文档」的强制方式
 
@@ -119,7 +120,9 @@ cd desktop && node scripts/smoke.mjs               # 21/21
 - 中枢只在内嵌 Postgres 16 上测过；pgvector 路径（`AA_PGVECTOR=1`）未验证；生产需官方 pgvector 镜像。
 - 单实例：事件扇出在进程内存里；多实例未做。
 - Windows/Linux 未测；nodejieba 原生构建仅验证 macOS arm64（缺失时回退子串匹配）。
-- 前端冲突对话框、连接徽标、审批弹窗未在浏览器里连真实中枢目视验证。
+- 前端冲突对话框、连接徽标、审批弹窗、子智能体分组未在浏览器里连真实中枢目视验证。
+- 提问回答在实时模式发「选项 id」，适配器是否按 id 处理未核对（协议里 `answers` 只是字符串映射）。
+- 桌面冒烟前必须关掉已运行的桌面应用（单实例锁会让测试实例立即退出）。
 - DSH 宿主在 Electron 44 下的完整 API 流程、打包后的 asar/签名路径未验证。
 - Electron 钥匙串（`window.aaSecrets`）未实现；目前令牌存 `localStorage`。
 - `npm audit`：nodejieba 的传递依赖（tar）有已知漏洞，只影响安装期；`ws` 告警在引入前已存在。

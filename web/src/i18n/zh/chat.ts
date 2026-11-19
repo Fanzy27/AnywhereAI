@@ -161,5 +161,12 @@ export default {
   "cx.todo.review": "请求审阅",
   "cx.tool.stopped": "已中止",
   "cx.unread": "未读",
-  "cx.usage": "上下文已用 {pct}%"
+  "cx.usage": "上下文已用 {pct}%",
+  "cx.agent.title": "子智能体 {name}",
+  "cx.agent.summary": "{state} · {n} 个工具 · {s} 秒",
+  "cx.agent.last": "最近：{tool}",
+  "cx.agent.running": "运行中",
+  "cx.agent.done": "已完成",
+  "cx.agent.failed": "失败",
+  "cx.agent.stopped": "已中止",
 } as Record<string, string>
