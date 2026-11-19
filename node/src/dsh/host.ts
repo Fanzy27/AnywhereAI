@@ -1,0 +1,228 @@
+/**
+ * DSH + ds-bot child-process host (desktop-shell-eval.md §8 spike, architecture decision 4 "Y").
+ *
+ * Starts the pinned DSH host script as a CHILD PROCESS (`fork(host.mjs)` under Electron 44.7 node mode or a bundled Node 24),
+ * waits for the IPC `ready` message (launch URL), exchanges the launch token for a cookie with `fetch(redirect:'manual')`
+ * (no page is ever loaded), then speaks `POST /api/bot {endpoint,payload}` and `GET /api/bot/feed` (SSE) with reconnect
+ * via `hello`. Never calls `phone-*` or `folder-pick` endpoints (native dialogs).
+ *
+ * Process model follows DS-Bot app/src/host-process.mjs (Apache-2.0, see NOTICE): `--expose-internals`, ELECTRON_RUN_AS_NODE,
+ * stderr tail, token redaction, shutdown message then kill after a grace period. Own TypeScript rewrite, no copied code.
+ *
+ * ISOLATION (data-locations §1): DSH_HOME and every DS_BOT_* path point INTO the resolved data directory; nothing else is
+ * written. `isolateHome` additionally points HOME at a directory inside it (tests; production default is off because DSH's
+ * local-agent detection looks in the user's real ~/.local/bin).
+ */
+import { fork, type ChildProcess } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { z } from 'zod'
+
+export const DSH_PINNED = { dsh: '0.2.2-rc.1', electron: '44.7.0', node: '>=24.9' } as const
+
+export interface DshHostOptions {
+  /** `host.mjs` of the pinned install. */
+  hostEntry: string
+  /** Install dir (holds node_modules + ds-bot); becomes the child's cwd. */
+  installDir: string
+  /** Node 24 binary, or the Electron binary (then `electronAsNode` must be true). */
+  nodeExecutable: string
+  electronAsNode?: boolean
+  /** Resolved data dir (AA_HOME). DSH data lives in `<dataDir>/dsh`. */
+  dataDir: string
+  /** Workspace for Bots (DS_BOT_WORKSPACE). */
+  workspaceDir: string
+  /** Shell data dir (DS_BOT_SHELL_DATA). Default `<dataDir>/dsh-shell`. */
+  shellDataDir?: string
+  /** Point HOME at `<dataDir>/dsh-home` so nothing can leak into the real home. */
+  isolateHome?: boolean
+  /** Extra env (model endpoint etc.). Secrets are passed here by the caller and never logged. */
+  env?: Record<string, string>
+  /** PATH for the child (default: parent's). */
+  pathEnv?: string
+  startTimeoutMs?: number
+  stopGraceMs?: number
+  log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void
+}
+
+const ReadyMessage = z.looseObject({ type: z.literal('ready'), url: z.string().url() })
+const FatalMessage = z.looseObject({ type: z.literal('fatal'), message: z.string() })
+const ApiReply = z.looseObject({ ok: z.boolean(), value: z.unknown().optional(), error: z.unknown().optional() })
+
+const redactToken = (t: string): string => t.replace(/([?&]token=)[^&\s"']+/g, '$1<hidden>')
+
+export type DshState = 'stopped' | 'starting' | 'ready' | 'stopping' | 'failed'
+
+export interface FeedEvent { event: string; data: unknown }
+
+export class DshHost {
+  private child: ChildProcess | undefined
+  private st: DshState = 'stopped'
+  private starting: Promise<void> | undefined
+  private base: string | undefined
+  private cookie = ''
+  private stderrTail = ''
+  private feedAbort: AbortController | undefined
+  private readonly feedListeners = new Set<(e: FeedEvent) => void>()
+  private readonly o: DshHostOptions
+  private exitWaiter: Promise<void> | undefined
+
+  constructor(o: DshHostOptions) { this.o = o }
+
+  state(): DshState { return this.st }
+  /** Origin of the loopback server once ready (no token). */
+  origin(): string | undefined { return this.base }
+
+  /** Environment for the child: sanitised, with every location pointing into `dataDir`. Exported for isolation tests. */
+  buildEnv(): Record<string, string> {
+    const o = this.o
+    const shell = o.shellDataDir ?? join(o.dataDir, 'dsh-shell')
+    const home = join(o.dataDir, 'dsh-home')
+    const env: Record<string, string> = {
+      PATH: o.pathEnv ?? process.env.PATH ?? '',
+      DSH_HOME: join(o.dataDir, 'dsh'),
+      DS_BOT_HOME: join(o.dataDir, 'dsh'),
+      DS_BOT_WORKSPACE: o.workspaceDir,
+      DS_BOT_SHELL_DATA: shell,
+      DS_BOT_RUNTIME_DIR: join(o.dataDir, 'dsh-runtime'),
+      DS_BOT_COMPUTER_HELPER_HOME: join(o.dataDir, 'dsh-computer-use'),
+      DS_BOT_APP: '1',
+      DS_BOT_PORT: '0',
+      ...(o.isolateHome ? { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'), XDG_DATA_HOME: join(home, '.local', 'share') } : (process.env.HOME ? { HOME: process.env.HOME } : {})),
+      ...(o.electronAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      ...(o.env ?? {}),
+    }
+    return env
+  }
+
+  /** Lazy start: concurrent callers share one start. Resolves when the API answers `hello`. */
+  start(): Promise<void> {
+    if (this.st === 'ready') return Promise.resolve()
+    this.starting ??= this.doStart().finally(() => { this.starting = undefined })
+    return this.starting
+  }
+
+  private async doStart(): Promise<void> {
+    const o = this.o
+    this.st = 'starting'
+    this.stderrTail = ''
+    for (const d of [join(o.dataDir, 'dsh'), join(o.dataDir, 'dsh-shell'), join(o.dataDir, 'dsh-runtime'), o.workspaceDir, ...(o.isolateHome ? [join(o.dataDir, 'dsh-home')] : [])]) mkdirSync(d, { recursive: true })
+    const child = fork(o.hostEntry, [], {
+      cwd: o.installDir, execPath: o.nodeExecutable, execArgv: ['--expose-internals'], env: this.buildEnv(), stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    this.child = child
+    child.stdout?.setEncoding('utf8'); child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', (c: string) => { o.log?.('debug', 'dsh stdout', { text: redactToken(c).slice(0, 500) }) })
+    child.stderr?.on('data', (c: string) => { this.stderrTail = (this.stderrTail + c).slice(-8_192) })
+    this.exitWaiter = new Promise<void>((r) => { child.once('close', () => { r() }) })
+    child.on('exit', (code) => {
+      this.o.log?.(this.st === 'stopping' ? 'info' : 'warn', 'dsh host exited', { code })
+      if (this.st !== 'stopping') this.st = 'failed'
+      this.child = undefined; this.feedAbort?.abort()
+    })
+    let url: string
+    try {
+      url = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => { reject(new Error('DSH host did not become ready in time')) }, o.startTimeoutMs ?? 120_000)
+        child.on('message', (m: unknown) => {
+          const r = ReadyMessage.safeParse(m)
+          if (r.success) { clearTimeout(timer); resolve(r.data.url); return }
+          const f = FatalMessage.safeParse(m)
+          if (f.success) { clearTimeout(timer); reject(new Error(`DSH host failed: ${f.data.message}`)) }
+        })
+        child.once('error', (e) => { clearTimeout(timer); reject(e) })
+        child.once('exit', (c) => { clearTimeout(timer); reject(new Error(`DSH host exited (${String(c)})`)) })
+      })
+      // Launch-token exchange without loading a page: 303 + Set-Cookie. The token is spent into a cookie and not kept.
+      const u = new URL(url)
+      this.base = u.origin
+      const r = await fetch(url, { redirect: 'manual' })
+      const cookies = r.headers.getSetCookie().map((c) => c.split(';')[0]).filter((c): c is string => c !== undefined && c !== '')
+      if (cookies.length === 0) throw new Error(`launch URL exchange returned ${String(r.status)} with no cookie`)
+      this.cookie = cookies.join('; ')
+      await this.api('hello', { api: [1] })
+      this.st = 'ready'
+    } catch (e) {
+      const msg = redactToken(`${e instanceof Error ? e.message : String(e)}${this.stderrTail.trim() ? `\n${this.stderrTail.trim().slice(-1500)}` : ''}`)
+      this.st = 'failed'
+      await this.killNow()
+      throw new Error(msg)
+    }
+  }
+
+  /** `POST /api/bot`. Throws on transport error or `{ok:false}`. */
+  async api(endpoint: string, payload: Record<string, unknown> = {}): Promise<unknown> {
+    if (/^(phone-|folder-pick)/.test(endpoint)) throw new Error(`endpoint ${endpoint} is native-dialog only and never called`)
+    if (this.base === undefined) throw new Error('DSH host is not started')
+    const res = await fetch(`${this.base}/api/bot`, { method: 'POST', headers: { 'content-type': 'application/json', cookie: this.cookie }, body: JSON.stringify({ endpoint, payload }) })
+    const j = ApiReply.safeParse(await res.json().catch(() => ({})))
+    if (!res.ok || !j.success || !j.data.ok) throw Object.assign(new Error(`dsh api ${endpoint} failed (${String(res.status)})`), { status: res.status, detail: j.success ? j.data.error : undefined })
+    return j.data.value
+  }
+
+  onFeed(cb: (e: FeedEvent) => void): () => void { this.feedListeners.add(cb); return () => { this.feedListeners.delete(cb) } }
+
+  /** Consume `GET /api/bot/feed` (SSE). On disconnect: backoff, reconnect, re-`hello` (a synthetic `resync` event tells consumers to re-read state). */
+  startFeed(): void {
+    if (this.feedAbort !== undefined && !this.feedAbort.signal.aborted) return
+    const ac = new AbortController()
+    this.feedAbort = ac
+    void (async () => {
+      let attempt = 0
+      while (!ac.signal.aborted && this.st === 'ready') {
+        try {
+          const res = await fetch(`${this.base ?? ''}/api/bot/feed`, { headers: { cookie: this.cookie }, signal: ac.signal })
+          if (!res.ok || res.body === null) throw new Error(`feed ${String(res.status)}`)
+          if (attempt > 0) { const hello = await this.api('hello', { api: [1] }).catch(() => undefined); this.dispatch({ event: 'resync', data: hello }) }
+          attempt = 0
+          let buf = ''
+          const dec = new TextDecoder()
+          for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+            buf += dec.decode(chunk, { stream: true })
+            let i: number
+            while ((i = buf.indexOf('\n\n')) >= 0) {
+              const block = buf.slice(0, i); buf = buf.slice(i + 2)
+              const ev = /^event: (.*)$/m.exec(block)?.[1]
+              if (ev === undefined) continue
+              const raw = /^data: (.*)$/m.exec(block)?.[1]
+              let data: unknown = raw
+              try { data = raw === undefined ? undefined : JSON.parse(raw) } catch { /* keep raw */ }
+              this.dispatch({ event: ev, data })
+            }
+          }
+        } catch { /* reconnect below */ }
+        if (ac.signal.aborted) break
+        attempt++
+        await new Promise((r) => setTimeout(r, Math.min(10_000, 250 * 2 ** Math.min(attempt, 6))))
+      }
+    })()
+  }
+
+  private dispatch(e: FeedEvent): void { for (const l of [...this.feedListeners]) { try { l(e) } catch { /* listener errors are theirs */ } } }
+
+  /** Clean shutdown: IPC `shutdown`, wait, then SIGTERM, then SIGKILL. */
+  async stop(): Promise<void> {
+    const child = this.child
+    if (child === undefined) { this.st = 'stopped'; return }
+    this.st = 'stopping'
+    this.feedAbort?.abort()
+    if (child.connected) { try { child.send({ type: 'shutdown' }) } catch { /* gone */ } }
+    const grace = this.o.stopGraceMs ?? 10_000
+    const exited = this.exitWaiter ?? Promise.resolve()
+    const within = (ms: number): Promise<boolean> => new Promise((r) => { const t = setTimeout(() => { r(false) }, ms); void exited.then(() => { clearTimeout(t); r(true) }) })
+    if (!(await within(grace))) { child.kill('SIGTERM'); if (!(await within(5_000))) { child.kill('SIGKILL'); await within(2_000) } }
+    this.child = undefined; this.st = 'stopped'; this.base = undefined; this.cookie = ''
+  }
+
+  private async killNow(): Promise<void> {
+    const c = this.child
+    this.child = undefined
+    if (c !== undefined && c.exitCode === null) { c.kill('SIGKILL'); await (this.exitWaiter ?? Promise.resolve()) }
+  }
+
+  /** Health probe for the desktop manager: authenticated `hello` round trip. */
+  async health(): Promise<{ ok: boolean; state: DshState }> {
+    if (this.st !== 'ready') return { ok: false, state: this.st }
+    try { await this.api('hello', { api: [1] }); return { ok: true, state: this.st } } catch { return { ok: false, state: this.st } }
+  }
+}

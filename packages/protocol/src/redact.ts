@@ -15,16 +15,25 @@ function scrubString(s: string): string {
   return out
 }
 
+export const REDACT_MAX_DEPTH = 32
+export const CYCLE = '[circular]'
+
+/** Deep copy with secrets masked. Cycles are replaced by '[circular]' (tracked per path via a WeakSet, so shared acyclic references are copied normally); depth is capped. */
 export function redact(value: unknown, depth = 0): unknown {
-  if (depth > 32) return REDACTED
+  return walk(value, depth, new WeakSet<object>())
+}
+function walk(value: unknown, depth: number, path: WeakSet<object>): unknown {
+  if (depth > REDACT_MAX_DEPTH) return REDACTED
   if (typeof value === 'string') return scrubString(value)
-  if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1))
-  if (value !== null && typeof value === 'object') {
+  if (value === null || typeof value !== 'object') return value
+  if (path.has(value)) return CYCLE
+  path.add(value)
+  try {
+    if (Array.isArray(value)) return value.map((v) => walk(v, depth + 1, path))
     const out: Record<string, unknown> = {}
-    for (const [key, v] of Object.entries(value)) out[key] = SECRET_KEY.test(key) ? REDACTED : redact(v, depth + 1)
+    for (const [key, v] of Object.entries(value)) out[key] = SECRET_KEY.test(key) ? REDACTED : walk(v, depth + 1, path)
     return out
-  }
-  return value
+  } finally { path.delete(value) }
 }
 
 export interface FrameSummary { type: Frame['type']; id?: string; method?: string; ok?: boolean; errorCode?: string; hasIdempotencyKey?: boolean }

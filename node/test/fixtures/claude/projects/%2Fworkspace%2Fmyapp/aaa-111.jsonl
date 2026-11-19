@@ -1,0 +1,5 @@
+{"type": "user", "timestamp": "2024-10-01T10:00:00.000Z", "sessionId": "aaa-111", "cwd": "/workspace/myapp", "message": {"role": "user", "content": [{"type": "text", "text": "build the project"}]}}
+{"type": "summary", "sessionId": "aaa-111", "summary": "Build task"}
+{"type": "assistant", "timestamp": "2024-10-01T10:00:02.000Z", "sessionId": "aaa-111", "message": {"role": "assistant", "content": [{"type": "text", "text": "I'll start building."}]}}
+{"type": "user", "timestamp": "2024-10-01T10:00:10.000Z", "sessionId": "aaa-111", "message": {"role": "user", "content": [{"type": "text", "text": "continue"}]}}
+{"type": "assistant", "timestamp": "2024-10-01T10:00:12.000Z", "sessionId": "aaa-111", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}}

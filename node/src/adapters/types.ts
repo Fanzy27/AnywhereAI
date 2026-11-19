@@ -1,0 +1,116 @@
+/**
+ * AgentAdapter: the device-side contract between the session manager and one agent engine.
+ * Reconciles platform/docs/chat-agent-adapter.md (web-facing AgentAdapter: detect/listModels/listSessions/open/prompt/steer/
+ * cancel/answer*) with the wire protocol: adapters emit protocol `SessionEventDraft`s (no durable seq; `source` carries the
+ * stream id + per-stream counter used for replay de-duplication) and answer approvals with the protocol's
+ * allow_once / allow_always / deny + optionId. Own work.
+ *
+ * Differences to chat-agent-adapter.md (all deliberate):
+ *  - events are protocol drafts, not web `AgentEvent`s (the web projector `toAgentEvents` makes those on the client);
+ *  - `events` is a callback (`onEvent`) per session instead of one AsyncIterable per adapter, so each event carries its
+ *    platform sessionId and back-pressure is handled by the outbox;
+ *  - queue / steer-or-queue / when-semantics live ABOVE the adapter (sessions/queue.ts); the adapter only exposes
+ *    `prompt` (start a turn), optional `steer` and `cancel`;
+ *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
+ */
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities } from '@anywhereai/protocol'
+
+export type PermissionTier = 'read' | 'write' | 'full'
+
+export interface DetectResult {
+  found: boolean
+  path?: string
+  version?: string
+  signedIn: 'yes' | 'no' | 'unknown'
+}
+
+export interface ModelInfo { id: string; name: string; efforts?: string[] }
+
+/** Meta of an engine-side session (what discovery and `thread/list` return). */
+export interface EngineSessionMeta {
+  engineRef: string
+  cwd?: string | undefined
+  title: string
+  lastAt?: number | undefined
+  createdAt?: number | undefined
+  startedBy: 'device'
+  /** Parent engine session when this one is a sub-agent / fork. */
+  parentEngineRef?: string | undefined
+  /** Earlier engine ids this session was resumed from (resume may mint a new id). */
+  resumedFrom?: string[] | undefined
+  agentPath?: string[] | undefined
+  /** `claude` | `codex`. */
+  engine: string
+}
+
+export interface OpenOptions {
+  /** Platform session id; every emitted draft carries it. */
+  sessionId: string
+  cwd: string
+  /** Resume this engine session. */
+  engineRef?: string | undefined
+  model?: string | undefined
+  effort?: string | undefined
+  /** Permission tier: read -> plan / read-only, write -> acceptEdits / workspace-write, full -> bypass / danger. */
+  mode?: PermissionTier | undefined
+  /** Extra system prompt (Claude `--append-system-prompt`). */
+  system?: string | undefined
+}
+
+export interface AnswerInput {
+  decision?: ApprovalDecision | undefined
+  optionId?: string | undefined
+  answers?: Record<string, string> | undefined
+}
+
+export type AdapterSessionState = 'idle' | 'running' | 'closed'
+
+export interface AdapterSession {
+  readonly sessionId: string
+  /** Engine session id, once known (Claude: after `system/init`; Codex: after `thread/start`). */
+  engineRef(): string | undefined
+  /** Resolves when the engine ref is known (or `undefined` if the engine died first). */
+  whenEngineRef(): Promise<string | undefined>
+  state(): AdapterSessionState
+  /** True while a turn runs (steer possible). */
+  canSteer(): boolean
+  /** Count of background tasks that keep the session alive (blocks idle reclaim). */
+  activeTasks(): number
+  /** Number of unanswered permission/question requests. */
+  pendingRequests(): number
+  onEvent(cb: (draft: SessionEventDraft) => void): () => void
+  /** Start a turn. `inputId` identifies the logical input (events echo it as `user_message.inputId`). */
+  prompt(inputId: string, text: string): Promise<void>
+  /** Insert text into the running turn; resolves false when the engine cannot take it now. */
+  steer?(inputId: string, text: string): Promise<boolean>
+  /** Interrupt the running turn (the only call that ever stops a turn; the node's queue never calls it implicitly). */
+  cancel(): Promise<void>
+  /** Answer a pending app_request. false = unknown / already answered. */
+  answer(requestId: string, input: AnswerInput): Promise<boolean>
+  /** Release the process / thread. A later `open` with the engine ref resumes. */
+  close(): Promise<void>
+}
+
+export interface AgentAdapter {
+  /** `claude` | `codex` | `acp` | `oar:<runtime>`. */
+  readonly kind: string
+  detect(): Promise<DetectResult>
+  listModels(): Promise<ModelInfo[]>
+  /** Capabilities declared in node.hello. */
+  capabilities(): AgentCapabilities
+  /** Engine-side sessions the CLI created itself, when the adapter can ask the engine (Codex `thread/list`). */
+  listSessions?(cwd?: string): Promise<EngineSessionMeta[]>
+  open(opts: OpenOptions): Promise<AdapterSession>
+  /** Release everything (processes, timers). */
+  dispose(): Promise<void>
+}
+
+/** Spec of the program an adapter starts. Tests point this at a fake CLI script; production resolves the real binary. */
+export interface LaunchSpec {
+  /** Absolute executable, or a bare command name looked up on the search path. */
+  command: string
+  /** Arguments placed BEFORE the engine's own flags (a fake CLI script path rides here). */
+  args?: string[]
+  /** Extra environment (applied after env sanitising). */
+  env?: Record<string, string>
+}

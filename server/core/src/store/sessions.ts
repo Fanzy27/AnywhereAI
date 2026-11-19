@@ -138,6 +138,19 @@ export class SessionStore {
     return meta
   }
 
+  /** Drop the write lease mirror of a session (device released it) and clear `writes`. */
+  async releaseWrites(sessionId: string, reason: string): Promise<SessionMeta> {
+    const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const r = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!r) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      await c.query(`UPDATE sessions SET writes=false WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE leases SET released_at=$2, release_reason=$3 WHERE session_id=$1 AND released_at IS NULL`, [sessionId, this.now(), reason])
+      return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
+    }))
+    this.emit('onMeta', meta)
+    return meta
+  }
+
   // ── append ────────────────────────────────────────────────────────────────────────────────────────────────────
   /**
    * Idempotent append of a device batch. `deviceId = null` is for hub-generated events (no source, never deduped).

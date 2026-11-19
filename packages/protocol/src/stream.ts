@@ -1,0 +1,17 @@
+/** Client stream (SSE/WS to web & desktop) message union, shared by hub and clients. Own work. */
+import { z } from 'zod'
+import { looseObject, Id, Seq } from './common.ts'
+import { SessionEventSchema } from './events.ts'
+import { SessionMetaSchema } from './session.ts'
+import { SessionQueueStateSchema } from './deliver.ts'
+
+export const StreamMsgSchema = z.discriminatedUnion('type', [
+  looseObject({ type: z.literal('event'), event: SessionEventSchema }),
+  looseObject({ type: z.literal('meta'), session: SessionMetaSchema }),
+  looseObject({ type: z.literal('queue'), queue: SessionQueueStateSchema }),
+  looseObject({ type: z.literal('reset'), resetSeq: Seq }),
+  looseObject({ type: z.literal('subscribed'), sessionId: Id, asOfSeq: Seq }),
+  looseObject({ type: z.literal('snapshot_required'), reason: z.string().max(200), asOfSeq: Seq }),
+  looseObject({ type: z.literal('closing'), reason: z.string().max(200) }),
+])
+export type StreamMsg = z.infer<typeof StreamMsgSchema>

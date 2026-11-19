@@ -1,0 +1,343 @@
+/**
+ * Hub link: ONE WebSocket per device, token auth, bidirectional RPC + events (architecture §3 decision 1). Own work.
+ *
+ *  - pairing: `pair(code)` -> `core.pair` -> device token stored via TokenStore (never logged)
+ *  - connect: `core.hello` with the NodeHello declaration; resume cursors come back and prune the outbox
+ *  - events: `emit(draft)` -> disk outbox -> `core.events.append` batches; re-sent idempotently via `source` after a reconnect
+ *  - reconnect: exponential backoff with full jitter; token revoked / pairing invalid stop the loop
+ *  - hub -> node requests: ONLY methods catalogued as hub_to_device AND registered via `handle()`. `node.tool.call` is further
+ *    restricted to tools declared in the current NodeHello. The node never executes a command line sent by the hub.
+ *  - side-effecting calls: results are kept in a ledger keyed by idempotencyKey / request id; a replayed request is answered
+ *    from the ledger (executed once) and results of calls whose connection dropped are re-announced after the next hello
+ *    (`core.call.settled` notification, an additive method receivers may ignore) -> hub resolves E_OUTCOME_UNKNOWN.
+ */
+import { WebSocket } from 'ws'
+import {
+  PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, METHODS, LIMITS, FEATURES,
+  decodeFrame, encodeFrame, parseRequest, parseResult, makeError, ProtocolError, describeFrame,
+  type Frame, type NodeHello, type SessionEventDraft, type ErrorObject, type HelloResult, type PairResult, type DeviceInfo, type MethodName,
+} from '@anywhereai/protocol'
+import { Outbox } from './outbox.ts'
+import { backoffDelay } from './backoff.ts'
+import type { TokenStore } from './token-store.ts'
+
+export type LinkState = 'idle' | 'connecting' | 'online' | 'backoff' | 'revoked' | 'stopped'
+export type Handler = (params: never, ctx: { requestId: string; idempotencyKey?: string | undefined }) => Promise<unknown> | unknown
+
+export interface HubLinkOptions {
+  url: string
+  store: TokenStore
+  device: DeviceInfo
+  /** Builds the declaration for each hello (so capability changes are picked up on reconnect). */
+  hello: () => NodeHello
+  outbox?: Outbox
+  clientVersion?: string
+  /** Structured, secret-free logging. */
+  log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void
+  random?: () => number
+  backoff?: { baseMs?: number; capMs?: number }
+  /** Called after each successful hello with the resume cursors. */
+  onCursors?: (cursors: HelloResult['cursors']) => void
+  onState?: (s: LinkState) => void
+  onRevoked?: () => void
+  /** Test hook: extra WebSocket options. */
+  wsOptions?: ConstructorParameters<typeof WebSocket>[2]
+  requestTimeoutMs?: number
+}
+
+interface Pending { method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: NodeJS.Timeout | undefined; sideEffects: boolean }
+interface Settled { id: string; method: string; idempotencyKey?: string | undefined; ok: boolean; result?: unknown; error?: ErrorObject; at: number }
+
+const LEDGER_MAX = 500
+
+export class HubLink {
+  private ws: WebSocket | undefined
+  private st: LinkState = 'idle'
+  private attempt = 0
+  private reconnectTimer: NodeJS.Timeout | undefined
+  private hbTimer: NodeJS.Timeout | undefined
+  private nextId = 0
+  private readonly pending = new Map<string, Pending>()
+  private readonly handlers = new Map<string, Handler>()
+  private readonly ledger = new Map<string, Settled>()
+  private inflight = new Set<string>()
+  private unsent: Settled[] = []
+  private flushing = false
+  private hello_: HelloResult | undefined
+  private helloRevision = 0
+  private stopped = false
+  readonly outbox: Outbox
+  private readonly o: HubLinkOptions
+
+  constructor(o: HubLinkOptions) {
+    this.o = o
+    this.outbox = o.outbox ?? new Outbox()
+  }
+
+  state(): LinkState { return this.st }
+  helloResult(): HelloResult | undefined { return this.hello_ }
+  private setState(s: LinkState): void { if (this.st !== s) { this.st = s; this.o.onState?.(s) } }
+  private log(level: 'debug' | 'info' | 'warn' | 'error', msg: string, f?: Record<string, unknown>): void { this.o.log?.(level, msg, f) }
+
+  /** Register a handler for a hub -> device method. Only catalogued `node.*` methods are accepted. */
+  handle<M extends MethodName>(method: M, fn: Handler): void {
+    if (METHODS[method].direction !== 'hub_to_device') throw new Error(`${method} is not a hub->device method`)
+    this.handlers.set(method, fn)
+  }
+
+  // ── pairing ──────────────────────────────────────────────────────────────────────────────────────────────────────
+  /** Exchange a one-time pairing code for a device token and store it. Opens its own short-lived socket. */
+  async pair(pairingCode: string): Promise<PairResult> {
+    const ws = await this.open()
+    ws.on('message', (data) => { this.onMessage(ws, typeof data === 'string' ? data : (data as Buffer).toString('utf8')) })
+    try {
+      const res = await this.rawRequest(ws, 'core.pair', { protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS], pairingCode, device: this.o.device, client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' } })
+      const parsed = parseResult('core.pair', res)
+      if (!parsed.ok) throw new ProtocolError('E_VALIDATION', 'invalid pair result')
+      this.o.store.save({ deviceId: parsed.value.deviceId, deviceToken: parsed.value.deviceToken, tokenId: parsed.value.tokenId, hubUrl: this.o.url })
+      return parsed.value
+    } finally { ws.close() }
+  }
+
+  // ── lifecycle ────────────────────────────────────────────────────────────────────────────────────────────────────
+  start(): void {
+    if (this.stopped) return
+    if (this.st === 'connecting' || this.st === 'online') return
+    void this.connectOnce()
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.setState('stopped')
+    clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer)
+    this.failPending(new ProtocolError('E_DEVICE_OFFLINE', 'link stopped'))
+    const ws = this.ws
+    this.ws = undefined
+    if (ws && ws.readyState === WebSocket.OPEN) await new Promise<void>((r) => { ws.once('close', () => { r() }); ws.close(1000, 'bye') })
+  }
+
+  /** Test/ops hook: drop the socket without stopping (reconnect logic takes over). */
+  forceDisconnect(): void { this.ws?.terminate() }
+
+  private open(): Promise<WebSocket> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.o.url, { maxPayload: LIMITS.maxFrameBytes, ...this.o.wsOptions })
+      ws.once('open', () => { resolve(ws) })
+      ws.once('error', (e) => { reject(e) })
+    })
+  }
+
+  private async connectOnce(): Promise<void> {
+    const creds = this.o.store.load()
+    if (creds === undefined) { this.log('warn', 'no device token: pair first'); this.setState('idle'); return }
+    this.setState('connecting')
+    let ws: WebSocket
+    try { ws = await this.open() } catch (e) { this.log('warn', 'connect failed', { error: String((e as Error).message) }); this.scheduleReconnect(); return }
+    this.ws = ws
+    ws.on('message', (data) => { this.onMessage(ws, typeof data === 'string' ? data : (data as Buffer).toString('utf8')) })
+    ws.on('close', () => { this.onClose(ws) })
+    ws.on('error', () => { /* close follows */ })
+    try {
+      const node = this.o.hello()
+      this.helloRevision = node.revision
+      const res = await this.rawRequest(ws, 'core.hello', {
+        protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS], deviceToken: creds.deviceToken,
+        client: { kind: 'node', name: 'anywhereai-node', version: this.o.clientVersion ?? '0.1.0' },
+        features: [FEATURES.eventsAfter, FEATURES.lease, FEATURES.deliver, FEATURES.idempotency], node,
+      })
+      const parsed = parseResult('core.hello', res)
+      if (!parsed.ok) throw new ProtocolError('E_VALIDATION', 'invalid hello result')
+      this.hello_ = parsed.value
+    } catch (e) {
+      const code = e instanceof ProtocolError ? e.code : undefined
+      if (code === 'E_TOKEN_REVOKED' || code === 'E_UNAUTHENTICATED') { this.revoke(); ws.close(); return }
+      this.log('warn', 'hello failed', { code })
+      ws.terminate()
+      return
+    }
+    this.attempt = 0
+    this.setState('online')
+    this.o.onCursors?.(this.hello_.cursors)
+    for (const c of this.hello_.cursors) if (c.lastSource) this.outbox.pruneToCursor(c.sessionId, c.lastSource)
+    clearInterval(this.hbTimer)
+    const hb = Math.max(1_000, this.hello_.heartbeatMs)
+    let missed = 0
+    this.hbTimer = setInterval(() => {
+      if (ws !== this.ws) return
+      if (missed >= 2) { this.log('warn', 'heartbeat lost'); ws.terminate(); return }
+      missed++
+      void this.request('core.ping', { t: Date.now() }, { timeoutMs: hb }).then(() => { missed = 0 }, () => { /* counted */ })
+    }, hb)
+    this.hbTimer.unref()
+    void this.announceSettled(ws)
+    void this.flush()
+  }
+
+  private onClose(ws: WebSocket): void {
+    if (ws !== this.ws) return
+    this.ws = undefined
+    clearInterval(this.hbTimer)
+    this.failPending(new ProtocolError('E_OUTCOME_UNKNOWN', 'connection lost; outcome must be verified'))
+    if (this.stopped || this.st === 'revoked') return
+    this.scheduleReconnect()
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped) return
+    this.setState('backoff')
+    const d = backoffDelay(this.attempt++, { ...this.o.backoff, ...(this.o.random ? { random: this.o.random } : {}) })
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = setTimeout(() => { void this.connectOnce() }, d)
+    this.reconnectTimer.unref()
+  }
+
+  private revoke(): void {
+    this.o.store.clear()
+    this.setState('revoked')
+    this.stopped = true
+    this.o.onRevoked?.()
+  }
+
+  // ── requests (device -> hub) ─────────────────────────────────────────────────────────────────────────────────────
+  private rawRequest(ws: WebSocket, method: MethodName, params: unknown, idempotencyKey?: string): Promise<unknown> {
+    const id = `n${String(++this.nextId)}`
+    return new Promise((resolve, reject) => {
+      const sideEffects = METHODS[method].sideEffects
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new ProtocolError(sideEffects ? 'E_OUTCOME_UNKNOWN' : 'E_TIMEOUT', `${method} timed out`)) }, this.o.requestTimeoutMs ?? 30_000)
+      timer.unref()
+      this.pending.set(id, { method, resolve, reject, timer, sideEffects })
+      try {
+        ws.send(encodeFrame({ type: 'request', id, method, params: params as never, ...(idempotencyKey ? { idempotencyKey } : {}) }))
+      } catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e) }
+    })
+  }
+
+  /** Call a hub method on the live connection. Rejects with E_DEVICE_OFFLINE when not connected, E_OUTCOME_UNKNOWN for side effects lost mid-flight. */
+  request(method: MethodName, params: unknown, opts: { timeoutMs?: number; idempotencyKey?: string } = {}): Promise<unknown> {
+    const ws = this.ws
+    if (ws === undefined || ws.readyState !== WebSocket.OPEN || this.st !== 'online') return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'not connected to the hub'))
+    return this.rawRequest(ws, method, params, opts.idempotencyKey)
+  }
+
+  private failPending(err: ProtocolError): void {
+    for (const [id, p] of [...this.pending]) {
+      clearTimeout(p.timer)
+      this.pending.delete(id)
+      p.reject(p.sideEffects ? new ProtocolError('E_OUTCOME_UNKNOWN', `${p.method}: connection lost; outcome must be verified, not retried`) : err)
+    }
+  }
+
+  /** Fire-and-forget notification to the hub; silently dropped while offline (state notifications are re-sent in full on reconnect). */
+  notify(method: string, params: unknown): boolean {
+    const ws = this.ws
+    if (ws === undefined || ws.readyState !== WebSocket.OPEN || this.st !== 'online') return false
+    try { ws.send(encodeFrame({ type: 'notification', method, params: params as never })); return true } catch { return false }
+  }
+
+  // ── events ───────────────────────────────────────────────────────────────────────────────────────────────────────
+  /** Queue an event for the hub. Durable on disk (when the outbox has a file) before this returns. */
+  emit(draft: SessionEventDraft): void {
+    this.outbox.add(draft)
+    void this.flush()
+  }
+
+  /** Re-run the outbox against the hub (also called after hello). */
+  async flush(): Promise<void> {
+    if (this.flushing || this.st !== 'online') return
+    this.flushing = true
+    try {
+      for (;;) {
+        const batch = this.outbox.nextBatch(LIMITS.maxBatchEvents)
+        if (batch === undefined) break
+        try {
+          await this.request('core.events.append', { sessionId: batch.sessionId, events: batch.drafts })
+          this.outbox.ack(batch.drafts)
+        } catch (e) {
+          if (e instanceof ProtocolError && e.code === 'E_VALIDATION') { this.log('error', 'hub rejected a batch; dropped', { sessionId: batch.sessionId, n: batch.drafts.length }); this.outbox.ack(batch.drafts); continue }
+          break // offline / timeout: stays in the outbox, hello after reconnect prunes by cursor, re-send is idempotent
+        }
+      }
+    } finally { this.flushing = false }
+  }
+
+  // ── requests (hub -> device) ─────────────────────────────────────────────────────────────────────────────────────
+  private onMessage(ws: WebSocket, text: string): void {
+    const d = decodeFrame(text)
+    if (!d.ok) { this.log('warn', 'bad frame', { code: d.error.code }); return }
+    const f: Frame = d.value
+    if (f.type === 'response') {
+      const p = this.pending.get(f.id)
+      if (p === undefined) return
+      clearTimeout(p.timer); this.pending.delete(f.id)
+      if (f.ok) p.resolve(f.result)
+      else p.reject(new ProtocolError(f.error.code as never, f.error.message, f.error.details as never))
+      return
+    }
+    if (f.type === 'notification') {
+      if (f.method === 'node.auth.revoked') { this.log('warn', 'token revoked by hub'); this.revoke(); ws.close() }
+      else if (f.method === 'node.hub.closing') { this.log('info', 'hub closing') }
+      return
+    }
+    void this.handleRequest(ws, f)
+  }
+
+  private respond(ws: WebSocket, id: string, ok: true, result: unknown): void
+  private respond(ws: WebSocket, id: string, ok: false, error: ErrorObject): void
+  private respond(ws: WebSocket, id: string, ok: boolean, payload: unknown): void {
+    if (ws.readyState !== WebSocket.OPEN) return
+    try { ws.send(encodeFrame(ok ? { type: 'response', id, ok: true, result: payload as never } : { type: 'response', id, ok: false, error: payload as ErrorObject })) } catch (e) { this.log('error', 'respond failed', { error: String((e as Error).message) }) }
+  }
+
+  private async handleRequest(ws: WebSocket, f: Extract<Frame, { type: 'request' }>): Promise<void> {
+    const parsed = parseRequest(f, 'hub_to_device')
+    if (!parsed.ok) { this.respond(ws, f.id, false, parsed.error); return }
+    const method = parsed.value.method
+    const handler = this.handlers.get(method)
+    // Only registered handlers run. A catalogued but unregistered method is refused; nothing is ever executed generically.
+    if (handler === undefined) { this.respond(ws, f.id, false, makeError('E_UNSUPPORTED_METHOD', 'not handled by this node', { method })); return }
+    const params = parsed.value.params as { tool?: string }
+    if (method === 'node.tool.call') {
+      const declared = new Set(this.o.hello().tools.map((t) => t.name))
+      if (typeof params.tool !== 'string' || !declared.has(params.tool)) { this.respond(ws, f.id, false, makeError('E_FORBIDDEN', 'tool not declared in node.hello', { tool: String(params.tool) })); return }
+    }
+    const key = f.idempotencyKey ?? (METHODS[method].sideEffects ? `req:${f.id}` : undefined)
+    if (key !== undefined && METHODS[method].sideEffects) {
+      const done = this.ledger.get(key)
+      if (done !== undefined) { done.ok ? this.respond(ws, f.id, true, done.result) : this.respond(ws, f.id, false, done.error!); return }
+      if (this.inflight.has(key)) { this.respond(ws, f.id, false, makeError('E_CONFLICT', 'same call already in progress')); return }
+      this.inflight.add(key)
+    }
+    let settled: Settled
+    try {
+      const result = await handler(params as never, { requestId: f.id, idempotencyKey: f.idempotencyKey })
+      settled = { id: f.id, method, idempotencyKey: key, ok: true, result: result ?? {}, at: Date.now() }
+    } catch (e) {
+      const err = e instanceof ProtocolError ? e.toObject() : makeError('E_INTERNAL', e instanceof Error ? e.message : 'handler failed')
+      settled = { id: f.id, method, idempotencyKey: key, ok: false, error: err, at: Date.now() }
+    }
+    if (key !== undefined && METHODS[method].sideEffects) {
+      this.inflight.delete(key)
+      this.ledger.set(key, settled)
+      while (this.ledger.size > LEDGER_MAX) this.ledger.delete(this.ledger.keys().next().value as string)
+    }
+    if (ws.readyState === WebSocket.OPEN && ws === this.ws) { if (settled.ok) this.respond(ws, f.id, true, settled.result); else this.respond(ws, f.id, false, settled.error!) }
+    else if (METHODS[method].sideEffects) { // connection died while we worked: report the REAL result on the (re)connected socket
+      this.unsent.push(settled)
+      if (this.ws !== undefined && this.st === 'online') void this.announceSettled(this.ws)
+    }
+  }
+
+  /** After a reconnect, tell the hub what actually happened to calls whose response could not be delivered. */
+  private async announceSettled(ws: WebSocket): Promise<void> {
+    if (this.unsent.length === 0 || ws.readyState !== WebSocket.OPEN) return
+    const batch = this.unsent.splice(0)
+    try {
+      ws.send(encodeFrame({ type: 'notification', method: 'core.call.settled', params: { revision: this.helloRevision, calls: batch.map((s) => ({ requestId: s.id, method: s.method, idempotencyKey: s.idempotencyKey ?? null, ok: s.ok, ...(s.ok ? { result: s.result ?? null } : { error: s.error ?? null }), at: s.at })) } as never }))
+    } catch { this.unsent.unshift(...batch) }
+  }
+
+  /** Test hook: how many settled-but-unannounced results are waiting. */
+  unsentCount(): number { return this.unsent.length }
+  describe(f: Frame): ReturnType<typeof describeFrame> { return describeFrame(f) }
+  version(): string { return PROTOCOL_VERSION }
+}

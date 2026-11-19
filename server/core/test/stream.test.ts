@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import net from 'node:net'
 import { makeEnv, TestDevice, ev, sleep, waitFor, openSse, ADMIN, type Env } from './helpers.ts'
 import { Fanout, type Sink } from '../src/hub/fanout.ts'
-import type { StreamMsg } from '../src/hub/fanout.ts'
+import type { StreamMsg } from '@anywhereai/protocol'
 
 let env: Env, dev: TestDevice
 before(async () => {

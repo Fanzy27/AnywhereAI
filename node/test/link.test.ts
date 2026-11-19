@@ -1,0 +1,87 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SessionEventDraft } from '@anywhereai/protocol'
+import { DeviceNode } from '../src/node.ts'
+import { fileTokenStore } from '../src/link/token-store.ts'
+import { Outbox } from '../src/link/outbox.ts'
+import { backoffDelay } from '../src/link/backoff.ts'
+import { resolveLocations } from '../src/locations/resolve.ts'
+import { FakeHub, waitFor } from './helpers/fake-hub.ts'
+
+const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-link-')))
+const draft = (n: number, sessionId = 'S', streamId = 'st'): SessionEventDraft => ({ kind: 'text_delta', text: `t${String(n)}`, sessionId, agentPath: [], receivedAt: 1, source: { streamId, seq: n, index: 0 } }) as SessionEventDraft
+
+test('backoff: exponential with full jitter, capped, floored', () => {
+  assert.equal(backoffDelay(0, { random: () => 0.999, baseMs: 500, capMs: 30000 }), 499)
+  assert.ok(backoffDelay(5, { random: () => 0.999, baseMs: 500, capMs: 30000 }) > 15000)
+  assert.ok(backoffDelay(30, { random: () => 0.999, baseMs: 500, capMs: 30000 }) <= 30000)
+  assert.equal(backoffDelay(3, { random: () => 0, minMs: 100 }), 100)
+})
+
+test('outbox: dedupe by source, persistence across restart, torn last line tolerated, cap drops oldest and counts, prune by cursor', () => {
+  const dir = tmp(); const f = join(dir, 'o.jsonl')
+  const o = new Outbox({ file: f })
+  assert.equal(o.add(draft(1)), true); assert.equal(o.add(draft(1)), false, 'duplicate source ignored')
+  o.add(draft(2)); o.add(draft(3))
+  writeFileSync(f, `${readFileSync(f, 'utf8')}{"kind":"text_del`) // crash mid-write
+  const o2 = new Outbox({ file: f })
+  assert.equal(o2.size(), 3, 'reloaded; torn line dropped')
+  assert.equal(o2.pruneToCursor('S', { streamId: 'st', seq: 2, index: 0 }), 2)
+  assert.equal(o2.nextBatch(10)!.drafts[0]!.source!.seq, 3)
+  o2.ack(o2.nextBatch(10)!.drafts)
+  assert.equal(o2.size(), 0)
+  const small = new Outbox({ file: join(dir, 'small.jsonl'), maxEntries: 5 })
+  for (let i = 0; i < 9; i++) small.add(draft(i))
+  assert.equal(small.size(), 5); assert.equal(small.dropped(), 4)
+  assert.equal(small.nextBatch(10)!.drafts[0]!.source!.seq, 4, 'oldest dropped first')
+  assert.equal(new Outbox({ file: join(dir, 'small.jsonl') }).size(), 5, 'cap persisted')
+})
+
+async function setup(tools: ConstructorParameters<typeof DeviceNode>[0]['tools'] = []) {
+  const root = tmp(); const homeDir = join(root, 'home'); mkdirSync(homeDir); const stateDir = join(root, 'state'); mkdirSync(stateDir)
+  const hub = await FakeHub.start()
+  const node = new DeviceNode({
+    hubUrl: hub.url, stateDir, homeDir, store: fileTokenStore(join(stateDir, 'token.json')), tools,
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'h'), vault: join(root, 'v'), workspace: join(root, 'w') } }),
+    device: { name: 'T', platform: 'linux', os: {}, app: { name: 'n', version: '1' } }, agents: [], backoff: { baseMs: 20, capMs: 80 },
+  })
+  hub.pairCodes.add('code-link-0001'); await node.link.pair('code-link-0001'); await node.start(); await waitFor(() => hub.hellos.length === 1)
+  return { hub, node }
+}
+
+test('link: hub without resume cursors -> node re-sends -> hub dedupes by source (no duplicate stored)', async () => {
+  const { hub, node } = await setup()
+  try {
+    hub.omitCursors = true
+    hub.dropAfterNextAppend = true
+    node.link.emit(draft(1)); node.link.emit(draft(2))
+    await waitFor(() => hub.hellos.length >= 2, 6000, 'reconnect')
+    await waitFor(() => node.link.outbox.size() === 0, 6000, 'drained')
+    assert.equal(hub.eventsOf('S').length, 2, 'stored exactly once')
+    assert.ok(hub.duplicatesSeen >= 1, `hub saw replayed events and skipped them (${hub.duplicatesSeen})`)
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('link: declared tool runs once; connection lost mid-call -> real result re-announced after reconnect; replay answered from ledger', async () => {
+  let runs = 0
+  const { hub, node } = await setup([{ decl: { name: 'slow.echo', tier: 'read', scope: 'device', schema: { type: 'object' } }, run: async (a) => { runs++; await new Promise((r) => setTimeout(r, 250)); return { echoed: a.v } } }])
+  try {
+    assert.deepEqual((hub.hellos[0] as any).node.tools.map((t: any) => t.name), ['slow.echo'])
+    const call = hub.call('node.tool.call', { tool: 'slow.echo', args: { v: 7 }, requestId: 'r1' }, 'idem-key-0001')
+    call.catch(() => undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    hub.conn!.terminate()
+    await waitFor(() => hub.hellos.length >= 2, 6000, 'reconnect')
+    await waitFor(() => hub.notifications.some((n) => n.method === 'core.call.settled'), 4000, 'settled notice')
+    const settled: any = hub.notifications.find((n) => n.method === 'core.call.settled')!.params
+    assert.equal(settled.calls[0].ok, true); assert.deepEqual(settled.calls[0].result, { result: { echoed: 7 } })
+    const replay = await hub.call('node.tool.call', { tool: 'slow.echo', args: { v: 7 }, requestId: 'r1' }, 'idem-key-0001')
+    assert.deepEqual(replay, { result: { echoed: 7 } })
+    assert.equal(runs, 1, 'executed once (replay served from the ledger)')
+    // an undeclared tool is refused even though the method exists
+    await assert.rejects(hub.call('node.tool.call', { tool: 'fs.write', args: {}, requestId: 'r2' }), (e: any) => e.code === 'E_FORBIDDEN')
+  } finally { await node.stop(); await hub.close() }
+})

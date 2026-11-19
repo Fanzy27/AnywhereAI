@@ -1,0 +1,2 @@
+{"type": "user", "timestamp": "2024-10-01T10:00:03.000Z", "sessionId": "sub-aaa-111", "agentId": "agent-1", "isSidechain": true, "message": {"role": "user", "content": [{"type": "text", "text": "subtask"}]}}
+{"type": "assistant", "timestamp": "2024-10-01T10:00:04.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "subtask done"}]}}

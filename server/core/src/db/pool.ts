@@ -49,19 +49,25 @@ export class Db {
 
 export const MIGRATIONS_DIR = join(fileURLToPath(import.meta.url), '..', '..', '..', 'migrations')
 
-export interface MigrationResult { applied: string[]; skipped: string[] }
+export interface MigrationResult { applied: string[]; skipped: string[]; /** conditional steps not applied because their flag is off */ deferred: string[] }
+export interface MigrationOpts { dir?: string; /** AA_PGVECTOR=1: also apply `*_pgvector.sql` steps (needs the pgvector extension on the server). */ pgvector?: boolean }
 
 /** Plain-SQL migrations `migrations/NNNN_name.sql`, applied in order, each in its own tx, guarded by an advisory lock; checksum drift is an error. */
-export async function runMigrations(db: Db, dir: string = MIGRATIONS_DIR): Promise<MigrationResult> {
+export async function runMigrations(db: Db, opts: MigrationOpts | string = {}): Promise<MigrationResult> {
+  const o: MigrationOpts = typeof opts === 'string' ? { dir: opts } : opts
+  const dir = o.dir ?? MIGRATIONS_DIR
   const files = (await readdir(dir)).filter((f) => /^\d{4}_[a-z0-9_]+\.sql$/.test(f)).sort()
   const c = await db.pool.connect()
   const applied: string[] = []
   const skipped: string[] = []
+  const deferred: string[] = []
   try {
     await c.query('SELECT pg_advisory_lock(727001)')
     await c.query(`CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`)
     const done = new Map((await c.query<{ name: string; checksum: string }>('SELECT name, checksum FROM schema_migrations')).rows.map((r) => [r.name, r.checksum]))
     for (const f of files) {
+      // conditional step: only when its feature flag is on (never recorded while off, so it can be enabled later)
+      if (f.endsWith('_pgvector.sql') && o.pgvector !== true) { deferred.push(f); continue }
       const sql = await readFile(join(dir, f), 'utf8')
       const sum = createHash('sha256').update(sql).digest('hex')
       const prev = done.get(f)
@@ -77,7 +83,8 @@ export async function runMigrations(db: Db, dir: string = MIGRATIONS_DIR): Promi
         await c.query('COMMIT')
       } catch (err) {
         await c.query('ROLLBACK')
-        throw new Error(`migration ${f} failed: ${(err as Error).message}`)
+        const hint = f.endsWith('_pgvector.sql') ? ' (AA_PGVECTOR=1 needs a Postgres with the pgvector extension, e.g. the pgvector/pgvector:pg16 image)' : ''
+        throw new Error(`migration ${f} failed: ${(err as Error).message}${hint}`)
       }
       applied.push(f)
       db.log.info({ migration: f }, 'migration applied')
@@ -85,5 +92,5 @@ export async function runMigrations(db: Db, dir: string = MIGRATIONS_DIR): Promi
   } finally {
     try { await c.query('SELECT pg_advisory_unlock(727001)') } finally { c.release() }
   }
-  return { applied, skipped }
+  return { applied, skipped, deferred }
 }

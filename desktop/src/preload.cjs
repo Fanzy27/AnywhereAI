@@ -35,3 +35,23 @@ contextBridge.exposeInMainWorld('aaNative', {
   onNavigate: (cb) => sub('aa:navigate', cb),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
 })
+
+// Device node + storage (additive; separate globals so the aaNative allow-list is unchanged). Each call maps to ONE fixed channel;
+// results are { ok, value } | { ok:false, error } and the main process re-validates every argument.
+const call = (channel, ...args) => ipcRenderer.invoke(channel, ...args)
+contextBridge.exposeInMainWorld('aaDevice', {
+  status: () => call('aa:device:status'),
+  pair: (code, hubUrl) => call('aa:device:pair', { code: String(code).slice(0, 512), ...(hubUrl ? { hubUrl: String(hubUrl).slice(0, 2048) } : {}) }),
+  start: () => call('aa:device:start'),
+  stop: () => call('aa:device:stop'),
+  health: () => call('aa:device:health'),
+  dshStart: () => call('aa:device:dsh-start'),
+  dshStop: () => call('aa:device:dsh-stop'),
+})
+contextBridge.exposeInMainWorld('aaStorage', {
+  get: () => call('aa:storage:get'),
+  validate: (key, path) => call('aa:storage:validate', { key: String(key), path: String(path).slice(0, 4096) }),
+  // path omitted => the main process opens a native folder picker.
+  move: (key, path) => call('aa:storage:move', { key: String(key), ...(path ? { path: String(path).slice(0, 4096) } : {}) }),
+  reveal: (key) => call('aa:storage:reveal', { key: String(key) }),
+})

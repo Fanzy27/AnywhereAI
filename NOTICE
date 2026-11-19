@@ -51,7 +51,14 @@ Copyright (c) Colin McDonnell. Installed from npm; not copied into the repositor
 ------------------------------------------------------------------------------------------------------------------
 4. Referenced, nothing copied
 ------------------------------------------------------------------------------------------------------------------
-- DS-Bot (Apache-2.0) and deepseek-harness / DSH (MIT, Copyright (c) 2026 DeepSeek): the AgentEvent shape in
+- DS-Bot (Apache-2.0, © DS-Bot contributors)
+  ADAPTED (TypeScript rewrite) from ds-bot/src/host/local-agents/{claude,codex,acp,jsonrpc,discover}.js
+  → node/src/adapters/{claude,codex,acp,jsonrpc,env}.ts
+  Changes: protocol-draft events + source field, per-session platform id, idle reclaim, agentPath, removed MCP bridge and Windows .cmd shims.
+  ADAPTED from app/src/{move-data,copy-tree}.mjs → node/src/locations/{validate,move,paths}.ts
+  ADAPTED (process model reference) from app/src/host-process.mjs → node/src/dsh/host.ts
+
+DS-Bot (Apache-2.0) and deepseek-harness / DSH (MIT, Copyright (c) 2026 DeepSeek): the AgentEvent shape in
   web/src/lib/agentEvents.ts is "modelled on" their session events; packages/protocol/src/agent-event.ts is a superset of
   that file (our own code). No upstream source is included in packages/protocol.
 - TypeScript (Apache-2.0) and @types/node (MIT): development dependencies only.

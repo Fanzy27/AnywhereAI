@@ -1,0 +1,89 @@
+/**
+ * Per-session delivery queue: when / how to deliver an input (now | after_turn | when_idle | interrupt).
+ * Rules: one-turn-not-interrupted (new input queues when running, steer only on `now`+capable runtime),
+ * dedupe by inputId, cap 20. Own work, semantics follow deliver.ts (itself modelled on Agents-Anywhere
+ * session-message-queue.md, Apache-2.0).
+ */
+import { randomUUID } from 'node:crypto'
+import { QUEUE_LIMIT, type DeliverWhen } from '@anywhereai/protocol'
+import type { AdapterSession } from './adapters/index.ts'
+
+export interface QueueEntry {
+  inputId: string
+  clientMessageId?: string
+  text: string
+  when: DeliverWhen
+  origin?: { kind: string; source?: string }
+  interruptRequested?: boolean
+  enqueuedAt: number
+}
+
+export interface DeliverDecision { landed: 'prompt' | 'steer' | 'queue' | 'rejected'; code?: string; reason?: string }
+
+export class SessionQueue {
+  private revision = 0
+  private readonly items: QueueEntry[] = []
+
+  /** Idempotent by inputId (same id already there = skip; same client msg id = skip). */
+  enqueue(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string; clientMessageId?: string }): { status: 'queued' | 'duplicate' | 'full' } {
+    const inputId = entry.inputId ?? randomUUID()
+    if (this.items.some((i) => i.inputId === inputId || (entry.clientMessageId !== undefined && i.clientMessageId === entry.clientMessageId))) return { status: 'duplicate' }
+    if (this.items.length >= QUEUE_LIMIT) return { status: 'full' }
+    this.items.push({ ...entry, inputId, enqueuedAt: Date.now() })
+    this.revision++
+    return { status: 'queued' }
+  }
+
+  withdraw(inputId: string): boolean {
+    const idx = this.items.findIndex((i) => i.inputId === inputId)
+    if (idx === -1) return false
+    this.items.splice(idx, 1)
+    this.revision++
+    return true
+  }
+
+  drain(): QueueEntry | undefined { return this.items.shift() }
+  peek(): QueueEntry | undefined { return this.items[0] }
+  size(): number { return this.items.length }
+  rev(): number { return this.revision }
+  all(): readonly QueueEntry[] { return this.items }
+
+  /** Decide where to put a new input, then apply. */
+  async deliver(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string }, session: AdapterSession): Promise<DeliverDecision> {
+    const inputId = entry.inputId ?? randomUUID()
+    const when = entry.when
+    const idle = session.state() === 'idle'
+    if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle')) {
+      await session.prompt(inputId, entry.text)
+      return { landed: 'prompt' }
+    }
+    if (!idle && when === 'now' && session.canSteer() && session.steer !== undefined) {
+      const ok = await session.steer!(inputId, entry.text)
+      if (ok) return { landed: 'steer' }
+    }
+    if (!idle && when === 'interrupt' && session.cancel !== undefined) {
+      await session.cancel()
+    }
+    if (when === 'interrupt' || when === 'now' || when === 'after_turn' || when === 'when_idle') {
+      const r = this.enqueue({ ...entry, inputId, when: when === 'interrupt' ? 'now' : when })
+      if (r.status === 'duplicate') return { landed: 'queue' }
+      if (r.status === 'full') return { landed: 'rejected', code: 'queue_full', reason: 'queue limit reached' }
+      return { landed: 'queue' }
+    }
+    return { landed: 'rejected', code: 'unsupported', reason: `when=${when} not supported` }
+  }
+
+  /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
+  async flush(session: AdapterSession): Promise<number> {
+    let count = 0
+    while (session.state() === 'idle') {
+      const next = this.drain()
+      if (next === undefined) break
+      await session.prompt(next.inputId, next.text)
+      count++
+      // small yield so the session state can update from the synchronous pump
+      await Promise.resolve()
+    }
+    return count
+  }
+}

@@ -1,0 +1,101 @@
+/**
+ * Claude Code session discovery from the transcript layout `<root>/projects/<encoded-cwd>/<sessionId>.jsonl`
+ * (+ sub-agent transcripts `<sessionId>/subagents/agent-<id>.jsonl`, or legacy `agent-<id>.jsonl` with isSidechain=true).
+ * Written against FIXTURES that mirror the layout as documented by claude-code-viewer (MIT; read for the layout only, no
+ * code copied). Tolerant: unknown/malformed lines are skipped and counted; fields are probed under several names.
+ * `root` MUST be passed by the caller; nothing here knows the real `~/.claude`.
+ */
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
+import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
+
+const SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted']
+
+function userText(rec: Record<string, unknown>): string | undefined {
+  const m = rec.message
+  const text = isObj(m) ? textOfContent(m.content) : textOfContent(rec.content)
+  if (text === '' || SYSTEM_PREFIXES.some((p) => text.startsWith(p))) return undefined
+  return text
+}
+
+interface FileInfo {
+  sessionId: string | undefined; cwd: string | undefined; title: string | undefined; firstUser: string | undefined
+  startedAt: number | undefined; lastAt: number | undefined; parent: string | undefined; sidechain: boolean; agentId: string | undefined
+  recent: RecentMessage[]; skipped: number; format: string
+}
+
+export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'recentLimit' | 'headBytes' | 'tailBytes'> = {}): FileInfo {
+  const w = readJsonlWindow(file, opts.headBytes, opts.tailBytes)
+  const info: FileInfo = { sessionId: undefined, cwd: undefined, title: undefined, firstUser: undefined, startedAt: undefined, lastAt: undefined, parent: undefined, sidechain: false, agentId: undefined, recent: [], skipped: w.skipped, format: 'unknown' }
+  const consider = (rec: unknown, isHead: boolean): void => {
+    if (!isObj(rec)) { info.skipped++; return }
+    const type = str(rec.type)
+    info.sessionId ??= str(rec.sessionId) ?? str(rec.session_id)
+    info.cwd ??= str(rec.cwd)
+    info.agentId ??= str(rec.agentId)
+    if (rec.isSidechain === true) info.sidechain = true
+    const at = toMs(rec.timestamp)
+    if (at !== undefined) { info.lastAt = Math.max(info.lastAt ?? 0, at); if (isHead) info.startedAt = Math.min(info.startedAt ?? at, at) }
+    if (type === 'summary' && str(rec.summary) !== undefined) info.title ??= str(rec.summary)
+    if (type === 'custom-title' || type === 'ai-title') info.title = str(rec.customTitle) ?? str(rec.title) ?? str(rec.aiTitle) ?? info.title
+    if (type === 'user' || type === 'assistant') {
+      info.format = isObj(rec.message) ? 'v2-message' : info.format === 'unknown' ? 'v1-flat' : info.format
+      const text = type === 'user' ? userText(rec) : textOfContent(isObj(rec.message) ? rec.message.content : rec.content)
+      if (text !== undefined && text !== '') {
+        if (type === 'user') info.firstUser ??= text
+        if (!isHead || w.tail.length === 0) info.recent.push({ role: type === 'user' ? 'user' : 'agent', text: clip(text, 2_000), ...(at !== undefined ? { at } : {}) })
+      }
+    }
+  }
+  for (const r of w.head) consider(r, true)
+  for (const r of w.tail) consider(r, false)
+  const limit = opts.recentLimit ?? 6
+  info.recent = info.recent.slice(-limit)
+  return info
+}
+
+function listJsonl(dir: string): string[] {
+  try { return readdirSync(dir).filter((n) => n.endsWith('.jsonl')).map((n) => join(dir, n)) } catch { return [] }
+}
+
+/** Scan `<root>/projects`. Sub-agent transcripts become sessions with `parentEngineRef` + `agentPath`. */
+export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
+  const projects = join(opts.root, 'projects')
+  if (!existsSync(projects)) return []
+  const out: DiscoveredSession[] = []
+  let visited = 0
+  const max = opts.maxFiles ?? 5_000
+  const add = (file: string, parentRef?: string, agentPath?: string[]): void => {
+    if (visited++ >= max) return
+    let mtime: number
+    try { mtime = statSync(file).mtimeMs } catch { return }
+    if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) return
+    const info = parseClaudeTranscript(file, opts)
+    const id = info.sessionId ?? basename(file, '.jsonl')
+    const isSub = parentRef !== undefined || info.sidechain
+    const engineRef = isSub ? (info.agentId !== undefined ? `${info.sessionId ?? parentRef ?? id}:${info.agentId}` : `${id}:${basename(file, '.jsonl')}`) : id
+    const parent = parentRef ?? (info.sidechain ? info.sessionId : undefined)
+    out.push({
+      engine: 'claude', engineRef, cwd: info.cwd,
+      title: clip((info.title ?? info.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+      lastAt: info.lastAt ?? Math.round(mtime), createdAt: info.startedAt, startedBy: 'device',
+      ...(isSub && parent !== undefined && parent !== engineRef ? { parentEngineRef: parent, agentPath: agentPath ?? [info.agentId ?? basename(file, '.jsonl')] } : {}),
+      file, recent: info.recent, skippedLines: info.skipped, format: info.format,
+    })
+  }
+  for (const proj of readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory())) {
+    const pdir = join(projects, proj.name)
+    for (const f of listJsonl(pdir)) {
+      const name = basename(f, '.jsonl')
+      // legacy sidechain files live next to the session files, named agent-<id>.jsonl
+      add(f)
+      void name
+    }
+    // new layout: <session>/subagents/agent-*.jsonl
+    for (const sd of readdirSync(pdir, { withFileTypes: true }).filter((d) => d.isDirectory())) {
+      for (const f of listJsonl(join(pdir, sd.name, 'subagents'))) add(f, sd.name, [basename(f, '.jsonl').replace(/^agent-/, '')])
+    }
+  }
+  return out.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
+}

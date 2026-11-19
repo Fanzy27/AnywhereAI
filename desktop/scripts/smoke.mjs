@@ -1,7 +1,10 @@
 // Smoke test: launches the real shell under Playwright's Electron driver and checks the security + bridge contract.
 // Needs: npm i -D playwright (or run with NODE_PATH) and a built ../web/dist.  Linux CI: xvfb-run -a node scripts/smoke.mjs
 import { createRequire } from 'node:module'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'aa-smoke-')))
 const require = createRequire(process.env.PW_PATH || '/tmp/pwtest/')
 const { _electron: electron } = require('playwright')
 const results = []
@@ -9,7 +12,7 @@ const ok = (n, c, x = '') => { results.push(!!c); console.log(`${c ? '✓' : '�
 
 if (!existsSync(new URL('../../web/dist/index.html', import.meta.url).pathname)) { console.error('build the web app first: npm run web'); process.exit(2) }
 const executablePath = createRequire(import.meta.url)('electron') // path to the electron binary from this package
-const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox'], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1' } })
+const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox'], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
 try {
   const page = await app.firstWindow()
   await page.waitForSelector('#main', { timeout: 20000 })
@@ -60,6 +63,15 @@ try {
   ok('setBadge/notify callable from the page', typeof n === 'boolean', 'notify→' + n)
   const tray = await app.evaluate(({ app }) => app.getBadgeCount?.() ?? -1)
   ok('badge count reaches the OS layer', tray === 3 || tray === 0 || tray === -1, 'count=' + tray)
+
+  // device node + storage IPC (all data in temp dirs via AA_* env)
+  const dev = await page.evaluate(async () => ({ dk: Object.keys(window.aaDevice ?? {}).sort(), sk: Object.keys(window.aaStorage ?? {}).sort(), st: await window.aaDevice.status(), sg: await window.aaStorage.get(), bad: await window.aaStorage.reveal('../etc'), v: await window.aaStorage.validate('home', 'relative/path'), pr: await window.aaDevice.pair('short', 'http://x') }))
+  ok('aaDevice/aaStorage expose only fixed methods', dev.dk.join() === 'dshStart,dshStop,health,pair,start,status,stop' && dev.sk.join() === 'get,move,reveal,validate')
+  ok('device status: unpaired, stopped, no DSH', dev.st.ok && dev.st.value.paired === false && dev.st.value.state === 'stopped' && dev.st.value.dsh.available === false, JSON.stringify(dev.st.value))
+  ok('storage.get resolves the four locations from AA_* env and reports them locked', dev.sg.ok && dev.sg.value.locations.home.path === join(tmp, 'home') && dev.sg.value.locked.includes('home'))
+  ok('reveal rejects a page-supplied path/unknown key', dev.bad.ok === false)
+  ok('validate rejects a relative path', dev.v.ok && dev.v.value.ok === false)
+  ok('pair rejects short code / non-ws hub URL without leaving the app', dev.pr.ok === false)
 } catch (e) { console.error('FATAL', e.message); results.push(false) } finally { await app.close() }
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`)
 process.exit(results.every(Boolean) ? 0 : 1)

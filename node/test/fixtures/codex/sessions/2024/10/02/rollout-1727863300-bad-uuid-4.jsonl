@@ -1,0 +1,4 @@
+{"type":"session_meta","payload":{"id":"bad-uuid-4","cwd":"/tmp"}}
+NOT JSON LINE
+
+{"type":"message","role":"user","content":"works"}

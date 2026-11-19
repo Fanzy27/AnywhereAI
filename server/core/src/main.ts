@@ -1,15 +1,12 @@
 /**
  * Server entry point. Own work. Reads config from env, optionally boots embedded Postgres if no AA_DB_URL is set.
+ * First run: if no admin exists (and AA_ADMIN_TOKEN is unset) a one-time setup token is printed to the log; see README "First-run setup".
  */
-import { loadConfig, validateDataDir } from './config.ts'
+import { loadConfig } from './config.ts'
 import { createRootLogger } from './util/logger.ts'
-import { Db, runMigrations } from './db/pool.ts'
+import { Db } from './db/pool.ts'
 import { startEmbedded } from './db/embedded.ts'
-import { AuthService } from './auth/service.ts'
-import { SessionStore } from './store/sessions.ts'
-import { Fanout } from './hub/fanout.ts'
-import { Hub } from './hub/hub.ts'
-import { buildServer } from './http/server.ts'
+import { bootCore } from './boot.ts'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PROTOCOL_VERSION } from '@anywhereai/protocol'
@@ -27,28 +24,22 @@ async function main(): Promise<void> {
     const pg = await startEmbedded({ dir: join(cfg.AA_DATA_DIR, 'pg'), keep: true })
     dbUrl = pg.url
     stopEmbedded = pg.stop
-    log.info({ url: dbUrl.replace(/:[^:@]+@/, ':***@') }, 'embedded pg running')
+    log.info('embedded pg running')
   }
-  const db = new Db(dbUrl, log)
-  await runMigrations(db)
-  const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION })
-  const store = new SessionStore(db, log, { catchupMaxEvents: cfg.AA_CATCHUP_MAX_EVENTS })
-  const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 })
-  const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
-  const app = await buildServer({ hub, log, cfg })
-  await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
+  const core = await bootCore(cfg, log, new Db(dbUrl, log))
   log.info({ host: cfg.AA_HOST, port: cfg.AA_PORT }, 'aa-core listening')
 
+  let stopping = false
   const shutdown = async (): Promise<void> => {
+    if (stopping) return
+    stopping = true
     log.info('shutting down')
-    await hub.shutdown()
-    await app.close()
-    await db.close()
+    await core.stop()
     if (stopEmbedded) await stopEmbedded()
     process.exit(0)
   }
-  process.once('SIGTERM', () => void shutdown())
-  process.once('SIGINT', () => void shutdown())
+  // embedded-postgres installs its own exit hook that exits (130/143) before our async cleanup finishes; ours replaces it (we stop PG ourselves)
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) { process.removeAllListeners(sig); process.once(sig, () => void shutdown()) }
 }
 
 main().catch((e) => { log.fatal({ err: (e as Error).stack }, 'startup failed'); process.exit(1) })

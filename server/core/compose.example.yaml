@@ -1,0 +1,53 @@
+# Example production stack for @anywhereai/core. Copy to compose.yaml and create a `.env` next to it (see README "Compose / pgvector"; AA_PG_PASSWORD is required).
+# Postgres uses the pgvector image so AA_PGVECTOR=1 can be switched on later without changing images.
+# Volumes follow platform/docs/backend/data-locations.md ("server data": /data/{pg,files,keys,backup}); change the host side with AA_DATA_HOST_DIR.
+#
+#   docker compose up -d && docker compose logs core | grep "FIRST-RUN SETUP"   # one-time setup token on first boot
+#
+# NOTE: server/core/Dockerfile does not exist yet (not part of this task): build/provide an image and set `image:` instead of `build:` until it does.
+# NOTE: this file has not been run in the authoring environment (no Docker available); validate with `docker compose config` first.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AA_PG_USER:-aa}
+      POSTGRES_PASSWORD: ${AA_PG_PASSWORD:?set AA_PG_PASSWORD in .env}
+      POSTGRES_DB: ${AA_PG_DB:-anywhereai}
+    volumes:
+      - ${AA_DATA_HOST_DIR:-./data}/pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    # no published port: only the core container talks to it
+
+  core:
+    build:
+      context: ../..                    # the `platform/` root (npm workspaces)
+      dockerfile: server/core/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AA_DATA_DIR: /data
+      AA_DB_URL: postgres://${AA_PG_USER:-aa}:${AA_PG_PASSWORD}@postgres:5432/${AA_PG_DB:-anywhereai}
+      AA_HOST: 0.0.0.0
+      AA_PORT: ${AA_PORT:-8787}
+      AA_LOG_LEVEL: ${AA_LOG_LEVEL:-info}
+      AA_TRUST_PROXY: ${AA_TRUST_PROXY:-true}      # true only behind your own reverse proxy (caddy/nginx)
+      AA_PGVECTOR: ${AA_PGVECTOR:-0}               # 1 = create the vector extension + embedding column (needs this pgvector image)
+      # Leave AA_ADMIN_TOKEN unset in production: the first boot prints a one-time setup token instead (POST /api/v1/setup).
+      AA_ADMIN_TOKEN: ${AA_ADMIN_TOKEN:-}
+      AA_MAINT_INTERVAL_MS: ${AA_MAINT_INTERVAL_MS:-3600000}
+      AA_RAW_RETENTION_DAYS: ${AA_RAW_RETENTION_DAYS:-30}
+      AA_IDEMPOTENCY_TTL_HOURS: ${AA_IDEMPOTENCY_TTL_HOURS:-48}
+    volumes:
+      - ${AA_DATA_HOST_DIR:-./data}/files:/data/files
+      - ${AA_DATA_HOST_DIR:-./data}/keys:/data/keys
+      - ${AA_DATA_HOST_DIR:-./data}/backup:/data/backup
+    ports:
+      - "127.0.0.1:${AA_PORT:-8787}:${AA_PORT:-8787}"   # loopback only; put TLS (caddy) in front

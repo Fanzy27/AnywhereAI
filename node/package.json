@@ -1,0 +1,32 @@
+{
+  "name": "@anywhereai/node",
+  "version": "0.1.0",
+  "description": "AnywhereAI device node: hub link, agent adapters, session discovery, write leases, DSH host, data locations.",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.9" },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./locations": { "types": "./dist/locations/index.d.ts", "default": "./dist/locations/index.js" },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-reporter=spec --test-concurrency=1 \"test/*.test.ts\"",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@anywhereai/protocol": "0.1.0",
+    "@botiverse/oar": "0.120.0",
+    "ws": "8.18.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.1",
+    "typescript": "5.9.3"
+  }
+}

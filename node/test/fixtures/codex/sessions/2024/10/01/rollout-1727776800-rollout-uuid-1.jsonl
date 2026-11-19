@@ -1,0 +1,3 @@
+{"type": "session_meta", "timestamp": "2024-10-01T10:00:00.000Z", "payload": {"id": "rollout-uuid-1", "cwd": "/home/user/work", "timestamp": "2024-10-01T10:00:00.000Z"}}
+{"type": "response_item", "timestamp": "2024-10-01T10:00:01.000Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "help me debug"}]}}
+{"type": "response_item", "timestamp": "2024-10-01T10:00:02.000Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I see the issue."}]}}

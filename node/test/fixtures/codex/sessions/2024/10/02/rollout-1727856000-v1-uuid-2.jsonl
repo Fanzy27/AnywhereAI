@@ -1,0 +1,3 @@
+{"id": "v1-uuid-2", "cwd": "/projects/api", "timestamp": "2024-10-02T09:00:00.000Z"}
+{"type": "message", "role": "user", "content": "explain architecture", "timestamp": "2024-10-02T09:00:01.000Z"}
+{"type": "message", "role": "assistant", "content": [{"type": "text", "text": "The architecture is..."}], "timestamp": "2024-10-02T09:00:03.000Z"}

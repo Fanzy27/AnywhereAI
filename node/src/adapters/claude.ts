@@ -1,0 +1,293 @@
+/**
+ * Claude Code approval-capable adapter. One process per session, started with
+ * `--print --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio`;
+ * `control_request can_use_tool` becomes a protocol `app_request` (real options) and the answer goes back as `control_response`.
+ *
+ * Ported (TypeScript) from DS-Bot ds-bot/src/host/local-agents/claude.js — Apache-2.0, Copyright DS-Bot contributors;
+ * see NOTICE. Changes: protocol SessionEventDraft output with `source` envelope instead of DS-Bot's internal events;
+ * per-session platform sessionId; idle reclaim (default 600 s, never while tasks/requests are pending); sub-agent
+ * (`parent_tool_use_id`) events keep an agentPath; tool results mapped to `tool_call_ended`; typed.
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import type { AgentCapabilities, SessionEventDraft } from '@anywhereai/protocol'
+import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
+import { DraftEmitter } from './emitter.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec } from './types.ts'
+
+/** Claude Code tools that only read; everything else may change files or run something. */
+export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
+
+const MODE_FLAG = { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' } as const
+
+function totals(u: Record<string, number>): { input: number; output: number; cacheRead?: number; cacheWrite?: number } {
+  const input = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
+  return {
+    input, output: u.output_tokens ?? 0,
+    ...(u.cache_read_input_tokens ? { cacheRead: u.cache_read_input_tokens } : {}),
+    ...(u.cache_creation_input_tokens ? { cacheWrite: u.cache_creation_input_tokens } : {}),
+  }
+}
+
+type AnswerFn = (allow: boolean, always: boolean) => void
+
+class ClaudeSession implements AdapterSession {
+  readonly sessionId: string
+  private readonly emitter: DraftEmitter
+  private readonly spec: LaunchSpec
+  private readonly idleMs: number
+  private child: ChildProcess | undefined
+  private cliSessionId: string | undefined
+  private idWaiters: Array<(id: string | undefined) => void> = []
+  private dead = false
+  private running = false
+  private tasks = new Set<string>()
+  private pending = new Map<string, AnswerFn>()
+  private idleTimer: NodeJS.Timeout | undefined
+  private started: Promise<void> | undefined
+  private exitEmitted = false
+
+  constructor(sessionId: string, spec: LaunchSpec, idleMs: number) {
+    this.sessionId = sessionId
+    this.emitter = new DraftEmitter(sessionId)
+    this.spec = spec
+    this.idleMs = idleMs
+  }
+
+  engineRef(): string | undefined { return this.cliSessionId }
+  whenEngineRef(): Promise<string | undefined> {
+    if (this.cliSessionId !== undefined) return Promise.resolve(this.cliSessionId)
+    if (this.dead) return Promise.resolve(undefined)
+    return new Promise((r) => { this.idWaiters.push(r) })
+  }
+  state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
+  canSteer(): boolean { return this.running && !this.dead }
+  activeTasks(): number { return this.tasks.size }
+  pendingRequests(): number { return this.pending.size }
+  onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
+
+  start(opts: OpenOptions): Promise<void> {
+    this.started ??= this.doStart(opts)
+    return this.started
+  }
+
+  private resolveIds(id: string | undefined): void { for (const r of this.idWaiters.splice(0)) r(id) }
+  private send(msg: unknown): void {
+    try { this.child?.stdin?.write(`${JSON.stringify(msg)}\n`) } catch { this.dead = true }
+  }
+  private pathOf(ev: Record<string, unknown>): string[] {
+    const p = ev.parent_tool_use_id
+    return typeof p === 'string' && p !== '' ? [p] : []
+  }
+
+  private async doStart(opts: OpenOptions): Promise<void> {
+    const bin = findExecutable(this.spec.command)
+    if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+    // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
+    const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+    if (opts.engineRef !== undefined) args.push('--resume', opts.engineRef)
+    if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
+    if (opts.mode !== undefined) args.push('--permission-mode', MODE_FLAG[opts.mode])
+    if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)
+    // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
+    args.push('--permission-prompt-tool', 'stdio')
+
+    const child = spawn(bin, args, { cwd: opts.cwd, env: cleanEnv(process.env, this.spec.env ?? {}), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    this.child = child
+    let stderr = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (c: string) => { stderr = `${stderr}${c}`.slice(-4_000) })
+    const exited = (code: number | null, reason?: string): void => {
+      if (this.exitEmitted) return
+      this.exitEmitted = true
+      this.dead = true
+      clearTimeout(this.idleTimer)
+      this.resolveIds(undefined)
+      const tail = stderr.trim().split('\n').slice(-3).join(' ')
+      this.emitter.emit({ kind: 'exited', code, ...(reason || tail ? { reason: [reason, tail].filter(Boolean).join(': ') } : {}) })
+    }
+    child.stdin.on('error', () => { this.dead = true })
+    child.on('exit', (code, sig) => { exited(code, sig ? `signal ${sig}` : undefined) })
+    let rest = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      rest += chunk
+      let at: number
+      while ((at = rest.indexOf('\n')) !== -1) {
+        const line = rest.slice(0, at).trim()
+        rest = rest.slice(at + 1)
+        if (line !== '') this.onLine(line)
+      }
+    })
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', () => { resolve() })
+      child.once('error', (e) => { this.dead = true; reject(new Error(`${this.spec.command} could not start: ${e.message}`)) })
+    })
+  }
+
+  private onLine(line: string): void {
+    let ev: Record<string, unknown>
+    try {
+      const p: unknown = JSON.parse(line)
+      if (p === null || typeof p !== 'object' || Array.isArray(p)) return
+      ev = p as Record<string, unknown>
+    } catch { return }
+    const path = this.pathOf(ev)
+    switch (ev.type) {
+      case 'system':
+        if (ev.subtype === 'init') {
+          this.cliSessionId = String(ev.session_id ?? '')
+          this.resolveIds(this.cliSessionId)
+          if (typeof ev.model === 'string') this.emitter.emit({ kind: 'model', model: ev.model })
+        } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
+        else if (ev.subtype === 'status' && ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
+        break
+      case 'assistant': {
+        const message = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
+        if (message?.usage !== undefined && path.length === 0) {
+          const t = totals(message.usage)
+          if (t.input > 0 || t.output > 0) this.emitter.emit({ kind: 'usage', usage: { tokens: t } })
+        }
+        for (const raw of message?.content ?? []) {
+          const b = raw as Record<string, unknown>
+          if (b.type === 'text') this.emitter.emit({ kind: 'text_delta', text: String(b.text ?? '') }, path)
+          else if (b.type === 'thinking') this.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: String(b.thinking ?? '') } }, path)
+          else if (b.type === 'tool_use') {
+            const callId = String(b.id ?? '')
+            this.tasks.add(callId)
+            this.emitter.emit({ kind: 'tool_call_started', callId, tool: String(b.name ?? 'tool'), input: JSON.stringify(b.input ?? {}) }, path)
+          }
+        }
+        break
+      }
+      case 'user': {
+        const content = (ev.message as { content?: unknown } | undefined)?.content
+        if (!Array.isArray(content)) break
+        for (const raw of content) {
+          const b = raw as Record<string, unknown>
+          if (b.type !== 'tool_result') continue
+          const callId = String(b.tool_use_id ?? '')
+          this.tasks.delete(callId)
+          const c = b.content
+          this.emitter.emit({ kind: 'tool_call_ended', callId, content: [{ type: 'text', text: typeof c === 'string' ? c : JSON.stringify(c ?? '') }], result: b.is_error === true ? 'failed' : 'ok' }, path)
+        }
+        break
+      }
+      case 'control_request': {
+        const req = (ev.request ?? {}) as Record<string, unknown>
+        const requestId = String(ev.request_id ?? '')
+        if (req.subtype !== 'can_use_tool' || requestId === '') break
+        const tool = String(req.tool_name ?? 'tool')
+        this.pending.set(requestId, (allow) => {
+          this.send({
+            type: 'control_response',
+            response: { subtype: 'success', request_id: requestId, response: allow ? { behavior: 'allow', updatedInput: req.input ?? {} } : { behavior: 'deny', message: 'The user denied this action.' } },
+          })
+        })
+        this.emitter.emit({
+          kind: 'app_request', requestId, type: 'can_use_tool', requestKind: 'approval',
+          action: `Run ${tool}`, detail: JSON.stringify(req.input ?? {}).slice(0, 4_000),
+          callId: typeof req.tool_use_id === 'string' ? req.tool_use_id : undefined,
+          // Claude's stream names exactly allow / deny; we do not invent "always" for it.
+          options: [{ id: 'allow', kind: 'allow_once', name: 'Allow', nativeKind: 'allow' }, { id: 'deny', kind: 'deny', name: 'Deny', nativeKind: 'deny' }],
+          optionsSource: 'synthesized',
+          toolKind: READ_TOOLS.has(tool) ? 'read' : 'other',
+        }, path)
+        break
+      }
+      case 'result': {
+        this.running = false
+        const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
+        this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: 'unknown', reason: String(ev.result ?? 'the agent failed') } : { kind: 'completed' } })
+        this.scheduleIdle()
+        break
+      }
+      default: break
+    }
+  }
+
+  /** Idle reclaim: free the process after `idleMs` without a turn, never while background tasks or requests are active. */
+  private scheduleIdle(): void {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => {
+      if (this.running || this.tasks.size > 0 || this.pending.size > 0) { this.scheduleIdle(); return }
+      void this.close()
+    }, this.idleMs)
+    this.idleTimer.unref()
+  }
+
+  prompt(inputId: string, text: string): Promise<void> {
+    clearTimeout(this.idleTimer)
+    this.running = true
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
+    this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
+    return Promise.resolve()
+  }
+
+  steer(inputId: string, text: string): Promise<boolean> {
+    if (!this.running) return Promise.resolve(false)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
+    this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
+    return Promise.resolve(true)
+  }
+
+  cancel(): Promise<void> {
+    this.send({ type: 'control_request', request_id: `int-${String(Date.now())}`, request: { subtype: 'interrupt' } })
+    return Promise.resolve()
+  }
+
+  answer(requestId: string, input: AnswerInput): Promise<boolean> {
+    const fn = this.pending.get(requestId)
+    if (fn === undefined) return Promise.resolve(false)
+    this.pending.delete(requestId)
+    const allow = input.optionId !== undefined ? input.optionId === 'allow' : input.decision === 'allow_once' || input.decision === 'allow_always'
+    fn(allow, input.decision === 'allow_always')
+    return Promise.resolve(true)
+  }
+
+  async close(): Promise<void> {
+    clearTimeout(this.idleTimer)
+    this.dead = true
+    this.resolveIds(undefined)
+    for (const fn of this.pending.values()) fn(false, false)
+    this.pending.clear()
+    const c = this.child
+    this.child = undefined
+    await terminateChild(c)
+  }
+}
+
+export interface ClaudeAdapterOptions { idleReclaimMs?: number }
+
+export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
+  const idleMs = options.idleReclaimMs ?? 600_000
+  const sessions = new Map<string, ClaudeSession>()
+  return {
+    kind: 'claude',
+    async detect(): Promise<DetectResult> {
+      const path = findExecutable(spec.command)
+      if (path === undefined) return { found: false, signedIn: 'unknown' }
+      const { version } = await probeVersion(path)
+      return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
+    },
+    listModels(): Promise<ModelInfo[]> {
+      // The CLI accepts aliases; real catalogues come from the OAR adapter.
+      return Promise.resolve(['default', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, name: id === 'default' ? 'CLI default' : id })))
+    },
+    capabilities(): AgentCapabilities {
+      return { fork: 'none', ask: ['readonly_resume'], steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
+    },
+    async open(opts: OpenOptions): Promise<AdapterSession> {
+      let s = sessions.get(opts.sessionId)
+      if (s === undefined || s.state() === 'closed') {
+        s = new ClaudeSession(opts.sessionId, spec, idleMs)
+        sessions.set(opts.sessionId, s)
+        await s.start(opts)
+      }
+      return s
+    },
+    async dispose(): Promise<void> {
+      await Promise.all([...sessions.values()].map((s) => s.close()))
+      sessions.clear()
+    },
+  }
+}

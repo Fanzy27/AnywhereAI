@@ -3,9 +3,10 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
+const { registerDeviceIpc } = require('./device-node.cjs')
 
 const DEV = process.argv.includes('--dev')
 const DEV_URL = process.env.AA_DEV_URL || 'http://127.0.0.1:5180/'
@@ -131,6 +132,8 @@ ipcMain.on('aa:badge', (_e, n) => {
   tray?.setToolTip(count ? `AnywhereAI · ${count}` : 'AnywhereAI')
 })
 ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
+// Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
+const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl })
 
 // ---------- app menu (gives macOS the standard Edit/Window commands so copy/paste/⌘Q work) ----------
 function buildMenu() {
@@ -154,6 +157,6 @@ app.whenReady().then(() => {
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())
 })
-app.on('before-quit', () => { quitting = true })
+app.on('before-quit', () => { quitting = true; void deviceIpc.shutdown() })
 app.on('will-quit', () => globalShortcut.unregisterAll())
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !tray) app.quit() })

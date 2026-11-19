@@ -16,15 +16,17 @@ export function normalizeCwd(cwd: string): string {
 }
 
 export const leases = {
-  /** Take (or refresh) the lease for `cwd` on a device. Another active holder => E_WRITE_LEASE_TAKEN {holder}. Never pre-empts. */
-  async acquire(c: Tx, deviceId: string, cwdRaw: string, sessionId: string, _title: string, now = Date.now()): Promise<void> {
+  /** Take (or refresh) the lease mirror for `cwd` on a device. Another active holder => E_WRITE_LEASE_TAKEN {holder}, unless `deviceGranted` (the device already granted it). */
+  async acquire(c: Tx, deviceId: string, cwdRaw: string, sessionId: string, _title: string, now = Date.now(), deviceGranted = false): Promise<void> {
     const cwd = normalizeCwd(cwdRaw)
     const held = await c.query<{ id: string; session_id: string; title: string | null }>(
       `SELECT l.id, l.session_id, s.title FROM leases l JOIN sessions s ON s.id=l.session_id WHERE l.device_id=$1 AND l.cwd=$2 AND l.released_at IS NULL FOR UPDATE OF l`, [deviceId, cwd])
     const h = held.rows[0]
     if (h) {
       if (h.session_id === sessionId) return
-      throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'directory already has a writer', { holder: { sessionId: h.session_id, leaseId: h.id, ...(h.title ? { title: h.title } : {}) } })
+      // The device is the final arbiter: if it granted the lease, a conflicting hub-side mirror row is stale and is closed instead of blocking.
+      if (deviceGranted) await c.query(`UPDATE leases SET released_at=$2, release_reason='reconciled' WHERE id=$1`, [h.id, now])
+      else throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'directory already has a writer', { holder: { sessionId: h.session_id, leaseId: h.id, ...(h.title ? { title: h.title } : {}) } })
     }
     // the same session may move directories: drop its previous lease first
     await c.query(`UPDATE leases SET released_at=$2, release_reason='manual' WHERE session_id=$1 AND released_at IS NULL`, [sessionId, now])

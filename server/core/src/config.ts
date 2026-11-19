@@ -24,6 +24,14 @@ export const ConfigSchema = z.object({
   AA_COALESCE_MS: int(33, 0, 1_000),
   AA_STREAM_MAX_BACKLOG: int(1_048_576, 1_024, 268_435_456),
   AA_REST_RATE_PER_MIN: int(600, 10, 100_000),
+  AA_MAINT_INTERVAL_MS: int(3_600_000, 1_000, 86_400_000),
+  AA_TICKET_SWEEP_MS: int(60_000, 1_000, 3_600_000),
+  AA_RAW_RETENTION_DAYS: int(30, 1, 3_650),
+  AA_IDEMPOTENCY_TTL_HOURS: int(48, 1, 8_760),
+  AA_PAIRING_RETENTION_HOURS: int(24, 1, 8_760),
+  AA_PGVECTOR: bool.default(false),
+  AA_SETUP_MAX_FAILURES: int(5, 1, 100),
+  AA_SETUP_LOCK_SEC: int(900, 10, 86_400),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 
@@ -42,7 +50,9 @@ export function validateDataDir(dir: string): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const r = ConfigSchema.safeParse(env)
+  // compose passes unset variables as empty strings: treat '' as unset
+  const clean = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== ''))
+  const r = ConfigSchema.safeParse(clean)
   if (!r.success) throw new Error('invalid configuration: ' + r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
   return { ...r.data, AA_DATA_DIR: validateDataDir(r.data.AA_DATA_DIR), AA_DB_URL: r.data.AA_DB_URL, AA_ADMIN_TOKEN: r.data.AA_ADMIN_TOKEN }
 }

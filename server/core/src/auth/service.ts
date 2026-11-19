@@ -8,6 +8,7 @@
 import { ProtocolError, negotiateVersion, type PairParams, type PairResult } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
+import { randomBytes } from 'node:crypto'
 import { FailureLimiter } from '../util/ratelimit.ts'
 import { newId, sha256hex, safeEqual, randomCode, normalizeCode, formatCode } from '../util/ids.ts'
 
@@ -19,6 +20,8 @@ export type Principal =
 export interface AuthConfig {
   adminToken?: string | undefined
   pairingCodeTtlSec: number
+  setupMaxFailures?: number
+  setupLockSec?: number
   serverVersion: string
   now?: () => number
 }
@@ -32,6 +35,9 @@ export class AuthService {
   private readonly listeners = new Set<RevokeListener>()
   private readonly now: () => number
   private readonly adminHash: string | undefined
+  /** Admin token stored by first-run setup (loaded by `loadAdmin()`, set by `completeSetup()`). */
+  private dbAdminHash: string | undefined
+  readonly setupFailures: FailureLimiter
   private lastUsedWrite = new Map<string, number>()
 
   private readonly db: Db
@@ -42,6 +48,60 @@ export class AuthService {
     this.now = cfg.now ?? Date.now
     this.adminHash = cfg.adminToken ? sha256hex(cfg.adminToken) : undefined
     this.failures = new FailureLimiter({ maxFailures: 8, windowMs: 60_000, lockMs: 5 * 60_000, globalMaxFailures: 200, now: this.now })
+    const maxF = cfg.setupMaxFailures ?? 5
+    this.setupFailures = new FailureLimiter({ maxFailures: maxF, windowMs: 10 * 60_000, lockMs: (cfg.setupLockSec ?? 900) * 1000, globalMaxFailures: maxF * 4, now: this.now })
+  }
+
+  // ── first-run setup ─────────────────────────────────────────────────────────────────────────────────────────
+  /** Load the stored admin (if any) so `authenticate` accepts it. Call once at boot after migrations. */
+  async loadAdmin(): Promise<void> {
+    const r = await this.db.query<{ hash: string }>(`SELECT hash FROM admin_credentials WHERE id='admin'`)
+    this.dbAdminHash = r.rows[0]?.hash
+  }
+  /** An admin exists when AA_ADMIN_TOKEN is configured or setup has been completed. */
+  get hasAdmin(): boolean { return this.adminHash !== undefined || this.dbAdminHash !== undefined }
+
+  /**
+   * If no admin exists, mint a fresh one-time setup token (replacing any unused one; only the hash is stored) and hand the raw value to `print` exactly once.
+   * Returns true when a token was printed. The raw token is not retained anywhere.
+   */
+  async ensureSetupToken(print: (rawToken: string) => void): Promise<boolean> {
+    if (this.hasAdmin) return false
+    const raw = 'aas_' + randomBytes(24).toString('base64url')
+    await this.db.tx(async (c) => {
+      await c.query(`DELETE FROM setup_tokens WHERE used_at IS NULL`)
+      await c.query(`INSERT INTO setup_tokens(id, hash, created_at) VALUES ($1,$2,$3)`, [newId('stp'), sha256hex(raw), this.now()])
+    })
+    print(raw)
+    return true
+  }
+
+  /** Exchange the setup token for the admin token (returned once, stored hashed). Single use; failures are rate limited per IP and globally. */
+  async completeSetup(setupToken: string, ip: string): Promise<{ adminToken: string }> {
+    this.setupFailures.check('setup:' + ip); this.setupFailures.check('setup:*')
+    if (this.hasAdmin) throw new ProtocolError('E_CONFLICT', 'setup is already complete')
+    const fail = async (): Promise<never> => {
+      this.setupFailures.fail('setup:' + ip); this.setupFailures.fail('setup:*')
+      this.log.warn({ ip }, 'setup failed')
+      await this.audit({ kind: 'admin' }, 'setup.failed', 'setup', null, { ip }, 'system')
+      throw new ProtocolError('E_UNAUTHENTICATED', 'invalid setup token')
+    }
+    if (setupToken.length < 8 || setupToken.length > 256) return fail()
+    const t = this.now()
+    const adminToken = 'aaa_' + randomBytes(32).toString('base64url')
+    const out = await this.db.tx(async (c) => {
+      const u = await c.query(`UPDATE setup_tokens SET used_at=$2 WHERE hash=$1 AND used_at IS NULL`, [sha256hex(setupToken), t])
+      if ((u.rowCount ?? 0) === 0) return false
+      const ins = await c.query(`INSERT INTO admin_credentials(id, hash, prefix, created_at) VALUES ('admin',$1,$2,$3) ON CONFLICT DO NOTHING`, [sha256hex(adminToken), adminToken.slice(0, 8), t])
+      if ((ins.rowCount ?? 0) === 0) throw new ProtocolError('E_CONFLICT', 'setup is already complete')
+      return true
+    })
+    if (!out) return fail()
+    this.dbAdminHash = sha256hex(adminToken)
+    this.setupFailures.ok('setup:' + ip)
+    await this.audit({ kind: 'admin' }, 'setup.complete', 'admin', null, {}, 'system')
+    this.log.info('first-run setup completed')
+    return { adminToken }
   }
 
   onRevoked(fn: RevokeListener): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn) }
@@ -107,6 +167,7 @@ export class AuthService {
     if (!secret || secret.length > 512) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'missing or malformed credentials') }
     const h = sha256hex(secret)
     if (this.adminHash !== undefined && safeEqual(h, this.adminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
+    if (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
     const r = await this.db.query<{ id: string; device_id: string; role: Role; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
       `SELECT t.id, t.device_id, t.role, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
          FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.hash = $1`, [h])
@@ -156,8 +217,9 @@ export class AuthService {
     } catch (e) { this.log.error({ err: (e as Error).message, action }, 'audit write failed') }
   }
 
-  async purgeExpired(): Promise<void> {
-    const t = this.now()
-    await this.db.query(`DELETE FROM pairing_codes WHERE expires_at < $1`, [t - 24 * 3600_000])
+  /** Delete pairing codes that expired more than `retentionMs` ago (used or not). Returns the number removed. */
+  async purgeExpired(retentionMs = 24 * 3600_000): Promise<number> {
+    const r = await this.db.query(`DELETE FROM pairing_codes WHERE expires_at < $1`, [this.now() - retentionMs])
+    return r.rowCount ?? 0
   }
 }

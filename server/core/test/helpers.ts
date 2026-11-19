@@ -9,7 +9,8 @@ import { AuthService } from '../src/auth/service.ts'
 import { SessionStore } from '../src/store/sessions.ts'
 import { Fanout } from '../src/hub/fanout.ts'
 import { Hub } from '../src/hub/hub.ts'
-import { buildServer } from '../src/http/server.ts'
+import { bootCore, type Core } from '../src/boot.ts'
+import type { Maintenance } from '../src/maint/timers.ts'
 import { loadConfig, type Config } from '../src/config.ts'
 import { defer } from '../src/util/sync.ts'
 
@@ -17,7 +18,7 @@ export const ADMIN = 'admin-token-for-tests-0123456789abcdef'
 let sharedPg: EmbeddedDb | undefined
 
 export interface Env {
-  db: Db; hub: Hub; auth: AuthService; store: SessionStore; fanout: Fanout; app: FastifyInstance; cfg: Config
+  db: Db; hub: Hub; auth: AuthService; store: SessionStore; fanout: Fanout; app: FastifyInstance; cfg: Config; maint: Maintenance; core: Core
   base: string; wsUrl: string; logs: string[]
   http(method: string, path: string, opts?: { body?: unknown; token?: string | null; headers?: Record<string, string> }): Promise<{ status: number; body: any }>
   pairDevice(name?: string, role?: 'device' | 'client'): Promise<{ deviceId: string; token: string }>
@@ -30,19 +31,17 @@ export async function makeEnv(over: Record<string, string> = {}): Promise<Env> {
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))
   const logs: string[] = []
   const log = createRootLogger({ level: 'debug', destination: { write: (s: string) => { logs.push(s); return true } } as unknown as NodeJS.WritableStream })
-  const cfg = loadConfig({ AA_DATA_DIR: '/tmp/aa-test-data', AA_ADMIN_TOKEN: ADMIN, AA_PORT: '0', AA_HEARTBEAT_MS: '60000', AA_RPC_TIMEOUT_MS: '2000', AA_HELLO_TIMEOUT_MS: '2000', AA_MAX_FRAME_BYTES: '65536', ...over })
+  const envVars: Record<string, string | undefined> = { AA_DATA_DIR: '/tmp/aa-test-data', AA_ADMIN_TOKEN: ADMIN, AA_PORT: '0', AA_HEARTBEAT_MS: '60000', AA_RPC_TIMEOUT_MS: '2000', AA_HELLO_TIMEOUT_MS: '2000', AA_MAX_FRAME_BYTES: '65536', AA_MAINT_INTERVAL_MS: '3600000', ...over }
+  if (over['NO_ADMIN'] !== undefined) { delete envVars['AA_ADMIN_TOKEN']; delete envVars['NO_ADMIN'] }
+  const cfg = loadConfig(envVars)
   const db = new Db(dbUrl, log)
-  await runMigrations(db)
-  const auth = new AuthService(db, log, { adminToken: ADMIN, pairingCodeTtlSec: 600, serverVersion: PROTOCOL_VERSION })
-  const store = new SessionStore(db, log, { catchupMaxEvents: cfg.AA_CATCHUP_MAX_EVENTS })
-  const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 })
-  const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
-  const app = await buildServer({ hub, log, cfg })
-  await app.listen({ host: '127.0.0.1', port: 0 })
+  const core = await bootCore(cfg, log, db)
+  const { auth, store, hub, app, maint } = core
+  const fanout = hub.fanout
   const port = (app.server.address() as { port: number }).port
   const base = `http://127.0.0.1:${port}`
   const env: Env = {
-    db, hub, auth, store, fanout, app, cfg, base, wsUrl: `ws://127.0.0.1:${port}/api/v1/link`, logs,
+    db, hub, auth, store, fanout, app, cfg, maint, core, base, wsUrl: `ws://127.0.0.1:${port}/api/v1/link`, logs,
     async http(method, path, opts = {}) {
       const headers: Record<string, string> = { ...(opts.headers ?? {}) }
       const tok = opts.token === undefined ? ADMIN : opts.token
@@ -59,7 +58,7 @@ export async function makeEnv(over: Record<string, string> = {}): Promise<Env> {
       const r = await auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: deviceInfo(name), client: { kind: 'node', version: '0' } }, '127.0.0.1')
       return { deviceId: r.deviceId, token: r.deviceToken }
     },
-    async close() { await hub.shutdown(); await app.close(); await db.close() },
+    async close() { await core.stop() },
   }
   return env
 }
@@ -109,7 +108,7 @@ export class TestDevice {
     const h = this.handlers.get(f.method)
     if (!h) { this.ws.send(JSON.stringify({ type: 'response', id: f.id, ok: false, error: { code: 'E_UNSUPPORTED_METHOD', message: 'x' } })); return }
     try { const r = await h(f.params); if (r !== 'NO_REPLY') this.ws.send(JSON.stringify({ type: 'response', id: f.id, ok: true, result: r ?? {} })) }
-    catch (e) { this.ws.send(JSON.stringify({ type: 'response', id: f.id, ok: false, error: { code: (e as { code?: string }).code ?? 'E_INTERNAL', message: (e as Error).message } })) }
+    catch (e) { this.ws.send(JSON.stringify({ type: 'response', id: f.id, ok: false, error: { code: (e as { code?: string }).code ?? 'E_INTERNAL', message: (e as Error).message, ...((e as { details?: unknown }).details !== undefined ? { details: (e as { details?: unknown }).details } : {}) } })) }
   }
   rpc(method: string, params: unknown, extra: Record<string, unknown> = {}): Promise<any> {
     const id = 'd' + String(this.n++)

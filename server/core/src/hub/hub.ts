@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, type DeliverParams, type DeliverResult, type NodeHello, type MethodName, type ParamsOf, type ResultOf, type Presence } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, type SessionMeta, type DeliverParams, type DeliverResult, type NodeHello, type MethodName, type ParamsOf, type ResultOf, type Presence } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -12,12 +12,21 @@ import type { AuthService } from '../auth/service.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import type { Fanout } from './fanout.ts'
 import { DeviceLink, CLOSE } from './link.ts'
+import { TicketStore } from '../auth/tickets.ts'
+import { leases } from '../store/leases.ts'
+import { newId } from '../util/ids.ts'
 
 export interface HubDeps { db: Db; log: Log; cfg: Config; auth: AuthService; store: SessionStore; fanout: Fanout; serverVersion: string }
 export interface DeliverInput { text: string; when: DeliverParams['when']; inputId?: string | undefined; clientMessageId?: string | undefined; origin?: DeliverParams['origin'] | undefined; attachments?: DeliverParams['attachments'] | undefined }
 
+export interface OpenSessionInput {
+  deviceId: string; agentId: string; mode: 'new' | 'resume' | 'attach'; cwd?: string | undefined; title?: string | undefined; writes?: boolean | undefined
+  taskId?: string | undefined; engineRef?: string | undefined; sessionId?: string | undefined; startedBy?: 'you' | 'chief' | 'device' | undefined
+}
+
 export class Hub {
   readonly db: Db; readonly log: Log; readonly cfg: Config; readonly auth: AuthService; readonly store: SessionStore; readonly fanout: Fanout; readonly serverVersion: string
+  readonly tickets = new TicketStore()
   readonly metrics = { slowDeviceSockets: 0, connects: 0, replacedLinks: 0 }
   private readonly links = new Map<string, DeviceLink>()
   private readonly presence = new Map<string, Presence>()
@@ -117,10 +126,61 @@ export class Hub {
     }
   }
 
+  /**
+   * Open a session on a device. For a write session the device lease is acquired FIRST (the device is the final arbiter; the hub's lease rows are a
+   * mirror that is reconciled to what the device granted). A refusal surfaces as E_WRITE_LEASE_TAKEN (holder info when the device sends it) and no
+   * session is created; an unanswered acquire is E_OUTCOME_UNKNOWN (best-effort release is attempted so a half-granted lease does not linger).
+   */
+  async openSession(input: OpenSessionInput): Promise<{ session: SessionMeta }> {
+    const dev = await this.auth.getDevice(input.deviceId)
+    if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    const writes = input.writes === true
+    if (writes && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd')
+    if (!this.isOnline(input.deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: input.deviceId })
+    const sessionId = input.sessionId ?? newId('ses')
+    if (writes) {
+      try { await this.callDevice(input.deviceId, 'node.lease.acquire', { cwd: input.cwd as string, sessionId }) }
+      catch (e) {
+        if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') {
+          const h = LeaseTakenDetailsSchema.safeParse(e.details)
+          throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'the device refused the write lease: the directory already has a writer', h.success ? { holder: { sessionId: h.data.holder.sessionId, ...(h.data.holder.title ? { title: h.data.holder.title } : {}), ...(h.data.holder.leaseId ? { leaseId: h.data.holder.leaseId } : {}) } } : undefined)
+        }
+        if (e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN') await this.releaseOnDevice(input.deviceId, sessionId, 'manual')
+        throw e
+      }
+    }
+    try {
+      const res = await this.callDevice(input.deviceId, 'node.session.open', {
+        agentId: input.agentId, mode: input.mode, writes, sessionId,
+        ...(input.cwd ? { cwd: input.cwd } : {}), ...(input.title ? { title: input.title } : {}), ...(input.taskId ? { taskId: input.taskId } : {}),
+        ...(input.engineRef ? { engineRef: input.engineRef } : {}), startedBy: input.startedBy ?? 'you',
+      })
+      if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
+      const meta: SessionMeta = { ...res.session, writes, ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}) }
+      const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
+      return { session: await this.store.upsertSession(input.deviceId, meta, mirror) }
+    } catch (e) {
+      // outcome unknown: the session may exist on the device, so keep its lease; otherwise nothing was created and the lease must not linger
+      if (writes && !(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) await this.releaseOnDevice(input.deviceId, sessionId, 'manual')
+      throw e
+    }
+  }
+
+  /** Best-effort `node.lease.release`; never throws (the caller's primary operation already decided the outcome). */
+  private async releaseOnDevice(deviceId: string, sessionId: string, reason: 'archived' | 'manual' | 'session_ended'): Promise<boolean> {
+    try { return (await this.callDevice(deviceId, 'node.lease.release', { sessionId, reason })).released }
+    catch (e) { this.log.warn({ deviceId, sessionId, code: (e as { code?: string }).code }, 'node.lease.release failed'); return false }
+  }
+
+  /** Stop the session's turn on the device; a write session also gives up its directory lease (device first, then the hub mirror). */
   async stopSession(sessionId: string, dropQueue: boolean, reason?: string): Promise<ResultOf<'node.session.stop'>> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    return this.callDevice(s.device_id, 'node.session.stop', { sessionId, dropQueue, ...(reason ? { reason } : {}) })
+    const r = await this.callDevice(s.device_id, 'node.session.stop', { sessionId, dropQueue, ...(reason ? { reason } : {}) })
+    if (s.writes) {
+      if (await this.releaseOnDevice(s.device_id, sessionId, 'session_ended')) await this.store.releaseWrites(sessionId, 'session_ended')
+    }
+    return r
   }
 
   /** Archive on the device first (it owns the process and the lease), then mark it archived in the hub. */
@@ -129,7 +189,10 @@ export class Hub {
     if (s.state === 'archived') return { archived: true }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     const r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
-    if (r.archived) await this.store.archive(sessionId)
+    if (r.archived) {
+      if (s.writes) await this.releaseOnDevice(s.device_id, sessionId, 'archived')
+      await this.store.archive(sessionId)
+    }
     return { archived: r.archived }
   }
 

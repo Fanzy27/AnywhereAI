@@ -1,0 +1,2 @@
+{"type": "session_meta", "timestamp": "2024-10-02T11:00:00.000Z", "payload": {"id": "fork-uuid-3", "cwd": "/projects/api", "parent_thread_id": "v1-uuid-2"}}
+{"type": "response_item", "timestamp": "2024-10-02T11:00:01.000Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue from fork"}]}}

@@ -11,13 +11,12 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import {
   ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, LongText, InputAttachmentSchema, InputOriginSchema,
-  type ErrorObject, type JsonValue,
+  type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import type { Principal } from '../auth/service.ts'
-import type { StreamMsg } from '../hub/fanout.ts'
 import { DeviceLink } from '../hub/link.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
@@ -30,6 +29,11 @@ const MessageBody = z.object({
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const OpenBody = z.object({
+  deviceId: Id, agentId: Id, mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
+  writes: z.boolean().default(false), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
+})
+const SetupBody = z.object({ setupToken: z.string().min(8).max(256) })
 const TicketBody = z.object({ sessionId: Id })
 const SessionsQuery = z.object({ deviceId: Id.optional(), agentId: Id.optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), before: z.coerce.number().int().min(0).optional(), hidden: z.enum(['true', 'false']).optional() })
 const SnapshotQuery = z.object({ limit: Limit.default(LIMITS.defaultPageEvents) })
@@ -37,15 +41,12 @@ const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.default
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 
-interface Ticket { principal: Principal; sessionId: string; exp: number }
-
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config }
 
 export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
-  const tickets = new Map<string, Ticket>()
 
   app.setErrorHandler((err: unknown, req, reply) => {
     const e = toError(err)
@@ -87,6 +88,14 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
       slowConsumers: hub.fanout.stats.slowConsumers, slowDeviceSockets: hub.metrics.slowDeviceSockets, streamSubscribers: hub.fanout.subscribers,
       deviceConnects: hub.metrics.connects,
     }
+  })
+
+  // ── first-run setup (unauthenticated: guarded by the one-time token printed in the server log, rate limited + locked out) ──
+  app.get('/api/v1/setup', async (req) => { rest.hit(req.ip); return { needsSetup: !hub.auth.hasAdmin } })
+  app.post('/api/v1/setup', async (req) => {
+    rest.hit(req.ip)
+    const b = parse(SetupBody, req.body)
+    return hub.auth.completeSetup(b.setupToken, req.ip)
   })
 
   // ── pairing ───────────────────────────────────────────────────────────────────────────────────────────
@@ -150,6 +159,14 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     void reply.status(202)
     return r
   })
+  app.post('/api/v1/sessions', async (req, reply) => {
+    const p = await clientAuth(req)
+    const b = parse(OpenBody, req.body)
+    const r = await hub.openSession({ ...b, startedBy: 'you' })
+    await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: b.deviceId, writes: b.writes })
+    void reply.status(201)
+    return r
+  })
   app.post('/api/v1/sessions/:id/stop', async (req) => {
     const p = await clientAuth(req)
     const { id } = parse(IdParam, req.params)
@@ -169,10 +186,7 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     const p = await clientAuth(req)
     const b = parse(TicketBody, req.body)
     await hub.store.require(b.sessionId)
-    const ticket = 'stk_' + newId('t')
-    tickets.set(ticket, { principal: p, sessionId: b.sessionId, exp: Date.now() + 30_000 })
-    for (const [k, v] of tickets) if (v.exp < Date.now()) tickets.delete(k)
-    return { ticket, expiresInMs: 30_000 }
+    return hub.tickets.issue(p, b.sessionId)
   })
 
   app.get('/api/v1/sessions/:id/stream', async (req, reply) => {
@@ -182,9 +196,8 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     const afterCur = q.after ?? (typeof lastEventId === 'string' && /^[0-9]{1,16}$/.test(lastEventId) ? `seq:${lastEventId}` : undefined)
     if (q.ticket !== undefined) {
       rest.hit(req.ip)
-      const t = tickets.get(q.ticket)
-      tickets.delete(q.ticket)
-      if (!t || t.exp < Date.now() || t.sessionId !== id) { await hub.auth.failures.check('auth:' + req.ip); hub.auth.failures.fail('auth:' + req.ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired stream ticket') }
+      const t = hub.tickets.consume(q.ticket, id)
+      if (!t) { await hub.auth.failures.check('auth:' + req.ip); hub.auth.failures.fail('auth:' + req.ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid or expired stream ticket') }
     } else await clientAuth(req)
     const s = await hub.store.require(id)
 

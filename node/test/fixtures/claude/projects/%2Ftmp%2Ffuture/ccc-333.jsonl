@@ -1,0 +1,2 @@
+{"type": "v99_something", "sessionId": "ccc-333", "cwd": "/tmp/future", "timestamp": "2024-10-03T08:00:00.000Z", "content": "hello"}
+{"type": "user", "timestamp": "2024-10-03T08:00:01.000Z", "sessionId": "ccc-333", "message": {"content": [{"type": "text", "text": "future user msg"}]}}

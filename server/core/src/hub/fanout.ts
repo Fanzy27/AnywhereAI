@@ -8,16 +8,7 @@
  *    `eventsAfter` replays every event exactly once (never a global lossy broadcast like opencode's SSE).
  *  - Attach in `buffering` mode: live events are held while the caller replays the DB catch-up, then `goLive(afterSeq)` drops duplicates (<= afterSeq).
  */
-import type { SessionEvent, SessionMeta, SessionQueueState } from '@anywhereai/protocol'
-
-export type StreamMsg =
-  | { type: 'event'; event: SessionEvent }
-  | { type: 'meta'; session: SessionMeta }
-  | { type: 'queue'; queue: SessionQueueState }
-  | { type: 'reset'; resetSeq: number }
-  | { type: 'subscribed'; sessionId: string; asOfSeq: number }
-  | { type: 'snapshot_required'; reason: string; asOfSeq: number }
-  | { type: 'closing'; reason: string }
+import type { SessionEvent, StreamMsg } from '@anywhereai/protocol'
 
 export interface Sink {
   /** Non-blocking hand-off to the transport. */
