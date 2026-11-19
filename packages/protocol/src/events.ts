@@ -166,6 +166,14 @@ export const EVENT_BODY_SCHEMAS = [
     kind: k('app_resolved'), requestId: Id, by: z.enum(['user', 'chief', 'timeout']),
     decision: ApprovalDecisionSchema.optional(), optionId: Id.optional(), answers: z.record(z.string(), z.string()).optional(),
   }),
+  /**
+   * hub: a document was written (commit / revert). Appended to the timeline of the writer's session through the normal append path, so it has a durable
+   * `seq` and a client that missed it gets it from `events.after`. `change` follows document_revisions.change_type; `session` is the writer's session label.
+   */
+  looseObject({
+    kind: k('doc_written'), path: z.string().min(1).max(512), revision: z.number().int().min(1), changesetId: Id,
+    change: z.enum(['create', 'update', 'delete', 'revert']), session: Id.optional(),
+  }),
   looseObject({ kind: k('state_changed'), state: SessionStateSchema }),
   looseObject({ kind: k('plan'), entries: z.array(PlanEntrySchema).max(200) }),
   /** hub: a complete message (legacy ChatMsg rows, Chief cards). */

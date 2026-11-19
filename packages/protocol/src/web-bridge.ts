@@ -196,6 +196,7 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'message': out.push({ t: 'message', id: e.id, role: e.role, text: e.text, ...(e.agentId ? { agentId: e.agentId } : {}), ...(e.from ? { from: e.from } : {}), ...(e.result !== undefined ? { result: e.result } : {}), ...(e.card !== undefined ? { card: e.card } : {}), ...(e.executedOn !== undefined ? { executedOn: e.executedOn } : {}), ...base }); break
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
       case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...base }); break
+      case 'doc_written': break   // hub-level document write marker: no chat projection (clients refresh the document view from it)
       case 'unknown_runtime_event': break
     }
     return out

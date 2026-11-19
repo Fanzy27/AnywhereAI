@@ -19,6 +19,21 @@ export const ClientInfoSchema = looseObject({
 })
 export type ClientInfo = z.infer<typeof ClientInfoSchema>
 
+/**
+ * Capability level of a device/client token: read < write < full.
+ *  - read:  look only (documents, sessions, events); cannot commit documents, deliver messages or change sessions.
+ *  - write: read + commit documents (as agent for device tokens) + deliver / open / stop / archive sessions.
+ *  - full:  write + create pairing codes (pair other devices) + revoke devices.
+ * The admin token is always full. Source/system-session rights are NOT a scope: they stay with admin/client principals.
+ */
+export const TokenScopeSchema = z.enum(['read', 'write', 'full'])
+export type TokenScope = z.infer<typeof TokenScopeSchema>
+export const TOKEN_SCOPES: readonly TokenScope[] = TokenScopeSchema.options
+export const DEFAULT_TOKEN_SCOPE: TokenScope = 'write'
+const SCOPE_RANK: Record<TokenScope, number> = { read: 0, write: 1, full: 2 }
+/** `have` grants at least what `need` asks for. */
+export function scopeAtLeast(have: TokenScope, need: TokenScope): boolean { return SCOPE_RANK[have] >= SCOPE_RANK[need] }
+
 /** `core.pair` — unauthenticated; exchanges a one-time pairing code for a device token. */
 export const PairParamsSchema = looseObject({
   protocolVersions: z.array(VersionString).min(1).max(20),
@@ -34,13 +49,16 @@ export const PairResultSchema = looseObject({
   /** Shown exactly once; the hub keeps only a hash. */
   deviceToken: SecretString,
   tokenId: Id,
+  /** scope of the issued token (additive; absent = write, the pre-scope behaviour) */
+  scope: TokenScopeSchema.optional(),
   issuedAt: EpochMs,
   expiresAt: EpochMs.optional(),
 })
 export type PairResult = z.infer<typeof PairResultSchema>
 
 /** `core.pairing.create` — issued by an already-authenticated device/web admin session. */
-export const PairingCreateParamsSchema = looseObject({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).default(600) })
+/** `scope` = scope of the token the code will mint (default write). Only a `full` token (or admin) may call this method. */
+export const PairingCreateParamsSchema = looseObject({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).default(600), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE) })
 export const PairingCreateResultSchema = looseObject({ pairingCode: SecretString, expiresAt: EpochMs })
 
 /** Per-session resume point the hub already holds; the device re-sends only what is newer. */

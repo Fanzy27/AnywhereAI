@@ -47,13 +47,15 @@ export async function getRevisions(q: Queryable, path: string, o: { limit?: numb
 
 export interface SearchHit { path: string; revision: number; lang: 'zh' | 'en'; rank: number; snippet: string }
 /**
- * Full-text search over documents.fts ('simple' config + the fts_tokens hook for Chinese segmentation later). When the tsvector finds nothing
+ * Full-text search over documents.fts ('simple' config + fts_tokens filled by the tokenizer hook, nodejieba when available). When the tsvector finds nothing
  * (e.g. a CJK fragment that the simple parser kept inside a longer token) it falls back to a case-insensitive substring match, flagged by `mode`.
  */
-export async function searchDocs(q: Queryable, text: string, o: { limit?: number; prefix?: string | undefined; lang?: 'zh' | 'en' | undefined } = {}): Promise<{ mode: 'fts' | 'substring'; hits: SearchHit[] }> {
+export async function searchDocs(q: Queryable, text: string, o: { limit?: number; prefix?: string | undefined; lang?: 'zh' | 'en' | undefined; tokenize?: ((t: string) => string) | undefined } = {}): Promise<{ mode: 'fts' | 'substring'; hits: SearchHit[] }> {
   const limit = Math.min(Math.max(o.limit ?? 20, 1), 100)
   const filt: string[] = []
-  const base: unknown[] = [text]
+  // with a tokenizer the query is segmented the same way the documents were (fts_tokens), so "交叉实验" matches a body that has those words
+  const words = o.tokenize?.(text).trim() ?? ''
+  const base: unknown[] = [words !== '' ? words : text]
   if (o.prefix) { base.push(likeEscape(o.prefix) + '%'); filt.push(`AND path LIKE $${String(base.length)} ESCAPE '\\'`) }
   if (o.lang) { base.push(o.lang); filt.push(`AND lang = $${String(base.length)}`) }
   const extra = filt.join(' ')

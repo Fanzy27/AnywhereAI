@@ -16,7 +16,7 @@ const BODIES: Record<string, object> = {
   usage: { usage: { context: { tokens: 1, contextWindow: 2, percent: 50 } } }, model: { model: 'm' }, effort: { effort: 'high' }, service_tier: { serviceTier: 'default' },
   goal_changed: { goal: null }, app_request: { requestId: 'r', type: 'session/request_permission', requestKind: 'approval' }, app_answered: { requestId: 'r' },
   app_request_cancelled: { requestId: 'r' }, released: { reason: 'dispose', nativeTurnMayContinue: true, workStartedAfterCleanupMayContinue: true }, exited: { code: 0 },
-  app_resolved: { requestId: 'r', by: 'user', decision: 'deny' }, state_changed: { state: 'idle' }, plan: { entries: [{ text: 'a', status: 'done' }] },
+  app_resolved: { requestId: 'r', by: 'user', decision: 'deny' }, doc_written: { path: 'notes/a', revision: 1, changesetId: 'cs_1', change: 'create' }, state_changed: { state: 'idle' }, plan: { entries: [{ text: 'a', status: 'done' }] },
   message: { id: 'm', role: 'agent', text: 't' }, text_end: { id: 'm' }, result_marked: { messageId: 'm', on: true }, notice: { tone: 'info' },
   unknown_runtime_event: { originalKind: 'x', raw: { a: [1] } },
 }
@@ -88,5 +88,21 @@ describe('session meta', () => {
   test('valid, unknown fields kept, closed enums enforced', () => {
     assert.ok(SessionMetaSchema.safeParse({ ...meta, future: 1 }).success)
     for (const bad of [{ state: 'zzz' }, { startedBy: 'bob' }, { writes: 'yes' }, { queued: -1 }, { id: '' }]) assert.equal(SessionMetaSchema.safeParse({ ...meta, ...bad }).success, false, JSON.stringify(bad))
+  })
+})
+
+describe('doc_written (document write on the session timeline)', () => {
+  const body = { kind: 'doc_written', path: 'journal/2026/11/2026-11-18', revision: 3, changesetId: 'cs_9', change: 'update', session: 'ui', ...env }
+  test('durable event round-trips; the draft (no seq) is valid before the hub seals it', () => {
+    const r = decodeSessionEvent(body); assert.ok(r.ok && r.known)
+    const { seq: _s, ...draft } = body
+    const d = SessionEventDraftSchema.parse(draft); assert.equal(sealEvent(d, 11).seq, 11)
+  })
+  test('rejects a bad change type, revision 0, empty path, missing changeset', () => {
+    for (const bad of [{ change: 'rename' }, { revision: 0 }, { path: '' }, { changesetId: undefined }]) assert.equal(decodeSessionEvent({ ...body, ...bad }).ok, false, JSON.stringify(bad))
+  })
+  test('is a hub kind: unknown fields survive, `session` is optional', () => {
+    const { session: _x, ...noSession } = body
+    const r = decodeSessionEvent({ ...noSession, extra: 1 }); assert.ok(r.ok && r.known); assert.equal((r.event as Record<string, unknown>).extra, 1)
   })
 })

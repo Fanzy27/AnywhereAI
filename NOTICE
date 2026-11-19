@@ -49,6 +49,13 @@ Changes:   events carry a hub-assigned durable `seq` (OAR `seq` moves to `source
 Copyright (c) Colin McDonnell. Installed from npm; not copied into the repository.
 
 ------------------------------------------------------------------------------------------------------------------
+3b. nodejieba  (https://github.com/yanyiwu/nodejieba, 3.5.8)  —  MIT License        [OPTIONAL dependency of @anywhereai/core]
+------------------------------------------------------------------------------------------------------------------
+Chinese word segmentation for document search (server/core/src/docs/tokenize.ts). Installed from npm (native addon, prebuilt binary or
+built from source); not copied into the repository. Bundles cppjieba (MIT) and its dictionaries. When it cannot be loaded, search falls
+back to the 'simple' tsvector plus substring match.
+
+------------------------------------------------------------------------------------------------------------------
 4. Referenced, nothing copied
 ------------------------------------------------------------------------------------------------------------------
 - DS-Bot (Apache-2.0, © DS-Bot contributors)

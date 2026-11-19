@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { defaultNavText, serializeWorkbench, DEFAULT_LAYOUT, guideHash } from '@anywhereai/docs'
 import { sha256hex } from '../src/util/ids.ts'
 import { makeEnv, type Env } from './helpers.ts'
-import { commit, revert, markGuideRead, hasReadGuides, getDoc, listDocs, getRevisions, searchDocs, ApprovalStore, type DocDeps, type DocWrittenEvent, type CommitInput, type CommitResult } from '../src/docs/index.ts'
+import { commit, revert, markGuideRead, hasReadGuides, getDoc, listDocs, getRevisions, searchDocs, ApprovalStore, type DocDeps, type DocWrittenEvent, type CommitInput, type CommitResult, type CommitChanged } from '../src/docs/index.ts'
 
 let env: Env
 let events: DocWrittenEvent[] = []
@@ -15,7 +15,7 @@ after(async () => { await env.close() })
 const note = (title: string, extra = '') => `---\ntype: note\ncreated: 2026-11-01\n---\n# ${title}\n${extra}\n`
 const human = (over: Partial<CommitInput> & Pick<CommitInput, 'writes'>): CommitInput => ({ session: 'ui', lang: 'en', source: 'human', description: 'test', ...over })
 const agent = (session: string, over: Partial<CommitInput> & Pick<CommitInput, 'writes'>): CommitInput => ({ session, lang: 'en', source: 'agent', description: 'agent test', ...over })
-const must = (r: CommitResult) => { assert.ok(r.ok, JSON.stringify(r)); return r }
+const must = (r: CommitResult): CommitChanged => { assert.ok(r.ok, JSON.stringify(r)); assert.ok(r.changeset_id !== undefined, 'expected a commit that wrote something: ' + JSON.stringify(r)); return r as CommitChanged }
 const failed = (r: CommitResult) => { assert.equal(r.ok, false, 'expected a failed commit'); return r as Extract<CommitResult, { ok: false }> }
 const codes = (r: Extract<CommitResult, { ok: false }>) => r.issues.flatMap((p) => p.issues.map((i) => i.code))
 const docCount = async () => (await env.db.query<{ n: number }>('SELECT count(*)::bigint AS n FROM documents')).rows[0]!.n
@@ -33,18 +33,18 @@ test('migration creates the document tables, indexes and the FTS trigger', async
 test('commit happy path: revisions increment, rows + changeset written, doc_written emitted, FTS updated', async () => {
   events = []
   const r1 = must(await commit(human({ writes: [{ path: 'notes/alpha', body: note('Alpha', 'zebra crossing') }], description: 'first' }), deps()))
-  assert.deepEqual(r1.ok && r1.revisions, [{ path: 'notes/alpha', revision: 1 }])
+  assert.deepEqual(r1.revisions, [{ path: 'notes/alpha', revision: 1 }])
   const r2 = must(await commit(human({ writes: [{ path: 'notes/alpha', body: note('Alpha', 'giraffe crossing'), base_revision: 1 }] }), deps()))
-  assert.deepEqual(r2.ok && r2.revisions, [{ path: 'notes/alpha', revision: 2 }])
+  assert.deepEqual(r2.revisions, [{ path: 'notes/alpha', revision: 2 }])
   const d = await getDoc(env.db, 'notes/alpha')
   assert.equal(d?.revision, 2); assert.match(d!.body, /giraffe/); assert.equal(d?.session, 'ui'); assert.equal(d?.lang, 'en')
   const revs = await getRevisions(env.db, 'notes/alpha')
   assert.deepEqual(revs.revisions.map((x) => [x.revision, x.change_type, x.prev_revision]), [[2, 'update', 1], [1, 'create', null]])
   assert.equal((await getDoc(env.db, 'notes/alpha', { revision: 1 }))?.body.includes('zebra'), true)
-  const cd = (await env.db.query('SELECT prev_body, next_body FROM changeset_docs WHERE changeset_id=$1', [r2.ok && r2.changeset_id])).rows[0]!
+  const cd = (await env.db.query('SELECT prev_body, next_body FROM changeset_docs WHERE changeset_id=$1', [r2.changeset_id])).rows[0]!
   assert.match(cd.prev_body, /zebra/); assert.match(cd.next_body, /giraffe/)
-  assert.deepEqual(events.map((e) => [e.kind, e.session, e.payload.path, e.payload.revision, e.payload.changeset_id === (r1.ok && r1.changeset_id) || e.payload.changeset_id === (r2.ok && r2.changeset_id)]),
-    [['doc_written', 'ui', 'notes/alpha', 1, true], ['doc_written', 'ui', 'notes/alpha', 2, true]])
+  assert.deepEqual(events.map((e) => [e.kind, e.session, e.sessionId, e.path, e.revision, e.change, e.changesetId === r1.changeset_id || e.changesetId === r2.changeset_id]),
+    [['doc_written', 'ui', 'ui', 'notes/alpha', 1, 'create', true], ['doc_written', 'ui', 'ui', 'notes/alpha', 2, 'update', true]])
   // FTS reflects the latest body only
   assert.equal((await searchDocs(env.db, 'giraffe')).hits[0]?.path, 'notes/alpha')
   assert.equal((await searchDocs(env.db, 'zebra')).hits.length, 0)
@@ -78,21 +78,74 @@ test('E_GUIDE_UNREAD: agent write is rejected until the guide chain is read (and
 
 async function readAll(sid: string) { await markGuideRead(sid, sid, 'AGENTS.md', env.db) }
 
-test('core lock: agent rejected on core paths, accepted for the system session and inside doc_scope; agents cannot delete', async () => {
+test('core policy: agents may write CONTENT inside core dirs; structure stays locked (system/, AGENTS.md, type change, delete)', async () => {
   await readAll('ag-2')
   const w = [{ path: 'projects/p1', body: note('P1') }]
-  const r = failed(await commit(agent('ag-2', { writes: w }), deps()))
-  assert.equal(r.code, 'E_CORE_LOCKED'); assert.deepEqual(codes(r), ['E_CORE_LOCKED'])
-  assert.equal((await getDoc(env.db, 'projects/p1')), null)
-  must(await commit(agent('system', { writes: w }), deps()))
+  must(await commit(agent('ag-2', { writes: w }), deps()))                                   // content in a core dir: allowed without any doc_scope
   assert.equal((await getDoc(env.db, 'projects/p1'))?.revision, 1)
-  must(await commit(agent('ag-2', { writes: [{ path: 'projects/mine/p2', body: note('P2') }], docScope: ['projects/mine/'] }), deps()))
-  failed(await commit(agent('ag-2', { writes: [{ path: 'projects/other/p3', body: note('P3') }], docScope: ['projects/mine'] }), deps()))
-  // delete by an agent: refused even for the system-less, in-scope case (read the notes guide first so only the delete rule fires)
+  must(await commit(agent('ag-2', { writes: [{ path: 'projects/p1', body: note('P1', 'more'), base_revision: 1 }] }), deps()))   // modify
+  must(await commit(agent('system', { writes: [{ path: 'projects/p-sys', body: note('S') }] }), deps()))
+  // system/** is read-only for agents, whatever they ask for; AGENTS.md of core dirs too
+  const sys = failed(await commit(agent('ag-2', { writes: [{ path: 'system/notes', body: note('X') }] }), deps()))
+  assert.equal(sys.code, 'E_CORE_LOCKED'); assert.equal(sys.issues[0]!.issues[0]!.params['lock'], 'system')
+  assert.equal(await getDoc(env.db, 'system/notes'), null)
+  const guide = `---\ntype: guide\ncreated: 2026-11-01\n---\n# G\n`
+  for (const path of ['projects/AGENTS.md', 'AGENTS.md', 'journal/AGENTS.md']) {
+    const r = failed(await commit(agent('ag-2', { writes: [{ path, body: guide + path }] }), deps())); assert.equal(r.code, 'E_CORE_LOCKED', path)
+  }
+  // a core document's `type` cannot change; unchanged type is fine
+  const t = failed(await commit(agent('ag-2', { writes: [{ path: 'projects/p1', body: '---\ntype: guide\ncreated: 2026-11-01\n---\n# P1\nmore\ntype change\n' }] }), deps()))
+  assert.equal(t.code, 'E_CORE_LOCKED'); assert.equal(t.issues[0]!.issues[0]!.params['reason'], 'type_change')
+  assert.equal(await fmType('projects/p1'), 'note')
+  // human + system session may do all of it
+  must(await commit(human({ writes: [{ path: 'projects/AGENTS.md', body: guide }] }), deps()))
+  // agents never delete, in core dirs or elsewhere
+  await markGuideRead('ag-2', 'ag-2', 'projects/AGENTS.md', env.db)
+  const del = failed(await commit(agent('ag-2', { writes: [], deletes: [{ path: 'projects/p1' }] }), deps()))
+  assert.deepEqual(codes(del), ['E_AGENT_DELETE']); assert.ok(await getDoc(env.db, 'projects/p1'))
   await markGuideRead('ag-2', 'ag-2', 'notes/AGENTS.md', env.db)
-  const del = failed(await commit(agent('ag-2', { writes: [], deletes: [{ path: 'notes/gamma' }] }), deps()))
-  assert.deepEqual(codes(del), ['E_AGENT_DELETE'])
-  assert.ok(await getDoc(env.db, 'notes/gamma'))
+  assert.deepEqual(codes(failed(await commit(agent('ag-2', { writes: [], deletes: [{ path: 'notes/gamma' }] }), deps()))), ['E_AGENT_DELETE'])
+  // doc_scope no longer matters (deprecated, ignored)
+  must(await commit(agent('ag-2', { writes: [{ path: 'projects/other/p3', body: note('P3') }], docScope: ['projects/mine'] }), deps()))
+})
+const fmType = async (path: string) => /^type:\s*(.*)$/m.exec((await getDoc(env.db, path))!.body)?.[1]
+
+test('agent can write a journal entry (sharded path); the flat legacy path and wrong shards are E_SHARD_PATH; humans keep the flat path', async () => {
+  await readAll('ag-j')
+  const daily = (d: string) => `---\ntype: daily\ncreated: ${d}\n---\n# ${d}\n\n## Focus\n\n## Notes\nwrote something\n`
+  must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/11/2026-11-18', body: daily('2026-11-18') }] }), deps()))
+  assert.ok(await getDoc(env.db, 'journal/2026/11/2026-11-18'))
+  // modify the same entry
+  const cur = (await getDoc(env.db, 'journal/2026/11/2026-11-18'))!
+  must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/11/2026-11-18', body: cur.body + 'and more\n', base_revision: cur.revision }] }), deps()))
+  // weekly / monthly shards
+  // NOTE: spec §6.1 says type review-week / review-month, but @anywhereai/docs KNOWN_TYPES does not list them yet (E_FM_TYPE for agents in core dirs): use `note` here
+  const rev = (type: string) => `---\ntype: ${type}\ncreated: 2026-11-22\n---\n# review\n`
+  must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W47', body: rev('note') }, { path: 'journal/2026/2026-11', body: rev('note') }] }), deps()))
+  assert.equal(failed(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W48', body: rev('review-week') }] }), deps())).issues[0]!.issues[0]!.code, 'E_FM_TYPE')
+  // wrong: flat legacy, wrong month folder, bad week number, impossible date
+  for (const [path, legacy] of [['journal/2026-11-18', 1], ['journal/2026/10/2026-11-18', 0], ['journal/2026/2026-W99', 0], ['journal/2026/02/2026-02-31', 0], ['journal/2026-W47', 1]] as const) {
+    const r = failed(await commit(agent('ag-j', { writes: [{ path, body: daily('2026-11-18') }] }), deps()))
+    assert.equal(r.code, 'E_SHARD_PATH', path)
+    const i = r.issues[0]!.issues[0]!; assert.equal(i.code, 'E_SHARD_PATH'); assert.equal(i.params['legacy'], legacy, path); assert.ok(i.fix.includes('journal/'), path)
+    assert.equal(await getDoc(env.db, path), null)
+  }
+  assert.equal(failed(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/11/2026-11-18', body: daily('2026-11-18'), base_revision: 0 }] }), deps())).code, 'E_CONFLICT', 'existing doc: base check first')
+  // non-date files in journal/ are not shard documents
+  must(await commit(human({ writes: [{ path: 'journal/AGENTS.md', body: `---\ntype: guide\ncreated: 2026-11-01\n---\n# J\n` }] }), deps()))
+  // human / system writes of the legacy flat path are accepted (read/redirect compatibility; spec: humans only warn)
+  must(await commit(human({ writes: [{ path: 'journal/2026-11-17', body: daily('2026-11-17') }] }), deps()))
+  assert.ok(await getDoc(env.db, 'journal/2026-11-17'))
+  must(await commit(agent('system', { writes: [{ path: 'journal/2026/11/2026-11-19', body: daily('2026-11-19') }] }), deps()))
+})
+
+test('agent cannot write system/home or system/nav even with an approval token (approval is for human/system writers)', async () => {
+  await readAll('ag-h')
+  const home = serializeWorkbench(DEFAULT_LAYOUT, undefined, 'en')
+  const tok = approvals.mint('ag-h', [{ path: 'system/home', body: home + '\n' }])
+  const r = failed(await commit(agent('ag-h', { writes: [{ path: 'system/home', body: home + '\n' }], approvalToken: tok.token }), deps()))
+  assert.equal(r.code, 'E_CORE_LOCKED')
+  assert.equal((await getDoc(env.db, 'system/home'))?.body === home + '\n', false)
 })
 
 test('E_STALE_BASE: base_revision mismatch is rejected (top-level E_CONFLICT) and nothing is written', async () => {
@@ -149,7 +202,8 @@ test('E_APPROVAL_REQUIRED for system/home and system/nav; a bound single-use tok
     assert.equal((await getDoc(env.db, path))?.revision, 1)
   }
   // an unchanged body needs no approval; an agent session (not system) still hits the core lock first
-  must(await commit(agent('system', { writes: [{ path: 'system/nav', body: defaultNavText('en') }] }), deps()))
+  const same = await commit(agent('system', { writes: [{ path: 'system/nav', body: defaultNavText('en') }] }), deps())
+  assert.deepEqual(same, { ok: true, unchanged: ['system/nav'], revisions: [] })
   await readAll('ag-3'); await markGuideRead('ag-3', 'ag-3', 'system/AGENTS.md', env.db)
   assert.equal(failed(await commit(agent('ag-3', { writes: [{ path: 'system/home', body: home + '\n' }] }), deps())).code, 'E_CORE_LOCKED')
 })
@@ -158,9 +212,8 @@ test('revert: restores prev bodies in one transaction, records a revert changese
   events = []
   const c1 = must(await commit(human({ writes: [{ path: 'notes/r1', body: note('R1', 'one') }, { path: 'notes/r2', body: note('R2', 'one') }] }), deps()))
   const c2 = must(await commit(human({ writes: [{ path: 'notes/r1', body: note('R1', 'two') }, { path: 'notes/r3', body: note('R3', 'new') }] }), deps()))
-  assert.ok(c1.ok && c2.ok)
-  events = []
-  const rv = await revert(c2.ok ? c2.changeset_id : '', 'ui', deps())
+    events = []
+  const rv = await revert(c2.changeset_id, 'ui', deps())
   assert.ok(rv.ok, JSON.stringify(rv))
   assert.match((await getDoc(env.db, 'notes/r1'))!.body, /one/)
   assert.equal(await getDoc(env.db, 'notes/r3'), null, 'a document created by the changeset is removed')
@@ -168,18 +221,18 @@ test('revert: restores prev bodies in one transaction, records a revert changese
   assert.deepEqual((await getRevisions(env.db, 'notes/r3')).revisions.map((x) => [x.revision, x.change_type]), [[2, 'revert'], [1, 'create']])
   assert.deepEqual((await getRevisions(env.db, 'notes/r1')).revisions[0]!.change_type, 'revert')
   assert.equal(events.length, 2)
-  const cs = (await env.db.query('SELECT reverts_id, reverted_at FROM changesets WHERE id IN ($1,$2) ORDER BY created_at', [c2.ok && c2.changeset_id, rv.ok && rv.changeset_id])).rows
-  assert.ok(cs[0]!.reverted_at !== null); assert.equal(cs[1]!.reverts_id, c2.ok && c2.changeset_id)
-  const again = await revert(c2.ok ? c2.changeset_id : '', 'ui', deps())
+  const cs = (await env.db.query('SELECT reverts_id, reverted_at FROM changesets WHERE id IN ($1,$2) ORDER BY created_at', [c2.changeset_id, (rv.ok && rv.changeset_id)])).rows
+  assert.ok(cs[0]!.reverted_at !== null); assert.equal(cs[1]!.reverts_id, c2.changeset_id)
+  const again = await revert(c2.changeset_id, 'ui', deps())
   assert.deepEqual(again.ok ? null : again.code, 'E_ALREADY_REVERTED')
   const nf = await revert('cs_nope', 'ui', deps())
   assert.deepEqual(nf.ok ? null : nf.code, 'E_NOT_FOUND')
   // revert of a revert re-applies
-  const rr = await revert(rv.ok ? rv.changeset_id : '', 'ui', deps())
+  const rr = await revert((rv.ok ? rv.changeset_id : ''), 'ui', deps())
   assert.ok(rr.ok); assert.match((await getDoc(env.db, 'notes/r1'))!.body, /two/); assert.ok(await getDoc(env.db, 'notes/r3'))
   // a later edit blocks the revert instead of being overwritten
   must(await commit(human({ writes: [{ path: 'notes/r2', body: note('R2', 'later') }] }), deps()))
-  const blocked = await revert(c1.ok ? c1.changeset_id : '', 'ui', deps())
+  const blocked = await revert(c1.changeset_id, 'ui', deps())
   assert.equal(blocked.ok, false); assert.equal(blocked.ok ? '' : blocked.code, 'E_CONFLICT'); assert.deepEqual(blocked.ok ? [] : blocked.paths, ['notes/r1', 'notes/r2'])  // r1 was re-applied by the revert-of-revert, r2 edited later
   assert.match((await getDoc(env.db, 'notes/r2'))!.body, /later/)
 })
@@ -189,11 +242,11 @@ test('delete + recreate keeps revision numbers monotonic; reverting a delete res
   const del = must(await commit(human({ writes: [], deletes: [{ path: 'notes/d1', base_revision: 1 }] }), deps()))
   assert.equal(await getDoc(env.db, 'notes/d1'), null)
   assert.equal(failed(await commit(human({ writes: [], deletes: [{ path: 'notes/d1' }] }), deps())).code, 'E_DOC_NOT_FOUND')
-  const rv = await revert(del.ok ? del.changeset_id : '', 'ui', deps())
+  const rv = await revert(del.changeset_id, 'ui', deps())
   assert.ok(rv.ok); assert.equal((await getDoc(env.db, 'notes/d1'))?.revision, 3)
   must(await commit(human({ writes: [], deletes: [{ path: 'notes/d1' }] }), deps()))
   const re = must(await commit(human({ writes: [{ path: 'notes/d1', body: note('D1 again'), base_revision: 0 }] }), deps()))
-  assert.deepEqual(re.ok && re.revisions, [{ path: 'notes/d1', revision: 5 }])
+  assert.deepEqual(re.revisions, [{ path: 'notes/d1', revision: 5 }])
 })
 
 test('FTS round trip: ASCII word search, ranking by path/body, prefix + lang filters, CJK substring fallback, tokenizer hook', async () => {
@@ -270,8 +323,13 @@ test('HTTP: commit / get (encoded path) / list / revisions / search / mark-read 
   assert.equal(d2.status, 200, JSON.stringify(d2.body))
   const d3 = await env.http('POST', '/api/v1/docs/commit', { token: dev.token, body: { session: 'system', lang: 'en', writes: [{ path: 'http/three', body }] } })
   assert.equal(d3.status, 403)
-  const d4 = await env.http('POST', '/api/v1/docs/commit', { token: dev.token, body: { session: 'dev-s', lang: 'en', docScope: ['projects/'], writes: [{ path: 'projects/h2', body: note('H2') }] } })
-  assert.equal(d4.status, 403); assert.equal(d4.body.code, 'E_CORE_LOCKED', 'a device cannot grant itself a doc_scope through the body')
+  const d4 = await env.http('POST', '/api/v1/docs/commit', { token: dev.token, body: { session: 'dev-s', lang: 'en', writes: [{ path: 'system/h2', body: note('H2') }] } })
+  assert.equal(d4.status, 403); assert.equal(d4.body.code, 'E_CORE_LOCKED', 'a device token (agent) cannot write system/')
+  for (const g of ['projects/AGENTS.md', 'journal/AGENTS.md']) await env.http('POST', '/api/v1/docs/guides/mark-read', { token: dev.token, body: { sessionId: 'dev-s', session: 'dev-s', guidePath: g } })
+  const d5 = await env.http('POST', '/api/v1/docs/commit', { token: dev.token, body: { session: 'dev-s', lang: 'en', writes: [{ path: 'projects/h3', body: note('H3') }] } })
+  assert.equal(d5.status, 200, JSON.stringify(d5.body)); assert.equal(d5.body.ok, true)
+  const d6 = await env.http('POST', '/api/v1/docs/commit', { token: dev.token, body: { session: 'dev-s', lang: 'en', writes: [{ path: 'journal/2026-11-18', body: '---\ntype: daily\ncreated: 2026-11-18\n---\n# x\n\n## Focus\n\n## Notes\n' }] } })
+  assert.equal(d6.status, 422); assert.equal(d6.body.code, 'E_SHARD_PATH')
   assert.equal((await env.http('POST', '/api/v1/docs/commit', { token: null, body: {} })).status, 401)
   assert.equal((await env.http('POST', '/api/v1/docs/commit', { token: cli.token, body: { session: 'ui', lang: 'en', writes: [{ path: '../x', body }] } })).status, 400)
   const bad = await env.http('POST', '/api/v1/docs/commit', { token: cli.token, body: { session: 'ui', lang: 'en', writes: [{ path: 'http/bad', body: 'x' }] } })

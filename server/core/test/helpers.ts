@@ -10,6 +10,7 @@ import { SessionStore } from '../src/store/sessions.ts'
 import { Fanout } from '../src/hub/fanout.ts'
 import { Hub } from '../src/hub/hub.ts'
 import { bootCore, type Core } from '../src/boot.ts'
+import type { TokenScope } from '@anywhereai/protocol'
 import type { Maintenance } from '../src/maint/timers.ts'
 import { loadConfig, type Config } from '../src/config.ts'
 import { defer } from '../src/util/sync.ts'
@@ -21,11 +22,11 @@ export interface Env {
   db: Db; hub: Hub; auth: AuthService; store: SessionStore; fanout: Fanout; app: FastifyInstance; cfg: Config; maint: Maintenance; core: Core
   base: string; wsUrl: string; logs: string[]
   http(method: string, path: string, opts?: { body?: unknown; token?: string | null; headers?: Record<string, string> }): Promise<{ status: number; body: any }>
-  pairDevice(name?: string, role?: 'device' | 'client'): Promise<{ deviceId: string; token: string }>
+  pairDevice(name?: string, role?: 'device' | 'client', scope?: TokenScope): Promise<{ deviceId: string; token: string }>
   close(): Promise<void>
 }
 
-export async function makeEnv(over: Record<string, string> = {}): Promise<Env> {
+export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?: () => number; tokenizer?: false } = {}): Promise<Env> {
   let url = process.env['AA_TEST_PG_URL']
   if (!url) { sharedPg ??= await startEmbedded(); url = sharedPg.url }
   const dbUrl = await createDatabase(url, 't' + randomBytes(5).toString('hex'))
@@ -35,7 +36,7 @@ export async function makeEnv(over: Record<string, string> = {}): Promise<Env> {
   if (over['NO_ADMIN'] !== undefined) { delete envVars['AA_ADMIN_TOKEN']; delete envVars['NO_ADMIN'] }
   const cfg = loadConfig(envVars)
   const db = new Db(dbUrl, log)
-  const core = await bootCore(cfg, log, db)
+  const core = await bootCore(cfg, log, db, boot)
   const { auth, store, hub, app, maint } = core
   const fanout = hub.fanout
   const port = (app.server.address() as { port: number }).port
@@ -53,8 +54,8 @@ export async function makeEnv(over: Record<string, string> = {}): Promise<Env> {
       try { body = JSON.parse(text) } catch { /* not json */ }
       return { status: r.status, body }
     },
-    async pairDevice(name = 'test-dev', role = 'device') {
-      const code = await auth.createPairingCode({ kind: 'admin' }, { role })
+    async pairDevice(name = 'test-dev', role = 'device', scope?: TokenScope) {
+      const code = await auth.createPairingCode({ kind: 'admin' }, { role, ...(scope ? { scope } : {}) })
       const r = await auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: deviceInfo(name), client: { kind: 'node', version: '0' } }, '127.0.0.1')
       return { deviceId: r.deviceId, token: r.deviceToken }
     },

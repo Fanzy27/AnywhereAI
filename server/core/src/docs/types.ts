@@ -36,7 +36,7 @@ export const CommitInputSchema = z.object({
   deletes: z.array(DeleteSchema).max(MAX_BATCH).default([]),
   description: z.string().max(500).default(''),
   approvalToken: z.string().min(8).max(200).optional(),
-  /** the agent's declared doc_scope (path prefixes it may write inside core dirs). Never taken from an untrusted body: see routes.ts. */
+  /** DEPRECATED, ignored since architecture §9 #1 (core dirs are content-writable for agents; structure stays locked). Kept so older callers still validate. */
   docScope: z.array(z.string().min(1).max(MAX_PATH_LEN)).max(100).default([]),
 }).superRefine((v, ctx) => {
   if (v.writes.length + v.deletes.length === 0) ctx.addIssue({ code: 'custom', message: 'a commit needs at least one write or delete' })
@@ -53,8 +53,12 @@ export type ParsedCommitInput = z.output<typeof CommitInputSchema>
 export interface CommitIssue { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
 export interface PathIssues { path: string; issues: CommitIssue[] }
 
-export type CommitFailCode = 'E_CONFLICT' | 'E_GUIDE_UNREAD' | 'E_CORE_LOCKED' | 'E_DOC_INVALID' | 'E_APPROVAL_REQUIRED' | 'E_DOC_NOT_FOUND'
-export interface CommitOk { ok: true; changeset_id: string; revisions: { path: string; revision: number }[] }
+export type CommitFailCode = 'E_CONFLICT' | 'E_GUIDE_UNREAD' | 'E_CORE_LOCKED' | 'E_SHARD_PATH' | 'E_DOC_INVALID' | 'E_APPROVAL_REQUIRED' | 'E_DOC_NOT_FOUND'
+/** A commit that changed something. `unchanged` lists paths whose body was identical to the stored one (skipped: no revision, no event). */
+export interface CommitChanged { ok: true; changeset_id: string; revisions: { path: string; revision: number }[]; unchanged?: string[] }
+/** Every write was an identical body: nothing was written (no changeset, no revision, no event). */
+export interface CommitUnchanged { ok: true; changeset_id?: undefined; revisions: []; unchanged: string[] }
+export type CommitOk = CommitChanged | CommitUnchanged
 export interface CommitFail { ok: false; code: CommitFailCode; issues: PathIssues[]; /** E_APPROVAL_REQUIRED: the paths that need an approvalToken */ approvalPaths?: string[] }
 export type CommitResult = CommitOk | CommitFail
 
@@ -63,8 +67,12 @@ export type RevertResult =
   | { ok: true; changeset_id: string; revisions: { path: string; revision: number }[] }
   | { ok: false; code: RevertFailCode; message: string; paths?: string[] }
 
-/** Emitted after a successful commit, once per touched path. docs/ stays decoupled from hub/: the caller wires this to the fanout. */
-export interface DocWrittenEvent { kind: 'doc_written'; session: string; payload: { path: string; revision: number; changeset_id: string } }
-export type DocEventSink = (e: DocWrittenEvent) => void
+/**
+ * Emitted after a successful commit / revert, once per touched path. docs/ stays decoupled from hub/: the caller wires the sink to the session
+ * timeline (SessionStore.append => durable seq => fan-out). `sessionId` = the hub session the event belongs to (commit.sessionId ?? commit.session);
+ * `session` = the writer's session label. The sink may be async; commit awaits it (failures are logged, never thrown: the write is already durable).
+ */
+export interface DocWrittenEvent { kind: 'doc_written'; session: string; sessionId: string; path: string; revision: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
+export type DocEventSink = (e: DocWrittenEvent) => void | Promise<void>
 
 export interface DocRow { path: string; session: string; lang: 'zh' | 'en'; revision: number; body: string; body_hash: string; created_at: number; updated_at: number }

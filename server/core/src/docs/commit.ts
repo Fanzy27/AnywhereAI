@@ -1,9 +1,10 @@
 /**
  * The single document write path. Own work. Chain per custom-modules.md §4 (all-or-nothing):
- *   B base revision -> G guide chain read (agents) -> C core lock (agents) -> X extension rules (P1: pass-through) -> M Markdown + per-type validation -> P approval.
+ *   B base revision -> G guide chain read (agents) -> C core policy (agents) -> X `_module.md` field rules -> M Markdown + per-type validation -> P approval.
+ * Identical-body writes are skipped (reported in `unchanged`, no revision / changeset / event; only the base_revision check still applies).
  * Everything runs in ONE transaction under per-path advisory locks (sorted, so no deadlocks): a loser of a race re-reads the winner's revision and fails its
  * base_revision check. On success: documents + document_revisions + changesets + changeset_docs are written together; the FTS tsvector is refreshed by the
- * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected sink (docs/ does not import hub/).
+ * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected (awaited) sink (docs/ does not import hub/).
  */
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import { requiredGuides, needsApproval, guideIssue, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
@@ -12,18 +13,19 @@ import type { Log } from '../util/logger.ts'
 import { newId, sha256hex } from '../util/ids.ts'
 import { guideBodies, receiptsOf } from './guides.ts'
 import { DELETED_HASH, type ApprovalNeed, type ApprovalVerifier } from './approvals.ts'
-import { coreRootOf, inScope } from './paths.ts'
+import { agentLockOf, coreRootOf, shardIssueOf } from './paths.ts'
 import { validateDocBody } from './validate.ts'
-import { CommitInputSchema, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type DocEventSink } from './types.ts'
+import { checkAgainstModule, fmValue, isModulePath, loadModules, parseModule, uniqueClashes, type ModuleDef } from './module.ts'
+import { CommitInputSchema, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type DocEventSink, type DocWrittenEvent } from './types.ts'
 
 export interface DocDeps {
   db: Db
   log?: Log | undefined
-  /** called after COMMIT, once per touched path; exceptions are swallowed (the write is already durable) */
+  /** called after COMMIT, once per changed path, awaited in order; exceptions are swallowed (the write is already durable) */
   emit?: DocEventSink | undefined
   /** without a verifier every approval-needing write fails with E_APPROVAL_REQUIRED (secure default) */
   approvals?: ApprovalVerifier | undefined
-  /** Chinese word segmentation hook (nodejieba, later step): returns space-separated tokens stored in documents.fts_tokens */
+  /** Chinese word segmentation hook (see docs/tokenize.ts): returns space-separated tokens stored in documents.fts_tokens */
   tokenize?: ((text: string) => string) | undefined
   now?: (() => number) | undefined
 }
@@ -59,14 +61,20 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
   const sid = input.sessionId ?? input.session
   const touched = [...input.writes.map((w) => w.path), ...input.deletes.map((d) => d.path)]
 
+  let written: { path: string; revision: number; change: 'create' | 'update' | 'delete' | 'revert' }[] = []
   const out = await deps.db.tx(async (c): Promise<CommitResult> => {
     await lockPaths(c, touched)
     const { cur, lastRev } = await currentOf(c, touched)
     const found: Found[] = []
     const add = (path: string, stage: Stage, issue: CommitIssue): void => { found.push({ path, stage, issue }) }
 
+    // identical bodies are skipped (no G / C / X / M / P: nothing changes); the base_revision check B still applies
+    const unchanged = input.writes.filter((w) => cur.get(w.path)?.body === w.body).map((w) => w.path)
+    const unchangedSet = new Set(unchanged)
+    const changed = input.writes.filter((w) => !unchangedSet.has(w.path))
+
     // B: base revision (0 = "must not exist") and delete targets
-    for (const x of [...input.writes, ...input.deletes]) {
+    for (const x of [...input.writes, ...input.deletes]) {                        // identical-body writes too: a wrong base is still a conflict
       if (x.base_revision === undefined) continue
       const have = cur.get(x.path)?.revision ?? 0
       if (have !== x.base_revision) add(x.path, 'B', { code: 'E_STALE_BASE', line: 1, params: { path: x.path, base_revision: x.base_revision, current_revision: have },
@@ -74,43 +82,91 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
     }
     for (const d of input.deletes) if (!cur.has(d.path)) add(d.path, 'B', { code: 'E_DOC_NOT_FOUND', line: 1, params: { path: d.path }, expected: 'an existing document', fix: 'drop this path from deletes' })
 
-    // G: guide chain (agents only; the system session is the trusted internal writer, not an LLM, so it has nothing to read)
-    if (input.source === 'agent' && input.session !== SYSTEM_SESSION) {
-      const chain = [...new Set(touched.flatMap((p) => requiredGuides(p)))]
+    const untrustedAgent = input.source === 'agent' && input.session !== SYSTEM_SESSION   // the system session is the trusted internal writer, not an LLM
+
+    const effective = [...changed.map((w) => w.path), ...input.deletes.map((d) => d.path)]      // an identical-body write is a no-op: nothing to guard
+
+    // G: guide chain (agents only)
+    if (untrustedAgent) {
+      const chain = [...new Set(effective.flatMap((p) => requiredGuides(p)))]
       const bodies = await guideBodies(c, chain)
       const receipts: GuideReceipt[] = await receiptsOf(c, sid, chain)
-      for (const p of touched) {
+      for (const p of effective) {
         const gi = guideIssue(p, 'agent', receipts, (g) => bodies.get(g))
         if (gi) add(p, 'G', gi)
       }
     }
 
-    // C: core lock (agents other than the system session; deletes by agents are never allowed)
-    if (input.source === 'agent' && input.session !== SYSTEM_SESSION) {
-      for (const p of touched) {
-        const root = coreRootOf(p)
-        if (root !== undefined && !inScope(p, input.docScope)) add(p, 'C', { code: 'E_CORE_LOCKED', line: 1, params: { path: p, root },
-          expected: `core path "${root}" is only writable by the system session or inside the agent's declared doc_scope`, fix: 'write outside the core directories, or ask the user to make this change' })
+    // C: core policy for agents (architecture §9 #1): structure locked, content writable.
+    //    locked: system/** and every AGENTS.md of a core dir; no delete anywhere; no `type` change of an existing core doc; journal paths must be sharded.
+    if (untrustedAgent) {
+      for (const w of changed) {
+        const p = w.path
+        const lock = agentLockOf(p)
+        if (lock !== undefined) {
+          add(p, 'C', { code: 'E_CORE_LOCKED', line: 1, params: { path: p, root: coreRootOf(p) ?? '', lock },
+            expected: lock === 'system' ? 'system/ documents are changed only by the user or the system session (home and nav also need an approval token)' : 'AGENTS.md guides of core directories are changed only by the user or the system session',
+            fix: 'ask the user to make this change (or use /customize-docs); write your content into a normal document instead' })
+          continue
+        }
+        if (coreRootOf(p) !== undefined) {
+          const before = cur.get(p)
+          const was = before ? fmValue(before.body, 'type') : undefined
+          const now = fmValue(w.body, 'type')
+          if (was !== undefined && was !== now) add(p, 'C', { code: 'E_CORE_LOCKED', line: 1, params: { path: p, reason: 'type_change', from: was, to: now ?? '' },
+            expected: `the type of "${p}" stays "${was}" (core document types are locked)`, fix: `keep \`type: ${was}\` in the frontmatter and change only the content` })
+        }
+        const sh = shardIssueOf(p)
+        if (sh) add(p, 'C', { code: 'E_SHARD_PATH', line: 1, params: { path: p, expected: sh.expected, kind: sh.kind, legacy: sh.legacy ? 1 : 0 },
+          expected: sh.legacy ? `new journal documents use the sharded path "${sh.expected}" (the flat path is read-only legacy)` : `journal paths follow the date: ${sh.expected}`,
+          fix: `write the document at "${sh.expected}"` })
       }
       for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
     }
 
-    // X: extension / module rules (_module.md field declarations): deferred to P1+, pass through.
+    // X: `_module.md` field declarations. Validating tier only (hint tier is informational). Human + agent writes; `sync` writes only warn (spec §3.7) so they are not checked.
+    if (input.source !== 'sync') {
+      const pending = { writes: new Map(changed.map((w) => [w.path, w.body])), deletes: new Set(input.deletes.map((d) => d.path)) }
+      for (const w of changed) if (isModulePath(w.path)) {
+        const pm = parseModule(w.path, w.body)
+        for (const e of pm.errors) add(w.path, 'X', e)
+        if (coreRootOf(w.path) !== undefined && pm.def?.tier === 'validating') add(w.path, 'X', { code: 'E_MODULE_CORE_LOCKED', line: 1, params: { path: w.path },
+          expected: 'a _module.md in a core directory only adds optional (hint-tier) fields', fix: 'remove `!`, values, min, max, int, unique and `## rules` from this file' })
+      }
+      const docs = changed.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md')
+      const mods = await loadModules(c, docs.map((w) => w.path), pending)
+      const used = new Map<string, ModuleDef>()
+      for (const w of docs) { const m = mods.get(w.path); if (m && m.tier === 'validating') used.set(m.path, m) }
+      const clashes = new Map<string, Map<string, string>>()      // `${module}\0${field}` -> value -> existing path (outside this commit)
+      for (const m of used.values()) for (const f of m.fields) if (f.unique) {
+        const vals = docs.filter((w) => mods.get(w.path)?.path === m.path).map((w) => fmValue(w.body, f.key)).filter((v): v is string => v !== undefined && v !== '')
+        clashes.set(`${m.path}\u0000${f.key}`, await uniqueClashes(c, m, f.key, vals, touched))
+      }
+      for (const w of docs) {
+        const m = mods.get(w.path)
+        if (!m) continue
+        const clash = (key: string, value: string): string | undefined => {
+          for (const o of docs) if (o.path !== w.path && mods.get(o.path)?.path === m.path && (fmValue(o.body, key) ?? '') === value) return o.path
+          return clashes.get(`${m.path}\u0000${key}`)?.get(value)
+        }
+        for (const i of checkAgainstModule(m, w.path, w.body, clash)) add(w.path, 'X', i)
+      }
+    }
 
     // M: Markdown parse + per-type validation
     let dirs: Set<string> | undefined
-    if (input.writes.some((w) => w.path === NAV_PATH)) {
+    if (changed.some((w) => w.path === NAV_PATH)) {
       dirs = new Set((await c.query<{ d: string }>(`SELECT DISTINCT split_part(path, '/', 1) AS d FROM documents WHERE position('/' in path) > 0`)).rows.map((r) => r.d))
-      for (const w of input.writes) if (w.path.includes('/')) dirs.add(w.path.split('/')[0] ?? '')
+      for (const w of changed) if (w.path.includes('/')) dirs.add(w.path.split('/')[0] ?? '')
     }
     const hasDir = dirs ? (d: string): boolean => dirs.has(d) : undefined
-    for (const w of input.writes) for (const i of validateDocBody(w.path, w.body, { source: input.source, ...(hasDir ? { hasDir } : {}) })) add(w.path, 'M', i)
+    for (const w of changed) for (const i of validateDocBody(w.path, w.body, { source: input.source, ...(hasDir ? { hasDir } : {}) })) add(w.path, 'M', i)
 
     // P: approval (only meaningful once nothing else is wrong)
     let approvalPaths: string[] | undefined
     if (found.length === 0) {
       const needs: (ApprovalNeed & { kind: string })[] = []
-      for (const w of input.writes) { const a = needsApproval(w.path, { before: cur.get(w.path)?.body, after: w.body }); if (a.needed) needs.push({ path: w.path, bodyHash: sha256hex(w.body), kind: a.kind ?? 'change' }) }
+      for (const w of changed) { const a = needsApproval(w.path, { before: cur.get(w.path)?.body, after: w.body }); if (a.needed) needs.push({ path: w.path, bodyHash: sha256hex(w.body), kind: a.kind ?? 'change' }) }
       for (const d of input.deletes) { const a = needsApproval(d.path, { before: cur.get(d.path)?.body, after: '' }); if (a.needed) needs.push({ path: d.path, bodyHash: DELETED_HASH, kind: a.kind ?? 'change' }) }
       if (needs.length > 0 && !(deps.approvals?.take(input.approvalToken, input.session, needs) ?? false)) {
         approvalPaths = needs.map((n) => n.path)
@@ -120,12 +176,13 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
     }
 
     if (found.length > 0) return fail(found, approvalPaths)
+    if (changed.length === 0 && input.deletes.length === 0) return { ok: true, unchanged, revisions: [] }
 
     // ── write ──────────────────────────────────────────────────────────────────────────────────────────────
     const csId = newId('cs')
     await c.query('INSERT INTO changesets (id, session, description, created_at) VALUES ($1,$2,$3,$4)', [csId, input.session, input.description, now])
-    const revisions: { path: string; revision: number }[] = []
-    for (const w of input.writes) {
+    const revisions: { path: string; revision: number; change: 'create' | 'update' | 'delete' }[] = []
+    for (const w of changed) {
       const before = cur.get(w.path)
       const prev = before?.revision ?? lastRev.get(w.path) ?? 0
       const rev = prev + 1
@@ -138,7 +195,7 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now])
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)', [csId, w.path, before?.body ?? null, w.body])
-      revisions.push({ path: w.path, revision: rev })
+      revisions.push({ path: w.path, revision: rev, change: before ? 'update' : 'create' })
     }
     for (const d of input.deletes) {
       const before = cur.get(d.path)!
@@ -148,19 +205,21 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,'',$5,$6,'delete',$7,$8)`,
         [d.path, input.session, before.lang, rev, sha256hex(''), before.revision, csId, now])
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,NULL)', [csId, d.path, before.body])
-      revisions.push({ path: d.path, revision: rev })
+      revisions.push({ path: d.path, revision: rev, change: 'delete' })
     }
-    return { ok: true, changeset_id: csId, revisions }
+    written = revisions
+    return { ok: true, changeset_id: csId, revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })), ...(unchanged.length > 0 ? { unchanged } : {}) }
   })
 
-  if (out.ok) emitAll(deps, input.session, out.changeset_id, out.revisions)
+  if (out.ok && out.changeset_id !== undefined) await emitAll(deps, input.session, sid, out.changeset_id, written)
   return out
 }
 
-export function emitAll(deps: Pick<DocDeps, 'emit' | 'log'>, session: string, changesetId: string, revisions: { path: string; revision: number }[]): void {
+/** Hand every changed path to the sink, in order, after COMMIT. A failing sink is logged and skipped: the document write is already durable. */
+export async function emitAll(deps: Pick<DocDeps, 'emit' | 'log'>, session: string, sessionId: string, changesetId: string, revisions: { path: string; revision: number; change: DocWrittenEvent['change'] }[]): Promise<void> {
   if (!deps.emit) return
   for (const r of revisions) {
-    try { deps.emit({ kind: 'doc_written', session, payload: { path: r.path, revision: r.revision, changeset_id: changesetId } }) }
+    try { await deps.emit({ kind: 'doc_written', session, sessionId, path: r.path, revision: r.revision, changesetId, change: r.change }) }
     catch (err) { deps.log?.warn({ err: (err as Error).message }, 'doc_written sink failed') }
   }
 }
@@ -176,7 +235,7 @@ function fail(found: Found[], approvalPaths: string[] | undefined): CommitFail {
   else if (has('E_DOC_NOT_FOUND')) code = 'E_DOC_NOT_FOUND'
   else {
     const s = sorted[0]!.stage
-    code = s === 'G' ? 'E_GUIDE_UNREAD' : s === 'C' ? 'E_CORE_LOCKED' : s === 'P' ? 'E_APPROVAL_REQUIRED' : 'E_DOC_INVALID'
+    code = s === 'G' ? 'E_GUIDE_UNREAD' : s === 'C' ? (sorted[0]!.issue.code === 'E_SHARD_PATH' ? 'E_SHARD_PATH' : 'E_CORE_LOCKED') : s === 'P' ? 'E_APPROVAL_REQUIRED' : 'E_DOC_INVALID'
   }
   return { ok: false, code, issues: [...byPath].map(([path, issues]) => ({ path, issues })), ...(approvalPaths ? { approvalPaths } : {}) }
 }

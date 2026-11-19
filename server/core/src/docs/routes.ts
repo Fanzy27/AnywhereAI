@@ -1,9 +1,9 @@
 /**
  * HTTP routes under /api/v1/docs (+ /api/v1/search). Own work. Every body/query/param goes through Zod.
  *  - auth: `Authorization: Bearer`. admin + client tokens act as `human`; device tokens act as `agent` (guide + core-lock checks apply, cannot use the
- *    `system` session, cannot declare a doc_scope from the body, cannot mint approvals, cannot revert). The device token scope model ('write'/'full')
- *    does not exist in auth/ yet: every device token may commit; see the report.
- *  - rate limits: shared per-IP REST limiter + a per-principal write limiter on commit/revert/approvals.
+ *    `system` session, cannot mint approvals, cannot revert). Token scopes: commit / revert / approvals need `write` (read tokens get E_FORBIDDEN);
+ *    the admin token is `full`.
+ *  - rate limits: shared per-IP REST limiter + a per-principal write limiter (AA_DOC_WRITES_PER_MIN, default 120/min) on commit/revert/approvals/mark-read.
  *  - failures of a commit are returned as the CommitResult itself ({ok:false, code, issues}) with an HTTP status derived from `code`.
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -12,7 +12,7 @@ import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
-import type { Principal } from '../auth/service.ts'
+import { requireScope, type Principal } from '../auth/service.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
 import { revert } from './revert.ts'
@@ -32,28 +32,30 @@ const RevertBody = z.object({ session: SessionStr.default('ui') })
 const MarkReadBody = z.object({ sessionId: SessionStr, session: SessionStr, guidePath: DocPath })
 const ApprovalBody = z.object({ session: SessionStr, items: z.array(z.object({ path: DocPath, body: z.string().max(MAX_BODY_CHARS).nullable() })).min(1).max(200), ttlSeconds: z.number().int().min(10).max(3_600).default(600) })
 
-const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
+const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_SHARD_PATH: 422, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
 
 export interface DocRoutesDeps {
   hub: Hub; log: Log; cfg: Config
   emit?: DocEventSink
   approvals?: ApprovalStore
-  /** the agent's declared doc_scope; default none. Hook for the future agent registry (never read from the request body for device tokens). */
-  docScopeOf?: (p: Principal, session: string) => string[]
   tokenize?: (text: string) => string
+  /** per-principal write limit per minute; default cfg.AA_DOC_WRITES_PER_MIN */
   writesPerMin?: number
+  /** clock for the write limiter (tests) */
+  now?: () => number
 }
 
 export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps): Promise<{ approvals: ApprovalStore }> {
   const approvals = d.approvals ?? new ApprovalStore()
   const rest = new RateLimiter(d.cfg.AA_REST_RATE_PER_MIN, 60_000)
-  const writes = new RateLimiter(d.writesPerMin ?? 120, 60_000)
+  const writes = new RateLimiter(d.writesPerMin ?? d.cfg.AA_DOC_WRITES_PER_MIN, 60_000, d.now)
   const deps: DocDeps = { db: d.hub.db, log: d.log, emit: d.emit, approvals, tokenize: d.tokenize }
 
   const bearer = (req: FastifyRequest): string | undefined => { const h = req.headers.authorization; return typeof h === 'string' && h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : undefined }
-  const auth = async (req: FastifyRequest, o: { write?: boolean } = {}): Promise<{ p: Principal; human: boolean }> => {
+  const auth = async (req: FastifyRequest, o: { write?: boolean; scope?: 'write' } = {}): Promise<{ p: Principal; human: boolean }> => {
     rest.hit(req.ip)
     const p = await d.hub.auth.authenticate(bearer(req), req.ip)
+    if (o.scope) requireScope(p, o.scope, 'writing documents')
     if (o.write) writes.hit(p.kind === 'admin' ? 'admin' : p.tokenId)
     return { p, human: p.kind === 'admin' || p.role === 'client' }
   }
@@ -65,18 +67,16 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   }
 
   app.post('/api/v1/docs/commit', async (req, reply) => {
-    const { p, human } = await auth(req, { write: true })
+    const { human } = await auth(req, { write: true, scope: 'write' })
     const body = parse(CommitInputSchema, req.body)
     if (!human && body.session === SYSTEM_SESSION) throw new ProtocolError('E_FORBIDDEN', 'the system session is reserved for client and admin tokens')
-    const result = await commit(
-      { ...body, source: human ? 'human' : 'agent', docScope: human ? [] : (d.docScopeOf?.(p, body.session) ?? []) },
-      deps)
+    const result = await commit({ ...body, source: human ? 'human' : 'agent', docScope: [] }, deps)
     if (!result.ok) void reply.status(FAIL_STATUS[result.code])
     return result
   })
 
   app.post('/api/v1/docs/revert/:changeset_id', async (req, reply) => {
-    const { human } = await auth(req, { write: true })
+    const { human } = await auth(req, { write: true, scope: 'write' })
     humanOnly(human, 'revert')
     const { changeset_id } = parse(RevertParam, req.params)
     const b = parse(RevertBody, req.body ?? {})
@@ -92,7 +92,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   })
 
   app.post('/api/v1/docs/approvals', async (req) => {
-    const { human } = await auth(req, { write: true })
+    const { human } = await auth(req, { write: true, scope: 'write' })
     humanOnly(human, 'minting approvals')
     const b = parse(ApprovalBody, req.body)
     return approvals.mint(b.session, b.items, b.ttlSeconds * 1000)
@@ -120,7 +120,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   const search = async (req: FastifyRequest): Promise<unknown> => {
     await auth(req)
     const q = parse(SearchQuery, req.query)
-    return searchDocs(d.hub.db, q.q, q)
+    return searchDocs(d.hub.db, q.q, { ...q, tokenize: d.tokenize })
   }
   app.get('/api/v1/docs-search', search)
   app.get('/api/v1/search', search)

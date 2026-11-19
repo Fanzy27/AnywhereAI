@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateResultSchema } from '../src/handshake.ts'
+import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateResultSchema, PairingCreateParamsSchema, TokenScopeSchema, TOKEN_SCOPES, scopeAtLeast } from '../src/handshake.ts'
+import { parseRequest } from '../src/codec.ts'
 import { NodeHelloSchema, ToolDeclSchema, AgentDeclSchema } from '../src/node-hello.ts'
 import { redact, describeFrame, REDACTED } from '../src/redact.ts'
 import { decodeFrame } from '../src/codec.ts'
@@ -78,5 +79,29 @@ describe('node.hello declaration', () => {
   })
   test('fixtures contain no personal paths/usernames', () => {
     const s = JSON.stringify(nodeHello()); assert.ok(!/\/Users\/|\/home\/[a-z]|C:\\\\Users/i.test(s))
+  })
+})
+
+describe('token scopes', () => {
+  test('exactly read < write < full; scopeAtLeast is a total order', () => {
+    assert.deepEqual([...TOKEN_SCOPES], ['read', 'write', 'full'])
+    const ok = (h: 'read' | 'write' | 'full', n: 'read' | 'write' | 'full') => scopeAtLeast(h, n)
+    assert.deepEqual(TOKEN_SCOPES.map((h) => TOKEN_SCOPES.map((n) => ok(h, n))), [[true, false, false], [true, true, false], [true, true, true]])
+  })
+  test('pairing.create params: scope defaults to write, unknown scope rejected', () => {
+    assert.equal(PairingCreateParamsSchema.parse({}).scope, 'write')
+    assert.equal(PairingCreateParamsSchema.parse({ scope: 'full', label: 'x' }).scope, 'full')
+    assert.equal(PairingCreateParamsSchema.safeParse({ scope: 'root' }).success, false)
+    assert.equal(TokenScopeSchema.safeParse('admin').success, false)
+    const p = parseRequest({ type: 'request', id: '1', method: 'core.pairing.create', params: { scope: 'read' } }, 'device_to_hub')
+    assert.ok(p.ok && p.value.method === 'core.pairing.create' && p.value.params.scope === 'read')
+    const d = parseRequest({ type: 'request', id: '2', method: 'core.pairing.create', params: {} }, 'device_to_hub')
+    assert.ok(d.ok && d.value.method === 'core.pairing.create' && d.value.params.scope === 'write')
+  })
+  test('pair result carries the scope additively (old results without it still parse)', () => {
+    const base = { selectedVersion: '1.0', deviceId: 'dev-1', deviceToken: 'tok_0123456789abcdef', tokenId: 'tk-1', issuedAt: 1 }
+    assert.equal(PairResultSchema.parse(base).scope, undefined)
+    assert.equal(PairResultSchema.parse({ ...base, scope: 'read' }).scope, 'read')
+    assert.equal(PairResultSchema.safeParse({ ...base, scope: 'nope' }).success, false)
   })
 })

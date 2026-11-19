@@ -10,7 +10,7 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRepl
 import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, LongText, InputAttachmentSchema, InputOriginSchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -21,10 +21,13 @@ import { DeviceLink } from '../hub/link.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
 import { registerDocRoutes } from '../docs/routes.ts'
+import { timelineSink } from '../docs/timeline.ts'
+import type { Tokenizer } from '../docs/tokenize.ts'
+import { requireScope } from '../auth/service.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
-const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device') })
+const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE) })
 const MessageBody = z.object({
   text: LongText.min(1), when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
@@ -42,9 +45,9 @@ const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.default
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 
-export interface ServerDeps { hub: Hub; log: Log; cfg: Config }
+export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined }
 
-export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -57,11 +60,12 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
   app.setNotFoundHandler((_req, reply) => { void reply.status(404).send({ error: { code: 'E_NOT_FOUND', message: 'no such route' } }) })
 
   const principalOf = new WeakMap<FastifyRequest, Principal>()
-  /** Authenticate + authorise as a client (client token or admin). */
-  const clientAuth = async (req: FastifyRequest): Promise<Principal> => {
+  /** Authenticate + authorise as a client (client token or admin); `need` = the token scope the endpoint requires (default read). */
+  const clientAuth = async (req: FastifyRequest, need: 'read' | 'write' | 'full' = 'read'): Promise<Principal> => {
     rest.hit(req.ip)
     const p = await hub.auth.authenticate(bearerOf(req), req.ip)
     if (p.kind === 'token' && p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client or admin token is required')
+    if (need !== 'read') requireScope(p, need, 'this operation')
     principalOf.set(req, p)
     return p
   }
@@ -106,7 +110,7 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     return out
   })
   app.post('/api/v1/pairing', async (req) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'full')
     const b = parse(PairingBody, req.body ?? {})
     return hub.auth.createPairingCode(p, b)
   })
@@ -119,7 +123,7 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     return { devices: r.rows.map((d) => ({ id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id), presence: hub.presenceOf(d.id), agents: d.node_hello?.agents ?? [] })) }
   })
   app.post('/api/v1/devices/:id/revoke', async (req) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'full')
     const { id } = parse(IdParam, req.params)
     if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     return { revoked: await hub.auth.revokeDevice(p, id) }
@@ -152,7 +156,7 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     return hub.store.history(parse(IdParam, req.params).id, q.beforeOrderSeq, q.limit)
   })
   app.post('/api/v1/sessions/:id/messages', async (req, reply) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'write')
     const b = parse(MessageBody, req.body)
     const { id } = parse(IdParam, req.params)
     const r = await hub.deliver(id, { ...b, origin: b.origin ?? { kind: 'user' } })
@@ -161,7 +165,7 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     return r
   })
   app.post('/api/v1/sessions', async (req, reply) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'write')
     const b = parse(OpenBody, req.body)
     const r = await hub.openSession({ ...b, startedBy: 'you' })
     await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: b.deviceId, writes: b.writes })
@@ -169,14 +173,14 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     return r
   })
   app.post('/api/v1/sessions/:id/stop', async (req) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
     const b = parse(StopBody, req.body ?? {})
     await hub.auth.audit(p, 'session.stop', 'session', id, {})
     return hub.stopSession(id, b.dropQueue, b.reason)
   })
   app.post('/api/v1/sessions/:id/archive', async (req) => {
-    const p = await clientAuth(req)
+    const p = await clientAuth(req, 'write')
     const { id } = parse(IdParam, req.params)
     await hub.auth.audit(p, 'session.archive', 'session', id, {})
     return hub.archiveSession(id)
@@ -246,8 +250,9 @@ export async function buildServer({ hub, log, cfg }: ServerDeps): Promise<Fastif
     scope.get('/api/v1/link', { websocket: true }, (socket, req) => { new DeviceLink(socket, hub, req.ip).start() })
   })
 
-  // document write pipeline (docs/): doc_written goes out through the session fanout as an extra SSE event type (not a timeline event: no seq, docs are durable in their own tables)
-  await registerDocRoutes(app, { hub, log, cfg, emit: (e) => hub.fanout.publish(e.session, e as unknown as StreamMsg) })
+  // document write pipeline (docs/): doc_written is appended to the writer session's timeline (durable seq, same path as every other event), so SSE
+  // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
+  await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

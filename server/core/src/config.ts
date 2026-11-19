@@ -24,6 +24,8 @@ export const ConfigSchema = z.object({
   AA_COALESCE_MS: int(33, 0, 1_000),
   AA_STREAM_MAX_BACKLOG: int(1_048_576, 1_024, 268_435_456),
   AA_REST_RATE_PER_MIN: int(600, 10, 100_000),
+  /** document writes (commit / revert / approvals / mark-read) per principal per minute */
+  AA_DOC_WRITES_PER_MIN: int(120, 1, 100_000),
   AA_MAINT_INTERVAL_MS: int(3_600_000, 1_000, 86_400_000),
   AA_TICKET_SWEEP_MS: int(60_000, 1_000, 3_600_000),
   AA_RAW_RETENTION_DAYS: int(30, 1, 3_650),

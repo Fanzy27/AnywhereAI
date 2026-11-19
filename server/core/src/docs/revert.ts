@@ -13,6 +13,7 @@ interface CsDoc { path: string; prev_body: string | null; next_body: string | nu
  */
 export async function revert(changesetId: string, session: string, deps: DocDeps & { db: Db }): Promise<RevertResult> {
   const now = (deps.now ?? Date.now)()
+  let written: { path: string; revision: number; change: 'revert' }[] = []
   const out = await deps.db.tx(async (c): Promise<RevertResult> => {
     const cs = (await c.query<CsRow>('SELECT id, reverted_at FROM changesets WHERE id = $1 FOR UPDATE', [changesetId])).rows[0]
     if (!cs) return { ok: false, code: 'E_NOT_FOUND', message: 'changeset not found' }
@@ -29,7 +30,7 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
 
     const newCs = newId('cs')
     await c.query('INSERT INTO changesets (id, session, description, reverts_id, created_at) VALUES ($1,$2,$3,$4,$5)', [newCs, session, `revert ${changesetId}`, changesetId, now])
-    const revisions: { path: string; revision: number }[] = []
+    const revisions: { path: string; revision: number; change: 'revert' }[] = []
     for (const d of docs) {
       const before = cur.get(d.path)
       const prev = before?.revision ?? lastRev.get(d.path) ?? 0
@@ -49,11 +50,12 @@ export async function revert(changesetId: string, session: string, deps: DocDeps
           [d.path, session, l, rev, d.prev_body, hash, prev === 0 ? null : prev, newCs, now])
       }
       await c.query('INSERT INTO changeset_docs (changeset_id, path, prev_body, next_body) VALUES ($1,$2,$3,$4)', [newCs, d.path, d.next_body, d.prev_body])
-      revisions.push({ path: d.path, revision: rev })
+      revisions.push({ path: d.path, revision: rev, change: 'revert' })
     }
     await c.query('UPDATE changesets SET reverted_at = $2 WHERE id = $1', [changesetId, now])
-    return { ok: true, changeset_id: newCs, revisions }
+    written = revisions
+    return { ok: true, changeset_id: newCs, revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })) }
   })
-  if (out.ok) emitAll(deps, session, out.changeset_id, out.revisions)
+  if (out.ok) await emitAll(deps, session, session, out.changeset_id, written)
   return out
 }

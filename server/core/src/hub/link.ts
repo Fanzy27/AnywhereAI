@@ -15,6 +15,8 @@ import {
   type Frame, type RequestFrame, type ResponseFrame, type NotificationFrame, type MethodName, type ParamsOf, type ResultOf, type SessionEventDraft, type JsonValue, type ErrorObject,
 } from '@anywhereai/protocol'
 import type { Hub } from './hub.ts'
+import { requireScope } from '../auth/service.ts'
+import type { TokenScope } from '@anywhereai/protocol'
 import type { Log } from '../util/logger.ts'
 import { leases } from '../store/leases.ts'
 
@@ -27,6 +29,9 @@ export const CLOSE = { revoked: 4401, replaced: 4409, slow: 1013, shutdown: 1001
 export class DeviceLink {
   readonly connectionId: string = 'conn_' + randomBytes(8).toString('hex')
   deviceId: string | undefined
+  /** set by hello from the verified token */
+  tokenId = ''
+  scope: TokenScope = 'read'
   readonly connectedAt: number = Date.now()
   lastRxAt: number = Date.now()
   nodeRevision = 0
@@ -148,7 +153,9 @@ export class DeviceLink {
       case 'core.ping': { const p = params as ParamsOf<'core.ping'>; return { ...(p.t !== undefined ? { t: p.t } : {}), serverTime: Date.now() } }
       case 'core.pairing.create': {
         const p = params as ParamsOf<'core.pairing.create'>
-        return hub.auth.createPairingCode({ kind: 'token', role: 'device', deviceId: this.dev(), tokenId: '' }, { label: p.label, ttlSeconds: p.ttlSeconds, role: 'device' })
+        const by = { kind: 'token' as const, role: 'device' as const, deviceId: this.dev(), tokenId: this.tokenId, scope: this.scope }
+        requireScope(by, 'full', 'core.pairing.create')
+        return hub.auth.createPairingCode(by, { label: p.label, ttlSeconds: p.ttlSeconds, role: 'device', scope: p.scope })
       }
       case 'core.node.update': {
         const p = params as ParamsOf<'core.node.update'>
@@ -192,7 +199,7 @@ export class DeviceLink {
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
     this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node)
-    this.deviceId = who.deviceId
+    this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) clearTimeout(this.helloTimer)
     this.hub.attach(this, who.deviceId)
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)

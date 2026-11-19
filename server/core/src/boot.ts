@@ -10,6 +10,7 @@ import { Fanout } from './hub/fanout.ts'
 import { Hub } from './hub/hub.ts'
 import { buildServer } from './http/server.ts'
 import { Maintenance } from './maint/timers.ts'
+import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
 
 export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; stop(): Promise<void> }
 
@@ -20,7 +21,8 @@ export function printSetupToken(log: Log, raw: string): void {
   else process.stderr.write(line + '\n')   // a quiet log level must not hide the only way to finish setup
 }
 
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean } = {}): Promise<Core> {
+/** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -35,7 +37,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   await maint.runAll()
   maint.start()
-  const app = await buildServer({ hub, log, cfg })
+  const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadJiebaTokenizer(log))
+  const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow })
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {

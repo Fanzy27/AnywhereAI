@@ -39,5 +39,8 @@
     "embedded-postgres": "16.15.0-beta.19",
     "typescript": "5.9.3",
     "ws": "8.23.0"
+  },
+  "optionalDependencies": {
+    "nodejieba": "3.5.8"
   }
 }

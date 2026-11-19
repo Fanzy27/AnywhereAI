@@ -47,7 +47,7 @@ export class RateLimiter {
   private readonly max: number
   private readonly windowMs: number
   private readonly now: () => number
-  constructor(max: number, windowMs: number, now: () => number = Date.now) { this.max = max; this.windowMs = windowMs; this.now = now }
+  constructor(max: number, windowMs: number, now: () => number = () => Date.now()) { this.max = max; this.windowMs = windowMs; this.now = now }
   hit(key: string): void {
     const t = this.now()
     const arr = (this.hits.get(key) ?? []).filter((x) => x > t - this.windowMs)
