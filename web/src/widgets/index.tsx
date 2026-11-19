@@ -2,6 +2,7 @@
  * Widget components for the home workbench.
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
+import { useBreakpoint } from '../lib/router'
 import { useCallback, useMemo, useRef, useState, useEffect, type KeyboardEvent } from 'react'
 import {
   ArrowRight, ChevronLeft, ChevronRight as ChevronRightIc, Circle, Play,
@@ -216,6 +217,7 @@ export function WidgetInbox({ go }: { go: PageProps['go'] }) {
 export function WidgetAgents({ go }: { go: PageProps['go'] }) {
   const { agents, stopAgent } = useStore()
   const t = useT()
+  const phone = useBreakpoint() === 'phone'
   const active = agents.filter((a) => a.state === 'working' || a.state === 'waiting_user').slice(0, 3)
 
   if (!active.length) return (
@@ -228,11 +230,11 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
     <WidgetShell
       id="agents"
       title={t('home.widget.agents')}
-      action={
+      action={phone ? undefined : (
         <button className="wb-link" onClick={() => go('console')} aria-label={t('home.agents.console')}>
           {t('home.agents.console')} <ChevronRightIc size={14} aria-hidden />
         </button>
-      }
+      )}
     >
       <ul className="wb-agent-list">
         {active.map((agent) => (
@@ -591,6 +593,7 @@ export function WidgetPinned({ go }: { go: PageProps['go'] }) {
 export function WidgetRunning({ go }: { go: PageProps['go'] }) {
   const { tasks } = useStore()
   const t = useT()
+  const phone = useBreakpoint() === 'phone'
 
   const running = tasks.filter((tk) => tk.state === 'running' || tk.state === 'waiting_user').slice(0, 4)
 
@@ -604,11 +607,11 @@ export function WidgetRunning({ go }: { go: PageProps['go'] }) {
     <WidgetShell
       id="running"
       title={t('home.widget.running')}
-      action={
+      action={phone ? undefined : (
         <button className="wb-link" onClick={() => go('console')} aria-label={t('home.agents.console')}>
           <ChevronRightIc size={16} aria-hidden />
         </button>
-      }
+      )}
     >
       <ul className="wb-run-list">
         {running.map((tk) => (

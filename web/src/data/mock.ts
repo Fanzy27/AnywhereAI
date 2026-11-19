@@ -158,6 +158,7 @@ export function buildMock(lang: Lang) {
       { id: 'd_sys_guide', title: 'AGENTS.md', path: 'system/AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
       { id: 'd_rules', title: L('Agent 写作规则', 'Agent writing rules'), path: 'system/rules', type: 'system', zone: 'system', updatedAt: ago(9000), by: 'human' },
       { id: 'd_home', title: L('首页工作台', 'Home workbench'), path: 'system/home', type: 'workbench', zone: 'system' },
+      { id: 'd_home_m', title: L('首页工作台（手机）', 'Home workbench (phone)'), path: 'system/home.mobile', type: 'workbench', zone: 'system' },
       { id: 'd_nav', title: L('导航', 'Navigation'), path: 'system/nav', type: 'nav', zone: 'system' } ] },
     { id: 'd_root_guide', title: 'AGENTS.md', path: 'AGENTS.md', type: 'guide', zone: 'system', updatedAt: ago(9000), by: 'human' },
   ]

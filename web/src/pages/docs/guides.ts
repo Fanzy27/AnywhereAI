@@ -234,6 +234,8 @@ const system = (lang: Lang): string => {
   return zh ? doc(
     ...fm(), '# system/AGENTS.md · 首页文档格式', '',
     '> 改 `system/home`（首页）前读完本文。首页只读，布局全部由这篇文档决定；你改文档，首页立刻变。先读根 `AGENTS.md`。', '',
+    '## 手机首页', '',
+    '- 手机用单独的文档 `system/home.mobile`，格式与 `system/home` 完全相同；它不存在时手机用默认手机首页（没有日历卡片，Agent 状态卡里也没有「控制台」入口）。', '- 用户说「手机首页」「手机上」时改 `system/home.mobile`，不要改 `system/home`；两份互不影响。', '- 底部标签栏里的日历、控制台页面不受首页文档影响。', '',
     '## 文档骨架', '',
     '- frontmatter：`type: workbench`（必须）、`created`，可选 `density`（compact | normal | relaxed）、`accent`（default | warm | cool）、`cards`（bordered | plain | divided）、`greeting`（true | false）。',
     '- 第一个 `## ` 之前是说明文字，原样保留。',

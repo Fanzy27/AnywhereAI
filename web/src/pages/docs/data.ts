@@ -6,7 +6,7 @@
 //   - ```query fences:  tasks project=… due=today|week|overdue done=false|true|any by=agent
 import type { Lang } from '../../data/types'
 import { seedMarkdown } from '../../data/seedMd'
-import { defaultWorkbenchText } from '../../lib/workbenchDoc'
+import { defaultWorkbenchText, defaultMobileWorkbenchText } from '../../lib/workbenchDoc'
 import { defaultNavText } from '../../lib/navDoc'
 import { GUIDES } from './guides'
 
@@ -15,6 +15,7 @@ const Q = '```'
 
 const zh: Record<string, string> = {
   'system/home': defaultWorkbenchText('zh'),
+  'system/home.mobile': defaultMobileWorkbenchText('zh'),
   'system/nav': defaultNavText('zh'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',
@@ -140,6 +141,7 @@ const zh: Record<string, string> = {
 
 const en: Record<string, string> = {
   'system/home': defaultWorkbenchText('en'),
+  'system/home.mobile': defaultMobileWorkbenchText('en'),
   'system/nav': defaultNavText('en'),
   'projects/paper-a': doc(
     '---', 'type: project', 'created: 2026-10-02', 'status: active', '---',

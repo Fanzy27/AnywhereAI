@@ -19,7 +19,7 @@ import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { NOW } from '../../data/mock'
 import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
-import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
+import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
 import { Pill, Skeleton, cx } from '../../ui'
 import { HomeCardView, useHomeCtx } from './Cards'
 
@@ -53,7 +53,8 @@ export default function Page({ go }: PageProps) {
 
   // layout = the document system/home, parsed on every change (the page never writes it)
   const { documentBodies, putDocumentBody } = s
-  const source = documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)
+  const phoneHome = bp === 'phone'
+  const source = phoneHome ? (documentBodies[WORKBENCH_MOBILE_PATH] ?? defaultMobileWorkbenchText(lang)) : (documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang))
   const parsed = useMemo(() => parseWorkbench(source), [source])
   const layout = parsed.layout
   const docError = parsed.errors[0]
@@ -117,7 +118,7 @@ export default function Page({ go }: PageProps) {
       {docError && (
         <div className="wb-banner" role="status">
           <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
-          <button className="wb-banner-btn" onClick={() => go('docs', WORKBENCH_PATH)}>{t('home.doc.source')}</button>
+          <button className="wb-banner-btn" onClick={() => go('docs', phoneHome ? WORKBENCH_MOBILE_PATH : WORKBENCH_PATH)}>{t('home.doc.source')}</button>
         </div>
       )}
 

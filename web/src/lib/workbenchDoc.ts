@@ -35,6 +35,9 @@ import {
 } from './workbench'
 
 export const WORKBENCH_PATH = 'system/home'
+/** Phone-specific home: the phone uses this doc when it exists (the Agent writes it), else `system/home` minus the cards phones leave out. */
+export const WORKBENCH_MOBILE_PATH = 'system/home.mobile'
+export const PHONE_HIDDEN_WIDGETS: WidgetId[] = ['calendar']
 
 export type WbIssueCode =
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_WB_TYPE' | 'E_WB_FM_VALUE' | 'E_WB_SECTION_UNKNOWN'
@@ -341,6 +344,12 @@ const titled = (cards: HomeCard[], lang: Lang): HomeCard[] =>
 
 export const defaultWorkbenchText = (lang: Lang) =>
   serializeWorkbench({ ...DEFAULT_LAYOUT, main: titled(DEFAULT_LAYOUT.main, lang), side: titled(DEFAULT_LAYOUT.side, lang) }, undefined, lang)
+
+/** The default phone home: no calendar card (the tab bar still has the calendar page) and no console shortcut. */
+export const defaultMobileWorkbenchText = (lang: Lang) => {
+  const keep = (cs: HomeCard[]) => cs.filter((c) => { const b = soleWidget(c); return !(b && PHONE_HIDDEN_WIDGETS.includes(b.id as WidgetId)) })
+  return serializeWorkbench({ ...DEFAULT_LAYOUT, main: titled(keep(DEFAULT_LAYOUT.main), lang), side: titled(keep(DEFAULT_LAYOUT.side), lang) }, undefined, lang)
+}
 
 /** Same widgets / cards / settings (ignores source line numbers). */
 export const sameLayout = (a: WorkbenchLayout, b: WorkbenchLayout) =>
