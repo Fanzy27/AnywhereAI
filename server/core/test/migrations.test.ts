@@ -1,0 +1,45 @@
+import { test, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdir } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { startEmbedded, createDatabase } from '../src/db/embedded.ts'
+import { Db, runMigrations, MIGRATIONS_DIR } from '../src/db/pool.ts'
+import { createRootLogger } from '../src/util/logger.ts'
+
+const log = createRootLogger({ level: 'silent' })
+let own: Awaited<ReturnType<typeof startEmbedded>> | undefined
+after(async () => { await own?.stop() })
+
+test('migrations apply from scratch, are idempotent, and create the expected schema', async () => {
+  let url = process.env['AA_TEST_PG_URL']
+  if (!url) { own = await startEmbedded(); url = own.url }
+  const db = new Db(await createDatabase(url, 'm' + randomBytes(4).toString('hex')), log)
+  try {
+    const files = (await readdir(MIGRATIONS_DIR)).filter((f) => f.endsWith('.sql'))
+    const first = await runMigrations(db)
+    assert.deepEqual(first.applied, files.sort())
+    const second = await runMigrations(db)
+    assert.deepEqual(second.applied, [])
+    const t = (await db.query<{ table_name: string }>(`SELECT table_name FROM information_schema.tables WHERE table_schema='public'`)).rows.map((r) => r.table_name)
+    for (const need of ['devices', 'device_tokens', 'pairing_codes', 'sessions', 'session_events', 'event_raw', 'session_digest_head', 'session_digest_entry', 'leases', 'audit_log', 'deliveries', 'idempotency_keys'])
+      assert.ok(t.includes(need), 'missing table ' + need)
+    // token tables hold hashes only: no column that could store a raw secret
+    const cols = (await db.query<{ column_name: string }>(`SELECT column_name FROM information_schema.columns WHERE table_name IN ('device_tokens','pairing_codes')`)).rows.map((r) => r.column_name)
+    assert.ok(!cols.includes('token') && !cols.includes('code') && cols.includes('hash'))
+    // unique constraints exist
+    const u = (await db.query<{ indexdef: string }>(`SELECT indexdef FROM pg_indexes WHERE tablename='session_events'`)).rows.map((r) => r.indexdef).join('\n')
+    assert.match(u, /UNIQUE.*\(session_id, seq\)/)
+    assert.match(u, /UNIQUE.*\(session_id, source_stream, source_seq, source_index\)/)
+  } finally { await db.close() }
+})
+
+test('a migration edited after being applied is rejected (checksum drift)', async () => {
+  let url = process.env['AA_TEST_PG_URL']
+  if (!url) { own ??= await startEmbedded(); url = own.url }
+  const db = new Db(await createDatabase(url, 'm' + randomBytes(4).toString('hex')), log)
+  try {
+    await runMigrations(db)
+    await db.query(`UPDATE schema_migrations SET checksum='deadbeef' WHERE name='0001_devices.sql'`)
+    await assert.rejects(runMigrations(db), /modified after being applied/)
+  } finally { await db.close() }
+})

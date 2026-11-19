@@ -1,0 +1,277 @@
+/**
+ * Device WebSocket link: ONE socket per device, bidirectional RPC over the protocol frame envelope. Own work.
+ *  - device -> hub: `core.*` requests (hello, pair, append, after, session upsert/sync, node.update, pairing.create, ping, digest.push) + notifications.
+ *  - hub -> device: `node.*` requests via `call()`; timeouts and disconnects map to E_TIMEOUT / E_DEVICE_OFFLINE for read-only methods and to
+ *    E_OUTCOME_UNKNOWN for side-effecting ones (never auto-retried: protocol METHODS[m].sideEffects).
+ *  - requests start in arrival order (all validation up to the store call is synchronous after hello), so per-session append order == frame order.
+ *  - hard limits: ws `maxPayload` = 2 x maxFrameBytes (close 1009), decodeFrame answers E_PAYLOAD_TOO_LARGE between the two; outbound buffer cap closes
+ *    the socket (1013) so a stuck peer cannot grow memory; unauthenticated sockets get a hello deadline and a frame budget.
+ */
+import type WebSocket from 'ws'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  decodeFrame, encodeFrame, parseRequest, parseNotification, describeFrame, parseCursor, parseResult, ProtocolError, LIMITS, METHODS,
+  SUPPORTED_PROTOCOL_VERSIONS, FEATURES, negotiateVersion, negotiateFeatures,
+  type Frame, type RequestFrame, type ResponseFrame, type NotificationFrame, type MethodName, type ParamsOf, type ResultOf, type SessionEventDraft, type JsonValue, type ErrorObject,
+} from '@anywhereai/protocol'
+import type { Hub } from './hub.ts'
+import type { Log } from '../util/logger.ts'
+import { leases } from '../store/leases.ts'
+
+interface Pending { method: string; sideEffects: boolean; resolve(v: unknown): void; reject(e: unknown): void; timer: ReturnType<typeof setTimeout> }
+const hashParams = (p: unknown): string => createHash('sha256').update(JSON.stringify(p ?? null)).digest('hex')
+const SECRET_METHODS = new Set(['core.pairing.create'])
+const PRE_AUTH_FRAMES = 8
+export const CLOSE = { revoked: 4401, replaced: 4409, slow: 1013, shutdown: 1001, helloTimeout: 4408, heartbeat: 4410 } as const
+
+export class DeviceLink {
+  readonly connectionId: string = 'conn_' + randomBytes(8).toString('hex')
+  deviceId: string | undefined
+  readonly connectedAt: number = Date.now()
+  lastRxAt: number = Date.now()
+  nodeRevision = 0
+  private readonly pending = new Map<string, Pending>()
+  private seq = 1
+  private closed = false
+  private frames = 0
+  private heartbeat: ReturnType<typeof setInterval> | undefined
+  private helloTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly log: Log
+  private readonly ws: WebSocket
+  private readonly hub: Hub
+  private readonly ip: string
+
+  constructor(ws: WebSocket, hub: Hub, ip: string) {
+    this.ws = ws; this.hub = hub; this.ip = ip
+    this.log = hub.log.child({ connId: this.connectionId })
+  }
+
+  start(): void {
+    this.ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => this.onMessage(data, isBinary))
+    this.ws.on('pong', () => { this.lastRxAt = Date.now() })
+    this.ws.on('close', () => this.onClose())
+    this.ws.on('error', (e: Error) => { this.log.warn({ err: e.message }, 'ws error') })
+    this.helloTimer = setTimeout(() => { if (!this.deviceId) this.close(CLOSE.helloTimeout, 'hello timeout') }, this.hub.cfg.AA_HELLO_TIMEOUT_MS)
+    this.helloTimer.unref()
+  }
+
+  get isOpen(): boolean { return !this.closed }
+
+  close(code: number, reason: string): void {
+    if (this.closed) return
+    this.log.info({ code, reason }, 'closing link')
+    try { this.ws.close(code, reason.slice(0, 120)) } catch { /* already closing */ }
+    // make sure pending calls settle even if the peer never completes the close handshake
+    setTimeout(() => { try { this.ws.terminate() } catch { /* gone */ } this.onClose() }, 1_000).unref()
+  }
+
+  private onClose(): void {
+    if (this.closed) return
+    this.closed = true
+    if (this.heartbeat) clearInterval(this.heartbeat)
+    if (this.helloTimer) clearTimeout(this.helloTimer)
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer)
+      p.reject(p.sideEffects
+        ? new ProtocolError('E_OUTCOME_UNKNOWN', 'connection lost while the call was in flight; verify its effect before retrying', { method: p.method, cause: 'disconnect' })
+        : new ProtocolError('E_DEVICE_OFFLINE', 'connection lost', { method: p.method }))
+    }
+    this.pending.clear()
+    this.hub.detach(this)
+  }
+
+  // ── inbound ──────────────────────────────────────────────────────────────────────────────────────────────
+  private onMessage(data: WebSocket.RawData, isBinary: boolean): void {
+    this.lastRxAt = Date.now()
+    if (!this.deviceId && ++this.frames > PRE_AUTH_FRAMES) { this.close(1008, 'too many frames before hello'); return }
+    if (isBinary) { this.sendError('?', { code: 'E_VALIDATION', message: 'binary frames are not supported' }); return }
+    const text = Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.concat(data as Buffer[]).toString('utf8')
+    const dec = decodeFrame(text, this.hub.cfg.AA_MAX_FRAME_BYTES)
+    if (!dec.ok) {
+      const id = /"id"\s*:\s*"([^"\\]{1,200})"/.exec(text.slice(0, 512))?.[1] ?? '?'
+      this.sendError(id, dec.error)
+      return
+    }
+    const f = dec.value
+    this.log.trace({ frame: describeFrame(f) }, 'rx')
+    if (f.type === 'response') this.onResponse(f)
+    else if (f.type === 'notification') this.onNotification(f)
+    else void this.onRequest(f)
+  }
+
+  private onResponse(f: ResponseFrame): void {
+    const p = this.pending.get(f.id)
+    if (!p) { this.log.debug({ id: f.id }, 'late/unsolicited response ignored'); return }
+    clearTimeout(p.timer); this.pending.delete(f.id)
+    if (f.ok) p.resolve(f.result)
+    else p.reject(new ProtocolError(f.error.code as ProtocolError['code'], f.error.message, f.error.details))
+  }
+
+  private onNotification(f: NotificationFrame): void {
+    if (!this.deviceId) return
+    const n = parseNotification(f, 'device_to_hub')
+    if (n === null || !n.ok) return
+    const did = this.deviceId
+    if (n.value.method === 'core.queue.update') {
+      this.hub.store.setQueue(did, n.value.params as Parameters<typeof this.hub.store.setQueue>[1]).catch((e: Error) => this.log.warn({ err: e.message }, 'queue.update rejected'))
+    } else if (n.value.method === 'core.presence.update') {
+      this.hub.setPresence(did, (n.value.params as { presence: unknown }).presence)
+    }
+  }
+
+  private async onRequest(f: RequestFrame): Promise<void> {
+    try {
+      if (!this.deviceId && f.method !== 'core.pair' && f.method !== 'core.hello') throw new ProtocolError('E_UNAUTHENTICATED', 'send core.hello first')
+      const parsed = parseRequest(f, 'device_to_hub')
+      if (!parsed.ok) { this.sendError(f.id, parsed.error); return }
+      const did = this.deviceId
+      if (f.idempotencyKey !== undefined && did !== undefined) {
+        const replay = await this.replay(did, f.idempotencyKey, f.method, f.params)
+        if (replay.hit) { this.sendOk(f.id, replay.response); return }
+      }
+      const result = await this.dispatch(parsed.value.method, parsed.value.params)
+      if (f.idempotencyKey !== undefined && did !== undefined) await this.remember(did, f.idempotencyKey, f.method, f.params, result)
+      this.sendOk(f.id, result)
+    } catch (e) {
+      const pe = e instanceof ProtocolError ? e : new ProtocolError('E_INTERNAL', 'internal error')
+      if (!(e instanceof ProtocolError)) this.log.error({ err: (e as Error).stack, method: f.method }, 'unhandled request error')
+      else this.log.debug({ method: f.method, code: pe.code }, 'request failed')
+      this.sendError(f.id, pe.toObject())
+    }
+  }
+
+  private async dispatch(method: MethodName, params: unknown): Promise<unknown> {
+    const hub = this.hub
+    switch (method) {
+      case 'core.pair': return hub.auth.pair(params as ParamsOf<'core.pair'>, this.ip)
+      case 'core.hello': return this.hello(params as ParamsOf<'core.hello'>)
+      case 'core.ping': { const p = params as ParamsOf<'core.ping'>; return { ...(p.t !== undefined ? { t: p.t } : {}), serverTime: Date.now() } }
+      case 'core.pairing.create': {
+        const p = params as ParamsOf<'core.pairing.create'>
+        return hub.auth.createPairingCode({ kind: 'token', role: 'device', deviceId: this.dev(), tokenId: '' }, { label: p.label, ttlSeconds: p.ttlSeconds, role: 'device' })
+      }
+      case 'core.node.update': {
+        const p = params as ParamsOf<'core.node.update'>
+        return { revision: await hub.saveNodeHello(this.dev(), p.node) }
+      }
+      case 'core.events.append': {
+        const p = params as ParamsOf<'core.events.append'>
+        return hub.store.append(this.dev(), p.sessionId, p.events as SessionEventDraft[])
+      }
+      case 'core.events.after': {
+        const p = params as ParamsOf<'core.events.after'>
+        await hub.store.requireOwned(this.dev(), p.sessionId)
+        return hub.store.eventsAfter(p.sessionId, parseCursor(p.after), p.limit)
+      }
+      case 'core.session.upsert': {
+        const p = params as ParamsOf<'core.session.upsert'>
+        return { session: await hub.store.upsertSession(this.dev(), p.session, leases) }
+      }
+      case 'core.sessions.sync': {
+        const p = params as ParamsOf<'core.sessions.sync'>
+        let count = 0
+        for (const s of p.sessions) {
+          try { await hub.store.upsertSession(this.dev(), s, leases); count++ }
+          catch (e) {
+            if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') { await hub.store.upsertSession(this.dev(), { ...s, writes: false }, leases); count++ } else throw e
+          }
+        }
+        return { count }
+      }
+      case 'core.digest.push': return { accepted: 0 } // P1: tables reserved, no logic yet
+      default: throw new ProtocolError('E_UNSUPPORTED_METHOD', 'method not handled by the hub', { method })
+    }
+  }
+
+  private dev(): string { if (!this.deviceId) throw new ProtocolError('E_UNAUTHENTICATED', 'not authenticated'); return this.deviceId }
+
+  private async hello(p: ParamsOf<'core.hello'>): Promise<ResultOf<'core.hello'>> {
+    if (this.deviceId) throw new ProtocolError('E_CONFLICT', 'already authenticated on this connection')
+    const who = await this.hub.auth.authenticate(p.deviceToken, this.ip)
+    if (who.kind !== 'token' || who.role !== 'device') throw new ProtocolError('E_FORBIDDEN', 'a device token is required on the device link')
+    const selected = negotiateVersion(p.protocolVersions)
+    if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
+    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node)
+    this.deviceId = who.deviceId
+    if (this.helloTimer) clearTimeout(this.helloTimer)
+    this.hub.attach(this, who.deviceId)
+    this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
+    this.heartbeat.unref()
+    const cursors = await this.hub.store.cursorsFor(who.deviceId)
+    this.log.info({ deviceId: who.deviceId, node: p.client.name, sessions: cursors.length }, 'device hello')
+    return {
+      selectedVersion: selected, serverVersion: this.hub.serverVersion, features: negotiateFeatures(Object.values(FEATURES), p.features), deviceId: who.deviceId,
+      connectionId: this.connectionId, serverTime: Date.now(), heartbeatMs: this.hub.cfg.AA_HEARTBEAT_MS,
+      limits: { maxFrameBytes: this.hub.cfg.AA_MAX_FRAME_BYTES, maxBatchEvents: LIMITS.maxBatchEvents }, cursors,
+    }
+  }
+
+  private beat(): void {
+    if (Date.now() - this.lastRxAt > this.hub.cfg.AA_HEARTBEAT_MS * 3) { this.close(CLOSE.heartbeat, 'heartbeat timeout'); return }
+    try { this.ws.ping() } catch { /* closing */ }
+  }
+
+  // ── idempotency ──────────────────────────────────────────────────────────────────────────────────────────
+  private async replay(deviceId: string, key: string, method: string, params: unknown): Promise<{ hit: false } | { hit: true; response: unknown }> {
+    const r = await this.hub.db.query<{ method: string; params_hash: string; response: unknown }>(`SELECT method, params_hash, response FROM idempotency_keys WHERE device_id=$1 AND key=$2`, [deviceId, key])
+    const row = r.rows[0]
+    if (!row) return { hit: false }
+    if (row.method !== method || row.params_hash !== hashParams(params)) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
+    if (row.response === null) throw new ProtocolError('E_CONFLICT', 'already executed; this method does not retain its response')
+    return { hit: true, response: row.response }
+  }
+  private async remember(deviceId: string, key: string, method: string, params: unknown, result: unknown): Promise<void> {
+    const body = SECRET_METHODS.has(method) ? null : JSON.stringify(result ?? {})
+    await this.hub.db.query(`INSERT INTO idempotency_keys(device_id, key, method, params_hash, response, created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [deviceId, key, method, hashParams(params), body, Date.now()])
+  }
+
+  // ── outbound ─────────────────────────────────────────────────────────────────────────────────────────────
+  /** Hub -> device RPC. Params are validated (and defaulted) against the method catalogue before they leave the hub. */
+  call<M extends MethodName>(method: M, params: ParamsOf<M>, timeoutMs: number = this.hub.cfg.AA_RPC_TIMEOUT_MS): Promise<ResultOf<M>> {
+    const spec = METHODS[method]
+    if (spec.direction !== 'hub_to_device') return Promise.reject(new ProtocolError('E_UNSUPPORTED_METHOD', 'not a node method'))
+    const v = spec.params.safeParse(params)
+    if (!v.success) return Promise.reject(new ProtocolError('E_VALIDATION', 'invalid params for ' + method))
+    if (this.closed) return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected'))
+    const id = `h${String(this.seq++)}`
+    return new Promise<ResultOf<M>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(spec.sideEffects
+          ? new ProtocolError('E_OUTCOME_UNKNOWN', 'device did not answer in time; the call may or may not have taken effect', { method, cause: 'timeout', timeoutMs })
+          : new ProtocolError('E_TIMEOUT', 'device did not answer in time', { method, timeoutMs }))
+      }, timeoutMs)
+      timer.unref()
+      this.pending.set(id, {
+        method, sideEffects: spec.sideEffects, timer, reject,
+        resolve: (raw) => {
+          const r = parseResult(method, raw)
+          if (r.ok) resolve(r.value as ResultOf<M>)
+          else reject(new ProtocolError('E_INTERNAL', 'device returned a malformed result', { method }))
+        },
+      })
+      if (!this.send({ type: 'request', id, method, params: v.data as JsonValue })) {
+        clearTimeout(timer); this.pending.delete(id)
+        reject(spec.sideEffects ? new ProtocolError('E_DEVICE_OFFLINE', 'send failed before the request left the hub (not executed)') : new ProtocolError('E_DEVICE_OFFLINE', 'send failed'))
+      }
+    })
+  }
+
+  notify(method: 'node.auth.revoked' | 'node.hub.closing', params: JsonValue): void { this.send({ type: 'notification', method, params }) }
+
+  /** false = nothing was written (closed, over buffer cap, or encode failure). */
+  private send(frame: Frame): boolean {
+    if (this.closed || this.ws.readyState !== 1) return false
+    if (this.ws.bufferedAmount > this.hub.cfg.AA_SOCKET_MAX_BUFFER) {
+      this.hub.metrics.slowDeviceSockets++
+      this.close(CLOSE.slow, 'slow consumer')
+      return false
+    }
+    let text: string
+    try { text = encodeFrame(frame, this.hub.cfg.AA_MAX_FRAME_BYTES) } catch (e) { this.log.error({ err: (e as Error).message }, 'encode failed'); return false }
+    this.ws.send(text, (err) => { if (err) this.log.debug({ err: err.message }, 'send error') })
+    return true
+  }
+  private sendOk(id: string, result: unknown): void { this.send({ type: 'response', id, ok: true, result: (result ?? {}) as JsonValue }) }
+  private sendError(id: string, error: ErrorObject): void { this.send({ type: 'response', id, ok: false, error }) }
+}

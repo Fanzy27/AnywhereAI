@@ -1,0 +1,164 @@
+/**
+ * Live fan-out of committed events to client streams (SSE / WS). Own work.
+ *  - Publication happens only after the DB commit (the store emits post-commit), so a client never sees an event that is not durable.
+ *  - Per-subscriber Channel: leading-edge 33 ms coalescing of *adjacent* same-item deltas (text_delta / tool_call_input_delta / tool_call_progress);
+ *    a merged event carries the newest seq and `coalescedFromSeq`. Everything else is passed through in order.
+ *  - Barriers (meta / queue / reset / lifecycle) flush pending events first, then are written immediately: order is preserved.
+ *  - Backpressure: if the sink's backlog exceeds `maxBacklog` the channel is closed with `slow_consumer`; the client reconnects with its last cursor and
+ *    `eventsAfter` replays every event exactly once (never a global lossy broadcast like opencode's SSE).
+ *  - Attach in `buffering` mode: live events are held while the caller replays the DB catch-up, then `goLive(afterSeq)` drops duplicates (<= afterSeq).
+ */
+import type { SessionEvent, SessionMeta, SessionQueueState } from '@anywhereai/protocol'
+
+export type StreamMsg =
+  | { type: 'event'; event: SessionEvent }
+  | { type: 'meta'; session: SessionMeta }
+  | { type: 'queue'; queue: SessionQueueState }
+  | { type: 'reset'; resetSeq: number }
+  | { type: 'subscribed'; sessionId: string; asOfSeq: number }
+  | { type: 'snapshot_required'; reason: string; asOfSeq: number }
+  | { type: 'closing'; reason: string }
+
+export interface Sink {
+  /** Non-blocking hand-off to the transport. */
+  write(msg: StreamMsg): void
+  /** Bytes/messages the transport has not flushed yet. */
+  backlog(): number
+  close(reason: string): void
+}
+
+export interface FanoutOpts { coalesceMs: number; maxBacklog: number; maxBuffered: number }
+
+type Delta = SessionEvent & Record<string, unknown>
+function mergeKey(e: SessionEvent): string | null {
+  const x = e as Delta
+  switch (e.kind) {
+    case 'text_delta': return `t|${JSON.stringify(e.agentPath)}|${String(x['messageId'] ?? '')}|${String(x['phase'] ?? '')}`
+    case 'tool_call_input_delta': return `d|${JSON.stringify(e.agentPath)}|${String(x['callId'])}`
+    case 'tool_call_progress': return x['outputDelta'] !== undefined && x['output'] === undefined ? `p|${JSON.stringify(e.agentPath)}|${String(x['callId'])}` : null
+    default: return null
+  }
+}
+const mergeField = (e: SessionEvent): 'text' | 'delta' | 'outputDelta' => (e.kind === 'text_delta' ? 'text' : e.kind === 'tool_call_input_delta' ? 'delta' : 'outputDelta')
+
+export class Channel {
+  private state: 'buffering' | 'live' | 'closed' = 'live'
+  private held: StreamMsg[] = []
+  private pending: StreamMsg[] = []
+  private timer: ReturnType<typeof setTimeout> | undefined
+  readonly sessionId: string
+  private readonly sink: Sink
+  private readonly o: FanoutOpts
+  private readonly onClose: (c: Channel) => void
+  constructor(sessionId: string, sink: Sink, o: FanoutOpts, buffering: boolean, onClose: (c: Channel) => void) {
+    this.sessionId = sessionId; this.sink = sink; this.o = o; this.onClose = onClose
+    if (buffering) this.state = 'buffering'
+  }
+  get closed(): boolean { return this.state === 'closed' }
+
+  push(msg: StreamMsg): void {
+    if (this.state === 'closed') return
+    if (this.state === 'buffering') {
+      if (this.held.length >= this.o.maxBuffered) return this.fail('slow_consumer')
+      this.held.push(msg)
+      return
+    }
+    this.pushLive(msg)
+  }
+
+  /** Write directly in order with live traffic (used for the catch-up replay and lifecycle messages while buffering). */
+  direct(msg: StreamMsg): void {
+    if (this.state === 'closed') return
+    try { this.sink.write(msg) } catch { this.fail('sink_error') }   // no backlog check: the replaying caller paces itself (awaits drain)
+  }
+
+  /** End buffering: events <= `afterSeq` were already replayed, drop them; metas/queues held meanwhile are passed on. */
+  goLive(afterSeq: number): void {
+    if (this.state !== 'buffering') return
+    this.state = 'live'
+    const held = this.held
+    this.held = []
+    for (const m of held) {
+      if (m.type === 'event' && m.event.seq <= afterSeq) continue
+      this.pushLive(m)
+    }
+  }
+
+  private isBarrier(m: StreamMsg): boolean { return m.type !== 'event' }
+
+  private pushLive(msg: StreamMsg): void {
+    if (this.isBarrier(msg)) { this.flushPending(); this.write(msg); return }
+    if (this.timer === undefined) { this.write(msg); this.arm(); return }
+    const ev = (msg as { event: SessionEvent }).event
+    const last = this.pending[this.pending.length - 1]
+    const k = mergeKey(ev)
+    if (k !== null && last?.type === 'event' && mergeKey(last.event) === k) {
+      const f = mergeField(ev)
+      const prev = last.event as Delta
+      const next: Delta = { ...prev, [f]: String(prev[f] ?? '') + String((ev as Delta)[f] ?? ''), seq: ev.seq, receivedAt: ev.receivedAt }
+      next['coalescedFromSeq'] = (prev['coalescedFromSeq'] as number | undefined) ?? prev.seq
+      this.pending[this.pending.length - 1] = { type: 'event', event: next as SessionEvent }
+    } else this.pending.push(msg)
+    if (this.pending.length > this.o.maxBuffered) this.fail('slow_consumer')
+  }
+
+  private arm(): void {
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      if (this.pending.length > 0) { this.flushPending(); this.arm() }
+    }, this.o.coalesceMs)
+    this.timer.unref?.()
+  }
+
+  private flushPending(): void { const p = this.pending; this.pending = []; for (const m of p) this.write(m) }
+
+  private write(msg: StreamMsg): void {
+    if (this.state === 'closed') return
+    try { this.sink.write(msg) } catch { return this.fail('sink_error') }
+    if (this.sink.backlog() > this.o.maxBacklog) this.fail('slow_consumer')
+  }
+
+  private fail(reason: string): void { this.close(reason) }
+  close(reason: string): void {
+    if (this.state === 'closed') return
+    this.state = 'closed'
+    if (this.timer) clearTimeout(this.timer)
+    this.held = []; this.pending = []
+    this.onClose(this)
+    try { this.sink.close(reason) } catch { /* transport already gone */ }
+  }
+}
+
+export class Fanout {
+  private readonly bySession = new Map<string, Set<Channel>>()
+  readonly stats = { slowConsumers: 0, published: 0 }
+  readonly opts: FanoutOpts
+  constructor(opts: FanoutOpts = { coalesceMs: 33, maxBacklog: 1_000_000, maxBuffered: 5_000 }) { this.opts = opts }
+
+  get subscribers(): number { let n = 0; for (const s of this.bySession.values()) n += s.size; return n }
+
+  attach(sessionId: string, sink: Sink, opts: { buffering?: boolean } = {}): Channel {
+    const wrapped: Sink = {
+      write: (m) => sink.write(m), backlog: () => sink.backlog(),
+      close: (r) => { if (r === 'slow_consumer') this.stats.slowConsumers++; sink.close(r) },
+    }
+    const ch = new Channel(sessionId, wrapped, this.opts, opts.buffering ?? false, (c) => {
+      const set = this.bySession.get(sessionId)
+      set?.delete(c)
+      if (set && set.size === 0) this.bySession.delete(sessionId)
+    })
+    let set = this.bySession.get(sessionId)
+    if (!set) { set = new Set(); this.bySession.set(sessionId, set) }
+    set.add(ch)
+    return ch
+  }
+
+  publish(sessionId: string, msg: StreamMsg): void {
+    const set = this.bySession.get(sessionId)
+    if (!set) return
+    this.stats.published++
+    for (const ch of [...set]) ch.push(msg)
+  }
+
+  closeAll(reason: string): void { for (const set of [...this.bySession.values()]) for (const ch of [...set]) ch.close(reason) }
+}

@@ -1,0 +1,42 @@
+{
+  "name": "@anywhereai/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AnywhereAI hub: devices, pairing/auth, session timeline store (seq/snapshot/catch-up), device WebSocket link, client REST + SSE API.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.9"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "migrations",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "dev": "node src/dev.ts",
+    "test": "node scripts/with-pg.ts -- node --test --test-reporter=spec --test-timeout=180000 --test-concurrency=2 \"test/*.test.ts\"",
+    "bench": "node scripts/with-pg.ts -- node scripts/load.ts",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@anywhereai/protocol": "0.1.0",
+    "@fastify/websocket": "11.3.7",
+    "fastify": "5.12.8",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.18.0",
+    "@types/ws": "8.18.2",
+    "embedded-postgres": "16.15.0-beta.19",
+    "typescript": "5.9.3",
+    "ws": "8.23.0"
+  }
+}
