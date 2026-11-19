@@ -1,0 +1,91 @@
+{
+ "description": "turn-failures",
+ "events": [
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 1002,
+   "kind": "turn_started",
+   "requestId": "r1",
+   "input": "hi"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 1003,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "failed",
+    "failure": "quota",
+    "reason": "monthly quota exhausted",
+    "status": 429,
+    "resetsAt": "2026-12-01T00:00:00Z"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 1004,
+   "kind": "turn_started",
+   "requestId": "r2",
+   "input": "hi again"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 1005,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "failed",
+    "failure": "auth",
+    "reason": "invalid api key",
+    "status": 401,
+    "credential": "rejected"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 1006,
+   "kind": "turn_started",
+   "requestId": "r3",
+   "input": "big"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 7,
+   "receivedAt": 1007,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "failed",
+    "failure": "input_too_large",
+    "reason": "context length exceeded"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 8,
+   "receivedAt": 1008,
+   "kind": "turn_started",
+   "requestId": "r4",
+   "input": "x"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 9,
+   "receivedAt": 1009,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "aborted"
+   }
+  }
+ ]
+}

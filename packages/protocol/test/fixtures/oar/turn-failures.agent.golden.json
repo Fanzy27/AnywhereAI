@@ -1,0 +1,118 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "error",
+  "error": "monthly quota exhausted",
+  "failure": {
+   "class": "quota",
+   "status": 429,
+   "resetsAt": "2026-12-01T00:00:00Z"
+  },
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "turn.start",
+  "turn": 2,
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "turn.end",
+  "turn": 2,
+  "reason": "error",
+  "error": "invalid api key",
+  "failure": {
+   "class": "auth",
+   "status": 401,
+   "credential": "rejected"
+  },
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "turn.start",
+  "turn": 3,
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "turn.end",
+  "turn": 3,
+  "reason": "overflow",
+  "error": "context length exceeded",
+  "failure": {
+   "class": "input_too_large"
+  },
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "turn.start",
+  "turn": 4,
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "turn.end",
+  "turn": 4,
+  "reason": "cancelled",
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1009,
+  "seq": 8
+ }
+]

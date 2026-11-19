@@ -1,0 +1,121 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "thought.delta",
+  "id": "m1",
+  "text": "thinking...",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "thought.delta",
+  "id": "m1",
+  "text": "",
+  "redacted": true,
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "thought.delta",
+  "id": "m1",
+  "text": "",
+  "redacted": true,
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "info",
+  "model": "claude-opus-5.5",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "info",
+  "effort": "high",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "info",
+  "serviceTier": "default",
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "info",
+  "goal": {
+   "objective": "ship",
+   "status": "active"
+  },
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "retry",
+  "attempt": 1,
+  "maxAttempts": 3,
+  "delayMs": 2000,
+  "reason": "overloaded",
+  "at": 1010,
+  "seq": 9
+ },
+ {
+  "t": "compaction",
+  "status": "started",
+  "at": 1011,
+  "seq": 10
+ },
+ {
+  "t": "compaction",
+  "status": "done",
+  "at": 1012,
+  "seq": 11
+ },
+ {
+  "t": "usage",
+  "used": 1200,
+  "window": 200000,
+  "tokens": {
+   "input": 1500,
+   "output": 300
+  },
+  "at": 1013,
+  "seq": 12
+ },
+ {
+  "t": "notice",
+  "tone": "info",
+  "code": "released",
+  "text": "abort_fallback",
+  "at": 1015,
+  "seq": 14
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "error",
+  "error": "killed",
+  "failure": {
+   "class": "runtime_exited"
+  },
+  "at": 1016,
+  "seq": 15
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1016,
+  "seq": 15
+ }
+]

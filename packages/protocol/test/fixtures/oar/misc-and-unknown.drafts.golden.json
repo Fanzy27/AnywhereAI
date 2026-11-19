@@ -1,0 +1,198 @@
+[
+ {
+  "kind": "turn_started",
+  "requestId": "r1",
+  "input": "go",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1002,
+  "source": {
+   "seq": 2
+  }
+ },
+ {
+  "kind": "reasoning",
+  "content": {
+   "kind": "text",
+   "text": "thinking..."
+  },
+  "messageId": "m1",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1003,
+  "source": {
+   "seq": 3
+  }
+ },
+ {
+  "kind": "reasoning",
+  "content": {
+   "kind": "redacted"
+  },
+  "messageId": "m1",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1004,
+  "source": {
+   "seq": 4
+  }
+ },
+ {
+  "kind": "reasoning",
+  "content": {
+   "kind": "empty"
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1005,
+  "source": {
+   "seq": 5
+  }
+ },
+ {
+  "kind": "model",
+  "model": "claude-opus-5.5",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1006,
+  "source": {
+   "seq": 6
+  }
+ },
+ {
+  "kind": "effort",
+  "effort": "high",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1007,
+  "source": {
+   "seq": 7
+  }
+ },
+ {
+  "kind": "service_tier",
+  "serviceTier": "default",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1008,
+  "source": {
+   "seq": 8
+  }
+ },
+ {
+  "kind": "goal_changed",
+  "goal": {
+   "objective": "ship",
+   "status": "active"
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1009,
+  "source": {
+   "seq": 9
+  }
+ },
+ {
+  "kind": "retry",
+  "attempt": 1,
+  "maxAttempts": 3,
+  "delayMs": 2000,
+  "reason": "overloaded",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1010,
+  "source": {
+   "seq": 10
+  }
+ },
+ {
+  "kind": "compaction_started",
+  "trigger": "auto",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1011,
+  "source": {
+   "seq": 11
+  }
+ },
+ {
+  "kind": "compaction_ended",
+  "outcome": "completed",
+  "trigger": "auto",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1012,
+  "source": {
+   "seq": 12
+  }
+ },
+ {
+  "kind": "usage",
+  "usage": {
+   "context": {
+    "tokens": 1200,
+    "contextWindow": 200000,
+    "percent": 0.6
+   },
+   "tokens": {
+    "input": 1500,
+    "output": 300,
+    "cacheRead": 1000
+   },
+   "total": {
+    "input": 2000,
+    "output": 400
+   }
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1013,
+  "source": {
+   "seq": 13
+  }
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1014,
+  "source": {
+   "seq": 14
+  },
+  "kind": "unknown_runtime_event",
+  "originalKind": "future_runtime_event",
+  "raw": {
+   "kind": "future_runtime_event",
+   "foo": {
+    "bar": [
+     1,
+     2,
+     3
+    ]
+   },
+   "note": "from a newer OAR"
+  }
+ },
+ {
+  "kind": "released",
+  "reason": "abort_fallback",
+  "nativeTurnMayContinue": true,
+  "workStartedAfterCleanupMayContinue": true,
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1015,
+  "source": {
+   "seq": 15
+  }
+ },
+ {
+  "kind": "exited",
+  "code": 137,
+  "reason": "killed",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1016,
+  "source": {
+   "seq": 16
+  }
+ }
+]

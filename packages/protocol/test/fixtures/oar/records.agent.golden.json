@@ -1,0 +1,142 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 5002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 5002,
+  "seq": 1
+ },
+ {
+  "t": "thought.delta",
+  "id": "msg_1",
+  "text": "hmm",
+  "at": 5003,
+  "seq": 2
+ },
+ {
+  "t": "text.delta",
+  "id": "msg_1",
+  "text": "Looking.",
+  "at": 5003,
+  "seq": 3
+ },
+ {
+  "t": "text.end",
+  "id": "msg_1",
+  "at": 5003,
+  "seq": 4
+ },
+ {
+  "t": "tool.start",
+  "callId": "toolu_1",
+  "name": "Edit",
+  "kind": "edit",
+  "title": "a.ts",
+  "input": "a.ts",
+  "at": 5003,
+  "seq": 4
+ },
+ {
+  "t": "approval.request",
+  "requestId": "perm-1",
+  "callId": "toolu_1",
+  "action": "Edit a.ts",
+  "options": [
+   {
+    "id": "y",
+    "kind": "allow_once",
+    "name": "Yes",
+    "nativeKind": "allow_once"
+   },
+   {
+    "id": "n",
+    "kind": "deny",
+    "name": "No",
+    "nativeKind": "reject_once"
+   }
+  ],
+  "requestKind": "approval",
+  "optionsSource": "native",
+  "at": 5004,
+  "seq": 5
+ },
+ {
+  "t": "state",
+  "state": "waiting_user",
+  "at": 5004,
+  "seq": 5
+ },
+ {
+  "t": "approval.resolve",
+  "requestId": "perm-1",
+  "decision": "unknown",
+  "by": "auto",
+  "optionId": "y",
+  "at": 5005,
+  "seq": 6
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 5005,
+  "seq": 6
+ },
+ {
+  "t": "tool.update",
+  "callId": "toolu_1",
+  "status": "done",
+  "at": 5006,
+  "seq": 7
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 5006,
+  "seq": 8
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 5006,
+  "seq": 8
+ },
+ {
+  "t": "turn.start",
+  "turn": 2,
+  "at": 5007,
+  "seq": 9
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 5007,
+  "seq": 9
+ },
+ {
+  "t": "notice",
+  "tone": "error",
+  "code": "busy",
+  "text": "turn active",
+  "at": 5008,
+  "seq": 10
+ },
+ {
+  "t": "turn.end",
+  "turn": 2,
+  "reason": "done",
+  "at": 5009,
+  "seq": 11
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 5009,
+  "seq": 11
+ }
+]

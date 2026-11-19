@@ -1,0 +1,49 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { ERROR_REGISTRY, ERROR_CODES, isKnownErrorCode, httpStatusOf, isRetryable, errorI18nKey, ErrorObjectSchema, makeError, ProtocolError } from '../src/errors.ts'
+import { FAILURE_CLASSES, FAILURE_INFO, failureInfoOf } from '../src/failure.ts'
+
+const REQUIRED = {
+  E_WRITE_LEASE_TAKEN: [409, false], E_DEVICE_OFFLINE: [503, true], E_DEVICE_AMBIGUOUS: [409, false], E_FORK_UNSUPPORTED: [422, false],
+  E_GUIDE_UNREAD: [428, false], E_STALE_BASE: [409, false], E_UNAUTHENTICATED: [401, false], E_RATE_LIMITED: [429, true],
+  E_VALIDATION: [400, false], E_NOT_FOUND: [404, false], E_CONFLICT: [409, false], E_UNSUPPORTED_VERSION: [426, false], E_PAYLOAD_TOO_LARGE: [413, false],
+} as const
+
+test('every required code exists with the expected http status and retryable flag', () => {
+  for (const [code, [http, retry]] of Object.entries(REQUIRED)) {
+    assert.ok(isKnownErrorCode(code), code)
+    assert.equal(httpStatusOf(code), http, `${code} http`)
+    assert.equal(isRetryable(code), retry, `${code} retryable`)
+    assert.equal(ERROR_REGISTRY[code as keyof typeof ERROR_REGISTRY].origin, 'required')
+  }
+})
+test('codes are stable English constants, statuses are valid HTTP errors', () => {
+  for (const code of ERROR_CODES) {
+    assert.match(code, /^E_[A-Z0-9_]+$/)
+    assert.ok(httpStatusOf(code) >= 400 && httpStatusOf(code) < 600)
+    assert.equal(errorI18nKey(code), `error.${code}`)
+    assert.ok(ERROR_REGISTRY[code].description.length > 0)
+  }
+  assert.equal(new Set(ERROR_CODES).size, ERROR_CODES.length)
+})
+test('design-doc codes from super-agent-tools §8 are present', () => {
+  for (const c of ['E_PRIVATE', 'E_BUDGET', 'E_WAITING_LOOP', 'E_TODO_CLOSED', 'E_ASK_TIMEOUT', 'E_INPUT_REJECTED', 'E_SESSION_NOT_FOUND', 'E_NO_AGENT', 'E_AGENT_UNAVAILABLE', 'E_NO_ENGINE_REF', 'E_SESSION_BOUND_ELSEWHERE']) assert.ok(isKnownErrorCode(c), c)
+})
+test('unknown code (newer peer) parses and is treated conservatively', () => {
+  const e = ErrorObjectSchema.parse({ code: 'E_FUTURE_THING', message: 'x', extra: 1 })
+  assert.equal(e.code, 'E_FUTURE_THING'); assert.equal((e as Record<string, unknown>).extra, 1)
+  assert.equal(httpStatusOf('E_FUTURE_THING'), 500); assert.equal(isRetryable('E_FUTURE_THING'), false)
+})
+test('error object rejects malformed shapes', () => {
+  for (const bad of [{ message: 'x' }, { code: 'lowercase', message: 'x' }, { code: 'E_X' }, { code: 5, message: 'x' }, 'E_X', null]) assert.equal(ErrorObjectSchema.safeParse(bad).success, false)
+})
+test('ProtocolError round trips through toObject', () => {
+  const err = new ProtocolError('E_WRITE_LEASE_TAKEN', 'busy', { holder: { sessionId: 's1' } })
+  assert.deepEqual(ErrorObjectSchema.parse(err.toObject()), makeError('E_WRITE_LEASE_TAKEN', 'busy', { holder: { sessionId: 's1' } }))
+  assert.ok(err instanceof Error && err.code === 'E_WRITE_LEASE_TAKEN')
+})
+test('failure classes: every class has info; unknown degrades to unknown', () => {
+  for (const c of FAILURE_CLASSES) assert.ok(FAILURE_INFO[c].i18nKey === `failure.${c}`)
+  assert.equal(failureInfoOf('from_the_future').i18nKey, 'failure.unknown')
+  assert.equal(FAILURE_INFO.auth.userAction, 'login'); assert.equal(FAILURE_INFO.rate_limited.retryable, true); assert.equal(FAILURE_INFO.quota.retryable, false)
+})

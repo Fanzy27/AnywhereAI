@@ -1,0 +1,181 @@
+[
+ {
+  "kind": "turn_started",
+  "requestId": "r1",
+  "input": "edit",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1002,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 2
+  }
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1003,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 3
+  },
+  "kind": "app_request",
+  "requestId": "acp-1",
+  "type": "session/request_permission",
+  "requestKind": "approval",
+  "action": "Edit src/a.ts",
+  "callId": "tc-7",
+  "options": [
+   {
+    "id": "opt-allow",
+    "kind": "allow_once",
+    "name": "Allow once",
+    "nativeKind": "allow_once"
+   },
+   {
+    "id": "opt-always",
+    "kind": "allow_always",
+    "name": "Always allow",
+    "nativeKind": "allow_always"
+   },
+   {
+    "id": "opt-no",
+    "kind": "deny",
+    "name": "Reject",
+    "nativeKind": "reject_once"
+   }
+  ],
+  "optionsSource": "native"
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1004,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 4
+  },
+  "kind": "app_answered",
+  "requestId": "acp-1",
+  "by": "auto",
+  "decision": "allow_always",
+  "optionId": "opt-always"
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1005,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 5
+  },
+  "kind": "app_request",
+  "requestId": "cl-1",
+  "type": "can_use_tool",
+  "requestKind": "approval",
+  "action": "Bash",
+  "detail": "{\"command\":\"rm -rf build\"}",
+  "callId": "toolu_9",
+  "options": [
+   {
+    "id": "allow_once",
+    "kind": "allow_once",
+    "name": "Allow once"
+   },
+   {
+    "id": "allow_always",
+    "kind": "allow_always",
+    "name": "Always allow"
+   },
+   {
+    "id": "deny",
+    "kind": "deny",
+    "name": "Deny"
+   }
+  ],
+  "optionsSource": "synthesized"
+ },
+ {
+  "kind": "app_request_cancelled",
+  "requestId": "cl-1",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1006,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 6
+  }
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1007,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 7
+  },
+  "kind": "app_request",
+  "requestId": "cx-q",
+  "type": "item/tool/requestUserInput",
+  "requestKind": "question",
+  "callId": "it-3",
+  "questions": [
+   {
+    "id": "lang",
+    "text": "Which language?",
+    "header": "Language",
+    "options": [
+     {
+      "id": "TypeScript",
+      "label": "TypeScript",
+      "hint": "typed JS"
+     },
+     {
+      "id": "Python",
+      "label": "Python"
+     }
+    ],
+    "allowOther": true
+   }
+  ]
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1008,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 8
+  },
+  "kind": "app_request",
+  "requestId": "term-1",
+  "type": "terminal/create",
+  "requestKind": "service"
+ },
+ {
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1009,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 9
+  },
+  "kind": "app_request",
+  "requestId": "odd-1",
+  "type": "vendor/new_thing",
+  "requestKind": "unknown"
+ },
+ {
+  "kind": "turn_ended",
+  "outcome": {
+   "kind": "completed"
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1010,
+  "source": {
+   "streamId": "stream-1",
+   "seq": 10
+  }
+ }
+]

@@ -1,0 +1,94 @@
+/**
+ * Stable error-code registry. Own work. Codes are English constants and never change meaning (add-only).
+ * Source of each group: REQUIRED = phase1-plan task A list; DESIGN = platform/docs/backend/super-agent-tools.md §8;
+ * OWN = added here for transport/pairing needs.
+ * User-visible text is NOT here: clients map `error.<code>` to their i18n catalogue (dev-standards §3).
+ */
+import { z } from 'zod'
+import { looseObject, Json } from './common.ts'
+
+export interface ErrorSpec {
+  /** HTTP status to use on REST surfaces. */
+  readonly http: number
+  /** May the *same* request succeed if simply retried (possibly after backoff)? Side-effecting calls with an unknown outcome are never retryable. */
+  readonly retryable: boolean
+  /** Where the code comes from. */
+  readonly origin: 'required' | 'design' | 'own'
+  /** English description for logs / docs (not shown to users). */
+  readonly description: string
+}
+
+const spec = (http: number, retryable: boolean, origin: ErrorSpec['origin'], description: string): ErrorSpec => ({ http, retryable, origin, description })
+
+export const ERROR_REGISTRY = {
+  // REQUIRED
+  E_WRITE_LEASE_TAKEN: spec(409, false, 'required', 'Directory already has a writer; never pre-empt. Details: {holder:{sessionId}}.'),
+  E_DEVICE_OFFLINE: spec(503, true, 'required', 'Target device is not connected.'),
+  E_DEVICE_AMBIGUOUS: spec(409, false, 'required', 'Target device is ambiguous; ask the user which one.'),
+  E_FORK_UNSUPPORTED: spec(422, false, 'required', 'Runtime cannot fork; details.hint lists fallback modes. Never silently downgraded.'),
+  E_GUIDE_UNREAD: spec(428, false, 'required', 'Agent must read the AGENTS.md chain before writing.'),
+  E_STALE_BASE: spec(409, false, 'required', 'Write based on an outdated revision; re-read and rebase.'),
+  E_UNAUTHENTICATED: spec(401, false, 'required', 'Missing, invalid or expired credentials.'),
+  E_RATE_LIMITED: spec(429, true, 'required', 'Too many requests; details.retryAfterMs when known.'),
+  E_VALIDATION: spec(400, false, 'required', 'Malformed message or parameters; details.issues has structured reasons.'),
+  E_NOT_FOUND: spec(404, false, 'required', 'Entity does not exist or is not visible to the caller.'),
+  E_CONFLICT: spec(409, false, 'required', 'State conflict, e.g. same idempotency key with different parameters.'),
+  E_UNSUPPORTED_VERSION: spec(426, false, 'required', 'No common protocol version; details.supported lists the server versions.'),
+  E_PAYLOAD_TOO_LARGE: spec(413, false, 'required', 'Frame or field exceeds the size limit.'),
+  // DESIGN (super-agent-tools §8)
+  E_SESSION_NOT_FOUND: spec(404, false, 'design', 'Session does not exist.'),
+  E_NO_AGENT: spec(404, false, 'design', 'Agent does not exist.'),
+  E_AGENT_UNAVAILABLE: spec(503, true, 'design', 'Agent exists but cannot take work now.'),
+  E_NO_ENGINE_REF: spec(409, false, 'design', 'Session has no engine session id, so it cannot be resumed.'),
+  E_SESSION_BOUND_ELSEWHERE: spec(409, false, 'design', 'Engine session already controlled by another session.'),
+  E_PRIVATE: spec(403, false, 'design', 'Target is private; only head metadata is readable.'),
+  E_BUDGET: spec(429, false, 'design', 'Budget exhausted; ask the user or defer.'),
+  E_WAITING_LOOP: spec(409, false, 'design', 'Target is waiting on this caller\'s result; do not message it.'),
+  E_TODO_CLOSED: spec(409, false, 'design', 'Todo is done/cancelled.'),
+  E_ASK_TIMEOUT: spec(504, true, 'design', 'Fork/snapshot question timed out; fork was reclaimed.'),
+  E_INPUT_REJECTED: spec(409, false, 'design', 'Runtime refused the input; details {code,reason} carry OAR\'s rejection.'),
+  // OWN
+  E_FORBIDDEN: spec(403, false, 'own', 'Authenticated but not allowed (permission tier / scope).'),
+  E_INTERNAL: spec(500, true, 'own', 'Unexpected server fault.'),
+  E_TIMEOUT: spec(504, true, 'own', 'Peer did not answer in time. For side-effecting calls use E_OUTCOME_UNKNOWN instead.'),
+  E_OUTCOME_UNKNOWN: spec(502, false, 'own', 'Side-effecting call lost its connection; outcome must be verified, never auto-retried.'),
+  E_UNSUPPORTED_METHOD: spec(501, false, 'own', 'Request method is not known to the receiver.'),
+  E_PAIRING_INVALID: spec(401, false, 'own', 'Pairing code unknown, expired or already used.'),
+  E_TOKEN_REVOKED: spec(401, false, 'own', 'Device token was revoked; re-pair the device.'),
+} as const satisfies Record<string, ErrorSpec>
+
+export type ErrorCode = keyof typeof ERROR_REGISTRY
+export const ERROR_CODES = Object.keys(ERROR_REGISTRY) as ErrorCode[]
+
+export function isKnownErrorCode(code: string): code is ErrorCode {
+  return Object.hasOwn(ERROR_REGISTRY, code)
+}
+/** Unknown codes (from a newer peer) are treated conservatively: HTTP 500, not retryable. */
+export function httpStatusOf(code: string): number { return isKnownErrorCode(code) ? ERROR_REGISTRY[code].http : 500 }
+export function isRetryable(code: string): boolean { return isKnownErrorCode(code) ? ERROR_REGISTRY[code].retryable : false }
+export function errorI18nKey(code: string): string { return `error.${code}` }
+
+/** Wire error object. `code` is an open string so that codes added in later 1.x versions still parse. */
+export const ErrorObjectSchema = looseObject({
+  code: z.string().min(1).max(64).regex(/^E_[A-Z0-9_]+$/),
+  message: z.string().max(4_000),
+  details: Json.optional(),
+})
+export type ErrorObject = z.infer<typeof ErrorObjectSchema>
+
+export function makeError(code: ErrorCode, message: string, details?: z.infer<typeof Json>): ErrorObject {
+  return details === undefined ? { code, message } : { code, message, details }
+}
+
+/** Throwable carrying a registry code (used by codecs and by servers/nodes to abort a handler). */
+export class ProtocolError extends Error {
+  readonly code: ErrorCode
+  readonly details: z.infer<typeof Json> | undefined
+  constructor(code: ErrorCode, message: string, details?: z.infer<typeof Json>) {
+    super(message)
+    this.name = 'ProtocolError'
+    this.code = code
+    this.details = details
+  }
+  toObject(): ErrorObject { return makeError(this.code, this.message, this.details) }
+}

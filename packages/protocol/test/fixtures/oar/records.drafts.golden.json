@@ -1,0 +1,167 @@
+[
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5002,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 2
+  },
+  "kind": "turn_started",
+  "requestId": "prompt-1",
+  "input": "fix the bug"
+ },
+ {
+  "kind": "reasoning",
+  "content": {
+   "kind": "text",
+   "text": "hmm"
+  },
+  "messageId": "msg_1",
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5003,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 3,
+   "index": 0
+  }
+ },
+ {
+  "kind": "text_delta",
+  "text": "Looking.",
+  "messageId": "msg_1",
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5003,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 3,
+   "index": 1
+  }
+ },
+ {
+  "kind": "tool_call_started",
+  "callId": "toolu_1",
+  "tool": "Edit",
+  "input": "a.ts",
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5003,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 3,
+   "index": 2
+  }
+ },
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5004,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 4
+  },
+  "kind": "app_request",
+  "requestId": "perm-1",
+  "type": "session/request_permission",
+  "requestKind": "approval",
+  "action": "Edit a.ts",
+  "callId": "toolu_1",
+  "options": [
+   {
+    "id": "y",
+    "kind": "allow_once",
+    "name": "Yes",
+    "nativeKind": "allow_once"
+   },
+   {
+    "id": "n",
+    "kind": "deny",
+    "name": "No",
+    "nativeKind": "reject_once"
+   }
+  ],
+  "optionsSource": "native"
+ },
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5005,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 5
+  },
+  "kind": "app_answered",
+  "requestId": "perm-1",
+  "by": "auto",
+  "decision": "unknown",
+  "optionId": "y"
+ },
+ {
+  "kind": "tool_call_ended",
+  "callId": "toolu_1",
+  "result": "ok",
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5006,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 6,
+   "index": 0
+  },
+  "elided": true
+ },
+ {
+  "kind": "turn_ended",
+  "outcome": {
+   "kind": "completed"
+  },
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5006,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 6,
+   "index": 1
+  },
+  "elided": true
+ },
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5007,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 7
+  },
+  "kind": "turn_started",
+  "requestId": "prompt-2",
+  "input": "again"
+ },
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5008,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 8
+  },
+  "kind": "control_rejected",
+  "requestId": "prompt-2",
+  "action": "prompt",
+  "code": "busy",
+  "reason": "turn active"
+ },
+ {
+  "sessionId": "sess-rec",
+  "agentPath": [],
+  "receivedAt": 5009,
+  "source": {
+   "streamId": "stream-r",
+   "seq": 9
+  },
+  "kind": "exited",
+  "code": 0
+ }
+]

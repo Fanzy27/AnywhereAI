@@ -1,0 +1,138 @@
+[
+ {
+  "kind": "turn_started",
+  "requestId": "r1",
+  "input": "run it",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1002,
+  "source": {
+   "seq": 2
+  }
+ },
+ {
+  "kind": "tool_call_started",
+  "callId": "k1",
+  "tool": "Bash",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1003,
+  "source": {
+   "seq": 3
+  }
+ },
+ {
+  "kind": "tool_call_input_delta",
+  "callId": "k1",
+  "delta": "{\"command\":",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1004,
+  "source": {
+   "seq": 4
+  }
+ },
+ {
+  "kind": "tool_call_input_delta",
+  "callId": "k1",
+  "delta": "\"ls -la\"}",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1005,
+  "source": {
+   "seq": 5
+  }
+ },
+ {
+  "kind": "tool_call_input",
+  "callId": "k1",
+  "input": "{\"command\":\"ls -la\"}",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1006,
+  "source": {
+   "seq": 6
+  }
+ },
+ {
+  "kind": "tool_call_progress",
+  "callId": "k1",
+  "outputDelta": "total 0\n",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1007,
+  "source": {
+   "seq": 7
+  }
+ },
+ {
+  "kind": "tool_call_progress",
+  "callId": "k1",
+  "outputDelta": "file\n",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1008,
+  "source": {
+   "seq": 8
+  }
+ },
+ {
+  "kind": "tool_call_ended",
+  "callId": "k1",
+  "result": "ok",
+  "exitCode": 0,
+  "content": [
+   {
+    "type": "text",
+    "text": "total 0\nfile\n"
+   }
+  ],
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1009,
+  "source": {
+   "seq": 9
+  }
+ },
+ {
+  "kind": "tool_call_started",
+  "callId": "k2",
+  "tool": "Bash",
+  "input": "false",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1010,
+  "source": {
+   "seq": 10
+  }
+ },
+ {
+  "kind": "tool_call_ended",
+  "callId": "k2",
+  "exitCode": 1,
+  "content": [
+   {
+    "type": "text",
+    "text": "boom"
+   }
+  ],
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1011,
+  "source": {
+   "seq": 11
+  }
+ },
+ {
+  "kind": "turn_ended",
+  "outcome": {
+   "kind": "completed"
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1012,
+  "source": {
+   "seq": 12
+  }
+ }
+]

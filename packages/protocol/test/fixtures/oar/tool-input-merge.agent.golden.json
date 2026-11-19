@@ -1,0 +1,103 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "tool.start",
+  "callId": "k1",
+  "name": "Bash",
+  "kind": "run",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "input": "{\"command\":",
+  "inputPartial": true,
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "input": "{\"command\":\"ls -la\"}",
+  "inputPartial": true,
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "input": "{\"command\":\"ls -la\"}",
+  "inputPartial": false,
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "output": "total 0\n",
+  "status": "running",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "output": "total 0\nfile\n",
+  "status": "running",
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "tool.update",
+  "callId": "k1",
+  "status": "done",
+  "output": "total 0\nfile\n",
+  "exitCode": 0,
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "tool.start",
+  "callId": "k2",
+  "name": "Bash",
+  "kind": "run",
+  "title": "false",
+  "input": "false",
+  "at": 1010,
+  "seq": 9
+ },
+ {
+  "t": "tool.update",
+  "callId": "k2",
+  "status": "failed",
+  "output": "boom",
+  "exitCode": 1,
+  "at": 1011,
+  "seq": 10
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 1012,
+  "seq": 11
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1012,
+  "seq": 11
+ }
+]

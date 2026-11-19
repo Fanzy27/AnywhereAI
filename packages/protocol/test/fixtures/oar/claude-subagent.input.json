@@ -1,0 +1,192 @@
+{
+ "description": "claude-subagent",
+ "events": [
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 1002,
+   "kind": "turn_started",
+   "requestId": "req-1",
+   "input": "review the repo"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 1003,
+   "kind": "user_message",
+   "input": "review the repo",
+   "inputId": "11111111-1111-4111-8111-111111111111",
+   "evidence": "acknowledged"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 1004,
+   "kind": "text_delta",
+   "text": "Let me delegate. ",
+   "messageId": "msg_a"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 1005,
+   "kind": "tool_call_started",
+   "callId": "toolu_1",
+   "tool": "agent",
+   "toolName": "Task",
+   "input": "Explore the codebase"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 1006,
+   "kind": "task_started",
+   "taskId": "task-1",
+   "taskType": "agent",
+   "toolCallId": "toolu_1",
+   "description": "Explore the codebase",
+   "background": false
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [
+    "toolu_1"
+   ],
+   "seq": 7,
+   "receivedAt": 1007,
+   "kind": "text_delta",
+   "text": "Scanning files...",
+   "messageId": "msg_sub1"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [
+    "toolu_1"
+   ],
+   "seq": 8,
+   "receivedAt": 1008,
+   "kind": "tool_call_started",
+   "callId": "c1",
+   "tool": "Grep",
+   "input": "TODO"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [
+    "toolu_1"
+   ],
+   "seq": 9,
+   "receivedAt": 1009,
+   "kind": "tool_call_ended",
+   "callId": "c1",
+   "result": "ok",
+   "content": [
+    {
+     "type": "text",
+     "text": "3 matches"
+    }
+   ]
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [
+    "toolu_1"
+   ],
+   "seq": 10,
+   "receivedAt": 1010,
+   "kind": "usage",
+   "usage": {
+    "tokens": {
+     "input": 100,
+     "output": 20
+    }
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [
+    "toolu_1"
+   ],
+   "seq": 11,
+   "receivedAt": 1011,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "completed"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 12,
+   "receivedAt": 1012,
+   "kind": "task_ended",
+   "taskId": "task-1",
+   "status": "completed",
+   "summary": "found 3 TODOs"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 13,
+   "receivedAt": 1013,
+   "kind": "tool_call_ended",
+   "callId": "toolu_1",
+   "result": "ok",
+   "content": [
+    {
+     "type": "text",
+     "text": "found 3 TODOs"
+    }
+   ]
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 14,
+   "receivedAt": 1014,
+   "kind": "tool_call_started",
+   "callId": "c1",
+   "tool": "Read",
+   "input": "README.md"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 15,
+   "receivedAt": 1015,
+   "kind": "tool_call_ended",
+   "callId": "c1",
+   "result": "ok",
+   "content": [
+    {
+     "type": "text",
+     "text": "# readme"
+    }
+   ]
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 16,
+   "receivedAt": 1016,
+   "kind": "text_delta",
+   "text": "Done.",
+   "messageId": "msg_b"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 17,
+   "receivedAt": 1017,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "completed"
+   }
+  }
+ ]
+}

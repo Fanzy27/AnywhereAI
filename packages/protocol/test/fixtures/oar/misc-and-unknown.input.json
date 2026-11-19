@@ -1,0 +1,167 @@
+{
+ "description": "misc-and-unknown",
+ "events": [
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 1002,
+   "kind": "turn_started",
+   "requestId": "r1",
+   "input": "go"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 1003,
+   "kind": "reasoning",
+   "content": {
+    "kind": "text",
+    "text": "thinking..."
+   },
+   "messageId": "m1"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 1004,
+   "kind": "reasoning",
+   "content": {
+    "kind": "redacted"
+   },
+   "messageId": "m1"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 1005,
+   "kind": "reasoning",
+   "content": {
+    "kind": "empty"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 1006,
+   "kind": "model",
+   "model": "claude-opus-5.5"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 7,
+   "receivedAt": 1007,
+   "kind": "effort",
+   "effort": "high"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 8,
+   "receivedAt": 1008,
+   "kind": "service_tier",
+   "serviceTier": "default"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 9,
+   "receivedAt": 1009,
+   "kind": "goal_changed",
+   "goal": {
+    "objective": "ship",
+    "status": "active"
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 10,
+   "receivedAt": 1010,
+   "kind": "retry",
+   "attempt": 1,
+   "maxAttempts": 3,
+   "delayMs": 2000,
+   "reason": "overloaded"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 11,
+   "receivedAt": 1011,
+   "kind": "compaction_started",
+   "trigger": "auto"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 12,
+   "receivedAt": 1012,
+   "kind": "compaction_ended",
+   "outcome": "completed",
+   "trigger": "auto"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 13,
+   "receivedAt": 1013,
+   "kind": "usage",
+   "usage": {
+    "context": {
+     "tokens": 1200,
+     "contextWindow": 200000,
+     "percent": 0.6
+    },
+    "tokens": {
+     "input": 1500,
+     "output": 300,
+     "cacheRead": 1000
+    },
+    "total": {
+     "input": 2000,
+     "output": 400
+    }
+   }
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 14,
+   "receivedAt": 1014,
+   "kind": "future_runtime_event",
+   "foo": {
+    "bar": [
+     1,
+     2,
+     3
+    ]
+   },
+   "note": "from a newer OAR"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 15,
+   "receivedAt": 1015,
+   "kind": "released",
+   "reason": "abort_fallback",
+   "nativeTurnMayContinue": true,
+   "workStartedAfterCleanupMayContinue": true
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 16,
+   "receivedAt": 1016,
+   "kind": "exited",
+   "code": 137,
+   "reason": "killed"
+  }
+ ]
+}

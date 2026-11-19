@@ -1,0 +1,170 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "user",
+  "id": "11111111-1111-4111-8111-111111111111",
+  "text": "review the repo",
+  "from": "you",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "text.delta",
+  "id": "msg_a",
+  "text": "Let me delegate. ",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "text.end",
+  "id": "msg_a",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "tool.start",
+  "callId": "toolu_1",
+  "name": "Task",
+  "kind": "other",
+  "title": "Explore the codebase",
+  "input": "Explore the codebase",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "task.start",
+  "taskId": "task-1",
+  "taskType": "agent",
+  "description": "Explore the codebase",
+  "toolCallId": "toolu_1",
+  "background": false,
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "text.delta",
+  "id": "toolu_1#msg_sub1",
+  "text": "Scanning files...",
+  "at": 1007,
+  "seq": 6,
+  "agentPath": [
+   "toolu_1"
+  ]
+ },
+ {
+  "t": "text.end",
+  "id": "toolu_1#msg_sub1",
+  "at": 1008,
+  "seq": 7,
+  "agentPath": [
+   "toolu_1"
+  ]
+ },
+ {
+  "t": "tool.start",
+  "callId": "toolu_1#c1",
+  "name": "Grep",
+  "kind": "search",
+  "title": "TODO",
+  "input": "TODO",
+  "at": 1008,
+  "seq": 7,
+  "agentPath": [
+   "toolu_1"
+  ]
+ },
+ {
+  "t": "tool.update",
+  "callId": "toolu_1#c1",
+  "status": "done",
+  "output": "3 matches",
+  "at": 1009,
+  "seq": 8,
+  "agentPath": [
+   "toolu_1"
+  ]
+ },
+ {
+  "t": "usage",
+  "tokens": {
+   "input": 100,
+   "output": 20
+  },
+  "at": 1010,
+  "seq": 9,
+  "agentPath": [
+   "toolu_1"
+  ]
+ },
+ {
+  "t": "task.end",
+  "taskId": "task-1",
+  "status": "completed",
+  "summary": "found 3 TODOs",
+  "at": 1012,
+  "seq": 11
+ },
+ {
+  "t": "tool.update",
+  "callId": "toolu_1",
+  "status": "done",
+  "output": "found 3 TODOs",
+  "at": 1013,
+  "seq": 12
+ },
+ {
+  "t": "tool.start",
+  "callId": "c1",
+  "name": "Read",
+  "kind": "read",
+  "title": "README.md",
+  "input": "README.md",
+  "at": 1014,
+  "seq": 13
+ },
+ {
+  "t": "tool.update",
+  "callId": "c1",
+  "status": "done",
+  "output": "# readme",
+  "at": 1015,
+  "seq": 14
+ },
+ {
+  "t": "text.delta",
+  "id": "msg_b",
+  "text": "Done.",
+  "at": 1016,
+  "seq": 15
+ },
+ {
+  "t": "text.end",
+  "id": "msg_b",
+  "at": 1017,
+  "seq": 16
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 1017,
+  "seq": 16
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1017,
+  "seq": 16
+ }
+]

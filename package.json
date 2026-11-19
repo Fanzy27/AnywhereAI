@@ -1,0 +1,14 @@
+{
+  "name": "anywhereai-platform",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AnywhereAI platform workspace root (shared packages, core server, device node). web/ and desktop/ keep their own package.json and lockfile and are not workspaces.",
+  "type": "module",
+  "engines": { "node": ">=24.9" },
+  "workspaces": ["packages/*", "server/*", "node"],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present"
+  }
+}

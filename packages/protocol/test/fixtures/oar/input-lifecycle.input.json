@@ -1,0 +1,87 @@
+{
+ "description": "input-lifecycle",
+ "events": [
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 1002,
+   "kind": "turn_active"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 1003,
+   "kind": "input_queued",
+   "inputId": "22222222-2222-4222-8222-222222222222"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 1004,
+   "kind": "input_withdrawn",
+   "requestId": "req-w",
+   "inputId": "22222222-2222-4222-8222-222222222222"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 1005,
+   "kind": "input_queued",
+   "inputId": "33333333-3333-4333-8333-333333333333"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 1006,
+   "kind": "input_dropped",
+   "reason": "turn_interrupted",
+   "inputId": "33333333-3333-4333-8333-333333333333"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 7,
+   "receivedAt": 1007,
+   "kind": "input_dropped",
+   "reason": "runtime_refused",
+   "requestId": "req-x",
+   "failure": "invalid_request",
+   "message": "bad image"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 8,
+   "receivedAt": 1008,
+   "kind": "input_handled",
+   "requestId": "req-h",
+   "inputId": "44444444-4444-4444-8444-444444444444"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 9,
+   "receivedAt": 1009,
+   "kind": "control_rejected",
+   "requestId": "req-p",
+   "action": "prompt",
+   "code": "busy",
+   "reason": "a turn is active"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 10,
+   "receivedAt": 1010,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "completed"
+   }
+  }
+ ]
+}

@@ -1,0 +1,94 @@
+[
+ {
+  "kind": "turn_active",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1002,
+  "source": {
+   "seq": 2
+  }
+ },
+ {
+  "kind": "tool_call_started",
+  "callId": "spawn-1",
+  "tool": "agent",
+  "input": "spawn worker",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1003,
+  "source": {
+   "seq": 3
+  }
+ },
+ {
+  "kind": "session_linked",
+  "parent": "sess-root",
+  "child": "thread-child-1",
+  "via": "tool_call",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1004,
+  "source": {
+   "seq": 4
+  }
+ },
+ {
+  "kind": "task_started",
+  "taskId": "t-9",
+  "taskType": "agent",
+  "toolCallId": "spawn-1",
+  "childSessionId": "thread-child-1",
+  "background": true,
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1005,
+  "source": {
+   "seq": 5
+  }
+ },
+ {
+  "kind": "text_delta",
+  "text": "child says hi",
+  "messageId": "item-1",
+  "sessionId": "thread-child-1",
+  "agentPath": [],
+  "receivedAt": 1006,
+  "source": {
+   "seq": 6
+  }
+ },
+ {
+  "kind": "task_updated",
+  "taskId": "t-9",
+  "status": "running",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1007,
+  "source": {
+   "seq": 7
+  }
+ },
+ {
+  "kind": "task_ended",
+  "taskId": "t-9",
+  "status": "completed",
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1008,
+  "source": {
+   "seq": 8
+  }
+ },
+ {
+  "kind": "turn_ended",
+  "outcome": {
+   "kind": "completed"
+  },
+  "sessionId": "sess-root",
+  "agentPath": [],
+  "receivedAt": 1009,
+  "source": {
+   "seq": 9
+  }
+ }
+]

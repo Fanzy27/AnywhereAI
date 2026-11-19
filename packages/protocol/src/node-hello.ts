@@ -1,0 +1,116 @@
+/**
+ * Device declaration sent right after connecting (`core.hello`, payload `NodeHello`; design name "node.hello").
+ * Own work; vocabulary (platform, tier, agent state, device state) follows web/src/data/types.ts so the UI maps 1:1;
+ * capability fields follow super-agent-tools.md §6.3 and fluidity-a-oar-aa.md §3/§9.
+ * Contains NO secrets: tokens travel only in the handshake params, never in the declaration.
+ */
+import { z } from 'zod'
+import { looseObject, Id, EpochMs, JsonObject, Seq } from './common.ts'
+
+export const PlatformSchema = z.enum(['macos', 'windows', 'linux', 'android', 'ios', 'web'])
+export const DeviceStateSchema = z.enum(['online', 'intermittent', 'offline'])
+/** Permission tier of a device tool (web `Tier`). `never` tools are declared so the hub can show them but never calls them. */
+export const TierSchema = z.enum(['read', 'act', 'control', 'never'])
+export const ToolScopeSchema = z.enum(['device', 'workspace', 'session'])
+
+export const DeviceInfoSchema = looseObject({
+  id: Id,
+  name: z.string().min(1).max(200),
+  platform: PlatformSchema,
+  os: looseObject({ name: z.string().max(100).optional(), version: z.string().max(100).optional(), arch: z.string().max(40).optional() }),
+  app: looseObject({ name: z.string().max(100), version: z.string().max(100), build: z.string().max(100).optional() }),
+})
+export type DeviceInfo = z.infer<typeof DeviceInfoSchema>
+
+export const PresenceSchema = looseObject({
+  state: DeviceStateSchema,
+  /** Epoch ms of the last user activity on the device, when known. */
+  lastActivityAt: EpochMs.optional(),
+  /** Frontmost app / focus hint; optional and user-controllable. */
+  focusApp: z.string().max(200).optional(),
+  battery: z.number().min(0).max(1).optional(),
+  /** Is this the device the owner is using right now. */
+  active: z.boolean().optional(),
+})
+export type Presence = z.infer<typeof PresenceSchema>
+
+export const ToolDeclSchema = looseObject({
+  name: z.string().min(1).max(100).regex(/^[A-Za-z0-9_.\-/]+$/),
+  tier: TierSchema,
+  /** JSON Schema of the arguments. */
+  schema: JsonObject,
+  scope: ToolScopeSchema,
+  description: z.string().max(2_000).optional(),
+})
+export type ToolDecl = z.infer<typeof ToolDeclSchema>
+
+/** How a runtime can answer "ask without disturbing" (super-agent-tools §5). `none` = fork unsupported => E_FORK_UNSUPPORTED. */
+export const ForkSupportSchema = z.enum(['native', 'snapshot', 'none'])
+export const AskModeSchema = z.enum(['fork', 'snapshot', 'digest', 'readonly_resume'])
+export type AskMode = z.infer<typeof AskModeSchema>
+
+export const AgentCapabilitiesSchema = looseObject({
+  fork: ForkSupportSchema,
+  /** Modes `node.session.ask` can serve on this device for this agent. */
+  ask: z.array(AskModeSchema).max(8),
+  /** Real steering of a running turn (OAR optional capability `steer`). */
+  steer: z.boolean(),
+  queue: looseObject({ supported: z.boolean(), /** survives a runtime restart (OAR `capabilities.queue.durable`) */ durable: z.boolean() }),
+  /** Can take back a queued input by inputId (OAR `withdraw`). */
+  withdraw: z.boolean(),
+  /** Can list sessions the CLI created itself (discovery). */
+  discover: z.boolean(),
+  /** Can resume an engine session. */
+  resume: z.boolean().optional(),
+  /** Read-only concurrent resume was verified (gates `readonly_resume`). */
+  resumeReadonlyVerified: z.boolean().optional(),
+})
+export type AgentCapabilities = z.infer<typeof AgentCapabilitiesSchema>
+
+export const AgentReadinessSchema = z.enum(['ready', 'busy', 'offline', 'needs_login', 'unavailable'])
+
+export const AgentDeclSchema = looseObject({
+  id: Id,
+  /** Open vocabulary, e.g. `cli`, `device-bot`, `external`. */
+  kind: z.string().min(1).max(40),
+  engine: looseObject({
+    /** OAR runtime id, e.g. `claude`, `codex`, `dsh`; open vocabulary. */
+    runtime: z.string().min(1).max(60),
+    version: z.string().max(100).optional(),
+    model: z.string().max(200).optional(),
+  }),
+  state: AgentReadinessSchema,
+  name: z.string().max(200).optional(),
+  capabilities: AgentCapabilitiesSchema,
+})
+export type AgentDecl = z.infer<typeof AgentDeclSchema>
+
+/** One resolved data location (data-locations.md §2). `source` says which rule won; no secrets, no contents. */
+export const ResolvedLocationSchema = looseObject({
+  path: z.string().min(1).max(4_096).refine((p) => !p.includes('\0'), 'NUL in path'),
+  source: z.enum(['arg', 'env', 'locations', 'default']),
+})
+export const PathsPolicySchema = looseObject({
+  home: ResolvedLocationSchema,
+  vault: ResolvedLocationSchema,
+  workspace: ResolvedLocationSchema,
+  shellData: ResolvedLocationSchema.optional(),
+  /** Roots a session `cwd` may live under (empty = any directory the user picks). */
+  allowedRoots: z.array(z.string().max(4_096)).max(64).optional(),
+  /** Locations that are never valid data/work dirs, in tilde notation (e.g. `~/.claude`), per data-locations.md §2. */
+  denied: z.array(z.string().max(4_096)).max(64),
+})
+export type PathsPolicy = z.infer<typeof PathsPolicySchema>
+
+export const NodeHelloSchema = looseObject({
+  device: DeviceInfoSchema,
+  presence: PresenceSchema,
+  tools: z.array(ToolDeclSchema).max(500),
+  agents: z.array(AgentDeclSchema).max(100),
+  paths: PathsPolicySchema,
+  /** Increases whenever the declaration changes; the hub keeps the highest. */
+  revision: Seq,
+  /** Free-form, non-secret node build info. */
+  meta: JsonObject.optional(),
+})
+export type NodeHello = z.infer<typeof NodeHelloSchema>

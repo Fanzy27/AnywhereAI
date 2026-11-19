@@ -1,0 +1,82 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "input.state",
+  "inputId": "22222222-2222-4222-8222-222222222222",
+  "state": "queued",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "input.state",
+  "inputId": "22222222-2222-4222-8222-222222222222",
+  "requestId": "req-w",
+  "state": "withdrawn",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "input.state",
+  "inputId": "33333333-3333-4333-8333-333333333333",
+  "state": "queued",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "input.state",
+  "inputId": "33333333-3333-4333-8333-333333333333",
+  "state": "dropped",
+  "reason": "turn_interrupted",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "input.state",
+  "requestId": "req-x",
+  "state": "dropped",
+  "reason": "runtime_refused",
+  "failure": "invalid_request",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "input.state",
+  "requestId": "req-h",
+  "inputId": "44444444-4444-4444-8444-444444444444",
+  "state": "handled",
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "notice",
+  "tone": "error",
+  "code": "busy",
+  "text": "a turn is active",
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 1010,
+  "seq": 9
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1010,
+  "seq": 9
+ }
+]

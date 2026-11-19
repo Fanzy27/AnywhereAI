@@ -1,0 +1,57 @@
+AnywhereAI platform
+===================
+
+This file lists third-party material that is incorporated into, adapted in, or required by the code under
+platform/ (shared packages, core server, device node). Material that is only READ for research (reference
+repositories) is not listed unless something was taken from it. Keep this file up to date whenever code, schemas or
+tables are copied or adapted (dev-standards.md §3).
+
+The licence of AnywhereAI itself is not decided yet (see the open decisions in the task A report); nothing in this
+file grants or implies one.
+
+------------------------------------------------------------------------------------------------------------------
+1. Agents Anywhere  (https://github.com/anywhere-labs/Agents-Anywhere, contracts/protocol/1.1)  —  Apache License 2.0
+------------------------------------------------------------------------------------------------------------------
+Copyright 2026 Agents Anywhere Contributors. Upstream NOTICE: "Agents Anywhere. Copyright 2026 Agents Anywhere
+Contributors. This project is licensed under the Apache License, Version 2.0." (It also carries an MIT notice for
+code contributed before the project adopted Apache-2.0.) Licence text: packages/protocol/LICENSES/Apache-2.0.txt.
+
+Used in:   packages/protocol/src/{recovery,version,handshake,common}.ts
+What:      ADAPTED (re-written in TypeScript/Zod, not copied verbatim): the protocol 1.1 handshake shape (client lists
+           protocol versions, server selects one), the event-recovery response (`seq:<n>` cursor, `nextCursor`,
+           `snapshotRequired`, `serverTime`), the event envelope idea (per-session monotonic sequence + cursor), and the
+           rules of docs/api/realtime.md and docs/session-cache.md (gaps do not force a snapshot; history pagination does
+           not advance the live cursor; snapshot reflects a watermark). packages/protocol/src/deliver.ts re-declares the
+           server-owned queue state (`revision`, idempotent `clientMessageId`, cap 20) of docs/api/session-message-queue.md.
+Changes:   Zod instead of generated JSON Schema; durable `seq` per session with `asOfSeq` watermark; explicit
+           `snapshotRequired.reason`; our own event kinds (see §2); device-token pairing added (not in upstream).
+No JSON schema files were vendored.
+
+------------------------------------------------------------------------------------------------------------------
+2. OAR — Open Agent Runtime  (botiverse/oar)  —  Apache License 2.0
+------------------------------------------------------------------------------------------------------------------
+Upstream declares `"license": "Apache-2.0"` and ships the Apache-2.0 text; it has no NOTICE file and names no
+copyright holder. Licence text: packages/protocol/LICENSES/Apache-2.0.txt.
+
+Used in:   packages/protocol/src/{events,failure,oar,agent-event}.ts
+What:      ADAPTED: the record-stream event vocabulary and field names (docs/spec/record-stream.md;
+           packages/oar/src/contracts/{records,tasks,failure,input,tool-output}.ts), re-declared as Zod schemas and as
+           STRUCTURAL TypeScript types (no import of @botiverse/oar anywhere); the app-request classification table
+           (packages/oar/src/observe/app-requests.ts `KINDS`) re-declared as `APP_REQUEST_KINDS` in oar.ts; the tool-input
+           merging rules of packages/oar/src/observe/session-view-tools.ts re-implemented in web-bridge.ts.
+Changes:   events carry a hub-assigned durable `seq` (OAR `seq` moves to `source.seq`); added hub-level kinds
+           (app_resolved, state_changed, plan, message, notice, ...); `app_request` extended with real options /
+           questions; `app_answered` carries the decoded decision.
+
+------------------------------------------------------------------------------------------------------------------
+3. Zod  (https://github.com/colinhacks/zod)  —  MIT License        [runtime dependency of @anywhereai/protocol, 4.6.7]
+------------------------------------------------------------------------------------------------------------------
+Copyright (c) Colin McDonnell. Installed from npm; not copied into the repository.
+
+------------------------------------------------------------------------------------------------------------------
+4. Referenced, nothing copied
+------------------------------------------------------------------------------------------------------------------
+- DS-Bot (Apache-2.0) and deepseek-harness / DSH (MIT, Copyright (c) 2026 DeepSeek): the AgentEvent shape in
+  web/src/lib/agentEvents.ts is "modelled on" their session events; packages/protocol/src/agent-event.ts is a superset of
+  that file (our own code). No upstream source is included in packages/protocol.
+- TypeScript (Apache-2.0) and @types/node (MIT): development dependencies only.

@@ -1,0 +1,168 @@
+{
+ "description": "app-requests-events",
+ "events": [
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 1002,
+   "kind": "turn_started",
+   "requestId": "r1",
+   "input": "edit"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 1003,
+   "kind": "app_request",
+   "requestId": "acp-1",
+   "type": "session/request_permission"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 1004,
+   "kind": "app_answered",
+   "requestId": "acp-1"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 1005,
+   "kind": "app_request",
+   "requestId": "cl-1",
+   "type": "can_use_tool"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 1006,
+   "kind": "app_request_cancelled",
+   "requestId": "cl-1"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 7,
+   "receivedAt": 1007,
+   "kind": "app_request",
+   "requestId": "cx-q",
+   "type": "item/tool/requestUserInput"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 8,
+   "receivedAt": 1008,
+   "kind": "app_request",
+   "requestId": "term-1",
+   "type": "terminal/create"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 9,
+   "receivedAt": 1009,
+   "kind": "app_request",
+   "requestId": "odd-1",
+   "type": "vendor/new_thing"
+  },
+  {
+   "sessionId": "sess-root",
+   "agentPath": [],
+   "seq": 10,
+   "receivedAt": 1010,
+   "kind": "turn_ended",
+   "outcome": {
+    "kind": "completed"
+   }
+  }
+ ],
+ "ctx": {
+  "streamId": "stream-1",
+  "appRequests": {
+   "acp-1": {
+    "type": "session/request_permission",
+    "native": {
+     "sessionId": "x",
+     "toolCall": {
+      "toolCallId": "tc-7",
+      "title": "Edit src/a.ts"
+     },
+     "options": [
+      {
+       "optionId": "opt-allow",
+       "name": "Allow once",
+       "kind": "allow_once"
+      },
+      {
+       "optionId": "opt-always",
+       "name": "Always allow",
+       "kind": "allow_always"
+      },
+      {
+       "optionId": "opt-no",
+       "name": "Reject",
+       "kind": "reject_once"
+      }
+     ]
+    }
+   },
+   "cl-1": {
+    "type": "can_use_tool",
+    "native": {
+     "type": "control_request",
+     "request_id": "cl-1",
+     "request": {
+      "subtype": "can_use_tool",
+      "tool_name": "Bash",
+      "tool_use_id": "toolu_9",
+      "input": {
+       "command": "rm -rf build"
+      },
+      "permission_suggestions": [
+       {
+        "type": "addRules"
+       }
+      ]
+     }
+    }
+   },
+   "cx-q": {
+    "type": "item/tool/requestUserInput",
+    "native": {
+     "itemId": "it-3",
+     "questions": [
+      {
+       "id": "lang",
+       "header": "Language",
+       "question": "Which language?",
+       "isOther": true,
+       "options": [
+        {
+         "label": "TypeScript",
+         "description": "typed JS"
+        },
+        {
+         "label": "Python"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "appAnswers": {
+   "acp-1": {
+    "outcome": {
+     "outcome": "selected",
+     "optionId": "opt-always"
+    }
+   }
+  }
+ }
+}

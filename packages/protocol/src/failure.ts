@@ -1,0 +1,62 @@
+/**
+ * Failure classification for a failed turn. Classes are OAR's `FailureClass` (oar packages/oar/src/contracts/failure.ts,
+ * Apache-2.0; re-declared structurally, no runtime dependency). `FAILURE_INFO` is our own table: how a client should
+ * present / retry each class (fixes fluidity-a §AnywhereAI缺口 #7: auth vs quota were indistinguishable).
+ */
+import { z } from 'zod'
+import { looseObject, IsoInstant } from './common.ts'
+
+export const FAILURE_CLASSES = [
+  'auth', 'quota', 'rate_limited', 'billing', 'model_unavailable', 'input_too_large', 'invalid_request',
+  'overloaded', 'provider', 'runtime_exited', 'limit_reached', 'output_schema', 'unknown',
+] as const
+export const FailureClassSchema = z.enum(FAILURE_CLASSES)
+export type FailureClass = z.infer<typeof FailureClassSchema>
+
+export interface FailureInfo {
+  /** i18n key suffix: `failure.<class>`. */
+  readonly i18nKey: string
+  /** Same input may succeed later without user action (wait/backoff). */
+  readonly retryable: boolean
+  /** What the human must do, if anything. */
+  readonly userAction: 'login' | 'wait' | 'pay_or_upgrade' | 'shorten_input' | 'change_model' | 'fix_request' | 'restart_agent' | 'none'
+}
+
+export const FAILURE_INFO: Record<FailureClass, FailureInfo> = {
+  auth: { i18nKey: 'failure.auth', retryable: false, userAction: 'login' },
+  quota: { i18nKey: 'failure.quota', retryable: false, userAction: 'wait' },
+  rate_limited: { i18nKey: 'failure.rate_limited', retryable: true, userAction: 'wait' },
+  billing: { i18nKey: 'failure.billing', retryable: false, userAction: 'pay_or_upgrade' },
+  model_unavailable: { i18nKey: 'failure.model_unavailable', retryable: false, userAction: 'change_model' },
+  input_too_large: { i18nKey: 'failure.input_too_large', retryable: false, userAction: 'shorten_input' },
+  invalid_request: { i18nKey: 'failure.invalid_request', retryable: false, userAction: 'fix_request' },
+  overloaded: { i18nKey: 'failure.overloaded', retryable: true, userAction: 'wait' },
+  provider: { i18nKey: 'failure.provider', retryable: true, userAction: 'none' },
+  runtime_exited: { i18nKey: 'failure.runtime_exited', retryable: false, userAction: 'restart_agent' },
+  limit_reached: { i18nKey: 'failure.limit_reached', retryable: false, userAction: 'none' },
+  output_schema: { i18nKey: 'failure.output_schema', retryable: false, userAction: 'none' },
+  unknown: { i18nKey: 'failure.unknown', retryable: false, userAction: 'none' },
+}
+
+/** Unknown class strings from newer peers degrade to `unknown`. */
+export function failureInfoOf(failure: string): FailureInfo {
+  return (FAILURE_INFO as Record<string, FailureInfo | undefined>)[failure] ?? FAILURE_INFO.unknown
+}
+
+/** TurnOutcome (OAR `TurnOutcome`): completed | aborted | failed{failure,reason,...}. */
+export const TurnOutcomeSchema = z.discriminatedUnion('kind', [
+  looseObject({ kind: z.literal('completed'), structuredOutput: z.json().optional() }),
+  looseObject({ kind: z.literal('aborted') }),
+  looseObject({
+    kind: z.literal('failed'),
+    /** Classes added by a newer 1.x peer decode as `unknown` (open vocabulary, version.ts rule 4). */
+    failure: FailureClassSchema.or(z.string().min(1).max(60).transform((): 'unknown' => 'unknown')),
+    reason: z.string().max(8_000),
+    status: z.number().int().optional(),
+    /** quota: when the quota resets. */
+    resetsAt: IsoInstant.optional(),
+    /** auth: was the credential missing or rejected. */
+    credential: z.enum(['missing', 'rejected']).optional(),
+  }),
+])
+export type TurnOutcome = z.infer<typeof TurnOutcomeSchema>

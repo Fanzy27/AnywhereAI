@@ -1,0 +1,202 @@
+{
+ "description": "records",
+ "records": [
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 0,
+   "receivedAt": 5000,
+   "kind": "request",
+   "id": "open-1",
+   "direction": "toRuntime",
+   "body": {
+    "kind": "open",
+    "placement": "auto"
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 1,
+   "receivedAt": 5001,
+   "kind": "response",
+   "requestId": "open-1",
+   "body": {
+    "kind": "opened",
+    "placement": "isolated"
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 2,
+   "receivedAt": 5002,
+   "kind": "request",
+   "id": "prompt-1",
+   "direction": "toRuntime",
+   "body": {
+    "kind": "prompt",
+    "inputId": "55555555-5555-4555-8555-555555555555",
+    "input": "fix the bug",
+    "origin": {
+     "kind": "automation",
+     "source": "chief"
+    }
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 3,
+   "receivedAt": 5003,
+   "kind": "frame",
+   "body": {
+    "type": "assistant",
+    "native": {
+     "type": "assistant",
+     "message": {
+      "id": "msg_1"
+     }
+    },
+    "events": [
+     {
+      "kind": "reasoning",
+      "content": {
+       "kind": "text",
+       "text": "hmm"
+      },
+      "messageId": "msg_1"
+     },
+     {
+      "kind": "text_delta",
+      "text": "Looking.",
+      "messageId": "msg_1"
+     },
+     {
+      "kind": "tool_call_started",
+      "callId": "toolu_1",
+      "tool": "Edit",
+      "input": "a.ts"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 4,
+   "receivedAt": 5004,
+   "kind": "request",
+   "id": "perm-1",
+   "direction": "toApp",
+   "body": {
+    "kind": "native",
+    "type": "session/request_permission",
+    "native": {
+     "toolCall": {
+      "toolCallId": "toolu_1",
+      "title": "Edit a.ts"
+     },
+     "options": [
+      {
+       "optionId": "y",
+       "name": "Yes",
+       "kind": "allow_once"
+      },
+      {
+       "optionId": "n",
+       "name": "No",
+       "kind": "reject_once"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 5,
+   "receivedAt": 5005,
+   "kind": "response",
+   "requestId": "perm-1",
+   "body": {
+    "kind": "answered",
+    "native": {
+     "outcome": {
+      "outcome": "selected",
+      "optionId": "y"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 6,
+   "receivedAt": 5006,
+   "kind": "frame",
+   "body": {
+    "type": "result",
+    "native": {},
+    "elided": true,
+    "events": [
+     {
+      "kind": "tool_call_ended",
+      "callId": "toolu_1",
+      "result": "ok"
+     },
+     {
+      "kind": "turn_ended",
+      "outcome": {
+       "kind": "completed"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 7,
+   "receivedAt": 5007,
+   "kind": "request",
+   "id": "prompt-2",
+   "direction": "toRuntime",
+   "body": {
+    "kind": "prompt",
+    "input": "again"
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 8,
+   "receivedAt": 5008,
+   "kind": "response",
+   "requestId": "prompt-2",
+   "body": {
+    "kind": "rejected",
+    "code": "busy",
+    "reason": "turn active"
+   }
+  },
+  {
+   "sessionId": "sess-rec",
+   "agentPath": [],
+   "seq": 9,
+   "receivedAt": 5009,
+   "kind": "response",
+   "requestId": "",
+   "body": {
+    "kind": "exited",
+    "code": 0
+   }
+  }
+ ],
+ "ctx": {
+  "streamId": "stream-r",
+  "requestActions": {
+   "prompt-2": "prompt"
+  }
+ }
+}

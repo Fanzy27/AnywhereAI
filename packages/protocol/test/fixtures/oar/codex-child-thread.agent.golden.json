@@ -1,0 +1,82 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "tool.start",
+  "callId": "spawn-1",
+  "name": "agent",
+  "kind": "other",
+  "title": "spawn worker",
+  "input": "spawn worker",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "agent.link",
+  "parent": "sess-root",
+  "child": "thread-child-1",
+  "via": "tool_call",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "task.start",
+  "taskId": "t-9",
+  "taskType": "agent",
+  "toolCallId": "spawn-1",
+  "childSessionId": "thread-child-1",
+  "background": true,
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "text.delta",
+  "id": "item-1",
+  "text": "child says hi",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "task.update",
+  "taskId": "t-9",
+  "status": "running",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "task.end",
+  "taskId": "t-9",
+  "status": "completed",
+  "at": 1008,
+  "seq": 7
+ },
+ {
+  "t": "text.end",
+  "id": "item-1",
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1009,
+  "seq": 8
+ }
+]

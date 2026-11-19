@@ -1,0 +1,164 @@
+[
+ {
+  "t": "turn.start",
+  "turn": 1,
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1002,
+  "seq": 1
+ },
+ {
+  "t": "approval.request",
+  "requestId": "acp-1",
+  "callId": "tc-7",
+  "action": "Edit src/a.ts",
+  "options": [
+   {
+    "id": "opt-allow",
+    "kind": "allow_once",
+    "name": "Allow once",
+    "nativeKind": "allow_once"
+   },
+   {
+    "id": "opt-always",
+    "kind": "allow_always",
+    "name": "Always allow",
+    "nativeKind": "allow_always"
+   },
+   {
+    "id": "opt-no",
+    "kind": "deny",
+    "name": "Reject",
+    "nativeKind": "reject_once"
+   }
+  ],
+  "requestKind": "approval",
+  "optionsSource": "native",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "state",
+  "state": "waiting_user",
+  "at": 1003,
+  "seq": 2
+ },
+ {
+  "t": "approval.resolve",
+  "requestId": "acp-1",
+  "decision": "allow_always",
+  "by": "auto",
+  "optionId": "opt-always",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1004,
+  "seq": 3
+ },
+ {
+  "t": "approval.request",
+  "requestId": "cl-1",
+  "callId": "toolu_9",
+  "action": "Bash",
+  "detail": "{\"command\":\"rm -rf build\"}",
+  "options": [
+   {
+    "id": "allow_once",
+    "kind": "allow_once",
+    "name": "Allow once"
+   },
+   {
+    "id": "allow_always",
+    "kind": "allow_always",
+    "name": "Always allow"
+   },
+   {
+    "id": "deny",
+    "kind": "deny",
+    "name": "Deny"
+   }
+  ],
+  "requestKind": "approval",
+  "optionsSource": "synthesized",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "state",
+  "state": "waiting_user",
+  "at": 1005,
+  "seq": 4
+ },
+ {
+  "t": "request.cancel",
+  "requestId": "cl-1",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "state",
+  "state": "running",
+  "at": 1006,
+  "seq": 5
+ },
+ {
+  "t": "question.request",
+  "requestId": "cx-q",
+  "questions": [
+   {
+    "id": "lang",
+    "text": "Which language?",
+    "header": "Language",
+    "options": [
+     {
+      "id": "TypeScript",
+      "label": "TypeScript",
+      "hint": "typed JS"
+     },
+     {
+      "id": "Python",
+      "label": "Python"
+     }
+    ],
+    "allowOther": true
+   }
+  ],
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "state",
+  "state": "waiting_user",
+  "at": 1007,
+  "seq": 6
+ },
+ {
+  "t": "approval.request",
+  "requestId": "odd-1",
+  "action": "vendor/new_thing",
+  "options": [],
+  "requestKind": "unknown",
+  "at": 1009,
+  "seq": 8
+ },
+ {
+  "t": "turn.end",
+  "turn": 1,
+  "reason": "done",
+  "at": 1010,
+  "seq": 9
+ },
+ {
+  "t": "state",
+  "state": "idle",
+  "at": 1010,
+  "seq": 9
+ }
+]

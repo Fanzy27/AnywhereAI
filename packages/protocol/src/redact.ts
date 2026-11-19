@@ -1,0 +1,38 @@
+/**
+ * Log hygiene: tokens never reach logs (dev-standards §3/§4). Own work.
+ * `redact` deep-copies a value masking secret-looking keys and token-looking strings; `describeFrame` gives a log-safe
+ * one-line summary that never includes params/results at all (preferred for routine logging).
+ */
+import type { Frame } from './frames.ts'
+
+const SECRET_KEY = /^(device_?token|pairing_?code|token|access_?token|refresh_?token|id_?token|authorization|cookie|set-cookie|password|passwd|secret|api_?key|x-api-key|private_?key|ticket)$/i
+const SECRET_VALUE: readonly RegExp[] = [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, /\bsk-[A-Za-z0-9._-]{8,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g]
+export const REDACTED = '[redacted]'
+
+function scrubString(s: string): string {
+  let out = s
+  for (const re of SECRET_VALUE) out = out.replace(re, REDACTED)
+  return out
+}
+
+export function redact(value: unknown, depth = 0): unknown {
+  if (depth > 32) return REDACTED
+  if (typeof value === 'string') return scrubString(value)
+  if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1))
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [key, v] of Object.entries(value)) out[key] = SECRET_KEY.test(key) ? REDACTED : redact(v, depth + 1)
+    return out
+  }
+  return value
+}
+
+export interface FrameSummary { type: Frame['type']; id?: string; method?: string; ok?: boolean; errorCode?: string; hasIdempotencyKey?: boolean }
+/** Log-safe summary: identifiers and outcome only, never payloads. */
+export function describeFrame(f: Frame): FrameSummary {
+  switch (f.type) {
+    case 'request': return { type: 'request', id: f.id, method: f.method, hasIdempotencyKey: f.idempotencyKey !== undefined }
+    case 'response': return f.ok ? { type: 'response', id: f.id, ok: true } : { type: 'response', id: f.id, ok: false, errorCode: f.error.code }
+    case 'notification': return f.id === undefined ? { type: 'notification', method: f.method } : { type: 'notification', id: f.id, method: f.method }
+  }
+}
