@@ -14,6 +14,7 @@ import {
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
+import type { AnswerInput } from '../hub/hub.ts'
 import type { Config } from '../config.ts'
 import type { Log } from '../util/logger.ts'
 import type { Principal } from '../auth/service.ts'
@@ -33,6 +34,14 @@ const MessageBody = z.object({
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const AnswerBody = z.object({
+  requestId: Id,
+  by: z.enum(['user', 'chief']).default('user'),
+  decision: z.enum(['allow_once', 'allow_always', 'deny']).optional(),
+  optionId: Id.optional(),
+  answers: z.record(z.string(), z.string().max(100_000)).optional(),
+  idempotencyKey: z.string().min(8).max(128).regex(/^[A-Za-z0-9._:\-]+$/).optional(),
+})
 const OpenBody = z.object({
   deviceId: Id, agentId: Id, mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
   writes: z.boolean().default(false), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
@@ -184,6 +193,23 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow }: ServerDep
     const { id } = parse(IdParam, req.params)
     await hub.auth.audit(p, 'session.archive', 'session', id, {})
     return hub.archiveSession(id)
+  })
+  app.post('/api/v1/sessions/:id/answers', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(AnswerBody, req.body)
+    const input: AnswerInput = {
+      requestId: b.requestId, by: b.by,
+      ...(b.decision ? { decision: b.decision } : {}),
+      ...(b.optionId ? { optionId: b.optionId } : {}),
+      ...(b.answers ? { answers: b.answers } : {}),
+      ...(b.idempotencyKey ? { idempotencyKey: b.idempotencyKey } : {}),
+    }
+    const r = await hub.answerRequest(id, input)
+    // Audit: who answered what; never log the free-text answer content beyond the option id (privacy §3)
+    await hub.auth.audit(p, 'session.answer', 'session', id, { requestId: b.requestId, by: b.by, ...(b.decision ? { decision: b.decision } : {}), ...(b.optionId ? { optionId: b.optionId } : {}), accepted: r.accepted })
+    void reply.status(202)
+    return { accepted: r.accepted }
   })
 
   // ── live stream (SSE) ─────────────────────────────────────────────────────────────────────────────────

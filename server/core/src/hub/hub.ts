@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, type SessionMeta, type DeliverParams, type DeliverResult, type NodeHello, type MethodName, type ParamsOf, type ResultOf, type Presence } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, type SessionMeta, type DeliverParams, type DeliverResult, type NodeHello, type MethodName, type ParamsOf, type ResultOf, type Presence } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -18,6 +18,14 @@ import { newId } from '../util/ids.ts'
 
 export interface HubDeps { db: Db; log: Log; cfg: Config; auth: AuthService; store: SessionStore; fanout: Fanout; serverVersion: string }
 export interface DeliverInput { text: string; when: DeliverParams['when']; inputId?: string | undefined; clientMessageId?: string | undefined; origin?: DeliverParams['origin'] | undefined; attachments?: DeliverParams['attachments'] | undefined }
+
+export interface AnswerInput {
+  requestId: string; by: 'user' | 'chief'
+  decision?: 'allow_once' | 'allow_always' | 'deny' | undefined
+  optionId?: string | undefined
+  answers?: Record<string, string> | undefined
+  idempotencyKey?: string | undefined
+}
 
 export interface OpenSessionInput {
   deviceId: string; agentId: string; mode: 'new' | 'resume' | 'attach'; cwd?: string | undefined; title?: string | undefined; writes?: boolean | undefined
@@ -194,6 +202,66 @@ export class Hub {
       await this.store.archive(sessionId)
     }
     return { archived: r.archived }
+  }
+
+  /**
+   * Answer a pending app_request by calling node.session.answer on the owning device.
+   * Idempotent by idempotencyKey (same key+params replays first response; same key different params => E_CONFLICT).
+   * Device offline => E_DEVICE_OFFLINE (never queued). Timeout/disconnect mid-call => E_OUTCOME_UNKNOWN
+   * (side-effecting, no auto-retry; the client must wait for the app_resolved timeline event).
+   * The requestId must be a currently pending request for the session (unknown/already-resolved => E_CONFLICT).
+   */
+  async answerRequest(sessionId: string, input: AnswerInput): Promise<{ accepted: boolean }> {
+    const s = await this.store.require(sessionId)
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+
+    // Validate requestId is a currently pending request
+    const pending: string[] = s.pending_requests
+    if (!pending.includes(input.requestId)) throw new ProtocolError('E_CONFLICT', `requestId ${input.requestId} is not a pending app_request for this session (unknown or already resolved)`)
+
+    // Enforce answer text size limits (question answers: each value <= 10_000 bytes UTF-8)
+    if (input.answers) {
+      for (const [k, v] of Object.entries(input.answers)) {
+        if (utf8ByteLength(v) > LIMITS.digest.replyText * 10) throw new ProtocolError('E_PAYLOAD_TOO_LARGE', `answer value for "${k}" exceeds the size limit`)
+      }
+    }
+
+    const params: ParamsOf<'node.session.answer'> = {
+      sessionId, requestId: input.requestId, by: input.by,
+      ...(input.decision ? { decision: input.decision } : {}),
+      ...(input.optionId ? { optionId: input.optionId } : {}),
+      ...(input.answers ? { answers: input.answers } : {}),
+    }
+    const ph = createHash('sha256').update(JSON.stringify({ r: input.requestId, by: input.by, d: input.decision ?? null, o: input.optionId ?? null, a: input.answers ?? null })).digest('hex')
+    const now = Date.now()
+
+    // ledger: insert-or-read (idempotencyKey)
+    if (input.idempotencyKey) {
+      const ins = await this.db.query(
+        `INSERT INTO answer_ledger(session_id, idempotency_key, request_id, params_hash, status, created_at, updated_at) VALUES ($1,$2,$3,$4,'sending',$5,$5) ON CONFLICT DO NOTHING`,
+        [sessionId, input.idempotencyKey, input.requestId, ph, now])
+      if ((ins.rowCount ?? 0) === 0) {
+        const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean } | null }>(
+          `SELECT params_hash, status, result FROM answer_ledger WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey])).rows[0]
+        if (!ex) throw new ProtocolError('E_INTERNAL', 'answer ledger race')
+        if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
+        if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
+        if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier attempt with this idempotency key has an unknown outcome; verify the app_resolved event, then retry with a new key')
+        // status 'sending' => still in flight
+        throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
+      }
+    }
+
+    try {
+      const res = await this.callDevice(s.device_id, 'node.session.answer', params)
+      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status='acked', result=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, JSON.stringify(res), Date.now()])
+      return { accepted: res.accepted }
+    } catch (e) {
+      const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
+      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, unknown ? 'unknown' : 'sending', Date.now()])
+      throw e
+    }
   }
 
   async shutdown(): Promise<void> {

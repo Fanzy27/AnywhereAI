@@ -1,0 +1,305 @@
+/**
+ * Tests for POST /api/v1/sessions/:id/answers (hub round 2).
+ * Uses a scripted TestDevice (fake device socket) so the hub calls node.session.answer
+ * on a real WebSocket, the same as production. Own work.
+ */
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
+
+let env: Env, dev: TestDevice, devId: string, clientToken: string, readToken: string
+
+before(async () => {
+  env = await makeEnv({ AA_RPC_TIMEOUT_MS: '600' })
+  const dp = await env.pairDevice('ans-dev'); devId = dp.deviceId
+  dev = new TestDevice(env, dp.token, 'ans-dev'); await dev.connect()
+  const cp = await env.pairDevice('ans-cli', 'client', 'write'); clientToken = cp.token
+  const rp = await env.pairDevice('ans-cli-ro', 'client', 'read'); readToken = rp.token
+})
+after(async () => { dev.close(); await env.close() })
+
+/** Create a session with one open app_request on it; returns {sessionId, requestId}. */
+async function makeSessionWithRequest(extra: Record<string, unknown> = {}): Promise<{ sessionId: string; requestId: string }> {
+  const sessionId = env.store.newId('ses')
+  await dev.upsertSession(sessionId)
+  const requestId = 'rq-' + sessionId.slice(4, 12)
+  await dev.append(sessionId, [
+    ev(sessionId, 'turn_started', 1),
+    { ...ev(sessionId, 'app_request', 2), requestId, type: 'approval', requestKind: 'approval', options: [{ id: 'opt-allow', kind: 'allow_once', name: 'Allow once' }], ...extra },
+  ])
+  await waitFor(async () => {
+    const s = await env.store.getRow(sessionId)
+    return s?.pending_requests.includes(requestId) === true
+  })
+  return { sessionId, requestId }
+}
+
+// ── happy path ─────────────────────────────────────────────────────────────────────────────────────
+
+test('answer happy path: device receives node.session.answer with exact params; hub returns accepted; app_resolved appears in timeline and pending list clears', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+
+  // Register handler on the scripted device
+  const received: unknown[] = []
+  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => {
+    received.push(p)
+    // simulate device appending app_resolved to the session timeline
+    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 10), requestId, by: 'user', decision: 'allow_once' } as unknown as Parameters<typeof dev.append>[1][0]])
+    return { accepted: true }
+  })
+
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken,
+    body: { requestId, by: 'user', decision: 'allow_once', optionId: 'opt-allow' },
+  })
+  assert.equal(r.status, 202)
+  assert.equal(r.body.accepted, true)
+
+  // device received exactly the right params
+  assert.equal(received.length, 1)
+  const sent = received[0] as Record<string, unknown>
+  assert.equal(sent['sessionId'], sessionId)
+  assert.equal(sent['requestId'], requestId)
+  assert.equal(sent['by'], 'user')
+  assert.equal(sent['decision'], 'allow_once')
+  assert.equal(sent['optionId'], 'opt-allow')
+
+  // after app_resolved the pending list must clear
+  await waitFor(async () => {
+    const s = await env.store.getRow(sessionId)
+    return s?.pending_requests.includes(requestId) === false
+  })
+  const snap = await env.http('GET', `/api/v1/sessions/${sessionId}/snapshot`, { token: clientToken })
+  assert.equal(snap.status, 200)
+  assert.ok(!snap.body.pendingRequests?.includes(requestId), 'requestId absent from pendingRequests after answer')
+
+  dev.handlers.delete('node.session.answer')
+})
+
+// ── scope guard ────────────────────────────────────────────────────────────────────────────────────
+
+test('read-scope token → 403 E_FORBIDDEN; device is never called', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  let called = false
+  dev.handlers.set('node.session.answer', () => { called = true; return { accepted: true } })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: readToken, body: { requestId, by: 'user', decision: 'allow_once' },
+  })
+  assert.equal(r.status, 403)
+  assert.equal(r.body.error.code, 'E_FORBIDDEN')
+  assert.equal(called, false)
+  dev.handlers.delete('node.session.answer')
+})
+
+// ── unknown requestId ──────────────────────────────────────────────────────────────────────────────
+
+test('unknown requestId → 409 E_CONFLICT; device is never called', async () => {
+  const { sessionId } = await makeSessionWithRequest()
+  let called = false
+  dev.handlers.set('node.session.answer', () => { called = true; return { accepted: true } })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId: 'rq-does-not-exist', by: 'user', decision: 'allow_once' },
+  })
+  assert.equal(r.status, 409)
+  assert.equal(r.body.error.code, 'E_CONFLICT')
+  assert.equal(called, false)
+  dev.handlers.delete('node.session.answer')
+})
+
+// ── double answer ──────────────────────────────────────────────────────────────────────────────────
+
+test('double answer: second call returns 409 E_CONFLICT (pending is gone); device called exactly once', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  let callCount = 0
+  dev.handlers.set('node.session.answer', () => {
+    callCount++
+    // mark resolved on first call
+    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 20), requestId, by: 'user', decision: 'allow_once' } as unknown as Parameters<typeof dev.append>[1][0]])
+    return { accepted: true }
+  })
+
+  const r1 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId, by: 'user', decision: 'allow_once' },
+  })
+  assert.equal(r1.status, 202)
+
+  // wait for pending to clear
+  await waitFor(async () => !(await env.store.getRow(sessionId))?.pending_requests.includes(requestId))
+
+  const r2 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId, by: 'user', decision: 'allow_once' },
+  })
+  assert.equal(r2.status, 409)
+  assert.equal(r2.body.error.code, 'E_CONFLICT')
+  assert.equal(callCount, 1, 'device called exactly once')
+  dev.handlers.delete('node.session.answer')
+})
+
+// ── idempotent replay ──────────────────────────────────────────────────────────────────────────────
+
+test('idempotent replay: same idempotencyKey + same params replays first response without calling device again', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  let callCount = 0
+  dev.handlers.set('node.session.answer', () => { callCount++; return { accepted: true } })
+
+  const body = { requestId, by: 'user', decision: 'allow_once', idempotencyKey: 'idem-key-replay-1' }
+  const r1 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
+  assert.equal(r1.status, 202)
+  assert.equal(r1.body.accepted, true)
+
+  const r2 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
+  assert.equal(r2.status, 202)
+  assert.equal(r2.body.accepted, true)
+  assert.equal(callCount, 1, 'device called once despite two requests')
+  dev.handlers.delete('node.session.answer')
+})
+
+test('idempotent replay: same idempotencyKey different params → 409 E_CONFLICT', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  dev.handlers.set('node.session.answer', () => ({ accepted: true }))
+  const key = 'idem-key-conflict-2'
+  const r1 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId, by: 'user', decision: 'allow_once', idempotencyKey: key },
+  })
+  assert.equal(r1.status, 202)
+  // different params (different decision)
+  const r2 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId, by: 'user', decision: 'deny', idempotencyKey: key },
+  })
+  assert.equal(r2.status, 409)
+  assert.equal(r2.body.error.code, 'E_CONFLICT')
+  dev.handlers.delete('node.session.answer')
+})
+
+// ── device offline ─────────────────────────────────────────────────────────────────────────────────
+
+test('device offline → E_DEVICE_OFFLINE (503)', async () => {
+  // Create a fresh env with a session whose device is not connected
+  const env2 = await makeEnv({ AA_RPC_TIMEOUT_MS: '600' })
+  try {
+    const dp2 = await env2.pairDevice('offline-dev')
+    const dev2 = new TestDevice(env2, dp2.token, 'offline-dev'); await dev2.connect()
+    const sid = env2.store.newId('ses'); await dev2.upsertSession(sid)
+    const rid = 'rq-offline'; await dev2.append(sid, [{ ...ev(sid, 'app_request', 1), requestId: rid, type: 'approval', requestKind: 'approval' }])
+    await waitFor(async () => (await env2.store.getRow(sid))?.pending_requests.includes(rid) === true)
+    dev2.close()
+    await waitFor(() => !env2.hub.isOnline(dp2.deviceId))
+    const r = await env2.http('POST', `/api/v1/sessions/${sid}/answers`, { body: { requestId: rid, by: 'user', decision: 'allow_once' } })
+    assert.equal(r.status, 503)
+    assert.equal(r.body.error.code, 'E_DEVICE_OFFLINE')
+  } finally { await env2.close() }
+})
+
+// ── device timeout → E_OUTCOME_UNKNOWN ────────────────────────────────────────────────────────────
+
+test('device times out → E_OUTCOME_UNKNOWN (502); device called exactly once', async () => {
+  const env3 = await makeEnv({ AA_RPC_TIMEOUT_MS: '300' })
+  try {
+    const dp3 = await env3.pairDevice('timeout-dev')
+    const dev3 = new TestDevice(env3, dp3.token, 'timeout-dev'); await dev3.connect()
+    const sid = env3.store.newId('ses'); await dev3.upsertSession(sid)
+    const rid = 'rq-timeout'
+    await dev3.append(sid, [{ ...ev(sid, 'app_request', 1), requestId: rid, type: 'approval', requestKind: 'approval' }])
+    await waitFor(async () => (await env3.store.getRow(sid))?.pending_requests.includes(rid) === true)
+    let callCount = 0
+    // handler never replies (timeout)
+    dev3.handlers.set('node.session.answer', () => { callCount++; return new Promise(() => {}) })
+    const r = await env3.http('POST', `/api/v1/sessions/${sid}/answers`, { body: { requestId: rid, by: 'user', decision: 'allow_once' } })
+    assert.equal(r.status, 502)
+    assert.equal(r.body.error.code, 'E_OUTCOME_UNKNOWN')
+    assert.equal(callCount, 1, 'device called exactly once')
+    dev3.close()
+  } finally { await env3.close() }
+})
+
+// ── cross-device answer rejected ───────────────────────────────────────────────────────────────────
+
+test('answer for a session owned by another device → E_SESSION_NOT_FOUND or E_DEVICE_OFFLINE', async () => {
+  // Create a session on dev, then try to answer it with a client that is fine,
+  // but patch it so the session device_id points at another device that is online.
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  // Create a second device; then manipulate the session row to point to it.
+  const dp2 = await env.pairDevice('cross-dev-b')
+  const dev2 = new TestDevice(env, dp2.token, 'cross-dev-b'); await dev2.connect()
+  // Flip device_id to the second device (it's online but doesn't own the session)
+  await env.db.query(`UPDATE sessions SET device_id=$2 WHERE id=$1`, [sessionId, dp2.deviceId])
+  // dev2 has no handler for node.session.answer so it'll return E_UNSUPPORTED_METHOD
+  // The hub should still route to it, the request itself will error — but the key
+  // assertion is that the original device (dev) is NOT called.
+  let devCalled = false
+  dev.handlers.set('node.session.answer', () => { devCalled = true; return { accepted: true } })
+  // The session is pending from a different device; pending check still passes (we just changed device_id).
+  // The call will go to dev2 which has no handler, so it'll get an error from the scripted device.
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, {
+    token: clientToken, body: { requestId, by: 'user', decision: 'allow_once' },
+  })
+  assert.equal(devCalled, false, 'original device must not be called')
+  // The result should be an error (either E_UNSUPPORTED_METHOD from dev2 or similar — not 2xx)
+  assert.ok(r.status >= 400, `expected error status, got ${String(r.status)}`)
+  dev.handlers.delete('node.session.answer')
+  dev2.close()
+})
+
+// ── pending visibility for late clients ───────────────────────────────────────────────────────────
+
+test('pending requests visible in snapshot for a client that connects after app_request was raised', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  const snap = await env.http('GET', `/api/v1/sessions/${sessionId}/snapshot`, { token: clientToken })
+  assert.equal(snap.status, 200)
+  assert.ok(Array.isArray(snap.body.pendingRequests), 'pendingRequests is array')
+  assert.ok(snap.body.pendingRequests.includes(requestId), 'requestId present in pendingRequests')
+  // also check richer details
+  const details: Array<{ id: string; kind: string }> = snap.body.pendingRequestDetails ?? []
+  const detail = details.find((d) => d.id === requestId)
+  assert.ok(detail, 'pendingRequestDetails contains the pending request')
+  assert.ok(detail?.kind, 'kind field present')
+})
+
+// ── doc path multi-segment ─────────────────────────────────────────────────────────────────────────
+
+test('GET /api/v1/docs/* accepts multi-segment paths', async () => {
+  const cp = await env.pairDevice('doc-cli', 'client', 'write')
+  // Create a nested doc
+  const r = await env.http('POST', '/api/v1/docs/commit', {
+    token: cp.token,
+    body: { session: 'ui', lang: 'en', writes: [{ path: 'projects/paper-a/log', body: '---\ntype: note\ncreated: 2026-11-18\n---\n# Log\n' }] },
+  })
+  assert.equal(r.status, 200)
+  assert.ok(r.body.ok)
+
+  // multi-segment wildcard form
+  const r2 = await env.http('GET', '/api/v1/docs/projects/paper-a/log', { token: cp.token })
+  assert.equal(r2.status, 200)
+  assert.equal(r2.body.doc.path, 'projects/paper-a/log')
+
+  // legacy URL-encoded single-segment form
+  const r3 = await env.http('GET', '/api/v1/docs/' + encodeURIComponent('projects/paper-a/log'), { token: cp.token })
+  assert.equal(r3.status, 200)
+  assert.equal(r3.body.doc.path, 'projects/paper-a/log')
+
+  // unknown path → 404
+  const r4 = await env.http('GET', '/api/v1/docs/projects/paper-a/missing', { token: cp.token })
+  assert.equal(r4.status, 404)
+})
+
+test('GET /api/v1/docs/* rejects path traversal attempts', async () => {
+  const cp = await env.pairDevice('doc-cli-trav', 'client', 'read')
+  for (const bad of ['../etc/passwd', '..%2fetc%2fpasswd', 'a//b', 'a/./b', '\x00evil']) {
+    const r = await env.http('GET', '/api/v1/docs/' + bad, { token: cp.token })
+    assert.ok(r.status === 400 || r.status === 404, `expected 400/404 for "${bad}", got ${String(r.status)}`)
+  }
+})
+
+test('GET /api/v1/docs/revisions/* serves revisions for multi-segment path', async () => {
+  const cp = await env.pairDevice('doc-cli-rev', 'client', 'write')
+  await env.http('POST', '/api/v1/docs/commit', {
+    token: cp.token,
+    body: { session: 'ui', lang: 'en', writes: [{ path: 'journal/2026/11/2026-11-20', body: '---\ntype: daily\ncreated: 2026-11-20\n---\n# Day\n\n## Focus\n\n## Notes\n' }] },
+  })
+  const r = await env.http('GET', '/api/v1/docs/revisions/journal/2026/11/2026-11-20', { token: cp.token })
+  assert.equal(r.status, 200)
+  assert.ok(Array.isArray(r.body.revisions))
+  // legacy path/:path/revisions form
+  const r2 = await env.http('GET', '/api/v1/docs/' + encodeURIComponent('journal/2026/11/2026-11-20') + '/revisions', { token: cp.token })
+  assert.equal(r2.status, 200)
+})

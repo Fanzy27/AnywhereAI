@@ -43,6 +43,16 @@ export const EventsAfterResponseSchema = looseObject({
 export type EventsAfterResponse = z.infer<typeof EventsAfterResponseSchema>
 
 export const SnapshotRequestSchema = looseObject({ sessionId: Id, limit: pageLimit.default(LIMITS.defaultPageEvents) })
+/** Summary of a pending app_request exposed in snapshots so a client joining after the request was raised can render and answer it. */
+export const PendingRequestSummarySchema = looseObject({
+  id: Id,
+  /** 'approval' | 'question' | unknown subtypes kept as-is */
+  kind: z.string().max(200),
+  options: z.array(looseObject({ id: Id, kind: z.string().max(100), name: z.string().max(500) })).max(20).optional(),
+  questions: z.array(looseObject({ id: Id, text: z.string().max(10_000) })).max(50).optional(),
+})
+export type PendingRequestSummary = z.infer<typeof PendingRequestSummarySchema>
+
 export const SnapshotResponseSchema = looseObject({
   session: SessionMetaSchema,
   /** Watermark: the snapshot reflects every event with seq <= asOfSeq. */
@@ -54,8 +64,10 @@ export const SnapshotResponseSchema = looseObject({
   /** seq of the oldest event in `events`; use as `beforeOrderSeq` to page back. */
   oldestOrderSeq: Seq.nullable(),
   queue: SessionQueueStateSchema.optional(),
-  /** app_request ids still waiting for an answer as of asOfSeq. */
+  /** app_request ids still waiting for an answer as of asOfSeq (kept for backward compat). */
   pendingRequests: z.array(Id).max(100).optional(),
+  /** Richer summaries of pending app_requests (id + kind + options/questions) so clients can render and answer after joining. */
+  pendingRequestDetails: z.array(PendingRequestSummarySchema).max(100).optional(),
   serverTime: EpochMs,
 })
 export type SnapshotResponse = z.infer<typeof SnapshotResponseSchema>

@@ -5,6 +5,9 @@
  *    the admin token is `full`.
  *  - rate limits: shared per-IP REST limiter + a per-principal write limiter (AA_DOC_WRITES_PER_MIN, default 120/min) on commit/revert/approvals/mark-read.
  *  - failures of a commit are returned as the CommitResult itself ({ok:false, code, issues}) with an HTTP status derived from `code`.
+ *  - multi-segment doc paths: GET /api/v1/docs/* accepts real multi-segment paths (projects/paper-a/log) and the legacy
+ *    URL-encoded single-segment form (projects%2Fpaper-a%2Flog) — both decode to the same validated path. Revisions
+ *    are served at GET /api/v1/docs/revisions/* to avoid a trailing /revisions segment ambiguity with the wildcard.
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
@@ -33,6 +36,20 @@ const MarkReadBody = z.object({ sessionId: SessionStr, session: SessionStr, guid
 const ApprovalBody = z.object({ session: SessionStr, items: z.array(z.object({ path: DocPath, body: z.string().max(MAX_BODY_CHARS).nullable() })).min(1).max(200), ttlSeconds: z.number().int().min(10).max(3_600).default(600) })
 
 const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_SHARD_PATH: 422, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
+
+/**
+ * Decode a doc path from a Fastify wildcard param (`*`).
+ * Fastify stores everything after the prefix in params['*'], URL-decoded (each segment separately).
+ * We also accept the legacy form where the entire path was URL-encoded as one segment in the
+ * old `:path` slot (e.g. `projects%2Fpaper-a%2Flog`).
+ * Returns the decoded path string, or throws E_NOT_FOUND / E_VALIDATION on invalid input.
+ */
+function decodePath(raw: string | undefined, parse: <T extends z.ZodType>(s: T, v: unknown) => z.infer<T>): string {
+  if (raw === undefined || raw === '') throw new ProtocolError('E_NOT_FOUND', 'document not found')
+  // Fastify wildcard already URL-decoded each segment; validate directly.
+  const { path } = parse(PathParam, { path: raw })
+  return path
+}
 
 export interface DocRoutesDeps {
   hub: Hub; log: Log; cfg: Config
@@ -103,19 +120,46 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const q = parse(ListQuery, req.query)
     return listDocs(d.hub.db, q)
   })
-  app.get('/api/v1/docs/:path', async (req) => {
+
+  // Multi-segment wildcard: GET /api/v1/docs/* accepts paths like `projects/paper-a/log` directly,
+  // AND the legacy form where the entire path was URL-encoded as a single segment in `:path`
+  // (e.g. /api/v1/docs/projects%2Fpaper-a%2Flog). Fastify matches `:path` only when the
+  // whole remainder is a single URL-decoded token with no unencoded slashes, so both forms
+  // are handled cleanly by keeping both routes.
+  const handleDocGet = async (req: FastifyRequest, path: string): Promise<unknown> => {
     await auth(req)
-    const { path } = parse(PathParam, req.params)
+    const docPath = decodePath(path, parse)
     const q = parse(GetQuery, req.query)
-    const doc = await getDoc(d.hub.db, path, q)
-    if (!doc) throw new ProtocolError('E_NOT_FOUND', 'document not found')
+    const doc = await getDoc(d.hub.db, docPath, q)
+    if (!doc) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
     return { doc }
+  }
+  // Wildcard route (new, multi-segment)
+  app.get('/api/v1/docs/*', async (req) => {
+    const params = req.params as Record<string, string>
+    return handleDocGet(req, params['*'] ?? '')
+  })
+  // Legacy single-segment encoded form kept for backward compat
+  app.get('/api/v1/docs/:path', async (req) => {
+    const params = req.params as Record<string, string>
+    return handleDocGet(req, params['path'] ?? '')
+  })
+
+  // Revisions: served at /api/v1/docs/revisions/* to avoid trailing /revisions colliding with
+  // the wildcard above. The legacy single-segment form /api/v1/docs/:path/revisions is also kept.
+  const handleRevGet = async (req: FastifyRequest, path: string): Promise<unknown> => {
+    await auth(req)
+    const docPath = decodePath(path, parse)
+    const q = parse(RevQuery, req.query)
+    return getRevisions(d.hub.db, docPath, { limit: q.limit, ...(q.before !== undefined ? { before: q.before } : {}), includeBody: q.includeBody === 'true' })
+  }
+  app.get('/api/v1/docs/revisions/*', async (req) => {
+    const params = req.params as Record<string, string>
+    return handleRevGet(req, params['*'] ?? '')
   })
   app.get('/api/v1/docs/:path/revisions', async (req) => {
-    await auth(req)
-    const { path } = parse(PathParam, req.params)
-    const q = parse(RevQuery, req.query)
-    return getRevisions(d.hub.db, path, { limit: q.limit, ...(q.before !== undefined ? { before: q.before } : {}), includeBody: q.includeBody === 'true' })
+    const params = req.params as Record<string, string>
+    return handleRevGet(req, params['path'] ?? '')
   })
   const search = async (req: FastifyRequest): Promise<unknown> => {
     await auth(req)

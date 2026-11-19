@@ -10,7 +10,7 @@
  *  - Reads (snapshot / after / history) run in one REPEATABLE READ READ ONLY transaction so the watermark and the rows agree.
  */
 import { ProtocolError, LIMITS, QUEUE_LIMIT, formatCursor, type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionQueueState,
-  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue } from '@anywhereai/protocol'
+  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
@@ -282,9 +282,30 @@ export class SessionStore {
         `SELECT seq, agent_path, payload, source, received_at FROM session_events WHERE session_id=$1 AND seq <= $2 ORDER BY seq DESC LIMIT $3`, [sessionId, s.last_seq, lim + 1])).rows
       const hasMoreBefore = rows.length > lim
       const win = rows.slice(0, lim).reverse()
+
+      // Build PendingRequestSummary for the still-open request ids so a client joining late
+      // can render and answer them. We scan ALL events in the window (not just the page) for
+      // app_request bodies; pending ids not covered by the window still appear in the id list.
+      const pendingIds: string[] = s.pending_requests
+      const detailMap = new Map<string, PendingRequestSummary>()
+      for (const r of win) {
+        const p = r.payload as Record<string, unknown>
+        const kind = p['kind']
+        const rid = p['requestId']
+        if (kind === 'app_request' && typeof rid === 'string' && pendingIds.includes(rid)) {
+          const rkind = typeof p['requestKind'] === 'string' ? p['requestKind'] : (typeof p['type'] === 'string' ? p['type'] : 'unknown')
+          const summary: PendingRequestSummary = { id: rid, kind: rkind }
+          if (Array.isArray(p['options'])) summary.options = (p['options'] as Array<Record<string, unknown>>).map((o) => ({ id: String(o['id'] ?? ''), kind: String(o['kind'] ?? ''), name: String(o['name'] ?? '') }))
+          if (Array.isArray(p['questions'])) summary.questions = (p['questions'] as Array<Record<string, unknown>>).map((q) => ({ id: String(q['id'] ?? ''), text: String(q['text'] ?? '') }))
+          detailMap.set(rid, summary)
+        }
+      }
+      const pendingRequestDetails: PendingRequestSummary[] = pendingIds.map((id) => detailMap.get(id) ?? { id, kind: 'unknown' })
+
       return {
         session: rowToMeta(s), asOfSeq: s.last_seq, cursor: formatCursor(s.last_seq), events: win.map((r) => rowToEvent(sessionId, r)),
-        hasMoreBefore, oldestOrderSeq: win[0]?.seq ?? null, queue: this.queueOf(s), pendingRequests: s.pending_requests, serverTime: this.now(),
+        hasMoreBefore, oldestOrderSeq: win[0]?.seq ?? null, queue: this.queueOf(s), pendingRequests: s.pending_requests,
+        pendingRequestDetails, serverTime: this.now(),
       }
     })
   }
