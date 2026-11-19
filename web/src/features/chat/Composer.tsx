@@ -21,12 +21,14 @@ type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
 
-export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, suggestions, onSend, onStop, onCommand, usage }: {
+export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, suggestions, onSend, onStop, onCommand, usage, attachDisabled }: {
   name: string; cli: boolean; engineId?: string; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; canSteer: boolean; disabled: boolean; notes: string[]; suggestions?: string[]
   onSend: (text: string, attachments: UserAttachment[]) => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number }
+  /** When set, the attachment button, drag-drop and paste-of-files are disabled with this string as the tooltip/reason. Long paste→card is not affected. */
+  attachDisabled?: string
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -114,8 +116,8 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const canSend = !disabled && (!!text.trim() || attachments.length > 0)
 
   return (
-    <div className="chat-composer cx-composer" onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }} onDragLeave={() => setDrag(false)}
-      onDrop={(e) => { e.preventDefault(); setDrag(false); if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
+    <div className="chat-composer cx-composer" onDragOver={(e) => { if (attachDisabled) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }} onDragLeave={() => setDrag(false)}
+      onDrop={(e) => { e.preventDefault(); setDrag(false); if (!attachDisabled && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
       {!text && !attachments.length && suggestions?.length ? <div className="chat-suggest" role="group" aria-label={t('chat.suggest')}>{suggestions.map((c) => <button key={c} onClick={() => { set({ text: c }); ta.current?.focus() }}>{c}</button>)}</div> : null}
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
       {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{c.label ?? t(c.labelKey)}</span></button></li>)}</ul>}
@@ -127,7 +129,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
         <textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={busy ? t('cx.input.busy') : t('chat.input.ph2', { name })}
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); void addFiles(files); return }
+            const files = Array.from(e.clipboardData.files); if (files.length) { if (attachDisabled) { e.preventDefault(); return }; e.preventDefault(); void addFiles(files); return }
             const s = e.clipboardData.getData('text'); if (s.length > PASTE_AS_ATTACHMENT) { e.preventDefault(); onDraft({ text, attachments: [...attachments, { id: aid(), name: t('cx.att.pasted', { n: s.length }), kind: 'paste', size: s.length, content: s }] }) }
           }}
           onKeyDown={(e) => {
@@ -143,7 +145,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           }} />
         <div className="chat-box-row cx-box-row">
           <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
-          <IconButton icon={Paperclip} label={t('cx.att.add')} onClick={() => file.current?.click()} disabled={disabled} />
+          <IconButton icon={Paperclip} label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.att.add')} title={attachDisabled || t('cx.att.add')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled} />
           <>
             <select className="cx-select" aria-label={t('cx.pref.model')} value={prefs.model ?? engine.models[0].id} onChange={(e) => onPrefs({ model: e.target.value })}>{engine.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
             {engine.efforts && <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select>}

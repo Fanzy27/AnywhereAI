@@ -52,6 +52,7 @@ export interface LiveSession {
   meta: SessionMeta | null
   queue: SessionQueueState | null
   conn: ConnState
+  lastLiveAt: number | null
   loading: boolean
   error: ApiError | null
   hasMoreBefore: boolean
@@ -59,6 +60,7 @@ export interface LiveSession {
   send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt') => Promise<DeliverResult>
   stop: (dropQueue?: boolean) => Promise<void>
   archive: () => Promise<void>
+  retry: () => void
 }
 interface Cached { events: AgentEvent[] }
 const FLUSH_MS = 33
@@ -71,6 +73,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const [meta, setMeta] = useState<SessionMeta | null>(null)
   const [queue, setQueue] = useState<SessionQueueState | null>(null)
   const [conn, setConn] = useState<ConnState>('connecting')
+  const [lastLiveAt, setLastLiveAt] = useState<number | null>(null)
   const [loading, setLoading] = useState(!!key)
   const [error, setError] = useState<ApiError | null>(null)
   const [hasMoreBefore, setHasMoreBefore] = useState(false)
@@ -103,7 +106,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
       setEvents(tl.current.events); setLoading(false)
       return Math.max(snap.asOfSeq, tl.current.lastSeq)
     }
-    const onMessage = (m: StreamMsg) => {
+  const onMessage = (m: StreamMsg) => {
       if (dead) return
       if (m.type === 'event') {
         if (!tl.current) return
@@ -121,7 +124,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
         const s = new SessionStream({
           client: hubClient, sessionId: id, after: cursor,
           validate: (v) => { const r = proto.StreamMsgSchema.safeParse(v); return r.success ? (r.data as StreamMsg) : null },
-          onMessage, onState: (st, info) => { if (!dead) { setConn(st); setError(info?.error ?? null) } },
+          onMessage, onState: (st, info) => { if (!dead) { setConn(st); setError(info?.error ?? null); if (info?.lastLiveAt) setLastLiveAt(info.lastLiveAt) } },
           onSnapshotRequired: () => loadSnapshot(),
         })
         streamRef.current = s; s.start()
@@ -129,14 +132,26 @@ export function useLiveSession(id: string | undefined): LiveSession {
     })()
 
     const kick = () => { if (document.visibilityState === 'visible') streamRef.current?.kick() }
-    document.addEventListener('visibilitychange', kick); window.addEventListener('online', kick)
+    const kickOnline = () => streamRef.current?.kick()
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        // pause: stop timers to avoid waking a sleeping tab
+        streamRef.current?.stop()
+      } else {
+        streamRef.current?.kick()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility); window.addEventListener('online', kickOnline)
+    void kick  // suppress unused-variable lint without removing the reference
     return () => {
       dead = true; cacheNow()
       if (flush !== null) window.clearTimeout(flush)
-      document.removeEventListener('visibilitychange', kick); window.removeEventListener('online', kick)
+      document.removeEventListener('visibilitychange', handleVisibility); window.removeEventListener('online', kickOnline)
       streamRef.current?.stop(); streamRef.current = null
     }
   }, [id, hub?.url, hub?.token, key])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  const retry = useCallback(() => { streamRef.current?.kick() }, [])
 
   const loadOlder = useCallback(async () => {
     const proto = protoRef.current
@@ -156,8 +171,9 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
 
-  return { events, meta, queue, conn, loading, error, hasMoreBefore, loadOlder, send, stop, archive }
+  return { events, meta, queue, conn, lastLiveAt, loading, error, hasMoreBefore, loadOlder, send, stop, archive, retry }
 }
+export type { ConnState }
 
 /** Open a session on a device (POST /sessions). Throws ApiError (E_WRITE_LEASE_TAKEN, E_DEVICE_OFFLINE, …). */
 export async function openLiveSession(o: { deviceId: string; agentId: string; cwd?: string; writes: boolean; title?: string }): Promise<Session> {

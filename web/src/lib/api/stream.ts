@@ -14,7 +14,7 @@ import type { HubClient } from './client'
 import { ApiError, backoffMs, AUTH_CODES, isApiError } from './client'
 import type { StreamMsg } from './protocol'
 
-export type ConnState = 'connecting' | 'live' | 'reconnecting' | 'offline'
+export type ConnState = 'connecting' | 'live' | 'reconnecting' | 'offline' | 'auth'
 export interface SseSource {
   addEventListener(type: string, cb: (ev: { data?: string; lastEventId?: string }) => void): void
   onopen: ((ev: unknown) => void) | null
@@ -30,7 +30,7 @@ export interface StreamOptions {
   after: number
   validate: (raw: unknown) => StreamMsg | null
   onMessage: (m: StreamMsg) => void
-  onState?: (s: ConnState, info?: { error?: ApiError; attempt: number }) => void
+  onState?: (s: ConnState, info?: { error?: ApiError; attempt: number; lastLiveAt?: number }) => void
   /** Refetch the snapshot; resolve with the seq to resume from. */
   onSnapshotRequired: (reason: string, asOfSeq: number) => Promise<number>
   makeSource?: (url: string) => SseSource
@@ -52,6 +52,7 @@ export class SessionStream {
   private stopped = false
   private everLive = false
   private epoch = 0
+  private lastLiveAt: number | null = null
   state: ConnState = 'connecting'
   invalid = 0
   constructor(o: StreamOptions) { this.o = o; this.cursor = o.after }
@@ -66,9 +67,10 @@ export class SessionStream {
     this.closeSource()
     if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
   }
-  /** Reconnect now (e.g. the tab became visible again or the network is back). */
+  /** Reconnect now (e.g. the tab became visible again or the network is back). Resets backoff counter. */
   kick(): void {
     if (this.stopped || this.state === 'live') return
+    this.attempt = 0
     if (this.timer !== null) { (this.o.clearTimer ?? clearTimeout as (h: unknown) => void)(this.timer); this.timer = null }
     void this.connect()
   }
@@ -76,7 +78,7 @@ export class SessionStream {
   private set(s: ConnState, error?: ApiError): void {
     if (this.state === s && !error) return
     this.state = s
-    this.o.onState?.(s, { ...(error ? { error } : {}), attempt: this.attempt })
+    this.o.onState?.(s, { ...(error ? { error } : {}), attempt: this.attempt, ...(this.lastLiveAt !== null ? { lastLiveAt: this.lastLiveAt } : {}) })
   }
   private closeSource(): void { const s = this.src; this.src = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
 
@@ -87,10 +89,13 @@ export class SessionStream {
   private fail(error?: ApiError, immediate = false): void {
     if (this.stopped) return
     this.closeSource()
-    if (error && (AUTH_CODES.has(error.code) || error.code === 'E_NOT_FOUND' || error.code === 'E_SESSION_NOT_FOUND')) { this.set('offline', error); return }   // fatal: the user must act
+    // Fatal auth: stop retrying; go to dedicated 'auth' state so the UI can show a re-pair prompt.
+    if (error && AUTH_CODES.has(error.code)) { this.set('auth', error); return }
+    // Other fatal (session not found): stay offline and do not retry.
+    if (error && (error.code === 'E_NOT_FOUND' || error.code === 'E_SESSION_NOT_FOUND')) { this.set('offline', error); return }
     this.attempt++
     this.set(this.attempt >= (this.o.offlineAfter ?? 3) ? 'offline' : 'reconnecting', error)
-    this.schedule(immediate ? 0 : backoffMs(this.attempt - 1, this.o.random ?? Math.random, 500, 15_000))
+    this.schedule(immediate ? 0 : backoffMs(this.attempt - 1, this.o.random ?? Math.random, 500, 30_000))
   }
 
   private async connect(): Promise<void> {
@@ -124,7 +129,7 @@ export class SessionStream {
         this.cursor = m.event.seq
         this.o.onMessage(m); return
       case 'subscribed':
-        this.attempt = 0; this.everLive = true; this.set('live'); this.o.onMessage(m); return
+        this.attempt = 0; this.everLive = true; this.lastLiveAt = Date.now(); this.set('live'); this.o.onMessage(m); return
       case 'snapshot_required': {
         this.closeSource()
         try {

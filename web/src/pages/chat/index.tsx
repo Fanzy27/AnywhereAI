@@ -303,6 +303,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
   const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
   const offline = agent.state === 'offline'
   const liveConn = liveOn ? ls.conn : undefined
+  const liveLastLiveAt = liveOn ? ls.lastLiveAt : null
   const notes = [
     !online ? t('chat.netOffline', { name: agent.name }) : offline ? t('chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : '',
   ].filter(Boolean)
@@ -330,7 +331,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
         {phone && <IconButton icon={Menu} label={t('chat.list.label')} onClick={onBack} />}
         {session.cwd && <span className="chat-workspace clamp-1" title={session.cwd}><FolderGit2 size={14} aria-hidden />{session.cwd}</span>}
         <span className="grow" />
-        {liveConn && <ConnBadge state={liveConn} />}
+        {liveConn && <ConnBadge state={liveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
         <ChatTools go={go} onNew={onNew} />
         <div className="chat-menu-wrap" ref={menuRef}>
           <IconButton icon={MoreHorizontal} label={t('common.more')} aria-expanded={menu} onClick={() => setMenu(!menu)} />
@@ -353,7 +354,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, on
             onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
           <Composer name={chief ? agent.name : session.title} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
             onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
-            onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage} />
+            onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+            attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
         </>}
     </section>
   )

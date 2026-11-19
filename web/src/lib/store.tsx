@@ -12,7 +12,7 @@ import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { setStatusBarDark } from './native'
 import { docSync } from '../features/live/docSync'
-import { LiveDocDialogs } from '../features/live/LiveDocDialogs'
+import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
@@ -450,5 +450,5 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
   }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
-  return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<LiveDocDialogs /></I18nProvider></Ctx.Provider>
+  return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

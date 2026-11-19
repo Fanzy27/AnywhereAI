@@ -14,6 +14,7 @@ const T = await load('../src/lib/api/timeline.ts')
 const P = await load('../src/lib/api/protocol.ts')
 const E = await load('../../packages/protocol/src/errors.ts')
 const F = await load('../src/lib/agentEvents.ts')
+const DS = await load('../src/features/live/docSync.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -138,12 +139,12 @@ await ok('stream: error → reconnecting, fresh ticket, resumes after last seq w
   await r.fire(); r.sources[2].emit({ type: 'subscribed', sessionId, asOfSeq: 2 }); assert.equal(r.s.state, 'live')
   r.sources[2].onerror(); assert.ok(r.timers.at(-1).ms <= t1.ms, 'attempt counter reset after a successful subscribe')
 })
-await ok('stream: 3 consecutive failures → offline (still retrying); fatal auth error → offline, no retry', async () => {
+await ok('stream: 3 consecutive failures → offline (still retrying); fatal auth error → auth state, no retry', async () => {
   const r = rig(); r.s.start(); await r.tick()
   r.sources[0].onerror(); assert.equal(r.s.state, 'reconnecting'); await r.fire(); r.sources[1].onerror(); await r.fire(); r.sources[2].onerror()
   assert.equal(r.s.state, 'offline'); assert.ok(r.timers.some((t) => !t.dead && !t.fired))
   const f = rig({ ticketFail: () => new C.ApiError('E_UNAUTHENTICATED', 'x', 401) }); f.s.start(); await f.tick()
-  assert.equal(f.s.state, 'offline'); assert.equal(f.timers.filter((t) => !t.fired).length, 0)
+  assert.equal(f.s.state, 'auth'); assert.equal(f.timers.filter((t) => !t.fired).length, 0)
 })
 await ok('stream: snapshot_required → refetch snapshot (callback), resume from the new cursor', async () => {
   let asked
@@ -188,5 +189,108 @@ await ok('timeline: sub-agent events are projected by the protocol but kept out 
   const tl = new T.Timeline(proto)
   tl.push({ ...base, seq: 1, kind: 'turn_started', turn: 1 }); tl.push({ ...base, agentPath: ['sub'], seq: 2, kind: 'text_delta', text: 'inner', messageId: 'z' })
   assert.ok(F.foldEvents(tl.events).nodes.every((x) => x.k !== 'assistant')); assert.equal(tl.lastSeq, 2)
+})
+
+// ── docSync: conflict classification + plan (pure, task 1) ──
+await ok('docSync.reopenConflicts exists and never throws when no hub/backend is configured (banner "review" must not be a no-op or crash)', async () => {
+  assert.equal(typeof DS.docSync.reopenConflicts, 'function')
+  await DS.docSync.reopenConflicts()           // demo mode: backend is local, hydrate returns 0, nothing is overwritten
+  assert.equal(DS.docSync.state.conflicts, null)
+})
+
+await ok('classify: identical when both undefined or equal body', () => {
+  assert.equal(DS.classify(undefined, undefined), 'identical')
+  assert.equal(DS.classify('a', 'a'), 'identical')
+})
+await ok('classify: localOnly when hub undefined, hubOnly when local undefined, diverged when differ', () => {
+  assert.equal(DS.classify('body', undefined), 'localOnly')
+  assert.equal(DS.classify(undefined, 'hubBody'), 'hubOnly')
+  assert.equal(DS.classify('local', 'hub'), 'diverged')
+})
+await ok('plan: useServer produces overwriteLocal; upload produces upload; copy produces writeCopy with copy path', () => {
+  const entries = [
+    { path: 'notes/a', kind: 'diverged', hubBody: 'hub', hubRevision: 2 },
+    { path: 'notes/b', kind: 'localOnly', hubBody: undefined, hubRevision: 1 },
+    { path: 'notes/c', kind: 'diverged', hubBody: 'hub', hubRevision: 3 },
+  ]
+  const ops = DS.plan(entries, { 'notes/a': 'useServer', 'notes/b': 'upload', 'notes/c': 'copy' })
+  assert.equal(ops[0].action, 'overwriteLocal')
+  assert.equal(ops[1].action, 'upload')
+  assert.equal(ops[2].action, 'writeCopy')
+  assert.ok(ops[2].copyPath.includes('notes/c') && ops[2].copyPath.includes('local-copy'), 'copy path: ' + ops[2].copyPath)
+})
+await ok('plan: missing choice defaults to useServer (overwriteLocal)', () => {
+  const ops = DS.plan([{ path: 'x', kind: 'diverged', hubBody: 'h', hubRevision: 1 }], {})
+  assert.equal(ops[0].action, 'overwriteLocal')
+})
+await ok('safeCopyPath: journal paths go into inbox; normal paths get a sibling -local-copy', () => {
+  assert.ok(DS.safeCopyPath('journal/2026/11/2026-11-18').startsWith('inbox/'), 'journal → inbox: ' + DS.safeCopyPath('journal/2026/11/2026-11-18'))
+  assert.ok(DS.safeCopyPath('ledger/2026/expenses').startsWith('inbox/'), 'ledger → inbox: ' + DS.safeCopyPath('ledger/2026/expenses'))
+  assert.equal(DS.safeCopyPath('notes/ideas'), 'notes/ideas-local-copy')
+  assert.equal(DS.safeCopyPath('flat'), 'flat-local-copy')
+})
+
+// ── stream: backoff cap 30 s, retry-now resets counter, auth → 'auth' state (task 2) ──
+const proto2 = proto
+const SID2 = 'se_1'
+const base2 = { sessionId: SID2, agentPath: [], receivedAt: 1000 }
+class FakeSrc2 {
+  constructor(url) { this.url = url; this.l = {}; this.closed = false; this.onopen = null; this.onerror = null }
+  addEventListener(t, cb) { (this.l[t] ??= []).push(cb) }
+  close() { this.closed = true }
+  emit(m) { for (const cb of this.l[m.type] ?? []) cb({ data: JSON.stringify(m) }) }
+}
+function rig2(opts = {}) {
+  const sources = [], states = [], timers = []
+  let tk = 0
+  const client = { post: async () => { if (opts.ticketFail) throw opts.ticketFail; return { ticket: 'stk_' + (++tk) } }, urlOf: (p, q) => `http://t${p}?${Object.entries(q).map(([k,v])=>k+'='+v).join('&')}` }
+  const s = new S.SessionStream({
+    client, sessionId: SID2, after: opts.after ?? 0,
+    validate: (v) => { const r = proto2.StreamMsgSchema.safeParse(v); return r.success ? r.data : null },
+    onMessage: () => {}, onState: (st, info) => states.push({ st, info }),
+    onSnapshotRequired: async () => 50,
+    makeSource: (u) => { const x = new FakeSrc2(u); sources.push(x); return x },
+    setTimer: (fn, ms) => { const t = { fn, ms, dead: false, fired: false }; timers.push(t); return t },
+    clearTimer: (t) => { if (t) t.dead = true },
+    random: () => 0.5,
+  })
+  const tick = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+  const fire = async () => { const t = timers.filter((x) => !x.dead && !x.fired).pop(); if (!t) throw new Error('no timer'); t.fired = true; t.fn(); await tick() }
+  return { s, sources, states, timers, tick, fire }
+}
+
+await ok('stream: backoff cap is 30 s (not 15 s)', async () => {
+  const r = rig2(); r.s.start(); await r.tick()
+  for (let i = 0; i < 15; i++) { r.sources.at(-1).onerror(); await r.tick(); if (r.timers.at(-1) && !r.timers.at(-1).fired) await r.fire() }
+  const latestDelay = r.timers.filter((t) => !t.dead).at(-1)?.ms ?? 0
+  assert.ok(latestDelay <= 30_000, 'max delay must be ≤ 30 000 ms, got ' + latestDelay)
+  assert.ok(latestDelay >= 15_000, 'at high attempt count delay should be near cap (≥ 15 000), got ' + latestDelay)
+})
+await ok('stream: kick() resets attempt counter and reconnects immediately', async () => {
+  const r = rig2(); r.s.start(); await r.tick()
+  r.sources[0].emit({ type: 'subscribed', sessionId: SID2, asOfSeq: 0 }); await r.tick()
+  r.sources[0].onerror(); await r.tick()
+  await r.fire(); r.sources[1].onerror(); await r.tick()
+  assert.equal(r.s.state, 'reconnecting')
+  r.s.kick(); await r.tick()
+  assert.equal(r.s.attempt, 0)
+})
+await ok('stream: auth error (E_UNAUTHENTICATED) → state auth, no retry timer', async () => {
+  const r = rig2({ ticketFail: new C.ApiError('E_UNAUTHENTICATED', 'revoked', 401) }); r.s.start(); await r.tick()
+  assert.equal(r.s.state, 'auth')
+  assert.ok(!r.timers.some((t) => !t.dead && !t.fired), 'no pending retry after auth failure')
+})
+await ok('stream: auth error (E_TOKEN_REVOKED) → state auth', async () => {
+  const r = rig2({ ticketFail: new C.ApiError('E_TOKEN_REVOKED', 'revoked', 401) }); r.s.start(); await r.tick()
+  assert.equal(r.s.state, 'auth')
+})
+await ok('stream: subscribed resets lastLiveAt and reports it in onState info', async () => {
+  const before = Date.now()
+  const r = rig2(); r.s.start(); await r.tick()
+  r.sources[0].emit({ type: 'subscribed', sessionId: SID2, asOfSeq: 0 }); await r.tick()
+  assert.ok(r.s.state === 'live')
+  r.sources[0].onerror(); await r.tick()
+  const info = r.states.find((x) => x.st === 'reconnecting')?.info
+  assert.ok(info?.lastLiveAt >= before, 'lastLiveAt in onState: ' + info?.lastLiveAt)
 })
 console.log(`\n${n} checks passed`)
