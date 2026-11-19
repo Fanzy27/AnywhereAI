@@ -4,8 +4,8 @@
 范围：只写在代码或文档里核实过的内容；未核实的地方明确标注「未核实」。
 
 路径缩写（后文都用这两个前缀）：
-- `DSB/` = `/Users/alice/data/AnywhereAI/data/research/DS-Bot`
-- `DSH/` = `/Users/alice/data/AnywhereAI/data/research/deepseek-harness`
+- `DSB/` = `<REFERENCE_REPOS>/DS-Bot`
+- `DSH/` = `<REFERENCE_REPOS>/deepseek-harness`
 
 ## 0. 先看结论
 

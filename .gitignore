@@ -10,3 +10,10 @@ mobile/ios/App/App/public/
 mobile/android/.gradle/
 mobile/android/app/build/
 mobile/ios/App/Pods/
+
+# local tooling / machine-specific
+.claude/
+.env
+.env.*
+!.env.example
+*.local.json

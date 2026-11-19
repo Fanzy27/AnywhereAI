@@ -1,6 +1,6 @@
 # 桌面壳方案评估：X / Y / Z（DS-Bot app vs 自有 platform/desktop）
 
-所有路径相对 `/Users/alice/data/AnywhereAI/`。标「未核实」= 未实际运行/未读全。
+所有路径相对 `<REPO>/`。标「未核实」= 未实际运行/未读全。
 
 ## 1 事实（已读源码）
 - DS-Bot app：`data/research/DS-Bot/app`，Electron 44.7.0、electron-builder 26.17、electron-updater 6.8.10（package.json）；主进程 `src/*.mjs` 共 ~8.2k 行（main.mjs 1552、start-window 989）。我们：`platform/desktop/src/main.cjs` 159 行 + preload 37 行，Electron ^33。
@@ -62,7 +62,7 @@ Y：约 2–3 人周（子进程+IPC+打包+computer-use 指示窗）。Z：+1�
 | 1 | 纯 Node 子进程启动 DSH+ds-bot（`--no-open --port 0`） | PASS | `fork(src/host.mjs)` 收到 IPC `{type:'ready',url,injections:13}`，`http://127.0.0.1:58682/?token=…`；`GET /` 无 cookie → 401（服务在应答）；`shutdown` 消息后 `clean exit` |
 | 2 | 不加载页面取得鉴权 | PASS | `fetch(launchUrl,{redirect:'manual'})` → 303 + `Set-Cookie: dsh-auth-…`；带 cookie 的 `POST /api/bot {endpoint:'hello'}` → 200 ok；无 cookie → 401。注：同一 token 第二次换取仍 303+Set-Cookie（并非一次性，与 main.mjs 注释「spent」不同，未深究） |
 | 3 | 仅 API 驱动 Bot + /feed SSE | PASS | `hello`: api=1, plugin ds-bot 0.3.8, 28 项 capabilities；`state` 自动有 1 个 Main Bot；`create-bot` ok；`send`(sessionId,text) 200；`chat` 读到 user + mock 回复「收到：hello from spike…」；`GET /api/bot/feed` 200 `text/event-stream`，收到 hello×1、revision×4、live×2、message×4、stream×7(start/text/end)、notice×2 |
-| 4 | 本地 agent 探测（不开会话） | PASS | `local-agents` → `detected:[{route:'local-codex-cli',path:'/Users/alice/.local/bin/codex',version:'codex-cli 0.167.0-alpha.3.2',signIn:'codex login',signedIn:null}]`；claude 未出现（本机无）；`custom:[]` |
+| 4 | 本地 agent 探测（不开会话） | PASS | `local-agents` → `detected:[{route:'local-codex-cli',path:'<HOME>/.local/bin/codex',version:'codex-cli 0.167.0-alpha.3.2',signIn:'codex login',signedIn:null}]`；claude 未出现（本机无）；`custom:[]` |
 | 5a | Electron 33（platform/desktop）node 模式 | **FAIL** | `ELECTRON_RUN_AS_NODE=1` 得 Node v20.18.3；DSH 要求 `engines node>=24.9`，且 host 准备阶段对 Electron 做运行时指纹校验：`fatal: node-addon-require-builtin unsupported … supported Electron versions: 43.0.0, 44.0.0, 44.7.0, 45.0.0-alpha.6` |
 | 5b | Electron 44.7.0 node 模式 | PASS | Node v24.21.0；同一 host 脚本 `ready` → token 换取 303 → `shutdown-complete` exit 0。（仅 `ELECTRON_RUN_AS_NODE` + child_process/fork；未实测 `utilityProcess.fork`，未实测 Electron 44 下完整 API 流程） |
 | 5c | 系统 Node 22.23.4 | FAIL（预期） | npm 报 EBADENGINE；用 npm 包 `node@24`（v24.22.3）装在 $SPIKE/node24 即可，未改系统 Node |

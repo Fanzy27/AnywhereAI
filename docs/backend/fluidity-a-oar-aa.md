@@ -1,7 +1,7 @@
 # 外部 Agent 会话 / 过程 / 子 Agent 的"顺滑"做法：OAR 与 Agents-Anywhere 调研
 
 > 只读调研；未在代码/文档中看到的内容标 **未核实**。
-> OAR = /Users/alice/data/AnywhereAI/data/research/oar ；AA = /Users/alice/data/AnywhereAI/data/research/Agents-Anywhere
+> OAR = <REFERENCE_REPOS>/oar ；AA = <REFERENCE_REPOS>/Agents-Anywhere
 
 ## 1. OAR：record/event 模型（kinds, seq, agentPath）
 **来源**：oar/docs/spec/record-stream.md（l.1-24, 24-120, 664-815）
@@ -108,7 +108,7 @@
 
 ## 10. AnywhereAI 现状缺口（agentEvents.ts / oarBridge.ts）
 
-文件：/Users/alice/data/AnywhereAI/platform/web/src/lib/{agentEvents.ts(≈170 行), oarBridge.ts(75 行)}（已读）。
+文件：<REPO>/platform/web/src/lib/{agentEvents.ts(≈170 行), oarBridge.ts(75 行)}（已读）。
 
 1. **子 agent 树缺失**：`oarBridge.ts` 首行 `if (e.agentPath && e.agentPath.length) return []` 丢弃所有子 agent 事实；`session_linked`、`task_started/updated/ended` 不在 `OarEvent` 联合类型里；`TNode` 无 agent 节点。注释称"节点把子 agent 显示成 tool 行"——节点侧实现 **未核实**（本次未读节点代码）。
 2. **tool_call_input 合并**：桥接返回 []，依赖节点把 input 合进 start（注释所述，节点侧 **未核实**）；`tool_call_input_delta`/`tool_call_progress` 不映射；`tool.start.title = e.input`（原样字符串）。OAR 视图的做法见 §5（delta 累加 + inputPartial，完整 input 覆盖）。`AgentEvent.tool.update` 没有 `input` 字段。

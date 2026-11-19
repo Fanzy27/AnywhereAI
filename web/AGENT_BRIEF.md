@@ -1,6 +1,6 @@
 # 页面开发简报（给负责某一块页面的开发者）
 
-项目：AnywhereAI 平台前端（Vite + React 19 + TS）。路径 `/Users/alice/data/AnywhereAI/platform/web`（在 bash 沙箱里是 `/sessions/wonderful-epic-pascal/mnt/AnywhereAI/platform/web`；用 Read/Write/Edit 时用 `/Users/alice/...`，用 bash 时用 `/sessions/...`）。
+项目：AnywhereAI 平台前端（Vite + React 19 + TS）。路径 `<REPO>/platform/web`（在 bash 沙箱里是 `/sessions/wonderful-epic-pascal/mnt/AnywhereAI/platform/web`；用 Read/Write/Edit 时用绝对路径，用 bash 时用 `/sessions/...`）。
 
 ## 先读
 1. `DESIGN.md`——设计规范与评审清单，**必须遵守**，尤其 §2 认知规则、§5 视觉、§9 清单。

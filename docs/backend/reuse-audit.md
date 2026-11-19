@@ -2,7 +2,7 @@
 
 > 只读调研，日期以仓库快照为准（各参考仓 HEAD 提交时间 2026-11-16 ~ 11-18，均为 `git log` 仅 1 个提交的浅克隆，**无法从本地判断提交活跃度**）。
 > 标注规则：**[已核实]** = 我读了代码/文档；**[未核实]** = 未读到或只靠页面摘要。工作量为我的**估算**（人·周），非仓库数据。
-> 路径前缀：`AA=/Users/alice/data/AnywhereAI/data/research/Agents-Anywhere`、`DB=.../DS-Bot`、`DSH=.../deepseek-harness`、`OAR=.../oar`。
+> 路径前缀：`AA=<REFERENCE_REPOS>/Agents-Anywhere`、`DB=.../DS-Bot`、`DSH=.../deepseek-harness`、`OAR=.../oar`。
 
 ## 0. 总结论（先看这个）
 
@@ -177,7 +177,7 @@ v1.3 §3.1：星形，Hub 固定对端，设备 → Hub 的 `core.*` 与 Hub →
 - **推荐**：**两层并存**：默认内置走 DS-Bot local-agents（零额外工作，v1.3 已选）；设备节点里**加 `@botiverse/oar` 作依赖**用于 installation/usage/models 查询与"纯 CLI Agent"卡片（`kind: acp-cli`）。OAR 的 record-stream 概念可作 Hub 侧 Agent 卡片 `transcript` 的格式参考。
 - AA runtime_protocol：**不作依赖**，其 ACP 统一接入方案文档（`docs/runtime-protocol/acp-unified-integration-proposal.md`）可参考"类型化 Agent 定义 + 方言钩子"的设计；"不允许 Server 下发启动命令"这条安全原则（该文档第 2 节非目标）建议我们**照抄**：Hub 不得下发设备上的启动命令/环境变量。
 - 工作量：OAR 嵌入设备节点 1–1.5 周（仅 installation/models/usage + 一两个 runtime 会话）；风险：0.x 版本接口频变（版本号 0.119.0）→ 锁定版本、薄封装。
-- 另见已有笔记：`/Users/alice/data/AnywhereAI/platform/docs/backend/fluidity-a-oar-aa.md`（OAR/AA 的 record/timeline 细节调研，该文件仅写到第 6 节标题，后半段为空）。
+- 另见已有笔记：`<REPO>/platform/docs/backend/fluidity-a-oar-aa.md`（OAR/AA 的 record/timeline 细节调研，该文件仅写到第 6 节标题，后半段为空）。
 
 ---
 
@@ -219,7 +219,7 @@ v1.3 §3.1：星形，Hub 固定对端，设备 → Hub 的 `core.*` 与 Hub →
 | Web Push | npm `web-push`（web-push-libs/web-push） | 页面未显示许可证类型（通常为 MPL-2.0，**未核实**）；~3.6k stars，1079 commits；支持 `generateVAPIDKeys/setVapidDetails`；README 警告 Apple Push 可能对 localhost 的 VAPID subject 返回 `403 BadJwtToken` | 满足 v1.3"服务器首启自动生成 VAPID" | depend | 0.5 周 | 采用；VAPID subject 用真实 `mailto:`/https URL（对应上述 Apple 报错） |
 | 自建推送中转 | **ntfy**（binwiederhier/ntfy） | Apache-2.0；pushed 2026-11-17；~35.6k stars [已核实：API] | Android UnifiedPush、iOS 可选 | 外部服务（compose 一个容器），Core 通过 HTTP 发布 | 0.5 周 | 采用为可选项（v1.3 已定） |
 | Android FCM | `firebase-admin` | 未核实 | v1.3 把 FCM 作为选项 | depend | 0.5 周 | 低优先 |
-| 摄入/Webhook 映射 | Huginn(MIT, pushed 2026-11-18, ~50.6k★ [API])、n8n(许可证 NOASSERTION=Sustainable Use，未核实文本) | — | 它们是通用自动化平台，体量与我们"统一事件格式+幂等摄入"不匹配 | **不 fork**；仅借鉴"来源令牌+限流+健康监控"。字段映射用 **JSONPath**（`jsonpath-plus` 等，许可 未核实）+ zod | 摄入 API+来源监控+Webhook 映射 1.5–2 周 | 自写；v0.2 的摄入/幂等/心跳逻辑（`/Users/alice/data/AnywhereAI/backend/anywhereai/pipeline.py` 等，Python，未逐行读）按 v1.3 §10.3 迁移 |
+| 摄入/Webhook 映射 | Huginn(MIT, pushed 2026-11-18, ~50.6k★ [API])、n8n(许可证 NOASSERTION=Sustainable Use，未核实文本) | — | 它们是通用自动化平台，体量与我们"统一事件格式+幂等摄入"不匹配 | **不 fork**；仅借鉴"来源令牌+限流+健康监控"。字段映射用 **JSONPath**（`jsonpath-plus` 等，许可 未核实）+ zod | 摄入 API+来源监控+Webhook 映射 1.5–2 周 | 自写；v0.2 的摄入/幂等/心跳逻辑（`<REPO>/backend/anywhereai/pipeline.py` 等，Python，未逐行读）按 v1.3 §10.3 迁移 |
 | 全文检索（中文） | **nodejieba**（yanyiwu/nodejieba） | MIT；pushed 2026-10-12；~3.2k★ [API] | v1.3 已选"应用层分词写入 tsvector" | depend；原生 addon，需要跨平台预编译 [未核实预编译覆盖] | 0.5–1 周 | 采用；备选纯 WASM/JS 分词（`@node-rs/jieba` 未核实）避免 node-gyp |
 | PG 扩展中文分词 | pg_jieba | BSD-3-Clause；页面仅列 PG 9.x–11.x 支持，57 commits，**活跃度存疑** [已核实：页面] | 需编译扩展，与 v1.3"避免依赖需编译扩展"相反 | — | — | **不用** |
 | 向量 | pgvector | 未单独核实 | v1.3 已选 | depend | — | 沿用 |

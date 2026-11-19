@@ -20,7 +20,7 @@
   - `node/`：设备节点（Electron 主进程里运行的模块 + 可独立运行的 CLI）。
   - `desktop/`：已有 Electron 壳（Electron 44.7.0 已钉死）。
   - `web/`、`mobile/`：已有。
-- **Node 版本**：根 `.nvmrc`/`engines` 写 `>=24.9`。本机系统 Node 是 22；开发和测试用独立 Node 24：`/Users/alice/data/AnywhereAI/data/spike/dsh-host/node24/node_modules/.bin/node`（v24.22.3，用法：把该目录加到 PATH 前面，如 `PATH=<dir>:$PATH`），不要改系统 Node。本机**没有 Docker 和 Postgres**：数据库测试用 `embedded-postgres`（MIT）或 PGlite（Apache-2.0），由任务 B 评估选择，不要要求用户安装系统软件。
+- **Node 版本**：根 `.nvmrc`/`engines` 写 `>=24.9`。本机系统 Node 是 22；开发和测试用独立 Node 24：`<SPIKE_NODE24_BIN>/node`（v24.22.3，用法：把该目录加到 PATH 前面，如 `PATH=<dir>:$PATH`），不要改系统 Node。本机**没有 Docker 和 Postgres**：数据库测试用 `embedded-postgres`（MIT）或 PGlite（Apache-2.0），由任务 B 评估选择，不要要求用户安装系统软件。
 - 依赖**钉死版本**：`@deepseek-ai/dsh` = `0.2.2-rc.1`，Electron = `44.7.0`，OAR 锁具体版本。lockfile 提交（与 Agents-Anywhere 的「lockfile 不提交」不同，我们要可复现构建）。
 
 ## 2. 协议与数据（决策已定，不得改）
