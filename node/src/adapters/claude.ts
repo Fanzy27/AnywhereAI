@@ -274,7 +274,8 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       return Promise.resolve(['default', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, name: id === 'default' ? 'CLI default' : id })))
     },
     capabilities(): AgentCapabilities {
-      return { fork: 'none', ask: ['readonly_resume'], steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
+      // `--fork-session` exists in the CLI per docs but was NEVER run here (no `claude` binary): forkProbe 'unverified', nothing advertised as servable.
+      return { fork: 'none', ask: [], forkProbe: 'unverified', steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       let s = sessions.get(opts.sessionId)

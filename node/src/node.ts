@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
   ProtocolError, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
-  type ParamsOf, QUEUE_LIMIT,
+  type ParamsOf, type ResultOf, QUEUE_LIMIT, LIMITS,
 } from '@anywhereai/protocol'
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
@@ -17,6 +17,7 @@ import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue } from './queue.ts'
 import { LineageTable } from './discovery/lineage.ts'
+import { DigestLedger } from './digest.ts'
 import { scanClaudeSessions } from './discovery/claude.ts'
 import { scanCodexSessions } from './discovery/codex.ts'
 import type { DiscoveredSession } from './discovery/types.ts'
@@ -58,9 +59,13 @@ interface Rec {
   session: AdapterSession | undefined
   queue: SessionQueue
   node: DraftEmitter
+  capture: TurnCapture | undefined
   off: (() => void) | undefined
   title?: string
 }
+
+/** Accumulates one turn for the digest ledger: the query, the FINAL reply (text after the last top-level tool call), timings. */
+interface TurnCapture { query: string; origin: string | undefined; startedAt: number; reply: string; afterTool: boolean }
 
 const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, engineRef: r.meta.engineRef, title: r.meta.title, writes: r.meta.writes, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt })
 
@@ -68,6 +73,7 @@ export class DeviceNode {
   readonly link: HubLink
   readonly leases: LeaseStore
   readonly lineage: LineageTable
+  readonly digest: DigestLedger
   private readonly o: DeviceNodeOptions
   private readonly recs = new Map<string, Rec>()
   private revision = 1
@@ -88,6 +94,7 @@ export class DeviceNode {
     this.tools = new Map((o.tools ?? []).map((t) => [t.decl.name, t]))
     this.leases = new LeaseStore(this.localId, join(o.stateDir, 'leases.json'))
     this.lineage = new LineageTable(join(o.stateDir, 'lineage.json'))
+    this.digest = new DigestLedger({ file: join(o.stateDir, 'digest.jsonl') })
     this.link = new HubLink({
       url: o.hubUrl, store: o.store, device: this.deviceInfo(), hello: () => this.buildHello(),
       outbox: new Outbox({ file: join(o.stateDir, 'outbox.jsonl') }), log: o.log, backoff: o.backoff, random: o.random,
@@ -104,6 +111,7 @@ export class DeviceNode {
     const out: AgentDecl[] = []
     for (const a of this.o.agents) {
       const d = await a.adapter.detect().catch(() => ({ found: false, signedIn: 'unknown' as const }))
+      if (d.found) await a.adapter.probeCapabilities?.().catch(() => undefined) // fork/ask probe is best effort; capabilities() reports what it learned
       out.push({
         id: a.id, kind: 'cli', name: a.name ?? a.id,
         engine: { runtime: a.adapter.kind, ...('version' in d && d.version ? { version: d.version } : {}) },
@@ -216,7 +224,7 @@ export class DeviceNode {
     }
   }
   private newRec(meta: SessionMeta, agent: AgentEntry): Rec {
-    return { meta, agent, session: undefined, queue: new SessionQueue(), node: new DraftEmitter(meta.id), off: undefined }
+    return { meta, agent, session: undefined, queue: new SessionQueue(), node: new DraftEmitter(meta.id), capture: undefined, off: undefined }
   }
   private rec(id: string): Rec { const r = this.recs.get(id); if (r === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never); return r }
   private agent(id: string): AgentEntry { const a = this.o.agents.find((x) => x.id === id); if (a === undefined) throw new ProtocolError('E_NO_AGENT', 'unknown agent', { agentId: id } as never); return a }
@@ -246,6 +254,7 @@ export class DeviceNode {
 
   private onAdapterEvent(r: Rec, d: SessionEventDraft): void {
     this.link.emit(d)
+    this.captureDigest(r, d)
     switch (d.kind) {
       case 'user_message': this.setState(r, 'running'); break
       case 'app_request': this.setState(r, 'waiting_user'); break
@@ -255,6 +264,38 @@ export class DeviceNode {
         break
       }
       case 'exited': this.setState(r, 'idle'); break
+      default: break
+    }
+  }
+
+  /** Digest capture runs on the DEVICE for every turn (also while the hub is away); entries land in the on-disk ledger. */
+  private captureDigest(r: Rec, d: SessionEventDraft): void {
+    const e = d as unknown as { kind: string; input?: unknown; text?: unknown; agentPath?: unknown[]; outcome?: { kind?: string }; origin?: { kind?: string; source?: string } }
+    const top = !Array.isArray(e.agentPath) || e.agentPath.length === 0
+    switch (e.kind) {
+      case 'user_message':
+        r.capture ??= { query: typeof e.input === 'string' ? e.input : '', origin: e.origin?.kind === 'user' ? 'you' : e.origin?.source ?? e.origin?.kind, startedAt: Date.now(), reply: '', afterTool: false }
+        break
+      case 'tool_call_started': if (top && r.capture) r.capture.afterTool = true; break
+      case 'text_delta':
+        if (top && typeof e.text === 'string') {
+          r.capture ??= { query: '', origin: undefined, startedAt: Date.now(), reply: '', afterTool: false }
+          if (r.capture.afterTool) { r.capture.reply = ''; r.capture.afterTool = false }
+          r.capture.reply += (r.capture.reply !== '' && !r.capture.reply.endsWith('\n') ? '\n\n' : '') + e.text
+        }
+        break
+      case 'turn_ended':
+      case 'exited': {
+        const c = r.capture
+        if (e.kind === 'exited' && c === undefined) break
+        r.capture = undefined
+        const k = e.outcome?.kind
+        this.digest.record({
+          sessionId: r.meta.id, query: c?.query ?? '', reply: c?.reply ?? '', queryOrigin: c?.origin, startedAt: c?.startedAt,
+          outcome: e.kind === 'exited' ? 'interrupted' : k === 'aborted' ? 'stopped' : k === 'failed' ? 'failed' : 'done',
+        })
+        break
+      }
       default: break
     }
   }
@@ -329,6 +370,9 @@ export class DeviceNode {
       this.persist()
       return { archived: true }
     }) as never)
+    L.handle('node.session.ask', ((p: ParamsOf<'node.session.ask'>) => this.ask(p)) as never)
+    L.handle('node.session.transcript', ((p: ParamsOf<'node.session.transcript'>) => this.transcript(p)) as never)
+    L.handle('node.session.digest_pull', ((p: ParamsOf<'node.session.digest_pull'>) => this.digestPull(p)) as never)
     L.handle('node.lease.acquire', ((p: ParamsOf<'node.lease.acquire'>) => ({ lease: this.leases.acquire(p.cwd, p.sessionId, p.ttlMs) })) as never)
     L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => ({ released: this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason }) })) as never)
     L.handle('node.tool.call', (async (p: ParamsOf<'node.tool.call'>) => {
@@ -336,6 +380,83 @@ export class DeviceNode {
       if (t === undefined) throw new ProtocolError('E_FORBIDDEN', 'tool not declared')
       return { result: (await t.run(p.args)) ?? null }
     }) as never)
+  }
+
+  // ── transcript / digest / ask (read-only paths: they never touch a session's queue, lease, adapter session or event stream) ──
+  private resolveTarget(id: string): { meta: SessionMeta; agent: AgentEntry; rec: Rec | undefined; recent: Array<{ role: 'user' | 'agent'; text: string; at?: number | undefined }> } {
+    const r = this.recs.get(id)
+    if (r !== undefined) return { meta: r.meta, agent: r.agent, rec: r, recent: [] }
+    const found = this.discover().find((s) => this.metaOfDiscovered(s).id === id)
+    if (found === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never)
+    const meta = this.metaOfDiscovered(found)
+    return { meta, agent: this.agent(meta.agentId), rec: undefined, recent: found.recent }
+  }
+
+  /** Bounded final-text view: per turn the query and the final reply (tools are never stored, so `includeTools` is accepted and ignored). */
+  transcript(p: ParamsOf<'node.session.transcript'>): ResultOf<'node.session.transcript'> {
+    const t = this.resolveTarget(p.sessionId)
+    let events: Array<{ role: 'user' | 'agent'; text: string; turn?: number; seq?: number; at?: number; outcome?: string }> = []
+    for (const e of this.digest.forSession(p.sessionId)) {
+      if ((p.fromSeq !== undefined && e.seq < p.fromSeq) || (p.toSeq !== undefined && e.seq > p.toSeq)) continue
+      const at = e.endedAt
+      if ((e.queryText ?? '') !== '') events.push({ role: 'user', text: e.queryText ?? '', turn: e.turn, seq: e.seq, ...(e.startedAt !== undefined ? { at: e.startedAt } : {}) })
+      events.push({ role: 'agent', text: e.replyText, turn: e.turn, seq: e.seq, ...(at !== undefined ? { at } : {}), outcome: e.outcome })
+    }
+    if (events.length === 0 && p.fromSeq === undefined && p.toSeq === undefined) events = t.recent.map((m) => ({ role: m.role, text: m.text, ...(m.at !== undefined ? { at: m.at } : {}) })) // discovered CLI session: head/tail window of its own transcript file
+    let truncated = false
+    if (p.tail !== undefined && events.length > p.tail) { events = events.slice(-p.tail); truncated = true }
+    const kept: typeof events = []
+    let budget = p.maxChars
+    for (let i = events.length - 1; i >= 0; i--) { // newest first: the freshest text survives the budget
+      const e = events[i]!
+      if (budget <= 0) { truncated = true; break }
+      const text = e.text.length > budget ? `${e.text.slice(0, Math.max(0, budget - 1))}…` : e.text
+      if (text !== e.text) truncated = true
+      kept.unshift({ ...e, text })
+      budget -= text.length
+    }
+    return { events: kept.slice(-LIMITS.maxPageEvents) as never, truncated }
+  }
+
+  digestPull(p: ParamsOf<'node.session.digest_pull'>): ResultOf<'node.session.digest_pull'> {
+    return this.digest.pull(p.sinceSeq, { sessionId: p.sessionId, limit: p.limit }) as never
+  }
+
+  private snapshotText(sessionId: string, recent: Array<{ role: 'user' | 'agent'; text: string }>): { text: string; turn: number; asOf: number } {
+    const entries = this.digest.forSession(sessionId).slice(-8)
+    let text = entries.map((e) => `[turn ${String(e.turn)}] user: ${e.queryText ?? ''}\n[turn ${String(e.turn)}] assistant (${e.outcome}): ${e.replyText.slice(0, 1_500)}`).join('\n')
+    if (entries.length === 0) text = recent.map((m) => `${m.role === 'user' ? 'user' : 'assistant'}: ${m.text.slice(0, 1_500)}`).join('\n')
+    const last = entries[entries.length - 1]
+    return { text: text.slice(-12_000), turn: last?.turn ?? 0, asOf: last?.endedAt ?? Date.now() }
+  }
+
+  /**
+   * Ask without disturbing (acp-fork-ask.md §5 ladder, device half). `fork` = ephemeral engine fork; `snapshot` = fresh no-tools
+   * thread primed with the device-captured final texts. Anything the adapter cannot serve is `E_FORK_UNSUPPORTED` with
+   * `details.hint` naming what is left (`digest` is always served by the hub). Never downgrades silently.
+   */
+  async ask(p: ParamsOf<'node.session.ask'>): Promise<ResultOf<'node.session.ask'>> {
+    const t = this.resolveTarget(p.sessionId)
+    const adapter = t.agent.adapter
+    const can = { fork: adapter.askSide !== undefined && adapter.capabilities().fork === 'native' && adapter.capabilities().ask.includes('fork'), snapshot: adapter.askSide !== undefined && adapter.capabilities().ask.includes('snapshot') }
+    const hint = [...(can.snapshot ? ['snapshot'] : []), 'digest']
+    if (p.mode === 'digest' || p.mode === 'readonly_resume' || (p.mode === 'fork' && !can.fork) || (p.mode === 'snapshot' && !can.snapshot)) {
+      throw new ProtocolError('E_FORK_UNSUPPORTED', `${adapter.kind} cannot serve ask mode '${p.mode}' on this device`, { hint, requested: p.mode } as never)
+    }
+    if (p.allowTools) throw new ProtocolError('E_VALIDATION', 'side questions never get tools', { field: 'allowTools' } as never)
+    const cwd = t.meta.cwd ?? this.o.locations.workspace.path
+    const snap = this.snapshotText(p.sessionId, t.recent)
+    if (p.mode === 'fork' && t.meta.engineRef === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engine session to fork')
+    // fork boundary: the last COMPLETED turn the adapter session knows; a running turn is never part of the fork
+    const lastTurnId = t.rec?.session?.lastTurnId?.()
+    const asOf = snap.asOf
+    try {
+      const r = await adapter.askSide!({ mode: p.mode as 'fork' | 'snapshot', cwd, engineRef: t.meta.engineRef, lastTurnId, question: p.question, snapshot: snap.text, timeoutMs: p.timeoutMs, maxReplyChars: p.maxReplyChars })
+      return { answer: r.text, modeUsed: p.mode, basedOn: { turn: snap.turn, asOf, includesInflight: p.mode === 'fork' && lastTurnId === undefined && t.rec?.session?.state() === 'running' }, ...(r.forkRef ? { forkRef: r.forkRef } : {}) } as never
+    } catch (e) {
+      if ((e as { code?: string }).code === 'TIMEOUT') throw new ProtocolError('E_ASK_TIMEOUT', 'the side question timed out; its thread was reclaimed')
+      throw new ProtocolError('E_AGENT_UNAVAILABLE', e instanceof Error ? e.message : 'side question failed')
+    }
   }
 
   // ── introspection for tests / desktop ───────────────────────────────────────────────────────────────────────────

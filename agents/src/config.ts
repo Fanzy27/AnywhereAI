@@ -1,0 +1,105 @@
+// anywhere-bridge configuration. Secrets (hub URL + agent token) come from the environment or the
+// plugin config object; they are never logged: `describeConfig` is the only thing allowed in logs.
+
+export interface BridgeConfig {
+  /** Hub origin, e.g. https://hub.example (no trailing slash, no path). */
+  hubUrl: string
+  /** Agent token (Bearer). */
+  token: string
+  /** Display name of the Main Bot that is the Chief in ds-bot. */
+  chiefName: string
+  /** Path of ds-bot's state.json (read-only, used to find the Chief's sessions). */
+  statePath: string | undefined
+  /** MCP path on the hub. */
+  mcpPath: string
+  /** Name the hub MCP server is mounted under; tools become mcp__<name>__<tool>. */
+  mcpServerName: string
+  boardPath: string
+  eventsPath: string
+  /** Max characters of the per-turn board (design: <= 2500). */
+  boardMaxChars: number
+  /** Hard timeout of one board fetch; the turn never waits longer. */
+  boardTimeoutMs: number
+  /** Wake-up events arriving within this window are merged into one message. */
+  wakeBatchMs: number
+  /** Reconnect backoff for the SSE stream. */
+  sseBackoffInitialMs: number
+  sseBackoffMaxMs: number
+  /** Feature switches (all default on). */
+  injectBoard: boolean
+  wakeOnEvents: boolean
+  mountMcp: boolean
+}
+
+export type BridgeConfigInput = Partial<Omit<BridgeConfig, 'hubUrl' | 'token'>> & {
+  hubUrl?: string | undefined
+  token?: string | undefined
+}
+
+export const DEFAULTS = {
+  chiefName: 'Chief',
+  mcpPath: '/api/v1/mcp',
+  mcpServerName: 'anywhere',
+  boardPath: '/api/v1/chief/board',
+  eventsPath: '/api/v1/chief/events',
+  boardMaxChars: 2500,
+  boardTimeoutMs: 1500,
+  wakeBatchMs: 400,
+  sseBackoffInitialMs: 500,
+  sseBackoffMaxMs: 30_000,
+} as const
+
+export class ConfigError extends Error {
+  readonly code = 'E_BRIDGE_CONFIG'
+}
+
+/** Resolve the effective config; returns `undefined` when the bridge is not configured (plugin stays inert). */
+export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.ProcessEnv = process.env): BridgeConfig | undefined {
+  const hubUrl = (input.hubUrl ?? env.ANYWHERE_HUB_URL ?? '').trim()
+  const token = (input.token ?? env.ANYWHERE_AGENT_TOKEN ?? '').trim()
+  if (hubUrl === '' && token === '') return undefined
+  if (hubUrl === '' || token === '') throw new ConfigError('anywhere-bridge needs both ANYWHERE_HUB_URL and ANYWHERE_AGENT_TOKEN')
+  let origin: string
+  try {
+    const url = new URL(hubUrl)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol')
+    origin = url.origin + url.pathname.replace(/\/+$/, '')
+  } catch {
+    throw new ConfigError('ANYWHERE_HUB_URL is not a valid http(s) URL')
+  }
+  const statePath = input.statePath ?? env.ANYWHERE_DSBOT_STATE ?? defaultStatePath(env)
+  const positive = (name: string, value: number | undefined, fallback: number): number => {
+    const picked = value ?? fallback
+    if (!Number.isFinite(picked) || picked <= 0) throw new ConfigError(`${name} must be a positive number`)
+    return picked
+  }
+  return {
+    hubUrl: origin,
+    token,
+    chiefName: input.chiefName ?? env.ANYWHERE_CHIEF_NAME ?? DEFAULTS.chiefName,
+    statePath,
+    mcpPath: input.mcpPath ?? DEFAULTS.mcpPath,
+    mcpServerName: input.mcpServerName ?? DEFAULTS.mcpServerName,
+    boardPath: input.boardPath ?? DEFAULTS.boardPath,
+    eventsPath: input.eventsPath ?? DEFAULTS.eventsPath,
+    boardMaxChars: positive('boardMaxChars', input.boardMaxChars, DEFAULTS.boardMaxChars),
+    boardTimeoutMs: positive('boardTimeoutMs', input.boardTimeoutMs, DEFAULTS.boardTimeoutMs),
+    wakeBatchMs: positive('wakeBatchMs', input.wakeBatchMs, DEFAULTS.wakeBatchMs),
+    sseBackoffInitialMs: positive('sseBackoffInitialMs', input.sseBackoffInitialMs, DEFAULTS.sseBackoffInitialMs),
+    sseBackoffMaxMs: positive('sseBackoffMaxMs', input.sseBackoffMaxMs, DEFAULTS.sseBackoffMaxMs),
+    injectBoard: input.injectBoard ?? true,
+    wakeOnEvents: input.wakeOnEvents ?? true,
+    mountMcp: input.mountMcp ?? true,
+  }
+}
+
+/** ds-bot keeps its team in `<DSH_HOME>/bot/state.json` (DSH_HOME defaults to ~/.dsh). */
+function defaultStatePath(env: NodeJS.ProcessEnv): string | undefined {
+  const home = env.DSH_HOME?.trim()
+  return home ? `${home.replace(/\/+$/, '')}/bot/state.json` : undefined
+}
+
+/** Safe-to-log summary: origin only, token reduced to a length. */
+export function describeConfig(config: BridgeConfig): string {
+  return `hub=${config.hubUrl} token=<${config.token.length} chars> chief=${config.chiefName} mcp=${config.mcpServerName}`
+}

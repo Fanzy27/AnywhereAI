@@ -1,0 +1,6 @@
+# anywhere-bridge: mounted after ds-bot (the profile lists this bundle after `ds-bot`).
+# Hub URL and agent token come from the environment (ANYWHERE_HUB_URL, ANYWHERE_AGENT_TOKEN),
+# never from this file. Override the row's config in the profile patch to change tuning knobs.
+- insert:
+    - id: anywhere-bridge
+      name: '@anywhereai/agents'

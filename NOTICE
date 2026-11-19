@@ -69,3 +69,8 @@ DS-Bot (Apache-2.0) and deepseek-harness / DSH (MIT, Copyright (c) 2026 DeepSeek
   web/src/lib/agentEvents.ts is "modelled on" their session events; packages/protocol/src/agent-event.ts is a superset of
   that file (our own code). No upstream source is included in packages/protocol.
 - TypeScript (Apache-2.0) and @types/node (MIT): development dependencies only.
+
+OpenAI Codex CLI (codex-cli 0.167.0-alpha.3.2): node/test/fixtures/codex-real/schema/*.ts.txt are the protocol type definitions printed by
+  `codex app-server generate-ts` of that binary, and recorded.json/methods.json are recorded responses from it (throwaway temp dirs, no credentials).
+  They are kept only as conformance fixtures for node/src/adapters/codex.ts (extension .txt so they are never compiled). Upstream licence: Apache-2.0
+  (openai/codex) — NOT verified from the binary here; confirm before any public release and keep this entry.

@@ -87,9 +87,26 @@ export interface AdapterSession {
   cancel(): Promise<void>
   /** Answer a pending app_request. false = unknown / already answered. */
   answer(requestId: string, input: AnswerInput): Promise<boolean>
+  /** Last COMPLETED turn id of the engine thread (fork boundary `last_turn_end`), when the engine names turns. */
+  lastTurnId?(): string | undefined
   /** Release the process / thread. A later `open` with the engine ref resumes. */
   close(): Promise<void>
 }
+
+/** One no-tools side question that must not disturb the target session (super-agent-tools §5). */
+export interface SideAskOptions {
+  /** `fork`: ask on an ephemeral fork of `engineRef`. `snapshot`: ask on a fresh ephemeral thread primed with `snapshot`. */
+  mode: 'fork' | 'snapshot'
+  cwd: string
+  engineRef?: string | undefined
+  /** Fork boundary: last completed turn of the target (never an in-flight one). */
+  lastTurnId?: string | undefined
+  question: string
+  snapshot?: string | undefined
+  timeoutMs: number
+  maxReplyChars: number
+}
+export interface SideAskResult { text: string; forkRef?: string }
 
 export interface AgentAdapter {
   /** `claude` | `codex` | `acp` | `oar:<runtime>`. */
@@ -100,6 +117,10 @@ export interface AgentAdapter {
   capabilities(): AgentCapabilities
   /** Engine-side sessions the CLI created itself, when the adapter can ask the engine (Codex `thread/list`). */
   listSessions?(cwd?: string): Promise<EngineSessionMeta[]>
+  /** Side question (fork / snapshot). Absent => the node answers `E_FORK_UNSUPPORTED` with a hint so the hub falls back to digest. */
+  askSide?(opts: SideAskOptions): Promise<SideAskResult>
+  /** Refresh capabilities that need the engine (e.g. an ACP agent's advertised fork). Failures are ignored. */
+  probeCapabilities?(): Promise<void>
   open(opts: OpenOptions): Promise<AdapterSession>
   /** Release everything (processes, timers). */
   dispose(): Promise<void>

@@ -34,3 +34,19 @@ follow-up entry instead.
 ## Patches
 
 _(none yet)_
+
+### Assessment 2026-11-19 (task G4): no ds-bot patch is needed for the Super Agent bridge
+
+The four candidate patches of `backend/super-agent-tools.md` §9.2 B were checked against ds-bot 0.3.8 / DSH 0.2.2-rc.1
+source; each is achievable from the external `anywhere-bridge` plugin (`platform/agents`), so **zero patches are applied
+and `platform/agents/patches/` is empty**. Evidence with file:line is in `platform/agents/INTEGRATION.md` §2.
+
+| Candidate | Why it is not needed |
+|---|---|
+| 1 tool allow-list/rename | hub tools arrive through MCP into each agent scope (`mcp__anywhere__*`), never through `rt.teamTools`; `message_bot`/`list_bots` stay as they are |
+| 2 turn-start/turn-end hook | DSH `agent/pre-step` and `session/event` (`turn/start`, `assistant/message`, `turn/end`) are public hooks |
+| 3 digest report hook | same events; `TurnCollector` in the plugin emits one digest per turn |
+| 4 side-ask without UI | `POST /api/bot` already serves `side-new` / `side-ask` (`channel.js:732-748`, `side.js`) |
+
+If a later need appears (for example a Chief-only tool filter), add the entry below in the format above and keep the
+`.patch` file under `platform/agents/patches/`, produced against a temp copy of the pinned ds-bot.

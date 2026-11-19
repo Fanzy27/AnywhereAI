@@ -1,0 +1,60 @@
+// DSH plugin entry: `@anywhereai/agents` (anywhere-bridge). Mounted by cordis.patch.yml after ds-bot.
+import { AnywhereBridge } from './bridge.ts'
+import { describeConfig, resolveConfig, type BridgeConfigInput } from './config.ts'
+import { createDshHost, type DshAgent, type DshCtx } from './dsh-adapter.ts'
+import { StateJsonLocator, StaticChiefLocator, type ChiefLocator } from './locator.ts'
+import { TurnCollector, type SessionEventLike, type TurnSink } from './turns.ts'
+
+export const name = 'anywhere-bridge'
+export const inject = ['sessionController']
+
+export interface PluginConfig extends BridgeConfigInput {
+  /** Receives one digest per finished turn of any dsh session (hub endpoint pending). */
+  onTurnEnd?: TurnSink
+}
+
+export async function apply(ctx: DshCtx, config: PluginConfig = {}): Promise<void> {
+  const resolved = resolveConfig(config)
+  if (resolved === undefined) {
+    ctx.logger?.info('anywhere-bridge: ANYWHERE_HUB_URL / ANYWHERE_AGENT_TOKEN not set; bridge inactive')
+    return
+  }
+  const llm = await import('@deepseek-ai/dsh-llm') as unknown as Parameters<typeof createDshHost>[1]
+  const locator: ChiefLocator = resolved.statePath === undefined ? new StaticChiefLocator([]) : new StateJsonLocator(resolved.statePath, resolved.chiefName)
+  const logger = ctx.logger
+  const bridge = new AnywhereBridge({
+    config: resolved,
+    host: createDshHost(ctx, llm),
+    locator,
+    log: {
+      info: (message) => logger?.info(message),
+      warn: (message) => logger?.warn(message),
+    },
+  })
+  logger?.info(`anywhere-bridge: active (${describeConfig(resolved)})`)
+
+  ctx.on('agent/created', (async ({ agent }: { agent: DshAgent }) => {
+    try { await bridge.onAgentCreated(agent) } catch (error) { logger?.warn(`anywhere-bridge: agent/created failed: ${String(error)}`) }
+  }) as never)
+
+  ctx.on('agent/pre-step', (async (payload: { agent: DshAgent; turn: number; step: number; signal: AbortSignal; messages: unknown[] }, next: () => Promise<{ kind: string; messages?: unknown[] }>) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || payload.signal.aborted) return decision
+    try {
+      const extra = await bridge.onPreStep({ agent: payload.agent, turn: payload.turn, step: payload.step, signal: payload.signal })
+      return extra.length === 0 ? decision : { ...decision, messages: [...(decision.messages ?? payload.messages), ...extra] }
+    } catch (error) {
+      // Never block a turn on the bridge.
+      logger?.warn(`anywhere-bridge: pre-step skipped: ${String(error)}`)
+      return decision
+    }
+  }) as never)
+
+  if (config.onTurnEnd !== undefined) {
+    const collector = new TurnCollector(config.onTurnEnd)
+    ctx.on('session/event', ((session: { id: string }, event: SessionEventLike) => { collector.onEvent(session.id, event) }) as never)
+  }
+
+  bridge.start()
+  ctx.effect(() => () => bridge.stop(), 'anywhere-bridge: events stream')
+}

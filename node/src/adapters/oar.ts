@@ -83,7 +83,7 @@ export function createOarAdapter(options: OarAdapterOptions = {}): AgentAdapter 
       if (r?.kind !== 'ok') return []
       return r.models.map((m) => ({ id: String(m.id), name: String((m as { displayName?: string }).displayName ?? m.id) }))
     },
-    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], steer: runtime.sessionCapabilities?.(install ?? { kind: 'available', via: 'bundled' })?.steer === true, queue: { supported: true, durable: false }, withdraw: true, discover: false, resume: true } },
+    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], forkProbe: 'unsupported', steer: runtime.sessionCapabilities?.(install ?? { kind: 'available', via: 'bundled' })?.steer === true, queue: { supported: true, durable: false }, withdraw: true, discover: false, resume: true } },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const s = new OarSession(opts.sessionId, runtime, install, opts)
       await s.start()

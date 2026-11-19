@@ -1,0 +1,105 @@
+// In-process fake hub: MCP (streamable HTTP, JSON responses), board, SSE events. Records what it saw.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+
+export const HUB_TOOLS = [
+  'agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop',
+  'session_open', 'session_resume', 'session_archive',
+  'task_create', 'task_assign', 'task_update', 'task_accept', 'task_reassign', 'task_board',
+]
+
+export interface FakeHub {
+  url: string
+  token: string
+  /** Replace the board text served at /chief/board. */
+  setBoard(text: string | undefined): void
+  /** Make board answer 503 (hub "unreachable"). */
+  failBoard(on: boolean): void
+  /** Push one SSE frame to every connected events client. */
+  push(event: { id?: string; event?: string; data: unknown }): void
+  /** Drop every events connection (client must reconnect). */
+  dropEvents(): void
+  seen: { auth: Array<{ path: string; ok: boolean }>; mcpMethods: string[]; toolCalls: Array<{ name: string; args: unknown }>; boardFetches: number; eventConnects: Array<{ lastEventId: string | undefined }> }
+  close(): Promise<void>
+}
+
+export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeHub> {
+  let board: string | undefined = 'sessions: none'
+  let boardDown = false
+  const clients = new Set<ServerResponse>()
+  const seen: FakeHub['seen'] = { auth: [], mcpMethods: [], toolCalls: [], boardFetches: 0, eventConnects: [] }
+
+  const readBody = (req: IncomingMessage): Promise<string> => new Promise((resolve) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += String(chunk) })
+    req.on('end', () => resolve(raw))
+  })
+
+  const server: Server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x')
+    const ok = req.headers.authorization === `Bearer ${token}`
+    seen.auth.push({ path: url.pathname, ok })
+    if (!ok) { res.writeHead(401).end('unauthorized'); return }
+    if (url.pathname === '/api/v1/chief/board') {
+      seen.boardFetches += 1
+      if (boardDown || board === undefined) { res.writeHead(503).end('down'); return }
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(board)
+      return
+    }
+    if (url.pathname === '/api/v1/chief/events') {
+      seen.eventConnects.push({ lastEventId: req.headers['last-event-id'] as string | undefined })
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+      res.write(': hello\n\n')
+      clients.add(res)
+      req.on('close', () => clients.delete(res))
+      return
+    }
+    if (url.pathname === '/api/v1/mcp') {
+      if (req.method !== 'POST') { res.writeHead(405, { allow: 'POST' }).end(); return }
+      const message = JSON.parse(await readBody(req)) as { id?: number | string; method: string; params?: Record<string, unknown> }
+      seen.mcpMethods.push(message.method)
+      if (message.id === undefined) { res.writeHead(202).end(); return }
+      const reply = (result: unknown): void => {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }))
+      }
+      switch (message.method) {
+        case 'initialize':
+          reply({ protocolVersion: (message.params as { protocolVersion?: string })?.protocolVersion ?? '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fake-hub', version: '0.0.0' } })
+          return
+        case 'ping': reply({}); return
+        case 'tools/list':
+          reply({ tools: HUB_TOOLS.map((name) => ({ name, description: `fake ${name}`, inputSchema: { type: 'object', properties: {}, additionalProperties: true } })) })
+          return
+        case 'tools/call': {
+          const params = message.params as { name: string; arguments?: unknown }
+          seen.toolCalls.push({ name: params.name, args: params.arguments })
+          reply({ content: [{ type: 'text', text: params.name === 'agent_list' ? JSON.stringify([{ id: 'se_fake1', name: 'Fake Claude Code', kind: 'claude-code', state: 'idle' }]) : `ok:${params.name}` }] })
+          return
+        }
+        default:
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }))
+      }
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  return {
+    url: `http://127.0.0.1:${port}`,
+    token,
+    seen,
+    setBoard(text) { board = text },
+    failBoard(on) { boardDown = on },
+    push({ id, event, data }) {
+      const frame = `${id === undefined ? '' : `id: ${id}\n`}${event === undefined ? '' : `event: ${event}\n`}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
+      for (const client of clients) client.write(frame)
+    },
+    dropEvents() { for (const client of clients) client.destroy(); clients.clear() },
+    close() {
+      for (const client of clients) client.destroy()
+      server.closeAllConnections()
+      return new Promise((resolve) => server.close(() => resolve()))
+    },
+  }
+}

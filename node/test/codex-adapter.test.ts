@@ -35,7 +35,7 @@ test('codex adapter: approval round trip', async () => {
   await waitFor(() => evs.some((e) => e.kind === 'app_request'))
   const req = evs.find((e) => e.kind === 'app_request')!
   assert.ok(SessionEventDraftSchema.safeParse(req).success)
-  assert.ok(req.kind === 'app_request' && req.optionsSource === 'native')
+  assert.ok(req.kind === 'app_request' && req.optionsSource === 'synthesized', 'the real schema has no availableDecisions: options are synthesised')
   await s.answer(req.kind === 'app_request' ? req.requestId : '', { decision: 'allow_once' })
   await promptP
   await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))

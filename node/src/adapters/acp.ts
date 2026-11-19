@@ -98,11 +98,14 @@ class AcpHost {
     rpc.notificationHandler = (m, p) => { this.onNotice(m, p as Record<string, unknown> | undefined) }
     rpc.requestHandler = (m, p) => this.onRequest(m, p as Record<string, unknown> | undefined)
     try {
-      await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'anywhereai-node', version: '1' } }, { timeout: 30_000 })
+      const init = (await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'anywhereai-node', version: '1' } }, { timeout: 30_000 })) as { agentCapabilities?: { sessionCapabilities?: { fork?: unknown } } } | undefined
+      // UNVERIFIED path (kimi docs: sessionCapabilities.fork); we only record that the agent advertises it, no ACP fork is implemented
+      this.forkAdvertised = init?.agentCapabilities?.sessionCapabilities?.fork !== undefined && init.agentCapabilities.sessionCapabilities.fork !== false
     } catch (e) { rpc.close(e); this.child = undefined; void terminateChild(child); throw e }
     this.rpc = rpc
     return rpc
   }
+  forkAdvertised: boolean | undefined
   private byAcpId(id: unknown): AcpSession | undefined { for (const s of this.sessions) if (s.acpId === id) return s; return undefined }
   private onNotice(method: string, p: Record<string, unknown> | undefined): void {
     if (method !== 'session/update') return
@@ -148,7 +151,8 @@ export function createAcpAdapter(spec: LaunchSpec): AgentAdapter {
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
     },
     listModels(): Promise<ModelInfo[]> { return Promise.resolve([]) },
-    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false, resume: false } },
+    async probeCapabilities(): Promise<void> { await host.ensure() },
+    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], ...(host.forkAdvertised === undefined ? { forkProbe: 'unverified' } : { forkProbe: host.forkAdvertised ? 'advertised_not_implemented' : 'not_advertised' }), steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false, resume: false } },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const rpc = await host.ensure()
       const s = new AcpSession(opts.sessionId, host)

@@ -1,0 +1,20 @@
+{
+  "_note": "Recorded 2026-11-20 from the real codex-cli 0.167.0-alpha.3.2 `codex app-server` over stdio in a throwaway CODEX_HOME. Paths/ids sanitised; no credentials involved (no login existed).",
+  "initialize.request": { "clientInfo": { "name": "anywhereai-node", "title": null, "version": "1" } },
+  "initialize.response": { "userAgent": "anywhereai-node/0.167.0-alpha.3.2 (Mac OS) unknown (anywhereai-node; 1)", "codexHome": "/tmp/codex-smoke/ch", "platformFamily": "unix", "platformOs": "macos" },
+  "thread/list.empty": { "data": [], "readStates": {}, "nextCursor": null, "backwardsCursor": null },
+  "thread/list.item": {
+    "id": "01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf", "sessionId": "01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf", "forkedFromId": null, "parentThreadId": null,
+    "preview": "hi", "ephemeral": false, "modelProvider": "openai", "model": "gpt-6.1-sol", "createdAt": 1795109035, "updatedAt": 1795109039,
+    "status": { "type": "notLoaded" }, "path": "/tmp/codex-smoke/ch/sessions/2026/11/20/rollout-2026-11-20T01-23-55-01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf.jsonl",
+    "cwd": "/tmp/codex-smoke", "cliVersion": "0.167.0-alpha.3.2", "originator": "anywhereai-node", "source": "vscode", "name": null, "turns": []
+  },
+  "thread/list.behaviour": "a persistent thread started with thread/start but with no turn yet is NOT listed; after a first turn/start it is listed with preview = first user message; timestamps are epoch SECONDS",
+  "thread/start.response.thread.keys": ["id", "sessionId", "forkedFromId", "parentThreadId", "preview", "ephemeral", "createdAt", "updatedAt", "status", "path", "cwd", "cliVersion", "source", "name", "turns"],
+  "thread/fork.unmaterialized.error": { "code": -32600, "message": "no rollout found for thread id 01a1f4d6-1c7f-7bd1-9c48-0c3f82b4c8e0" },
+  "thread/fork.ephemeral.noExcludeTurns.error": { "code": -32600, "message": "ephemeral paginated thread/fork requires `excludeTurns: true`" },
+  "thread/fork.ephemeral.ok": { "forkedFromId": "01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf", "ephemeral": true, "path": null, "turns": [], "listedAfterFork": false },
+  "turn/start.response": { "turn": { "id": "01a1f4d6-1ce6-70d3-ab8b-49d39fdfc3fe", "rootTurnId": "01a1f4d6-1ce6-70d3-ab8b-49d39fdfc3fe", "items": [], "itemsView": "notLoaded", "status": "inProgress", "error": null } },
+  "turn.status.values": ["completed", "interrupted", "failed", "inProgress"],
+  "no-login.turn.behaviour": "turn/start succeeds, then the turn fails/retries with notification `error` {codexErrorInfo:{responseStreamDisconnected:{httpStatusCode:401}}} (401 Missing bearer); the interrupted turn is persisted with its userMessage item"
+}

@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // Fake codex app-server: speaks JSON-RPC over stdio. Scenario driven by input.
 import { createInterface } from 'node:readline'
+import { appendFileSync, readFileSync } from 'node:fs'
+// Request log (FAKE_CODEX_LOG=<file>) so tests can prove what the node did and did not send to the engine.
+const LOG = process.env.FAKE_CODEX_LOG
+const logCall = (method, params) => { if (LOG) appendFileSync(LOG, `${JSON.stringify({ method, params })}\n`) }
 const rl = createInterface({ input: process.stdin })
 const write = (o) => process.stdout.write(`${JSON.stringify(o)}\n`)
 let nextId = 100
@@ -16,31 +20,62 @@ rl.on('line', async (line) => {
   let m; try { m = JSON.parse(line) } catch { return }
   if (m.id !== undefined && (m.result !== undefined || m.error !== undefined)) { const c = peer.pending.get(m.id); if (c) { peer.pending.delete(m.id); m.error ? c.reject(Object.assign(new Error(m.error.message), m.error)) : c.resolve(m.result) } return }
   if (typeof m.method !== 'string') return
+  logCall(m.method, m.params)
   const respond = (r) => write({ jsonrpc: '2.0', id: m.id, result: r })
   const refuse = (c, msg) => write({ jsonrpc: '2.0', id: m.id, error: { code: c, message: msg } })
-  if (m.method === 'initialize') { respond({ serverInfo: { name: 'fake-codex', version: '0.1' } }); return }
+  if (m.method === 'initialize') { respond({ userAgent: 'fake-codex/0.1', codexHome: '/tmp/fake', platformFamily: 'unix', platformOs: 'macos' }); return }
   if (m.method === 'initialized') return
   if (m.method === 'thread/start') {
-    const id = `thread-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd, turn: null })
-    respond({ thread: { id } }); return
+    const id = `thread-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd, turn: null, ephemeral: m.params?.ephemeral === true, preview: '', createdAt: 1795109035 })
+    respond({ thread: { id, ephemeral: m.params?.ephemeral === true } }); return
   }
+  if (m.method === 'thread/fork') {
+    const src = threads.get(m.params?.threadId)
+    if (!src) { refuse(-32600, `no rollout found for thread id ${String(m.params?.threadId)}`); return }
+    if (m.params?.ephemeral && m.params?.excludeTurns !== true) { refuse(-32600, 'ephemeral paginated thread/fork requires `excludeTurns: true`'); return }
+    const id = `fork-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd ?? src.cwd, turn: null, ephemeral: true, forkedFrom: m.params.threadId, preview: '' })
+    respond({ thread: { id, forkedFromId: m.params.threadId, ephemeral: true, path: null, turns: [] } }); return
+  }
+  if (m.method === 'thread/unsubscribe') { respond({}); return }
   if (m.method === 'thread/resume') { respond({}); return }
-  if (m.method === 'thread/list') { respond({ threads: [...threads.entries()].map(([id, t]) => ({ id, cwd: t.cwd })) }); return }
+  if (m.method === 'thread/list' && process.env.FAKE_CODEX_LIST_FIXTURE) { respond(JSON.parse(readFileSync(process.env.FAKE_CODEX_LIST_FIXTURE, 'utf8'))); return }
+  if (m.method === 'thread/list' && process.env.FAKE_CODEX_PAGES) {
+    const n = Number(process.env.FAKE_CODEX_PAGES); const at = Number(m.params?.cursor ?? 0)
+    respond({ data: [{ id: `p${at}`, cwd: '/w', preview: `page ${at}`, updatedAt: 1, createdAt: 1 }], nextCursor: at + 1 < n ? String(at + 1) : null, backwardsCursor: null }); return
+  }
+  if (m.method === 'thread/list') { respond({ data: [...threads.entries()].filter(([, t]) => !t.ephemeral && t.preview !== '').map(([id, t]) => ({ id, cwd: t.cwd, preview: t.preview, updatedAt: 1795109039, createdAt: t.createdAt, parentThreadId: null, forkedFromId: null })), nextCursor: null, backwardsCursor: null }); return }
   if (m.method === 'turn/start') {
     const tid = m.params?.threadId; const text = (m.params?.input ?? []).map(b => b.text ?? '').join('')
-    const turnId = `turn-${String(Date.now())}`; const thread = threads.get(tid) ?? {}; thread.turn = turnId
+    const turnId = `turn-${String(Date.now())}-${String(++threadSeq)}`; const thread = threads.get(tid) ?? {}; thread.turn = turnId; if (!thread.preview && !thread.ephemeral) thread.preview = text.slice(0, 80)
     respond({ turn: { id: turnId } })
     notify('turn/started', { threadId: tid, turn: { id: turnId } })
     if (text.includes('NEEDAPPROVAL')) {
-      const r = await send('item/commandExecution/requestApproval', { threadId: tid, reason: `run: ${text}`, command: 'dangerous-cmd', availableDecisions: ['accept', 'decline'], itemId: 'item-1' })
+      const r = await send('item/commandExecution/requestApproval', { kind: 'command', threadId: tid, turnId, reason: `run: ${text}`, command: 'dangerous-cmd', itemId: 'item-1', startedAtMs: 1, environmentId: null })
+      logCall('response:item/commandExecution/requestApproval', r)
       if (r?.decision === 'accept') {
         notify('item/started', { threadId: tid, item: { type: 'commandExecution', id: 'item-1' } })
         notify('item/completed', { threadId: tid, item: { type: 'commandExecution', id: 'item-1', aggregatedOutput: 'done' } })
       }
     }
-    notify('item/started', { threadId: tid, item: { type: 'agentMessage' } })
-    notify('item/completed', { threadId: tid, item: { type: 'agentMessage', text: `echo:${text}` } })
-    notify('turn/completed', { threadId: tid, turn: { id: turnId, status: 'success' } })
+    for (const [tag, method, params] of [
+      ['LEGACYAPPROVAL', 'execCommandApproval', { conversationId: tid, callId: 'call-7', approvalId: null, command: ['rm', '-rf', 'x'], cwd: '/w', reason: null, parsedCmd: [] }],
+      ['FILEAPPROVAL', 'item/fileChange/requestApproval', { threadId: tid, turnId, itemId: 'fc-1', startedAtMs: 1, reason: 'write outside', grantRoot: '/w' }],
+      ['PERMSAPPROVAL', 'item/permissions/requestApproval', { threadId: tid, turnId, itemId: 'pm-1', environmentId: null, startedAtMs: 1, cwd: '/w', reason: 'net', permissions: { network: { enabled: true }, fileSystem: null } }],
+      ['ASKUSER', 'item/tool/requestUserInput', { threadId: tid, turnId, itemId: 'qi-1', isBlocking: true, autoResolutionMs: null, questions: [{ id: 'color', header: 'Pick', question: 'Which color?', isOther: true, isSecret: false, options: [{ label: 'red', description: 'warm' }] }] }],
+    ]) {
+      if (text.includes(tag)) { const r = await send(method, params); logCall(`response:${method}`, r) }
+    }
+    if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 700))
+    if (text.includes('TOOLTHEN')) {
+      notify('item/started', { threadId: tid, item: { type: 'agentMessage', id: 'am0' } })
+      notify('item/completed', { threadId: tid, item: { type: 'agentMessage', id: 'am0', text: 'thinking out loud' } })
+      notify('item/started', { threadId: tid, item: { type: 'commandExecution', id: 'cx9' } })
+      notify('item/completed', { threadId: tid, item: { type: 'commandExecution', id: 'cx9', aggregatedOutput: 'x' } })
+    }
+    const side = thread.ephemeral ? `side(${thread.forkedFrom ?? 'snapshot'}):${text.includes('Conversation snapshot') ? 'with-snapshot:' : ''}${text.split('Question: ')[1]?.split('\n')[0] ?? text}` : `echo:${text}`
+    notify('item/started', { threadId: tid, item: { type: 'agentMessage', id: 'am1' } })
+    notify('item/completed', { threadId: tid, item: { type: 'agentMessage', id: 'am1', text: side } })
+    notify('turn/completed', { threadId: tid, turn: { id: turnId, status: 'completed' } })
     return
   }
   if (m.method === 'turn/interrupt') { notify('turn/completed', { threadId: m.params?.threadId, turn: { id: m.params?.turnId, status: 'interrupted' } }); respond({}); return }
