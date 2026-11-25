@@ -4,7 +4,8 @@ import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot,
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
-import { finalAnswerIds, isProcessNode, toolArgsOf, toolField, toolHasArgs, type AgentGroupNode, type ToolNode, type TNode, type Transcript as FoldedTranscript } from '../../lib/agentEvents'
+import { countGroupActions } from '../../../../packages/protocol/src/tool-semantics'
+import { finalAnswerIds, isProcessNode, toolArgsOf, toolField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode, type Transcript as FoldedTranscript } from '../../lib/agentEvents'
 import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { Dot, cx, platformIcon } from '../../ui'
 import { ProposalCard } from '../ProposalCard'
@@ -64,13 +65,16 @@ function ToolDetails({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: Fil
   const view = toolArgsOf(n)
   const field = (...keys: string[]) => toolField(n, ...keys)
   const partial = n.inputPartial === true && !!view.raw
-  if (n.kind === 'run') return <TerminalBlock command={field('command', 'cmd') ?? n.title ?? n.name} cwd={field('cwd', 'workdir')} output={n.output} exitCode={n.exitCode} running={n.status === 'running'} runStateDot={false} labels={labels} />
-  const diffs = n.diff?.map((f) => ({ ...f, oldText: f.oldText ?? null }))
+  const sem0 = toolSemantic(n)
+  if (sem0.category === 'shell' || (sem0.category === 'other' && n.kind === 'run')) return <TerminalBlock command={sem0.command ?? field('command', 'cmd') ?? n.title ?? n.name} cwd={field('cwd', 'workdir')} output={n.output} exitCode={n.exitCode} running={n.status === 'running'} runStateDot={false} labels={labels} />
+  const diffs = toolDiffs(n).map((f) => ({ ...f, oldText: f.oldText ?? null }))
+  const todos = toolTodos(n)
+  if (todos.length > 0) return <ol className="chat-steps-list">{todos.map((e, i) => <li key={i} className={cx('chat-step', `chat-step-${e.status}`)}><StateDot state={e.status === 'done' ? 'done' : e.status === 'running' ? 'ongoing' : 'idle'} appearance="step" /><span>{e.text}</span></li>)}</ol>
   return <>
     {onOpenFile && filePaths.length > 0 && <div className="cx-tool-paths">{filePaths.map((path) => (
       <button key={path} type="button" className="cx-path-link" title={path} onClick={() => onOpenFile({ path, text: n.output, eof: n.status !== 'running' })}>{path}</button>
     ))}</div>}
-    {n.kind === 'read' && n.output ? <ReadBlock label={field('path', 'file_path') ?? n.title} lines={n.output.split('\n').map((text, i) => ({ number: i + 1, text }))} totalLines={n.output.split('\n').length} labels={labels} /> : <>
+    {(sem0.category === 'read' || (sem0.category === 'other' && n.kind === 'read')) && n.output ? <ReadBlock label={field('path', 'file_path') ?? n.title} lines={n.output.split('\n').map((text, i) => ({ number: i + 1, text }))} totalLines={n.output.split('\n').length} labels={labels} /> : <>
       {partial ? <pre className="cx-out cx-args-live" tabIndex={0} aria-label={t('cx.tool.argsStreaming')}>{view.raw}</pre> : null}
       {!partial && view.args && !diffs?.length ? <JsonTree data={view.args} label={t('cx.tool.input')} copyable={false} labels={{ copyValue: t('cx.copy'), copyJson: t('cx.copy'), copyPath: t('cx.copy'), copyPrettyJson: t('cx.copy'), copyCompactJson: t('cx.copy'), copied: t('cx.copied'), copyFailed: t('cx.tool.copyFailed'), collapseNode: t('cx.fold.less'), expandNode: t('cx.tool.expand'), copyButtonTitle: (action) => action }} /> : null}
       {!partial && !view.args && view.raw ? <pre className="cx-out" tabIndex={0}>{view.raw}</pre> : null}
@@ -88,23 +92,27 @@ const secs = (a: number, b?: number) => Math.max(1, Math.round(((b ?? Date.now()
 const ToolRow = memo(function ToolRow({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: FileOpenRequest) => void }) {
   const t = useT()
   const [open, setOpen] = useState(false)
-  const Icon = isQuestionTool(n.name) ? CircleHelp : toolIcon[n.kind]
+  const sem = useMemo(() => toolSemantic(n), [n.name, n.input, n.kind, n.locations])
+  const Icon = isQuestionTool(n.name) ? CircleHelp : sem.category === 'todo' || sem.category === 'plan' ? ListChecks : sem.category === 'subagent' ? Bot : sem.category === 'glob' ? Search : toolIcon[sem.category === 'other' ? n.kind : sem.kind]
   // The real command / path is the row's headline: the tool's own name alone told the user nothing.
   const field = (...keys: string[]) => toolField(n, ...keys)
-  const command = n.kind === 'run' ? (field('command', 'cmd') ?? n.title) : undefined
-  const path = n.kind === 'read' || n.kind === 'edit' || n.kind === 'search' ? (field('path', 'file_path') ?? (n.kind === 'search' ? field('pattern', 'query') : undefined) ?? n.title) : undefined
+  const kind = sem.category === 'other' ? n.kind : sem.kind
+  const command = kind === 'run' ? (sem.command ?? field('command', 'cmd') ?? n.title) : undefined
+  const path = kind === 'read' || kind === 'edit' || kind === 'search' ? (sem.target ?? field('path', 'file_path') ?? n.title) : sem.category === 'web_search' || sem.category === 'web_fetch' || sem.category === 'mcp' ? sem.target : undefined
   // A file path in the row is a click-path into the inspector's Files tab (input.path / file_path / locations).
   const filePaths = useMemo(() => toolFilePaths(n.input, n.locations), [n.input, n.locations])
   const clickablePath = path && filePaths.includes(path) ? path : filePaths[0]
   const args = toolArgsOf(n)
-  const detail = !!(n.output || n.diff?.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
+  const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
+  const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
+  const detail = !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
   const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
-  const totals = useMemo(() => n.diff?.length ? diffTotals(n.diff.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [n.diff])
+  const totals = useMemo(() => rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [rowDiffs])
   const summary = isQuestionTool(n.name) ? questionToolDetails(n.input).map((q) => q.text).join(' · ') : undefined
   const openFile = clickablePath && onOpenFile
     ? (e: ReactMouseEvent<HTMLButtonElement>) => { e.stopPropagation(); onOpenFile({ path: clickablePath, text: n.output, eof: n.status !== 'running' }) }
     : undefined
-  return <DisclosureRow expandOnRowClick className="cx-step" icon={n.status === 'running' ? <StateDot state="ongoing" /> : failed ? <StateDot state="error" /> : <Icon size={14} aria-hidden />} title={isQuestionTool(n.name) ? t('cx.question.title') : toolTitle(n, t)} open={open} expandable={detail} onToggle={() => setOpen(!open)} running={n.status === 'running'} keepContentWhenOpen collapsedContent={<>{summary && <span className="cx-step-title clamp-1">{summary}</span>}{command && <span className="cx-step-title clamp-1 cx-mono">{command}</span>}{path && (openFile ? <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button> : <span className="cx-step-title clamp-1 cx-mono">{path}</span>)}{!path && clickablePath && openFile && <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile}>{clickablePath}</button>}{n.status === 'stopped' && <span>{t('cx.tool.stopped')}</span>}{totals && <span className="cx-add">+{totals.added} <span className="cx-del">−{totals.removed}</span></span>}</>}>
+  return <DisclosureRow expandOnRowClick className="cx-step" icon={n.status === 'running' ? <StateDot state="ongoing" /> : failed ? <StateDot state="error" /> : <Icon size={14} aria-hidden />} title={isQuestionTool(n.name) ? t('cx.question.title') : toolTitle(n, t)} open={open} expandable={detail} onToggle={() => setOpen(!open)} running={n.status === 'running'} keepContentWhenOpen collapsedContent={<>{summary && <span className="cx-step-title clamp-1">{summary}</span>}{todoList.length > 0 && <span className="cx-step-title clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}{sem.category === 'subagent' && sem.target && <span className="cx-step-title clamp-1">{sem.target}</span>}{command && <span className="cx-step-title clamp-1 cx-mono">{command}</span>}{path && (openFile ? <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button> : <span className="cx-step-title clamp-1 cx-mono">{path}</span>)}{!path && clickablePath && openFile && <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile}>{clickablePath}</button>}{n.status === 'stopped' && <span>{t('cx.tool.stopped')}</span>}{totals && <span className="cx-add">+{totals.added} <span className="cx-del">−{totals.removed}</span></span>}</>}>
     {open && <div className="cx-step-body"><ToolDetails n={n} onOpenFile={onOpenFile} /></div>}
   </DisclosureRow>
 }, (a, b) => a.n.id === b.n.id && a.n.name === b.n.name && a.n.kind === b.n.kind && a.n.title === b.n.title && a.n.input === b.n.input && a.n.inputPartial === b.n.inputPartial && a.n.status === b.n.status && a.n.output === b.n.output && a.n.diff === b.n.diff && a.n.exitCode === b.n.exitCode && a.n.locations === b.n.locations && a.onOpenFile === b.onOpenFile)
@@ -200,7 +208,8 @@ function ProcessGroup({ nodes, onOpenFile }: { nodes: ProcNode[]; live: boolean;
 function ToolGroup({nodes,onOpenFile}:{nodes:ToolNode[];onOpenFile?:(target: FileOpenRequest)=>void}) {
   const t=useT(),[open,setOpen]=useState(false)
   const active=nodes.some(n=>n.status==='running'),failed=nodes.some(n=>n.status==='failed')
-  const names=[...new Set(nodes.map(n=>n.kind))].map(kind=>t(`cx.tool.${active?'running':'completed'}.${kind}`))
+  const counts=countGroupActions(nodes.map(toolSemantic))
+  const names=counts.map(c=>t(`cx.tool.grp.${active?'running':'done'}.${c.action}${c.count===1?'.one':''}`,{n:c.count,f:c.files||c.count}))
   const title=failed?t('cx.tool.failed'):names.join(t('cx.tool.group.join'))
   return <DisclosureRow className="cx-step" expandOnRowClick icon={active?<StateDot state="ongoing"/>:<Terminal size={14}/>} title={title} open={open} expandable onToggle={()=>setOpen(!open)} running={active}>{open&&<div className="cx-tool-group-body">{nodes.map(n=><ToolRow key={n.id} n={n} onOpenFile={onOpenFile}/>)}</div>}</DisclosureRow>
 }
@@ -515,10 +524,16 @@ function toolTitle(n:ToolNode,t:ReturnType<typeof useT>):string {
     if (action === 'spawnAgent' || action === 'spawn_agent') return t('cx.tool.collab.spawn')
     return t('cx.tool.collab.other')
   }
-  if(n.status==='running')return t('cx.tool.running.'+n.kind)
   if(n.status==='failed')return t('cx.tool.failed')
   if(n.status==='stopped')return t('cx.tool.stopped')
-  return t('cx.tool.completed.'+n.kind)
+  const running=n.status==='running'
+  const sem=toolSemantic(n)
+  // Shell commands are named by what they DO ("Ran tests"), not by the tool that carried them.
+  if(sem.category==='shell'&&sem.intent&&sem.intent!=='run'&&sem.intent!=='other')return t(running?`cx.tool.intent.running.${sem.intent}`:`cx.tool.intent.${sem.intent}`)
+  if(sem.category==='mcp'&&sem.mcp)return t(running?'cx.tool.cat.running.mcp':'cx.tool.cat.mcp',{server:sem.mcp.server})
+  if(['write','glob','list','web_search','todo','subagent','notebook','plan'].includes(sem.category))return t(running?`cx.tool.cat.running.${sem.category}`:`cx.tool.cat.${sem.category}`)
+  const k=sem.category==='other'?n.kind:sem.kind
+  return t(running?'cx.tool.running.'+k:'cx.tool.completed.'+k)
 }
 
 /** An event kind this build does not render yet: one grey line naming it. Silent drops hide real agent activity (DSH `fallback.ts`). */

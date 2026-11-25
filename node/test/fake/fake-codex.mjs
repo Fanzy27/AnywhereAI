@@ -86,6 +86,14 @@ rl.on('line', async (line) => {
       notify('item/completed', { threadId: tid, turnId, item: { ...item, completedAtMs: Date.now() } })
       notify('item/completed', { threadId: tid, turnId, item: { type: 'agentMessage', id: 'am-async-2', text: '已发出一个测试问题，你可以选择“中文”或“English”，也可以直接输入文字。' } })
     }
+    if (text.includes('MCPTOOL')) {
+      const mcp = { type: 'mcpToolCall', id: 'mcp-1', server: 'github', tool: 'create_issue', arguments: { title: 'bug' }, status: 'inProgress' }
+      notify('item/started', { threadId: tid, turnId, item: mcp })
+      notify('item/completed', { threadId: tid, turnId, item: { ...mcp, status: 'completed' } })
+      const web = { type: 'webSearch', id: 'web-1', query: 'node test runner' }
+      notify('item/started', { threadId: tid, turnId, item: web })
+      notify('item/completed', { threadId: tid, turnId, item: web })
+    }
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 700))
     if (text.includes('CHILD')) {
       const child = 'child-thread-1'

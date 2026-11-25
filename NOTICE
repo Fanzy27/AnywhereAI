@@ -122,3 +122,9 @@ web/src/features/chat/Transcript.tsx and chat-ext.css follow DeepSeek
 ui-chat TurnProcessNodeView, TurnTailNodeView, ReasoningRow, ChatView and
 MessageIconActions; MIT, Copyright (c) 2026 DeepSeek. Retained license:
 web/src/features/chat/DSH-UI-LICENSE.txt. Platform event/transport state retained.
+
+T3 Code (https://github.com/pingdotgg/t3code, MIT, Copyright (c) 2026 T3 Tools Inc.)
+Design reference only; NO code copied. packages/protocol/src/tool-semantics.ts re-implements, independently and far smaller,
+the idea of classifying a tool call into a typed category and deriving a human label from a shell command ("npm test" ->
+"Run tests") that T3 Code's packages/client-runtime/src/work-log/{toolPresentation,commandLabel}.ts demonstrates.
+If code is copied from T3 Code later, keep its MIT notice here and do not reuse its name or marks (TRADEMARK.md).

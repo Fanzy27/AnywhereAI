@@ -12,6 +12,7 @@
  *  - events are stored without `engineRef`/`seq` here (the hub adds them); `at` is epoch ms.
  */
 import type { ChatMsg } from '../data/types'
+import { classifyTool, deriveDiffs, deriveTodos, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics'
 
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
 export type ApprovalDecision = 'allow_once' | 'allow_always' | 'deny'
@@ -490,3 +491,16 @@ export function estimateTokens(nodes: TNode[]): number {
   }
   return Math.round(chars / 3.5)
 }
+
+/** What this tool call IS (category, target, intent label). Pure; derived from name + args, never from display text. */
+export function toolSemantic(n: ToolNode): ToolSemantic {
+  return classifyTool(n.name, n.input, { hintKind: n.kind }, n.locations)
+}
+
+/** Diff for the row: the runtime's own when it sent one, else derived from the call's arguments (Claude Edit/MultiEdit/Write). */
+export function toolDiffs(n: ToolNode): DiffFile[] {
+  if (n.diff?.length) return n.diff
+  if (n.inputPartial) return []
+  return deriveDiffs(n.name, n.input)
+}
+export function toolTodos(n: ToolNode): DerivedTodo[] { return n.inputPartial ? [] : deriveTodos(n.name, n.input) }

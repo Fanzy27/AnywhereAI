@@ -92,6 +92,6 @@ test('approval answers use the real decision enums (new methods, legacy ReviewDe
   assert.deepEqual(q.response, { answers: { color: { answers: ['red'] } } })
   // handshake details the real server accepts/requires
   const init = ce.calls.find((c: any) => c.method === 'initialize')!
-  assert.equal(init.params.capabilities, null); assert.deepEqual(init.params.clientInfo, { name: 'anywhereai-node', title: null, version: '1' })
+  assert.deepEqual(init.params.capabilities, { experimentalApi: true, requestAttestation: false }); assert.deepEqual(init.params.clientInfo, { name: 'anywhereai-node', title: null, version: '1' })
   assert.deepEqual(ce.calls.find((c: any) => c.method === 'turn/start')!.params.input, [{ type: 'text', text: 'NEEDAPPROVAL', text_elements: [] }])
 })

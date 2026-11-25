@@ -10,7 +10,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import type { AgentCapabilities, InputOrigin, SessionEventDraft } from '@anywhereai/protocol'
+import { classifyTool, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { CodexStreamProjection } from './codex-stream.ts'
@@ -456,8 +456,14 @@ class CodexHost {
             : toolItemInput(item)
           const locations = changes.map((c) => ({ path: String(c.path ?? '') })).filter((x) => x.path !== '')
           const toolKind = type === 'commandExecution' ? 'shell' : type === 'webSearch' ? 'search' : type
+          // mcpToolCall names the real server/tool in `server`/`tool`; keep them so the UI shows "MCP · server" and the tool.
+          const mcpServer = type === 'mcpToolCall' && typeof item.server === 'string' && item.server !== '' ? item.server : undefined
+          const mcpTool = type === 'mcpToolCall' && typeof item.tool === 'string' && item.tool !== '' ? item.tool : undefined
+          // Semantic kind: a commandExecution is `run`, fileChange `edit`, webSearch `web`, an MCP call stays `other` (own category).
+          const semKind = type === 'commandExecution' ? 'run' as const : type === 'fileChange' ? 'edit' as const : type === 'webSearch' ? 'web' as const
+            : classifyTool(mcpTool ?? toolKind, input, { server: mcpServer }, locations).kind
           // Only real arguments: the complete `item` (id/type/timestamps) is never the input.
-          const started = { kind: 'tool_call_started', callId: id, tool: toolKind, toolKind: type === 'commandExecution' ? 'run' as const : type === 'fileChange' ? 'edit' as const : type === 'webSearch' ? 'web' as const : 'other' as const, ...(input !== undefined ? { input } : {}), ...(locations.length > 0 ? { locations } : {}) }
+          const started = { kind: 'tool_call_started', callId: id, tool: mcpTool ?? toolKind, ...(mcpServer !== undefined ? { server: mcpServer, toolName: mcpTool } : {}), toolKind: semKind, ...(input !== undefined ? { input } : {}), ...(locations.length > 0 ? { locations } : {}) }
           if (!done) {
             t.tasks.add(id)
             if (!t.announced.has(id)) { t.announced.add(id); t.emit(started) }

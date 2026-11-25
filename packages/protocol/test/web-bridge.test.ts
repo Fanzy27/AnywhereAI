@@ -109,7 +109,7 @@ describe('projector behaviour', () => {
     const p = createAgentEventProjector(); const out = p.push({ sessionId: SID, agentPath: [], receivedAt: 1, kind: 'text_delta', text: 'x' }); assert.ok(out.every((e) => e.seq === undefined))
   })
   test('toolKindOf classification and failure i18n key', () => {
-    assert.deepEqual(['Read', 'Edit', 'Bash', 'Grep', 'WebFetch', 'Mystery'].map(toolKindOf), ['read', 'edit', 'run', 'search', 'web', 'other'])
+    assert.deepEqual(['Read', 'Edit', 'Bash', 'Grep', 'WebFetch', 'Mystery'].map((n) => toolKindOf(n)), ['read', 'edit', 'run', 'search', 'web', 'other'])
     assert.equal(failureI18nKey('quota'), 'failure.quota'); assert.equal(failureI18nKey('nope'), 'failure.unknown')
   })
 })

@@ -9,7 +9,7 @@
  * (`parent_tool_use_id`) events keep an agentPath; tool results mapped to `tool_call_ended`; typed.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import type { AgentCapabilities, InputOrigin, SessionEventDraft } from '@anywhereai/protocol'
+import { classifyTool, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
@@ -18,6 +18,8 @@ import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResu
 
 /** Claude Code tools that only read; everything else may change files or run something. */
 export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
+/** Semantic kind of a permission-prompted call (replaces the read/other split; `READ_TOOLS` stays exported for callers). */
+const approvalKind = (tool: string, input: unknown): 'read' | 'edit' | 'run' | 'search' | 'web' | 'other' => classifyTool(tool, input).kind
 
 /**
  * The CLI accepts model aliases (`--model`) and reasoning levels (`--effort`). No binary was available to run the
@@ -308,7 +310,7 @@ class ClaudeSession implements AdapterSession {
           // Claude's stream names exactly allow / deny; we do not invent "always" for it.
           options: [{ id: 'allow', kind: 'allow_once', name: 'Allow', nativeKind: 'allow' }, { id: 'deny', kind: 'deny', name: 'Deny', nativeKind: 'deny' }],
           optionsSource: 'synthesized',
-          toolKind: READ_TOOLS.has(tool) ? 'read' : 'other',
+          toolKind: approvalKind(tool, req.input),
         }, path)
         break
       }

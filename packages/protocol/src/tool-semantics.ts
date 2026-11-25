@@ -1,0 +1,314 @@
+/**
+ * Tool semantics: ONE pure place that decides what a tool call *is* (category, target, human label) from its native name and
+ * arguments. Replaces the name-regex guessing that used to live in web-bridge `toolKindOf` and oarBridge, and the `READ_TOOLS`
+ * set in the Claude adapter. No imports (no zod): safe to load statically from web, node and the protocol bridge.
+ *
+ * Design borrowed from T3 Code (MIT, pingdotgg/t3code): adapters/presentation classify a call into a typed category and derive
+ * a readable label from the command ("npm test" -> "Run tests") instead of printing the raw tool name plus a JSON tree.
+ * Re-written here (no code copied; T3's work-log/commandLabel.ts is 1.4k lines on top of `unbash` and Effect types).
+ * Heuristics only: an unknown tool/command always degrades to category `other` / the raw command, never to a wrong guess.
+ */
+
+export type ToolCategory =
+  | 'shell' | 'read' | 'write' | 'edit' | 'search' | 'glob' | 'list'
+  | 'web_fetch' | 'web_search' | 'todo' | 'plan' | 'subagent' | 'question' | 'mcp' | 'notebook' | 'other'
+
+/** The 6 coarse kinds the wire protocol / transcript already use. */
+export type CoarseToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
+
+export type CommandIntent =
+  | 'test' | 'build' | 'install' | 'lint' | 'format' | 'typecheck' | 'git' | 'read' | 'list' | 'search' | 'run' | 'dev' | 'other'
+
+export interface ToolSemantic {
+  category: ToolCategory
+  kind: CoarseToolKind
+  /** The thing acted on: file path, command, query, url, sub-agent description. */
+  target?: string
+  /** For shell: the command with wrappers (`bash -lc`, leading `cd x &&`) removed. */
+  command?: string
+  intent?: CommandIntent
+  /** Short human label without the target, e.g. "Run tests", "Read file", "MCP: github". English; the UI may map by `label`/category. */
+  label: string
+  /** Every file path the call touches (for click-through into the file inspector). */
+  paths: string[]
+  /** MCP server / tool when `category === 'mcp'`. */
+  mcp?: { server: string; tool: string }
+  /** True when the call cannot change anything (read/search/list/web/todo). */
+  readOnly: boolean
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined)
+
+/** Parse tool input that may be an object, a JSON string, or a partial streamed string. */
+export function toolArgs(input: unknown): Record<string, unknown> | undefined {
+  if (isObj(input)) return input
+  if (typeof input === 'string') {
+    const s = input.trim()
+    if (s.startsWith('{')) { try { const v: unknown = JSON.parse(s); return isObj(v) ? v : undefined } catch { return undefined } }
+  }
+  return undefined
+}
+
+const first = (o: Record<string, unknown> | undefined, ...keys: string[]): string | undefined => {
+  if (!o) return undefined
+  for (const k of keys) { const v = str(o[k]); if (v !== undefined) return v }
+  return undefined
+}
+
+/** `mcp__server__tool` (Claude), `server.tool` / `server:tool` is NOT guessed: only the explicit prefix forms are recognised. */
+function parseMcp(name: string, server?: string): { server: string; tool: string } | undefined {
+  const m = /^mcp__(.+?)__(.+)$/.exec(name)
+  if (m) return { server: m[1]!, tool: m[2]! }
+  if (server !== undefined && server !== '') return { server, tool: name }
+  return undefined
+}
+
+// ── shell command label ───────────────────────────────────────────────────────────────────────────────────────────────
+/** Strip `bash -lc '…'` / `sh -c "…"` / `zsh -ic …` wrappers and leading `cd <dir> &&` / `set -e;` prefixes. */
+export function unwrapShell(raw: string): string {
+  let s = raw.trim()
+  for (let i = 0; i < 3; i++) {
+    const m = /^(?:\/\S*\/)?(?:bash|sh|zsh|dash)\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c\s+(['"])([\s\S]*)\1\s*$/.exec(s)
+    if (!m) break
+    s = m[2]!.trim()
+  }
+  for (let i = 0; i < 4; i++) {
+    const m = /^(?:cd\s+\S+|set\s+-[a-z]+|export\s+\S+=\S*|source\s+\S+)\s*(?:&&|;)\s*([\s\S]+)$/.exec(s)
+    if (!m) break
+    s = m[1]!.trim()
+  }
+  return s
+}
+
+const RUNNER = String.raw`(?:npm|pnpm|yarn|bun|npx|pnpx|bunx)`
+const TEST = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?test\b|(?:npx\s+)?(?:vitest|jest|mocha|playwright\s+test|ava)\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|uv\s+run\s+pytest\b|go\s+test\b|cargo\s+(?:test|nextest)\b|node\s+--test\b|mvn\s+test\b|gradle\w*\s+test\b|dotnet\s+test\b|rspec\b|phpunit\b)`)
+const BUILD = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?(?:build|compile|bundle)\b|tsc(?:\s|$)|(?:npx\s+)?(?:vite\s+build|webpack|rollup|esbuild|tsup|next\s+build)\b|go\s+build\b|cargo\s+(?:build|check)\b|make(?:\s|$)|mvn\s+(?:package|compile)\b|gradle\w*\s+build\b|docker\s+(?:build|compose\s+build)\b)`)
+const INSTALL = new RegExp(String.raw`^(?:${RUNNER}\s+(?:install|i|ci|add)\b|yarn(?:\s*)$|pip3?\s+install\b|uv\s+(?:sync|add|pip\s+install)\b|poetry\s+install\b|go\s+(?:get|mod\s+download)\b|cargo\s+(?:add|fetch)\b|brew\s+install\b|apt(?:-get)?\s+install\b)`)
+const LINT = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?lint\b|(?:npx\s+)?(?:eslint|oxlint|biome\s+(?:check|lint)|ruff(?:\s+check)?|flake8|pylint|golangci-lint|clippy)\b|cargo\s+clippy\b)`)
+const FORMAT = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?(?:format|fmt)\b|(?:npx\s+)?(?:prettier|biome\s+format|black|gofmt|rustfmt)\b|ruff\s+format\b|cargo\s+fmt\b)`)
+const TYPECHECK = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?(?:typecheck|tsc|check-types)\b|(?:npx\s+)?(?:tsc\s+(?:-p\s+\S+\s+)?--noEmit|vue-tsc|pyright|mypy)\b)`)
+const DEV = new RegExp(String.raw`^(?:${RUNNER}\s+(?:run\s+)?(?:dev|start|serve|watch)\b|(?:npx\s+)?(?:vite|next\s+dev|nodemon)(?:\s|$)|python3?\s+-m\s+http\.server\b|flask\s+run\b|uvicorn\b|docker\s+compose\s+up\b)`)
+const READCMD = /^(?:cat|head|tail|less|more|bat|nl|wc|stat|file|sed\s+-n|awk)\b/
+const LISTCMD = /^(?:ls|ll|tree|find\s+\S+\s+-maxdepth|fd|du)\b/
+const SEARCHCMD = /^(?:grep|rg|ag|ack|find|fd|git\s+(?:grep|log\s+-S))\b/
+
+const INTENT_LABEL: Record<CommandIntent, string> = {
+  test: 'Run tests', build: 'Build', install: 'Install dependencies', lint: 'Lint', format: 'Format code', typecheck: 'Type check',
+  git: 'Git', read: 'Read file', list: 'List files', search: 'Search', run: 'Run command', dev: 'Run dev server', other: 'Run command',
+}
+
+/** Classify the FIRST command of a pipeline/`&&` chain (the one that decides what the step is about). */
+export function commandIntent(command: string): CommandIntent {
+  const head = command.split(/\s*(?:&&|\|\||;|\|)\s*/)[0]!.trim().replace(/^(?:\w+=\S+\s+)+/, '')
+  if (head === '') return 'other'
+  if (/^git\b/.test(head)) return 'git'
+  if (TEST.test(head)) return 'test'
+  if (TYPECHECK.test(head)) return 'typecheck'
+  if (LINT.test(head)) return 'lint'
+  if (FORMAT.test(head)) return 'format'
+  if (BUILD.test(head)) return 'build'
+  if (INSTALL.test(head)) return 'install'
+  if (DEV.test(head)) return 'dev'
+  if (SEARCHCMD.test(head)) return 'search'
+  if (READCMD.test(head)) return 'read'
+  if (LISTCMD.test(head)) return 'list'
+  return 'run'
+}
+
+function gitLabel(command: string): string {
+  const m = /^git\s+(?:-C\s+\S+\s+)?([a-z-]+)/.exec(command.trim())
+  const sub = m?.[1]
+  const map: Record<string, string> = { status: 'Git status', diff: 'Git diff', log: 'Git log', commit: 'Git commit', push: 'Git push', pull: 'Git pull', checkout: 'Git checkout', switch: 'Git switch', add: 'Git add', branch: 'Git branch', merge: 'Git merge', rebase: 'Git rebase', stash: 'Git stash', show: 'Git show', clone: 'Git clone' }
+  return (sub !== undefined && map[sub]) || 'Git'
+}
+
+// ── name tables ───────────────────────────────────────────────────────────────────────────────────────────────────────
+const NAME: Array<[RegExp, ToolCategory]> = [
+  [/^(?:bash|shell|exec|exec_command|run_command|local_shell|shell_command|terminal|powershell)$/i, 'shell'],
+  [/^(?:read|read_file|view|view_file|cat|open_file)$/i, 'read'],
+  [/^(?:write|write_file|create_file|create)$/i, 'write'],
+  [/^(?:edit|multiedit|multi_edit|str_replace_editor|str_replace_based_edit_tool|apply_patch|patch|replace|edit_file|fileChange|file_change)$/i, 'edit'],
+  [/^(?:notebookedit|notebook_edit|notebookread)$/i, 'notebook'],
+  [/^(?:grep|search|search_files|ripgrep|find_in_files|code_search)$/i, 'search'],
+  [/^(?:glob|find_files|file_search)$/i, 'glob'],
+  [/^(?:ls|list|list_dir|list_directory|list_files)$/i, 'list'],
+  [/^(?:webfetch|web_fetch|fetch|fetch_url|browse|open_url)$/i, 'web_fetch'],
+  [/^(?:websearch|web_search|webSearch)$/i, 'web_search'],
+  [/^(?:todowrite|todo_write|update_plan|todo_list|todolist)$/i, 'todo'],
+  [/^(?:exitplanmode|exit_plan_mode|enterplanmode|proposed_plan)$/i, 'plan'],
+  [/^(?:task|agent|subagent\.spawn|spawn_agent|spawnAgent|collab\.\w+|delegate_task)$/i, 'subagent'],
+  [/^(?:askuserquestion|ask_user_question|request_user_input|user_input)$/i, 'question'],
+]
+
+const CATEGORY_KIND: Record<ToolCategory, CoarseToolKind> = {
+  shell: 'run', read: 'read', write: 'edit', edit: 'edit', notebook: 'edit', search: 'search', glob: 'search', list: 'read',
+  web_fetch: 'web', web_search: 'web', todo: 'other', plan: 'other', subagent: 'other', question: 'other', mcp: 'other', other: 'other',
+}
+const READ_ONLY: ReadonlySet<ToolCategory> = new Set(['read', 'search', 'glob', 'list', 'web_fetch', 'web_search', 'todo', 'plan', 'question'])
+
+const CATEGORY_LABEL: Record<ToolCategory, string> = {
+  shell: 'Run command', read: 'Read file', write: 'Write file', edit: 'Edit file', notebook: 'Edit notebook', search: 'Search', glob: 'Find files',
+  list: 'List files', web_fetch: 'Fetch page', web_search: 'Web search', todo: 'Update plan', plan: 'Plan', subagent: 'Sub-agent',
+  question: 'Ask a question', mcp: 'MCP tool', other: 'Tool',
+}
+
+export interface ClassifyOptions {
+  /** A kind the runtime already asserted (ACP `kind`, adapter `toolKind`); used only when the name says nothing. */
+  hintKind?: CoarseToolKind | undefined
+  /** MCP server name when the runtime reports it separately (OAR `server`). */
+  server?: string | undefined
+}
+
+/** File paths a call touches: explicit fields first, then the shapes edit tools use. */
+export function toolPaths(args: Record<string, unknown> | undefined, locations?: ReadonlyArray<{ path: string }>): string[] {
+  const out: string[] = []
+  const push = (v: unknown): void => { const s = str(v); if (s !== undefined && !out.includes(s)) out.push(s) }
+  for (const l of locations ?? []) push(l.path)
+  if (args) {
+    for (const k of ['file_path', 'path', 'filePath', 'notebook_path', 'target_file', 'filename', 'fileName']) push(args[k])
+    for (const k of ['paths', 'files']) { const v = args[k]; if (Array.isArray(v)) for (const x of v) push(isObj(x) ? (x.path ?? x.file_path) : x) }
+    const edits = args.edits ?? args.changes
+    if (Array.isArray(edits)) for (const e of edits) if (isObj(e)) push(e.path ?? e.file_path ?? e.file)
+  }
+  return out.slice(0, 50)
+}
+
+/** Classify one tool call. Pure and total: any input yields a usable result. */
+export function classifyTool(name: string, input?: unknown, opts: ClassifyOptions = {}, locations?: ReadonlyArray<{ path: string }>): ToolSemantic {
+  const args = toolArgs(input)
+  const mcp = parseMcp(name, opts.server)
+  let category: ToolCategory = 'other'
+  if (mcp) category = 'mcp'
+  else {
+    for (const [re, c] of NAME) if (re.test(name)) { category = c; break }
+    if (category === 'other' && opts.hintKind !== undefined) {
+      const byHint: Record<CoarseToolKind, ToolCategory> = { read: 'read', edit: 'edit', run: 'shell', search: 'search', web: 'web_fetch', other: 'other' }
+      category = byHint[opts.hintKind]
+    }
+  }
+  // `apply_patch` / `str_replace` style writes that carry no `file_path` but a diff body stay `edit`; a Write with an existing-file flag is still `write`.
+  const paths = toolPaths(args, locations)
+  const base: ToolSemantic = {
+    category, kind: CATEGORY_KIND[category], label: CATEGORY_LABEL[category], paths, readOnly: READ_ONLY.has(category),
+  }
+
+  switch (category) {
+    case 'shell': {
+      const raw = first(args, 'command', 'cmd', 'script') ?? (typeof input === 'string' && !input.trim().startsWith('{') ? input.trim() : undefined)
+      if (raw === undefined) return base
+      const command = unwrapShell(raw)
+      const intent = commandIntent(command)
+      const readOnly = intent === 'read' || intent === 'list' || intent === 'search' || (intent === 'git' && /^git\s+(?:-C\s+\S+\s+)?(?:status|diff|log|show|branch(?!\s+-[dDmM])|blame|rev-parse|remote\s+-v)\b/.test(command))
+      return { ...base, command, target: command, intent, label: intent === 'git' ? gitLabel(command) : INTENT_LABEL[intent], readOnly }
+    }
+    case 'read': case 'write': case 'edit': case 'notebook': case 'list': {
+      const target = paths[0] ?? first(args, 'dir', 'directory', 'folder')
+      return target !== undefined ? { ...base, target } : base
+    }
+    case 'search': case 'glob': {
+      const target = first(args, 'pattern', 'query', 'regex', 'glob', 'q')
+      return target !== undefined ? { ...base, target } : base
+    }
+    case 'web_fetch': {
+      const target = first(args, 'url', 'uri')
+      return target !== undefined ? { ...base, target } : base
+    }
+    case 'web_search': {
+      const target = first(args, 'query', 'q', 'search_query')
+      return target !== undefined ? { ...base, target } : base
+    }
+    case 'subagent': {
+      const target = first(args, 'description', 'prompt', 'task', 'message', 'subagent_type')
+      return target !== undefined ? { ...base, target: target.slice(0, 200) } : base
+    }
+    case 'mcp':
+      return { ...base, label: `MCP: ${mcp!.server}`, target: mcp!.tool, mcp: mcp!, readOnly: false }
+    default:
+      return base
+  }
+}
+
+/** Convenience for places that only need the coarse kind (replaces regex `toolKindOf`). */
+export function coarseKindOf(name: string, input?: unknown, opts?: ClassifyOptions): CoarseToolKind {
+  return classifyTool(name, input, opts).kind
+}
+
+// ── derived detail: file diffs and todo entries from the call's own arguments ───────────────────────────────────────────
+export interface DerivedDiff { path: string; oldText: string | null; newText: string }
+export interface DerivedTodo { text: string; status: 'pending' | 'running' | 'done' }
+
+const MAX_DIFF_TEXT = 200_000
+const clip = (s: string): string => (s.length > MAX_DIFF_TEXT ? s.slice(0, MAX_DIFF_TEXT) : s)
+
+/**
+ * File changes a call makes, read from its ARGUMENTS (so it works while the call is still running and for runtimes that
+ * return no diff): Claude `Edit` (old_string/new_string), `MultiEdit` (edits[]), `Write` (content -> whole-file add),
+ * Codex-style `changes[]` with a unified `diff` are left to the adapter (no `oldText/newText` pair to derive).
+ * An `Edit` yields only the replaced fragment (we never read the file), which the diff view shows as the change.
+ */
+export function deriveDiffs(name: string, input: unknown): DerivedDiff[] {
+  const sem = classifyTool(name, input)
+  const args = toolArgs(input)
+  if (!args || (sem.category !== 'edit' && sem.category !== 'write')) return []
+  const path = sem.paths[0] ?? ''
+  if (path === '') return []
+  const out: DerivedDiff[] = []
+  const pair = (o: Record<string, unknown>, p: string): void => {
+    const oldText = typeof o.old_string === 'string' ? o.old_string : typeof o.old_str === 'string' ? o.old_str : typeof o.oldText === 'string' ? o.oldText : undefined
+    const newText = typeof o.new_string === 'string' ? o.new_string : typeof o.new_str === 'string' ? o.new_str : typeof o.newText === 'string' ? o.newText : undefined
+    if (newText !== undefined) out.push({ path: p, oldText: oldText === undefined ? null : clip(oldText), newText: clip(newText) })
+  }
+  if (Array.isArray(args.edits)) { for (const e of args.edits) if (isObj(e)) pair(e, path) }
+  else pair(args, path)
+  if (out.length === 0 && sem.category === 'write') {
+    const content = typeof args.content === 'string' ? args.content : typeof args.file_text === 'string' ? args.file_text : undefined
+    if (content !== undefined) out.push({ path, oldText: null, newText: clip(content) })
+  }
+  return out
+}
+
+/** Todo / plan entries of a `TodoWrite`-style call (`todos:[{content,status}]`, Codex `plan:[{step,status}]`). */
+export function deriveTodos(name: string, input: unknown): DerivedTodo[] {
+  if (classifyTool(name, input).category !== 'todo') return []
+  const args = toolArgs(input)
+  const list = args?.todos ?? args?.plan ?? args?.items ?? args?.steps
+  if (!Array.isArray(list)) return []
+  const out: DerivedTodo[] = []
+  for (const it of list) {
+    if (!isObj(it)) continue
+    const text = str(it.content) ?? str(it.step) ?? str(it.text) ?? str(it.title) ?? str(it.activeForm)
+    if (text === undefined) continue
+    const st = String(it.status ?? '').toLowerCase()
+    out.push({ text: text.slice(0, 2000), status: st === 'completed' || st === 'done' ? 'done' : st === 'in_progress' || st === 'inprogress' || st === 'running' ? 'running' : 'pending' })
+  }
+  return out.slice(0, 200)
+}
+
+/** Group key and phrase for a run of consecutive tool calls: counts by action ("Read 3 files, ran 2 commands"). */
+export type GroupAction = 'read' | 'edit' | 'command' | 'search' | 'web' | 'mcp' | 'agent' | 'plan' | 'other'
+export function groupActionOf(sem: ToolSemantic): GroupAction {
+  switch (sem.category) {
+    case 'read': case 'list': return 'read'
+    case 'write': case 'edit': case 'notebook': return 'edit'
+    case 'shell': return sem.intent === 'read' || sem.intent === 'list' ? 'read' : sem.intent === 'search' ? 'search' : 'command'
+    case 'search': case 'glob': return 'search'
+    case 'web_fetch': case 'web_search': return 'web'
+    case 'mcp': return 'mcp'
+    case 'subagent': return 'agent'
+    case 'todo': case 'plan': return 'plan'
+    default: return 'other'
+  }
+}
+export function countGroupActions(sems: ReadonlyArray<ToolSemantic>): Array<{ action: GroupAction; count: number; files: number }> {
+  const order: GroupAction[] = []
+  const map = new Map<GroupAction, { count: number; files: Set<string> }>()
+  for (const s of sems) {
+    const a = groupActionOf(s)
+    let e = map.get(a)
+    if (!e) { e = { count: 0, files: new Set() }; map.set(a, e); order.push(a) }
+    e.count++
+    for (const p of s.paths) e.files.add(p)
+  }
+  return order.map((action) => ({ action, count: map.get(action)!.count, files: map.get(action)!.files.size }))
+}

@@ -15,10 +15,14 @@ import type { SessionEvent, SessionEventDraft, ApprovalOption } from './events.t
 import type { AgentEvent, ToolKind } from './agent-event.ts'
 import { failureInfoOf } from './failure.ts'
 import { nativeQuestionReply } from './native-question.ts'
+import { classifyTool } from './tool-semantics.ts'
 
 type Src = SessionEvent | SessionEventDraft
 
-export function toolKindOf(tool: string): ToolKind {
+export function toolKindOf(tool: string, input?: unknown, server?: string): ToolKind {
+  const sem = classifyTool(tool, input, { server })
+  if (sem.category !== 'other') return sem.kind
+  // Unrecognised name: keep the legacy substring guess so runtimes with exotic tool names do not regress to a bare "other".
   const s = tool.toLowerCase()
   if (/read|view|cat/.test(s)) return 'read'
   if (/edit|write|patch|apply|multiedit/.test(s)) return 'edit'
@@ -146,7 +150,7 @@ export function createAgentEventProjector(): AgentEventProjector {
         const id = laneId(path, e.callId)
         const input = parseToolInput(e.input)
         out.push({
-          t: 'tool.start', callId: id, name: e.toolName ?? e.tool, kind: e.toolKind ?? toolKindOf(e.tool),
+          t: 'tool.start', callId: id, name: e.toolName ?? e.tool, kind: e.toolKind ?? toolKindOf(e.toolName ?? e.tool, e.input, e.server),
           ...(e.title !== undefined ? { title: e.title } : toolTitleOf(e.input) ? { title: toolTitleOf(e.input) } : {}),
           ...(input !== undefined ? { input } : {}), ...(e.locations ? { locations: e.locations } : {}), ...base,
         })

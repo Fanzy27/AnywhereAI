@@ -183,3 +183,19 @@ test('codex adapter: request_user_input_async (questions on the agentMessage ite
     assert.equal(JSON.stringify(turn?.params?.input ?? '').includes('English'), true, 'the chosen label must be sent to Codex as the next input: ' + JSON.stringify(turn?.params?.input))
   } finally { await a.dispose() }
 })
+
+test('codex adapter: mcpToolCall keeps server/tool, webSearch is web, shell stays run', async () => {
+  const a = createCodexAdapter(spec)
+  const s = await a.open({ sessionId: 's-sem', cwd: cwd() })
+  const evs: SessionEventDraft[] = []
+  s.onEvent((e) => evs.push(e))
+  await s.prompt('00000000-0000-4000-8000-0000000000aa', 'MCPTOOL')
+  await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+  const started = evs.filter((e) => e.kind === 'tool_call_started') as Array<Extract<SessionEventDraft, { kind: 'tool_call_started' }>>
+  const mcp = started.find((e) => e.callId === 'mcp-1')!
+  assert.equal(mcp.server, 'github'); assert.equal(mcp.tool, 'create_issue'); assert.equal(mcp.toolKind, 'other')
+  assert.ok(SessionEventDraftSchema.safeParse(mcp).success)
+  const web = started.find((e) => e.callId === 'web-1')!
+  assert.equal(web.toolKind, 'web')
+  await a.dispose()
+})

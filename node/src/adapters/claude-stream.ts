@@ -5,6 +5,7 @@
  * assistant snapshots fill a missing suffix; they never replay streamed text.
  */
 import type { DraftBody } from './emitter.ts'
+import { classifyTool } from '@anywhereai/protocol'
 
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
@@ -98,7 +99,10 @@ export class ClaudeStreamProjection {
     this.announcedTools.add(id)
     const raw = body.input
     const hasInput = raw !== undefined && raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length > 0
-    return [{ kind: 'tool_call_started', callId: id, tool: typeof body.name === 'string' ? body.name : 'tool', ...(hasInput ? { input: JSON.stringify(raw) } : {}) }]
+    const tool = typeof body.name === 'string' ? body.name : 'tool'
+    // Semantic kind from name + (already delivered) args; a streamed-later input is re-classified by the consumer.
+    const sem = classifyTool(tool, hasInput ? raw : undefined)
+    return [{ kind: 'tool_call_started', callId: id, tool, ...(sem.category !== 'other' ? { toolKind: sem.kind } : {}), ...(hasInput ? { input: JSON.stringify(raw) } : {}) }]
   }
 
   private text(type: string, text: string, id?: string): DraftBody {
