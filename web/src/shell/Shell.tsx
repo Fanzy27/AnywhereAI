@@ -1,5 +1,5 @@
-import { memo, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
-import { CalendarDays, FileText, Inbox, House, MessageCircle, Settings, Radio, Sparkles, type LucideIcon } from 'lucide-react'
+import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Settings, Radio, Sparkles, type LucideIcon } from 'lucide-react'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
@@ -12,6 +12,7 @@ import { Badge, Button, Kbd, Overlay, Toasts, cx } from '../ui'
 import { isFullscreen, onNativeCapture, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { NOW } from '../data/mock'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
+import { phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'today', icon: House, primary: true },
@@ -23,13 +24,12 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'settings', icon: Settings, primary: false },
 ]
 
-export function Shell({ page, go, children, detail }: {
-  page: PageId; go: (p: PageId, param?: string) => void
+export function Shell({ page, param, go, children, detail }: {
+  page: PageId; param?: string; go: (p: PageId, param?: string) => void
   children: ReactNode; detail?: ReactNode
 }) {
   const bp = useBreakpoint(); const t = useT()
   const windowBar = useWindowBarHost()
-  const [moreOpen, setMoreOpen] = useState(false)
   const { inbox, setCaptureOpen, toasts, dismissToast } = useStore()
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
@@ -82,20 +82,19 @@ export function Shell({ page, go, children, detail }: {
   // All pages share the chrome; only the active page can fill its fixed control slots.
   const strip = <TopStrip page={page} phone={bp === 'phone'} refs={windowBar.refs} panelWidth={windowBar.panelWidth} />
 
+  const keyboard = usePhoneKeyboard(bp === 'phone')
   if (bp === 'phone') {
+    const immersive = phoneImmersive(page, param)
+    const ownBar = !immersive && phoneOwnBar(page, param)
+    const tab = phoneTabOf(page)
     return (
-      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat')}>
-        {strip}
+      <WindowBarProvider value={windowBar.value}><div className={cx('app app-phone', page === 'chat' && 'app-chat', immersive && 'is-immersive', ownBar && 'has-own-bar', keyboard && 'kb-open')} data-page={page}>
+        {!immersive && !ownBar && <PhoneTopBar page={page} param={param} go={go} refs={windowBar.refs} />}
         <main className="main" id="main">{children}</main>
-        <nav className="tabbar" aria-label={t('shell.nav')}>
-          {NAV.filter((n) => n.primary).slice(0, 4).map((n) => { const b = badgeOf(n.id); return <TabItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
-          <TabItem n={{ id: 'settings', icon: Settings, primary: false }} active={['settings', 'sources', 'docs'].includes(page)} go={() => setMoreOpen(true)} label={t('nav.more')} />
-        </nav>
-        {moreOpen && <Overlay open title={t('nav.more')} onClose={() => setMoreOpen(false)}>
-          <nav className="shell-more" aria-label={t('shell.nav')}>
-            {NAV.filter((n) => ['docs', 'sources', 'settings'].includes(n.id)).map((n) => <Button key={n.id} icon={n.icon} variant="ghost" onClick={() => { setMoreOpen(false); go(n.id) }}>{t('nav.' + n.id)}</Button>)}
-          </nav>
-        </Overlay>}
+        {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
+          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
+          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => go('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} /> })()}
+        </nav>}
         <Overlays />
         <Toasts items={toasts} onDismiss={dismissToast} />
       </div></WindowBarProvider>
@@ -159,6 +158,78 @@ function TopStrip({ page, phone, refs, panelWidth }: { page: PageId; phone: bool
           <div className="strip-slot strip-panel-tools" ref={refs.panelTools} />
           <div className="strip-slot strip-panel-toggle" ref={refs.panel} />
         </div>
+      </div>
+    </header>
+  )
+}
+
+/* ---------------- phone keyboard ----------------
+ * iOS WebViews (no Capacitor Keyboard plugin) shrink only the *visual* viewport when the keyboard opens; the layout
+ * viewport — and so a 100dvh app — stays full height and the composer ends up under the keyboard. The phone shell is
+ * pinned to the visual viewport instead (--ph-vvh / --ph-vvtop, phone.css) and reports whether a keyboard is up.
+ */
+function usePhoneKeyboard(enabled: boolean): boolean {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!enabled || !vv) return
+    const root = document.documentElement
+    let frame = 0
+    const apply = () => {
+      frame = 0
+      root.style.setProperty('--ph-vvh', `${Math.round(vv.height)}px`)
+      root.style.setProperty('--ph-vvtop', `${Math.round(vv.offsetTop)}px`)
+      setOpen(window.innerHeight - vv.height > 120)
+    }
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(apply) }
+    apply()
+    vv.addEventListener('resize', schedule); vv.addEventListener('scroll', schedule)
+    return () => {
+      cancelAnimationFrame(frame)
+      vv.removeEventListener('resize', schedule); vv.removeEventListener('scroll', schedule)
+      root.style.removeProperty('--ph-vvh'); root.style.removeProperty('--ph-vvtop')
+    }
+  }, [enabled])
+  return open
+}
+
+/* ---------------- phone navigation bar (iOS) ----------------
+ * Frosted, overlaid on the page (content scrolls under it). The centred small title fades in once the page's large
+ * title has scrolled away; pages without a large title show it at once. Pushed pages inside "More" get a "‹ More" back
+ * button; a page can replace the title or put its own controls in the navigation / primary slots.
+ */
+const MORE_TAB = { id: 'settings' as PageId, icon: Ellipsis, primary: false }
+function PhoneTopBar({ page, param, go, refs }: { page: PageId; param?: string; go: (p: PageId, param?: string) => void; refs: ReturnType<typeof useWindowBarHost>['refs'] }) {
+  const t = useT()
+  const large = phoneHasLargeTitle(page, param)
+  const back = phoneBackOf(page, param)
+  const [scrolled, setScrolled] = useState(false)
+  const bar = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const main = document.getElementById('main')
+    if (!main) return
+    const read = (el: Element | null) => setScrolled(!!el && (el as HTMLElement).scrollTop > 34)
+    const on = (e: Event) => { const el = e.target as HTMLElement; if (el instanceof HTMLElement && el.closest('.page-slot[data-active="on"]')) read(el) }
+    read(main.querySelector('.page-slot[data-active="on"]'))
+    main.addEventListener('scroll', on, { capture: true, passive: true })
+    return () => main.removeEventListener('scroll', on, { capture: true })
+  }, [page, param])
+  return (
+    <header ref={bar} className={cx('topstrip phone-bar', (!large || scrolled) && 'show-title', scrolled && 'is-scrolled')} data-platform={window.aaNative?.platform ?? 'web'}>
+      <div className="phone-bar-side">
+        {back && <button type="button" className="phone-back" onClick={() => go(back.page, back.param)}><ChevronLeft size={26} strokeWidth={2.2} aria-hidden /><span>{t(back.label)}</span></button>}
+        <div className="strip-slot strip-navigation" ref={refs.navigation} />
+      </div>
+      <div className="phone-bar-title">
+        <div className="strip-slot strip-title-slot" ref={refs.title} />
+        <h2 className="strip-title clamp-1">{t('nav.' + page)}</h2>
+      </div>
+      <div className="phone-bar-side is-end" role="group" aria-label={t('shell.pageActions')}>
+        <div className="strip-slot strip-tools" ref={refs.tools} />
+        <div className="strip-slot strip-primary" ref={refs.primary} />
+        <div className="strip-slot strip-panel-tabs" ref={refs.panelTabs} hidden />
+        <div className="strip-slot strip-panel-tools" ref={refs.panelTools} hidden />
+        <div className="strip-slot strip-panel-toggle" ref={refs.panel} hidden />
       </div>
     </header>
   )

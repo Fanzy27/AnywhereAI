@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Bot, Check, Cloud, Laptop, Monitor, Smartphone, Tablet, X, Cpu, Terminal, Server, Sparkles, type LucideIcon } from 'lucide-react'
 import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
+import { useActivePage } from '../lib/active'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }
@@ -114,10 +115,13 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
 export function Overlay({ open, onClose, title, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
-  useLockAndEsc(onClose, open)
-  useFocusTrap(ref, open)
+  // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
+  const pageActive = useActivePage()
+  const shown = open && pageActive
+  useLockAndEsc(onClose, shown)
+  useFocusTrap(ref, shown)
   const isPhone = typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches
-  if (!open) return null
+  if (!shown) return null
   const useSheet = phoneSheet && isPhone
   return createPortal(
     <>

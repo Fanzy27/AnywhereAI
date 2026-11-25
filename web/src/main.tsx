@@ -1,9 +1,11 @@
+import './devDemo'   // must stay first: runs before any module reads stored prefs
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles/tokens.css'
 import './styles/base.css'
 import './styles/ui.css'
 import './styles/shell.css'
+import './styles/phone.css'
 import './features/proposal.css'
 import { StoreProvider } from './lib/store'
 import { App } from './App'

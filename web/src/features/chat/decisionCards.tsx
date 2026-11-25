@@ -20,7 +20,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp } from 'lucide-react'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
-import { Button, cx } from '../../ui'
+import { Button, Overlay, cx } from '../../ui'
 import {
   allowsOther, choiceBeatMs, encodeAnswers, freeForm, OTHER_PICK, pickedValues, questionAnswered,
   showsSend, type QuestionOther, type QuestionPicks,
@@ -417,16 +417,38 @@ export function DecisionPanel({ item, surface = 'chat', handlers, disabledReason
  * Chat composer takeover: one request at a time from the merged queue, foldable to a compact bar. The
  * panel stays mounted while folded, so a half-typed answer / paged step survives expand-collapse.
  */
-export function PendingDecisions({ items, handlers, collapsed, onToggle }: {
+export function PendingDecisions({ items, handlers, collapsed, onToggle, sheet }: {
   items: DecisionItem[]
   handlers: DecisionHandlers
   collapsed: boolean
   onToggle: (collapsed: boolean) => void
+  /** Phone: collapsed = a floating banner above the composer; expanded = an iOS bottom sheet over the conversation. */
+  sheet?: boolean
 }) {
   const t = useT()
   if (!items.length) return null
   const current = items[0]!
   const bar = current.kind === 'question' ? t('cx.decision.bar.question') : current.kind === 'approval' ? t('cx.decision.bar.approval') : t('cx.decision.bar.unknown')
+  if (sheet) {
+    const head = current.kind === 'question' ? t('cx.ph.waitQuestion') : current.kind === 'approval' ? t('cx.ph.waitApproval') : t('cx.ph.waitOther')
+    const detail = current.kind === 'approval' ? current.node.action : current.kind === 'question' ? (current.node.questions[0]?.text ?? '') : (current.title ?? current.hint ?? '')
+    return (
+      <>
+        <div className="ph-banner-seat">
+          <button type="button" className="ph-banner" aria-expanded={!collapsed} onClick={() => onToggle(false)}>
+            <span className={cx('ph-banner-icon', current.kind === 'approval' ? 'is-approval' : 'is-question')} aria-hidden><CircleHelp size={17} strokeWidth={2} /></span>
+            <span className="ph-banner-copy"><b>{head}{items.length > 1 ? ` · ${items.length}` : ''}</b>{detail && <span className="clamp-1">{detail}</span>}</span>
+            <span className="ph-banner-go">{t('cx.ph.view')}</span>
+          </button>
+        </div>
+        <Overlay open={!collapsed} onClose={() => onToggle(true)}>
+          <div className="ph-decision-sheet" aria-live="polite">
+            <DecisionPanel item={current} surface="chat" handlers={handlers} count={items.length} onCollapse={() => onToggle(true)} />
+          </div>
+        </Overlay>
+      </>
+    )
+  }
   return (
     <>
       {collapsed ? (

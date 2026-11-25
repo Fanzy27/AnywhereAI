@@ -8,9 +8,9 @@
  * `#/settings/onboarding` renders the first-run wizard (Onboarding.tsx) as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Bell, Bot, CalendarClock, Cloud, ChevronLeft, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
+import { Bell, Bot, CalendarClock, CalendarDays, Cloud, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, ShieldCheck, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { Card, IconButton, cx } from '../../ui'
+import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useBreakpoint } from '../../lib/router'
@@ -40,6 +40,8 @@ const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'data', items: [{ id: 'server', icon: Cloud }, { id: 'sources', icon: Radio }, { id: 'data', icon: Database }] },
   { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'appearance', icon: Palette }, { id: 'about', icon: Info }] },
 ]
+/** Phone tile colours (iOS Settings style). */
+const TILE: Record<SectionId, string> = { notifications: 't-orange', autonomy: 't-indigo', daily: 't-violet', devices: 't-green', agents: 't-teal', server: 't-blue', sources: 't-teal', data: 't-slate', home: 't-blue', appearance: 't-gray', about: 't-gray' }
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
 const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   notifications: () => <Notifications />, autonomy: () => <Autonomy />, daily: () => <DailyDigestSettings />, devices: () => <DevicesSection />, server: () => <Server />, agents: () => <Agents />,
@@ -79,6 +81,7 @@ export default function Page({ param, go }: PageProps) {
   // Font size applies synchronously on mount; there is no fake "loading" window before the panel renders.
   useEffect(() => { applyFontSize(getPrefs().fontSize) }, [])
   const sums = useSummaries()
+  const hubOn = useLiveMode()
 
   // Phone shell check is inline: the shared `nativePlatform()` helper is also used by desktop-titlebar code and
   // a Capacitor WebView must reliably take the server-only first-run path regardless of module duplication.
@@ -97,40 +100,47 @@ export default function Page({ param, go }: PageProps) {
     </button>
   )
 
-  /* ---------- phone: list → sub-page ---------- */
+  /* ---------- phone: the "More" tab — iOS Settings-style grouped list → pushed sub-page ---------- */
   if (bp === 'phone') {
     if (!section) {
+      const row = (key: string, icon: LucideIcon, tone: string, title: string, onClick: () => void, value?: string) => (
+        <li key={key}><button type="button" className="ph-row" data-row={key} onClick={onClick}>
+          <span className={cx('ph-tile', tone)} aria-hidden>{(() => { const I = icon; return <I strokeWidth={2} /> })()}</span>
+          <span className="ph-row-copy"><span className="ph-row-title">{title}</span></span>
+          {value && <span className="ph-row-value">{value}</span>}
+          <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+        </button></li>
+      )
+      const phoneGroups = GROUPS.map((g) => ({ ...g, items: g.items.filter((i) => i.id !== 'server' && i.id !== 'sources') })).filter((g) => g.items.length)
       return (
-        <div className="page settings">
-          {onboardCard}
-          {GROUPS.map((g) => (
+        <div className="page settings ph-more">
+          <ul className="ph-group">
+            <li><button type="button" className="ph-row ph-hero" onClick={() => open('server')}>
+              <span className="ph-hero-mark" aria-hidden><Sparkles size={24} strokeWidth={1.9} /></span>
+              <span className="ph-row-copy"><span className="ph-row-title">AnywhereAI</span><span className="ph-row-sub"><span className={cx('ph-status-dot', hubOn && 'is-on')} />{sums.server}</span></span>
+              <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
+            </button></li>
+          </ul>
+          <ul className="ph-group has-tiles">
+            {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
+            {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
+          </ul>
+          {phoneGroups.map((g) => (
             <section key={g.id} aria-labelledby={`settings-g-${g.id}`}>
-              <h3 className="eyebrow settings-group-title" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
-              <Card pad={false}>
-                <ul className="list">
-                  {g.items.map((i) => (
-                    <li key={i.id}>
-                      <button className="list-row settings-list-row" onClick={() => open(i.id)}>
-                        <span className="tile tile-md" aria-hidden><i.icon size={18} strokeWidth={1.75} /></span>
-                        <span className="grow"><span className="settings-list-title">{t(`settings.sec.${i.id}`)}</span><span className="sub clamp-1">{sums[i.id]}</span></span>
-                        <ChevronRight size={18} strokeWidth={1.8} aria-hidden className="faint" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </Card>
+              <h3 className="ph-sec" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
+              <ul className="ph-group has-tiles">
+                {g.items.map((i) => row(i.id, i.icon, TILE[i.id], t(`settings.sec.${i.id}`), () => open(i.id)))}
+                {g.id === 'app' && row('onboarding', Sparkles, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
+              </ul>
             </section>
           ))}
         </div>
       )
     }
+    // Pushed sub-page: the shell draws "‹ More" and the slot draws the large title.
     return (
-      <div className="page settings">
-        <div className="settings-back">
-          <IconButton icon={ChevronLeft} label={t('settings.back')} onClick={() => go('settings')} />
-          <div className="grow stack"><h2>{t(`settings.sec.${section}`)}</h2></div>
-        </div>
-        <p className="muted">{t(`settings.sec.${section}.sub`)}</p>
+      <div className="page settings ph-sub">
+        <p className="muted settings-sub-lead">{t(`settings.sec.${section}.sub`)}</p>
         <div className="settings-content">{BODY[section](go)}</div>
       </div>
     )
