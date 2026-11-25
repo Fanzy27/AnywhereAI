@@ -111,6 +111,19 @@ try {
       const back = await page.locator('.phone-bar .phone-back').innerText()
       if (!back.includes('更多')) throw new Error('back label ' + back)
     })
+    await check(`${tag} native feel: no double-tap zoom, no input focus zoom (≥16px), no tap flash, chrome labels not selectable`, async () => {
+      await page.goto(base + '/index.html#/settings/server', { waitUntil: 'networkidle' }); await page.waitForTimeout(500)
+      const m = await page.evaluate(() => {
+        const h = getComputedStyle(document.documentElement)
+        const fields = [...document.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select')].filter((e) => !e.closest('[data-active="off"]') && e.getClientRects().length)
+        const tab = getComputedStyle(document.querySelector('.tabbar .tab'))
+        return { touch: h.touchAction, tap: h.webkitTapHighlightColor, small: fields.map((e) => parseFloat(getComputedStyle(e).fontSize)).filter((f) => f < 16), n: fields.length, tabSelect: tab.userSelect || tab.webkitUserSelect }
+      })
+      if (m.touch !== 'manipulation' || m.tap !== 'rgba(0, 0, 0, 0)' || m.small.length || !m.n || m.tabSelect !== 'none') throw new Error(JSON.stringify(m))
+      await page.goto(base + '/index.html#/chat/se_cc1', { waitUntil: 'networkidle' }); await page.waitForTimeout(600)
+      const sel = await page.evaluate(() => getComputedStyle(document.querySelector('.chat-msg-agent .chat-text')).userSelect)
+      if (sel === 'none') throw new Error('message text must stay selectable')
+    })
     await check(`${tag} key controls on every tab are ≥44pt`, async () => {
       const bad = []
       for (const hash of ['#/today', '#/inbox', '#/chat', '#/settings']) {

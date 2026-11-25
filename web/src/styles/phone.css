@@ -20,6 +20,25 @@
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ph-hair: rgba(255, 255, 255, .12); --ph-sep: rgba(255, 255, 255, .09); --ph-fill: rgba(118, 118, 128, .24); } }
 
 /* ---------- shell ---------- */
+/* No double-tap zoom (it fires on quick taps of buttons and rows); scrolling and pinch stay. Not phone-scoped on purpose:
+   touch-action only affects touch input, and a touch laptop should not zoom on double-tap either. */
+html { touch-action: manipulation; }
+
+/* Native feel on touch phones (also covers sheets/action sheets, which portal outside .app-phone):
+   - iOS zooms the page when an input under 16px gets focus → every text field is at least 16px;
+   - no automatic text inflation on rotation; no rubber-band bounce of the whole page (Safari);
+   - no grey/blue tap flash (controls have their own :active state);
+   - long-pressing chrome (buttons, tabs, bars) must not select its label or open the copy / look-up callout.
+     Message text, documents and inputs stay selectable. */
+@media (max-width: 719px), (pointer: coarse) and (max-width: 1099px) {
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+  html, body { overscroll-behavior: none; }
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]), textarea, select { font-size: max(16px, 1em) !important; }
+  button, [role="button"], [role="tab"], [role="checkbox"], [role="menuitem"], [role="menuitemradio"], summary,
+  .tabbar, .phone-bar, .ph-conv-bar, .ph-banner, .ph-action-sheet, .sheet-head, .sheet-grip, .ph-agent, .ph-session {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+}
 .app-phone { position: fixed; left: 0; right: 0; top: var(--ph-vvtop, 0px); height: var(--ph-vvh, 100dvh); overflow: hidden; background: var(--bg); -webkit-tap-highlight-color: transparent; }
 .app-phone > .main { position: absolute; inset: 0; background: var(--bg); }
 .app-phone .page-slot { padding-top: var(--ph-top); padding-bottom: var(--ph-bottom); scroll-padding-top: var(--ph-top); }
