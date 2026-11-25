@@ -711,3 +711,18 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-history { display: flex; justify-content: center; padding: 4px 0 8px; }
 .cx-history-more { border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 22px; padding: 3px 12px; cursor: pointer; }
 .cx-history-more:hover { background: var(--dsw-alias-interactive-bg-hover); }
+
+/* Bot message metadata/actions sit on the right side of the bubble and appear only on hover. */
+@media (min-width: 720px) {
+  .page.chat .cx-bot-turn { position: relative; }
+  .page.chat .cx-bot-turn .cx-actions {
+    position: absolute; left: calc(100% + 10px); bottom: 0;
+    flex-direction: column; align-items: flex-end; justify-content: flex-end;
+    width: max-content; height: auto; margin: 0; gap: 2px;
+  }
+  .page.chat .cx-bot-turn:hover .cx-actions,
+  .page.chat .cx-bot-turn:focus-within .cx-actions { opacity: 1; }
+}
+@media (max-width: 719px) {
+  .page.chat .cx-bot-turn .cx-actions { justify-content: flex-end; margin: 10px 0 0; }
+}

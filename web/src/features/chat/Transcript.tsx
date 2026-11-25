@@ -228,7 +228,7 @@ const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResu
       {tail && !n.streaming && n.text && (
         <div className="cx-actions">
           <button type="button" className="cx-act" onClick={() => { void navigator.clipboard?.writeText(n.text); toast(t('cx.copied')) }} aria-label={t('cx.copy')} title={t('cx.copy')}><Copy size={16} aria-hidden /></button>
-          {onForkMessage && <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}><GitFork size={16} aria-hidden /></button>}
+          {!chiefSession && onForkMessage && <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}><GitFork size={16} aria-hidden /></button>}
           {(turnMeta?.endedAt ?? n.at) > 0 && <time className="cx-turn-time" title={fullDate(new Date(turnMeta?.endedAt ?? n.at).toISOString(), lang)}>{new Date(turnMeta?.endedAt ?? n.at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>}
         </div>
       )}
