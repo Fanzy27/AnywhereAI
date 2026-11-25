@@ -741,11 +741,8 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   .cx-composer .cx-reply-quote { margin: 8px 10px 0; padding: 5px 7px; }
 }
 
-/* Chat canvas is transparent; only the rounded composer/bubbles carry a surface. Give the composer
- * a slightly wider track than the transcript and keep it compact vertically on desktop. */
-.main:has(.page.chat),
-.page-slot:has(.page.chat),
-.page.chat { background: transparent !important; }
+/* Keep the app canvas white; only the rounded composer/bubbles carry a surface. The composer gets a
+ * slightly wider track than the transcript and a compact desktop height. */
 .page.chat .chat-composer > * { max-width: 780px; }
 .cx-composer .chat-box { max-width: 780px; }
 @media (min-width: 720px) {
