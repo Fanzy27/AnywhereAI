@@ -22,7 +22,7 @@ type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
 
-export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, suggestions, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true }: {
+export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, suggestions, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
   name: string; cli: boolean; engineId?: string; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; canSteer: boolean; disabled: boolean; notes: string[]; suggestions?: string[]
@@ -43,6 +43,8 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   footerControls?: ReactNode
   permissionControl?: ReactNode
   allowNew?: boolean
+  /** Quoted message currently being replied to; rendered inside the input box and removable with Backspace. */
+  quote?: { text: string; onClear: () => void }
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -159,6 +161,12 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
       {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
+        {quote && (
+          <div className="cx-reply-quote" role="note">
+            <div className="cx-reply-quote-main"><span className="cx-reply-quote-label">{t('cx.reply.title')}</span><span className="cx-reply-quote-text">{quote.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span></div>
+            <button type="button" className="cx-reply-quote-x" onClick={quote.onClear} aria-label={t('cx.reply.cancel')} title={t('cx.reply.cancel')}><X size={14} aria-hidden /></button>
+          </div>
+        )}
         {attachments.length > 0 && (
           <div className="cx-att-row cx-att-draft">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span><button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => onDraft({ text, attachments: attachments.filter((x) => x.id !== a.id) })}><X size={12} aria-hidden /></button></span>)}</div>
         )}
@@ -176,6 +184,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
               if (e.key === 'Escape') { e.preventDefault(); set({ text: text.slice(0, mention.start) }); return }
             }
+            if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
           }} />

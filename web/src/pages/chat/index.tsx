@@ -10,7 +10,7 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2, X } from 'lucide-react'
+import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -972,14 +972,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
 
   const composer = (
-    <>
-      {replyTo && (
-        <div className="cx-reply-quote" role="note">
-          <div className="cx-reply-quote-main"><span className="cx-reply-quote-label">{t('cx.reply.title')}</span><span className="cx-reply-quote-text">{replyTo.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span></div>
-          <button type="button" className="cx-reply-quote-x" onClick={() => setReplyTo(null)} aria-label={t('cx.reply.cancel')} title={t('cx.reply.cancel')}><X size={14} aria-hidden /></button>
-        </div>
-      )}
-      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
       // Bot: platform tools granted per device — never the CLI "read-only" line (§6.4). Model/effort still come from the catalogue.
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
@@ -993,8 +986,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         disabled={workspaceDisabled} disabledReason={workspaceReason}
         // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
         onChange={(cwd) => onCwd(cwd)} /> : undefined}
-      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
-    </>
+      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} quote={replyTo ? { text: replyTo.text, onClear: () => setReplyTo(null) } : undefined} />
   )
   return (
     <>

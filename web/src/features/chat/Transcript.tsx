@@ -379,12 +379,6 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     const el = scroller.current; if (!el) return
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
     stick.current = near; setAway(!near); if (near) setFresh(0)
-    // Reaching the top reveals the cached chunk (instant) and starts fetching the next one; the spinner covers a fast scroll.
-    if (hasMoreHistory && !loadingHistory && el.scrollTop <= 120 && Date.now() - lastOlderLoad.current > 300) {
-      lastOlderLoad.current = Date.now()
-      anchor.current = { h: el.scrollHeight, top: el.scrollTop }
-      onLoadOlder?.()
-    }
   }
   // No manual control: reaching the top (or a first block shorter than the viewport) loads the next block automatically.
   const loadOlderNow = () => {
