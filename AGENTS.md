@@ -108,7 +108,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-25 | （本次，未提交） | **Bot 对话 UI：圆角气泡 + 工作过程自动折叠**：Bot（`super`/`server-bot`）按回合渲染为浅灰、无边框、20px 圆角气泡（桌面+手机），可折叠的 turn header 与工作过程也放在同一气泡内；回合完成后自动折起，仍可展开；普通 Agent 保持原样。`chat-presentation` Bot fixture 断言 bubble 无边框/20px/工作过程在气泡内，12/12 PASS；core `botbubble2-nov25`、桌面 `index-C3Tu8slB.js`。 |
+| 2026-11-25 | （本次，未提交） | **Bot 对话 UI：圆角气泡 + 工作过程自动折叠**：Bot（`super`/`server-bot`）按回合渲染为浅灰、无边框、20px 圆角气泡（桌面+手机），可折叠的 turn header 与工作过程也放在同一气泡内；回合完成后自动折起，仍可展开；普通 Agent 保持原样。`chat-presentation` Bot fixture 断言 bubble 无边框/20px/浅灰 `--surface-3`/工作过程在气泡内，12/12 PASS；core `botbubble3-nov25`、桌面 `index-CVwLy0Pv.js`。 |
 | 2026-11-25 | （本次，未提交） | **文档侧栏修复：真实修订历史 + Agent 权限**：新增 `documents.agent_access`（迁移 0030，默认 `open`）及 `GET/PATCH /api/v1/doc-access`；agent 写入在 `commit` 的 C 阶段校验 `E_AGENT_ACCESS`（只读/关闭拒绝；UI 下拉默认开放）；侧栏实时拉 `GET /api/v1/docs/revisions/*` 显示真实作者/时间/变更类型，不再用演示修订；core `docsaccess-nov25`。 |
 | 2026-11-24 | （本次，未提交） | **日报/晚报统一 + 早报只读 + 去掉 token 用量**：保留 Core 的每日日报（默认 23:00、默认开启，`proactive14`），停用晚间收尾并从主动性 UI 移除（避免同一篇日记被写两次）；早间简报 prompt 改为只读、不得写 journal，`journal/AGENTS.md` rev3 增加“自动早间简报/提醒不得写 journal”规则；聊天消息底部移除“用量 N tok”；真实 API 验证 daily enabled/23:00、evening disabled、guide 规则存在；桌面 `index-Cv2X0aZ4.js`。 |
 | 2026-11-24 | （本次，未提交） | **文档右键菜单贴鼠标 + 删除文档**：`pages/docs` 右键菜单改 `createPortal` 到 body（避免 transformed 容器导致坐标偏移），位置为 `clientX/Y + 4`；服务端文档右键新增「删除」，经 `putDocumentBody(path, undefined)` 走 docs commit 删除（system/guide/文件夹不显示），确认文案改为会同步所有设备；删除后本地 `deletedPaths` 立即从树隐藏，避免等待流刷新。真实服务器验证：菜单距鼠标 4px、临时文档删除成功且树消失；docs QA 11/11、docs-ui 3/3 PASS。Web `index-BEPbuEd2.js`、桌面 App 同步、Android 2.3（versionCode 14，SHA-256 908ee275…）。 |
