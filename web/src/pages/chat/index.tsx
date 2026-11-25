@@ -114,7 +114,9 @@ export default function Page({ param, go }: PageProps) {
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
   const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; at: number } | null>(null)
   /** The first message of a draft whose session could not be opened: restored into the draft composer. */
-  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string } | null>(null)
+  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string; sessionId: string } | null>(null)
+  /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
+  const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
@@ -307,13 +309,16 @@ export default function Page({ param, go }: PageProps) {
   const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string) => {
     if (!a.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
     const sentAt = Date.now()
-    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`
+    // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
+    // idempotent open, so a session that was actually created is not duplicated behind the user's back.
+    const sessionId = draftRetry?.agentId === a.id ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
     const optimistic: Session = {
       id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), state: 'idle', startedBy: 'you',
       writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
     }
     setDraftRetry(null)
+    setDraftAbort(null)
     setCreatedPending(optimistic)
     setDraftPendingSend({ sid: sessionId, text: firstMessage, at: sentAt })
     setShowNavigation(false)
@@ -321,7 +326,7 @@ export default function Page({ param, go }: PageProps) {
     const fail = (e: unknown) => {
       setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
       setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
-      setDraftRetry({ agentId: a.id, text: firstMessage }) // give the message back instead of losing it
+      setDraftRetry({ agentId: a.id, text: firstMessage, sessionId }) // give the message back instead of losing it
       go('chat', draftParamOf(a.id))
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
@@ -335,7 +340,15 @@ export default function Page({ param, go }: PageProps) {
       const inputId = crypto.randomUUID()
       return hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
         text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
-      }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      }).catch((e: unknown) => {
+        // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
+        // optimistic bubble/working header and put the text in THIS conversation's composer; the user can retry safely.
+        const code = isApiError(e) ? e.code : 'E_NETWORK'
+        setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
+        setDraftAbort({ sid: sessionId, at: Date.now() })
+        runs.setDraft(sessionId, { text: firstMessage, attachments: [] })
+        toast(t('chat.draft.firstFailed', { code }), { tone: 'danger' })
+      })
     }, fail)
   }
   const createSession = (a: Agent, title = '', cwd?: string, writes?: boolean, permissionMode?: 'read' | 'write' | 'full', noProject = false) => {
@@ -465,6 +478,7 @@ export default function Page({ param, go }: PageProps) {
       {selected && selAgent && (!phone || !showNavigation) && (
         <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgent)}
           onCwd={(cwd) => {
             void patchSession(selected.id, { cwd, noProject: false })
@@ -823,7 +837,7 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
+function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, abortSendAt, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
   session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
@@ -831,7 +845,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   /** Drag handle for the right inspector width (kept on the desktop panes). */
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
 ; onTitle?: (title: string) => void
-  /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend }) {
+  /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
+  /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
   const { toast, online } = useStore()
   const tl = useTodoLaunch()
@@ -845,6 +860,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const [sendMark, setSendMark] = useState<{ text: string; at: number; turnBase: number; echoed: boolean } | undefined>(
     initialPendingSend ? { ...initialPendingSend, turnBase: 1, echoed: false } : undefined,
   )
+  useEffect(() => { if (abortSendAt) setSendMark(undefined) }, [abortSendAt])
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')

@@ -80,7 +80,7 @@
 | 待答提醒（系统通知 + Dock/导航徽标） | ✅ | 全局 `usePendingNotifications`（每请求一次、7 天/500 条上限）+ Electron `aa:notify`（点击进 inbox）+ 实时待答徽标；**后台可用**：轮询不再受 visibility 限制、桌面壳关掉 Chromium 后台节流、seen 存 userData 文件（`pending-seen.json`，避免随机 loopback origin 导致 localStorage 每次清空）；live-api 检查、bugfix-browser-qa「通知 + 徽标=1」、真机后台验证（Finder 前台时 25s 内写入 seen） |
 | 收件箱回答反馈 | ✅ | 回答成功 toast「已回答，已同步给 Agent」；卡片新增「打开会话」；离线/冲突/未知结果 inline 文案 + 重新核对；bugfix-browser-qa 断言 toast；真实链路（dsh + chief 的提问→回答→Agent 继续）已复核 |
 | 工作区（DSH 对齐） | ✅ | 新建会话直达设备默认工作区；输入框旁工作区菜单（设备本地 recent）+ 目录浏览器（打开/新建文件夹）；删除「此电脑」与「…」；e2e #38、browser-QA workspace 检查 |
-| 新建会话 = 草稿页 | ✅ | `#/chat/new~<agent>` 草稿页（居中 Composer + 工作区/模型/权限），**不创建**任何会话、不进左侧列表、不发 `node.session.open`；该页再点新建无响应；首条消息才 `POST /sessions`（携带草稿 cwd/权限/模型）并入列表进会话；旧空白复用/归档逻辑已移除；live-api 83、browser-QA 8 PASS、真实中枢复现无任何创建；core `draft2-nov22` + 桌面重打包并重启 |
+| 新建会话 = 草稿页 | ✅ | `#/chat/new~<agent>` 草稿页（居中 Composer + 工作区/模型/权限），**不创建**任何会话、不进左侧列表、不发 `node.session.open`；该页再点新建无响应；首条消息发送即用客户端 `ses_` id 进入真实会话（乐观行/气泡/工作中计时，无「正在打开」中间页），后台 `POST /sessions` 并入列表；打开失败回退草稿并还原消息，打开成功但投递失败则回填该会话输入框并清除乐观发送；客户端 id 由服务端校验且同 owner 重试幂等；live-api 83、browser-QA 8 PASS；PR #2 合并并补测 e2e 27/27 |
 
 ### 3.2c 信息源监控管线（2026-11-22，未提交）
 | 项 | 状态 | 说明 / 验证 |
@@ -108,7 +108,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-25 | （PR #2） | **合并草稿页秒进会话（PR #2）**：发送首条消息即用客户端 `ses_` id 进入会话，乐观会话行/气泡/工作中计时，后台创建会话并投递；打开失败回退草稿并还原消息。已在本分支补强：首条消息投递失败时回填会话输入框并清除乐观发送；服务端校验客户端 session id 冲突；e2e 26/26。详见 review 修复 commit。 |
+| 2026-11-25 | （本次，未提交） | **PR #2 合并 + review 修复**：合并「草稿页发送即进入会话」；补齐 3 个 review 问题：① 打开成功但首条消息投递失败时，把文本回填到该会话输入框、清除乐观气泡并允许重试；② 客户端 `sessionId` 服务端校验格式/前缀，同 owner 重试幂等，跨 agent/设备冲突在任何设备调用前返回 `E_CONFLICT`；③ 打开失败重试复用同一 id，避免 `E_OUTCOME_UNKNOWN` 产生孤儿会话。e2e 新增投递失败恢复用例 **27/27 PASS**、core bugfix 新增 id 校验/幂等/冲突测试通过；tsc/build/i18n 通过。 |
 | 2026-11-25 | （本次，未提交） | **修订历史时间修正**：实时修订使用真实 `created_at` 生成 ISO 时间（`Revision.at`），不再经过演示环境固定 `NOW`（之前固定 2026-11-18，导致所有内容显示约 9 天前）；桌面 `index-BIUPtnn9.js`、Web/core `docdates-nov25`。 |
 | 2026-11-25 | （本次，未提交） | **Bot 对话 UI：圆角气泡 + 工作过程自动折叠**：Bot（`super`/`server-bot`）按回合渲染为浅灰、无边框、20px 圆角气泡（桌面+手机），可折叠的 turn header 与工作过程也放在同一气泡内；回合完成后自动折起，仍可展开；普通 Agent 保持原样。Agent 权限侧栏真实修订；Bot 回合错误提示（如 `E_DSH_VAULT_SYNC`）归入同一气泡；完成回合折叠改为渲染期派生，避免进会话时反复加载/跳动；更早历史改为显式按钮，锚点保持当前视口；用户消息保留左侧留白；代码块/工具卡适配浅灰气泡。Bot 消息右侧 hover rail 去掉时间、复制/回复图标并列且垂直居中；引用回复条移入 composer 内，退格可清除，发送时带 Markdown 引用；Bot 无分叉。彻底停用“滚到顶部自动加载更早”循环，只保留显式加载按钮，避免窗口持续跳动。引用后自动聚焦 composer、退格清除。引用条增加 composer 内边距，不再与圆角边框重叠。保留白色画布（撤销 `:has(.page.chat)` 的 main/page 透明规则，修复整个 UI 变暖黄）；composer 宽 780px、桌面高度收紧；引用条 12/10px 内缩；工作区选择条透明化去除输入框上方白块；历史新消息计数只统计尾部追加，不再把上滚加载的旧消息算成几十条新消息；初始历史块 5→2 回合；会话行左侧 18px 缩进；会话列表滚动条 4px、hover 才显示、移开 5s 隐藏；Agent 列表固定 4 行高度（182px）并可滚动。12/12 PASS；core `listui-nov25`、桌面 `index-BZusPyte.js`。 |
 | 2026-11-25 | （本次，未提交） | **文档侧栏修复：真实修订历史 + Agent 权限**：新增 `documents.agent_access`（迁移 0030，默认 `open`）及 `GET/PATCH /api/v1/doc-access`；agent 写入在 `commit` 的 C 阶段校验 `E_AGENT_ACCESS`（只读/关闭拒绝；UI 下拉默认开放）；侧栏实时拉 `GET /api/v1/docs/revisions/*` 显示真实作者/时间/变更类型，不再用演示修订；core `docsaccess-nov25`。 |

@@ -226,6 +226,7 @@ try {
     // A slow engine: the device takes 2.5 s to open its session. The UI must be inside the conversation long before that.
     const fastOpen = dev.handlers.get('node.session.open')
     dev.handlers.set('node.session.open', async (p) => { await sleep(2500); return fastOpen(p) })
+    try {
     const t0 = Date.now()
     await page.locator('.chat-draft .chat-input').press('Enter')
     await page.waitForSelector('[data-pending-send]', { timeout: 1500 })
@@ -250,7 +251,7 @@ try {
     // The hand-over keeps the same optimistic bubble in the real conversation until the device echoes it.
     await page.locator('.chat-conv .cx-user-bubble').filter({ hasText: '立即显示的测试消息' }).first().waitFor({ timeout: 15000 })
     await waitFor(() => sends.some((x) => x.text === '立即显示的测试消息'), 'first message delivered once the session opened', 10000)
-    dev.handlers.set('node.session.open', fastOpen)
+    } finally { dev.handlers.set('node.session.open', fastOpen) }
   })
 
   await check('draft: when the session cannot be opened the message is given back on the draft page', async () => {
@@ -268,6 +269,23 @@ try {
       assert.equal(await page.locator('[data-pending-send]').count(), 0, 'no optimistic bubble left behind')
       assert.equal(await page.locator('.chat-session-row', { hasText: /ses_/ }).count(), 0)
     } finally { dev.handlers.set('node.session.open', okOpen) }
+  })
+
+  await check('draft: a delivery failure after the session opened returns the text to that conversation', async () => {
+    await page.goto(base + '/#/chat/ses_qa')
+    await page.locator('.chat-conv[aria-label*="QA history"]').waitFor({ timeout: 10000 })
+    await page.getByLabel('New session').first().click()
+    await page.locator('.chat-draft .chat-input').waitFor({ timeout: 10000 })
+    const okSend = dev.handlers.get('node.session.send')
+    dev.handlers.set('node.session.send', () => { throw Object.assign(new Error('rejected'), { code: 'E_INPUT_REJECTED' }) })
+    try {
+      await page.locator('.chat-draft .chat-input').fill('投递失败也要放回输入框')
+      await page.locator('.chat-draft .chat-input').press('Enter')
+      await waitFor(async () => (await page.evaluate(() => location.hash)).includes('/chat/ses_'), 'entered the real session route', 10000)
+      await waitFor(async () => (await page.locator('.chat-conv .chat-input').inputValue()) === '投递失败也要放回输入框', 'text restored in the conversation composer', 10000)
+      assert.equal(await page.locator('[data-pending-send]').count(), 0, 'optimistic bubble must be cleared')
+      assert.ok((await page.evaluate(() => location.hash)).includes('/chat/ses_'), 'must not fall back to the draft page after the session exists')
+    } finally { dev.handlers.set('node.session.send', okSend) }
   })
 
   await check('the working timer continues from the send across echo → turn start (never a blank gap)', async () => {
