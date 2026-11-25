@@ -312,3 +312,51 @@ export function countGroupActions(sems: ReadonlyArray<ToolSemantic>): Array<{ ac
   }
   return order.map((action) => ({ action, count: map.get(action)!.count, files: map.get(action)!.files.size }))
 }
+
+// ── sub-agent calls (Codex collab.* / Claude Task) ─────────────────────────────────────────────────────────────────────
+export type SubagentAction = 'spawn' | 'wait' | 'send' | 'close' | 'list' | 'other'
+export interface SubagentCall {
+  action: SubagentAction
+  /** What was delegated (spawn/send prompt), trimmed. */
+  prompt?: string
+  /** Child ids this call names (Codex thread ids). */
+  receivers: string[]
+}
+
+/** Read a sub-agent tool call. `undefined` when the tool is not a sub-agent call. */
+export function subagentCallOf(name: string, input?: unknown): SubagentCall | undefined {
+  const sem = classifyTool(name, input)
+  if (sem.category !== 'subagent') return undefined
+  const args = toolArgs(input)
+  const raw = name.toLowerCase().replace(/^collab\./, '').replace(/[_-]/g, '')
+  const action: SubagentAction = name === 'subagent.spawn' || raw === 'spawnagent' || raw === 'spawn' || raw === 'task' || raw === 'agent' || raw === 'delegatetask' ? 'spawn'
+    : raw.startsWith('wait') ? 'wait' : raw.startsWith('send') || raw === 'followup' ? 'send' : raw.startsWith('close') || raw.startsWith('stop') ? 'close' : raw.startsWith('list') ? 'list' : 'other'
+  const rec = args?.receivers
+  const receivers = Array.isArray(rec) ? rec.filter((x): x is string => typeof x === 'string') : []
+  const prompt = str(args?.prompt) ?? str(args?.message) ?? str(args?.description)
+  return { action, receivers, ...(prompt !== undefined ? { prompt: prompt.slice(0, 500) } : {}) }
+}
+
+export type SubagentRunStatus = 'running' | 'done' | 'failed' | 'stopped'
+/** "2 working · 1 done" style counts (T3 `summarizeSubagentStatuses`), as data so the UI can localise. */
+export function countSubagentStatuses(statuses: ReadonlyArray<SubagentRunStatus>): Record<SubagentRunStatus, number> {
+  const c: Record<SubagentRunStatus, number> = { running: 0, done: 0, failed: 0, stopped: 0 }
+  for (const s of statuses) c[s]++
+  return c
+}
+
+/** Codex `agents_states` result of a wait: `{threadId: {status, message}}` -> per-child status and last message. */
+export function parseAgentStates(output: unknown): Array<{ id: string; status: SubagentRunStatus; message?: string }> {
+  let v: unknown = output
+  if (typeof v === 'string') { try { v = JSON.parse(v) } catch { return [] } }
+  if (!isObj(v)) return []
+  const out: Array<{ id: string; status: SubagentRunStatus; message?: string }> = []
+  for (const [id, st] of Object.entries(v)) {
+    const o = isObj(st) ? st : {}
+    const raw = String(o.status ?? (typeof st === 'string' ? st : '')).toLowerCase()
+    const status: SubagentRunStatus = /complete|done|finish|shutdown/.test(raw) ? 'done' : /fail|error|notfound/.test(raw) ? 'failed' : /interrupt|stop|cancel|closed/.test(raw) ? 'stopped' : 'running'
+    const message = str(o.completed) ?? str(o.message) ?? str(o.result) ?? str(o.summary)
+    out.push({ id, status, ...(message !== undefined ? { message: message.slice(0, 600) } : {}) })
+  }
+  return out
+}

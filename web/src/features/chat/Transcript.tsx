@@ -1,10 +1,10 @@
 /** Transcript: renders folded AgentEvent nodes. Quiet by default — one grey line per process step, detail on demand. */
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot, FilePen, FileText, Flag, GitFork, Globe, ListChecks, Loader2, Search, ShieldQuestion, Sparkles, Terminal, Wrench, X, CircleHelp, Reply } from 'lucide-react'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
-import { countGroupActions } from '../../../../packages/protocol/src/tool-semantics'
+import { countGroupActions, subagentCallOf, parseAgentStates, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics'
 import { finalAnswerIds, isProcessNode, toolArgsOf, toolField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode, type Transcript as FoldedTranscript } from '../../lib/agentEvents'
 import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { Dot, cx, platformIcon } from '../../ui'
@@ -20,6 +20,8 @@ import './chat-ext.css'
 import { OptimisticSend, PendingWorkHeader, type PendingSend } from './OptimisticSend'
 import { useSmoothText } from './useSmoothText'
 
+/** threadId -> display name of that sub-agent (derived from the folded agent groups), so a `collab.wait` row can name them. */
+const SubagentNames = createContext<ReadonlyMap<string, string>>(new Map())
 type ProcNode = Extract<TNode, { k: 'thought' | 'tool' | 'plan' | 'agent' }>
 
 
@@ -89,6 +91,39 @@ function ToolDetails({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: Fil
 const toolIcon = { read: FileText, edit: FilePen, run: Terminal, search: Search, web: Globe, other: Wrench } as const
 const secs = (a: number, b?: number) => Math.max(1, Math.round(((b ?? Date.now()) - a) / 1000))
 
+/** Row headline of a sub-agent call: what it did, and for a wait, how many children it is waiting on. */
+function subagentTitle(
+  call: { action: string; receivers: string[] },
+  states: ReadonlyArray<{ id: string; status: SubagentRunStatus }>,
+  status: string,
+  t: ReturnType<typeof useT>,
+): string {
+  const running = status === 'running'
+  const n = call.receivers.length > 0 ? call.receivers.length : states.length
+  // A wait with no known child ids still reads as a normal wait, never as "none linked".
+  const key = `cx.agent.call.${call.action}${running ? '' : '.done'}`
+  return call.action === 'wait' && running && n === 0 ? t('cx.agent.call.waitAny') : t(key, { n })
+}
+
+/** "Waiting for 2 sub-agents: Review · Fix tests — 1 working · 1 done" (never "none linked" when the parent has children). */
+function subagentWaitSummary(
+  call: { action: string; receivers: string[] },
+  states: ReadonlyArray<{ id: string; status: SubagentRunStatus; message?: string }>,
+  names: ReadonlyMap<string, string>,
+  t: ReturnType<typeof useT>,
+): string | undefined {
+  const ids = call.receivers.length > 0 ? call.receivers : states.map((s) => s.id)
+  if (ids.length === 0) return undefined
+  const label = (id: string): string => names.get(id) ?? id.slice(0, 8)
+  const listed = ids.slice(0, 3).map(label).join(' · ') + (ids.length > 3 ? ` +${ids.length - 3}` : '')
+  const by = new Map<string, SubagentRunStatus>()
+  for (const s of states) by.set(s.id, s.status)
+  const c = { running: 0, done: 0, failed: 0, stopped: 0 }
+  for (const id of ids) c[by.get(id) ?? 'running']++
+  const parts = (['running', 'done', 'failed', 'stopped'] as const).filter((k) => c[k] > 0).map((k) => t(`cx.agent.count.${k}`, { n: c[k] }))
+  return `${listed}${parts.length ? ' — ' + parts.join(' · ') : ''}`
+}
+
 const ToolRow = memo(function ToolRow({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: FileOpenRequest) => void }) {
   const t = useT()
   const [open, setOpen] = useState(false)
@@ -108,11 +143,16 @@ const ToolRow = memo(function ToolRow({ n, onOpenFile }: { n: ToolNode; onOpenFi
   const detail = !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
   const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
   const totals = useMemo(() => rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [rowDiffs])
-  const summary = isQuestionTool(n.name) ? questionToolDetails(n.input).map((q) => q.text).join(' · ') : undefined
+  const subNames = useContext(SubagentNames)
+  const sub = subagentCallOf(n.name, n.input)
+  const subStatuses = useMemo(() => (sub?.action === 'wait' ? parseAgentStates(n.output) : []), [sub?.action, n.output])
+  const summary = isQuestionTool(n.name) ? questionToolDetails(n.input).map((q) => q.text).join(' · ')
+    : sub?.action === 'spawn' || sub?.action === 'send' ? sub.prompt
+    : sub !== undefined ? subagentWaitSummary(sub, subStatuses, subNames, t) : undefined
   const openFile = clickablePath && onOpenFile
     ? (e: ReactMouseEvent<HTMLButtonElement>) => { e.stopPropagation(); onOpenFile({ path: clickablePath, text: n.output, eof: n.status !== 'running' }) }
     : undefined
-  return <DisclosureRow expandOnRowClick className="cx-step" icon={n.status === 'running' ? <StateDot state="ongoing" /> : failed ? <StateDot state="error" /> : <Icon size={14} aria-hidden />} title={isQuestionTool(n.name) ? t('cx.question.title') : toolTitle(n, t)} open={open} expandable={detail} onToggle={() => setOpen(!open)} running={n.status === 'running'} keepContentWhenOpen collapsedContent={<>{summary && <span className="cx-step-title clamp-1">{summary}</span>}{todoList.length > 0 && <span className="cx-step-title clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}{sem.category === 'subagent' && sem.target && <span className="cx-step-title clamp-1">{sem.target}</span>}{command && <span className="cx-step-title clamp-1 cx-mono">{command}</span>}{path && (openFile ? <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button> : <span className="cx-step-title clamp-1 cx-mono">{path}</span>)}{!path && clickablePath && openFile && <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile}>{clickablePath}</button>}{n.status === 'stopped' && <span>{t('cx.tool.stopped')}</span>}{totals && <span className="cx-add">+{totals.added} <span className="cx-del">−{totals.removed}</span></span>}</>}>
+  return <DisclosureRow expandOnRowClick className="cx-step" icon={n.status === 'running' ? <StateDot state="ongoing" /> : failed ? <StateDot state="error" /> : <Icon size={14} aria-hidden />} title={isQuestionTool(n.name) ? t('cx.question.title') : sub !== undefined ? subagentTitle(sub, subStatuses, n.status, t) : toolTitle(n, t)} open={open} expandable={detail} onToggle={() => setOpen(!open)} running={n.status === 'running'} keepContentWhenOpen collapsedContent={<>{summary && <span className="cx-step-title clamp-1">{summary}</span>}{todoList.length > 0 && <span className="cx-step-title clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}{sem.category === 'subagent' && sem.target && <span className="cx-step-title clamp-1">{sem.target}</span>}{command && <span className="cx-step-title clamp-1 cx-mono">{command}</span>}{path && (openFile ? <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button> : <span className="cx-step-title clamp-1 cx-mono">{path}</span>)}{!path && clickablePath && openFile && <button type="button" className="cx-step-title clamp-1 cx-mono cx-path-link" title={clickablePath} onClick={openFile}>{clickablePath}</button>}{n.status === 'stopped' && <span>{t('cx.tool.stopped')}</span>}{totals && <span className="cx-add">+{totals.added} <span className="cx-del">−{totals.removed}</span></span>}</>}>
     {open && <div className="cx-step-body"><ToolDetails n={n} onOpenFile={onOpenFile} /></div>}
   </DisclosureRow>
 }, (a, b) => a.n.id === b.n.id && a.n.name === b.n.name && a.n.kind === b.n.kind && a.n.title === b.n.title && a.n.input === b.n.input && a.n.inputPartial === b.n.inputPartial && a.n.status === b.n.status && a.n.output === b.n.output && a.n.diff === b.n.diff && a.n.exitCode === b.n.exitCode && a.n.locations === b.n.locations && a.onOpenFile === b.onOpenFile)
@@ -389,6 +429,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     const el = scroller.current; if (!el) return
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
     stick.current = near; setAway(!near); if (near) setFresh(0)
+    remember()
   }
   // No manual control: reaching the top (or a first block shorter than the viewport) loads the next block automatically.
   const loadOlderNow = () => {
@@ -398,13 +439,32 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     onLoadOlder?.()
   }
 
-  useLayoutEffect(() => { toBottom() }, [loading]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Land at the tail ONCE per mounted conversation (first content paint). A later `loading` flip (cache paint -> revalidation,
+  // reconnect) used to force-scroll to the bottom and throw a reader who had scrolled up.
+  const landed = useRef(false)
+  useLayoutEffect(() => { if (!landed.current && !loading && nodes.length > 0) { landed.current = true; toBottom() } }, [loading, nodes.length]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Continuously remember a visible element and its offset while the reader is NOT following the tail. After any commit that
+  // changes the content above (older history prepended by ANY path - top trigger, prefetch, reveal - or a spinner row
+  // appearing/disappearing) put that same element back where it was. Height deltas alone are not enough: the spinner and the
+  // prepended block change the height in different commits.
+  const view = useRef<{ el: Element; y: number } | null>(null)
+  const remember = () => {
+    const sc = scroller.current; if (!sc || stick.current) { view.current = null; return }
+    const top = sc.getBoundingClientRect().top
+    const cand = sc.querySelectorAll('.chat-msg, .cx-process-seat, .cx-response-seat, .cx-turn-header, .cx-step')
+    for (const el of cand) { const r = el.getBoundingClientRect(); if (r.bottom > top + 1) { view.current = { el, y: r.top - top }; return } }
+    view.current = null
+  }
+  useLayoutEffect(() => {
+    const sc = scroller.current; const v = view.current
+    if (!sc || !v || stick.current || !sc.contains(v.el)) return
+    const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
+    if (Math.abs(delta) > 0.5) sc.scrollTop += delta
+    remember()
+  }) // every commit: cheap (one rect read), and it is the only place that sees the final layout
   useLayoutEffect(() => {
     const el = scroller.current
     if (!el || !anchor.current) return
-    const added = el.scrollHeight - anchor.current.h
-    if (added > 0) el.scrollTop = anchor.current.top + added
-    // Keep the anchor while the fetch is still running so the spinner row disappearing does not move the view either.
     if (!loadingHistory) anchor.current = null
   }, [nodes, loadingHistory])
   // Content grows (stream, expand, images): follow only while the reader is at the tail; otherwise leave the viewport alone.
@@ -460,10 +520,17 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
       }
     }
 
+  const subagentNames = useMemo(() => {
+    const m = new Map<string, string>()
+    const walk = (list: TNode[]): void => { for (const x of list) if (x.k === 'agent') { m.set(x.path[x.path.length - 1] ?? x.id, x.name); walk(x.nodes) } }
+    walk(nodes)
+    return m
+  }, [nodes])
   return (
+    <SubagentNames.Provider value={subagentNames}>
     <div className="cx-scroll-wrap">
       <div className="chat-scroll" ref={scroller} onScroll={onScroll} role="log" aria-live="off" aria-busy={running} aria-label={t('chat.log')} tabIndex={-1}>
-        {loading ? (pendingSend ? <div className="chat-msgs" ref={inner} data-lang={lang}><OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} /></div> : loading) : nodes.length === 0 ? (
+        {loading && nodes.length === 0 ? (pendingSend ? <div className="chat-msgs" ref={inner} data-lang={lang}><OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} /></div> : loading) : nodes.length === 0 ? (
           // Nothing real yet: the optimistic send (bubble + ticking working header) still fills the pane, so a slow engine
           // start never leaves the user staring at an empty "tell the agent what to do" page.
           pendingSend ? <div className="chat-msgs" ref={inner} data-lang={lang}><OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} /></div> : empty
@@ -489,6 +556,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
       </div>
       {away && <button type="button" className="cx-jump" onClick={() => toBottom(true)} aria-label={t('cx.jump')}><ArrowDown size={14} aria-hidden />{fresh > 0 ? t('cx.jump.new', { n: fresh }) : t('cx.jump')}</button>}
     </div>
+    </SubagentNames.Provider>
   )
 }
 

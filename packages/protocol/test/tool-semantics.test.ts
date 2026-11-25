@@ -99,3 +99,22 @@ describe('derived detail', () => {
     assert.deepEqual(r, [{ action: 'read', count: 4, files: 2 }, { action: 'command', count: 1, files: 0 }])
   })
 })
+
+import { subagentCallOf, parseAgentStates, countSubagentStatuses } from '../src/tool-semantics.ts'
+describe('sub-agent calls', () => {
+  test('actions and receivers', () => {
+    assert.equal(subagentCallOf('collab.wait', { tool: 'wait', receivers: ['t1', 't2'] })?.action, 'wait')
+    assert.deepEqual(subagentCallOf('collab.wait', { receivers: ['t1', 't2'] })?.receivers, ['t1', 't2'])
+    assert.equal(subagentCallOf('collab.spawnAgent', { prompt: 'check x' })?.prompt, 'check x')
+    assert.equal(subagentCallOf('subagent.spawn')?.action, 'spawn')
+    assert.equal(subagentCallOf('Task', { description: 'review' })?.action, 'spawn')
+    assert.equal(subagentCallOf('Bash', { command: 'ls' }), undefined)
+  })
+  test('agent states and counts', () => {
+    const s = parseAgentStates(JSON.stringify({ a: { status: 'completed', completed: 'all good' }, b: { status: 'running' }, c: { status: 'errored' } }))
+    assert.deepEqual(s.map((x) => [x.id, x.status]), [['a', 'done'], ['b', 'running'], ['c', 'failed']])
+    assert.equal(s[0]!.message, 'all good')
+    assert.deepEqual(parseAgentStates('{}'), []); assert.deepEqual(parseAgentStates('nope'), [])
+    assert.deepEqual(countSubagentStatuses(['running', 'done', 'done']), { running: 1, done: 2, failed: 0, stopped: 0 })
+  })
+})

@@ -420,12 +420,16 @@ class CodexHost {
           const callId = String(item.id ?? p.itemId ?? id)
           const tool = String(item.tool ?? 'collab')
           const receiverList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
-          const receivers = [...new Set([
+          const explicitReceivers = [...new Set([
             ...receiverList(item.receiver_thread_ids), ...receiverList(item.receiverThreadIds),
             ...receiverList(item.new_thread_ids), ...receiverList(item.newThreadIds),
             ...Object.keys((item.agents_states ?? {}) as Record<string, unknown>),
             ...Object.keys((item.agentsStates ?? {}) as Record<string, unknown>),
           ])]
+          // Codex often sends `wait` with no receivers (it waits on "any"): attribute it to this thread's live children so the
+          // row names the sub-agents it is actually waiting for instead of showing an unlinked wait.
+          const liveChildren = [...this.children.entries()].filter(([, c]) => c.childOf === t).map(([id]) => id)
+          const receivers = explicitReceivers.length === 0 && /wait/i.test(tool) ? liveChildren : explicitReceivers
           const prompt = typeof item.prompt === 'string' ? item.prompt : typeof item.task === 'string' ? item.task : undefined
           const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), receivers })
           if (!done) {
