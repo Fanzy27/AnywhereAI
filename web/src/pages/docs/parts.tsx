@@ -186,7 +186,7 @@ export function AboutPanel({ node, zone, backlinks, revs, access, onAccessChange
         <ol className="docs-rev">
           {revs.map((r, i) => (
             <li key={i} className={cx(r.agent && 'is-agent')}>
-              <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(isoAgo(r.ago), lang)}</span></span>
+              <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
               <span className="docs-rev-s">{r.summary}</span>
             </li>
           ))}

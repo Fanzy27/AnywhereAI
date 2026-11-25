@@ -127,7 +127,7 @@ export default function Page({ param, go }: PageProps) {
       return real.map((r) => {
         const agent = r.session !== 'ui'
         const who = r.session === 'ui' ? t('common.you') : r.session === 'vault-files' ? 'Vault' : r.session === 'extract' ? t('docs.rev.extractor') : r.session.startsWith('agent:') ? t('common.agent') : r.session
-        return { by: who, agent, ago: Math.max(0, Math.floor((Date.now() - r.created_at) / 60_000)), summary: `${t(`docs.rev.change.${r.change_type}`)} · #${r.revision}` }
+        return { by: who, agent, ago: Math.max(0, Math.floor((Date.now() - r.created_at) / 60_000)), at: new Date(r.created_at).toISOString(), summary: `${t(`docs.rev.change.${r.change_type}`)} · #${r.revision}` }
       })
     }
     const base = live ? null : revisions(f.node.path, lang)
