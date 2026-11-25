@@ -29,7 +29,7 @@ import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { Composer } from '../../features/chat/Composer'
-import { DraftSession } from '../../features/chat/DraftSession'
+import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl, PermissionControl } from '../../features/chat/WorkspaceControl'
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
@@ -50,7 +50,7 @@ import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession, useSes
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession } from '../../features/live/sessionStore'
+import { prefetchSession, ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { useInspector } from '../../features/inspector/useInspector'
@@ -113,6 +113,8 @@ export default function Page({ param, go }: PageProps) {
   const [createdPending, setCreatedPending] = useState<Session | null>(null)
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
   const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; at: number } | null>(null)
+  /** The first message of a draft whose session could not be opened: restored into the draft composer. */
+  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
@@ -298,6 +300,44 @@ export default function Page({ param, go }: PageProps) {
       })
       .finally(() => setCreating(false))
   }
+  /**
+   * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
+   * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
+   */
+  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string) => {
+    if (!a.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
+    const sentAt = Date.now()
+    const sessionId = `ses_${crypto.randomUUID().replace(/-/g, '')}`
+    const optimistic: Session = {
+      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), state: 'idle', startedBy: 'you',
+      writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
+      ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+    }
+    setDraftRetry(null)
+    setCreatedPending(optimistic)
+    setDraftPendingSend({ sid: sessionId, text: firstMessage, at: sentAt })
+    setShowNavigation(false)
+    go('chat', sessionId)
+    const fail = (e: unknown) => {
+      setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
+      setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
+      setDraftRetry({ agentId: a.id, text: firstMessage }) // give the message back instead of losing it
+      go('chat', draftParamOf(a.id))
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+    void openLiveSession({
+      deviceId: a.deviceId, agentId: a.id, sessionId,
+      ...(start.cwd ? { cwd: start.cwd } : {}), permissionMode: start.permissionMode,
+      ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+    }).then(() => {
+      void liveSessions.refresh()
+      if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
+      const inputId = crypto.randomUUID()
+      return hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
+        text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
+      }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    }, fail)
+  }
   const createSession = (a: Agent, title = '', cwd?: string, writes?: boolean, permissionMode?: 'read' | 'write' | 'full', noProject = false) => {
     if (liveOn) { createLiveSession({ agentId: a.id, ...(cwd ? { cwd } : {}), noProject, ...(permissionMode ? { permissionMode } : {}), ...(title ? { title } : {}) }, a); return }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
@@ -411,20 +451,8 @@ export default function Page({ param, go }: PageProps) {
       )}
       {!phone && !inView && <section className="chat-no-selection"><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
       {isDraft && draftAgent && (!phone || !showNavigation) && (
-        <DraftSession agent={draftAgent}
-          onCreated={(session, firstMessage, sentAt) => {
-            // Show the new conversation immediately (optimistic row) and deliver the first message in the background; the
-            // draft page already painted the bubble + working header at `sentAt`, keep it across the route change until the
-            // device echo lands.
-            setCreatedPending(session)
-            setDraftPendingSend({ sid: session.id, text: firstMessage, at: sentAt })
-            void liveSessions.refresh()
-            go('chat', session.id)
-            const inputId = crypto.randomUUID()
-            void hubClient.post(`/api/v1/sessions/${encodeURIComponent(session.id)}/messages`, {
-              text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
-            }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-          }} />
+        <DraftSession agent={draftAgent} initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
+          onStart={(start, firstMessage) => startFromDraft(draftAgent, start, firstMessage)} />
       )}
       {phone && selected && selAgent && !showNavigation && (
         <div className="chat-phone-head">
