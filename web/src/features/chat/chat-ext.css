@@ -716,8 +716,8 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 @media (min-width: 720px) {
   .page.chat .cx-bot-turn { position: relative; }
   .page.chat .cx-bot-turn .cx-actions {
-    position: absolute; left: calc(100% + 10px); bottom: 0;
-    flex-direction: column; align-items: flex-end; justify-content: flex-end;
+    position: absolute; left: calc(100% + 10px); top: 50%; bottom: auto; transform: translateY(-50%);
+    flex-direction: column; align-items: flex-end; justify-content: center;
     width: max-content; height: auto; margin: 0; gap: 2px;
   }
   .page.chat .cx-bot-turn:hover .cx-actions,
@@ -726,3 +726,11 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 @media (max-width: 719px) {
   .page.chat .cx-bot-turn .cx-actions { justify-content: flex-end; margin: 10px 0 0; }
 }
+
+/* Reply-to-message quote above the composer; sent as a Markdown quote inside the user message. */
+.cx-reply-quote { display:flex; align-items:flex-start; gap:8px; margin:0 0 6px; padding:7px 10px; border-left:2px solid var(--dsw-alias-border-l3); border-radius:0 8px 8px 0; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size:12px; line-height:18px; }
+.cx-reply-quote-main { min-width:0; display:flex; gap:6px; }
+.cx-reply-quote-label { flex:none; color: var(--dsw-alias-label-tertiary); }
+.cx-reply-quote-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cx-reply-quote-x { flex:none; border:0; background:none; color: var(--dsw-alias-label-tertiary); cursor:pointer; padding:1px; border-radius:4px; display:inline-flex; }
+.cx-reply-quote-x:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }

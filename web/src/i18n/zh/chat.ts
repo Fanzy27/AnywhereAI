@@ -432,4 +432,7 @@ export default {
   "cx.tool.subagent.spawnRunning": "启动子智能体",
   "cx.tool.subagent.spawnDone": "启动子智能体（已结束）",
   "cx.history.loadMore": "加载更早的消息",
+  "cx.reply": "回复该消息",
+  "cx.reply.title": "引用回复：",
+  "cx.reply.cancel": "取消引用",
 } as Record<string, string>

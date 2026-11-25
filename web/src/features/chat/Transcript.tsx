@@ -1,6 +1,6 @@
 /** Transcript: renders folded AgentEvent nodes. Quiet by default — one grey line per process step, detail on demand. */
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot, FilePen, FileText, Flag, GitFork, Globe, ListChecks, Loader2, Search, ShieldQuestion, Sparkles, Terminal, Wrench, X, CircleHelp } from 'lucide-react'
+import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot, FilePen, FileText, Flag, GitFork, Globe, ListChecks, Loader2, Search, ShieldQuestion, Sparkles, Terminal, Wrench, X, CircleHelp, Reply } from 'lucide-react'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
@@ -206,7 +206,7 @@ function ToolGroup({nodes,onOpenFile}:{nodes:ToolNode[];onOpenFile?:(target: Fil
 }
 
 /* ---------- messages ---------- */
-const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResult, onResult, onForkMessage, go, tail = true, turnMeta }: { n: Extract<TNode, { k: 'assistant' }>; prev?: TNode; chiefSession: boolean; canResult: boolean; onResult: (id: string, text: string, on: boolean) => void; onForkMessage?: (at: number) => void; go: PageProps['go']; tail?: boolean; turnMeta?: FoldedTranscript['turns'][number] }) {
+const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResult, onResult, onForkMessage, onReply, go, tail = true, turnMeta }: { n: Extract<TNode, { k: 'assistant' }>; prev?: TNode; chiefSession: boolean; canResult: boolean; onResult: (id: string, text: string, on: boolean) => void; onForkMessage?: (at: number) => void; onReply?: (m: { id: string; text: string }) => void; go: PageProps['go']; tail?: boolean; turnMeta?: FoldedTranscript['turns'][number] }) {
   const { agents, devices, lang, toast } = useStore()
   const t = useT()
   const agent = agents.find((a) => a.id === n.agentId || n.executedOn && a.id===`${n.executedOn.deviceId}:${n.agentId}`)
@@ -227,14 +227,15 @@ const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResu
       {n.card?.type === 'proposal' && <ProposalSlot id={n.card.inboxId} go={go} />}
       {tail && !n.streaming && n.text && (
         <div className="cx-actions">
+          {onReply && <button type="button" className="cx-act" onClick={() => onReply({ id: n.id, text: n.text })} aria-label={t('cx.reply')} title={t('cx.reply')}><Reply size={16} aria-hidden /></button>}
           <button type="button" className="cx-act" onClick={() => { void navigator.clipboard?.writeText(n.text); toast(t('cx.copied')) }} aria-label={t('cx.copy')} title={t('cx.copy')}><Copy size={16} aria-hidden /></button>
           {!chiefSession && onForkMessage && <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}><GitFork size={16} aria-hidden /></button>}
-          {(turnMeta?.endedAt ?? n.at) > 0 && <time className="cx-turn-time" title={fullDate(new Date(turnMeta?.endedAt ?? n.at).toISOString(), lang)}>{new Date(turnMeta?.endedAt ?? n.at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>}
+          {!chiefSession && (turnMeta?.endedAt ?? n.at) > 0 && <time className="cx-turn-time" title={fullDate(new Date(turnMeta?.endedAt ?? n.at).toISOString(), lang)}>{new Date(turnMeta?.endedAt ?? n.at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>}
         </div>
       )}
     </div>
   )
-}, (a, b) => a.n.text === b.n.text && a.n.id === b.n.id && a.n.streaming === b.n.streaming && a.n.stopped === b.n.stopped && a.n.result === b.n.result && a.n.agentId === b.n.agentId && a.n.at === b.n.at && JSON.stringify(a.n.card) === JSON.stringify(b.n.card) && JSON.stringify(a.n.executedOn) === JSON.stringify(b.n.executedOn) && a.prev?.k === b.prev?.k && (a.prev?.k !== 'assistant' || b.prev?.k !== 'assistant' || a.prev.agentId === b.prev.agentId) && a.chiefSession === b.chiefSession && a.canResult === b.canResult && a.onResult === b.onResult && a.onForkMessage === b.onForkMessage && a.go === b.go && a.tail === b.tail && a.turnMeta?.endedAt === b.turnMeta?.endedAt && a.turnMeta?.tokens === b.turnMeta?.tokens)
+}, (a, b) => a.n.text === b.n.text && a.n.id === b.n.id && a.n.streaming === b.n.streaming && a.n.stopped === b.n.stopped && a.n.result === b.n.result && a.n.agentId === b.n.agentId && a.n.at === b.n.at && JSON.stringify(a.n.card) === JSON.stringify(b.n.card) && JSON.stringify(a.n.executedOn) === JSON.stringify(b.n.executedOn) && a.prev?.k === b.prev?.k && (a.prev?.k !== 'assistant' || b.prev?.k !== 'assistant' || a.prev.agentId === b.prev.agentId) && a.chiefSession === b.chiefSession && a.canResult === b.canResult && a.onResult === b.onResult && a.onForkMessage === b.onForkMessage && a.onReply === b.onReply && a.go === b.go && a.tail === b.tail && a.turnMeta?.endedAt === b.turnMeta?.endedAt && a.turnMeta?.tokens === b.turnMeta?.tokens)
 
 function StepsCard({ steps }: { steps: { label: string; state: 'done' | 'running' | 'pending' }[] }) {
   const t = useT(); const [open, setOpen] = useState(false)
@@ -265,8 +266,8 @@ function DocumentReceipt({ n, go }: {n:Extract<TNode,{k:'doc'}>; go:PageProps['g
 /* ---------- the list ---------- */
 type Block = { k: 'node'; n: TNode; prev?: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 
-export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSession, canResult, onResult, onForkMessage, go, empty, loading, turns = {}, sessions, hasMoreHistory = false, loadingHistory = false, onLoadOlder, onOpenFile }: {
-  nodes: TNode[]; running: boolean; /** Optimistic bubble + ticking working header shown until the real user message/turn header has content. */ pendingSend?: PendingSend & { showBubble?: boolean; showHeader?: boolean }; /** The turn this send created: its running header is replaced by the continuous send timer. */ pendingTurn?: number; chiefSession: boolean; canResult: boolean; onResult: (id: string, text: string, on: boolean) => void; onForkMessage?: (at: number) => void; go: PageProps['go']; empty: ReactNode; loading: ReactNode
+export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSession, canResult, onResult, onForkMessage, onReplyMessage, go, empty, loading, turns = {}, sessions, hasMoreHistory = false, loadingHistory = false, onLoadOlder, onOpenFile }: {
+  nodes: TNode[]; running: boolean; /** Optimistic bubble + ticking working header shown until the real user message/turn header has content. */ pendingSend?: PendingSend & { showBubble?: boolean; showHeader?: boolean }; /** The turn this send created: its running header is replaced by the continuous send timer. */ pendingTurn?: number; chiefSession: boolean; canResult: boolean; onResult: (id: string, text: string, on: boolean) => void; onForkMessage?: (at: number) => void; onReplyMessage?: (m: { id: string; text: string }) => void; go: PageProps['go']; empty: ReactNode; loading: ReactNode
   /** Click-path hook: a file path inside a tool row opens the inspector's Files tab. */
   onOpenFile?: (target: FileOpenRequest) => void
   turns?: FoldedTranscript['turns']
@@ -426,7 +427,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
         case 'user': return n.from === 'chief'
           ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
           : <div key={n.id} className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</UserMessageBubble></div>
-        case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!isTurnCollapsed(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} go={go} />}</div>
+        case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!isTurnCollapsed(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} onReply={onReplyMessage} go={go} />}</div>
         case 'approval': {
           // Answered / expired approvals keep their record row.
           if (n.state !== 'pending') return <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>

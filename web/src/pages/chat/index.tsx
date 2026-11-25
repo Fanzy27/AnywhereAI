@@ -10,7 +10,7 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
+import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2, X } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -811,6 +811,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const [sendMark, setSendMark] = useState<{ text: string; at: number; turnBase: number; echoed: boolean } | undefined>(
     initialPendingSend ? { ...initialPendingSend, turnBase: 1, echoed: false } : undefined,
   )
+  const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
   const liveOn = useLiveMode()
@@ -948,7 +949,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
-    const body = text || attachments.map((a) => a.name).join(', ')
+    const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
+    const body = quote + (text || attachments.map((a) => a.name).join(', '))
+    if (replyTo) setReplyTo(null)
     // Demo: the agent names an untitled session from its first message (mocked). Live: the hub owns titles — refresh the list
     // after the first message so the auto/engine title shows up.
     if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
@@ -969,7 +972,14 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
 
   const composer = (
-    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+    <>
+      {replyTo && (
+        <div className="cx-reply-quote" role="note">
+          <div className="cx-reply-quote-main"><span className="cx-reply-quote-label">{t('cx.reply.title')}</span><span className="cx-reply-quote-text">{replyTo.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span></div>
+          <button type="button" className="cx-reply-quote-x" onClick={() => setReplyTo(null)} aria-label={t('cx.reply.cancel')} title={t('cx.reply.cancel')}><X size={14} aria-hidden /></button>
+        </div>
+      )}
+      <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
       // Bot: platform tools granted per device — never the CLI "read-only" line (§6.4). Model/effort still come from the catalogue.
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
@@ -984,6 +994,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
         onChange={(cwd) => onCwd(cwd)} /> : undefined}
       attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
+    </>
   )
   return (
     <>
@@ -996,7 +1007,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     </WindowBarContent>
     <section className="chat-conv" aria-label={t('chat.conv.label', { name: isBotAgent ? agent.name : sessionTitle(session.title, t) })}>
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
-      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} go={go}
+      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         onOpenFile={inspector.openFile}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? () => void ls.loadOlder() : undefined}
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
