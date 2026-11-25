@@ -986,7 +986,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         disabled={workspaceDisabled} disabledReason={workspaceReason}
         // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
         onChange={(cwd) => onCwd(cwd)} /> : undefined}
-      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} quote={replyTo ? { text: replyTo.text, onClear: () => setReplyTo(null) } : undefined} />
+      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
   return (
     <>

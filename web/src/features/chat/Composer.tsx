@@ -44,7 +44,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   permissionControl?: ReactNode
   allowNew?: boolean
   /** Quoted message currently being replied to; rendered inside the input box and removable with Backspace. */
-  quote?: { text: string; onClear: () => void }
+  quote?: { text: string; id?: string; onClear: () => void }
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -62,6 +62,8 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
 
   const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 180)}px` }
   useEffect(fit, [text])
+  // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
+  useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const slash = useMemo<Entry[]>(() => {
     if (!text.startsWith('/')) return []
