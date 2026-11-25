@@ -215,8 +215,9 @@ const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResu
   // Bursty provider deltas are revealed progressively instead of jumping chunk-by-chunk.
   const display = useSmoothText(n.text, n.streaming)
   return (
-    <div className="chat-msg chat-msg-agent cx-msg">
-      <div className="chat-text cx-assistant-body">
+    <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
+      {chiefSession && <div className="cx-bot-who" role="note"><Bot size={12} aria-hidden /><span aria-label={t('chat.bot.badge')}>BOT</span></div>}
+      <div className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble')}>
         {display ? <Rich text={display} streaming={n.streaming} /> : <span className="faint">{t('chat.thinking')}</span>}
         {n.streaming && n.text && <span className="chat-caret" aria-hidden />}
         {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
@@ -286,6 +287,9 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   const [away, setAway] = useState(false)
   const [fresh, setFresh] = useState(0)
   const [collapsedTurns,setCollapsedTurns]=useState<Set<number>>(()=>new Set())
+  // Work process auto-folds as soon as its turn finishes. Auto-collapsed turns stay user-expandable (the guard set prevents
+  // re-folding a turn the reader deliberately opened).
+  const autoCollapsedTurns=useRef<Set<number>>(new Set())
   const prevCount = useRef(nodes.length)
   // Scroll anchor for prepending older chunks: keep the currently read message at the same screen position.
   const anchor = useRef<{ h: number; top: number } | null>(null)
@@ -307,6 +311,14 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   // Only a finished turn's final answer owns the footer; an interim sentence followed by tools is commentary.
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
   const processTurns=useMemo(()=>new Set(nodes.filter(isProcessNode).flatMap(n=>'turn' in n?[n.turn]:[])),[nodes])
+  useEffect(() => {
+    // Bot conversations only: ordinary agents keep their process open, while Bot answers stay compact after work ends.
+    if (!chiefSession) return
+    const ended = [...processTurns].filter((turn) => turns[turn]?.endedAt !== undefined && !autoCollapsedTurns.current.has(turn))
+    if (ended.length === 0) return
+    for (const turn of ended) autoCollapsedTurns.current.add(turn)
+    setCollapsedTurns((prev) => { const next = new Set(prev); for (const turn of ended) next.add(turn); return next })
+  }, [chiefSession, processTurns, turns])
   // Turn headers are derived, not recorded during render: build a map (block key → turn) once per fold instead of mutating a
   // Set while mapping (that made the render order-dependent and could not be memoised).
   const headers = useMemo(() => {
