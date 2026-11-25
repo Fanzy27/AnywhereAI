@@ -759,3 +759,18 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   padding: 0 14px 4px !important;
   min-height: 38px !important;
 }
+
+/* Session list: indent child rows under their group label, and keep the scrollbar tiny + hover-only. */
+.page.chat .chat-session-item .chat-session-row { padding-left: 18px; }
+.chat-sessions-all { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+.chat-sessions-all::-webkit-scrollbar { width: 4px; height: 4px; }
+.chat-sessions-all::-webkit-scrollbar-track { background: transparent; }
+.chat-sessions-all::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+.chat-sessions-all.is-scrollbar-visible { scrollbar-color: var(--text-3, #bdbdbd) transparent; }
+.chat-sessions-all.is-scrollbar-visible::-webkit-scrollbar-thumb { background: var(--text-3, #bdbdbd); }
+
+/* Agent list: exactly four 44px rows tall, then it scrolls independently. */
+.page.chat .chat-agent-list { max-height: 182px; scrollbar-width: thin; scrollbar-color: var(--text-3, #bdbdbd) transparent; }
+.page.chat .chat-agent-list::-webkit-scrollbar { width: 4px; }
+.page.chat .chat-agent-list::-webkit-scrollbar-track { background: transparent; }
+.page.chat .chat-agent-list::-webkit-scrollbar-thumb { background: var(--text-3, #bdbdbd); border-radius: 999px; }

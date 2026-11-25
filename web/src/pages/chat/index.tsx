@@ -477,6 +477,12 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   const [editingId, setEditingId] = useState<string | null>(null)
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
+  // The session-list scrollbar is deliberately quiet: shown on hover, then faded out 5s after the pointer leaves.
+  const [scrollbarVisible, setScrollbarVisible] = useState(false)
+  const scrollbarTimer = useRef<number | undefined>(undefined)
+  const showScrollbar = () => { window.clearTimeout(scrollbarTimer.current); setScrollbarVisible(true) }
+  const hideScrollbar = () => { window.clearTimeout(scrollbarTimer.current); scrollbarTimer.current = window.setTimeout(() => setScrollbarVisible(false), 5000) }
+  useEffect(() => () => window.clearTimeout(scrollbarTimer.current), [])
   // View options (persisted): grouping (all / by agent / by workspace) and which state of sessions to list.
   const [groupMode, setGroupMode] = useState<'all' | 'agent' | 'workspace'>(() => viewPref().group)
   const [filterMode, setFilterMode] = useState<'all' | 'active' | 'archived'>(() => viewPref().filter)
@@ -634,7 +640,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
             )}
           </div>
         </div>
-        <ul className="chat-sessions-all">
+        <ul className={cx('chat-sessions-all', scrollbarVisible && 'is-scrollbar-visible')} onMouseEnter={showScrollbar} onMouseLeave={hideScrollbar}>
           {groups.map((group) => (
             <Fragment key={group.key}>
               {group.label !== '' && <li className="chat-group-title" role="presentation">
