@@ -216,7 +216,6 @@ const AssistantMsg = memo(function AssistantMsg({ n, prev, chiefSession, canResu
   const display = useSmoothText(n.text, n.streaming)
   return (
     <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
-      {chiefSession && <div className="cx-bot-who" role="note"><Bot size={12} aria-hidden /><span aria-label={t('chat.bot.badge')}>BOT</span></div>}
       <div className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble')}>
         {display ? <Rich text={display} streaming={n.streaming} /> : <span className="faint">{t('chat.thinking')}</span>}
         {n.streaming && n.text && <span className="chat-caret" aria-hidden />}
@@ -351,6 +350,25 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     return <TurnHeader turn={turn} meta={turns[turn]!} foldable={processTurns.has(turn)} open={!collapsedTurns.has(turn)} onToggle={()=>setCollapsedTurns(current=>{const next=new Set(current);next.has(turn)?next.delete(turn):next.add(turn);return next})} />
   }
   const pendingTurnHasBlock = pendingTurn !== undefined && blocks.some((b) => headers.get(b) === pendingTurn)
+  const turnOf = (b: Block): number | undefined => {
+    // User/chief messages are conversation boundaries, never part of a Bot turn bubble.
+    if (b.k === 'node' && b.n.k === 'user') return undefined
+    const list = b.k === 'proc' ? b.nodes : [b.n]
+    const n = list.find((x) => 'turn' in x && typeof x.turn === 'number')
+    return n !== undefined && 'turn' in n ? n.turn : undefined
+  }
+  // Bot conversations: one rounded bubble per turn, so the collapsible header/work process lives inside the bubble too.
+  const renderGroups = useMemo(() => {
+    if (!chiefSession) return blocks.map((b) => [b])
+    const out: Block[][] = []
+    for (const b of blocks) {
+      const turn = turnOf(b), last = out[out.length - 1]
+      if (turn !== undefined && last !== undefined && turnOf(last[0]!) === turn) last.push(b)
+      else out.push([b])
+    }
+    return out
+  }, [blocks, chiefSession])
+  const blockIndex = useMemo(() => new Map(blocks.map((b, i) => [b, i])), [blocks])
   const toBottom = (smooth = false) => { const el = scroller.current; if (!el) return; el.scrollTo({ top: el.scrollHeight, behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto' }); stick.current = true; setAway(false); setFresh(0) }
   const onScroll = () => {
     const el = scroller.current; if (!el) return
@@ -405,6 +423,39 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   }, [nodes]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at]) // eslint-disable-line react-hooks/exhaustive-deps
 
+    const renderBlockBody = (b: Block, i: number): ReactNode => {
+      if (b.k === 'proc') return <div className="cx-process-seat">{headerFor(b)}{!collapsedTurns.has('turn' in b.nodes[0]! ? b.nodes[0].turn : -1)&&<ProcessGroup nodes={b.nodes} live={running && i === blocks.length - 1} onOpenFile={onOpenFile} />}</div>
+      const n = b.n
+      switch (n.k) {
+        case 'doc': return <DocumentReceipt key={n.id} n={n} go={go} />
+        case 'hub': return <HubRow key={n.id} n={n} sessions={sessions} go={go} />
+        case 'user': return n.from === 'chief'
+          ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
+          : <div key={n.id} className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</UserMessageBubble></div>
+        case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!collapsedTurns.has(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} go={go} />}</div>
+        case 'approval': {
+          // Answered / expired approvals keep their record row.
+          if (n.state !== 'pending') return <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>
+          // Pending requests live in the composer takeover now: the timeline keeps one quiet pointer, never a card.
+          return <div key={n.id} className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
+        }
+        case 'question': {
+          // Answered / expired questions keep the "question + chosen answer" record; a pending one points at the takeover.
+          if (n.answers) return <div key={n.id} className="cx-question-record"><DisclosureRow expandOnRowClick icon={<StateDot state="done" />} title={t('cx.question.completed')} open expandable={false} onToggle={() => {}}>{n.questions.map((q) => <div className="cx-question-reply" key={q.id}><span>{q.text}</span><span className="faint">{answerLabel(q, n.answers![q.id] ?? '')}</span></div>)}</DisclosureRow></div>
+          if (n.expired) return <div key={n.id} className="cx-step"><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
+          return <div key={n.id} className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
+        }
+        case 'compaction': return <div key={n.id} className="cx-divider"><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
+        case 'retry': return <div key={n.id} className="cx-notice" role="status"><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` · ${n.reason}` : ''}</div>
+        case 'info': return <div key={n.id} className="chat-line faint cx-runtime-info">{n.goal ? t('cx.goal', { goal: goalText(n.goal) }) : [n.model, n.effort, n.serviceTier].filter(Boolean).join(' · ')}</div>
+        case 'input': return <div key={n.id} className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
+        case 'session': return <div key={n.id} className="cx-divider"><span>{t(`cx.session.${n.state}`)}</span></div>
+        case 'notice': return <div key={n.id} className={cx('cx-notice', n.tone === 'error' && 'is-error')}><AlertCircle size={14} aria-hidden />{n.tone === 'stopped' ? t('cx.notice.stopped') : n.tone === 'overflow' ? t('cx.notice.overflow') : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))}</div>
+        case 'unknown': return <UnknownRow key={n.id} name={n.name} />
+        default: { const raw = n as unknown as { id?: string; name?: string }; return <UnknownRow key={raw.id ?? 'unknown'} name={raw.name ?? 'event'} /> }
+      }
+    }
+
   return (
     <div className="cx-scroll-wrap">
       <div className="chat-scroll" ref={scroller} onScroll={onScroll} role="log" aria-live="off" aria-busy={running} aria-label={t('chat.log')} tabIndex={-1}>
@@ -417,40 +468,12 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
             {loadingHistory && <div className="cx-history" role="status">
               <span className="cx-history-loading"><Loader2 size={14} className="cx-spin" aria-hidden />{t('cx.history.loading')}</span>
             </div>}
-            {blocks.map((b, i) => {
-              const body = (() => {
-              if (b.k === 'proc') return <div className="cx-process-seat">{headerFor(b)}{!collapsedTurns.has('turn' in b.nodes[0]! ? b.nodes[0].turn : -1)&&<ProcessGroup nodes={b.nodes} live={running && i === blocks.length - 1} onOpenFile={onOpenFile} />}</div>
-              const n = b.n
-              switch (n.k) {
-                case 'doc': return <DocumentReceipt key={n.id} n={n} go={go} />
-                case 'hub': return <HubRow key={n.id} n={n} sessions={sessions} go={go} />
-                case 'user': return n.from === 'chief'
-                  ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
-                  : <div key={n.id} className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</UserMessageBubble></div>
-                case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!collapsedTurns.has(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} go={go} />}</div>
-                case 'approval': {
-                  // Answered / expired approvals keep their record row.
-                  if (n.state !== 'pending') return <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>
-                  // Pending requests live in the composer takeover now: the timeline keeps one quiet pointer, never a card.
-                  return <div key={n.id} className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
-                }
-                case 'question': {
-                  // Answered / expired questions keep the "question + chosen answer" record; a pending one points at the takeover.
-                  if (n.answers) return <div key={n.id} className="cx-question-record"><DisclosureRow expandOnRowClick icon={<StateDot state="done" />} title={t('cx.question.completed')} open expandable={false} onToggle={() => {}}>{n.questions.map((q) => <div className="cx-question-reply" key={q.id}><span>{q.text}</span><span className="faint">{answerLabel(q, n.answers![q.id] ?? '')}</span></div>)}</DisclosureRow></div>
-                  if (n.expired) return <div key={n.id} className="cx-step"><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
-                  return <div key={n.id} className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
-                }
-                case 'compaction': return <div key={n.id} className="cx-divider"><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
-                case 'retry': return <div key={n.id} className="cx-notice" role="status"><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` · ${n.reason}` : ''}</div>
-                case 'info': return <div key={n.id} className="chat-line faint cx-runtime-info">{n.goal ? t('cx.goal', { goal: goalText(n.goal) }) : [n.model, n.effort, n.serviceTier].filter(Boolean).join(' · ')}</div>
-                case 'input': return <div key={n.id} className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
-                case 'session': return <div key={n.id} className="cx-divider"><span>{t(`cx.session.${n.state}`)}</span></div>
-                case 'notice': return <div key={n.id} className={cx('cx-notice', n.tone === 'error' && 'is-error')}><AlertCircle size={14} aria-hidden />{n.tone === 'stopped' ? t('cx.notice.stopped') : n.tone === 'overflow' ? t('cx.notice.overflow') : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))}</div>
-                case 'unknown': return <UnknownRow key={n.id} name={n.name} />
-                default: { const raw = n as unknown as { id?: string; name?: string }; return <UnknownRow key={raw.id ?? 'unknown'} name={raw.name ?? 'event'} /> }
-              }
-              })()
-              return <Fragment key={b.key}>{body}</Fragment>
+            {renderGroups.map((group, gi) => {
+              const turn = turnOf(group[0]!)
+              const content = <>{group.map((b) => <Fragment key={b.key}>{renderBlockBody(b, blockIndex.get(b) ?? 0)}</Fragment>)}</>
+              return turn !== undefined && chiefSession
+                ? <div key={`bot:${String(turn)}:${gi}`} className="cx-bot-turn">{content}</div>
+                : <Fragment key={group[0]!.key}>{content}</Fragment>
             })}
             {pendingSend?.showBubble && <OptimisticSend text={pendingSend.text} at={pendingSend.at} showBubble showHeader={false} />}
             {pendingSend?.showHeader && !pendingTurnHasBlock && <PendingWorkHeader at={pendingSend.at} turn={pendingTurn} />}

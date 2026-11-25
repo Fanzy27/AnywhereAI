@@ -666,18 +666,25 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   .cx-composer .cx-toggle { min-height: 32px !important; }
 }
 
-/* Bot messages are visually distinct from ordinary agents: a labelled, tinted bubble. The work process above/below
- * remains a normal collapsible turn (auto-folded when the turn ends). */
-.page.chat .chat-msg-bot { align-items: flex-start; }
-.page.chat .cx-bot-who { display: inline-flex; align-items: center; gap: 5px; margin: 0 0 5px 2px; color: var(--accent, var(--dsw-alias-brand-primary)); font-size: 11px; font-weight: 600; letter-spacing: .06em; }
-.page.chat .chat-msg-bot .cx-bot-bubble {
-  max-width: min(86%, var(--dsh-chat-content-width));
+/* Bot messages use one light-grey rounded bubble per turn, matching the owner bubble shape. The collapsible turn
+ * header/work process lives inside the same bubble, so a finished Bot turn reads as one compact message. */
+.page.chat .cx-bot-turn {
+  display: flex; flex-direction: column; align-items: stretch;
+  width: fit-content; max-width: min(86%, var(--dsh-chat-content-width));
   padding: 10px 14px;
-  border: 1px solid color-mix(in srgb, var(--accent, var(--dsw-alias-brand-primary)) 26%, var(--dsw-alias-border-l2));
-  border-radius: 4px 16px 16px 16px;
-  background: color-mix(in srgb, var(--accent, var(--dsw-alias-brand-primary)) 7%, var(--dsw-alias-bg-base));
+  border: 0;
+  border-radius: 20px;
+  background: var(--surface-2);
 }
-.page.chat .chat-msg-bot .cx-actions { margin-left: 4px; }
+.page.chat .cx-bot-turn > .cx-process-seat,
+.page.chat .cx-bot-turn > .cx-response-seat { margin-top: 0; }
+.page.chat .cx-bot-turn > .cx-process-seat + .cx-response-seat { margin-top: 8px; }
+.page.chat .cx-bot-turn .cx-bot-bubble {
+  max-width: none; padding: 0; border: 0; border-radius: 0; background: none;
+}
+.page.chat .cx-bot-turn .chat-msg-bot .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
+.page.chat .cx-bot-turn .cx-actions { margin-left: 0; }
 @media (max-width: 719px) {
-  .page.chat .chat-msg-bot .cx-bot-bubble { max-width: 92%; padding: 10px 14px; background: color-mix(in srgb, var(--accent, var(--dsw-alias-brand-primary)) 9%, var(--surface-2)); }
+  .page.chat .cx-bot-turn { max-width: 92%; padding: 10px 14px; background: var(--surface-2); }
+  .page.chat .cx-bot-turn .chat-msg-bot .chat-text { padding: 0; background: none; }
 }
