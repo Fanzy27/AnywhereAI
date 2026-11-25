@@ -76,19 +76,19 @@ export class ProactiveScheduler {
     const morning = briefs.morning
     if (morning?.enabled !== false && due(morning?.time ?? '08:30')) {
       await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 6 * 3_600_000,
-        text: `早间简报：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后直接给用户一份简短的今日安排/提醒。**不要修改任何文档，尤其不要写 journal/日记**；这是只读简报，最后只回复“已完成早间简报：${today}”。` })
+        text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后给用户写一份今天（${today}）的简报。先用一句话说今天最重要的事，再列出今天到期或需要处理的待办和日程，最多 5 条，按紧急程度排序；有逾期的单独提醒。今天没有需要提醒的事，就用一句话告诉用户。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接在手机上读到，所以不要再加“已完成早间简报”这类状态句，也不要写文件路径。` })
     }
     const evening = briefs.evening
     if (evening?.enabled !== false && due(evening?.time ?? '21:30')) {
       await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 6 * 3_600_000,
-        text: `晚间收尾：请用原生 read 读取 journal/AGENTS.md 和今天的日记，总结今天完成/未完成/需要跟进的内容并合并更新到当天日记；最后只回复“已完成晚间收尾：${today}”。` })
+        text: `晚间收尾（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记。完成后用两三句话告诉用户今天的主线和明天要跟进的事；不要只回复“已完成”，也不要写文件路径。` })
     }
     const weekly = briefs.weekly
     const weekday = weekly?.weekday ?? 0
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay()
     if (weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
       await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 8 * 3_600_000,
-        text: `周复盘：请用原生 read 读取 journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（写周日记/周复盘文档，保留用户原文）；最后只回复“已完成周复盘：${today}”。` })
+        text: `周复盘（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（写周日记/周复盘文档，保留用户原文）。完成后用三到五句话告诉用户本周的主线、完成的事和下周要跟进的事，并说明复盘写在哪篇文档里（用文档标题，不用路径）。` })
     }
   }
 

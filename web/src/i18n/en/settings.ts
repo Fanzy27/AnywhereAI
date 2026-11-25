@@ -512,7 +512,7 @@ export default {
   "settings.daily.enableHint": "Generate every day; an existing journal is updated without replacing the user’s own content.",
   "settings.daily.time": "Generation time",
   "settings.daily.timezone": "Time zone: {tz}",
-  "settings.daily.resultHint": "When it finishes you receive “Daily report generated: {date}”.",
+  "settings.daily.resultHint": "When it finishes, Anywhere tells you in two or three sentences what today was about and what needs follow-up; the report goes into today's journal entry.",
   "settings.daily.saved": "Daily digest settings saved",
   "settings.daily.failed": "Could not save daily digest settings",
   "settings.daily.loadFailed": "Could not read daily digest settings. Check the server connection and retry.",

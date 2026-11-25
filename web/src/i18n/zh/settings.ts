@@ -512,7 +512,7 @@ export default {
   "settings.daily.enableHint": "每天到点自动生成；已有日记会在保留原内容的基础上更新。",
   "settings.daily.time": "生成时间",
   "settings.daily.timezone": "时区：{tz}",
-  "settings.daily.resultHint": "完成后会收到「已生成今日日报：{date}」的消息。",
+  "settings.daily.resultHint": "完成后 Anywhere 会用两三句话告诉你今天的主线和要跟进的事，日报写在当天的日记里。",
   "settings.daily.saved": "日报设置已保存",
   "settings.daily.failed": "日报设置保存失败",
   "settings.daily.loadFailed": "无法读取日报设置，请检查服务器连接后重试。",

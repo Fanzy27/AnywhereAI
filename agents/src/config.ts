@@ -29,6 +29,10 @@ export interface BridgeConfig {
   sseBackoffMaxMs: number
   /** Feature switches (all default on). */
   injectBoard: boolean
+  /** Inject the user's local time at the first step of every Chief turn (default on). */
+  injectTime: boolean
+  /** Operator fallback for the user's time zone (`AA_USER_TIMEZONE`); the Core proactivity setting wins. */
+  userTimezone: string | undefined
   wakeOnEvents: boolean
   mountMcp: boolean
   /** Core session ids belonging to this Chief. Its own completion must never wake it. */
@@ -94,6 +98,8 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     sseBackoffInitialMs: positive('sseBackoffInitialMs', input.sseBackoffInitialMs, DEFAULTS.sseBackoffInitialMs),
     sseBackoffMaxMs: positive('sseBackoffMaxMs', input.sseBackoffMaxMs, DEFAULTS.sseBackoffMaxMs),
     injectBoard: input.injectBoard ?? true,
+    injectTime: input.injectTime ?? true,
+    userTimezone: input.userTimezone ?? (env.AA_USER_TIMEZONE?.trim() || undefined),
     wakeOnEvents: input.wakeOnEvents ?? true,
     mountMcp: input.mountMcp ?? true,
     ownSessionIds: input.ownSessionIds ?? [],

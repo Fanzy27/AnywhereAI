@@ -145,3 +145,22 @@ test('DSH session-title service names the conversation: session/title becomes a 
   p2.event({ type: 'session/title', data: {} })
   assert.deepEqual(quiet, [], 'a title event without a title stays quiet')
 })
+
+test('reasoning summaries persisted with other separators, or trailing whitespace, are not stream errors', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+  p.event({ type: 'turn/start', data: { turn: 1 } })
+  p.stream({ type: 'start', attemptId: 'a' })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'reasoning-delta', text: '**Plan**\n\nfirst part' } })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'reasoning-delta', text: '**Next**second' } })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'text-delta', text: '已记下。\n\n' } })
+  p.event({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: '**Plan**\n\nfirst part\n\n**Next**second' }, { type: 'text', text: '已记下。' }] } } })
+  assert.ok(!events.some(e => e.kind === 'notice'), 'no user-facing error for reasoning or trailing whitespace')
+  assert.equal(events.filter(e => e.kind === 'text_delta').map(e => e.text).join(''), '已记下。\n\n')
+  // A real answer-text divergence is still reported, with which part diverged.
+  p.stream({ type: 'start', attemptId: 'b' })
+  p.stream({ type: 'chunk', attemptId: 'b', chunk: { type: 'text-delta', text: 'draft' } })
+  p.event({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final' }] } } })
+  const n = events.find(e => e.code === 'E_DSH_STREAM_MISMATCH') as { details?: { part?: string } } | undefined
+  assert.equal(n?.details?.part, 'text_delta')
+})

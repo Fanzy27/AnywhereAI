@@ -25,6 +25,7 @@ const QUIET_EVENT_TYPES = new Set([
   'goal/change', 'plan/mode', 'schedule/change', 'session-log-deepseek/delivery-accepted', 'workspace/changes',
   'usage', 'model/settings', 'turn/step', 'stream/start', 'stream/end',
 ])
+const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
 export class DshProjector {
   constructor(emit) {
     this.emit = emit; this.attempt = undefined; this.text = ''; this.reasoning = ''
@@ -36,7 +37,7 @@ export class DshProjector {
     this.unknown = new Set()
   }
   expectInput(inputId,text,origin) { this.expectedInput = {inputId,text,...(origin?{origin}:{})} }
-  notice(code) { this.emit({ kind: 'notice', tone: 'error', code }) }
+  notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
     if (frame?.type === 'start') {
       if (frame.attemptId === this.attempt) return
@@ -62,7 +63,14 @@ export class DshProjector {
     if (c?.type === 'reasoning-delta' && typeof c.text === 'string') { this.reasoning += c.text; this.emit({ kind: 'reasoning', messageId: this.messageId, content: { kind: 'text', text: c.text } }) }
   }
   reconcile(full, previous, kind, messageId) {
-    if (!full.startsWith(previous)) { this.notice('E_DSH_STREAM_MISMATCH'); return }
+    if (!full.startsWith(previous)) {
+      // Reasoning is folded process text, and providers (OpenAI Responses reasoning summaries) persist it with different
+      // separators than they stream: never a user-facing error. Answer text only fails when something is really missing;
+      // a stream that carries extra trailing whitespace over the persisted message loses nothing.
+      if (kind === 'reasoning') return
+      if (previous.startsWith(full) && previous.slice(full.length).trim() === '') return
+      this.notice('E_DSH_STREAM_MISMATCH', { part: kind, streamed: previous.length, persisted: full.length, common: commonPrefix(full, previous) }); return
+    }
     const suffix = full.slice(previous.length)
     if (!suffix) return
     this.emit(kind === 'text_delta' ? { kind, messageId, text: suffix } : { kind, messageId, content: { kind: 'text', text: suffix } })

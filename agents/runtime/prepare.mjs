@@ -23,7 +23,7 @@ if (existsSync(join(prepared, 'package-lock.json'))) cpSync(join(prepared, 'pack
 const {build}=await import(fileURLToPath(new URL('../../web/node_modules/esbuild/lib/main.js',import.meta.url)))
 await build({entryPoints:[join(platform,'agents/runtime/device.mjs')],outfile:join(output,'runtime/device.mjs'),bundle:true,platform:'node',format:'esm',target:'node24',packages:'external',plugins:[{name:'node-entry',setup(b){
   b.onResolve({filter:new RegExp('^@anywhereai/node$')},()=>({path:'device-node',namespace:'aa'}))
-  b.onLoad({filter:/.*/,namespace:'aa'},()=>({contents:[['DeviceNode','node.ts'],['DraftEmitter','adapters/emitter.ts'],['fileTokenStore','link/token-store.ts']].map(([name,file])=>'export { '+name+' } from '+JSON.stringify(join(platform,'node/src',file))+';').join(';'),loader:'js',resolveDir:platform}))
+  b.onLoad({filter:/.*/,namespace:'aa'},()=>({contents:[['DeviceNode','node.ts'],['DraftEmitter','adapters/emitter.ts'],['fileTokenStore','link/token-store.ts'],['buildDeviceTools','tools.ts']].map(([name,file])=>'export { '+name+' } from '+JSON.stringify(join(platform,'node/src',file))+';').join(';'),loader:'js',resolveDir:platform}))
   b.onResolve({filter:new RegExp('^@anywhereai/protocol$')},()=>({path:join(platform,'packages/protocol/src/index.ts')}))
 }}]})
 cpSync(realpathSync(join(platform,'node_modules/zod')),join(output,'node_modules/zod'),{recursive:true})

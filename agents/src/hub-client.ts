@@ -16,6 +16,8 @@ export interface HubClient {
   ackWake(id: number, ok: boolean, error?: string, signal?: AbortSignal): Promise<void>
   /** Poll the Core-owned daily journal schedule; returns a hidden prompt only for the run that is due. */
   dailyRun(signal?: AbortSignal): Promise<{ prompt?: string; date?: string }>
+  /** The user's time zone from the Core proactivity settings; undefined when unreachable. */
+  userTimezone(signal?: AbortSignal): Promise<string | undefined>
   /** Open the events stream (caller owns the response body). */
   openEvents(signal: AbortSignal, lastEventId?: string): Promise<Response>
 }
@@ -58,6 +60,16 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
           signal: signal === undefined ? AbortSignal.timeout(15_000) : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         })
       } catch { /* Core will redeliver after lease/attempts */ }
+    },
+    async userTimezone(signal) {
+      // Same bound as the board: a slow Core must never hold up the turn.
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      try {
+        const response = await fetchImpl(base + '/api/v1/proactivity', { headers: authHeaders(config.token), signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
+        if (!response.ok) return undefined
+        const out = await response.json() as { settings?: { timezone?: unknown } | null }
+        return typeof out.settings?.timezone === 'string' ? out.settings.timezone : undefined
+      } catch { return undefined }
     },
     async dailyRun(signal) {
       const timeout = AbortSignal.timeout(15_000)

@@ -10,7 +10,7 @@ Group=anywhereai-chief
 WorkingDirectory=/opt/anywhereai/chief/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 EnvironmentFile=/etc/anywhereai/chief.env
-ExecStart=/opt/anywhereai/runtime/node-v24.22.3-linux-x64/bin/node runtime/device.mjs
+ExecStart=/opt/anywhereai/runtime/current-bin/node runtime/device.mjs
 Restart=on-failure
 RestartSec=5
 KillMode=control-group

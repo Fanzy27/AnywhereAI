@@ -42,10 +42,29 @@ export function mapProviderModel(entry) {
   }
 }
 
+/**
+ * Effort levels the operator declares for the configured model (`AA_MODEL_EFFORTS=low,medium,high`, default
+ * `AA_MODEL_EFFORT=medium`). Only for providers whose `/models` does not advertise them (e.g. OpenAI); a provider's own
+ * levels always win.
+ */
+export function configuredEfforts(env = process.env) {
+  const levels = String(env.AA_MODEL_EFFORTS || '').split(',').map((s) => s.trim()).filter(Boolean)
+  if (levels.length === 0) return undefined
+  const wanted = String(env.AA_MODEL_EFFORT || '').trim()
+  return { efforts: levels.map((id) => ({ id, name: titleCase(id) })), defaultEffort: levels.includes(wanted) ? wanted : levels[0] }
+}
+
+function withConfiguredEfforts(models, env) {
+  const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
+  const extra = configuredEfforts(env)
+  if (!id || !extra) return models
+  return models.map((m) => (m.id === id && !(Array.isArray(m.efforts) && m.efforts.length) ? { ...m, ...extra } : m))
+}
+
 /** The configured model, as a one-entry catalogue: the honest fallback when the provider cannot be asked. */
 export function fallbackCatalogue(env = process.env) {
   const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL || 'deepseek-flash'
-  return { models: [{ id, name: id }], model: id, source: 'static' }
+  return { models: withConfiguredEfforts([{ id, name: id }], env), model: id, source: 'static' }
 }
 
 /**
@@ -73,7 +92,7 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
       const body = await res.json()
       const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : undefined
       if (!rows) continue
-      const models = rows.map(mapProviderModel).filter(Boolean)
+      const models = withConfiguredEfforts(rows.map(mapProviderModel).filter(Boolean), env)
       if (models.length === 0) continue
       const value = {
         models,

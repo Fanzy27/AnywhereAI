@@ -63,3 +63,22 @@ test('model list candidates strip known protocol sub-paths and are de-duplicated
   assert.equal(mapProviderModel(null), undefined)
   assert.deepEqual(fallbackCatalogue({ AA_CHIEF_MODEL: 'deepseek-flash' }).models.map((m: { id: string }) => m.id), ['deepseek-flash'])
 })
+
+test('operator-declared effort levels fill in only for the configured model when the provider advertises none', async () => {
+  __clearProviderModelCache()
+  const env = { ...ENV, AA_MODEL_BASE_URL: 'https://api.example.invalid/v1', AA_MODEL_ID: 'gpt-x', AA_MODEL_EFFORTS: 'low,medium,high', AA_MODEL_EFFORT: 'medium' }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ data: [{ id: 'gpt-x' }, { id: 'other' }, { id: 'adv', effort: { supported_levels: ['high'], default_level: 'high' } }] }) })
+  const found = await discoverProviderModels(env, fetchImpl)
+  const byId = Object.fromEntries(found.models.map((m: { id: string }) => [m.id, m]))
+  assert.deepEqual(byId['gpt-x'].efforts.map((e: { id: string }) => e.id), ['low', 'medium', 'high'])
+  assert.equal(byId['gpt-x'].defaultEffort, 'medium')
+  assert.equal(byId.other.efforts, undefined)
+  const cfg = providerConfig(env, found.models).plugin.config.providers['anywhere-user']
+  assert.equal(cfg.reasoning, 'medium')
+  assert.deepEqual(Object.keys(cfg.models.find((m: { id: string }) => m.id === 'gpt-x').reasoningEfforts), ['low', 'medium', 'high'])
+  // A provider's own levels are never overridden.
+  assert.equal(byId.adv.defaultEffort, 'high')
+  // Unknown default falls back to the first declared level; nothing declared means nothing invented.
+  assert.equal(fallbackCatalogue({ AA_MODEL_ID: 'm', AA_MODEL_EFFORTS: 'low,high', AA_MODEL_EFFORT: 'max' }).models[0].defaultEffort, 'low')
+  assert.equal(fallbackCatalogue({ AA_MODEL_ID: 'm' }).models[0].efforts, undefined)
+})

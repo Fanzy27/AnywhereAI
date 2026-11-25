@@ -10,6 +10,7 @@ import { EVENT_SOURCE_KIND, isChiefDelivery, parseHubEvent, WakeQueue, type HubE
 import { createHubClient, mcpServerConfig, type FetchLike, type HubClient } from './hub-client.ts'
 import type { ChiefLocator } from './locator.ts'
 import { subscribe, type SubscribeOptions } from './sse.ts'
+import { TIME_SOURCE_KIND, TimeZoneSource, timeContextLine } from './time.ts'
 
 /** The slice of a dsh Agent the bridge uses. */
 export interface AgentLike {
@@ -57,6 +58,7 @@ export class AnywhereBridge {
   private readonly hub: HubClient
   private readonly log: Logger
   private readonly board: BoardInjector
+  private readonly timeZone: TimeZoneSource
   private readonly wake: WakeQueue
   private readonly sleep: SubscribeOptions['sleep']
   private readonly mounted = new WeakMap<object, Promise<void>>()
@@ -79,6 +81,7 @@ export class AnywhereBridge {
     this.log = options.log ?? quiet
     this.sleep = options.sleep
     this.board = new BoardInjector(this.hub, options.config.boardMaxChars)
+    this.timeZone = new TimeZoneSource((signal) => this.hub.userTimezone(signal), options.config.userTimezone)
     this.wake = new WakeQueue(options.config.wakeBatchMs, (text, events) => this.deliverWake(text, events))
   }
 
@@ -109,12 +112,16 @@ export class AnywhereBridge {
     if (!this.locator.isChief(agent.id)) return []
     // The first Chief session of a fresh team is recorded after its agent exists: mount lazily here.
     if (this.config.mountMcp) await this.ensureMcp(agent)
-    if (!this.config.injectBoard || input.step !== 1) return []
+    if (input.step !== 1) return []
+    // The user's local time comes first on every turn, so relative dates ("today", "Friday") never need a question.
+    const out: unknown[] = []
+    if (this.config.injectTime) out.push(this.host.makeMessage(timeContextLine(new Date(), await this.timeZone.zone(input.signal)), TIME_SOURCE_KIND))
+    if (!this.config.injectBoard) return out
     const decision = await this.board.next(agent.id, input.signal)
-    if (decision.kind === 'skip') { this.stats.boardSkipped += 1; return [] }
+    if (decision.kind === 'skip') { this.stats.boardSkipped += 1; return out }
     this.stats.boardInjected += 1
     if (decision.reason === 'unreachable') this.stats.unreachableNotices += 1
-    return [this.host.makeMessage(decision.text, BOARD_SOURCE_KIND)]
+    return [...out, this.host.makeMessage(decision.text, BOARD_SOURCE_KIND)]
   }
 
   private ensureMcp(agent: AgentLike): Promise<void> {
