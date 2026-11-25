@@ -128,7 +128,6 @@
 .cx-composer .chat-submit svg{width:21px!important;height:21px!important;stroke-width:1.8;}
 .aa-runtime-model{font-size:14px;color:var(--text);white-space:nowrap;margin-right:8px;}
 .aa-permission-label{font-size:14px;color:var(--text-3);}
-.cx-composer .chat-suggest{margin-bottom:10px;}
 @media(max-width:600px){.cx-composer .chat-box{border-radius:22px!important}.cx-composer .chat-input{min-height:70px!important;padding:16px!important;font-size:15px!important}.aa-runtime-model{max-width:140px;overflow:hidden;text-overflow:ellipsis;font-size:12px}.cx-composer .chat-box-row{gap:4px!important;}}
 
 /* DSH ui-chat/ChatView, AssistantMarkdown, ReasoningRow, TurnTailNodeView

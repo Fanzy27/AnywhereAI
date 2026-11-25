@@ -71,7 +71,6 @@ export default {
   "chat.stopAgent.hint": "Stop what this agent is doing — you can resume it later",
   "chat.stopGen": "Stop generating",
   "chat.stoppedMark": "Stopped",
-  "chat.suggest": "Suggestions",
   "chat.thinking": "Thinking…",
   "chat.voice": "Voice input",
   "chat.write.undone": "This write was undone",

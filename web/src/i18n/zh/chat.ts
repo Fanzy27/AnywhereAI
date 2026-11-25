@@ -71,7 +71,6 @@ export default {
   "chat.stopAgent.hint": "停止这个 Agent 当前的工作，之后可以继续",
   "chat.stopGen": "停止生成",
   "chat.stoppedMark": "已停止生成",
-  "chat.suggest": "建议",
   "chat.thinking": "正在思考…",
   "chat.voice": "语音输入",
   "chat.write.undone": "已撤销这次写入",

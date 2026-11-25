@@ -124,8 +124,6 @@
 .ph-send.is-stop > span { background: var(--text); }
 .app-phone .ph-composer .cx-reply-quote { margin: 8px 8px 0 !important; border-radius: 14px; }
 .app-phone .ph-composer .cx-att-row { padding: 8px 10px 0; }
-.app-phone .ph-composer .chat-suggest { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 2px 8px; }
-.app-phone .ph-composer .chat-suggest button { flex: none; min-height: 36px; padding: 0 14px; border-radius: 999px; background: var(--ph-cell); border: .5px solid var(--ph-hair); font-size: 14px; }
 
 /* settings sheet rows (Overlay portals to body: scoped by the .ph-opts container) */
 .ph-opts { display: flex; flex-direction: column; background: var(--ph-cell); border-radius: 14px; overflow: hidden; margin-bottom: 8px; }

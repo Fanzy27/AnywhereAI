@@ -42,7 +42,7 @@ import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../.
 import { orderPending } from '../../features/chat/decisionRules'
 import { dockUi } from '../../features/chat/answerUi'
 import { pendingCards } from '../../lib/api/answers'
-import { extraChat, reply, suggestions } from './data'
+import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -1031,7 +1031,6 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const decisionHead = pending[0]?.id
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
-  const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
@@ -1062,7 +1061,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
-      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
+      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes}
       onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact' && !liveOn) runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
       allowNew={!isBotAgent}
       permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}

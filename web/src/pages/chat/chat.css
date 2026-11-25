@@ -139,10 +139,6 @@
 .chat-composer { flex: none; padding: var(--s3) var(--s5) var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
 .chat-phone .chat-composer { padding: var(--s2) var(--s3) var(--s3); }
 .chat-composer > * { width: 100%; max-width: 720px; margin: 0 auto; }
-.chat-suggest { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); }
-.chat-suggest button { font-size: var(--fs-sm); color: var(--text-2); min-height: 28px; }
-.chat-suggest button:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
-@media (pointer: coarse) { .chat-suggest button { min-height: var(--tap); } }
 .chat-note { font-size: var(--fs-sm); color: var(--text-2); }
 .chat-note:empty { display: none; }
 .chat-box { border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); transition: border-color var(--t-micro), box-shadow var(--t-micro); }
