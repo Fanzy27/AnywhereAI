@@ -2,7 +2,7 @@ export default {
   "inbox.approve": "Approve",
   "inbox.resolve": "Resolve",
   "inbox.reviewDraft": "Review draft",
-  "inbox.editThenApprove": "Edit, then approve",
+  "inbox.editThenApprove": "Edit",
   "inbox.later": "Later",
   "inbox.reject": "Reject",
   "inbox.details": "Details",

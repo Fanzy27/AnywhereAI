@@ -100,9 +100,6 @@
 .app-phone .ph-push .cx-todos .cx-queue-btn { min-height: 34px; padding: 0 12px; border-radius: 999px; background: var(--ph-cell); border: .5px solid var(--ph-hair); font-size: 13px; color: var(--text-2); }
 /* inline proposal / approval cards in the transcript: iOS-sized buttons */
 .app-phone .ph-push .pc { border-radius: 18px; border: 0; background: var(--ph-cell); box-shadow: 0 1px 2px rgba(20, 22, 26, .04); }
-.app-phone .ph-push .pc .btn { min-height: 44px; border-radius: 12px; font-size: 15px; }
-.app-phone .ph-push .pc-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.app-phone .ph-push .pc-actions .btn-primary { flex: 1 1 40%; }
 
 /* ---------- composer ---------- */
 .app-phone .ph-push .ph-composer.chat-composer { flex: none; padding: 6px 10px calc(8px + var(--safe-bottom)) !important; background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-top: .5px solid var(--ph-hair); max-width: none !important; margin: 0 !important; }

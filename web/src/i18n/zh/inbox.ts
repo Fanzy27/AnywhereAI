@@ -2,7 +2,7 @@ export default {
   "inbox.approve": "批准",
   "inbox.resolve": "去解决",
   "inbox.reviewDraft": "查看草稿",
-  "inbox.editThenApprove": "改一下再批准",
+  "inbox.editThenApprove": "修改",
   "inbox.later": "稍后",
   "inbox.reject": "拒绝",
   "inbox.details": "详情",

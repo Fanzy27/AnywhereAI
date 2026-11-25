@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { ChevronDown, ExternalLink, FileDiff, Pencil, ShieldAlert, Undo2, Cpu, Quote } from 'lucide-react'
+import { Check, ChevronDown, ExternalLink, FileDiff, PenLine, ShieldAlert, Undo2, Cpu, Quote } from 'lucide-react'
 import type { InboxItem } from '../data/types'
 import { useStore } from '../lib/store'
 import { useLang, useT } from '../lib/i18n'
 import { relTime } from '../lib/format'
+import { useBreakpoint } from '../lib/router'
 import { AgentTile, Button, Card, Dot, Kbd, Pill, cx } from '../ui'
 
 /**
@@ -22,14 +23,17 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
   const blocking = item.urgency === 'blocking'
   const isQuestion = item.kind === 'question'
   const isConflict = item.kind === 'conflict'
+  // Phone: the Agent mark moves into the meta line and the actions stay on one row (icons only where they help).
+  const phone = useBreakpoint() === 'phone'
   const primary = isConflict ? t('inbox.resolve') : item.external ? t('inbox.reviewDraft') : t('inbox.approve')
 
   return (
     <Card as="article" className={cx('pc', focused && 'pc-focused')} aria-label={item.title}>
       <div className="row gap-3" style={{ alignItems: 'flex-start' }}>
-        {agent && <AgentTile agent={agent} size="sm" />}
+        {agent && !phone && <AgentTile agent={agent} size="sm" />}
         <div className="grow stack gap-2">
           <div className="pc-meta">
+            {agent && phone && <span className="pc-tile"><AgentTile agent={agent} size="sm" /></span>}
             <span className="agent-mark">{agent?.name ?? t('common.agent')}</span>
             <span>· {t(`inbox.kind.${item.kind}`)}</span>
             {blocking && <span className="pc-flag"><Dot state="warn" />{t('inbox.blocking')}</span>}
@@ -69,15 +73,15 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
           )}
 
           {!isQuestion && (
-            <div className="pc-actions row gap-2 wrap">
-              <Button variant={emphasis ? 'primary' : 'secondary'} size="sm" onClick={() => ((isConflict || item.external) && onOpen ? onOpen() : approve(item.id))} data-primary>
+            <div className={cx('pc-actions row gap-2', !phone && 'wrap')}>
+              <Button variant={emphasis ? 'primary' : 'secondary'} size="sm" icon={phone ? Check : undefined} onClick={() => ((isConflict || item.external) && onOpen ? onOpen() : approve(item.id))} data-primary>
                 {primary} {focused && <Kbd>A</Kbd>}
               </Button>
-              {!isConflict && <Button variant="ghost" size="sm" icon={Pencil} onClick={onOpen}>{t('inbox.editThenApprove')}</Button>}
+              {!isConflict && <Button variant="ghost" size="sm" icon={PenLine} onClick={onOpen}>{t('inbox.editThenApprove')}</Button>}
               <Button variant="ghost" size="sm" onClick={() => snooze(item.id)}>{t('inbox.later')}</Button>
-              <Button variant="ghost" size="sm" onClick={() => reject(item.id)}>{t('inbox.reject')} {focused && <Kbd>X</Kbd>}</Button>
-              <button className="pc-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
-                {open ? t('inbox.less') : t('inbox.details')} <ChevronDown size={14} style={{ transform: open ? 'rotate(180deg)' : undefined, transition: 'transform var(--t-micro)' }} aria-hidden />
+              <Button variant="ghost" size="sm" className="pc-reject" onClick={() => reject(item.id)}>{t('inbox.reject')} {focused && <Kbd>X</Kbd>}</Button>
+              <button className={cx('pc-toggle', phone && 'is-icon')} onClick={() => setOpen(!open)} aria-expanded={open} aria-label={open ? t('inbox.less') : t('inbox.details')}>
+                {!phone && (open ? t('inbox.less') : t('inbox.details'))} <ChevronDown size={phone ? 18 : 14} strokeWidth={phone ? 2 : undefined} style={{ transform: open ? 'rotate(180deg)' : undefined, transition: 'transform var(--t-micro)' }} aria-hidden />
               </button>
             </div>
           )}
