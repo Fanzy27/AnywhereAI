@@ -674,7 +674,15 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   padding: 10px 14px;
   border: 0;
   border-radius: 20px;
-  background: var(--surface-3);
+  /* Same neutral grey as DSH's “变动” card fill (light: neutral-100, dark: neutral-850). */
+  background: var(--dsw-static-neutral-100);
+}
+:root[data-theme="dark"] .page.chat .cx-bot-turn { background: var(--dsw-static-neutral-850); }
+.page.chat .cx-bot-turn {
+  /* Code blocks, tool code cards and inline code sit on the grey fill; give them a clean surface. */
+  --dsw-alias-markdown-code-block: var(--dsw-alias-bg-base);
+  --dsw-alias-markdown-code-block-banner: var(--dsw-alias-bg-layer-1);
+  --dsw-alias-markdown-inline-code: var(--dsw-alias-bg-layer-2);
 }
 .page.chat .cx-bot-turn > .cx-process-seat,
 .page.chat .cx-bot-turn > .cx-response-seat { margin-top: 0; }
@@ -685,6 +693,15 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-bot-turn .chat-msg-bot .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
 .page.chat .cx-bot-turn .cx-actions { margin-left: 0; }
 @media (max-width: 719px) {
-  .page.chat .cx-bot-turn { max-width: 92%; padding: 10px 14px; background: var(--surface-3); }
+  .page.chat .cx-bot-turn { max-width: 92%; padding: 10px 14px; background: var(--dsw-static-neutral-100); }
   .page.chat .cx-bot-turn .chat-msg-bot .chat-text { padding: 0; background: none; }
+}
+
+/* Long owner messages keep a left gutter instead of sharing the Bot bubble's left edge. */
+.page.chat .chat-msg-you { padding-left: clamp(24px, 8%, 88px); }
+.page.chat .cx-bot-turn .cx-step-body { background: var(--dsw-alias-bg-base); border-color: var(--dsw-alias-border-l2); }
+.page.chat .cx-bot-turn .cx-step-body .cx-out { background: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-border-l2); }
+@media (max-width: 719px) {
+  :root[data-theme="dark"] .page.chat .cx-bot-turn { background: var(--dsw-static-neutral-850); }
+  .page.chat .chat-msg-you { padding-left: 14px; }
 }
