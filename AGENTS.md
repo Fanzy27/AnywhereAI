@@ -80,7 +80,7 @@
 | 待答提醒（系统通知 + Dock/导航徽标） | ✅ | 全局 `usePendingNotifications`（每请求一次、7 天/500 条上限）+ Electron `aa:notify`（点击进 inbox）+ 实时待答徽标；**后台可用**：轮询不再受 visibility 限制、桌面壳关掉 Chromium 后台节流、seen 存 userData 文件（`pending-seen.json`，避免随机 loopback origin 导致 localStorage 每次清空）；live-api 检查、bugfix-browser-qa「通知 + 徽标=1」、真机后台验证（Finder 前台时 25s 内写入 seen） |
 | 收件箱回答反馈 | ✅ | 回答成功 toast「已回答，已同步给 Agent」；卡片新增「打开会话」；离线/冲突/未知结果 inline 文案 + 重新核对；bugfix-browser-qa 断言 toast；真实链路（dsh + chief 的提问→回答→Agent 继续）已复核 |
 | 工作区（DSH 对齐） | ✅ | 新建会话直达设备默认工作区；输入框旁工作区菜单（设备本地 recent）+ 目录浏览器（打开/新建文件夹）；删除「此电脑」与「…」；e2e #38、browser-QA workspace 检查 |
-| 新建会话 = 草稿页 | ✅ | `#/chat/new~<agent>` 草稿页（居中 Composer + 工作区/模型/权限），**不创建**任何会话、不进左侧列表、不发 `node.session.open`；该页再点新建无响应；首条消息才 `POST /sessions`（携带草稿 cwd/权限/模型）并入列表进会话；旧空白复用/归档逻辑已移除；live-api 83、browser-QA 8 PASS、真实中枢复现无任何创建；core `draft2-nov22` + 桌面重打包并重启 |
+| 新建会话 = 草稿页 | ✅ | `#/chat/new~<agent>` 草稿页（居中 Composer + 工作区/模型/权限），**不创建**任何会话、不进左侧列表、不发 `node.session.open`；该页再点新建无响应；首条消息发送即进入会话（客户端 id + 乐观行/气泡，无「正在打开」中间界面），后台 `POST /sessions`（携带草稿 cwd/权限/模型）并入列表；失败回退草稿并还原消息；旧空白复用/归档逻辑已移除；live-api 83、browser-QA 8 PASS、真实中枢复现无任何创建；core `draft2-nov22` + 桌面重打包并重启 |
 
 ### 3.2c 信息源监控管线（2026-11-22，未提交）
 | 项 | 状态 | 说明 / 验证 |
@@ -108,6 +108,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-11-25 | （本次） | **草稿页发送后直接进入聊天页（去掉「正在打开」中间界面）**：草稿页不再等 `POST /sessions` + `node.session.open` 往返；`DraftSession` 发送即回调 `onStart`，聊天页 `startFromDraft` 用客户端生成的 `ses_` id（`openLiveSession` 新增 `sessionId` 参数，后端 `OpenBody` 本就支持）立刻跳到 `#/chat/<id>`，乐观会话行 + 气泡 + 工作中计时，会话与首条消息在后台创建/投递；开会话失败则回到草稿页、原文放回输入框并 toast。`e2e/bugfix-browser-qa.mjs`：「立即显示」用例让设备 `session.open` 慢 2.5s 并断言已在真实会话路由且无「正在打开」，新增失败回退用例；26/26 PASS，旧代码上新断言 FAIL。tsc/check:i18n/build 通过；`chat.draft.opening` 文案已无引用。 |
 | 2026-11-25 | （本次，未提交） | **文档侧栏修复：真实修订历史 + Agent 权限**：新增 `documents.agent_access`（迁移 0030，默认 `open`）及 `GET/PATCH /api/v1/doc-access`；agent 写入在 `commit` 的 C 阶段校验 `E_AGENT_ACCESS`（只读/关闭拒绝；UI 下拉默认开放）；侧栏实时拉 `GET /api/v1/docs/revisions/*` 显示真实作者/时间/变更类型，不再用演示修订；core `docsaccess-nov25`。 |
 | 2026-11-24 | （本次，未提交） | **日报/晚报统一 + 早报只读 + 去掉 token 用量**：保留 Core 的每日日报（默认 23:00、默认开启，`proactive14`），停用晚间收尾并从主动性 UI 移除（避免同一篇日记被写两次）；早间简报 prompt 改为只读、不得写 journal，`journal/AGENTS.md` rev3 增加“自动早间简报/提醒不得写 journal”规则；聊天消息底部移除“用量 N tok”；真实 API 验证 daily enabled/23:00、evening disabled、guide 规则存在；桌面 `index-Cv2X0aZ4.js`。 |
 | 2026-11-24 | （本次，未提交） | **文档右键菜单贴鼠标 + 删除文档**：`pages/docs` 右键菜单改 `createPortal` 到 body（避免 transformed 容器导致坐标偏移），位置为 `clientX/Y + 4`；服务端文档右键新增「删除」，经 `putDocumentBody(path, undefined)` 走 docs commit 删除（system/guide/文件夹不显示），确认文案改为会同步所有设备；删除后本地 `deletedPaths` 立即从树隐藏，避免等待流刷新。真实服务器验证：菜单距鼠标 4px、临时文档删除成功且树消失；docs QA 11/11、docs-ui 3/3 PASS。Web `index-BEPbuEd2.js`、桌面 App 同步、Android 2.3（versionCode 14，SHA-256 908ee275…）。 |
