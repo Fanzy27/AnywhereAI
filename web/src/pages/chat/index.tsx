@@ -10,7 +10,7 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
+import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, SquarePen, Terminal, Undo2 } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -53,6 +53,7 @@ import { installLiveIngest } from '../../features/live/liveIngest'
 import { prefetchSession, ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
+import { PhoneChatList, PhoneConvBar, PhonePush } from './PhoneChat'
 import { useInspector } from '../../features/inspector/useInspector'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
@@ -436,8 +437,75 @@ export default function Page({ param, go }: PageProps) {
     return out
   }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt])
 
+  /** Phone list: one line of the latest message per session (demo data carries it; live rows fall back to the Agent). */
+  const previews = useMemo(() => {
+    if (!phone || liveOn) return {} as Record<string, string>
+    const out: Record<string, string> = {}
+    for (const s of sessions) { const last = base(s).at(-1); if (last) out[s.id] = last.text.replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140) }
+    return out
+  }, [phone, liveOn, sessions, base])
+
   const inView = !!selected || isDraft
   const windowAgent = draftAgent ?? selAgent ?? newSessionAgent
+
+  const draftEl = draftAgent ? (
+        <DraftSession agent={draftAgent}
+          initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
+          onStart={(start, firstMessage) => startFromDraft(draftAgent, start, firstMessage)} />
+  ) : null
+  const convEl = selected && selAgent ? (
+        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
+          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
+          onNew={() => quickNew(selAgent)}
+          onCwd={(cwd) => {
+            void patchSession(selected.id, { cwd, noProject: false })
+              .then(() => { void liveSessions.refresh() })
+              .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+          }}
+          onRename={(title) => {
+            if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+            else setCreated((c) => c.map((s) => (s.id === selected.id ? { ...s, title } : s)))
+          }}
+          onSessionsChanged={() => { void liveSessions.refresh() }}
+          go={go}
+          onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
+          onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
+          onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
+          onResizeInspector={panes.startInspectorDrag}
+          onForkMessage={(at) => void forkSession(selected, selAgent, at)}
+          onArchive={() => void archiveSelected()} />
+  ) : null
+  const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
+    onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
+
+  /* Phone: the list is the page; a conversation (or the unsaved draft) is pushed over it full-screen (PhoneChat.tsx). */
+  if (phone) {
+    const pushed = inView && (isDraft ? draftEl : convEl)
+    return (
+      <div className={cx('page page-full chat chat-phone', inView && 'chat-in-view')}>
+        {!inView && windowAgent && <WindowBarContent slot="primary">
+          <IconButton className="strip-action" size={22} icon={SquarePen} label={t('chat.new.button')}
+            disabled={creating} onClick={() => quickNew(windowAgent)} />
+        </WindowBarContent>}
+        <PhoneChatList agents={ordered} sessions={sessions} unread={unreadMap} previews={previews}
+          onAddBot={() => setBotOpen(true)}
+          onPick={(id) => go('chat', id)}
+          onPickAgent={(agent) => { if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
+        {pushed && (
+          <PhonePush pushKey={param ?? ''} onBack={() => go('chat')}>
+            <PhoneConvBar title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''} agent={isDraft ? draftAgent : selAgent} onBack={() => go('chat')}
+              actions={!isDraft && selected && selAgent ? [
+                ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => quickNew(selAgent) }] : []),
+                ...(!isBot(selAgent) ? [{ label: t('chat.menu.archive'), onClick: () => void archiveSelected(), danger: true }] : []),
+              ] : undefined} />
+            {pushed}
+          </PhonePush>
+        )}
+        {botCreate}
+      </div>
+    )
+  }
 
   return (
     <div className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
@@ -463,44 +531,10 @@ export default function Page({ param, go }: PageProps) {
         </>
       )}
       {!phone && !inView && <section className="chat-no-selection"><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
-      {isDraft && draftAgent && (!phone || !showNavigation) && (
-        <DraftSession agent={draftAgent} initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
-          onStart={(start, firstMessage) => startFromDraft(draftAgent, start, firstMessage)} />
-      )}
-      {phone && selected && selAgent && !showNavigation && (
-        <div className="chat-phone-head">
-          <span className="chat-phone-head-copy">
-            <b className="clamp-1">{sessionTitle(selected.title, t)}</b>
-            <span className="settings-hint">{selAgent.name} · {isBot(selAgent) ? t('chat.bot.badge') : t(`status.agent.${selAgent.state}`)}</span>
-          </span>
-        </div>
-      )}
-      {selected && selAgent && (!phone || !showNavigation) && (
-        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
-          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
-          abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
-          onNew={() => quickNew(selAgent)}
-          onCwd={(cwd) => {
-            void patchSession(selected.id, { cwd, noProject: false })
-              .then(() => { void liveSessions.refresh() })
-              .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-          }}
-          onRename={(title) => {
-            if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-            else setCreated((c) => c.map((s) => (s.id === selected.id ? { ...s, title } : s)))
-          }}
-          onSessionsChanged={() => { void liveSessions.refresh() }}
-          go={go}
-          onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
-          onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
-          onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
-          onResizeInspector={panes.startInspectorDrag}
-          onForkMessage={(at) => void forkSession(selected, selAgent, at)}
-          onArchive={() => void archiveSelected()} />
-      )}
+      {isDraft && draftAgent && (!phone || !showNavigation) && draftEl}
+      {selected && selAgent && (!phone || !showNavigation) && convEl}
       {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}
-      <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
-        onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
+      {botCreate}
     </div>
   )
 }
@@ -995,7 +1029,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     }
   // Folded state is per current request: answering it reveals the next one expanded.
   const decisionHead = pending[0]?.id
-  const folded = decisionHead !== undefined && foldedDecision === decisionHead
+  // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
+  const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
   const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
@@ -1059,8 +1094,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
           <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
             onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
-          <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded}
-            onToggle={(next) => setFoldedDecision(next && decisionHead ? decisionHead : null)} />
+          <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
+            onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
           {folded ? composer : null}
         </>
       ) : roReason && !running ? (

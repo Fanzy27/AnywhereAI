@@ -4,9 +4,9 @@ import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRe
 import { createPortal } from 'react-dom'
 import { useActivePage } from '../lib/active'
 
-type Slot = 'navigation' | 'tools' | 'primary' | 'panel' | 'panelTabs' | 'panelTools'
+type Slot = 'navigation' | 'title' | 'tools' | 'primary' | 'panel' | 'panelTabs' | 'panelTools'
 type Targets = Record<Slot, HTMLDivElement | null>
-const EMPTY: Targets = { navigation: null, tools: null, primary: null, panel: null, panelTabs: null, panelTools: null }
+const EMPTY: Targets = { navigation: null, title: null, tools: null, primary: null, panel: null, panelTabs: null, panelTools: null }
 type Panel = { owner: symbol; width: number }
 const WindowBarContext = createContext({ targets: EMPTY, reportPanel: (_owner: symbol, _width: number | null) => {} })
 export const WindowBarProvider = WindowBarContext.Provider
@@ -23,7 +23,7 @@ export function useWindowBarHost() {
     const bind = (slot: Slot) => (node: HTMLDivElement | null) => {
       setTargets((current) => current[slot] === node ? current : { ...current, [slot]: node })
     }
-    return { navigation: bind('navigation'), tools: bind('tools'), primary: bind('primary'), panel: bind('panel'), panelTabs: bind('panelTabs'), panelTools: bind('panelTools') }
+    return { navigation: bind('navigation'), title: bind('title'), tools: bind('tools'), primary: bind('primary'), panel: bind('panel'), panelTabs: bind('panelTabs'), panelTools: bind('panelTools') }
   }, [])
   return { value, refs, panelWidth: panel?.width ?? 0 }
 }

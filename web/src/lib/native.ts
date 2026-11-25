@@ -159,6 +159,12 @@ export function syncTitleBarOverlay(theme: 'light' | 'dark') {
  */
 export function installChrome(): () => void {
   const root = document.documentElement
+  // Native mobile shell: an app does not zoom. Lock the viewport scale (double-tap and pinch); a plain mobile browser keeps
+  // pinch-to-zoom for accessibility and only loses double-tap zoom (touch-action: manipulation, phone.css).
+  if (kind() === 'capacitor') {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]')
+    if (meta && !/user-scalable=no/.test(meta.content)) meta.content = `${meta.content}, maximum-scale=1, user-scalable=no`
+  }
   const apply = () => {
     const c = windowChrome()
     root.dataset.chrome = window.aaNative ? c.style : 'web'

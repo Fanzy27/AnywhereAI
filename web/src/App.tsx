@@ -1,5 +1,6 @@
 import { Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { useRoute, type PageId } from './lib/router'
+import { useBreakpoint, useRoute, type PageId } from './lib/router'
+import { phoneLargeTitle } from './shell/phone'
 import { Shell } from './shell/Shell'
 import { loadPage, preloadAllPages, type PageProps } from './lib/pagePreload'
 import { PageActiveProvider } from './lib/active'
@@ -74,7 +75,7 @@ export function App() {
     return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense>
   }
   return (
-    <Shell page={route.page} go={go}>
+    <Shell page={route.page} param={route.param} go={go}>
       {slots.map((slot) => (
         <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
       ))}
@@ -96,6 +97,9 @@ function pageSlotEqual(a: PageSlotProps, b: PageSlotProps): boolean {
 const PageSlot = memo(function PageSlot({ slot, active, routeParam, go }: PageSlotProps) {
   const Page = loadPage(slot.page)
   const ref = useRef<HTMLDivElement>(null)
+  const t = useT()
+  // Phone: iOS large title above the page (the shell's small centred title fades in once this scrolls away).
+  const largeTitle = useBreakpoint() === 'phone' ? phoneLargeTitle(slot.page, active ? routeParam : slot.param) : null
   // Last scroll offset seen while this slot was visible. Recorded from `onScroll` only: by the time a deactivating
   // layout effect runs, the DOM already carries data-active="off" (position:absolute + content-visibility:hidden)
   // and reading scrollTop would return 0 and wipe the very value we want to keep.
@@ -123,6 +127,7 @@ const PageSlot = memo(function PageSlot({ slot, active, routeParam, go }: PageSl
       onScroll={(e) => { if (active) scrolled.current = e.currentTarget.scrollTop }}
     >
       <PageActiveProvider value={active}>
+        {largeTitle && <h1 className="phone-large-title">{t(largeTitle)}</h1>}
         <Suspense fallback={<SlotFallback />}>
           <Page param={active ? routeParam : slot.param} go={go} />
         </Suspense>

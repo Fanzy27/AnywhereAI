@@ -1,7 +1,8 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Plus, ArrowUp, Square, X, FileText, Mic } from 'lucide-react'
+import { Plus, ArrowUp, Square, X, FileText, Mic, SlidersHorizontal, ChevronDown } from 'lucide-react'
 import { useT } from '../../lib/i18n'
+import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
@@ -56,6 +57,8 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const [drag, setDrag] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [confirmFull, setConfirmFull] = useState(false)
+  const phone = useBreakpoint() === 'phone'
+  const [optsOpen, setOptsOpen] = useState(false)
   const { text, attachments } = draft
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
   const set = (p: Partial<Draft>) => onDraft({ text, attachments, ...p })
@@ -139,30 +142,36 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const effortValue = effortOf(catalog, liveModel)
   const canSwitch = catalog?.canSwitch ?? true
   const effortLabel = (x: { id: string; name?: string }) => x.name ?? ((EFFORTS as string[]).includes(x.id) ? t(`cx.effort.${x.id}`) : x.id)
-  const seats = runtime ? (
-    catalog && catalog.models.length > 0 ? <>
-      <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={liveModel ?? ''} disabled={disabled || !canSwitch}
-        title={canSwitch ? t('cx.pref.model') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ model: e.target.value })}>
-        {liveModel && !catalog.models.some((m) => m.id === liveModel) ? <option value={liveModel}>{liveModel}</option> : null}
-        {catalog.models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
-      </select>
-      {efforts.length > 0 && <select className="cx-select" aria-label={t('cx.pref.effort')} value={effortValue ?? ''} disabled={disabled || !canSwitch}
-        title={canSwitch ? t('cx.pref.effort') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ effort: e.target.value })}>
-        {catalog.effort && !efforts.some((x) => x.id === catalog.effort) ? <option value={catalog.effort}>{catalog.effort}</option> : null}
-        {efforts.map((x) => <option key={x.id} value={x.id}>{effortLabel(x)}</option>)}
-      </select>}
-    </> : <span className="aa-runtime-model" title={catalogNote ?? runtime.hint}>{liveModel ?? ''}</span>
+  const modelSelect = runtime && catalog && catalog.models.length > 0 ? (
+    <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={liveModel ?? ''} disabled={disabled || !canSwitch}
+      title={canSwitch ? t('cx.pref.model') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ model: e.target.value })}>
+      {liveModel && !catalog.models.some((m) => m.id === liveModel) ? <option value={liveModel}>{liveModel}</option> : null}
+      {catalog.models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
+    </select>
   ) : null
+  const effortSelect = runtime && catalog && catalog.models.length > 0 && efforts.length > 0 ? (
+    <select className="cx-select" aria-label={t('cx.pref.effort')} value={effortValue ?? ''} disabled={disabled || !canSwitch}
+      title={canSwitch ? t('cx.pref.effort') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ effort: e.target.value })}>
+      {catalog.effort && !efforts.some((x) => x.id === catalog.effort) ? <option value={catalog.effort}>{catalog.effort}</option> : null}
+      {efforts.map((x) => <option key={x.id} value={x.id}>{effortLabel(x)}</option>)}
+    </select>
+  ) : null
+  const seats = runtime ? (
+    modelSelect ? <>{modelSelect}{effortSelect}</> : <span className="aa-runtime-model" title={catalogNote ?? runtime.hint}>{liveModel ?? ''}</span>
+  ) : null
+  // Demo (no hub) seats: the engine's static model / effort / permission choices.
+  const demoModel = <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={prefs.model ?? engine.models[0].id} onChange={(e) => onPrefs({ model: e.target.value })}>{engine.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
+  const demoEffort = engine.efforts ? <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select> : null
+  const demoPermission = <select className="cx-select" aria-label={t('cx.pref.permission')} value={prefs.permission} onChange={(e) => { const v = e.target.value as PermissionMode; if (v === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: v }) }}>{PERMISSIONS.map((x) => <option key={x} value={x}>{t(`cx.perm.${x}`)}</option>)}</select>
+  const demoPlan = <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
 
-  return (
-    <div className="chat-composer cx-composer" onDragOver={(e) => { if (attachDisabled) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }} onDragLeave={() => setDrag(false)}
-      onDrop={(e) => { e.preventDefault(); setDrag(false); if (!attachDisabled && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
+  const lists = (<>
       {!text && !attachments.length && suggestions?.length ? <div className="chat-suggest" role="group" aria-label={t('chat.suggest')}>{suggestions.map((c) => <button key={c} onClick={() => { set({ text: c }); ta.current?.focus() }}>{c}</button>)}</div> : null}
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
       {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{c.label ?? t(c.labelKey)}</span></button></li>)}</ul>}
       {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
-      {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
-      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
+  </>)
+  const quoteAndFiles = (<>
         {quote && (
           <div className="cx-reply-quote" role="note">
             <div className="cx-reply-quote-main"><span className="cx-reply-quote-label">{t('cx.reply.title')}</span><span className="cx-reply-quote-text">{quote.text.replace(/\s+/g, ' ').trim().slice(0, 180)}</span></div>
@@ -172,7 +181,9 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
         {attachments.length > 0 && (
           <div className="cx-att-row cx-att-draft">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span><button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => onDraft({ text, attachments: attachments.filter((x) => x.id !== a.id) })}><X size={12} aria-hidden /></button></span>)}</div>
         )}
-        <textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
+  </>)
+  const input = (
+<textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files); if (files.length) { if (attachDisabled) { e.preventDefault(); return }; e.preventDefault(); void addFiles(files); return }
@@ -190,15 +201,85 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
           }} />
+  )
+  const confirm = (
+<Overlay open={confirmFull} onClose={() => setConfirmFull(false)} title={t('cx.perm.confirm.title')}>
+        <div className="stack gap-4">
+          <p style={{ margin: 0 }}>{t('cx.perm.confirm.body')}</p>
+          <div className="cx-confirm-actions"><Button variant="ghost" data-autofocus onClick={() => setConfirmFull(false)}>{t('common.cancel')}</Button><Button variant="primary" onClick={() => { onPrefs({ permission: 'full' }); setConfirmFull(false) }}>{t('cx.perm.confirm.ok')}</Button></div>
+        </div>
+      </Overlay>
+  )
+
+  /* Phone (iOS): one 44pt summary line opens the settings sheet; below it a pill input with + and send/voice. */
+  if (phone) {
+    const modelName = runtime
+      ? (catalog?.models.find((m) => m.id === liveModel)?.name ?? liveModel ?? '')
+      : (engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.name ?? '')
+    const effortName = runtime
+      ? (efforts.find((x) => x.id === effortValue) ? effortLabel(efforts.find((x) => x.id === effortValue)!) : '')
+      : engine.efforts ? t(`cx.effort.${prefs.effort}`) : ''
+    const permName = runtime ? runtime.permission : cli ? t(`cx.perm.${prefs.permission}`) : ''
+    const summary = [modelName, effortName, permName, !runtime && cli && prefs.plan ? t('cx.pref.plan') : ''].filter(Boolean).join(' · ')
+    const optRow = (label: string, control: ReactNode) => <div className="ph-opt-row"><span className="ph-opt-label">{label}</span><span className="ph-opt-control">{control}</span></div>
+    return (
+      <div className="chat-composer cx-composer ph-composer">
+        {lists}
+        <button type="button" className="ph-ctx" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} disabled={disabled && !runtime}>
+          <SlidersHorizontal size={15} strokeWidth={2} aria-hidden /><span className="clamp-1">{summary || t('cx.ph.optionsHint')}</span><ChevronDown size={14} strokeWidth={2.2} aria-hidden />
+        </button>
+        <div className="ph-input-row">
+          <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
+          <button type="button" className="ph-round" aria-label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.ph.attach')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled}><Plus size={22} strokeWidth={2} aria-hidden /></button>
+          <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop')}>
+            {quoteAndFiles}
+            <div className="ph-field-row">
+              {input}
+              {busy && !canSend ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
+                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} onClick={submit}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
+                : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
+                : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
+            </div>
+          </div>
+        </div>
+        <Overlay open={optsOpen} onClose={() => setOptsOpen(false)} title={t('cx.ph.options')}>
+          <div className="ph-opts">
+            {runtime ? <>
+              {optRow(t('cx.ph.model'), modelSelect ?? <span className="ph-opt-static">{liveModel ?? '—'}</span>)}
+              {effortSelect && optRow(t('cx.ph.effort'), effortSelect)}
+              {permissionControl ? optRow(t('cx.ph.permission'), permissionControl) : runtime.permission ? optRow(t('cx.ph.permission'), <span className="ph-opt-static">{runtime.permission}</span>) : null}
+            </> : <>
+              {optRow(t('cx.ph.model'), demoModel)}
+              {demoEffort && optRow(t('cx.ph.effort'), demoEffort)}
+              {cli && optRow(t('cx.ph.permission'), demoPermission)}
+              {cli && optRow(t('cx.ph.plan'), demoPlan)}
+            </>}
+            {(workspace ?? footerControls) && optRow(t('cx.ph.workspace'), workspace ?? footerControls)}
+            {catalogNote && <p className="ph-opt-note">{catalogNote}</p>}
+          </div>
+        </Overlay>
+        {confirm}
+      </div>
+    )
+  }
+
+  return (
+    <div className="chat-composer cx-composer" onDragOver={(e) => { if (attachDisabled) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }} onDragLeave={() => setDrag(false)}
+      onDrop={(e) => { e.preventDefault(); setDrag(false); if (!attachDisabled && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
+      {lists}
+      {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
+      <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
+        {quoteAndFiles}
+        {input}
         <div className="chat-box-row cx-box-row">
           <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
           <IconButton icon={Plus} label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.att.add')} title={attachDisabled || t('cx.att.add')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled} />
           {runtime ? <>{seats}{catalogNote && (!catalog || !catalog.models.length || !canSwitch) ? <span className="cx-model-note" title={catalogNote}>{catalogNote}</span> : null}{permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null)}</> : <>
-            <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={prefs.model ?? engine.models[0].id} onChange={(e) => onPrefs({ model: e.target.value })}>{engine.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
-            {engine.efforts && <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select>}
+            {demoModel}
+            {demoEffort}
           {cli && <>
-            <select className="cx-select" aria-label={t('cx.pref.permission')} value={prefs.permission} onChange={(e) => { const v = e.target.value as PermissionMode; if (v === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: v }) }}>{PERMISSIONS.map((x) => <option key={x} value={x}>{t(`cx.perm.${x}`)}</option>)}</select>
-            <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
+            {demoPermission}
+            {demoPlan}
           </>}
           </>}
           <span className="grow" />
@@ -208,12 +289,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           {(!busy || canSend) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? t('cx.queue.add') : t('chat.send')} disabled={!canSend && !slash.length} onClick={submit} title={t('chat.enterHint')} />}
         </div>
       </div>
-      <Overlay open={confirmFull} onClose={() => setConfirmFull(false)} title={t('cx.perm.confirm.title')}>
-        <div className="stack gap-4">
-          <p style={{ margin: 0 }}>{t('cx.perm.confirm.body')}</p>
-          <div className="cx-confirm-actions"><Button variant="ghost" data-autofocus onClick={() => setConfirmFull(false)}>{t('common.cancel')}</Button><Button variant="primary" onClick={() => { onPrefs({ permission: 'full' }); setConfirmFull(false) }}>{t('cx.perm.confirm.ok')}</Button></div>
-        </div>
-      </Overlay>
+      {confirm}
     </div>
   )
 }

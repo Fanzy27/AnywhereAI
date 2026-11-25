@@ -13,6 +13,7 @@ import { parseConnectionCode, exchangeConnectionCode } from '../../lib/api/join'
 import { checkServer } from '../../lib/setup'
 import { getPrefs, setPrefs } from './prefs'
 import { useHub } from '../../lib/api'
+import './settings.css'
 
 export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
   const t = useT()

@@ -38,9 +38,28 @@ Current artifact: `mobile/dist/AnywhereAI-android-2.2.apk` (versionCode 13, vers
 minSdk 23, targetSdk 35, debug/WebView inspection disabled in release).
 The personal signing keystore lives outside this repository; future updates must use the same key.
 
+## iOS (Swift Package Manager)
+
+The iOS project uses **Swift Package Manager, not CocoaPods** (since 2026-11-25). Capacitor and the official plugins are
+local Swift packages listed in `ios/App/CapApp-SPM/Package.swift`, which `cap sync` regenerates — do not edit it by hand.
+No `pod install`, no Podfile, no CocoaPods needed. Prerequisites: Xcode 26.x with the matching iOS platform
+(Xcode › Settings › Components, or `xcodebuild -downloadPlatform iOS`).
+
+```bash
+# from platform/
+cd web && npm run build
+cd ../mobile && npx cap sync ios       # copies web/dist and rewrites CapApp-SPM/Package.swift
+open ios/App/App.xcodeproj             # or build for a simulator:
+xcodebuild -project ios/App/App.xcodeproj -scheme App -sdk iphonesimulator \
+  -destination 'platform=iOS Simulator,name=iPhone 16e' -derivedDataPath ios/DerivedData build
+```
+
+`@capacitor-mlkit/barcode-scanning` has no Swift package (Google ML Kit ships only through CocoaPods), so on iOS the
+connection code is pasted instead of scanned; Android keeps native scanning.
+
 ## Notes / gaps
 
-- iOS is not built/signed yet.
+- iOS has been built for the simulator only; it is not signed for devices or the App Store yet.
 - The phone needs a **valid HTTPS** hub URL. An IP with a valid Let's Encrypt certificate (as the current server has)
   works; a plain-IP self-signed certificate does not.
 - The mobile app is a client; "add local Agent"/server install remain desktop-only.
