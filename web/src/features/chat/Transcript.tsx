@@ -291,6 +291,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   // historical default-expanded behaviour, and running Bot turns stay open until they finish.
   const [expandedTurns,setExpandedTurns]=useState<Set<number>>(()=>new Set())
   const prevCount = useRef(nodes.length)
+  const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
   // Scroll anchor for prepending older chunks: keep the currently read message at the same screen position.
   const anchor = useRef<{ h: number; top: number } | null>(null)
   // The top-scroll trigger and an explicit click can land together: rate-limit so one gesture reveals one block.
@@ -405,8 +406,13 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     ro.observe(el); return () => { ro.disconnect(); cancelAnimationFrame(frame) }
   }, [loading])
   useEffect(() => {
-    if (nodes.length > prevCount.current && !stick.current) setFresh((f) => f + nodes.length - prevCount.current)
+    const firstId = nodes[0]?.id
+    // Only append-at-the-tail counts as "new". Revealing an older block prepends nodes and must never inflate the
+    // floating unread pill into a fake "dozens of new messages" count.
+    const prepended = firstId !== prevFirstId.current
+    if (!prepended && nodes.length > prevCount.current && !stick.current) setFresh((f) => f + nodes.length - prevCount.current)
     prevCount.current = nodes.length
+    prevFirstId.current = firstId
     const last = nodes[nodes.length - 1]
     if (last?.k === 'user' && last.from === 'you') toBottom() // you just sent: always go to the tail
   }, [nodes]) // eslint-disable-line react-hooks/exhaustive-deps

@@ -749,3 +749,13 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   .cx-composer .chat-input { min-height: 62px !important; padding: 12px 18px 3px !important; }
   .cx-composer .chat-box-row { min-height: 44px !important; padding: 2px 12px 8px !important; }
 }
+
+/* The workspace picker is a composer affordance, not a white slab above it. Keep only its controls. */
+.page.chat .cx-composer .aa-composer-context { background: transparent !important; }
+.page.chat .cx-composer .aa-workspace-bar {
+  background: transparent !important;
+  border-radius: 0 !important;
+  margin: 0 auto !important;
+  padding: 0 14px 4px !important;
+  min-height: 38px !important;
+}

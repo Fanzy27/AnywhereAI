@@ -536,7 +536,7 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
 /** One history page. Events come back ascending, all older than `before`. */
 const BLOCK_PAGE = 500   // server page max: one round trip now carries about five turns
 /** A block is five completed turns; pages stay small so a block does not overshoot far past that. */
-export const TURNS_PER_BLOCK = 5
+export const TURNS_PER_BLOCK = 2
 const MAX_BLOCK_PAGES = 6
 
 const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0
