@@ -57,7 +57,9 @@ const AnswerBody = z.object({
 })
 const OpenBody = z.object({
   deviceId: Id, agentId: Id, mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
-  noProject:z.boolean().optional(), writes: z.boolean().optional(), permissionMode:z.enum(['read','write','full']).optional(), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
+  noProject:z.boolean().optional(), writes: z.boolean().optional(), permissionMode:z.enum(['read','write','full']).optional(), taskId: Id.optional(), engineRef: z.string().max(500).optional(),
+  /** Client-minted id (draft page): core validates the prefix/length so a client cannot pick an arbitrary row id. */
+  sessionId: z.string().max(200).regex(/^ses_[A-Za-z0-9_-]{8,}$/).optional(),
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
 })
 /** `PATCH /sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default; an absent field is left alone. */

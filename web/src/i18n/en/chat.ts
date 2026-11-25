@@ -312,7 +312,7 @@ export default {
   "chat.draft.label": "Draft session with {name}",
   "chat.draft.title": "Start a new session",
   "chat.draft.body": "Start on {name}. The session is created when you send the first message.",
-  "chat.draft.opening": "Opening {name}…",
+  "chat.draft.firstFailed": "The first message failed ({code}); it is back in this conversation's composer for retry.",
   "chat.waitingStart": "Sent — waiting for {name}…",
   "chat.draft.notCreated": "Nothing is created yet — sending the first message adds it to the list.",
   "insp.panel.label": "Inspector",

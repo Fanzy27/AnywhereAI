@@ -312,7 +312,7 @@ export default {
   "chat.draft.label": "未创建的会话 · {name}",
   "chat.draft.title": "开始一个新会话",
   "chat.draft.body": "在 {name} 上开始。发送第一条消息后才会真正创建会话。",
-  "chat.draft.opening": "正在打开 {name}…",
+  "chat.draft.firstFailed": "首条消息发送失败（{code}），已放回本会话输入框，可直接重试。",
   "chat.waitingStart": "已发送，等待 {name} 响应…",
   "chat.draft.notCreated": "还没有创建会话；发送第一条消息后会加入左侧列表。",
   "insp.panel.label": "检查器",

@@ -302,6 +302,19 @@ export class Hub {
     const hello=dev.node_hello as NodeHello|undefined
     const decl=hello?.agents?.find(a=>a.id===input.agentId)
     if(!decl)throw new ProtocolError('E_NO_AGENT','agent is not advertised by this device')
+    // Client-minted ids are only for the draft page's optimistic open. Reject a malformed or already-bound id BEFORE
+    // touching the device/lease; a same-owner retry is idempotent (the server may have committed the first attempt even
+    // when its HTTP response was lost), while a collision with another session is a hard conflict.
+    if (input.sessionId !== undefined) {
+      if (!/^ses_[A-Za-z0-9_-]{8,}$/.test(input.sessionId)) throw new ProtocolError('E_VALIDATION', 'sessionId must look like ses_<8+ url-safe chars>')
+      if (input.mode === 'new') {
+        const existing = await this.store.getMeta(input.sessionId)
+        if (existing) {
+          if (existing.deviceId === input.deviceId && existing.agentId === input.agentId && existing.state !== 'archived') return { session: existing }
+          throw new ProtocolError('E_CONFLICT', 'session id already exists', { sessionId: input.sessionId })
+        }
+      }
+    }
     if(isSingleSessionKind(decl.kind)){
       // One permanent conversation per single-session agent (chief `super`, every user-created `server-bot`): return the
       // existing row, but make sure the device still has it (its state file may have been lost); re-open it when it is
