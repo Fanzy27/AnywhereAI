@@ -705,3 +705,9 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   :root[data-theme="dark"] .page.chat .cx-bot-turn { background: var(--dsw-static-neutral-850); }
   .page.chat .chat-msg-you { padding-left: 14px; }
 }
+
+/* Older history now loads only on an explicit click; the viewport stays anchored (no auto-fill loop or scroll jumps). */
+.page.chat .chat-scroll { overflow-anchor: none; }
+.page.chat .cx-history { display: flex; justify-content: center; padding: 4px 0 8px; }
+.cx-history-more { border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 22px; padding: 3px 12px; cursor: pointer; }
+.cx-history-more:hover { background: var(--dsw-alias-interactive-bg-hover); }

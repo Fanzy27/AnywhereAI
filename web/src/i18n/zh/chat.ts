@@ -431,4 +431,5 @@ export default {
   "cx.tool.collab.waitEmpty": "等待子智能体（未关联）",
   "cx.tool.subagent.spawnRunning": "启动子智能体",
   "cx.tool.subagent.spawnDone": "启动子智能体（已结束）",
+  "cx.history.loadMore": "加载更早的消息",
 } as Record<string, string>

@@ -431,4 +431,5 @@ export default {
   "cx.tool.collab.waitEmpty": "Waiting for subagent (none linked)",
   "cx.tool.subagent.spawnRunning": "Spawn subagent",
   "cx.tool.subagent.spawnDone": "Spawn subagent (finished)",
+  "cx.history.loadMore": "Load earlier messages",
 } as Record<string, string>

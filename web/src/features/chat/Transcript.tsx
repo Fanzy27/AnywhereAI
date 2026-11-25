@@ -286,9 +286,9 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   const [away, setAway] = useState(false)
   const [fresh, setFresh] = useState(0)
   const [collapsedTurns,setCollapsedTurns]=useState<Set<number>>(()=>new Set())
-  // Work process auto-folds as soon as its turn finishes. Auto-collapsed turns stay user-expandable (the guard set prevents
-  // re-folding a turn the reader deliberately opened).
-  const autoCollapsedTurns=useRef<Set<number>>(new Set())
+  // Completed Bot turns start folded; the set remembers the ones the reader explicitly opened. Ordinary agents keep their
+  // historical default-expanded behaviour, and running Bot turns stay open until they finish.
+  const [expandedTurns,setExpandedTurns]=useState<Set<number>>(()=>new Set())
   const prevCount = useRef(nodes.length)
   // Scroll anchor for prepending older chunks: keep the currently read message at the same screen position.
   const anchor = useRef<{ h: number; top: number } | null>(null)
@@ -310,14 +310,15 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   // Only a finished turn's final answer owns the footer; an interim sentence followed by tools is commentary.
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
   const processTurns=useMemo(()=>new Set(nodes.filter(isProcessNode).flatMap(n=>'turn' in n?[n.turn]:[])),[nodes])
-  useEffect(() => {
-    // Bot conversations only: ordinary agents keep their process open, while Bot answers stay compact after work ends.
-    if (!chiefSession) return
-    const ended = [...processTurns].filter((turn) => turns[turn]?.endedAt !== undefined && !autoCollapsedTurns.current.has(turn))
-    if (ended.length === 0) return
-    for (const turn of ended) autoCollapsedTurns.current.add(turn)
-    setCollapsedTurns((prev) => { const next = new Set(prev); for (const turn of ended) next.add(turn); return next })
-  }, [chiefSession, processTurns, turns])
+  const isTurnCollapsed = (turn: number): boolean =>
+    chiefSession && turns[turn]?.endedAt !== undefined ? !expandedTurns.has(turn) : collapsedTurns.has(turn)
+  const toggleTurn = (turn: number): void => {
+    if (chiefSession && turns[turn]?.endedAt !== undefined) {
+      setExpandedTurns((prev) => { const next = new Set(prev); next.has(turn) ? next.delete(turn) : next.add(turn); return next })
+    } else {
+      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(turn) ? next.delete(turn) : next.add(turn); return next })
+    }
+  }
   // Turn headers are derived, not recorded during render: build a map (block key → turn) once per fold instead of mutating a
   // Set while mapping (that made the render order-dependent and could not be memoised).
   const headers = useMemo(() => {
@@ -347,7 +348,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     if (pendingTurn !== undefined && turn === pendingTurn && turns[turn] && turns[turn]!.endedAt === undefined && pendingSend?.showHeader !== false && pendingSend) {
       return <PendingWorkHeader at={pendingSend.at} turn={turn} />
     }
-    return <TurnHeader turn={turn} meta={turns[turn]!} foldable={processTurns.has(turn)} open={!collapsedTurns.has(turn)} onToggle={()=>setCollapsedTurns(current=>{const next=new Set(current);next.has(turn)?next.delete(turn):next.add(turn);return next})} />
+    return <TurnHeader turn={turn} meta={turns[turn]!} foldable={processTurns.has(turn)} open={!isTurnCollapsed(turn)} onToggle={() => toggleTurn(turn)} />
   }
   const pendingTurnHasBlock = pendingTurn !== undefined && blocks.some((b) => headers.get(b) === pendingTurn)
   const turnOf = (b: Block): number | undefined => {
@@ -362,8 +363,11 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
     if (!chiefSession) return blocks.map((b) => [b])
     const out: Block[][] = []
     for (const b of blocks) {
+      const isUser = b.k === 'node' && b.n.k === 'user'
       const turn = turnOf(b), last = out[out.length - 1]
-      if (turn !== undefined && last !== undefined && turnOf(last[0]!) === turn) last.push(b)
+      // Notices/errors have no turn of their own: keep them inside the Bot bubble they belong to instead of
+      // rendering a raw E_DSH_VAULT_SYNC line outside the frame.
+      if (!isUser && last !== undefined && turnOf(last[0]!) !== undefined && (turn === undefined || turnOf(last[0]!) === turn)) last.push(b)
       else out.push([b])
     }
     return out
@@ -390,16 +394,6 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   }
 
   useLayoutEffect(() => { toBottom() }, [loading]) // eslint-disable-line react-hooks/exhaustive-deps
-  // If the first block does not fill the viewport there is nothing to scroll, so a "scroll to top" trigger never fires:
-  // fill the screen automatically, block by block, until the transcript is scrollable (or history ends).
-  useEffect(() => {
-    if (!hasMoreHistory || loadingHistory) return
-    const el = scroller.current
-    if (el && el.scrollHeight <= el.clientHeight + 160) {
-      anchor.current = { h: el.scrollHeight, top: el.scrollTop }
-      onLoadOlder?.()   // the store guards against concurrent reveals; the next render retries until the view scrolls
-    }
-  }) // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     const el = scroller.current
     if (!el || !anchor.current) return
@@ -424,7 +418,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at]) // eslint-disable-line react-hooks/exhaustive-deps
 
     const renderBlockBody = (b: Block, i: number): ReactNode => {
-      if (b.k === 'proc') return <div className="cx-process-seat">{headerFor(b)}{!collapsedTurns.has('turn' in b.nodes[0]! ? b.nodes[0].turn : -1)&&<ProcessGroup nodes={b.nodes} live={running && i === blocks.length - 1} onOpenFile={onOpenFile} />}</div>
+      if (b.k === 'proc') return <div className="cx-process-seat">{headerFor(b)}{!isTurnCollapsed('turn' in b.nodes[0]! ? b.nodes[0].turn : -1)&&<ProcessGroup nodes={b.nodes} live={running && i === blocks.length - 1} onOpenFile={onOpenFile} />}</div>
       const n = b.n
       switch (n.k) {
         case 'doc': return <DocumentReceipt key={n.id} n={n} go={go} />
@@ -432,7 +426,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
         case 'user': return n.from === 'chief'
           ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
           : <div key={n.id} className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</UserMessageBubble></div>
-        case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!collapsedTurns.has(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} go={go} />}</div>
+        case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!isTurnCollapsed(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} go={go} />}</div>
         case 'approval': {
           // Answered / expired approvals keep their record row.
           if (n.state !== 'pending') return <div key={n.id} className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>
@@ -465,6 +459,9 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
           pendingSend ? <div className="chat-msgs" ref={inner} data-lang={lang}><OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} /></div> : empty
         ) : (
           <div className="chat-msgs" ref={inner} data-lang={lang}>
+            {hasMoreHistory && !loadingHistory && <div className="cx-history">
+              <button type="button" className="cx-history-more" onClick={loadOlderNow}>{t('cx.history.loadMore')}</button>
+            </div>}
             {loadingHistory && <div className="cx-history" role="status">
               <span className="cx-history-loading"><Loader2 size={14} className="cx-spin" aria-hidden />{t('cx.history.loading')}</span>
             </div>}
