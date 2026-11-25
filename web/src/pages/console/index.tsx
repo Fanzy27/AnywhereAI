@@ -19,7 +19,7 @@ import { useActivePage } from '../../lib/active'
 import { NOW, localIso } from '../../data/mock'
 import { fmtTokens, relTime } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
-import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, Skeleton, StatusLabel, cx } from '../../ui'
+import { AgentTile, Button, ConfirmDialog, DeviceTile, Dot, EmptyState, IconButton, Overlay, Progress, SectionHeader, Segmented, StatusLabel, cx } from '../../ui'
 import { activity, extraTasks } from './data'
 
 type View = 'agents' | 'devices' | 'tasks'
@@ -29,18 +29,11 @@ type BTask = Omit<Task, 'state'> & { state: TaskState | 'manual' }
 const isActive = (a: Agent) => a.state === 'working' || a.state === 'waiting_user' || a.state === 'blocked'
 const canStop = (a: Agent) => a.state === 'working' || a.state === 'waiting_user'
 
-function useLoading(ms = 320) {
-  const [l, setL] = useState(true)
-  useEffect(() => { const id = window.setTimeout(() => setL(false), ms); return () => window.clearTimeout(id) }, [ms])
-  return l
-}
-
 export default function Page({ param, go }: PageProps) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
   const t = useT()
   const bp = useBreakpoint()
-  const loading = useLoading()
   const view: View = (VIEWS as string[]).includes(param ?? '') ? (param as View) : 'agents'
   const [sel, setSel] = useState<string | null>(null)
   const [confirm, setConfirm] = useState(false)
@@ -77,7 +70,7 @@ export default function Page({ param, go }: PageProps) {
           <Summary onStopAll={() => setConfirm(true)} activeN={activeN} />
           <Segmented<View> label={t('console.views')} value={view} onChange={(v) => go('console', v)}
             options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
-          {loading ? <SkeletonGrid /> : view === 'agents' ? (
+          {view === 'agents' ? (
             <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
               {agents.map((a) => <AgentRow key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
             </ul>
@@ -105,10 +98,6 @@ export default function Page({ param, go }: PageProps) {
       )}
     </div>
   )
-}
-
-function SkeletonGrid() {
-  return <div className="console-list" aria-hidden>{[0, 1, 2, 3].map((i) => <div key={i} className="console-row"><div className="row gap-3 grow"><Skeleton w={24} h={24} /><div className="grow stack gap-2"><Skeleton w="35%" /><Skeleton w="70%" h={12} /></div></div></div>)}</div>
 }
 
 /* ---------------- summary + emergency brake ---------------- */

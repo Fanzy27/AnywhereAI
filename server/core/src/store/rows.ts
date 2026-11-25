@@ -1,24 +1,44 @@
 /** Row <-> protocol object mapping for sessions and events. Own work. */
 import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource } from '@anywhereai/protocol'
 
+export type TitleSource = 'default' | 'auto' | 'user' | 'engine'
+
 export interface SessionRow {
   id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; engine_ref: string | null
-  state: SessionState; started_by: 'you' | 'chief' | 'device'; writes: boolean; task_id: string | null; queued_count: number
+  title_source?: TitleSource; model?: string | null; effort?: string | null
+  no_project?: boolean; permission_mode?: 'read'|'write'|'full'; state: SessionState; started_by: 'you' | 'chief' | 'device'; writes: boolean; task_id: string | null; queued_count: number
   privacy: 'normal' | 'private' | 'sensitive'; kind: 'normal' | 'ask-fork'; parent_session_id: string | null
   turn_count: number; turn_active: boolean; last_seq: number; reset_seq: number; last_source: EventSource | null
   pending_requests: string[]; queue: unknown[]; queue_revision: number; created_at: number; last_at: number
+  /** Subquery column: latest turn_ended reason (not a real sessions column). */
+  last_turn_reason?: string | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
   const m: SessionMeta = {
     id: r.id, agentId: r.agent_id, deviceId: r.device_id, title: r.title, state: r.state, startedBy: r.started_by, writes: r.writes,
-    queued: r.queued_count, privacy: r.privacy, kind: r.kind, createdAt: r.created_at, lastAt: r.last_at, lastSeq: r.last_seq, turnCount: r.turn_count,
+    noProject:r.no_project??false, permissionMode:r.permission_mode??(r.writes?'write':'read'), queued: r.queued_count, privacy: r.privacy, kind: r.kind, createdAt: r.created_at, lastAt: r.last_at, lastSeq: r.last_seq, turnCount: r.turn_count,
+    titleSource: r.title_source ?? 'default', pendingCount: Array.isArray(r.pending_requests) ? r.pending_requests.length : 0,
   }
   if (r.cwd !== null) m.cwd = r.cwd
   if (r.engine_ref !== null) m.engineRef = r.engine_ref
   if (r.task_id !== null) m.taskId = r.task_id
   if (r.parent_session_id !== null) m.parentSessionId = r.parent_session_id
+  if (r.model !== null && r.model !== undefined) m.model = r.model
+  if (r.effort !== null && r.effort !== undefined) m.effort = r.effort
+  if (r.last_turn_reason === 'done' || r.last_turn_reason === 'cancelled' || r.last_turn_reason === 'error' || r.last_turn_reason === 'overflow') m.lastTurnReason = r.last_turn_reason
   return m
+}
+
+/** Title any device/engine may claim; a session title is only taken when it is not the user's (bugfix-contract §3.7). */
+export function isEngineTitle(title: string | undefined): title is string {
+  return typeof title === 'string' && title.trim() !== '' && title.trim() !== 'New session'
+}
+
+/** Collapse whitespace and cut to `max` chars: the automatic title of a session taken from its first user message. */
+export function autoTitleOf(text: string, max = 40): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length <= max ? flat : flat.slice(0, max).trimEnd()
 }
 
 export interface EventRow { seq: number; agent_path: string[]; payload: Record<string, unknown>; source: EventSource | null; received_at: number }

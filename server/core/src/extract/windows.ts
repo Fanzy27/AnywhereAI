@@ -1,0 +1,161 @@
+/**
+ * Window builder / queue for the extraction pipeline (design §2 step ①). Own work.
+ * Windows are derived from the durable `source_events` rows: same subject, closed by an idle gap or by size.
+ * `source_events.id` is the core-assigned order (BIGSERIAL), so windows never depend on the source's own clock.
+ */
+import { randomBytes } from 'node:crypto'
+import type { Db } from '../db/pool.ts'
+
+export interface WindowRow {
+  id: string; source_id: string; subject_id: string | null; subject_kind: string | null
+  from_event_id: number; to_event_id: number; event_count: number
+  first_occurred_at: number | null; last_occurred_at: number | null
+  closed_reason: string; state: string; attempts: number; next_attempt_at: number | null
+  last_error: string | null; closed_at: number; processed_at: number | null
+}
+export interface EventRow { id: number; external_id: string; subject_id: string | null; subject_kind: string | null; kind: string; occurred_at: number; received_at: number; actor: string; conversation: string; title: string; text: string }
+
+export interface WindowOpts { idleMinutes?: number; maxEvents?: number; maxSources?: number; scanEvents?: number }
+const newId = (): string => 'win_' + randomBytes(9).toString('base64url')
+
+interface Group { subjectId: string | null; subjectKind: string | null; events: EventRow[] }
+
+/** Split one subject's events into windows by idle gap / size; a trailing window stays open until it is idle. */
+function split(events: EventRow[], idleMs: number, maxEvents: number, now: number): { closed: EventRow[][]; openRemainder: number } {
+  const closed: EventRow[][] = []
+  let cur: EventRow[] = []
+  const flush = (): void => { if (cur.length > 0) { closed.push(cur); cur = [] } }
+  for (const e of events) {
+    const prev = cur[cur.length - 1]
+    if (prev !== undefined && (e.occurred_at - prev.occurred_at > idleMs || cur.length >= maxEvents)) flush()
+    cur.push(e)
+  }
+  if (cur.length === 0) return { closed, openRemainder: 0 }
+  const last = cur[cur.length - 1] as EventRow
+  const idleReached = now - last.occurred_at >= idleMs
+  const full = cur.length >= maxEvents
+  if (idleReached || full) flush()
+  else return { closed, openRemainder: cur.length }
+  return { closed, openRemainder: 0 }
+}
+
+/** Create windows for every analysed source. Idempotent: a `UNIQUE(source_id, subject_id, from_event_id)` guards replays. */
+export async function buildWindows(db: Db, opts: WindowOpts = {}, now = Date.now()): Promise<{ created: number; sources: number }> {
+  const idleMs = Math.max(1, opts.idleMinutes ?? 10) * 60_000
+  const maxEvents = Math.max(1, opts.maxEvents ?? 50)
+  const scanEvents = Math.min(Math.max(opts.scanEvents ?? 5_000, 1), 20_000)
+  const sources = (await db.query<{ id: string }>(
+    `SELECT s.id FROM information_sources s
+       LEFT JOIN extraction_policies p ON p.source_id = s.id
+      WHERE s.paused = false AND s.cloud_analysis = true AND COALESCE(p.default_level, 'approve') <> 'off'
+      ORDER BY s.created_at LIMIT $1`, [opts.maxSources ?? 50])).rows
+  let created = 0
+  for (const s of sources) {
+    const checkpoint = (await db.query<{ max: string | null }>(`SELECT MAX(to_event_id)::text AS max FROM source_windows WHERE source_id=$1`, [s.id])).rows[0]?.max
+    const after = checkpoint === null || checkpoint === undefined ? 0 : Number(checkpoint)
+    const events = (await db.query<EventRow>(
+      `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
+         FROM source_events WHERE source_id=$1 AND id > $2 ORDER BY id LIMIT $3`, [s.id, after, scanEvents])).rows
+    if (events.length === 0) continue
+    const groups = new Map<string, Group>()
+    for (const e of events) {
+      const key = e.subject_id ?? ''
+      const g = groups.get(key) ?? { subjectId: e.subject_id, subjectKind: e.subject_kind, events: [] }
+      g.events.push(e)
+      if (g.subjectKind === null && e.subject_kind !== null) g.subjectKind = e.subject_kind
+      groups.set(key, g)
+    }
+    for (const g of groups.values()) {
+      const { closed } = split(g.events, idleMs, maxEvents, now)
+      for (const win of closed) {
+        const first = win[0] as EventRow
+        const last = win[win.length - 1] as EventRow
+        const reason = g.subjectKind === 'meeting' ? 'meeting_end' : win.length >= maxEvents ? 'size' : 'idle'
+        const r = await db.query(
+          `INSERT INTO source_windows(id, source_id, subject_id, subject_kind, from_event_id, to_event_id, event_count, first_occurred_at, last_occurred_at, closed_reason, state, closed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'closed',$11) ON CONFLICT (source_id, subject_id, from_event_id) DO NOTHING`,
+          [newId(), s.id, g.subjectId, g.subjectKind, first.id, last.id, win.length, first.occurred_at, last.occurred_at, reason, now])
+        created += r.rowCount ?? 0
+      }
+    }
+  }
+  return { created, sources: sources.length }
+}
+
+/** Close the newest open tail of one source (the `分析` button / API "process now"). */
+export async function closePendingTail(db: Db, sourceId: string, now = Date.now()): Promise<{ created: number }> {
+  const checkpoint = (await db.query<{ max: string | null }>(`SELECT MAX(to_event_id)::text AS max FROM source_windows WHERE source_id=$1`, [sourceId])).rows[0]?.max
+  const after = checkpoint === null || checkpoint === undefined ? 0 : Number(checkpoint)
+  const events = (await db.query<EventRow>(
+    `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
+       FROM source_events WHERE source_id=$1 AND id > $2 ORDER BY id LIMIT 20000`, [sourceId, after])).rows
+  let created = 0
+  const groups = new Map<string, Group>()
+  for (const e of events) {
+    const key = e.subject_id ?? ''
+    const g = groups.get(key) ?? { subjectId: e.subject_id, subjectKind: e.subject_kind, events: [] }
+    g.events.push(e); groups.set(key, g)
+  }
+  for (const g of groups.values()) {
+    const first = g.events[0] as EventRow
+    const last = g.events[g.events.length - 1] as EventRow
+    const r = await db.query(
+      `INSERT INTO source_windows(id, source_id, subject_id, subject_kind, from_event_id, to_event_id, event_count, first_occurred_at, last_occurred_at, closed_reason, state, closed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'manual','closed',$10) ON CONFLICT (source_id, subject_id, from_event_id) DO NOTHING`,
+      [newId(), sourceId, g.subjectId, g.subjectKind, first.id, last.id, g.events.length, first.occurred_at, last.occurred_at, now])
+    created += r.rowCount ?? 0
+  }
+  return { created }
+}
+
+/** Atomically take the oldest due window for processing. */
+export async function claimWindow(db: Db, now = Date.now(), deadlineMs = 15 * 60_000): Promise<WindowRow | undefined> {
+  const r = await db.query<WindowRow>(
+    `UPDATE source_windows SET state='processing', attempts=attempts+1, next_attempt_at=$2
+      WHERE id = (SELECT id FROM source_windows
+                   WHERE state='closed' AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+                   ORDER BY closed_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+      RETURNING *`, [now, now + deadlineMs])
+  return r.rows[0]
+}
+
+/** Requeue windows whose processing deadline passed (a bot turn that never completed). Returns the number requeued. */
+export async function requeueStaleWindows(db: Db, now = Date.now()): Promise<number> {
+  const r = await db.query(
+    `UPDATE source_windows SET state='closed', next_attempt_at=null, last_error=COALESCE(last_error,'处理超时，已重新排队')
+      WHERE state='processing' AND next_attempt_at IS NOT NULL AND next_attempt_at <= $1`, [now])
+  return r.rowCount ?? 0
+}
+
+export async function completeWindow(db: Db, id: string, state: 'done' | 'skipped' | 'failed' | 'closed', o: { error?: string | undefined; retryAt?: number | undefined } = {}, now = Date.now()): Promise<void> {
+  await db.query(
+    `UPDATE source_windows SET state=$2, processed_at=$3, last_error=$4, next_attempt_at=$5 WHERE id=$1`,
+    [id, state, state === 'done' || state === 'skipped' ? now : null, o.error === undefined ? null : o.error.slice(0, 2000), o.retryAt ?? null])
+}
+
+/** Events of one window, in core order. */
+export async function windowEvents(db: Db, w: WindowRow, limit = 200): Promise<EventRow[]> {
+  return (await db.query<EventRow>(
+    `SELECT id, external_id, subject_id, subject_kind, kind, occurred_at, received_at, actor, conversation, title, text
+       FROM source_events WHERE source_id=$1 AND id BETWEEN $2 AND $3 ORDER BY id LIMIT $4`,
+    [w.source_id, w.from_event_id, w.to_event_id, limit])).rows
+}
+
+/** Queue depth for the source page. */
+export async function windowStats(db: Db, sourceId?: string): Promise<{ sourceId: string; pending: number; processing: number; lastProcessedAt: number | null; lastError: string | null }[]> {
+  const rows = (await db.query<{ source_id: string; pending: string; processing: string; last_processed_at: number | null; last_error: string | null }>(
+    `SELECT source_id,
+            count(*) FILTER (WHERE state='closed')::text AS pending,
+            count(*) FILTER (WHERE state='processing')::text AS processing,
+            max(processed_at) AS last_processed_at,
+            (SELECT w2.last_error FROM source_windows w2 WHERE w2.source_id=w.source_id AND w2.last_error IS NOT NULL ORDER BY w2.closed_at DESC LIMIT 1) AS last_error
+       FROM source_windows w ${sourceId !== undefined ? 'WHERE source_id=$1' : ''} GROUP BY source_id`, sourceId !== undefined ? [sourceId] : [])).rows
+  return rows.map((r) => ({ sourceId: r.source_id, pending: Number(r.pending), processing: Number(r.processing), lastProcessedAt: r.last_processed_at, lastError: r.last_error }))
+}
+
+/** Old windows are deleted with their source; failed ones can be retried by the user. */
+export async function retryWindow(db: Db, id: string, now = Date.now()): Promise<boolean> {
+  const r = await db.query(`UPDATE source_windows SET state='closed', next_attempt_at=NULL, last_error=NULL WHERE id=$1 AND state IN ('failed','skipped')`, [id])
+  void now
+  return (r.rowCount ?? 0) > 0
+}

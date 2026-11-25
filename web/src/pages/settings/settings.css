@@ -128,6 +128,8 @@
 .settings-dev-head { display: flex; align-items: center; gap: var(--s3); width: 100%; min-height: 68px; padding: var(--s3) 0; text-align: left; }
 .settings-dev-head:hover { background: var(--surface-2); }
 .settings-dev-name { font-weight: 620; }
+/* one declared device tool: name · tier, read-only chip (presence/tools come from node.hello) */
+.settings-dev-tool { padding: 0 var(--s2); border: 1px solid var(--line); border-radius: var(--r-pill); color: var(--text-2); font-size: var(--fs-xs); line-height: 1.7; white-space: nowrap; }
 .settings-chev { flex: none; color: var(--text-3); transition: transform var(--t-micro); }
 .settings-chev.is-open { transform: rotate(180deg); }
 .settings-dev-body { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s2) 0 var(--s4) calc(32px + var(--s3)); }
@@ -234,6 +236,21 @@
 .onb-example svg { color: var(--text-3); flex: none; }
 .settings .list { margin: 0; padding: 0; list-style: none; }
 .onb .seg button { min-height: var(--tap); }
+.first-run-paused { min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: var(--s4); padding: max(var(--s4), calc((100vw - 560px) / 2)); }
+.onb-notice { padding: var(--s3); border-left: 3px solid var(--line-strong); background: var(--surface-2); font-size: var(--fs-sm); line-height: 1.65; }
+.onb .is-disabled { opacity: .55; cursor: default; }
+.onb-location, .onb-agent { display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r-control); }
+.onb-location .grow, .onb-agent .grow { min-width: 0; }
+.onb-location code, .onb-agent code, .onb-review code { display: block; overflow-wrap: anywhere; font-size: var(--fs-xs); color: var(--text-3); margin-top: var(--s1); }
+.onb-types { border: 1px solid var(--line); border-radius: var(--r-control); padding: var(--s3); display: flex; flex-wrap: wrap; gap: var(--s3); }
+.onb-types legend { padding: 0 var(--s1); font-size: var(--fs-sm); font-weight: 600; }
+.onb-types label, .onb-consent { display: flex; gap: var(--s2); align-items: flex-start; }
+.onb-types input, .onb-agent input, .onb-consent input { accent-color: var(--accent); margin-top: 3px; width: 16px; height: 16px; flex: none; }
+.onb-review { display: grid; grid-template-columns: auto 1fr; gap: var(--s3) var(--s4); border-block: 1px solid var(--line); padding-block: var(--s4); }
+.onb-review dt { color: var(--text-2); }
+.onb-review dd { margin: 0; overflow-wrap: anywhere; }
+.onb-consent { font-size: var(--fs-sm); line-height: 1.6; }
+@media (max-width: 719px) { .onb-location { flex-wrap: wrap; } .onb-location .grow { flex-basis: 100%; } .onb-review { grid-template-columns: 1fr; gap: var(--s1); } .onb-review dd { margin-bottom: var(--s3); } }
 
 /* Settings → Home: read-only layout preview */
 .settings-home-cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: var(--s4); }
@@ -243,3 +260,87 @@
 .settings-home-blocks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
 .settings-home-block { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); min-width: 0; }
 .settings-home-warn { color: var(--warn); }
+
+/* Reuse the complete live chat rather than a separate setup-only conversation. */
+.onb-assistant { position: fixed; z-index: 90; inset: 24px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r3); display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-lg); }
+.onb-assistant > header { display: flex; align-items: center; justify-content: space-between; padding: var(--s4); border-bottom: 1px solid var(--line); }
+.onb-assistant > .chat { flex: 1; min-height: 0; }
+@media (max-width: 700px) { .onb-assistant { inset: 0; border-radius: 0; } }
+
+/* Agent connection management (delete Bot / disconnect a local CLI). */
+.settings-agent-manage { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.settings-agent-manage:first-of-type { border-top: 0; }
+
+/* Q&A agent installer (no form): transcript + quick replies + one-line input. */
+.agent-setup { display: flex; flex-direction: column; gap: 10px; }
+.agent-setup-head { display: flex; align-items: center; gap: 6px; }
+.agent-chat { display: flex; flex-direction: column; gap: 8px; max-height: 340px; overflow: auto; padding: 6px 2px; }
+.agent-chat-msg { max-width: 88%; padding: 8px 10px; border-radius: 10px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; }
+.agent-chat-msg.is-agent { align-self: flex-start; background: var(--surface-2); border-top-left-radius: 3px; }
+.agent-chat-msg.is-user { align-self: flex-end; background: var(--accent-soft, var(--surface-3)); border-top-right-radius: 3px; }
+.agent-chat-running { display: flex; align-items: center; gap: 6px; }
+.agent-chat-card { align-self: stretch; display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; }
+.agent-chat-card code { word-break: break-all; }
+.agent-chat-quick { display: flex; gap: 8px; flex-wrap: wrap; }
+.agent-chat-input { display: flex; gap: 8px; }
+.agent-chat-input .input { flex: 1; }
+.spin { animation: agent-spin 1s linear infinite; }
+@keyframes agent-spin { to { transform: rotate(360deg); } }
+
+/* One-shot Agent installer panel: explanation list + form + result (no multi-step Q&A). */
+.agent-setup-lead { max-width: 70ch; }
+.agent-setup-explain { display: grid; gap: 8px; }
+.agent-setup-item { display: flex; flex-direction: column; gap: 2px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.agent-setup-item b { font-size: 13px; }
+.agent-setup-item span { font-size: 12.5px; line-height: 1.55; }
+.agent-setup-form { display: flex; flex-direction: column; gap: 10px; }
+.agent-setup-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.agent-setup-help { border-top: 1px dashed var(--line); padding-top: 6px; }
+.agent-setup-progress { display: flex; align-items: center; gap: 6px; }
+
+/* Phone-only first run: server connection only. */
+.mobile-setup { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: var(--s4); }
+.mobile-setup-card { width: min(520px, 100%); display: flex; flex-direction: column; gap: 14px; padding: 22px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-card, 0 10px 30px rgba(0,0,0,.06)); }
+.mobile-setup-badge { align-self: flex-start; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); font-size: 12px; font-weight: 650; letter-spacing: .02em; }
+.mobile-setup-card h1 { font-size: 22px; margin: 0; }
+.mobile-setup-current { display: flex; flex-direction: column; gap: 8px; }
+.mobile-setup-card .textarea, .mobile-setup-card .input { width: 100%; }
+
+/* Agent installer panel refresh: requirement grid + form card. */
+.agent-setup-head { align-items: flex-start; gap: 10px; }
+.agent-setup-badge { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: none; border-radius: 10px; background: var(--surface-3); color: var(--text); }
+.agent-setup-head > div > b { font-size: 14px; }
+.agent-setup-head p { margin-top: 2px; }
+.agent-setup-req-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.agent-setup-req { display: flex; gap: 9px; padding: 10px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); min-width: 0; }
+.agent-setup-req-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: none; border-radius: 8px; background: var(--surface-3); color: var(--text-2); }
+.agent-setup-req-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.agent-setup-req-body b { font-size: 12.5px; }
+.agent-setup-req-body p { margin: 0; font-size: 12px; line-height: 1.5; }
+.agent-setup-req-body p.settings-hint { font-size: 11.5px; color: var(--text-3); }
+.agent-setup-form-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.agent-setup-form-title { font-size: 13px; font-weight: 620; }
+.agent-setup-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.agent-setup-form-grid > .row, .agent-setup-form-grid > .is-wide, .agent-setup-form-grid > p { grid-column: 1 / -1; }
+.agent-setup-builtin { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+.agent-setup-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.agent-setup-actions .settings-hint { max-width: 60ch; }
+@media (max-width: 760px) {
+  .agent-setup-req-grid, .agent-setup-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Pairing dialog: intro + success layout (QR centered, code prominent). */
+.pair-intro { display: flex; gap: 10px; align-items: flex-start; }
+.pair-intro-icon { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: none; border-radius: 10px; background: var(--surface-2); }
+.pair-success-head { display: flex; align-items: center; gap: 7px; }
+.pair-success-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.pair-timer { margin-left: auto; font-variant-numeric: tabular-nums; }
+.pair-code { display: block; width: 100%; padding: 12px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2); font-family: var(--font-mono, monospace); font-size: 22px; letter-spacing: .12em; text-align: center; user-select: all; }
+.pair-qr-block { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 0; }
+.pair-qr-block img { border-radius: 10px; }
+.pair-link { font-size: 11px; color: var(--text-3); word-break: break-all; user-select: all; text-align: center; }
+
+/* Onboarding server step: one calm card instead of a loose field stack. */
+.onb-server-card { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.onb-server-card textarea { min-height: 58px; resize: vertical; }
+.onb-server-card .field-label { margin-bottom: 4px; }

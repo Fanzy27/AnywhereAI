@@ -23,12 +23,16 @@ export interface Agent {
   role: string
   kind: 'super' | 'server-bot' | 'device-bot' | 'cli' | 'external'
   deviceId: string | null    // null = server
+  deviceName?: string        // the computer this agent runs on (device agents only)
   state: AgentState
+  defaultPermission?: 'read' | 'write' | 'full'
   taskId?: string
   doing?: string             // one-line "what it is doing now"
   model: string
   tokensToday: number
   docScope: { read: string; write: string }
+  /** Native fork support reported by the device (`none` = the fork menu entry explains why it is unavailable). */
+  fork?: 'native' | 'snapshot' | 'none'
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'
@@ -105,15 +109,26 @@ export interface Session {
   id: string
   agentId: string
   title: string
+  noProject?: boolean
   cwd?: string                      // working directory on the device (CLI agents)
   engineRef?: string                // the CLI's own session id, used to resume (e.g. claude --resume <id>)
   state: SessionState
   startedBy: 'you' | 'chief' | 'device'   // 'device' = opened directly on the device, discovered & synced
   writes: boolean                   // holds the write lease for its cwd (max one writer per directory)
+  permissionMode?: 'read' | 'write' | 'full'
+  /** Reason of the latest finished turn: the list renders cancelled/error as interrupted. */
+  lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'
   taskId?: string
   lastAt: string
   queued?: number                   // messages waiting for the current turn to finish
   todoIds?: string[]                // todos this session works on (a todo has many sessions over time; a session ≥ 0 todos)
+  /** Model / reasoning effort the session runs with (device catalogue; absent = engine default). */
+  model?: string
+  effort?: string
+  /** Who chose the title: default = placeholder, auto = first user message, engine = the CLI's own name, user = renamed by hand. */
+  titleSource?: 'default' | 'auto' | 'user' | 'engine'
+  /** Open approvals / questions this session is waiting on (badge in lists). */
+  pendingCount?: number
 }
 
 export interface ChatMsg {

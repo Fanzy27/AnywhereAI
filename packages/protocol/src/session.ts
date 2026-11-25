@@ -16,13 +16,23 @@ export const SessionMetaSchema = looseObject({
   deviceId: Id.nullable().optional(),
   title: z.string().max(500),
   cwd: z.string().max(4_096).optional(),
+  /** No named project selected; runtime still uses the device default directory. */
+  noProject: z.boolean().optional(),
   /** The engine's own session id, used to resume. */
   engineRef: z.string().max(500).optional(),
   state: SessionStateSchema,
   startedBy: StartedBySchema,
   /** Holds the write lease for `cwd`. */
   writes: z.boolean(),
+  permissionMode: z.enum(['read','write','full']).optional(),
   taskId: Id.optional(),
+  /** Model / reasoning effort the session runs with (from the device catalogue; absent = engine default). */
+  model: z.string().max(200).optional(),
+  effort: z.string().max(100).optional(),
+  /** Who chose the title: `default` = placeholder, `auto` = first user message, `engine` = the CLI's own name, `user` = renamed by hand. */
+  titleSource: z.enum(['default', 'auto', 'user', 'engine']).optional(),
+  /** Open approvals/questions this session is waiting on (for lists and the inbox badge). */
+  pendingCount: z.number().int().min(0).optional(),
   /** Messages waiting for the current turn to finish. */
   queued: z.number().int().min(0).optional(),
   privacy: SessionPrivacySchema.optional(),
@@ -35,5 +45,7 @@ export const SessionMetaSchema = looseObject({
   lastSeq: Seq.optional(),
   /** Number of completed turns. */
   turnCount: z.number().int().min(0).optional(),
+  /** Reason of the most recently finished turn (the session list renders `cancelled`/`error` as an interrupted marker). */
+  lastTurnReason: z.enum(['done', 'cancelled', 'error', 'overflow']).optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

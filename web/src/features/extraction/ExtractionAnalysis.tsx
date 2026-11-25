@@ -1,0 +1,267 @@
+/**
+ * Source detail → Analysis (design §9 step 2): model configuration, window queue, 24h usage, the graded approval
+ * preset and the recent windows. Honest by construction: everything shown comes from
+ * `GET /sources/:id/analysis` / `GET /windows`; an unconfigured model says so instead of pretending to work.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Play, RefreshCw } from 'lucide-react'
+import { useLang, useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { isApiError } from '../../lib/api/client'
+import { Button, ConfirmDialog, Skeleton, cx } from '../../ui'
+import {
+  analysisUnavailableReason, errorCodeOf, getAnalysis, listWindows, policyPresetOf, putPolicy, retryWindow, runAnalysis,
+  type AnalysisBlockReason, type CandidateKind, type PolicyPreset, type SourceAnalysis, type SourceWindow,
+} from '../../lib/api/extraction'
+import { errText } from '../live/errors'
+import './extraction.css'
+
+const PRESETS: PolicyPreset[] = ['conservative', 'daily', 'hands_off']
+const CANDIDATE_KINDS: CandidateKind[] = ['doc_patch', 'todo', 'task']
+
+export function SourceAnalysis({ sourceId }: { sourceId: string }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const [status, setStatus] = useState<SourceAnalysis | null>(null)
+  const [windows, setWindows] = useState<SourceWindow[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [running, setRunning] = useState(false)
+  const [runError, setRunError] = useState<string | null>(null)
+  const [policyBusy, setPolicyBusy] = useState(false)
+  const [policyError, setPolicyError] = useState<string | null>(null)
+  const [pendingPreset, setPendingPreset] = useState<PolicyPreset | null>(null)
+  const [retrying, setRetrying] = useState<string | null>(null)
+  const [windowError, setWindowError] = useState<string | null>(null)
+  const alive = useRef(true)
+
+  const load = useCallback(async (): Promise<void> => {
+    setLoading(true); setError(null)
+    try {
+      const [analysis, list] = await Promise.all([getAnalysis(sourceId), listWindows(sourceId)])
+      if (!alive.current) return
+      setStatus(analysis); setWindows(list)
+    } catch (e) {
+      if (alive.current) setError(errorCodeOf(e))
+    } finally {
+      if (alive.current) setLoading(false)
+    }
+  }, [sourceId])
+
+  useEffect(() => {
+    alive.current = true
+    void load()
+    return () => { alive.current = false }
+  }, [load])
+
+  const fmtTime = (ms: number | undefined): string =>
+    ms ? new Date(ms).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : t('sources.analysis.status.never')
+
+  const runNow = async (): Promise<void> => {
+    if (running || status === null) return
+    setRunning(true); setRunError(null)
+    try {
+      const r = await runAnalysis(sourceId)
+      const empty = r.windows === 0 && r.candidates === 0 && r.proposals === 0
+      toast(empty ? t('sources.analysis.runNone') : t('sources.analysis.runResult', { windows: r.windows, candidates: r.candidates, proposals: r.proposals }), { tone: 'ok' })
+      await load()
+    } catch (e) {
+      const code = errorCodeOf(e)
+      if (code === 'E_ANALYSIS_UNAVAILABLE') {
+        const message = isApiError(e) ? e.message : undefined
+        setRunError(t(`sources.analysis.runBlocked.${analysisUnavailableReason(message)}`))
+      } else {
+        setRunError(t('sources.analysis.runFailed', { error: errText(t, code) }))
+      }
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const savePreset = async (preset: PolicyPreset): Promise<void> => {
+    if (policyBusy) return
+    setPolicyBusy(true); setPolicyError(null)
+    try {
+      const policy = await putPolicy(sourceId, { preset })
+      setStatus((s) => (s ? { ...s, policy } : s))
+      toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
+    } catch (e) {
+      setPolicyError(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }))
+    } finally {
+      setPolicyBusy(false); setPendingPreset(null)
+    }
+  }
+
+  const choosePreset = (preset: PolicyPreset): void => {
+    if (!status || policyBusy || preset === currentPreset) return
+    // "Hands off" is an explicit opt-in with a confirmation (design §12.2): say what it does before saving.
+    if (preset === 'hands_off') { setPendingPreset(preset); return }
+    void savePreset(preset)
+  }
+
+  const retry = async (id: string): Promise<void> => {
+    if (retrying !== null) return
+    setRetrying(id); setWindowError(null)
+    try {
+      const ok = await retryWindow(id)
+      if (!ok) setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, 'E_CONFLICT') }))
+      else {
+        toast(t('sources.analysis.windows.retried'), { tone: 'ok' })
+        setWindows(await listWindows(sourceId))
+      }
+    } catch (e) {
+      setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, errorCodeOf(e)) }))
+    } finally {
+      setRetrying(null)
+    }
+  }
+
+  const currentPreset = status ? policyPresetOf(status.policy) : undefined
+  const blocked: AnalysisBlockReason | null =
+    status === null ? null
+      : status.paused ? 'paused'
+      : !status.cloudAnalysis ? 'cloud_off'
+      : !status.configured ? 'model'
+      : null
+  const counts = status === null ? [] : CANDIDATE_KINDS.map((kind) => [kind, status.candidates24h[kind] ?? 0] as const).filter(([, n]) => n > 0)
+
+  if (loading && status === null) {
+    return (
+      <div className="sources-analysis" role="status" aria-label={t('sources.analysis.loading')}>
+        <Skeleton w="35%" h={18} />
+        <div className="sources-analysis-stats">{[0, 1, 2].map((i) => <Skeleton key={i} w="100%" h={42} />)}</div>
+      </div>
+    )
+  }
+  if (status === null) {
+    return (
+      <div className="sources-analysis">
+        <p className="sources-error" role="alert">
+          {t('sources.analysis.loadError', { error: errText(t, error ?? 'E_NETWORK') })}{' '}
+          <button type="button" className="ext-link" onClick={() => void load()}>{t('sources.analysis.retry')}</button>
+        </p>
+      </div>
+    )
+  }
+
+  return (
+    <div className="sources-analysis">
+      <div className="row between gap-3 wrap">
+        <div className="sources-analysis-head">
+          <h3>{t('sources.analysis.title')}</h3>
+          <p>{t('sources.analysis.sub')}</p>
+        </div>
+        <Button variant="ghost" icon={RefreshCw} aria-label={t('sources.analysis.refresh')} disabled={loading} onClick={() => void load()} />
+      </div>
+
+      {error && (
+        <p className="sources-error" role="alert">
+          {t('sources.analysis.loadError', { error: errText(t, error) })}{' '}
+          <button type="button" className="ext-link" onClick={() => void load()}>{t('sources.analysis.retry')}</button>
+        </p>
+      )}
+
+      {!status.configured && (
+        <div className="sources-analysis-note">
+          <strong>{t('sources.analysis.unconfigured.title')}</strong>
+          <p>{t('sources.analysis.unconfigured.body')}</p>
+        </div>
+      )}
+      {status.paused && <p className="sources-warning">{t('sources.analysis.paused')}</p>}
+      {!status.cloudAnalysis && <p className="sources-warning">{t('sources.analysis.cloudOff')}</p>}
+      {status.lastError && <p className="sources-warning">{t('sources.analysis.lastError', { error: status.lastError })}</p>}
+
+      <dl className="sources-analysis-stats">
+        <div>
+          <dt>{t('sources.analysis.status.pending')}</dt>
+          <dd className="tabular">{status.pendingWindows}</dd>
+        </div>
+        <div>
+          <dt>{t('sources.analysis.status.processing')}</dt>
+          <dd className="tabular">{status.processingWindows}</dd>
+        </div>
+        <div>
+          <dt>{t('sources.analysis.status.last')}</dt>
+          <dd>{fmtTime(status.lastProcessedAt)}</dd>
+        </div>
+        <div>
+          <dt>{t('sources.analysis.status.model')}</dt>
+          <dd>{status.model ?? t('sources.analysis.status.modelUnknown')}</dd>
+        </div>
+        <div>
+          <dt>{t('sources.analysis.candidates24h')}</dt>
+          <dd>{counts.length > 0
+            ? counts.map(([kind, n]) => `${t(`sources.analysis.kind.${kind}`)} ${n}`).join(' · ')
+            : t('sources.analysis.candidates24h.none')}</dd>
+        </div>
+        <div>
+          <dt>{t('sources.analysis.tokens24h')}</dt>
+          <dd className="tabular">{status.tokens24h.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')}</dd>
+        </div>
+      </dl>
+
+      <div className="sources-analysis-run">
+        <Button variant="primary" icon={Play} disabled={running || blocked !== null} onClick={() => void runNow()}>
+          {running ? t('sources.analysis.running') : t('sources.analysis.run')}
+        </Button>
+        {blocked && <p className="sources-analysis-hint">{t(`sources.analysis.runBlocked.${blocked}`)}</p>}
+        {runError && <p className="sources-error" role="alert">{runError}</p>}
+      </div>
+
+      <div className="sources-analysis-policy">
+        <h3>{t('sources.analysis.policy.title')}</h3>
+        <p>{t('sources.analysis.policy.sub')}</p>
+        {policyError && <p className="sources-error" role="alert">{policyError}</p>}
+        <div className="sources-analysis-presets" role="group" aria-label={t('sources.analysis.policy.title')}>
+          {PRESETS.map((preset) => {
+            const selected = currentPreset === preset
+            const hintKey = preset === 'hands_off' ? 'sources.analysis.policy.handsOffHint' : `sources.analysis.policy.${preset}Hint`
+            return (
+              <button key={preset} type="button" className={cx('sources-analysis-preset', selected && 'is-selected')}
+                aria-pressed={selected} disabled={policyBusy} onClick={() => choosePreset(preset)}>
+                <strong>{t(`sources.analysis.policy.${preset}`)}</strong>
+                <span>{t(hintKey)}</span>
+              </button>
+            )
+          })}
+        </div>
+        {currentPreset === undefined && <p className="sources-analysis-hint">{t('sources.analysis.policy.customHint')}</p>}
+      </div>
+
+      <div className="sources-analysis-windows">
+        <h3>{t('sources.analysis.windows.title')}</h3>
+        {windows.length === 0 ? (
+          <p className="ext-faint">{t('sources.analysis.windows.empty')}</p>
+        ) : (
+          <ol className="sources-window-list">
+            {windows.slice(0, 5).map((w) => (
+              <li key={w.id}>
+                <div className="row gap-2 wrap">
+                  <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
+                  <span className="faint">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
+                  <time className="faint">{fmtTime(w.closedAt)}</time>
+                  {w.state === 'failed' && (
+                    <Button size="sm" variant="ghost" disabled={retrying !== null} onClick={() => void retry(w.id)}>
+                      {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
+                    </Button>
+                  )}
+                </div>
+                {w.lastError && <p className="ext-error">{w.lastError}</p>}
+              </li>
+            ))}
+          </ol>
+        )}
+        {windowError && <p className="sources-error" role="alert">{windowError}</p>}
+      </div>
+
+      <ConfirmDialog
+        open={pendingPreset === 'hands_off'}
+        title={t('sources.analysis.policy.confirmTitle')}
+        body={t('sources.analysis.policy.confirmBody')}
+        confirmLabel={t('sources.analysis.policy.confirmCta')}
+        onClose={() => setPendingPreset(null)}
+        onConfirm={() => { if (pendingPreset) void savePreset(pendingPreset) }}
+      />
+    </div>
+  )
+}

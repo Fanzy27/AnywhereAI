@@ -8,6 +8,7 @@ const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' |
 
 export const ConfigSchema = z.object({
   AA_DATA_DIR: z.string().min(1),
+  AA_VAULT: z.string().min(1).optional(),
   AA_DB_URL: z.string().min(1).optional(),
   AA_HOST: z.string().default('127.0.0.1'),
   AA_PORT: int(8787, 0, 65_535),
@@ -43,6 +44,33 @@ export const ConfigSchema = z.object({
   /** a running session without new events for this long is reported to the Chief as stuck */
   AA_CHIEF_STUCK_MIN: int(15, 1, 10_080),
   AA_CHIEF_BOARD_CHARS: int(2_500, 500, 20_000),
+  /** extraction pipeline: OpenAI-compatible model provider. Empty base URL/key = analysis off (nothing is faked). */
+  AA_LLM_BASE_URL: z.string().url().max(500).optional(),
+  AA_LLM_API_KEY: z.string().min(1).max(1000).optional(),
+  AA_LLM_MODEL: z.string().min(1).max(200).default('deepseek-v4.1-flash'),
+  AA_LLM_SCREEN_MODEL: z.string().min(1).max(200).optional(),
+  AA_LLM_TIMEOUT_MS: int(120_000, 1_000, 600_000),
+  AA_LLM_MAX_TOKENS: int(4_000, 256, 32_000),
+  /** master switch of the monitor worker (also requires a model) */
+  AA_EXTRACT_ENABLED: bool.default(true),
+  AA_EXTRACT_INTERVAL_MS: int(60_000, 5_000, 3_600_000),
+  AA_EXTRACT_WINDOW_IDLE_MIN: int(10, 1, 10_080),
+  AA_EXTRACT_WINDOW_MAX_EVENTS: int(50, 5, 500),
+  /** cheap pre-screen before the extraction call; per-source off is not a thing yet (docs say it is, code keeps one switch) */
+  AA_EXTRACT_SCREEN: bool.default(true),
+  /** who runs extraction: 'worker' = core calls the model directly (default); 'bot' = hand each window to the 监控员 server-bot */
+  /** who runs extraction windows: 'auto' = use the 监控员 bot when it is online, else the core worker (same model config as the Super Agent when it runs in the runtime);
+   *  'bot' = only the bot; 'worker' = only the core worker (needs AA_LLM_*). */
+  AA_MONITOR_MODE: z.enum(['auto', 'worker', 'bot']).default('auto'),
+  /** agent id of the monitor bot (used by AA_MONITOR_MODE=auto/bot; it must be a server-bot declared by a device) */
+  AA_MONITOR_AGENT_ID: z.string().min(1).max(200).default('ag_monitor'),
+  /** a window handed to the bot must be completed within this many minutes, else it is requeued */
+  AA_MONITOR_BOT_TIMEOUT_MIN: int(15, 2, 240),
+  /** who turns a task candidate into a concrete proposal: 'anywhere' = wake Anywhere and let it write the proposal (default);
+   *  'worker' = Core calls the model directly (no wake, used when no Chief runtime is configured) */
+  AA_MONITOR_ASSESS: z.enum(['anywhere', 'worker']).default('anywhere'),
+  AA_EXTRACT_TOKENS_PER_DAY: int(300_000, 0, 100_000_000),
+  AA_EXTRACT_CANDIDATES_PER_DAY: int(500, 0, 100_000),
   AA_PGVECTOR: bool.default(false),
   AA_SETUP_MAX_FAILURES: int(5, 1, 100),
   AA_SETUP_LOCK_SEC: int(900, 10, 86_400),
@@ -68,5 +96,5 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const clean = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== ''))
   const r = ConfigSchema.safeParse(clean)
   if (!r.success) throw new Error('invalid configuration: ' + r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
-  return { ...r.data, AA_DATA_DIR: validateDataDir(r.data.AA_DATA_DIR), AA_DB_URL: r.data.AA_DB_URL, AA_ADMIN_TOKEN: r.data.AA_ADMIN_TOKEN }
+  return { ...r.data, ...(r.data.AA_VAULT?{AA_VAULT:validateDataDir(r.data.AA_VAULT)}:{}), AA_DATA_DIR: validateDataDir(r.data.AA_DATA_DIR), AA_DB_URL: r.data.AA_DB_URL, AA_ADMIN_TOKEN: r.data.AA_ADMIN_TOKEN }
 }

@@ -143,8 +143,8 @@ export class AnswerTracker {
 
 /* ---------------- late-joining clients: pending requests from the snapshot ---------------- */
 export type PendingCard =
-  | { kind: 'approval'; id: string; options: { id: string; kind: string; name: string }[] }
-  | { kind: 'question'; id: string; questions: { id: string; text: string }[] }
+  | { kind: 'approval'; id: string; options: { id: string; kind: string; name: string }[]; action?: string; detail?: string }
+  | { kind: 'question'; id: string; questions: NonNullable<PendingRequestSummary['questions']>; persistent?: boolean }
   | { kind: 'unknown'; id: string; rawKind: string }
 
 /**
@@ -155,8 +155,8 @@ export function pendingCards(details: readonly PendingRequestSummary[], knownIds
   const out: PendingCard[] = []
   for (const d of details) {
     if (knownIds.has(d.id)) continue
-    if (d.kind === 'approval' && d.options?.some((o) => o.id && (o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'deny'))) out.push({ kind: 'approval', id: d.id, options: d.options.filter((o) => o.id) })
-    else if (d.kind === 'question' && d.questions?.length) out.push({ kind: 'question', id: d.id, questions: d.questions.map((q) => ({ id: q.id, text: q.text })) })
+    if (d.kind === 'approval' && d.options?.some((o) => o.id && (o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'deny'))) out.push({ kind: 'approval', id: d.id, options: d.options.filter((o) => o.id), ...(d.action ? { action: d.action } : {}), ...(d.detail ? { detail: d.detail } : {}) })
+    else if (d.kind === 'question' && d.questions?.length) out.push({ kind: 'question', id: d.id, questions: d.questions.map((q) => ({ ...q, options: q.options ?? [] })), ...(d.persistent ? { persistent: true } : {}) })
     else out.push({ kind: 'unknown', id: d.id, rawKind: d.kind })
   }
   return out

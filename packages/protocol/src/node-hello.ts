@@ -82,6 +82,7 @@ export const AgentDeclSchema = looseObject({
   state: AgentReadinessSchema,
   name: z.string().max(200).optional(),
   capabilities: AgentCapabilitiesSchema,
+  defaultPermission: z.enum(['read','write','full']).optional(),
 })
 export type AgentDecl = z.infer<typeof AgentDeclSchema>
 
@@ -110,6 +111,7 @@ export const NodeHelloSchema = looseObject({
   paths: PathsPolicySchema,
   /** Increases whenever the declaration changes; the hub keeps the highest. */
   revision: Seq,
+  workspaceDefaults: looseObject({ cwd: z.string().max(4096), permissionMode:z.enum(['read','write','full']), recentProjects:z.array(z.string().max(4096)).max(20) }).optional(),
   /** Free-form, non-secret node build info. */
   meta: JsonObject.optional(),
 })

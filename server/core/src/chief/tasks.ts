@@ -10,15 +10,15 @@ import { scrubText } from '../digest/scrub.ts'
 
 interface TaskRow {
   id: string; title: string; goal: string; state: TaskState; agent_id: string | null; device_id: string | null; proposal_id: string | null; progress: number | null
-  done_when: string[]; result: string | null; evidence: unknown; session_ids: string[]; created_by: string; started_at: number; updated_at: number
+  done_when: string[]; result: string | null; evidence: unknown; session_ids: string[]; created_by: string; origin: string; started_at: number; updated_at: number
 }
-const COLS = 'id, title, goal, state, agent_id, device_id, proposal_id, progress, done_when, result, evidence, session_ids, created_by, started_at, updated_at'
+const COLS = 'id, title, goal, state, agent_id, device_id, proposal_id, progress, done_when, result, evidence, session_ids, created_by, origin, started_at, updated_at'
 export const TERMINAL: ReadonlySet<TaskState> = new Set(['done', 'cancelled'])
 
-export function rowToTask(r: TaskRow): Task & { evidence?: unknown; createdBy: string } {
+export function rowToTask(r: TaskRow): Task & { evidence?: unknown; createdBy: string; origin: string } {
   return {
     id: r.id, title: r.title, goal: r.goal, state: r.state, agentId: r.agent_id ?? '', startedAt: new Date(r.started_at).toISOString(), doneWhen: r.done_when, sessionIds: r.session_ids, updatedAt: r.updated_at,
-    createdBy: r.created_by,
+    createdBy: r.created_by, origin: r.origin,
     ...(r.device_id ? { deviceId: r.device_id } : {}), ...(r.proposal_id ? { proposalId: r.proposal_id } : {}), ...(r.progress !== null ? { progress: r.progress } : {}),
     ...(r.result !== null ? { result: r.result } : {}), ...(r.evidence != null ? { evidence: r.evidence } : {}),
   }
@@ -29,11 +29,11 @@ export class TaskService {
   private readonly now: () => number
   constructor(db: Db, now: () => number = Date.now) { this.db = db; this.now = now }
 
-  async create(by: string, i: { title: string; goal?: string | undefined; doneWhen?: string[] | undefined; agentId?: string | undefined; deviceId?: string | undefined }): Promise<ReturnType<typeof rowToTask>> {
+  async create(by: string, i: { title: string; goal?: string | undefined; doneWhen?: string[] | undefined; agentId?: string | undefined; deviceId?: string | undefined; origin?: 'chief' | 'user' | 'bot' | undefined }): Promise<ReturnType<typeof rowToTask>> {
     const t = this.now()
     const r = await this.db.query<TaskRow>(
-      `INSERT INTO tasks(id, title, goal, state, agent_id, device_id, done_when, created_by, started_at, updated_at) VALUES ($1,$2,$3,'queued',$4,$5,$6::jsonb,$7,$8,$8) RETURNING ${COLS}`,
-      [newId('tk'), scrubText(i.title).text.slice(0, 500), scrubText(i.goal ?? '').text.slice(0, 20_000), i.agentId ?? null, i.deviceId ?? null, JSON.stringify(i.doneWhen ?? []), by, t])
+      `INSERT INTO tasks(id, title, goal, state, agent_id, device_id, done_when, created_by, origin, started_at, updated_at) VALUES ($1,$2,$3,'queued',$4,$5,$6::jsonb,$7,$8,$9,$9) RETURNING ${COLS}`,
+      [newId('tk'), scrubText(i.title).text.slice(0, 500), scrubText(i.goal ?? '').text.slice(0, 20_000), i.agentId ?? null, i.deviceId ?? null, JSON.stringify(i.doneWhen ?? []), by, i.origin ?? 'user', t])
     return rowToTask(r.rows[0] as TaskRow)
   }
 

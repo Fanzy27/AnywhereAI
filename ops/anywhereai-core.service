@@ -1,0 +1,28 @@
+[Unit]
+Description=AnywhereAI core (embedded PostgreSQL)
+After=network.target
+
+[Service]
+Type=simple
+User=anywhereai
+Group=anywhereai
+WorkingDirectory=/opt/anywhereai/current
+Environment=AA_VAULT=/var/lib/anywhereai/vault
+Environment=HOME=/var/lib/anywhereai/home
+EnvironmentFile=/etc/anywhereai/core.env
+ExecStart=/opt/anywhereai/runtime/node-v24.22.3-linux-x64/bin/node packages/core/dist/main.js
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/anywhereai
+MemoryHigh=550M
+MemoryMax=700M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

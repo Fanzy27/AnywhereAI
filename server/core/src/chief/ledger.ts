@@ -3,7 +3,7 @@
  * Written BEFORE delivery (`intent`), then `delivered | failed | answered | stopped` referencing the intent. The table refuses UPDATE/DELETE (trigger).
  */
 import type { LedgerEntry, LedgerKind } from '@anywhereai/protocol'
-import type { Db } from '../db/pool.ts'
+import type { Db, Tx } from '../db/pool.ts'
 import { scrubText } from '../digest/scrub.ts'
 import { truncateText } from '../digest/summarize.ts'
 
@@ -28,15 +28,15 @@ export class MessageLedger {
   private readonly now: () => number
   constructor(db: Db, now: () => number = Date.now) { this.db = db; this.now = now }
 
-  private async insert(c: LedgerCtx, kind: LedgerKind, intentId: number | null, summary: string, details: Record<string, unknown>): Promise<number> {
-    const r = await this.db.query<{ id: number }>(
-      `INSERT INTO message_ledger(at, actor, tool, kind, intent_id, session_id, agent_id, device_id, request_id, task_id, from_session, summary, details)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb) RETURNING id`,
-      [this.now(), c.actor, c.tool, kind, intentId, c.sessionId ?? null, c.agentId ?? null, c.deviceId ?? null, c.requestId ?? null, c.taskId ?? null, c.fromSession ?? null, ledgerText(summary), JSON.stringify(details)])
+  private async insert(c: LedgerCtx, kind: LedgerKind, intentId: number | null, summary: string, details: Record<string, unknown>, q?: Tx): Promise<number> {
+    const sql = `INSERT INTO message_ledger(at, actor, tool, kind, intent_id, session_id, agent_id, device_id, request_id, task_id, from_session, summary, details)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb) RETURNING id`
+    const values = [this.now(), c.actor, c.tool, kind, intentId, c.sessionId ?? null, c.agentId ?? null, c.deviceId ?? null, c.requestId ?? null, c.taskId ?? null, c.fromSession ?? null, ledgerText(summary), JSON.stringify(details)]
+    const r = q ? await q.query<{id:number}>(sql,values) : await this.db.query<{id:number}>(sql,values)
     return r.rows[0]?.id as number
   }
   intent(c: LedgerCtx, summary: string, details: Record<string, unknown> = {}): Promise<number> { return this.insert(c, 'intent', null, summary, details) }
-  outcome(c: LedgerCtx, kind: Exclude<LedgerKind, 'intent'>, intentId: number, summary: string, details: Record<string, unknown> = {}): Promise<number> { return this.insert(c, kind, intentId, summary, details) }
+  outcome(c: LedgerCtx, kind: Exclude<LedgerKind, 'intent'>, intentId: number, summary: string, details: Record<string, unknown> = {}, q?: Tx): Promise<number> { return this.insert(c, kind, intentId, summary, details, q) }
 
   async list(f: { session?: string | undefined; actor?: string | undefined; tool?: string | undefined; kind?: string | undefined; since?: number | undefined; before?: number | undefined; limit: number }): Promise<{ entries: LedgerEntry[]; nextBefore: number | null }> {
     const w: string[] = []; const a: unknown[] = []

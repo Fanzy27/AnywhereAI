@@ -2,7 +2,11 @@
 // in tests and under the real dsh adapter (dsh-adapter.ts) in production.
 import { BoardInjector, BOARD_SOURCE_KIND } from './board.ts'
 import type { BridgeConfig } from './config.ts'
-import { EVENT_SOURCE_KIND, parseHubEvent, WakeQueue, type HubEvent } from './events.ts'
+
+/** Source kind for the hidden daily-digest prompt; the Web transcript drops it (the assistant reply stays). */
+export const DAILY_DIGEST_SOURCE_KIND = 'anywhere-daily-digest'
+const DAILY_POLL_MS = 30_000
+import { EVENT_SOURCE_KIND, isChiefDelivery, parseHubEvent, WakeQueue, type HubEvent } from './events.ts'
 import { createHubClient, mcpServerConfig, type FetchLike, type HubClient } from './hub-client.ts'
 import type { ChiefLocator } from './locator.ts'
 import { subscribe, type SubscribeOptions } from './sse.ts'
@@ -59,9 +63,13 @@ export class AnywhereBridge {
   private abort: AbortController | undefined
   private delivering: Promise<void> = Promise.resolve()
   private loop: Promise<void> | undefined
+  private dailyTimer: ReturnType<typeof setInterval> | undefined
+  private dailyBusy = false
+  private wakeTimer: ReturnType<typeof setInterval> | undefined
+  private wakeBusy = false
   streamState: 'idle' | 'connecting' | 'open' | 'closed' | 'error' = 'idle'
   /** Counters for tests and diagnostics (no content). */
-  readonly stats = { boardInjected: 0, boardSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, eventsSeen: 0 }
+  readonly stats = { boardInjected: 0, boardSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
 
   constructor(options: BridgeOptions) {
     this.config = options.config
@@ -100,7 +108,7 @@ export class AnywhereBridge {
     const { agent } = input
     if (!this.locator.isChief(agent.id)) return []
     // The first Chief session of a fresh team is recorded after its agent exists: mount lazily here.
-    if (this.config.mountMcp && !this.mounted.has(agent)) void this.ensureMcp(agent)
+    if (this.config.mountMcp) await this.ensureMcp(agent)
     if (!this.config.injectBoard || input.step !== 1) return []
     const decision = await this.board.next(agent.id, input.signal)
     if (decision.kind === 'skip') { this.stats.boardSkipped += 1; return [] }
@@ -120,11 +128,22 @@ export class AnywhereBridge {
     return held
   }
 
-  /** Start the events subscription. Idempotent. */
+  /** Start the events subscription + the Core-owned daily journal poll. Idempotent. */
   start(): void {
-    if (this.abort !== undefined || !this.config.wakeOnEvents) return
+    if (this.abort !== undefined) return
     const abort = new AbortController()
     this.abort = abort
+    // Daily digest runs independently of the wake stream: the Core decides due-ness; this poll only carries the prompt.
+    this.dailyTimer ??= setInterval(() => void this.dailyTick(), DAILY_POLL_MS)
+    this.dailyTimer.unref?.()
+    // Durable wake queue: this is now the wake transport. The SSE subscription below is still used for the board's
+    // event freshness counters, but it no longer starts extra turns (otherwise a queued wake and its SSE copy would both
+    // deliver). Existing dispatch receipts are enqueued by Core and arrive here exactly once.
+    if (this.config.wakeTransport === 'queue') {
+      this.wakeTimer ??= setInterval(() => void this.wakeTick(), 2_000)
+      this.wakeTimer.unref?.()
+    }
+    if (!this.config.wakeOnEvents) return
     this.loop = subscribe({
       hub: this.hub,
       backoffInitialMs: this.config.sseBackoffInitialMs,
@@ -139,6 +158,10 @@ export class AnywhereBridge {
         const event = parseHubEvent(message)
         if (event === undefined) return
         this.stats.eventsSeen += 1
+        // General activity updates the digest/board for on-demand inspection.
+        // Only an explicit dispatch receipt schedules a Chief model turn.
+        if (this.config.wakeTransport !== 'sse') return
+        if (!isChiefDelivery(event, this.config.ownSessionIds)) return
         this.wake.add(event)
       },
     }, abort.signal)
@@ -146,12 +169,35 @@ export class AnywhereBridge {
 
   async stop(): Promise<void> {
     this.wake.dispose()
+    if (this.dailyTimer !== undefined) { clearInterval(this.dailyTimer); this.dailyTimer = undefined }
+    if (this.wakeTimer !== undefined) { clearInterval(this.wakeTimer); this.wakeTimer = undefined }
     this.abort?.abort()
     await this.delivering
     await this.loop
     this.abort = undefined
     this.loop = undefined
     this.streamState = 'idle'
+  }
+
+  /** Poll the Core schedule; deliver a due hidden prompt to the Chief's normal session. */
+  private async dailyTick(): Promise<void> {
+    if (this.dailyBusy || this.abort?.signal.aborted === true) return
+    this.dailyBusy = true
+    try {
+      const r = await this.hub.dailyRun(this.abort?.signal)
+      if (typeof r.prompt !== 'string' || r.prompt === '') return
+      for (const sessionId of this.locator.chiefSessionIds()) {
+        const agent = await this.host.agentOf(sessionId)
+        if (agent === undefined) continue
+        agent.followup(this.host.makeMessage(r.prompt, DAILY_DIGEST_SOURCE_KIND))
+        this.stats.dailyDelivered++
+        return
+      }
+      this.stats.dailySkipped++
+      this.log.warn('anywhere-bridge: daily digest due but no Chief session could take it')
+    } finally {
+      this.dailyBusy = false
+    }
   }
 
   private deliverWake(text: string, events: HubEvent[]): void {
@@ -172,6 +218,37 @@ export class AnywhereBridge {
     }
     // No Chief session could take it: the events stay in the hub (board + agent_digest show them next turn).
     this.stats.wakesDropped += events.length
+  }
+
+  /** Claim up to 5 due wakes and deliver them as one message (batch window), then ack each. */
+  private async wakeTick(): Promise<void> {
+    if (this.wakeBusy || this.abort?.signal.aborted === true) return
+    this.wakeBusy = true
+    try {
+      const wakes: Array<{ id: number; kind: string; text: string; hidden?: boolean; payload?: Record<string, unknown> }> = []
+      for (let i = 0; i < 5; i++) {
+        const { wake } = await this.hub.nextWake(this.abort?.signal)
+        if (wake === undefined) break
+        wakes.push(wake)
+      }
+      if (wakes.length === 0) return
+      const text = wakes.map((w) => `[${w.kind}] ${w.text}`).join('\n\n---\n\n')
+      const hidden = wakes.every((w) => w.hidden === true)
+      for (const sessionId of this.locator.chiefSessionIds()) {
+        const agent = await this.host.agentOf(sessionId)
+        if (agent === undefined) continue
+        const kind = hidden ? DAILY_DIGEST_SOURCE_KIND : EVENT_SOURCE_KIND
+        agent.followup(this.host.makeMessage(text, kind))
+        for (const w of wakes) await this.hub.ackWake(w.id, true, undefined, this.abort?.signal)
+        this.stats.wakesDelivered += wakes.length
+        return
+      }
+      for (const w of wakes) await this.hub.ackWake(w.id, false, 'no Chief session could take the wake', this.abort?.signal)
+      this.stats.wakesDropped += wakes.length
+      this.log.warn(`anywhere-bridge: ${wakes.length} wakes due but no Chief session could take them`)
+    } finally {
+      this.wakeBusy = false
+    }
   }
 
   /** Resolves when every wake handed over so far has been delivered (tests, shutdown). */

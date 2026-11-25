@@ -91,6 +91,60 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
 
   // ── Chief runtime ───────────────────────────────────────────────────────────────────────────────────────
+  // ── daily journal automation (2026-11-24) ────────────────────────────────────────────────────────────────
+  app.get('/api/v1/daily-digest', async (req) => {
+    await userAuth(req)
+    if (!hub.dailyDigest) return { enabled: false, localTime: '22:00', timezone: 'Asia/Shanghai', lastRunDate: null }
+    return hub.dailyDigest.get()
+  })
+  app.patch('/api/v1/daily-digest', async (req) => {
+    await userAuth(req, 'write')
+    if (!hub.dailyDigest) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'daily digest is not configured')
+    const b = z.object({ enabled: z.boolean().optional(), localTime: z.string().max(5).optional(), timezone: z.string().min(1).max(80).optional() }).strict().parse(req.body ?? {})
+    return hub.dailyDigest.update(b)
+  })
+  // The Chief runtime polls this; Core claims the run atomically, so duplicate ticks/restarts cannot produce two reports.
+  app.post('/api/v1/daily-digest/run', async (req) => {
+    await chiefAuth(req)
+    if (!hub.dailyDigest) return { ok: false }
+    const r = await hub.dailyDigest.prepareRun()
+    return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
+  })
+  // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
+  app.get('/api/v1/chief/wakes/next', async (req) => {
+    await chiefAuth(req)
+    const w = await chief.wakes.claim()
+    return { wake: w ?? null }
+  })
+  app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
+    await chiefAuth(req)
+    const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
+    const b = z.object({ ok: z.boolean(), error: z.string().max(2_000).optional() }).parse(req.body ?? {})
+    const wake = await chief.wakes.ack(id, b.ok, b.error)
+    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','task_candidate','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review'])
+    if (b.ok && wake && hub.notifications && notifyKinds.has(wake.kind)) {
+      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘' }
+      await hub.notifications.create({ kind: wake.kind, title: labels[wake.kind] ?? 'Anywhere 主动提醒', body: wake.text, ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
+    }
+    return { ok: true }
+  })
+  // P2-4: a failed wake can be re-queued from the settings panel; only failed→pending, attempts are kept.
+  app.post('/api/v1/chief/wakes/:id/retry', async (req) => {
+    await chiefAuth(req)
+    const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
+    const wake = await chief.wakes.retry(id)
+    if (!wake) throw new ProtocolError('E_NOT_FOUND', 'wake not found or not failed')
+    return { ok: true, wake }
+  })
+  app.get('/api/v1/chief/wakes', async (req) => {
+    await userAuth(req)
+    return { ...(await chief.wakes.stats()), recent: await chief.wakes.recent(50) }
+  })
+  // P2-4: delivery observability (per-kind/status counts + recent 50 with attempts/errors/timestamps).
+  app.get('/api/v1/chief/wakes/observability', async (req) => {
+    await userAuth(req)
+    return chief.wakes.statsDetailed()
+  })
   app.get('/api/v1/chief/board', async (req) => {
     await chiefAuth(req)
     const b = await buildChiefBoard(hub.db, { maxChars: hub.cfg.AA_CHIEF_BOARD_CHARS, isOnline: (id) => hub.isOnline(id), offlineSince: (id) => hub.offlineSinceOf(id) })
@@ -107,7 +161,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     if (q.wait === false) return chief.events.since(after ?? 0, kinds)
     reply.hijack()
     const raw = reply.raw
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' })
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const ka = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
     ka.unref()

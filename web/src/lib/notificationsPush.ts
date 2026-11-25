@@ -1,0 +1,198 @@
+/**
+ * System-notification push for the durable `user_notifications` channel (P2-5 多渠道通知).
+ *
+ * The hub already stores user-facing notifications (`GET /api/v1/notifications`, read/dismiss/read-all). The settings
+ * page renders them, but a notification is only useful if it reaches the user while they are *not* looking at that page.
+ * This hook is the shell-level bridge:
+ *
+ *  - polls `GET /api/v1/notifications?status=unread&limit=20` every 30 s in live mode (demo mode is a no-op);
+ *  - shows one OS notification per newly-seen unread id via `notifyNow()` (Electron / Capacitor / Web Notification);
+ *  - remembers announced ids in localStorage (`aa.notifications.notified`), so a page refresh never repeats a toast;
+ *    entries are pruned after 7 days and the map is capped at 500 ids (same rules as `pendingNotifyPlan`);
+ *  - a notification that was marked read / dismissed simply stops being returned by the unread query, so it never
+ *    pops again; the id also stays "seen" if it somehow reappears;
+ *  - while the app window is in the foreground the toast is still shown by default; a future settings switch can pass
+ *    `notifyWhenForeground: false` to keep it quiet (the id is then recorded as handled — the in-app notification center
+ *    and the badge are the foreground channel);
+ *  - the same poll feeds the Shell's Settings/Notifications badge (unread count), replacing the separate
+ *    `limit=1` request the shell used to issue. One poll, one source of truth.
+ *
+ * Pure planning helpers (`newUnreadNotifications`, `pruneNotified`, `planPushTick`) are exported with no React / DOM so
+ * they can be unit-tested by bundling this file with esbuild (see the task report for the ad-hoc check).
+ */
+import { useEffect, useRef, useState } from 'react'
+import { hubClient, useLiveMode } from './api'
+import { notifyNow } from './native'
+
+/** localStorage key for announced notification ids. */
+export const NOTIFIED_KEY = 'aa.notifications.notified'
+/** Poll cadence: matches the Shell's old unread poll and the Core scheduler tick. */
+export const PUSH_POLL_MS = 30_000
+/** How many unread rows one poll reads; also the burst ceiling per tick. */
+export const PUSH_LIMIT = 20
+const KEEP_MS = 7 * 24 * 60 * 60 * 1000
+const MAX_SEEN = 500
+const FALLBACK_TITLE = 'AnywhereAI'
+
+export interface UserNotification {
+  id: number
+  kind?: string
+  title: string
+  body: string
+  ref?: string | null
+  priority?: number
+  agentId?: string | null
+  createdAt?: number
+  readAt?: number | null
+}
+
+/** Announced id → announcement timestamp (ms). Keys are stringified ids because localStorage is string-keyed. */
+export type NotifiedMap = Record<string, number>
+
+/**
+ * Drop entries older than `keepMs`, cap the map (oldest out) so localStorage cannot grow without bound.
+ * Same retention policy as the pending-request notifier: 7 days / 500 ids.
+ */
+export function pruneNotified(seen: NotifiedMap, now: number, keepMs = KEEP_MS, max = MAX_SEEN): NotifiedMap {
+  const out: [string, number][] = []
+  for (const [k, at] of Object.entries(seen)) {
+    if (Number.isFinite(at) && now - at < keepMs) out.push([k, at])
+  }
+  out.sort((a, b) => b[1] - a[1])
+  return Object.fromEntries(out.slice(0, max))
+}
+
+/** Unread notifications this client has never announced. Read/dismissed rows are ignored defensively. */
+export function newUnreadNotifications(seen: NotifiedMap, items: readonly UserNotification[]): UserNotification[] {
+  const fresh: UserNotification[] = []
+  for (const n of items) {
+    if (n.readAt != null) continue
+    if (seen[String(n.id)] !== undefined) continue
+    fresh.push(n)
+  }
+  return fresh
+}
+
+/** Text actually shown by the OS. Server-supplied title/body only; never invent content. */
+export function notificationText(n: UserNotification): { title: string; body: string } {
+  const title = (n.title ?? '').trim() || FALLBACK_TITLE
+  return { title: title.slice(0, 200), body: (n.body ?? '').trim().slice(0, 500) }
+}
+
+export interface PushTickOptions {
+  now: number
+  /** App window in the foreground? (document.visibilityState === 'visible'). */
+  foreground?: boolean
+  /** Show OS toasts while the app is focused. Default true; a future settings switch may turn this off. */
+  notifyWhenForeground?: boolean
+}
+
+export interface PushTickPlan {
+  /** Fresh unread ids handled by this tick (announced or recorded as handled under the foreground policy). */
+  handled: UserNotification[]
+  /** Notifications to hand to `notifyNow`, in server order (newest first). */
+  notify: UserNotification[]
+  /** Seen map after recording this tick's fresh ids (and pruning). Persist it when `handled` is non-empty. */
+  seen: NotifiedMap
+}
+
+/**
+ * Decide one poll's side effects. Pure: the hook only performs the I/O. Every fresh unread id is recorded as handled,
+ * even when the foreground policy suppressed the toast — that keeps "one notification per id" true and stops stale
+ * toasts from piling up for when the window is backgrounded.
+ */
+export function planPushTick(seen: NotifiedMap, items: readonly UserNotification[], opts: PushTickOptions): PushTickPlan {
+  const fresh = newUnreadNotifications(seen, items)
+  const suppressed = (opts.foreground ?? false) && opts.notifyWhenForeground === false
+  const next: NotifiedMap = { ...seen }
+  for (const n of fresh) next[String(n.id)] = opts.now
+  return { handled: fresh, notify: suppressed ? [] : fresh, seen: pruneNotified(next, opts.now) }
+}
+
+function storage(): Storage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch { return null }
+}
+
+/** Previously announced ids; {} when nothing is stored / storage is unavailable. */
+export function loadNotified(): NotifiedMap {
+  try {
+    const raw = storage()?.getItem(NOTIFIED_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return {}
+    const out: NotifiedMap = {}
+    for (const [k, at] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof at === 'number' && Number.isFinite(at)) out[k] = at
+    }
+    return out
+  } catch { return {} }
+}
+
+export function saveNotified(seen: NotifiedMap): void {
+  try { storage()?.setItem(NOTIFIED_KEY, JSON.stringify(seen)) } catch { /* storage full/unavailable: best effort */ }
+}
+
+/** True when the app window is visible (and not minimised). SSR/node-safe. */
+export function appInForeground(): boolean {
+  return typeof document === 'undefined' ? false : document.visibilityState === 'visible'
+}
+
+export interface NotificationPushOptions {
+  /** Poll cadence in ms; default 30 s. */
+  intervalMs?: number
+  /** Unread rows to fetch per poll; default 20. */
+  limit?: number
+  /** Show OS notifications while the window is focused; default true (a future settings item can pass false). */
+  notifyWhenForeground?: boolean
+}
+
+/**
+ * Mount once in the Shell. Polls unread `user_notifications` in live mode, pushes new ones as OS notifications and
+ * returns the current unread count for the nav badge. Returns 0 in demo mode / without a hub.
+ */
+export function useNotificationPush(opts: NotificationPushOptions = {}): number {
+  const live = useLiveMode()
+  const { intervalMs = PUSH_POLL_MS, limit = PUSH_LIMIT, notifyWhenForeground = true } = opts
+  const [unread, setUnread] = useState(0)
+  const seen = useRef<NotifiedMap | null>(null)
+  // Options are read through refs so changing them does not restart the poll (a new poll would re-notify nothing extra,
+  // but it would reset the badge to 0 while the first request is in flight).
+  const fgPolicy = useRef(notifyWhenForeground)
+  useEffect(() => { fgPolicy.current = notifyWhenForeground }, [notifyWhenForeground])
+
+  useEffect(() => {
+    if (!live) { setUnread(0); return }
+    let stopped = false
+    let inFlight = false
+    seen.current ??= loadNotified()
+    const tick = async () => {
+      if (stopped || inFlight) return
+      inFlight = true
+      try {
+        const r = await hubClient.get<{ notifications?: UserNotification[]; unread?: number }>('/api/v1/notifications', {
+          query: { status: 'unread', limit },
+        })
+        if (stopped) return
+        setUnread(Number.isFinite(r?.unread) ? Number(r.unread) : 0)
+        const plan = planPushTick(seen.current ?? {}, Array.isArray(r?.notifications) ? r.notifications : [], {
+          now: Date.now(),
+          foreground: appInForeground(),
+          notifyWhenForeground: fgPolicy.current,
+        })
+        seen.current = plan.seen
+        if (plan.handled.length > 0) saveNotified(plan.seen)
+        for (const n of plan.notify) {
+          const { title, body } = notificationText(n)
+          void notifyNow(title, body)
+        }
+      } catch { /* offline / hub gone: keep the last good unread count and retry next tick */ } finally { inFlight = false }
+    }
+    void tick()
+    const timer = setInterval(() => { void tick() }, Math.max(5_000, intervalMs))
+    return () => { stopped = true; clearInterval(timer) }
+  }, [live, intervalMs, limit])
+
+  return live ? unread : 0
+}

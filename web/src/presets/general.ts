@@ -15,6 +15,7 @@ const homeZh = md(
   '## side', '',
   '### 需要你', '', F3 + 'widget', 'inbox', F3, '',
   '### 快速记录', '', F3 + 'widget', 'capture', F3, '',
+  '### 日历', '', F3 + 'widget', 'calendar', F3, '',
 )
 const homeEn = md(
   '---', 'type: workbench', 'created: 2026-11-18', 'density: normal', 'accent: default', 'cards: bordered', 'greeting: true', '---', '',
@@ -27,6 +28,7 @@ const homeEn = md(
   '## side', '',
   '### Needs you', '', F3 + 'widget', 'inbox', F3, '',
   '### Quick capture', '', F3 + 'widget', 'capture', F3, '',
+  '### Calendar', '', F3 + 'widget', 'calendar', F3, '',
 )
 
 const notesGuideZh = md('---', 'type: guide', 'created: 2026-11-18', '---', '# notes/AGENTS.md · 笔记规则', '',

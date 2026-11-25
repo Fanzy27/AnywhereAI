@@ -239,3 +239,8 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-cards-divided .wb-widget { border-width: 1px 0 0; border-radius: 0; background: transparent; padding: var(--s4) 0 var(--s2); }
 .wb-cards-divided .wb-main-col > .wb-slot:first-child .wb-widget,
 .wb-cards-divided .wb-side-col > .wb-slot:first-child .wb-widget { border-top-color: transparent; }
+
+/* Todo due date / overdue status (home widget) */
+.wb-todo-due { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-sm); color: var(--text-3); white-space: nowrap; }
+.wb-todo-due.is-overdue { color: var(--danger, #d64545); font-weight: 500; }
+@media (max-width: 719px) { .wb-todo-due { font-size: 11px; } }

@@ -8,6 +8,7 @@ import { relTime } from '../../lib/format'
 import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
+import type { AgentAccess } from '../../lib/api/docBackend'
 import { validate, type Issue } from './validate'
 
 /* ---------- shared helpers ---------- */
@@ -47,7 +48,7 @@ export const SearchBox = forwardRef<HTMLInputElement, { value: string; onChange:
 })
 
 /* ---------- tree ---------- */
-export function Tree({ nodes, current, open, toggle, onOpen, recentAgent, iconOf }: { nodes: DocNode[]; current?: string; open: Set<string>; toggle: (p: string) => void; onOpen: (p: string) => void; recentAgent: (n: DocNode) => boolean; iconOf?: (n: DocNode) => LucideIcon | undefined }) {
+export function Tree({ nodes, current, open, toggle, onOpen, onContextMenu, recentAgent, iconOf }: { nodes: DocNode[]; current?: string; open: Set<string>; toggle: (p: string) => void; onOpen: (p: string) => void; onContextMenu?: (e: React.MouseEvent, n: DocNode) => void; recentAgent: (n: DocNode) => boolean; iconOf?: (n: DocNode) => LucideIcon | undefined }) {
   const t = useT()
   const visible = nodes.filter((n) => n.zone !== 'sealed')
   const hasAgent = (n: DocNode): boolean => recentAgent(n) || !!n.children?.some(hasAgent)
@@ -55,18 +56,21 @@ export function Tree({ nodes, current, open, toggle, onOpen, recentAgent, iconOf
     const isFolder = n.type === 'folder'
     const kids = (n.children ?? []).filter((c) => c.zone !== 'sealed')
     const expanded = open.has(n.path)
-    const Ic = isFolder ? (iconOf?.(n) ?? (expanded ? FolderOpen : Folder)) : typeIcon(n.type)
+    const Ic = isFolder ? (iconOf?.(n) ?? (expanded ? FolderOpen : Folder)) : (iconOf?.(n) ?? typeIcon(n.type))
     const dot = isFolder ? (!expanded && hasAgent(n)) : recentAgent(n)
     return (
       <li key={n.id} role="none">
-        <div className={cx('docs-trow', current === n.path && 'is-cur')} style={{ ['--depth' as string]: depth }}>
+        <div className={cx('docs-trow', current === n.path && 'is-cur')} style={{ ['--depth' as string]: depth }}
+          onContextMenu={onContextMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, n) } : undefined}>
           {kids.length ? (
             <button className="docs-tchev" onClick={() => toggle(n.path)} aria-label={t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title })} aria-expanded={expanded}>
               {expanded ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
             </button>
           ) : <span className="docs-tchev docs-tchev-0" aria-hidden />}
           <button className="docs-tlabel" role="treeitem" aria-selected={current === n.path} aria-current={current === n.path ? 'page' : undefined} aria-expanded={kids.length ? expanded : undefined}
-            onClick={() => onOpen(n.path)}>
+            aria-label={isFolder ? t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title }) : n.title}
+            onClick={() => { if (isFolder) toggle(n.path); else onOpen(n.path) }}
+            onDoubleClick={isFolder ? () => onOpen(n.path) : undefined}>
             <Ic size={16} strokeWidth={1.75} aria-hidden />
             <span className="clamp-1">{n.title}</span>
             <ZoneMark zone={n.zone} />
@@ -144,7 +148,7 @@ export function NotFound({ path, onHome }: { path: string; onHome: () => void })
 }
 
 /* ---------- about panel ---------- */
-export function AboutPanel({ node, zone, backlinks, revs, onOpen, hideTitle }: { node: DocNode; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; onOpen: (p: string) => void; hideTitle?: boolean }) {
+export function AboutPanel({ node, zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle }: { node: DocNode; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean }) {
   const t = useT(); const lang = useLang()
   const authors = useMemo(() => { const seen = new Map<string, boolean>(); revs.forEach((r) => { if (!seen.has(r.by)) seen.set(r.by, r.agent) }); return [...seen.entries()].slice(0, 4) }, [revs])
   return (
@@ -155,6 +159,14 @@ export function AboutPanel({ node, zone, backlinks, revs, onOpen, hideTitle }: {
         <div className="docs-about-b">
           <div className="row gap-2">{zone === 'personal' ? <Lock size={14} aria-hidden /> : zone === 'system' ? <Settings size={14} aria-hidden /> : <Folder size={14} aria-hidden />}<strong>{t(`docs.zone.${zone}`)}</strong></div>
           <p className="muted">{t(`docs.perm.${zone}`)}</p>
+          <label className="stack gap-1 docs-agent-access">
+            <span className="faint">{t('docs.about.agentAccess')}</span>
+            <select className="select" value={access ?? 'open'} onChange={(e) => onAccessChange?.(e.target.value as AgentAccess)} aria-label={t('docs.about.agentAccess')}>
+              <option value="open">{t('docs.about.agentAccess.open')}</option>
+              <option value="read">{t('docs.about.agentAccess.read')}</option>
+            </select>
+            <span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>{t('docs.about.agentAccessHint')}</span>
+          </label>
         </div>
       </section>
       <section aria-label={t('docs.about.authors')}>

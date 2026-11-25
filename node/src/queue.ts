@@ -5,7 +5,7 @@
  * session-message-queue.md, Apache-2.0).
  */
 import { randomUUID } from 'node:crypto'
-import { QUEUE_LIMIT, type DeliverWhen } from '@anywhereai/protocol'
+import { QUEUE_LIMIT, type DeliverWhen, type InputOrigin } from '@anywhereai/protocol'
 import type { AdapterSession } from './adapters/index.ts'
 
 export interface QueueEntry {
@@ -13,7 +13,7 @@ export interface QueueEntry {
   clientMessageId?: string
   text: string
   when: DeliverWhen
-  origin?: { kind: string; source?: string }
+  origin?: InputOrigin
   interruptRequested?: boolean
   enqueuedAt: number
 }
@@ -54,11 +54,11 @@ export class SessionQueue {
     const when = entry.when
     const idle = session.state() === 'idle'
     if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle')) {
-      await session.prompt(inputId, entry.text)
+      await session.prompt(inputId, entry.text, entry.origin)
       return { landed: 'prompt' }
     }
     if (!idle && when === 'now' && session.canSteer() && session.steer !== undefined) {
-      const ok = await session.steer!(inputId, entry.text)
+      const ok = await session.steer!(inputId, entry.text, entry.origin)
       if (ok) return { landed: 'steer' }
     }
     if (!idle && when === 'interrupt' && session.cancel !== undefined) {

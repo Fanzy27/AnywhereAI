@@ -17,7 +17,15 @@ const F = await load('../src/lib/agentEvents.ts')
 const DS = await load('../src/features/live/docSync.ts')
 const A = await load('../src/lib/api/answers.ts')
 const MT = await load('../../packages/protocol/src/methods.ts')
+const PN = await load('../src/lib/pendingNotifyPlan.ts')
+const LIB = await load('../src/lib/api/inbox.ts')
 const AU = await load('../src/features/chat/answerUi.ts')
+const H = await load('../src/lib/api/hub.ts')
+const CAT = await load('../src/lib/api/catalog.ts')
+const INB = await load('../src/lib/api/inbox.ts')
+const BU = await load('../src/features/chat/botUi.ts')
+const IM = await load('../src/features/inspector/model.ts')
+const X = await load('../src/lib/api/extraction.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -63,6 +71,11 @@ await ok('POST is never retried; a lost connection is E_OUTCOME_UNKNOWN', async 
   await assert.rejects(mk(async () => { calls++; throw new TypeError('socket hang up') }).post('/x', {}), (e) => e.code === 'E_OUTCOME_UNKNOWN'); assert.equal(calls, 1)
   calls = 0
   await assert.rejects(mk(async () => { calls++; return res(503, { error: { code: 'E_DEVICE_OFFLINE', message: 'x' } }) }).post('/x', {}), (e) => e.code === 'E_DEVICE_OFFLINE'); assert.equal(calls, 1)
+  for (const method of ['PATCH','DELETE']) {
+    calls=0
+    await assert.rejects(mk(async (_u,init)=>{calls++;assert.equal(init.method,method);throw new TypeError('socket hang up')}).request(method,'/x',{body:{paused:true}}),e=>e.code==='E_OUTCOME_UNKNOWN')
+    assert.equal(calls,1)
+  }
 })
 await ok('abort: an aborted signal maps to E_ABORTED and stops retrying', async () => {
   const ctl = new AbortController(); let calls = 0
@@ -161,6 +174,21 @@ await ok('stream: closing(slow_consumer) reconnects; stop() cancels timers and c
   r.sources[0].emit({ type: 'closing', reason: 'slow_consumer' }); await r.tick(); assert.equal(r.s.state, 'reconnecting')
   r.s.stop(); assert.ok(r.timers.at(-1).dead); r.sources[0].emit(evt(2)); await r.tick(); assert.equal(r.got.filter((m) => m.type === 'event').length, 1)
 })
+await ok('stream: hidden/visible pause resumes with a fresh ticket and the last cursor, once', async () => {
+  const r = rig(); r.s.start(); await r.tick()
+  const first = r.sources[0]; first.emit({ type: 'subscribed', sessionId, asOfSeq: 0 }); first.emit(evt(1)); await r.tick()
+  r.s.stop(); assert.ok(first.closed)
+  r.s.resume(); await r.tick(); assert.equal(r.sources.length, 2)
+  const resumed = r.sources[1]; assert.ok(resumed.url.endsWith('after=seq:1')); assert.ok(resumed.url.includes('ticket=stk_2'))
+  resumed.emit({ type: 'subscribed', sessionId, asOfSeq: 1 }); r.s.resume(); await r.tick(); assert.equal(r.sources.length, 2)
+  first.emit(evt(2)); resumed.emit(evt(2)); await r.tick()
+  assert.deepEqual(r.got.filter((m) => m.type === 'event').map((m) => m.event.seq), [1, 2]); r.s.stop()
+})
+await ok('live caches isolate credentials at the same URL without putting a token in the key', () => {
+  const a = hub(), b = { ...a, token: 'other-token' }
+  assert.equal(H.hubKey(a), H.hubKey(a)); assert.notEqual(H.hubKey(a), H.hubKey(b))
+  assert.ok(!H.hubKey(a).includes(a.token)); assert.equal(H.hubKey(null), 'demo')
+})
 
 // ── mappers ──
 await ok('mapDevice / mapAgent / mapSession', () => {
@@ -174,6 +202,11 @@ await ok('mapDevice / mapAgent / mapSession', () => {
   const s = M.mapSession({ id: 'se_1', agentId: 'ag_1', title: 'T', state: 'waiting_user', startedBy: 'device', writes: true, queued: 2, lastAt: 1_700_000_000_000, cwd: '/w' })
   assert.deepEqual([s.state, s.startedBy, s.writes, s.queued, s.cwd, s.lastAt], ['waiting_user', 'device', true, 2, '/w', new Date(1_700_000_000_000).toISOString()])
   assert.equal(M.visibleSession({ kind: 'ask-fork' }), false)
+  const first = M.mapAgent({ id: 'claude', deviceId: 'dev_a', deviceName: 'A', deviceOnline: true, kind: 'cli', state: 'ready' })
+  const second = M.mapAgent({ id: 'claude', deviceId: 'dev_b', deviceName: 'B', deviceOnline: true, kind: 'cli', state: 'ready' })
+  assert.notEqual(first.id, second.id, 'same native agent on two devices remains distinct')
+  assert.equal(M.mapSession({ ...s, agentId: 'claude', deviceId: 'dev_a' }).agentId, first.id)
+  assert.equal(M.wireAgentId('dev_b', second.id), 'claude')
 })
 
 // ── timeline ──
@@ -457,4 +490,695 @@ await ok('stream: subscribed resets lastLiveAt and reports it in onState info', 
   const info = r.states.find((x) => x.st === 'reconnecting')?.info
   assert.ok(info?.lastLiveAt >= before, 'lastLiveAt in onState: ' + info?.lastLiveAt)
 })
+await ok('native persistent question survives turn end, cancellation settles; runtime notices remain visible', () => {
+  const q = { t:'question.request', requestId:'native-q', persistent:true, questions:[{id:'q',text:'Choose',multi:true,allowOther:false,options:[{id:'a',label:'A'},{id:'b',label:'B'}]}], at:1 }
+  const events=[{t:'turn.start',turn:1,at:0},q,{t:'turn.end',turn:1,reason:'done',at:2}]
+  const folded=F.foldEvents(events)
+  assert.equal(folded.state,'waiting_user'); assert.deepEqual(folded.pendingQuestion.questions,q.questions)
+  const cancelled=F.foldEvents([...events,{t:'request.cancel',requestId:'native-q',at:3},{t:'notice',tone:'warn',text:'runtime paused',at:4},{t:'retry',attempt:2,reason:'rate limited',at:5}])
+  assert.equal(cancelled.pendingQuestion,undefined); assert.equal(cancelled.state,'idle')
+  assert.deepEqual(cancelled.nodes.filter(x=>x.k==='notice').map(x=>x.text),['runtime paused']); assert.equal(cancelled.nodes.find(x=>x.k==='retry').attempt,2)
+})
+
+await ok('durable document write keeps revision and changeset as a transcript receipt',()=>{
+ const t=new T.Timeline(proto)
+ t.push({...base,seq:1,kind:'doc_written',path:'projects/native-result',revision:3,changesetId:'cs_real',change:'update'})
+ const n=F.foldEvents(t.events).nodes[0]
+ assert.equal(n.k,'doc');assert.equal(n.path,'projects/native-result');assert.equal(n.revision,3);assert.equal(n.changesetId,'cs_real')
+})
+
+await ok('background worker is visible before output and after root turn ends',()=>{
+ const events=[{t:'turn.start',turn:1,at:1},{t:'task.start',taskId:'task-bg',childSessionId:'child-bg',description:'Worker task',background:true,at:2},{t:'turn.end',turn:1,reason:'done',at:3}]
+ const before=F.foldEvents(events).nodes.find(n=>n.k==='agent');assert.ok(before);assert.equal(before.status,'running');assert.equal(before.name,'Worker task')
+ const done=F.foldEvents([...events,{t:'task.end',taskId:'task-bg',status:'completed',summary:'Delivery ready',at:4}]).nodes.find(n=>n.k==='agent');assert.equal(done.status,'done');assert.equal(done.summary,'Delivery ready')
+})
+
+// ── fix-web-data: hub session extras + device tools (mappers) ──
+await ok('mappers: untitled session maps to "" (not "…"); model/effort/titleSource/pendingCount ride along', () => {
+  const s = M.mapSession({ id: 'se_2', agentId: 'ag_1', deviceId: 'dev_1', title: '', state: 'idle', startedBy: 'device', writes: false, model: 'opus', effort: 'high', titleSource: 'auto', pendingCount: 2 })
+  assert.equal(s.title, '')
+  assert.equal(s.model, 'opus'); assert.equal(s.effort, 'high'); assert.equal(s.titleSource, 'auto'); assert.equal(s.pendingCount, 2)
+  assert.equal(s.agentId, 'dev_1:ag_1')
+  const plain = M.mapSession({ id: 'se_3', agentId: 'ag_1', title: 'Named', state: 'idle', startedBy: 'device', writes: false })
+  assert.equal(plain.title, 'Named'); assert.equal(plain.model, undefined); assert.ok(!('pendingCount' in plain))
+})
+await ok('mappers: device tools come from the hello declaration (valid tiers only); presence is kept', () => {
+  const d = M.mapDevice({ id: 'd1', name: 'Studio', platform: 'macos', createdAt: 1, revoked: false, online: true, presence: { state: 'online', active: true, battery: 0.5, focusApp: 'Code' }, tools: [{ name: 'fs.read', tier: 'read' }, { name: 'notify', tier: 'act' }, { name: 'bad', tier: 'admin' }, { tier: 'read' }, 'x'], agents: [] })
+  assert.deepEqual(d.tools, [{ name: 'fs.read', tier: 'read' }, { name: 'notify', tier: 'act' }])
+  assert.equal(d.battery, 0.5); assert.equal(d.active, true); assert.equal(d.focusApp, 'Code')
+  assert.deepEqual(M.mapDevice({ id: 'd2', name: 'x', platform: 'linux', createdAt: 2, revoked: false, online: false, agents: [] }).tools, [])
+})
+
+// ── fix-web-data: model catalogue (pure) ──
+await ok('catalog: parses {catalog}, drops malformed models, keeps efforts/defaults; empty models = unreadable (never invented)', () => {
+  const c = CAT.parseCatalog({ catalog: { agentId: 'ag_1', models: [{ id: 'opus', name: 'Opus', efforts: [{ id: 'low' }, { id: 'high', name: 'High' }], defaultEffort: 'high' }, { id: 'sonnet' }, { name: 'no id' }], model: 'opus', effort: 'high', canSwitch: true, source: 'runtime' } }, 'ag_1')
+  assert.equal(c.agentId, 'ag_1'); assert.equal(c.models.length, 2); assert.equal(c.canSwitch, true); assert.equal(c.source, 'runtime'); assert.equal(c.model, 'opus')
+  assert.deepEqual(CAT.effortsOf(c).map((e) => e.id), ['low', 'high'])
+  assert.equal(CAT.effortOf(c), 'high'); assert.equal(CAT.modelIdOf(c), 'opus')
+  assert.equal(CAT.modelOf(c, 'sonnet').id, 'sonnet')
+  const empty = CAT.parseCatalog({ agentId: 'ag_2', models: [], canSwitch: false, source: 'static' })
+  assert.deepEqual(empty.models, []); assert.equal(empty.canSwitch, false); assert.equal(empty.source, 'static')
+  assert.equal(CAT.parseCatalog({ nope: true }), null, 'no models array is not a catalogue')
+  assert.equal(CAT.parseCatalog(null), null)
+})
+await ok('catalog: ui agent ids strip the device prefix; a model without efforts advertises none', () => {
+  assert.equal(CAT.wireCatalogAgentId('dv_9f2c:claude'), 'claude')
+  assert.equal(CAT.wireCatalogAgentId('claude'), 'claude')
+  const c = CAT.parseCatalog({ agentId: 'a', models: [{ id: 'm' }], canSwitch: true, source: 'static' })
+  assert.deepEqual(CAT.effortsOf(c, 'm'), []); assert.equal(CAT.effortOf(c), undefined)
+  assert.deepEqual(CAT.effortsOf(undefined), [])
+})
+
+// ── fix-web-data: global inbox (pure) ──
+await ok('inbox: parses {items}, drops malformed/duplicate entries, and degrades answerless requests to unknown', () => {
+  const items = INB.parseInbox({ items: [
+    { sessionId: 'se_1', requestId: 'rq_1', kind: 'approval', action: 'rm -rf /tmp/x', options: [{ id: 'ok', kind: 'allow_once', name: 'Allow' }, { id: 'bad', kind: 'nope', name: 'X' }], askedAt: 10, title: '' },
+    { sessionId: 'se_1', requestId: 'rq_2', kind: 'question', questions: [{ id: 'q1', text: 'Which?', options: [{ id: 'a', label: 'A' }] }], askedAt: 11, title: 'Plan' },
+    { sessionId: 'se_1', requestId: 'rq_3', kind: 'approval', options: [], askedAt: 12 },
+    { sessionId: 'se_1', requestId: 'rq_4', kind: 'weird', askedAt: 13 },
+    { sessionId: 'se_1', askedAt: 14 },
+    { requestId: 'rq_5', askedAt: 15 },
+    'x', null,
+    { sessionId: 'se_1', requestId: 'rq_1', kind: 'approval', options: [{ id: 'ok', kind: 'allow_once', name: 'Allow' }], askedAt: 10 },
+  ] })
+  assert.equal(items.length, 4)
+  assert.equal(items[0].kind, 'approval'); assert.deepEqual(items[0].options.map((o) => o.id), ['ok']); assert.equal(items[0].title, '')
+  assert.equal(items[1].kind, 'question'); assert.equal(items[1].questions[0].text, 'Which?'); assert.equal(items[1].title, 'Plan')
+  assert.equal(items[2].kind, 'unknown', 'an approval without real options cannot be answered here')
+  assert.equal(items[3].kind, 'unknown')
+  assert.equal(INB.inboxCount(items), 4)
+  assert.deepEqual(INB.parseInbox(null), []); assert.deepEqual(INB.parseInbox({ items: 'nope' }), [])
+  assert.deepEqual(INB.parseInbox([{ sessionId: 's', requestId: 'r', askedAt: 1, title: 7 }]).map((i) => i.title), [''])
+})
+await ok('inbox: item key is session+request; removeInboxItem drops exactly the answered one', () => {
+  const items = [{ sessionId: 's1', requestId: 'r1' }, { sessionId: 's2', requestId: 'r1' }, { sessionId: 's1', requestId: 'r2' }]
+  assert.equal(INB.inboxItemKey(items[0]), 's1:r1')
+  assert.deepEqual(INB.removeInboxItem(items, 'r1', 's1').map((i) => i.sessionId + i.requestId), ['s2r1', 's1r2'])
+  assert.deepEqual(INB.removeInboxItem(items, 'r1').map((i) => i.sessionId + i.requestId), ['s1r2'])
+})
+// ── extraction inbox (source monitoring): card helpers + wire parsing ─────────────────────────────────────────────
+await ok('extraction: diff rows cap at 12 and report the omitted line count', () => {
+  const d = X.diffRows({ added: Array.from({ length: 8 }, (_, i) => 'added-' + i), removed: Array.from({ length: 6 }, (_, i) => 'removed-' + i) })
+  assert.equal(d.rows.length, 12); assert.equal(d.omitted, 2)
+  assert.equal(d.rows[0].kind, 'removed'); assert.equal(d.rows[0].text, 'removed-0')
+  assert.equal(d.rows[6].kind, 'added'); assert.equal(d.rows[11].text, 'added-5')
+  const small = X.diffRows({ added: ['a'], removed: [] })
+  assert.deepEqual(small.rows, [{ kind: 'added', text: 'a' }]); assert.equal(small.omitted, 0)
+  assert.deepEqual(X.diffRows(undefined), { rows: [], omitted: 0 })
+})
+await ok('extraction: confidence is three honest levels, never a fake percentage', () => {
+  assert.equal(X.confidenceTier(0.9), 'high'); assert.equal(X.confidenceTier(0.75), 'high')
+  assert.equal(X.confidenceTier(0.6), 'medium'); assert.equal(X.confidenceTier(0.5), 'medium')
+  assert.equal(X.confidenceTier(0.49), 'low'); assert.equal(X.confidenceTier(0), 'low')
+})
+await ok('extraction: dedupe hits under 0.6 stay hidden; the rest are strongest-first', () => {
+  const dedupe = { action: 'append', hits: [{ path: 'a', score: 0.4 }, { path: 'b', score: 0.91 }, { path: 'c', score: 0.6 }, { path: 'd', score: 0.75 }] }
+  assert.deepEqual(X.visibleDedupeHits(dedupe).map((h) => h.path), ['b', 'd', 'c'])
+  assert.deepEqual(X.visibleDedupeHits(undefined), [])
+})
+await ok('extraction: proposal target says reuse-session vs new-device/agent/cwd', () => {
+  const reuse = X.proposalTargetView({ mode: 'reuse', sessionId: 'se_cc1', context: { turns: 12, summary: 'was editing the outline' } })
+  assert.deepEqual([reuse.mode, reuse.sessionShort, reuse.contextTurns, reuse.contextSummary], ['reuse', 'se_cc1', 12, 'was editing the outline'])
+  const long = X.proposalTargetView({ mode: 'reuse', sessionId: 'se_0123456789abcdef' })
+  assert.ok(long.sessionShort.startsWith('…') && long.sessionShort.endsWith('abcdef'), long.sessionShort)
+  const fresh = X.proposalTargetView({ mode: 'new', deviceId: 'dv_9f2c', agentId: 'claude', cwd: '/repo', permission: 'write', title: 'Outline' })
+  assert.deepEqual([fresh.mode, fresh.deviceId, fresh.agentId, fresh.cwd, fresh.permission, fresh.title], ['new', 'dv_9f2c', 'claude', '/repo', 'write', 'Outline'])
+  assert.equal(X.proposalTargetView({ mode: 'new' }).mode, 'new')
+})
+await ok('extraction: auto acceptance only for a non-empty set of reversible doc writes', () => {
+  assert.equal(X.canAutoAccept([{ kind: 'doc_write', detail: 'x' }]), true)
+  assert.equal(X.canAutoAccept([{ kind: 'doc_write', detail: '' }]), true)
+  assert.equal(X.canAutoAccept([]), false, 'nothing declared is not a promise')
+  for (const kind of ['external_send', 'device_tool', 'spend', 'delete']) {
+    assert.equal(X.canAutoAccept([{ kind: 'doc_write', detail: '' }, { kind, detail: '' }]), false, kind)
+  }
+  assert.equal(X.sideEffectTone('external_send'), 'danger'); assert.equal(X.sideEffectTone('spend'), 'danger'); assert.equal(X.sideEffectTone('delete'), 'danger')
+  assert.equal(X.sideEffectTone('device_tool'), 'warn'); assert.equal(X.sideEffectTone('doc_write'), 'agent')
+})
+await ok('extraction: approval preset is inferred from level+rules; custom rules are not mislabeled', () => {
+  const p = (defaultLevel, rules = []) => ({ sourceId: 'src_1', defaultLevel, rules })
+  assert.equal(X.policyPresetOf(p('approve', [])), 'conservative')
+  assert.equal(X.policyPresetOf(p('approve', [{ zone: 'journal', level: 'auto_append', threshold: 0.85, dailyCap: 20 }])), 'daily')
+  assert.equal(X.policyPresetOf(p('auto_all', [])), 'hands_off')
+  assert.equal(X.policyPresetOf(p('auto_append', [])), undefined)
+  assert.equal(X.policyPresetOf(p('off', [])), undefined)
+})
+await ok('extraction: backend window rows (snake_case) normalize; unidentifiable rows are dropped', () => {
+  const parsed = X.parseWindows({ windows: [
+    { id: 'win_1', source_id: 'src_1', event_count: 7, state: 'failed', closed_at: 1_700_000_000_000, attempts: 2, last_error: 'E_TIMEOUT', closed_reason: 'idle' },
+    { id: 'win_2', sourceId: 'src_1', eventCount: 3, state: 'done', closedAt: 1, attempts: 0 },
+    { id: 'broken' }, 'nope', null,
+  ] })
+  assert.equal(parsed.length, 2)
+  assert.deepEqual([parsed[0].sourceId, parsed[0].eventCount, parsed[0].state, parsed[0].attempts, parsed[0].lastError, parsed[0].closedReason], ['src_1', 7, 'failed', 2, 'E_TIMEOUT', 'idle'])
+  assert.deepEqual([parsed[1].sourceId, parsed[1].eventCount, parsed[1].state], ['src_1', 3, 'done'])
+  assert.deepEqual(X.parseWindows(null), [])
+})
+await ok('extraction: inbox payload is read through kind guards; malformed rows never reach a card', () => {
+  const inbox = X.parseExtractionInbox({
+    candidates: [
+      { id: 'cand_1', sourceId: 'src_1', kind: 'doc_patch', title: 'T', confidence: 0.8, status: 'pending', createdAt: 1, evidence: [{ sourceId: 'src_1', externalId: 'e1', quote: 'q' }], payload: { target: { path: 'knowledge/a', base_revision: 2, create: false }, patch: { op: 'append', text: '- x' }, why: 'w' } },
+      { id: 'cand_bad', sourceId: 'src_1', kind: 'nope', title: 'T', confidence: 0.8, status: 'pending', createdAt: 1 },
+    ],
+    proposals: [{ id: 'prop_1', title: 'P', goal: 'G', doneWhen: ['d'], target: { mode: 'new', deviceId: 'dv_1', agentId: 'claude' }, message: 'm', sideEffects: [], risk: 'low', contentHash: 'h', status: 'pending', createdAt: 1, updatedAt: 1 }],
+    acceptances: [{ id: 'acc_1', proposalId: 'prop_1', status: 'pending', summary: 'done', createdAt: 1 }, { id: 'acc_bad', status: 'pending' }],
+  })
+  assert.equal(inbox.candidates.length, 1); assert.equal(inbox.proposals.length, 1); assert.equal(inbox.acceptances.length, 1)
+  assert.equal(X.extractionPendingCount(inbox), 3)
+  assert.deepEqual(X.candidateCardsOf(inbox).map((c) => c.kind), ['doc_patch'])
+  const doc = X.docPatchPayloadOf(inbox.candidates[0].payload)
+  assert.deepEqual([doc.target.path, doc.target.base_revision, doc.patch.op, doc.patch.text, doc.why], ['knowledge/a', 2, 'append', '- x', 'w'])
+  assert.equal(X.todoPayloadOf(inbox.candidates[0].payload), undefined)
+  assert.equal(X.docPatchPayloadOf({ target: {} }), undefined)
+  assert.deepEqual(X.parseExtractionInbox(null), { candidates: [], proposals: [], acceptances: [] })
+})
+await ok('extraction: E_ANALYSIS_UNAVAILABLE messages map to a concrete cause for the source page', () => {
+  assert.equal(X.analysisUnavailableReason('source is paused'), 'paused')
+  assert.equal(X.analysisUnavailableReason('cloud analysis is off for this source'), 'cloud_off')
+  assert.equal(X.analysisUnavailableReason('no model configured (AA_LLM_BASE_URL / AA_LLM_API_KEY)'), 'model')
+  assert.equal(X.analysisUnavailableReason('monitor worker is not running'), 'unknown')
+  assert.equal(X.analysisUnavailableReason(undefined), 'unknown')
+})
+
+// ── chat UI (fix-web-chat): tool args, non-conversation events, titles ──
+const STITLE = await load('../src/features/chat/sessionTitle.ts')
+const WS = await load('../src/features/chat/workspaces.ts')
+
+await ok('tool args: parsed object, literal `{}` = no args, JSON string and streaming partial are all handled', () => {
+  assert.deepEqual(F.toolArgsView({ command: 'ls' }).args, { command: 'ls' })
+  assert.equal(F.toolArgsView({}).args, undefined, 'empty object is not an empty tree')
+  assert.equal(F.toolArgsView('{}').args, undefined, 'literal "{}" from old logs means no arguments')
+  assert.deepEqual(F.toolArgsView('{"path":"a.md"}').args, { path: 'a.md' })
+  assert.equal(F.toolArgsView('{"path":"a.m').raw, '{"path":"a.m')
+  assert.equal(F.toolArgsView('{"path":"a.m').partial, true)
+})
+await ok('tool row fields: run uses command/cmd, read uses path/file_path; a partial argument string never becomes the command', () => {
+  const run = { k: 'tool', id: 'c1', name: 'Bash', kind: 'run', input: { cmd: 'npm test' }, status: 'done', at: 1, turn: 1 }
+  assert.equal(F.toolField(run, 'command', 'cmd'), 'npm test')
+  const read = { k: 'tool', id: 'c2', name: 'Read', kind: 'read', input: { file_path: '/x/a.md' }, status: 'done', at: 2, turn: 1 }
+  assert.equal(F.toolField(read, 'path', 'file_path'), '/x/a.md')
+  const partial = { k: 'tool', id: 'c3', name: 'Bash', kind: 'run', input: '{"command":"ls -l', inputPartial: true, status: 'running', at: 3, turn: 1 }
+  assert.equal(F.toolField(partial, 'command', 'cmd'), undefined)
+  assert.equal(F.toolHasArgs(partial), false, 'streaming args are shown as text, not as a JSON tree')
+})
+await ok('fold: tool.update keeps inputPartial so the row can stream arguments', () => {
+  const mid = F.foldEvents([{ t: 'tool.start', callId: 'c', name: 'Bash', kind: 'run', at: 1 }, { t: 'tool.update', callId: 'c', input: '{"command":"ls', inputPartial: true, at: 2 }]).nodes.find((x) => x.k === 'tool')
+  assert.equal(mid.inputPartial, true)
+  const done = F.foldEvents([{ t: 'tool.start', callId: 'c', name: 'Bash', kind: 'run', at: 1 }, { t: 'tool.update', callId: 'c', input: { command: 'ls -l' }, inputPartial: false, at: 3 }]).nodes.find((x) => x.k === 'tool')
+  assert.equal(done.inputPartial, false); assert.deepEqual(done.input, { command: 'ls -l' })
+})
+await ok('non-conversation events render: session.state / input.state(queued,handled) / info.goal; task+link bookkeeping stays quiet', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'session.state', state: 'queued', at: 2 },
+    { t: 'input.state', inputId: 'i1', state: 'queued', at: 3 },
+    { t: 'input.state', inputId: 'i1', state: 'handled', at: 4 },
+    { t: 'info', goal: { title: 'Ship the fix' }, at: 5 },
+    { t: 'task.start', taskId: 'tk', at: 6 }, { t: 'task.end', taskId: 'tk', status: 'completed', at: 7 },
+    { t: 'agent.link', parent: 'p', child: 'c', via: 'tool_call', at: 8 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 9 },
+  ])
+  assert.deepEqual(tr.nodes.filter((x) => x.k === 'unknown'), [], 'all of these kinds are understood')
+  assert.equal(tr.nodes.find((x) => x.k === 'session').state, 'queued')
+  assert.deepEqual(tr.nodes.filter((x) => x.k === 'input').map((x) => x.state), ['queued', 'handled'])
+  assert.equal(tr.nodes.find((x) => x.k === 'info').goal.title, 'Ship the fix')
+})
+await ok('an unknown event kind gets one grey row instead of being dropped', () => {
+  const tr = F.foldEvents([{ t: 'future.kind', name: 'future.kind', at: 1 }, { t: 'turn.start', turn: 1, at: 2 }])
+  assert.equal(tr.nodes.filter((x) => x.k === 'unknown').length, 1)
+  assert.equal(tr.nodes.find((x) => x.k === 'unknown').name, 'future.kind')
+})
+await ok('sub-agent lanes keep their own notice/retry instead of dropping them (a child error is visible)', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'tool.start', callId: 't1', name: 'Task', kind: 'other', input: { description: 'Child work' }, at: 2 },
+    { t: 'notice', tone: 'warn', text: 'child warned', at: 3, agentPath: ['t1'] },
+    { t: 'retry', attempt: 2, reason: 'rate limited', at: 4, agentPath: ['t1'] },
+    { t: 'usage', used: 10, window: 100, at: 5, agentPath: ['t1'] },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 6 },
+  ])
+  const g = tr.nodes.find((x) => x.k === 'agent')
+  assert.deepEqual(g.nodes.map((x) => x.k), ['notice', 'retry'])
+  assert.equal(g.nodes[0].text, 'child warned')
+})
+await ok('catalog request path carries the owning device (agent ids are device-local: codex exists on several devices)', () => {
+  assert.equal(CAT.catalogPath('codex', 'dev_1'), '/api/v1/agents/codex/catalog?deviceId=dev_1')
+  assert.equal(CAT.catalogPath('codex'), '/api/v1/agents/codex/catalog')
+  assert.equal(CAT.catalogPath('a/b', 'dev 1'), '/api/v1/agents/a%2Fb/catalog?deviceId=dev%201')
+  assert.equal(CAT.wireCatalogAgentId('dev_1:codex'), 'codex')
+})
+await ok('session titles: "", "…" and the old "New session" share one placeholder; real titles win', () => {
+  const t = (k) => (k === 'chat.new.untitled' ? '未命名会话' : k)
+  for (const raw of ['', '...', '…', 'New session']) { assert.equal(STITLE.isUntitled(raw), true); assert.equal(STITLE.sessionTitle(raw, t), '未命名会话') }
+  assert.equal(STITLE.isUntitled('Fix the flaky test'), false)
+  assert.equal(STITLE.sessionTitle('Fix the flaky test', t), 'Fix the flaky test')
+})
+
+await ok('turn footer belongs to the FINAL answer: an interim sentence followed by tools is commentary', () => {
+  // finished turn: commentary -> tool -> final answer. Only the last text may own tokens/time/actions.
+  const done = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'text.delta', id: 'm1', text: '我会先建一个临时文件，然后读取并修改。', at: 2 },
+    { t: 'text.end', id: 'm1', at: 3 },
+    { t: 'tool.start', callId: 'c1', name: 'Bash', kind: 'run', input: { command: 'touch /tmp/x' }, at: 4 },
+    { t: 'tool.update', callId: 'c1', status: 'done', at: 5 },
+    { t: 'text.delta', id: 'm2', text: '文件工具正常，已清理。', at: 6 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 7 },
+  ])
+  const finals = F.finalAnswerIds(done.nodes, done.turns)
+  assert.equal(finals.get(1), 'm2', 'the interim sentence must not own the footer')
+  // running turn (no turn.end yet): nothing owns a footer, tokens/time are not facts yet
+  const running = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'text.delta', id: 'm1', text: '我先看看工作区。', at: 2 },
+    { t: 'text.end', id: 'm1', at: 3 },
+    { t: 'tool.start', callId: 'c1', name: 'Bash', kind: 'run', at: 4 },
+  ])
+  assert.equal(F.finalAnswerIds(running.nodes, running.turns).size, 0)
+  // a finished simple turn still gets its footer
+  const simple = F.foldEvents([{ t: 'turn.start', turn: 1, at: 1 }, { t: 'text.delta', id: 'only', text: 'done', at: 2 }, { t: 'turn.end', turn: 1, reason: 'done', at: 3 }])
+  assert.equal(F.finalAnswerIds(simple.nodes, simple.turns).get(1), 'only')
+  // loaded history (ChatMsg rows, no lifecycle metadata) keeps its last assistant line as the footer
+  const history = F.foldEvents(F.chatToEvents([
+    { id: 'h1', role: 'agent', text: 'old answer', at: '2026-11-20T00:00:00Z' },
+    { id: 'h2', role: 'user', text: 'next', at: '2026-11-20T00:01:00Z' },
+    { id: 'h3', role: 'agent', text: 'new answer', at: '2026-11-20T00:02:00Z' },
+  ]))
+  assert.equal(F.finalAnswerIds(history.nodes, history.turns).get(0), 'h3')
+})
+// ── live perf (fix-live): one mux + client session cache ──
+const CS = await load('../src/lib/api/clientStream.ts')
+const SS = await load('../src/features/live/sessionStore.ts')
+const mkEvt = (sid, seq, kind = 'notice', body = {}) => ({ sessionId: sid, seq, kind, agentPath: [], receivedAt: seq, ...body })
+
+await ok('mux frames carry their session id (event/meta/queue) so ONE connection can serve every session', () => {
+  assert.equal(CS.sessionIdOf({ type: 'event', event: mkEvt('se-a', 1) }), 'se-a')
+  assert.equal(CS.sessionIdOf({ type: 'meta', session: { id: 'se-b' } }), 'se-b')
+  assert.equal(CS.sessionIdOf({ type: 'queue', queue: { sessionId: 'se-c', revision: 1, items: [] } }), 'se-c')
+  assert.equal(CS.sessionIdOf({ type: 'closing', reason: 'slow_consumer' }), undefined)
+})
+await ok('session cache merge: dedupe by seq, ascending order, stable identity when nothing changed, other sessions ignored', () => {
+  const cached = [mkEvt('s1', 1), mkEvt('s1', 3)]
+  const merged = SS.mergeSessionEvents(cached, [mkEvt('s1', 2), mkEvt('s1', 3)])
+  assert.deepEqual(merged.map((e) => e.seq), [1, 2, 3])
+  assert.equal(SS.mergeSessionEvents(cached, []), cached, 'empty batch must keep the cached array identity')
+  assert.equal(SS.mergeSessionEvents(cached, [mkEvt('s1', 1)]), cached, 'duplicate seq must be a no-op')
+  assert.equal(SS.mergeSessionEvents(cached, [mkEvt('other', 9)]), cached, 'a frame for another session must never leak in')
+  assert.deepEqual(SS.mergeSessionEvents([], [mkEvt('s1', 5), mkEvt('s1', 4)]).map((e) => e.seq), [4, 5], 'out-of-order batch sorts')
+  assert.deepEqual(SS.mergeSessionEvents([mkEvt('s1', 5)], [mkEvt('s1', 4), mkEvt('s1', 1)]).map((e) => e.seq), [1, 4, 5], 'history prepend merges back')
+})
+await ok('session cache: pending requests settle on resolved/answered/cancelled events', () => {
+  const pending = [{ id: 'r1', kind: 'approval' }, { id: 'r2', kind: 'question' }]
+  assert.deepEqual(SS.settledPending(pending, [{ ...mkEvt('s1', 1, 'app_resolved'), requestId: 'r1' }]).map((p) => p.id), ['r2'])
+  assert.deepEqual(SS.settledPending(pending, [{ ...mkEvt('s1', 2, 'app_answered'), requestId: 'r2' }]).map((p) => p.id), ['r1'])
+  assert.equal(SS.settledPending(pending, []), pending, 'no settled event keeps the array identity')
+})
+await ok('session cache: LRU caps at 24, mounted sessions are pinned, clear(hub) drops only that hub', () => {
+  SS.__resetStore()
+  const hub = 'h-lru-test'
+  for (let i = 0; i < 30; i++) SS.storeEnsure(hub, 's' + i)
+  assert.ok(SS.storeSize(hub) <= SS.STORE_LRU, 'size ' + SS.storeSize(hub) + ' <= ' + SS.STORE_LRU)
+  SS.__resetStore()
+  SS.storeEnsure(hub, 's0')
+  const off = SS.subscribeSession(hub, 's0', () => {})
+  for (let i = 0; i < 40; i++) SS.storeEnsure(hub, 'n' + i)
+  assert.equal(SS.storeSize(hub), SS.STORE_LRU, 'the cache stays at its cap')
+  assert.ok(SS.storeGet(hub, 's0'), 'a session with a mounted view is not evicted')
+  off()
+  SS.storeEnsure(hub, 'newest')
+  assert.ok(SS.storeGet(hub, 'newest'), 'the most recently touched session is kept')
+  SS.__resetStore()
+  SS.storeEnsure('h-a', 'x'); SS.storeEnsure('h-b', 'y')
+  SS.storeClear('h-a')
+  assert.equal(SS.storeSize('h-a'), 0); assert.equal(SS.storeSize('h-b'), 1)
+  SS.storeClear()
+  assert.equal(SS.storeSize(), 0)
+})
+await ok('session cache: a warm view is ready without a fetch; an unseen session is not', () => {
+  SS.__resetStore()
+  const hub = 'h-view-test'
+  assert.equal(SS.storeView(hub, 'cold'), undefined)
+  const entry = SS.storeEnsure(hub, 'cold')
+  assert.equal(SS.storeView(hub, 'cold').ready, false, 'never fetched: the view may show a skeleton')
+  entry.fetchedAt = Date.now()
+  assert.equal(SS.storeView(hub, 'cold').ready, true, 'fetched once: switching back paints from the cache')
+  SS.__resetStore()
+})
+
+await ok('perf: a warm switch is a local read + one cached fold — no request, well under a frame', async () => {
+  const TL = await load('../src/lib/api/timeline.ts')
+  const proto = await P.loadProtocol()
+  const raw = Array.from({ length: 400 }, (_, i) => mkEvt('perf', i + 1, i % 3 === 0 ? 'user_message' : i % 3 === 1 ? 'text_delta' : 'notice',
+    i % 3 === 0 ? { input: 'message ' + i, inputId: 'u' + i, evidence: 'conversation' } : i % 3 === 1 ? { id: 't' + (i >> 1), text: 'chunk ' + i } : { tone: 'info', text: 'note ' + i }))
+  const projected = TL.projectAll(proto, raw).events
+  SS.__resetStore()
+  const entry = SS.storeEnsure('h-perf', 'perf')
+  entry.events = raw; entry.web = projected; entry.fetchedAt = Date.now(); entry.lastSeq = 400
+  const N = 30
+  const t0 = performance.now()
+  for (let i = 0; i < N; i++) F.foldEvents(SS.storeView('h-perf', 'perf').events)
+  const warm = (performance.now() - t0) / N
+  const c0 = performance.now()
+  TL.projectAll(proto, raw)
+  const coldProjection = performance.now() - c0
+  console.log(`   warm switch: ${warm.toFixed(2)} ms (cache read + fold of 400 events, 0 requests)`)
+  console.log(`   cold path:   ${coldProjection.toFixed(2)} ms projection after the single snapshot RTT (once per session)`)
+  assert.ok(warm < 16, 'a warm switch must fit in one frame (' + warm.toFixed(2) + ' ms)')
+  SS.__resetStore()
+})
+
+// ── "an agent is waiting on you" notifications (2026-11-22 follow-up) ────────────────────────────────────────────────
+await ok('pending notifications: only unseen requests notify once, and the seen map stays bounded', () => {
+  const item = (sessionId, requestId, title, action) => ({ sessionId, requestId, kind: 'question', askedAt: 1, agentId: 'dsh', ...(title ? { title } : {}), ...(action ? { action } : {}) })
+  const a = item('s1', 'r1', 'Deploy prep', 'Run deploy.sh'), b = item('s2', 'r2', '', 'Choose a folder')
+  const now = 10_000_000
+  assert.deepEqual(PN.newPendingItems({}, [a, b]).map((i) => i.requestId), ['r1', 'r2'])
+  assert.deepEqual(PN.newPendingItems({ 's1:r1': now }, [a, b]).map((i) => i.requestId), ['r2'], 'an announced request is never announced twice')
+  assert.deepEqual(PN.newPendingItems({ 's1:r1': now, 's2:r2': now }, [a, b]), [])
+  const pruned = PN.pruneSeen({ old: now - 8 * 24 * 3600_000, fresh: now - 5 }, now)
+  assert.deepEqual(Object.keys(pruned), ['fresh'], 'entries older than a week are dropped')
+  const many = Object.fromEntries(Array.from({ length: 620 }, (_, i) => ['s:' + String(i), now - i]))
+  assert.equal(Object.keys(PN.pruneSeen(many, now)).length, 500, 'the seen map is capped')
+  const t = (key, params) => key + (params ? JSON.stringify(params) : '')
+  const one = PN.notificationFor(t, [a])
+  assert.equal(one.title, 'inbox.notify.title')
+  assert.ok(one.body.includes('Deploy prep') && one.body.includes('Run deploy.sh'), one.body)
+  const two = PN.notificationFor(t, [a, b])
+  assert.ok(two.body.includes('"n":2'), two.body)
+})
+
+await ok('inbox live item keeps real question options and drops answers for unknown kinds', () => {
+  const raw = { items: [
+    { sessionId: 's', requestId: 'q1', kind: 'question', askedAt: 5, agentId: 'dsh', title: 'T', questions: [{ id: 'q', text: 'Pick', options: [{ id: 'A', label: 'A' }, { id: 'B', label: 'B' }] }] },
+    { sessionId: 's', requestId: 'q2', kind: 'question', askedAt: 6, agentId: 'dsh' },
+  ] }
+  const parsed = LIB.parseInbox(raw)
+  assert.equal(parsed[0].kind, 'question')
+  assert.equal(parsed[0].questions[0].options.length, 2)
+  assert.equal(parsed[1].kind, 'unknown', 'a question without texts must not become an answerable card')
+  assert.equal(LIB.inboxCount(parsed), 2)
+})
+
+
+// ── workspace picker (2026-11-22 workspace round): menu rows + blank-session reuse ─────────────────────────────────
+await ok('workspace rows: device default first, recents deduped, folder name + grey parent suffix, one current check', () => {
+  const rows = WS.workspaceRows('/Users/alice/dsh', ['/Users/alice/code/api', '/Users/alice/dsh', '/Users/alice/code/api', '/srv/web'], '/Users/alice/code/api')
+  assert.deepEqual(rows.map((r) => r.path), ['/Users/alice/dsh', '/Users/alice/code/api', '/srv/web'])
+  assert.deepEqual(rows.map((r) => r.name), ['dsh', 'api', 'web'])
+  assert.deepEqual(rows.map((r) => r.suffix), ['/Users/alice', '/Users/alice/code', '/srv'])
+  assert.deepEqual(rows.map((r) => r.isDefault), [true, false, false])
+  assert.deepEqual(rows.map((r) => r.current), [false, true, false], 'exactly the session cwd is checked')
+  // no cwd = no explicit workspace, so the device default is the effective (checked) one
+  assert.deepEqual(WS.workspaceRows('/Users/alice/dsh', ['/Users/alice/code/api'], undefined).map((r) => r.current), [true, false])
+  assert.equal(WS.basenameOf('/Users/alice/code/api/'), 'api')
+  assert.equal(WS.basenameOf('C:\\Users\\alice\\code'), 'code', 'Windows separators behave like POSIX ones')
+  assert.equal(WS.parentPath('/Users/alice/code'), '/Users/alice')
+  assert.equal(WS.parentPath('/x'), '', 'a root has no grey suffix')
+})
+await ok('draft route helpers: `new~<agent>` round-trips, real routes stay real', () => {
+  assert.equal(WS.draftParamOf('dev_x:local-claude'), 'new~dev_x:local-claude')
+  assert.equal(WS.draftAgentOf('new~dev_x:local-claude'), 'dev_x:local-claude')
+  assert.equal(WS.draftAgentOf('ses_abc123'), undefined, 'a session id is not a draft')
+  assert.equal(WS.draftAgentOf('new~'), undefined, 'an empty marker is not a draft')
+  assert.equal(WS.draftAgentOf(undefined), undefined)
+})
+
+await ok('blank session reuse: only an untouched idle session is entered by + (no duplicate empty sessions)', () => {
+  const s = (state, titleSource) => ({ state, titleSource })
+  assert.equal(WS.isBlankSession(s('idle', 'default')), true, 'placeholder title = no event ever arrived')
+  assert.equal(WS.isBlankSession(s('queued', 'default')), true, 'waiting for an offline device is still blank')
+  assert.equal(WS.isBlankSession(s('idle', 'auto')), false, 'the first message already named it')
+  assert.equal(WS.isBlankSession(s('idle', 'user')), false)
+  assert.equal(WS.isBlankSession({ state: 'idle', titleSource: 'default', queued: 2 }), false, 'queued messages mean work exists')
+  assert.equal(WS.isBlankSession({ state: 'idle', titleSource: 'default', pendingCount: 1 }), false, 'a pending approval means work exists')
+  for (const state of ['running', 'waiting_user', 'archived']) assert.equal(WS.isBlankSession(s(state, 'default')), false, state)
+  const list = [{ id: 'a', agentId: 'dsh', state: 'idle', titleSource: 'default' }, { id: 'b', agentId: 'other', state: 'idle', titleSource: 'default' }]
+  assert.equal(WS.findBlankSession(list, 'dsh').id, 'a', 'only the same agent\'s session is reused')
+  assert.equal(WS.findBlankSession(list, 'nobody'), undefined)
+  // "+" must never "reuse" the session the user is already looking at: that made the button a visible no-op.
+  assert.equal(WS.resolveNewSessionTarget(list, 'dsh', 'a'), undefined, 'the blank on screen is not a target; a new session is created')
+  assert.equal(WS.resolveNewSessionTarget(list, 'dsh', 'b').id, 'a', 'another session on screen still reuses the blank')
+  assert.equal(WS.resolveNewSessionTarget([{ id: 'only', agentId: 'dsh', state: 'idle', titleSource: 'default' }], 'dsh', 'only'), undefined)
+  assert.equal(WS.resolveNewSessionTarget(list, 'dsh', undefined).id, 'a')
+})
+
+await ok('runtime bookkeeping notices are hidden (old histories no longer show "runtime event: …" rows)', () => {
+  const noise = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'notice', tone: 'info', code: 'E_DSH_UNKNOWN_EVENT', text: 'approval/policy', at: 2 },
+    { t: 'notice', tone: 'info', code: 'E_DSH_UNKNOWN_EVENT', text: 'sandbox/mode', at: 3 },
+    { t: 'notice', tone: 'info', code: 'E_ACP_UNKNOWN_UPDATE', text: 'config_option_update', at: 4 },
+    { t: 'notice', tone: 'warn', code: 'E_ACME', text: 'real warning', at: 5 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 6 },
+  ])
+  assert.deepEqual(noise.nodes.filter((x) => x.k === 'notice').map((x) => x.text), ['real warning'], 'only real notices render')
+  assert.deepEqual([...F.QUIET_RUNTIME_NOTICE_CODES], ['E_DSH_UNKNOWN_EVENT', 'E_ACP_UNKNOWN_UPDATE'])
+})
+await ok('reused native message ids across turns stay in their own turn (a later answer must not append to an old message)', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'text.delta', id: 'session-x:3', text: 'first turn answer', at: 2 },
+    { t: 'text.end', id: 'session-x:3', at: 3 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 4 },
+    { t: 'turn.start', turn: 2, at: 5 },
+    { t: 'text.delta', id: 'session-x:3', text: 'second turn answer', at: 6 },
+    { t: 'text.end', id: 'session-x:3', at: 7 },
+    { t: 'turn.end', turn: 2, reason: 'done', at: 8 },
+  ])
+  const assistants = tr.nodes.filter((x) => x.k === 'assistant')
+  assert.equal(assistants.length, 2, 'reused id must start a new node')
+  assert.deepEqual(assistants.map((x) => x.turn), [1, 2])
+  assert.equal(assistants[0].text, 'first turn answer')
+  assert.equal(assistants[1].text, 'second turn answer')
+  assert.notEqual(assistants[0].id, assistants[1].id)
+  assert.equal(F.finalAnswerIds(tr.nodes, tr.turns).get(2), assistants[1].id)
+})
+// ── Bots (contract bot-feature §6): one permanent conversation per Bot, mark only super|server-bot ─────────────────────
+await ok('bot kinds: super and server-bot are Bots (single conversation), CLIs and unknown kinds never are', () => {
+  assert.equal(BU.isBotKind('super'), true)
+  assert.equal(BU.isBotKind('server-bot'), true)
+  for (const kind of ['cli', 'device-bot', 'external', '', undefined, null, 'local']) assert.equal(BU.isBotKind(kind), false, String(kind))
+  assert.equal(BU.isBot({ kind: 'server-bot' }), true, 'a mapped Bot agent is a Bot')
+  assert.equal(BU.isBot({ kind: 'super' }), true)
+  assert.equal(BU.isBot({ kind: 'cli' }), false)
+  assert.equal(BU.isBot(undefined), false, 'a session whose agent is gone is not a Bot')
+  assert.equal(BU.isBot(null), false)
+})
+await ok('chat session list hides Bot conversations (a Bot has one; it is opened from its agent row)', () => {
+  const agents = [{ id: 'd1:chief', kind: 'super' }, { id: 'd1:bot1', kind: 'server-bot' }, { id: 'd1:codex', kind: 'cli' }]
+  const sessions = [
+    { id: 's-chief', agentId: 'd1:chief' }, { id: 's-bot', agentId: 'd1:bot1' },
+    { id: 's-cli-1', agentId: 'd1:codex' }, { id: 's-cli-2', agentId: 'd1:codex' },
+    { id: 's-orphan', agentId: 'd9:gone' },
+  ]
+  const ids = BU.chatListSessions(sessions, agents).map((s) => s.id)
+  assert.deepEqual(ids, ['s-cli-1', 's-cli-2', 's-orphan'], 'both Bot conversations drop; the unknown agent is kept, never hidden by guess')
+  assert.deepEqual([...BU.botAgentIds(agents)].sort(), ['d1:bot1', 'd1:chief'])
+  // No Bot in the list: every session stays (and the result is a copy the caller may sort).
+  const copy = BU.chatListSessions(sessions, [{ id: 'd1:codex', kind: 'cli' }])
+  assert.deepEqual(copy.map((s) => s.id), sessions.map((s) => s.id))
+  assert.notEqual(copy, sessions)
+})
+
+const HUB = await load('../src/features/chat/hubEvent.ts')
+const INSP = await load('../src/features/inspector/model.ts')
+await ok('file preview: read-tool envelope + source line numbers are stripped, path comes from file_path', () => {
+  const raw = '<path>/vault/calendar/AGENTS.md</path>\n<type>file</type>\n<content>\n1: ---\n2: type: guide\n3: # 日程规则\n</content>'
+  assert.equal(INSP.cleanReadOutput(raw), '---\ntype: guide\n# 日程规则')
+  assert.equal(INSP.cleanReadOutput('plain text\nno envelope'), 'plain text\nno envelope')
+  // A read call is NOT a presentation: the Files tab only lists explicit `present` deliveries (plus owner opens).
+  const read = { t: 'tool.start', callId: 'c1', name: 'read', kind: 'read', input: { file_path: '/vault/calendar/AGENTS.md' }, at: 1 }
+  const end = { t: 'tool.update', callId: 'c1', status: 'done', output: raw, at: 2 }
+  assert.deepEqual(INSP.presentedFiles([read, end]), [], 'reading while working must not fill the owner\'s Files tab')
+  const present = {
+    t: 'tool.start', callId: 'p1', name: 'present', kind: 'other',
+    input: { files: [{ path: '/vault/calendar/AGENTS.md', description: '日程规则' }, '/vault/AGENTS.md'] }, at: 3,
+  }
+  const presented = INSP.presentedFiles([present])
+  assert.deepEqual(presented.map((x) => x.path), ['/vault/calendar/AGENTS.md', '/vault/AGENTS.md'])
+  assert.equal(presented[0].description, '日程规则')
+  assert.equal(presented[0].toolId, 'p1')
+})
+await ok('chat receipts: observer-mirrored doc writes are hidden, explicit doc tool receipts stay', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'doc.write', path: 'notes/observer', revision: 2, changesetId: 'cs_o', change: 'update', session: 'agent:dev_1', at: 2 },
+    { t: 'doc.write', path: 'notes/vault-scan', revision: 3, changesetId: 'cs_s', change: 'update', session: 'vault-files', at: 3 },
+    { t: 'doc.write', path: 'notes/explicit', revision: 4, changesetId: 'cs_e', change: 'update', session: 'tool:doc_write', at: 4 },
+  ])
+  assert.deepEqual(tr.nodes.filter((n) => n.k === 'doc').map((n) => n.path), ['notes/explicit'])
+})
+await ok('hub-event injections parse into activity items (session, type, payload, model hint)', () => {
+  const text = '[Anywhere hub event]\n- turn_done: sessionId=ses_SlCzns3ap2fxcNt2 deviceId=dev_demo000000000001 · Delivery chief-asktest completed (done) · 连通性测试完成\nCheck with agent_digest / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.'
+  const parsed = HUB.parseHubEvent(text)
+  assert.equal(parsed.count, 1)
+  assert.equal(parsed.items.length, 1)
+  assert.equal(parsed.items[0].type, 'turn_done')
+  assert.equal(parsed.items[0].sessionId, 'ses_SlCzns3ap2fxcNt2')
+  assert.equal(parsed.items[0].deviceId, 'dev_demo000000000001')
+  assert.ok(parsed.items[0].text.includes('连通性测试完成'))
+  assert.ok(parsed.hint.includes('agent_digest'), 'the model-facing instruction is kept as a hint, not the title')
+  assert.equal(HUB.hubSessionId(parsed), 'ses_SlCzns3ap2fxcNt2')
+  // Multiple events in one batch, and ordinary human text is not a hub event.
+  const batch = HUB.parseHubEvent('[Anywhere hub events x2]\n- task_done: session=ses_A · first\n- task_failed: session=ses_B · second\nCheck with agent_digest.')
+  assert.equal(batch.count, 2); assert.equal(batch.items.length, 2)
+  assert.equal(HUB.hubSessionId(batch), 'ses_A')
+  assert.equal(HUB.parseHubEvent('hello there'), undefined)
+  assert.equal(HUB.parseHubEvent('[Anywhere hub event]\n'), undefined)
+})
+await ok('a Chief-sent message is a "Chief →" bubble, not a hub activity row; legacy chief kickoff is labelled too', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    // The hub delivers a Chief message with origin automation/source chief: it is conversation, not activity.
+    { t: 'user', id: 'c1', text: '请测试一下你的问答工具', from: 'chief', origin: { kind: 'automation', source: 'chief' }, at: 2 },
+    { t: 'assistant', id: 'a1', text: '好的', streaming: false, at: 3 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 4 },
+    // A hub wake batch is still an activity row.
+    { t: 'turn.start', turn: 2, at: 5 },
+    { t: 'user', id: 'h1', text: '[Anywhere hub event]\n- turn_done: sessionId=ses_A · done', from: 'you', origin: { kind: 'automation', source: 'chief-events' }, at: 6 },
+  ])
+  assert.deepEqual(tr.nodes.filter((n) => n.k === 'hub').map((n) => n.id), ['h1'])
+  const user = tr.nodes.filter((n) => n.k === 'user')
+  assert.equal(user.length, 1)
+  assert.equal(user[0].from, 'chief', 'a Chief-sent message is labelled as the Chief')
+  // Legacy: a chief-started session had no per-message origin, its first user message is the Chief kickoff.
+  const legacy = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'user', id: 'k1', text: 'kickoff', from: 'you', at: 2 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 3 },
+    { t: 'turn.start', turn: 2, at: 4 },
+    { t: 'user', id: 'k2', text: 'my reply', from: 'you', at: 5 },
+  ])
+  const marked = F.markChiefKickoff(legacy.nodes, 'chief')
+  const markedUsers = marked.filter((n) => n.k === 'user')
+  assert.deepEqual(markedUsers.map((n) => n.from), ['chief', 'you'], 'only the kickoff is the Chief, the owner reply is not')
+  assert.deepEqual(F.markChiefKickoff(legacy.nodes, 'you').filter((n) => n.k === 'user').map((n) => n.from), ['you', 'you'], 'a user-started session is untouched')
+})
+await ok('fold: an automation user_message becomes a hub activity row, a human message stays a user bubble', () => {
+  const tr = F.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'user', id: 'u1', text: '[Anywhere hub event]\n- turn_done: sessionId=ses_A · done\nCheck with agent_digest.', from: 'you', origin: { kind: 'automation', source: 'chief-events' }, at: 2 },
+    { t: 'assistant', id: 'a1', text: 'no action needed', streaming: false, at: 3 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 4 },
+    { t: 'turn.start', turn: 2, at: 5 },
+    { t: 'user', id: 'u2', text: '你好', from: 'you', origin: { kind: 'user' }, at: 6 },
+  ])
+  const hub = tr.nodes.filter((n) => n.k === 'hub')
+  assert.equal(hub.length, 1, 'automation input is not a user bubble')
+  assert.equal(hub[0].turn, 1)
+  assert.deepEqual(tr.nodes.filter((n) => n.k === 'user').map((n) => n.id), ['u2'], 'only the human message is a user node')
+})
+
+// ── inspector (contract inspector-panel §2): file-open targets, lane filtering, subagent list merge ────────────────
+await ok('inspector: read-like tool rows become auto-open file targets (input.path / file_path / locations / cat cmd)', () => {
+  const at = (i) => 1000 + i
+  const events = [
+    { t: 'tool.start', callId: 'r1', name: 'Read', kind: 'read', input: JSON.stringify({ file_path: '/repo/src/app.ts' }), at: at(1) },
+    { t: 'tool.update', callId: 'r1', status: 'done', output: 'export const app = 1', at: at(2) },
+    { t: 'tool.start', callId: 'grep', name: 'Grep', kind: 'search', input: { pattern: 'needle' }, at: at(3) },
+    { t: 'tool.start', callId: 'web', name: 'fetch', kind: 'web', input: { url: 'https://example.com/a.ts' }, at: at(4) },
+    { t: 'tool.start', callId: 'view', name: 'view_file', kind: 'other', input: { path: 'docs/readme.md' }, at: at(5) },
+    { t: 'tool.start', callId: 'edit', name: 'Edit', kind: 'edit', input: { path: 'src/app.ts' }, at: at(6) },
+    { t: 'tool.start', callId: 'exec', name: 'shell', kind: 'run', input: { command: 'cat src/cli.ts' }, at: at(7) },
+    { t: 'tool.start', callId: 'loc', name: 'Search', kind: 'search', input: {}, locations: [{ path: '/repo/pkg/index.ts', line: 3 }], at: at(8) },
+    { t: 'tool.start', callId: 'nofile', name: 'Read', kind: 'read', input: { path: 'no such thing' }, at: at(9) },
+  ]
+  // Reading/editing during work is not a presentation; only an explicit `present` tool call reaches the panel.
+  assert.deepEqual(IM.presentedFiles(events), [], 'no read/edit/grep/shell call is a present')
+  const presented = IM.presentedFiles([
+    { t: 'tool.start', callId: 'pres', name: 'present', kind: 'other', input: { files: [{ path: '/repo/out/report.pdf', description: '周报' }] }, at: at(10) },
+  ])
+  assert.deepEqual(presented.map((x) => x.path + '|' + (x.description ?? '')), ['/repo/out/report.pdf|周报'])
+  // The owner can still open any path shown inside a tool row (click → user-initiated open).
+  const clickable = IM.fileTargets(events)
+  assert.deepEqual(clickable.map((x) => x.toolId), ['r1', 'view', 'edit', 'loc'])
+  assert.equal(clickable.find((x) => x.toolId === 'loc').path, '/repo/pkg/index.ts')
+  assert.equal(clickable.filter((x) => x.toolId === 'r1').length, 1, 'one target per tool/path pair')
+  for (const notPath of ['src', 'git status', 'https://example.com/x.ts', '*.ts', '', 'no such thing']) assert.equal(IM.isFileLikePath(notPath), false, notPath)
+  for (const path of ['/tmp/a.txt', 'README.md', 'README', 'src/features/x.ts', '.env']) assert.equal(IM.isFileLikePath(path), true, path)
+  // Files tab renderer choice: markdown / known grammar / plain text; binary-looking output keeps a note.
+  assert.equal(IM.previewKind('docs/readme.md'), 'markdown')
+  assert.equal(IM.previewKind('src/app.ts'), 'code')
+  assert.equal(IM.previewKind('notes.txt'), 'text')
+  assert.equal(IM.previewKind('README'), 'text')
+  assert.equal(IM.isBinaryText('plain text'), false)
+  assert.equal(IM.isBinaryText('a\u0000b'), true)
+})
+
+await ok('inspector: a child lane is exactly agentPath [childId]; its transcript folds that lane alone', () => {
+  const events = [
+    { t: 'user', id: 'root-u', text: 'root question', at: 1 },
+    { t: 'turn.start', turn: 1, at: 2 },
+    { t: 'turn.start', turn: 1, at: 3, agentPath: ['child-a'] },
+    { t: 'text.delta', id: 'child-text', text: 'child answer', at: 4, agentPath: ['child-a'] },
+    { t: 'tool.start', callId: 'child-tool', name: 'Read', kind: 'read', input: 'a.ts', at: 5, agentPath: ['child-a'] },
+    { t: 'text.delta', id: 'nested-text', text: 'nested answer', at: 6, agentPath: ['child-a', 'inner'] },
+    { t: 'text.delta', id: 'root-text', text: 'root answer', at: 7 },
+  ]
+  const lane = IM.laneEvents(events, 'child-a')
+  assert.deepEqual(lane.map((e) => e.t === 'text.delta' ? e.id : e.t), ['turn.start', 'child-text', 'tool.start'])
+  assert.equal(IM.laneEvents(events, 'inner').length, 0, 'nested lanes are not the child detail they pop from')
+  assert.equal(IM.laneEvents(events, undefined).length, 0)
+  const transcript = IM.laneTranscript(events, 'child-a')
+  assert.deepEqual(transcript.nodes.filter((n) => n.k === 'assistant').map((n) => n.text), ['child answer'])
+  assert.equal(transcript.nodes.some((n) => n.k === 'agent'), false, 'agentPath is stripped before the quiet fold')
+})
+
+await ok('inspector: API subagent list merges with the event fallback (dedupe by id, API name/status win)', () => {
+  const derived = [
+    { id: 'a', name: 'From events', mode: 'unknown', status: 'failed', depth: 1 },
+    { id: 'b', mode: 'one-shot', status: 'inactive', depth: 1 },
+    { id: 'c', name: 'Derived only', mode: 'unknown', status: 'running', depth: 2, parentId: 'a' },
+  ]
+  const api = [
+    { id: 'a', name: 'Reviewer', mode: 'continuable', activity: 'running', depth: 1 },
+    { id: 'b', label: 'Batch job', mode: 'one-shot', activity: 'inactive', depth: 2 },
+  ]
+  const merged = IM.mergeSubagents(api, derived)
+  assert.deepEqual(merged.map((x) => x.id), ['a', 'b', 'c'], 'API order first, derived-only rows after it')
+  assert.equal(new Set(merged.map((x) => x.id)).size, merged.length, 'deduped by id')
+  assert.equal(merged[0].name, 'Reviewer', 'API name wins over the event guess')
+  assert.equal(merged[0].mode, 'continuable')
+  assert.equal(merged[0].status, 'running', 'API activity wins over the derived failed status')
+  assert.equal(merged[1].name, 'Batch job', 'label is the name fallback')
+  assert.equal(merged[1].status, 'inactive')
+  assert.equal(merged[2].name, 'Derived only')
+  assert.equal(merged[2].status, 'running')
+  assert.equal(merged[2].parentId, 'a')
+  assert.deepEqual(IM.mergeSubagents(null, derived).map((x) => x.id), ['a', 'b', 'c'], 'unsupported/failed API keeps the derived list')
+  assert.deepEqual(IM.mergeSubagents([], []), [])
+})
+
+await ok('inspector: event fallback derives name/status/depth from lanes + task_started/ended (codex/claude read-only)', () => {
+  const { tl } = foldOf([
+    { kind: 'turn_started', turn: 1 },
+    { kind: 'tool_call_started', callId: 'spawn', tool: 'Task', toolKind: 'other', input: JSON.stringify({ description: 'Review diff' }) },
+    { kind: 'task_started', taskId: 'tk1', taskType: 'agent', description: 'Review diff', toolCallId: 'spawn', childSessionId: 'thr_2' },
+    { kind: 'text_delta', agentPath: ['thr_2'], text: 'reviewing', messageId: 'm1' },
+    { kind: 'tool_call_started', agentPath: ['thr_2'], callId: 'sub-inner', tool: 'Task', toolKind: 'other', input: JSON.stringify({ description: 'Deeper' }) },
+    { kind: 'text_delta', agentPath: ['thr_2', 'inner'], text: 'inner work', messageId: 'm2' },
+  ])
+  const entries = IM.deriveSubagents(tl.events)
+  assert.equal(entries[0].id, 'thr_2')
+  assert.equal(entries[0].name, 'Review diff')
+  assert.equal(entries[0].status, 'running')
+  assert.equal(entries[0].mode, 'unknown', 'no API: one-shot/continuable cannot be claimed')
+  assert.equal(entries[0].hasChildren, true, 'nested lane shows a child')
+  assert.equal(entries[0].depth, 1)
+  assert.equal(entries[1].id, 'inner')
+  assert.equal(entries[1].depth, 2)
+  assert.equal(entries[1].parentId, 'thr_2')
+  // session_linked without any lane activity still lists the child.
+  const linked = IM.deriveSubagents([{ t: 'agent.link', parent: 'p', child: 'only-linked', via: 'tool_call', at: 1 }])
+  assert.deepEqual(linked.map((x) => x.id), ['only-linked'])
+  assert.equal(linked[0].parentId, 'p')
+  // A failed task end turns the row red (the fallback has no activity field from the hub).
+  const failed = IM.deriveSubagents([
+    { t: 'task.start', taskId: 'tf', childSessionId: 'thr_fail', description: 'Broken child', at: 1 },
+    { t: 'task.end', taskId: 'tf', status: 'failed', at: 2 },
+  ])
+  assert.equal(failed[0].id, 'thr_fail')
+  assert.equal(failed[0].status, 'failed')
+})
+
 console.log(`\n${n} checks passed`)

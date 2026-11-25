@@ -13,12 +13,13 @@ import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
 import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
+import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
 import { TodoSessionChip, TodoLaunchPopover } from '../features/todo-launch'
 import { BODIES } from '../pages/docs/data'
 import { documentArea, documentFiles } from '../features/DocumentHub'
 import { relTime, clock, dayLabel } from '../lib/format'
-import { ymd, NOW } from '../data/mock'
+import { ymd, NOW } from '../lib/clock'
 import type { CalEvent, TodoItem, Task } from '../data/types'
 import { Button, Check_, Dot, EmptyState, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
 
@@ -121,8 +122,13 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
   const visible = useMemo(() => {
     const prio = { high: 0, medium: 1, low: 2 } as const
     return todos
-      .filter((x) => !x.done && x.due && x.due <= today)
-      .sort((a, b) => prio[a.priority ?? 'low'] - prio[b.priority ?? 'low'])
+      .filter((x) => !x.done)
+      .sort((a, b) => {
+        // Dated/open work first (overdue earliest), unscheduled work after it; priority breaks ties.
+        const ad = a.due ?? '9999-99-99', bd = b.due ?? '9999-99-99'
+        if (ad !== bd) return ad < bd ? -1 : 1
+        return prio[a.priority ?? 'low'] - prio[b.priority ?? 'low']
+      })
       .slice(0, limit)
   }, [todos, today, limit])
 
@@ -156,14 +162,31 @@ function TodoRow({ todo, toggle, onStart, onOpenSession, t, today }: {
   t: ReturnType<typeof useT>
   today: string
 }) {
+  const lang = useLang()
   const overdue = !!todo.due && todo.due < today
+  const due = todo.due ? new Date(todo.due + 'T00:00:00') : undefined
+  const dateText = due ? due.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', {
+    ...(due.getFullYear() !== Number(today.slice(0, 4)) ? { year: 'numeric' as const } : {}),
+    month: lang === 'zh' ? 'long' : 'short', day: 'numeric',
+  }) : undefined
+  const daysLate = todo.due && overdue ? Math.round((Date.parse(today) - Date.parse(todo.due)) / 86_400_000) : 0
+  const dueLabel = !todo.due
+    ? t('today.tl.noDue')
+    : overdue
+      ? t('today.tl.dueOverdue', { date: dateText ?? todo.due, n: daysLate })
+      : todo.due === today
+        ? t('today.tl.dueToday')
+        : t('today.tl.due', { date: dateText ?? todo.due })
   return (
     <li className="wb-todo-row">
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
       <span className="wb-todo-text">
         {todo.text}
-        {overdue && <span className="wb-badge-warn">{t('today.tl.overdue')}</span>}
         {todo.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+      </span>
+      <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
+        <CalendarDays size={12} aria-hidden />
+        {dueLabel}
       </span>
       <TodoSessionChip todo={todo} onStart={onStart} onOpenSession={onOpenSession} />
     </li>
@@ -421,7 +444,7 @@ export function WidgetCapture() {
 // ---- WidgetCalendar (mini month grid) -------------------------------------
 
 export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
-  const { events } = useStore()
+  const { events, docs, putDocumentBody } = useStore()
   const t = useT(); const lang = useLang()
   const [offset, setOffset] = useState(0) // months from now
 
@@ -485,10 +508,7 @@ export function WidgetCalendar({ go }: { go: PageProps['go'] }) {
               key={d}
               role="gridcell"
               className={cx('wb-cal-day', d === todayD && 'wb-cal-today', eventDays.has(d) && 'wb-cal-has-ev')}
-              onClick={() => {
-                const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`
-                go('calendar', iso)
-              }}
+              onClick={() => openDailyDoc(new Date(year, month, d), { docs, putDocumentBody, go, lang })}
               aria-label={`${d}${eventDays.has(d) ? ', has events' : ''}`}
               aria-current={d === todayD ? 'date' : undefined}
             >

@@ -1,0 +1,409 @@
+// Inspector panel QA (contract inspector-panel-2026-11-22 §2): production Web dist in isolated Chrome + real embedded
+// Core/TestDevice for chat events, with page.route stubs for the /subagents endpoints (the backend may land later).
+//
+// Covers: panel open/close + localStorage persistence, subagent list/status/mode/depth, click → lane transcript,
+// continuable POST body + toast, unsupported engine read-only message, file auto-open/content/chip switching,
+// auto-open tab rules (once per tool id, manual close suppresses), narrow viewport hides the panel, no page errors.
+//
+// Run (after `npm run build`):
+//   AA_BROWSER_TOOLS_MANIFEST=/path/to/playwright-core/package.json \
+//   AA_CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+//   node scripts/inspector-browser-qa.mjs
+// Exits non-zero on failure and prints "N/N PASS".
+import { createRequire } from 'node:module'
+import { createServer, request } from 'node:http'
+import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, extname } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import assert from 'node:assert/strict'
+import { bootCore } from '../../server/core/src/boot.ts'
+import { startEmbedded } from '../../server/core/src/db/embedded.ts'
+import { Db } from '../../server/core/src/db/pool.ts'
+import { loadConfig } from '../../server/core/src/config.ts'
+import { createRootLogger } from '../../server/core/src/util/logger.ts'
+import { TestDevice } from '../../server/core/test/helpers.ts'
+
+const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST ?? '/nonexistent/package.json')('playwright-core')
+const distIndex = new URL('../dist/index.html', import.meta.url).pathname
+if (!existsSync(distIndex)) { console.error('web/dist is missing — run `npm run build` in web/ first'); process.exit(1) }
+const root = mkdtempSync(join(tmpdir(), 'aa-inspector-qa-')), started = Date.now(), checks = []
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const waitFor = async (fn, label, ms = 15000) => {
+  const end = Date.now() + ms
+  while (!(await fn())) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(100) }
+}
+const check = async (name, fn) => {
+  const at = Date.now()
+  try { await fn(); checks.push({ name, status: 'PASS', ms: Date.now() - at }); console.log('PASS', name) }
+  catch (e) { checks.push({ name, status: 'FAIL', ms: Date.now() - at, error: e.message }); console.log('FAIL', name, '—', e.message); throw e }
+}
+
+// The /subagents API is stubbed: two entries on the supported session, none on the "other engine" session.
+const SUBAGENT_STUBS = {
+  ses_insp: {
+    supported: true,
+    subagents: [
+      { id: 'thr_a', name: 'Reviewer', mode: 'continuable', activity: 'running', depth: 1 },
+      { id: 'thr_a_inner', name: 'Review helper', mode: 'one-shot', activity: 'inactive', parentId: 'thr_a', depth: 2 },
+      { id: 'thr_b', label: 'Batch worker', mode: 'one-shot', activity: 'inactive', depth: 1 },
+      { id: 'thr_anon_3f2a', mode: 'unknown', activity: 'inactive', depth: 1 },
+      { id: 'thr_err', name: 'Retry child', mode: 'continuable', activity: 'running', depth: 1 },
+    ],
+  },
+  ses_unsup: { supported: false, subagents: [] },
+}
+const subagentCalls = { list: [], post: [] }
+// Device file bodies for the owner-open / agent-present paths (GET /sessions/:id/files).
+const FILE_BODIES = {
+  'src/demo.ts': '// device read: src/demo.ts\nconst demo = 1\nconsole.log(demo)',
+  'out/report.md': '# Weekly report\n\nfrom the device',
+  'src/closed.ts': '// device read: closed\nclosed content',
+  '/repo/src/app.ts': 'export const app = 1',
+}
+const DIR_ENTRIES = {
+  '/repo': [{ name: 'src', kind: 'dir' }, { name: 'notes.md', kind: 'file' }],
+  '/repo/src': [{ name: 'app.ts', kind: 'file' }],
+}
+
+let pg, core, server, browser, dev
+try {
+  /* ---------------- real core + device (chat events) ---------------- */
+  pg = await startEmbedded({ dir: join(root, 'pg') })
+  const token = 'test-' + randomBytes(24).toString('hex')
+  const log = createRootLogger({ level: 'silent' })
+  core = await bootCore(loadConfig({ AA_ADMIN_TOKEN: token, AA_DATA_DIR: join(root, 'data'), AA_PORT: '0' }), log, new Db(pg.url, log), { tokenizer: false })
+  const corePort = core.app.server.address().port
+  const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.map': 'application/json' }
+  server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost')
+    if (url.pathname.startsWith('/api/') || url.pathname === '/healthz') {
+      const up = request({ hostname: '127.0.0.1', port: corePort, path: req.url, method: req.method, headers: { ...req.headers, host: '127.0.0.1:' + corePort } }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res) })
+      up.on('error', () => res.destroy()); res.on('close', () => up.destroy()); req.pipe(up); return
+    }
+    try { const path = new URL('../dist', import.meta.url).pathname + (url.pathname === '/' ? '/index.html' : url.pathname); res.setHeader('content-type', mime[extname(path)] ?? 'application/octet-stream'); res.end(readFileSync(path)) }
+    catch { res.writeHead(404); res.end() }
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = 'http://127.0.0.1:' + server.address().port
+  const code = await core.auth.createPairingCode({ kind: 'admin' }, { role: 'device' })
+  const paired = await core.auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: { id: 'qa-insp', name: 'Inspector QA', platform: 'linux', os: { name: 'linux' }, app: { name: 'qa', version: '0' } }, client: { kind: 'node', version: '0' } }, '127.0.0.1')
+  dev = new TestDevice({ wsUrl: `ws://127.0.0.1:${corePort}/api/v1/link` }, paired.deviceToken, 'qa-insp')
+  dev.agents = [{ id: 'chief', kind: 'super', name: 'QA Chief', state: 'ready', engine: { runtime: 'dsh', model: 'test-model' }, capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false } }]
+  await dev.connect()
+  await dev.upsertSession('ses_insp', { agentId: 'chief', title: 'Inspector QA', startedBy: 'you' })
+  await dev.upsertSession('ses_unsup', { agentId: 'chief', title: 'Other engine', startedBy: 'you' })
+  let seq = 0
+  const append = (sessionId, bodies) => dev.append(sessionId, bodies.map((b) => ({
+    sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'insp-qa', seq: ++seq }, ...b,
+  })))
+  // Parent conversation + one already-finished child lane (child-A transcript is opened from the list).
+  await append('ses_insp', [
+    { kind: 'user_message', input: 'Root question', evidence: 'conversation' },
+    { kind: 'turn_started', turn: 1 },
+    { kind: 'text_delta', text: 'Root answer', messageId: 'root-1' },
+    { kind: 'text_end', id: 'root-1' },
+    { kind: 'tool_call_started', callId: 'read_fixture', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: 'src/demo.ts' }) },
+    { kind: 'tool_call_ended', callId: 'read_fixture', result: 'ok', content: [{ type: 'text', text: 'tool-output: const demo = 1' }] },
+    { kind: 'tool_call_started', callId: 'spawnA', tool: 'Task', toolKind: 'other', input: JSON.stringify({ description: 'Reviewer' }) },
+    { kind: 'task_started', taskId: 'tA', taskType: 'agent', description: 'Reviewer', toolCallId: 'spawnA', childSessionId: 'thr_a' },
+    { kind: 'turn_started', agentPath: ['thr_a'], turn: 1 },
+    { kind: 'text_delta', agentPath: ['thr_a'], text: 'child-A answer', messageId: 'child-a-1' },
+    { kind: 'text_end', agentPath: ['thr_a'], id: 'child-a-1' },
+    { kind: 'turn_ended', agentPath: ['thr_a'], turn: 1, outcome: { kind: 'completed' } },
+    { kind: 'turn_ended', turn: 1, outcome: { kind: 'completed' } },
+  ])
+  // A codex/claude-style child that only exists in the event stream: the unsupported session's read-only fallback.
+  await append('ses_unsup', [
+    { kind: 'user_message', input: 'Second root', evidence: 'conversation' },
+    { kind: 'turn_started', turn: 1 },
+    { kind: 'text_delta', text: 'Unsupported root answer', messageId: 'root-2' },
+    { kind: 'text_end', id: 'root-2' },
+    { kind: 'tool_call_started', callId: 'spawnU', tool: 'Task', toolKind: 'other', input: '{}' },
+    { kind: 'session_linked', parent: 'ses_unsup', child: 'thr_codex', via: 'tool_call' },
+    { kind: 'task_started', taskId: 'tU', taskType: 'agent', description: 'Codex helper', toolCallId: 'spawnU', childSessionId: 'thr_codex' },
+    { kind: 'text_delta', agentPath: ['thr_codex'], text: 'codex child output', messageId: 'codex-1' },
+    { kind: 'text_end', agentPath: ['thr_codex'], id: 'codex-1' },
+    { kind: 'task_ended', taskId: 'tU', status: 'completed' },
+    { kind: 'turn_ended', turn: 1, outcome: { kind: 'completed' } },
+  ])
+
+  /* ---------------- browser ---------------- */
+  browser = await chromium.launch({
+    executablePath: process.env.AA_CHROME_BIN ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    headless: true, args: ['--no-proxy-server'], env: { PATH: process.env.PATH, HOME: root, TMPDIR: root },
+  })
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US' })
+  await ctx.addInitScript(({ token }) => {
+    localStorage.setItem('aa.hub', JSON.stringify({ url: location.origin, token }))
+    localStorage.setItem('aa.settings.v1', JSON.stringify({ onboardingDone: true, packApplied: true, lang: 'en' }))
+  }, { token })
+  const page = await ctx.newPage()
+  const errors = []
+  page.on('pageerror', (e) => { errors.push(e.message); console.log('PAGEERROR', e.message) })
+  page.on('console', (m) => { if (m.type() === 'error') console.log('CONSOLE', m.text().slice(0, 200)) })
+  // The backend contract is stubbed independently of the live backend.
+  await page.route((url) => url.pathname.includes('/subagents'), async (route) => {
+    const req = route.request()
+    const url = new URL(req.url())
+    const match = url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/subagents(?:\/([^/]+)\/messages)?$/)
+    if (!match) return route.continue()
+    const sessionId = decodeURIComponent(match[1])
+    const childId = match[2] ? decodeURIComponent(match[2]) : undefined
+    if (req.method() === 'GET' && childId === undefined) {
+      subagentCalls.list.push(sessionId)
+      const body = SUBAGENT_STUBS[sessionId] ?? { supported: false, subagents: [] }
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
+    }
+    if (req.method() === 'POST' && childId !== undefined) {
+      subagentCalls.post.push({ sessionId, childId, body: req.postDataJSON() })
+      // A one-shot lane that races the catalogue: the hub maps it to E_SUBAGENT_NOT_RESUMABLE (contract §1).
+      if (childId === 'thr_err') return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'E_SUBAGENT_NOT_RESUMABLE', message: 'not resumable' } }) })
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ messageId: 'msg_stub' }) })
+    }
+    return route.continue()
+  })
+
+  await page.route((url) => url.pathname.includes('/files'), async (route) => {
+    const req = route.request()
+    const url = new URL(req.url())
+    if (url.pathname.endsWith('/files/list')) {
+      const dir = url.searchParams.get('path') ?? ''
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path: dir, entries: DIR_ENTRIES[dir] ?? [], truncated: false }) })
+    }
+    const file = url.searchParams.get('path') ?? ''
+    const text = FILE_BODIES[file]
+    if (text === undefined) return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'E_NOT_FOUND', message: 'missing' } }) })
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path: file, text, bytes: text.length, truncated: false }) })
+  })
+
+  const panel = page.locator('[data-testid="inspector"]')
+  const toggle = page.getByRole('button', { name: 'Inspector', exact: true })
+  const panelText = () => panel.innerText()
+  const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('aa.inspector.v1') || '{}'))
+  const chip = (name) => page.locator('.wb-tabbar').getByRole('tab', { name, exact: false })
+
+  await check('panel starts hidden; header toggle opens it at 360–400px on the right', async () => {
+    await page.goto(base + '/#/chat/ses_insp')
+    await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
+    await page.getByText('Root answer', { exact: true }).waitFor({ timeout: 15000 })
+    assert.equal(await panel.count(), 0, 'the inspector is hidden until an event or the user opens it')
+    await toggle.waitFor()
+    await toggle.click()
+    await panel.waitFor()
+    const box = await panel.boundingBox()
+    assert.ok(box && box.width >= 360 && box.width <= 400, 'panel width ' + box?.width)
+    assert.ok(box && box.x > 800, 'panel sits on the right side (' + box?.x + ')')
+    assert.equal(await panel.getAttribute('data-tab'), 'start')
+    assert.deepEqual(await stored(), { hidden: false, tab: 'start', manual: false, workbenchVersion: 1 })
+    assert.equal(await panel.locator('[data-testid=workbench-start] .wb-start-entry').count(), 4, 'DSH Start has real tool entry points')
+    assert.equal(await page.locator('.wb-tabbar').getByRole('tab', {name:'Start',exact:true}).count(), 1, 'Start is in the shared top strip')
+    await panel.getByRole('button', { name: 'More tools' }).click()
+    await panel.getByRole('menuitem', {name:'Subagents',exact:true}).click()
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'More tools opens Subagents tab')
+  })
+
+  await check('reading a file does NOT open the Files tab; clicking its path is the owner opening it (device body)', async () => {
+    await append('ses_insp', [
+      { kind: 'tool_call_started', callId: 'read_after', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: 'src/demo.ts' }) },
+      { kind: 'tool_call_ended', callId: 'read_after', result: 'ok', content: [{ type: 'text', text: 'tool-output: const demo = 1' }] },
+    ])
+    await sleep(1200)
+    assert.equal(await panel.getAttribute('data-tab'), 'subagents', 'a read is work, not a delivery')
+    assert.equal(await panel.locator('.cx-file-view').count(), 0, 'no file was opened by the read')
+    const pathLink = page.locator('.chat-scroll .cx-path-link', { hasText: 'src/demo.ts' }).first()
+    await pathLink.waitFor({ timeout: 10000 })
+    await pathLink.click()
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'owner click opens the Files tab')
+    await waitFor(async () => (await panelText()).includes('device read: src/demo.ts'), 'body comes from the device, not the tool output')
+    const text = await panelText()
+    assert.ok(text.includes('src/demo.ts'), 'path header: ' + text.slice(0, 300))
+    assert.ok(text.includes('Opened by you'), 'the file is labelled as an owner open')
+    assert.equal(await panel.locator('[data-line-numbers]').count(), 1, 'code renders with line numbers')
+    const codeBlock = panel.locator('[data-line-numbers]').first()
+    assert.equal(await codeBlock.getAttribute('data-code-wrap'), 'true', 'code wraps by default')
+    assert.ok((await panel.getByRole('button', { name: 'Copy', exact: true }).count()) >= 1, 'copy is available')
+    await panel.getByRole('button', { name: 'Wrap lines', exact: true }).click()
+    await waitFor(async () => (await codeBlock.getAttribute('data-code-wrap')) === 'false', 'wrap toggle')
+  })
+
+  await check('an agent `present` opens the file as a delivery (description + device body), never as a read', async () => {
+    await append('ses_insp', [
+      { kind: 'tool_call_started', callId: 'present_1', tool: 'present', toolKind: 'other', input: JSON.stringify({ files: [{ path: 'out/report.md', description: 'Weekly report' }, { path: 'src/demo.ts', description: 'Implementation' }] }) },
+      { kind: 'tool_call_ended', callId: 'present_1', result: 'ok', content: [{ type: 'text', text: 'presented 2 files' }] },
+    ])
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'presentation opens the Files tab')
+    await page.getByRole('button', {name:'Open Start tab',exact:true}).click()
+    await panel.getByRole('button', {name:'More tools'}).click()
+    await panel.getByRole('menuitem', {name:'Delivered files'}).click()
+    const presented = panel.locator('[data-testid="inspector-presented"]')
+    await waitFor(async () => (await presented.locator('button').count()) === 2, 'one row per presented path')
+    await presented.getByRole('button', { name: /report\.md/ }).click()
+    await waitFor(async () => (await panelText()).includes('from the device'), 'presented body from the device')
+    assert.ok((await panelText()).includes('Presented by the agent'), 'delivery label')
+    assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-source'), 'agent')
+  })
+
+  await check('the owner can browse the device and open any file from the panel (files/list + files read)', async () => {
+    await page.getByRole('button', {name:'Open Start tab',exact:true}).click()
+    await panel.getByRole('button', {name:/Workspace files/}).click()
+    const browser = panel.locator('[data-testid="inspector-browser"]:visible')
+    await browser.waitFor({ timeout: 8000 })
+    const input = browser.locator('.cx-browser-input')
+    await input.fill('/repo')
+    await input.press('Enter')
+    await waitFor(async () => (await browser.innerText()).includes('src'), 'directory listing')
+    await browser.getByRole('button', { name: 'src', exact: false }).click()
+    await waitFor(async () => (await browser.innerText()).includes('app.ts'), 'nested directory listing')
+    await browser.getByRole('button', { name: 'app.ts', exact: false }).click()
+    await waitFor(async () => (await panelText()).includes('export const app = 1'), 'browsed file body')
+    assert.ok((await panelText()).includes('/repo/src/app.ts'), 'browsed path is the active file')
+    assert.ok((await panelText()).includes('Opened by you'))
+    assert.equal(await panel.locator('[data-testid="inspector-browser"]:visible').count(), 0, 'workspace listing is hidden when file tab opens')
+  })
+
+  await check('a subagent appearing later switches the panel to the Subagents tab and lists it (merged with the API)', async () => {
+    await append('ses_insp', [
+      { kind: 'task_started', taskId: 'tLate', taskType: 'agent', description: 'Late helper', toolCallId: 'spawnLate', childSessionId: 'thr_late' },
+      { kind: 'text_delta', agentPath: ['thr_late'], text: 'late child output', messageId: 'late-1' },
+      { kind: 'text_end', agentPath: ['thr_late'], id: 'late-1' },
+    ])
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'auto switch to subagents')
+    await waitFor(async () => (await panelText()).includes('Late helper'), 'event-derived late subagent row')
+    const rows = panel.locator('.cx-sub-row')
+    await waitFor(async () => (await rows.count()) >= 3, 'API rows + event-derived row')
+    assert.ok((await panelText()).includes('Reviewer'), 'API list is shown')
+    assert.ok((await panelText()).includes('Batch worker'))
+    assert.ok(subagentCalls.list.includes('ses_insp'), 'the list was fetched from GET /subagents')
+    // status dots + mode badges (running pulse / inactive / one-shot / continuable)
+    const reviewer = panel.locator('.cx-sub-row', { hasText: 'Reviewer' })
+    assert.equal(await reviewer.locator('.cx-sub-dot').getAttribute('aria-label'), 'Running')
+    assert.ok((await reviewer.innerText()).includes('Continuable'))
+    const batch = panel.locator('.cx-sub-row', { hasText: 'Batch worker' })
+    assert.equal(await batch.locator('.cx-sub-dot').getAttribute('aria-label'), 'Inactive')
+    assert.ok((await batch.innerText()).includes('One-shot'))
+    const late = panel.locator('.cx-sub-row', { hasText: 'Late helper' })
+    assert.equal(await late.locator('.cx-sub-dot').count(), 1, 'event-derived row has a status dot')
+    assert.ok((await late.locator('.cx-sub-mode').innerText()).includes('Unknown'), 'event-derived rows never claim a mode')
+    // depth indent (depth 2 sits further right) and the name fallback for an entry without a name/label.
+    const inner = panel.locator('.cx-sub-row', { hasText: 'Review helper' })
+    const indent = async (loc) => Number((await loc.evaluate((el) => getComputedStyle(el).paddingLeft)).replace('px', ''))
+    assert.ok(await indent(inner) > await indent(reviewer), 'depth 2 row is indented deeper')
+    assert.ok((await panelText()).includes('Subagent 3f2a'), 'a nameless entry falls back to the short durable id')
+    if (process.env.AA_INSPECTOR_SCREENSHOT) await page.screenshot({ path: process.env.AA_INSPECTOR_SCREENSHOT })
+  })
+
+  await check('clicking a row opens its lane transcript (quiet style) with name + mode in the header', async () => {
+    await panel.locator('.cx-sub-row', { hasText: 'Reviewer' }).click()
+    await waitFor(async () => (await panelText()).includes('child-A answer'), 'child lane transcript')
+    const head = await panel.locator('.cx-sub-detail-head').innerText()
+    assert.ok(head.includes('Reviewer'), 'header name: ' + head)
+    assert.ok(head.includes('Continuable'), 'header mode: ' + head)
+    assert.equal(await panel.locator('.cx-sub-input').count(), 1, 'continuable subagent gets a composer')
+    assert.equal(await panel.getByRole('button', { name: 'Back to subagent list' }).count(), 1)
+  })
+
+  await check('sending to a continuable subagent POSTs {text} and clears the composer with a toast', async () => {
+    const input = panel.locator('.cx-sub-input')
+    await input.fill('ping child')
+    await panel.getByRole('button', { name: 'Send', exact: true }).click()
+    await page.getByText('Sent to the subagent', { exact: true }).waitFor({ timeout: 10000 })
+    await waitFor(async () => subagentCalls.post.length === 1, 'POST reached the hub stub')
+    assert.deepEqual(subagentCalls.post[0], { sessionId: 'ses_insp', childId: 'thr_a', body: { text: 'ping child' } })
+    assert.equal(await input.inputValue(), '', 'composer clears after a successful send')
+  })
+
+  await check('a rejected send shows the friendly contract error inline and keeps the draft', async () => {
+    await panel.getByRole('button', { name: 'Back to subagent list' }).click()
+    await panel.locator('.cx-sub-row', { hasText: 'Retry child' }).click()
+    const input = panel.locator('.cx-sub-input')
+    await input.fill('please continue')
+    await panel.getByRole('button', { name: 'Send', exact: true }).click()
+    await waitFor(async () => (await panelText()).includes('This subagent ran one-shot and cannot be continued'), 'inline E_SUBAGENT_NOT_RESUMABLE message')
+    assert.equal(await input.inputValue(), 'please continue', 'the failed draft is not lost')
+  })
+
+  await check('one-shot rows explain why they cannot be continued (no composer)', async () => {
+    await panel.getByRole('button', { name: 'Back to subagent list' }).click()
+    await panel.locator('.cx-sub-row', { hasText: 'Batch worker' }).click()
+    await waitFor(async () => (await panelText()).includes('This subagent ran one-shot and cannot be continued'), 'read-only reason')
+    assert.equal(await panel.locator('.cx-sub-input').count(), 0)
+    assert.equal(await panel.locator('.cx-inspector-readonly').count(), 1)
+  })
+
+  await check('an engine without the subagent API shows the read-only message and the event-derived list', async () => {
+    await page.goto(base + '/#/chat/ses_unsup')
+    await page.getByText('Unsupported root answer', { exact: true }).waitFor({ timeout: 15000 })
+    await panel.waitFor()
+    await waitFor(async () => (await panelText()).includes('Codex helper'), 'event-derived child row')
+    assert.ok((await panelText()).includes('This engine does not support talking to subagents'), 'list-level unsupported note')
+    await panel.locator('.cx-sub-row', { hasText: 'Codex helper' }).click()
+    await waitFor(async () => (await panelText()).includes('This engine does not support talking to subagents'), 'detail read-only note')
+    assert.equal(await panel.locator('.cx-sub-input').count(), 0, 'unsupported engines never get a composer')
+  })
+
+  await check('manual close stays closed for reads; reload keeps the state; a new presentation reopens it', async () => {
+    const tabBefore = (await stored()).tab
+    await toggle.click()
+    assert.equal(await panel.count(), 0)
+    assert.deepEqual(await stored(), { hidden: true, tab: tabBefore, manual: true, workbenchVersion: 1 })
+    await append('ses_unsup', [
+      { kind: 'tool_call_started', callId: 'read_closed', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: 'src/closed.ts' }) },
+      { kind: 'tool_call_ended', callId: 'read_closed', result: 'ok', content: [{ type: 'text', text: 'tool-output: closed content' }] },
+    ])
+    await sleep(800)
+    assert.equal(await panel.count(), 0, 'a read never forces the panel open')
+    // An explicit click on a file path inside a tool row is a user action: it opens the Files tab even after a close.
+    const pathLink = page.locator('.chat-scroll .cx-path-link', { hasText: 'src/closed.ts' }).first()
+    await pathLink.waitFor({ timeout: 10000 })
+    await pathLink.click()
+    await panel.waitFor()
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'click-path opens the Files tab')
+    await waitFor(async () => (await panelText()).includes('device read: closed'), 'clicked file body from the device')
+    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 1 }, 'an explicit open clears the manual-close latch')
+    // A manual close stays closed across a reload (no automatic file/tab steal on open).
+    await toggle.click()
+    await waitFor(async () => (await stored()).hidden === true, 'hidden state persisted before reload')
+    await page.reload()
+    await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
+    await sleep(700)
+    assert.equal(await panel.count(), 0, 'hidden state persisted in localStorage')
+    await toggle.click()
+    await panel.waitFor()
+    assert.equal(await stored().then((s) => s.hidden), false, 'visible state persisted too')
+    // A NEW agent delivery (the agent explicitly handing a file over) may reopen the panel.
+    await toggle.click()
+    await append('ses_unsup', [
+      { kind: 'tool_call_started', callId: 'present_closed', tool: 'present', toolKind: 'other', input: JSON.stringify({ files: [{ path: 'out/report.md', description: 'Reopened delivery' }] }) },
+    ])
+    await waitFor(async () => (await panel.count()) === 1, 'a new presentation reopens the panel')
+    await waitFor(async () => (await panelText()).includes('Reopened delivery'), 'the new delivery is visible')
+  })
+
+  await check('below 1100px the panel and its toggle are not rendered', async () => {
+    await page.setViewportSize({ width: 900, height: 800 })
+    await waitFor(async () => (await panel.count()) === 0, 'panel hidden on a narrow viewport')
+    assert.equal(await toggle.count(), 0, 'no toggle below the breakpoint')
+    assert.equal(await page.evaluate(() => localStorage.getItem('aa.inspector.v1') !== null), true, 'state is kept, not erased')
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await panel.waitFor({ timeout: 10000 })
+  })
+
+  await check('no page errors during the whole inspector flow', async () => {
+    assert.deepEqual(errors, [])
+  })
+} catch (e) {
+  console.error(e.stack)
+  process.exitCode = 1
+} finally {
+  dev?.close()
+  await browser?.close()
+  server?.closeAllConnections?.()
+  if (server) await new Promise((r) => server.close(r))
+  await core?.stop()
+  await pg?.stop()
+  rmSync(root, { recursive: true, force: true })
+  const passed = checks.filter((c) => c.status === 'PASS').length
+  for (const c of checks) console.log(`${c.status} ${c.name} (${c.ms}ms)${c.error ? ' — ' + c.error : ''}`)
+  console.log(`\n${passed}/${checks.length} PASS · runtime ${((Date.now() - started) / 1000).toFixed(1)}s`)
+}

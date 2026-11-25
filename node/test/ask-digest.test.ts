@@ -84,7 +84,7 @@ test('ask ladder: fork + snapshot answered on an ephemeral thread; target lease,
     assert.equal(calls.filter((c) => c.method === 'turn/start' && c.params.threadId === 'thread-1').length, targetTurnStartsBefore, 'no turn was started on the target')
     assert.equal(s.node.sessionMeta('T1')!.queued, queueBefore, 'queue unchanged')
     assert.equal(s.node.sessionMeta('T1')!.writes, true, 'lease kept')
-    assert.throws(() => s.node.leases.acquire(work, 'other-session'), (e: any) => e.code === 'E_WRITE_LEASE_TAKEN' && e.details.holder.sessionId === 'T1', 'lease still held by the target')
+    assert.equal(s.node.leases.get(work,'T1')?.sessionId,'T1','target workspace grant is unchanged')
     assert.equal(s.node.digest.lastSeq(), digestBefore, 'ask writes nothing into the digest')
     assert.ok(!s.hub.eventsOf('T1').slice(eventsBefore).some((e) => JSON.stringify(e.draft).includes('side(')), 'ask output never enters the target event stream')
 

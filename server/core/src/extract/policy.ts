@@ -1,0 +1,96 @@
+/**
+ * Graded approval policy for extracted candidates (design §12.2). Own work.
+ * Levels: off · approve (default) · auto_append · auto_all. Rules are evaluated per source, then per
+ * candidate kind / document zone. Hard exceptions are enforced here and again at apply time:
+ * system documents, AGENTS.md guides, deletions, external effects and anything without evidence never auto-apply.
+ */
+import type { Db } from '../db/pool.ts'
+import { PolicyLevel, type CandidateKind, type ExtractionPolicy, type PolicyRule } from '@anywhereai/protocol'
+import { zoneOf } from './structure.ts'
+
+export interface ResolvedPolicy { level: 'off' | 'approve' | 'auto_append' | 'auto_all'; threshold: number; dailyCap: number; rule?: PolicyRule | undefined }
+
+const DEFAULT: ResolvedPolicy = { level: 'approve', threshold: 0.8, dailyCap: 20 }
+
+export async function loadPolicy(db: Db, sourceId: string): Promise<ExtractionPolicy> {
+  const row = (await db.query<{ default_level: string; rules: PolicyRule[]; daily_cap: number; updated_at: number }>(
+    `SELECT default_level, rules, daily_cap, updated_at FROM extraction_policies WHERE source_id=$1`, [sourceId])).rows[0]
+  if (!row) return { sourceId, defaultLevel: 'approve', rules: [], updatedAt: undefined }
+  return { sourceId, defaultLevel: parseLevel(row.default_level), rules: Array.isArray(row.rules) ? row.rules : [], updatedAt: row.updated_at }
+}
+
+const parseLevel = (v: string): 'off' | 'approve' | 'auto_append' | 'auto_all' => (PolicyLevel.safeParse(v).success ? (v as ResolvedPolicy['level']) : 'approve')
+
+function matchingRule(policy: ExtractionPolicy, kind: CandidateKind, zone: string): PolicyRule | undefined {
+  const rules = policy.rules ?? []
+  // most specific first: kind + zone, then kind, then zone
+  return rules.find((r) => r.candidateKind === kind && (r.zone === 'any' || r.zone === zone))
+    ?? rules.find((r) => r.candidateKind === kind && r.zone === 'any')
+    ?? rules.find((r) => r.candidateKind === undefined && r.zone === zone)
+}
+
+export interface CandidateFacts { kind: CandidateKind; zone: string; confidence: number; op?: string | undefined; create?: boolean | undefined; hasEvidence: boolean }
+
+/** Resolve the effective level for one candidate. Auto levels fall back to `approve` when a guard fails. */
+export function resolveLevel(policy: ExtractionPolicy, facts: CandidateFacts, autoCountToday: number): ResolvedPolicy {
+  if (policy.defaultLevel === 'off') return { ...DEFAULT, level: 'off' }
+  const rule = matchingRule(policy, facts.kind, facts.zone)
+  const level = rule?.level ?? policy.defaultLevel
+  const threshold = rule?.threshold ?? 0.8
+  const dailyCap = rule?.dailyCap ?? 20
+  if (level === 'off') return { level: 'off', threshold, dailyCap, ...(rule ? { rule } : {}) }
+  if (level === 'approve') return { level, threshold, dailyCap, ...(rule ? { rule } : {}) }
+  // hard exceptions that can never auto-apply
+  const hardNo = facts.zone === 'system' || !facts.hasEvidence || facts.kind === 'task'
+  const op = facts.op
+  const appendOnly = op === 'append' && facts.create !== true
+  const autoOk = level === 'auto_all' ? (op === 'append' || facts.create === true || op === 'set_field') : appendOnly
+  if (hardNo || !autoOk || facts.confidence < threshold || autoCountToday >= dailyCap) {
+    return { level: 'approve', threshold, dailyCap, ...(rule ? { rule } : {}) }
+  }
+  return { level, threshold, dailyCap, ...(rule ? { rule } : {}) }
+}
+
+/** Count candidates this source auto-applied today (daily cap accounting). */
+export async function autoAppliedToday(db: Db, sourceId: string, now = Date.now()): Promise<number> {
+  const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0)
+  const r = await db.query<{ n: string }>(
+    `SELECT count(*)::text AS n FROM candidates WHERE source_id=$1 AND status='applied' AND decided_by='system' AND COALESCE(decided_at,0) >= $2`,
+    [sourceId, dayStart.getTime()])
+  return Number(r.rows[0]?.n ?? 0)
+}
+
+/** True when a target path may never be written by the monitor, regardless of policy. */
+export function forbiddenTarget(path: string): string | undefined {
+  if (path === 'AGENTS.md' || path.endsWith('/AGENTS.md')) return 'AGENTS.md 指南不能由监控员修改'
+  const zone = zoneOf(path)
+  if (zone === 'system') return 'system 分区不能由监控员修改'
+  return undefined
+}
+
+/** Shipped presets (design §12.2). */
+export function presetRules(preset: 'conservative' | 'daily' | 'hands_off'): { defaultLevel: 'off' | 'approve' | 'auto_append' | 'auto_all'; rules: PolicyRule[]; dailyCap: number } {
+  if (preset === 'daily') {
+    return {
+      defaultLevel: 'approve',
+      dailyCap: 20,
+      rules: (['journal', 'knowledge', 'inbox'] as const).map((zone) => ({ zone, level: 'auto_append', threshold: 0.85, dailyCap: 20 })),
+    }
+  }
+  if (preset === 'hands_off') {
+    return { defaultLevel: 'auto_all', dailyCap: 20, rules: [{ zone: 'any', level: 'auto_all', threshold: 0.9, dailyCap: 20 }] }
+  }
+  return { defaultLevel: 'approve', dailyCap: 20, rules: [] }
+}
+
+export async function savePolicy(db: Db, sourceId: string, input: { defaultLevel?: string | undefined; rules?: unknown[] | undefined; dailyCap?: number | undefined; preset?: 'conservative' | 'daily' | 'hands_off' | undefined }, now = Date.now()): Promise<ExtractionPolicy> {
+  const base = input.preset !== undefined ? presetRules(input.preset) : undefined
+  const defaultLevel = parseLevel(String(input.defaultLevel ?? base?.defaultLevel ?? 'approve'))
+  const rules = (input.rules ?? base?.rules ?? []) as PolicyRule[]
+  const dailyCap = Math.max(0, Math.min(1000, input.dailyCap ?? base?.dailyCap ?? 20))
+  await db.query(
+    `INSERT INTO extraction_policies(source_id, default_level, rules, daily_cap, updated_at) VALUES ($1,$2,$3::jsonb,$4,$5)
+     ON CONFLICT (source_id) DO UPDATE SET default_level=EXCLUDED.default_level, rules=EXCLUDED.rules, daily_cap=EXCLUDED.daily_cap, updated_at=EXCLUDED.updated_at`,
+    [sourceId, defaultLevel, JSON.stringify(rules), dailyCap, now])
+  return loadPolicy(db, sourceId)
+}

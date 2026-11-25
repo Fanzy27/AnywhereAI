@@ -27,7 +27,7 @@ describe('chief surface types', () => {
     assert.equal(LedgerEntrySchema.safeParse({ id: 1, at: 1, actor: 'tok', tool: 'agent_send', kind: 'intent', summary: 'x'.repeat(2_001) }).success, false)
     assert.ok(ChiefEventSchema.safeParse({ id: 3, at: 1, kind: 'turn_done', summary: 's', replySummary: 'r' }).success)
     assert.equal(ChiefEventSchema.safeParse({ id: 3, at: 1, kind: 'nope', summary: 's' }).success, false)
-    assert.deepEqual([...ChiefEventKindSchema.options].sort(), ['agent_stuck', 'approval_waiting', 'device_offline', 'device_online', 'task_done', 'task_failed', 'task_review', 'turn_done'])
+    assert.deepEqual([...ChiefEventKindSchema.options].sort(), ['agent_stuck', 'approval_waiting', 'task_candidate', 'task_done', 'task_failed', 'task_review', 'turn_done'])
     assert.ok(AgentToolErrorSchema.safeParse({ ok: false, code: 'E_FORK_UNSUPPORTED', message: 'm', retryable: false, hint: 'use digest' }).success)
     assert.equal(AgentToolErrorSchema.safeParse({ ok: true, code: 'E_X', message: 'm', retryable: false }).success, false)
     assert.equal(AgentToolErrorSchema.safeParse({ ok: false, code: 'lower', message: 'm', retryable: false }).success, false)

@@ -13,7 +13,7 @@
 import { z } from 'zod'
 import { looseObject, Id, Seq, EpochMs, Cursor } from './common.ts'
 import { LIMITS } from './limits.ts'
-import { SessionEventSchema } from './events.ts'
+import { SessionEventSchema, AppQuestionSchema } from './events.ts'
 import { SessionMetaSchema } from './session.ts'
 import { SessionQueueStateSchema } from './deliver.ts'
 
@@ -49,7 +49,10 @@ export const PendingRequestSummarySchema = looseObject({
   /** 'approval' | 'question' | unknown subtypes kept as-is */
   kind: z.string().max(200),
   options: z.array(looseObject({ id: Id, kind: z.string().max(100), name: z.string().max(500) })).max(20).optional(),
-  questions: z.array(looseObject({ id: Id, text: z.string().max(10_000) })).max(50).optional(),
+  questions: z.array(AppQuestionSchema.extend({ options: AppQuestionSchema.shape.options.default([]) })).max(50).optional(),
+  action: z.string().max(4000).optional(),
+  detail: z.string().max(4000).optional(),
+  persistent: z.boolean().optional(),
 })
 export type PendingRequestSummary = z.infer<typeof PendingRequestSummarySchema>
 

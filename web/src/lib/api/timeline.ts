@@ -4,7 +4,8 @@
  *  - `seq` is kept on every projected event; the caller dedupes by raw `seq` (`Timeline.lastSeq`).
  *  - Sub-agent events (non-empty `agentPath`) are KEPT with their `agentPath`; `foldEvents` groups them under the spawning tool row
  *    (`agent` nodes) and never lets them touch the root turn/state (the projector emits no turn events for them).
- *  - AgentEvent v2 kinds the fold does not render (input.state, retry, info, notice, session.state) are ignored by it; agent.link / task.* feed the grouping.
+ *  - Native request/notice/retry metadata and EXPLICIT document receipts remain visible; observer-mirrored file edits
+ *    carry their writer label (`agent:…`/`vault-files`) and are dropped from chat (docs history keeps them).
  */
 import type { AgentEvent } from '../agentEvents'
 import { appendEvent } from '../agentEvents'
@@ -23,7 +24,8 @@ export class Timeline {
     if (e.seq <= this.lastSeq) return false
     this.lastSeq = e.seq
     if (this.firstSeq === null) this.firstSeq = e.seq
-    for (const a of this.proj.push(e)) this.events = appendEvent(this.events, a as unknown as AgentEvent)
+    if (e.kind === 'doc_written') this.events = appendEvent(this.events, {t:'doc.write',path:e.path,revision:e.revision,changesetId:e.changesetId,change:e.change,session:e.session,at:e.receivedAt,seq:e.seq})
+    else for (const a of this.proj.push(e)) this.events = appendEvent(this.events, a as unknown as AgentEvent)
     return true
   }
   pushAll(list: readonly SessionEvent[]): number { let n = 0; for (const e of list) if (this.push(e)) n++; return n }

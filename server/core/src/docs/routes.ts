@@ -19,6 +19,7 @@ import { requireScope, type Principal } from '../auth/service.ts'
 import { RateLimiter } from '../util/ratelimit.ts'
 import { commit, SYSTEM_SESSION, type DocDeps } from './commit.ts'
 import { revert } from './revert.ts'
+import { registerDocSync } from './sync.ts'
 import { markGuideRead } from './guides.ts'
 import { ApprovalStore } from './approvals.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
@@ -32,10 +33,12 @@ const SearchQuery = z.object({ q: z.string().min(1).max(200), limit: Limit.defau
 const PathParam = z.object({ path: DocPath })
 const RevertParam = z.object({ changeset_id: z.string().min(1).max(100) })
 const RevertBody = z.object({ session: SessionStr.default('ui') })
+const AccessQuery = z.object({ path: DocPath })
+const AccessBody = z.object({ path: DocPath, access: z.enum(['open', 'read', 'none']) })
 const MarkReadBody = z.object({ sessionId: SessionStr, session: SessionStr, guidePath: DocPath })
 const ApprovalBody = z.object({ session: SessionStr, items: z.array(z.object({ path: DocPath, body: z.string().max(MAX_BODY_CHARS).nullable() })).min(1).max(200), ttlSeconds: z.number().int().min(10).max(3_600).default(600) })
 
-const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_SHARD_PATH: 422, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
+const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_AGENT_ACCESS: 403, E_SHARD_PATH: 422, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
 
 /**
  * Decode a doc path from a Fastify wildcard param (`*`).
@@ -63,6 +66,7 @@ export interface DocRoutesDeps {
 }
 
 export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps): Promise<{ approvals: ApprovalStore }> {
+  await registerDocSync(app,d.hub)
   const approvals = d.approvals ?? new ApprovalStore()
   const rest = new RateLimiter(d.cfg.AA_REST_RATE_PER_MIN, 60_000)
   const writes = new RateLimiter(d.writesPerMin ?? d.cfg.AA_DOC_WRITES_PER_MIN, 60_000, d.now)
@@ -168,5 +172,21 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   }
   app.get('/api/v1/docs-search', search)
   app.get('/api/v1/search', search)
+  // Per-document agent write access. Query form avoids colliding with the docs wildcard routes.
+  app.get('/api/v1/doc-access', async (req) => {
+    await auth(req)
+    const q = parse(AccessQuery, req.query)
+    const r = await d.hub.db.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path=$1', [q.path])
+    if (!r.rows[0]) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
+    return { path: r.rows[0].path, access: r.rows[0].agent_access }
+  })
+  app.patch('/api/v1/doc-access', async (req) => {
+    const { p } = await auth(req, { write: true })
+    if (p.kind === 'token' && p.agent === true) throw new ProtocolError('E_FORBIDDEN', 'agent tokens cannot change document access')
+    const b = parse(AccessBody, req.body ?? {})
+    const r = await d.hub.db.query<{ path: string; agent_access: string }>('UPDATE documents SET agent_access=$2, updated_at=$3 WHERE path=$1 RETURNING path, agent_access', [b.path, b.access, (d.now ?? Date.now)()])
+    if (!r.rows[0]) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
+    return { path: r.rows[0].path, access: r.rows[0].agent_access }
+  })
   return { approvals }
 }

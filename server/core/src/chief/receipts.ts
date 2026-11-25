@@ -1,0 +1,48 @@
+/** Own durable dispatch completion router. Completion + ledger commit atomically;
+ * timeline delivery is replayable by its stable source key after a Core crash. */
+import type { Hub } from '../hub/hub.ts'
+import type { EntryEvent } from '../digest/service.ts'
+import type { ChiefEvents } from './events.ts'
+import type { MessageLedger } from './ledger.ts'
+import { KeyedQueue } from '../util/sync.ts'
+const deliveries = new WeakMap<Hub, KeyedQueue>()
+
+interface Dispatch { actor: string; request_id: string; session_id: string; input_id: string; from_session: string | null; reply_to: 'chief'|'user'; agent_id: string; device_id: string | null; task_id: string | null; intent_id: number; completion: EntryEvent | null; delivered_at: number | null }
+export async function completeDispatches(hub: Hub, event: EntryEvent, feed: ChiefEvents, ledger: MessageLedger): Promise<number> {
+  const rows = (await hub.db.query<Dispatch>(`SELECT * FROM agent_dispatch_receipts WHERE session_id=$1 AND completed_at IS NULL ORDER BY created_at`,[event.sessionId])).rows
+  for (const row of rows) {
+    const found = await hub.db.query(`SELECT 1 FROM session_events WHERE session_id=$1 AND seq >= $2 AND seq <= $3 AND kind='user_message' AND payload->>'inputId'=$4 LIMIT 1`,[event.sessionId,event.fromSeq??0,event.toSeq??Number.MAX_SAFE_INTEGER,row.input_id])
+    if (!found.rowCount) continue
+    await hub.db.tx(async (q) => {
+      const claim = await q.query(`UPDATE agent_dispatch_receipts SET completed_turn=$3,completed_at=$4,completion=$5::jsonb WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL RETURNING request_id`,[row.actor,row.request_id,event.turn,event.endedAt,JSON.stringify(event)])
+      if (!claim.rowCount) return
+      await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,reply(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
+    })
+  }
+  return deliverReceipts(hub, feed)
+}
+const reply = (e: EntryEvent) => e.privacy==='normal' ? e.replySummary??'(no text reply)' : '(private result; inspect on the owning device)'
+
+export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<number> {
+  let queue=deliveries.get(hub); if (!queue) { queue=new KeyedQueue(); deliveries.set(hub,queue) }
+  return queue.run('receipts', async () => {
+  const rows = (await hub.db.query<Dispatch>(`SELECT * FROM agent_dispatch_receipts WHERE completed_at IS NOT NULL AND delivered_at IS NULL ORDER BY created_at`)).rows
+  let n=0
+  for (const row of rows) {
+    const event=row.completion; if (!event) continue
+    const text=reply(event)
+    if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${event.outcome}`}}:{})}])
+    feed.emit({kind:'turn_done',sessionId:event.sessionId,...(row.device_id?{deviceId:row.device_id}:{}),...(row.task_id?{taskId:row.task_id}:{}),summary:`Delivery ${row.request_id} completed (${event.outcome})`,replySummary:text.slice(0,1000),details:{requestId:row.request_id,intentId:row.intent_id,replyTo:row.reply_to,...(row.from_session?{recipientSessionId:row.from_session}:{}),turn:event.turn,outcome:event.outcome,receipt:true}})
+    await hub.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=$3 WHERE actor=$1 AND request_id=$2 AND delivered_at IS NULL`,[row.actor,row.request_id,Date.now()]); n++
+  }
+  return n
+  })
+}
+
+/** Recovery never re-sends work. It matches each accepted input to its durable
+ * digest turn window, then resumes only the completion notification. */
+export async function recoverDispatches(hub: Hub, feed: ChiefEvents, ledger: MessageLedger): Promise<void> {
+  const entries=(await hub.db.query<{event:EntryEvent}>(`SELECT DISTINCT jsonb_build_object('sessionId',e.session_id,'turn',e.turn,'outcome',e.outcome,'querySummary',e.query_summary,'replySummary',e.reply_summary,'endedAt',e.ended_at,'fromSeq',e.turn_ref->'fromSeq','toSeq',e.turn_ref->'toSeq','agentId',s.agent_id,'deviceId',s.device_id,'startedBy',s.started_by,'taskId',s.task_id,'privacy',s.privacy) AS event FROM agent_dispatch_receipts r JOIN session_digest_entry e ON e.session_id=r.session_id JOIN sessions s ON s.id=e.session_id WHERE r.completed_at IS NULL AND e.turn_ref->>'fromSeq' IS NOT NULL ORDER BY event`)).rows
+  for(const {event} of entries) await completeDispatches(hub,event,feed,ledger)
+  await deliverReceipts(hub,feed)
+}

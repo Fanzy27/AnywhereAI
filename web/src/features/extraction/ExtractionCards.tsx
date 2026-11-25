@@ -1,0 +1,489 @@
+/**
+ * Extraction cards for the live inbox (design §9): document/todo candidates, task proposals and delivery
+ * acceptances. One card = one decision; the section only appears when the hub really returned something.
+ *
+ * De-noise (DESIGN.md §5.1): cards are the only framed surfaces, everything inside is text + thin rules;
+ * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
+ */
+import { useEffect, useState, type ReactNode } from 'react'
+import { ChevronDown, Quote } from 'lucide-react'
+import { useLang, useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { relTime } from '../../lib/format'
+import { Button, Card, Pill, Skeleton, cx } from '../../ui'
+import {
+  canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal,
+  diffRows, docPatchPayloadOf, errorCodeOf, getCandidate, proposalTargetView, sideEffectTone, shortId, taskCandidatesOf, todoPayloadOf,
+  visibleDedupeHits,
+  type Acceptance, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
+  type Proposal, type ProposalDecisionBody,
+} from '../../lib/api/extraction'
+import { errText } from '../live/errors'
+import './extraction.css'
+
+export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData; refresh: () => Promise<void> }) {
+  const t = useT()
+  const candidates = candidateCardsOf(data)
+  const taskCandidates = taskCandidatesOf(data)
+  // An approved proposal whose dispatch failed leaves the pending list (status=approved) but must keep its explanation:
+  // remember it here so the poll cannot make the failure disappear silently.
+  const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
+  const lingering = dispatchNotices.filter((n) => !data.proposals.some((p) => p.id === n.id))
+  const count = candidates.length + taskCandidates.length + data.proposals.length + data.acceptances.length
+  if (count === 0 && lingering.length === 0) return null
+  const ackNotice = (id: string): void => {
+    setDispatchNotices((list) => list.filter((n) => n.id !== id))
+    void refresh()
+  }
+  const noteDispatchFailure = (p: Proposal, code: string): void => {
+    setDispatchNotices((list) => (list.some((n) => n.id === p.id) ? list : [...list, { id: p.id, title: p.title, code }]))
+  }
+  return (
+    <section className="ext-section" aria-label={t('inbox.extract.section')}>
+      <div className="ext-section-head">
+        <div className="row gap-2" style={{ alignItems: 'baseline' }}>
+          <h2>{t('inbox.extract.section')}</h2>
+          <span className="inbox-count">{t('inbox.extract.count', { n: count })}</span>
+        </div>
+        <p className="ext-sub">{t('inbox.extract.sub')}</p>
+      </div>
+      {candidates.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.candidates')} count={candidates.length}>
+          {candidates.map((c) => <CandidateCard key={c.id} candidate={c} onChanged={refresh} />)}
+        </ExtGroup>
+      )}
+      {taskCandidates.length > 0 && (
+        <Card as="article" className="ext-card" aria-label={t('inbox.extract.group.taskCandidates')}>
+          <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.taskCandidates')}</span><span className="inbox-count">{taskCandidates.length}</span></div>
+          <p className="ext-sub">{t('inbox.extract.taskPending')}</p>
+          <ul className="ext-list">
+            {taskCandidates.map((c) => <li key={c.id}>{c.title}</li>)}
+          </ul>
+        </Card>
+      )}
+      {(data.proposals.length > 0 || lingering.length > 0) && (
+        <ExtGroup title={t('inbox.extract.group.proposals')} count={data.proposals.length + lingering.length}>
+          {data.proposals.map((p) => <TaskProposalCard key={p.id} proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} />)}
+          {lingering.map((n) => (
+            <Card as="article" key={n.id} className="ext-card" aria-label={n.title}>
+              <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
+              <h3 className="ext-title">{n.title}</h3>
+              <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: n.code })}</p>
+              <div className="ext-actions">
+                <Button size="sm" variant="ghost" onClick={() => ackNotice(n.id)}>{t('inbox.extract.proposal.dispatchAck')}</Button>
+              </div>
+            </Card>
+          ))}
+        </ExtGroup>
+      )}
+      {data.acceptances.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.acceptances')} count={data.acceptances.length}>
+          {data.acceptances.map((a) => <AcceptanceCard key={a.id} acceptance={a} onChanged={refresh} />)}
+        </ExtGroup>
+      )}
+    </section>
+  )
+}
+
+function ExtGroup({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+  return (
+    <section className="ext-group" aria-label={title}>
+      <h3 className="ext-group-h"><span>{title}</span><span className="inbox-count">{count}</span></h3>
+      <div className="ext-group-list">{children}</div>
+    </section>
+  )
+}
+
+/* ---------------- document patch / todo candidate ---------------- */
+function CandidateCard({ candidate, onChanged }: { candidate: Candidate; onChanged: () => Promise<void> }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const [detail, setDetail] = useState<CandidateDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(true)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<'approve' | 'reject' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [ignoring, setIgnoring] = useState(false)
+  const [reason, setReason] = useState('')
+
+  const loadDetail = async (): Promise<void> => {
+    setDetailLoading(true); setDetailError(null)
+    try { setDetail(await getCandidate(candidate.id)) }
+    catch (e) { setDetailError(errorCodeOf(e)) }
+    finally { setDetailLoading(false) }
+  }
+  useEffect(() => {
+    let alive = true
+    setDetailLoading(true); setDetailError(null); setDetail(null)
+    void getCandidate(candidate.id)
+      .then((d) => { if (alive) setDetail(d) })
+      .catch((e: unknown) => { if (alive) setDetailError(errorCodeOf(e)) })
+      .finally(() => { if (alive) setDetailLoading(false) })
+    return () => { alive = false }
+  }, [candidate.id])
+
+  const doc = docPatchPayloadOf(candidate.payload)
+  const todo = todoPayloadOf(candidate.payload)
+  const payloadKnown = doc !== undefined || todo !== undefined
+  const target = doc?.target ?? todo?.target
+  const why = doc?.why ?? todo?.why ?? ''
+  const tier = confidenceTier(candidate.confidence)
+  const hits = visibleDedupeHits(candidate.dedupe)
+  const quote = candidate.evidence[0]?.quote
+  const occurredAt = candidate.evidence[0]?.occurredAt
+
+  const approve = async (): Promise<void> => {
+    if (busy || !payloadKnown) return
+    setBusy('approve'); setError(null)
+    try {
+      await decideCandidate(candidate.id, { action: 'approve' })
+      toast(t('inbox.extract.candidate.approved'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+  const reject = async (): Promise<void> => {
+    if (busy) return
+    setBusy('reject'); setError(null)
+    try {
+      const body = { action: 'reject' as const, ...(reason.trim() ? { reason: reason.trim() } : {}) }
+      await decideCandidate(candidate.id, body)
+      toast(t('inbox.extract.candidate.ignored'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+
+  return (
+    <Card as="article" className="ext-card" aria-label={candidate.title}>
+      <div className="ext-meta">
+        <span className="ext-kind">{t(`inbox.extract.kind.${candidate.kind}`)}</span>
+        <span>{t('inbox.extract.candidate.source', { source: shortId(candidate.sourceId) })}</span>
+        <span>{t('inbox.extract.candidate.confidence', { level: t(`inbox.extract.confidence.${tier}`) })}</span>
+        {tier === 'low' && <span className="ext-low">{t('inbox.extract.lowConfidence')}</span>}
+        <span className="ext-time">{relTime(new Date(candidate.createdAt).toISOString(), lang)}</span>
+      </div>
+      <h3 className="ext-title">{candidate.title}</h3>
+      {target && (
+        <p className="ext-target">
+          {target.section
+            ? t('inbox.extract.candidate.targetWithSection', { path: target.path, section: target.section })
+            : t('inbox.extract.candidate.target', { path: target.path })}
+        </p>
+      )}
+      {todo && (
+        <>
+          <p className="ext-line">{t('inbox.extract.candidate.todoLine', { text: todo.line.text })}</p>
+          {(todo.line.due || todo.line.prio || todo.line.project) && (
+            <div className="ext-meta">
+              {todo.line.due && <span>{t('inbox.extract.candidate.due', { date: todo.line.due })}</span>}
+              {todo.line.prio && <span>{t('inbox.extract.candidate.prio', { level: t(`inbox.extract.prio.${todo.line.prio}`) })}</span>}
+              {todo.line.project && <span>{t('inbox.extract.candidate.project', { project: todo.line.project })}</span>}
+            </div>
+          )}
+        </>
+      )}
+      {why && <p className="ext-why">{t('inbox.extract.candidate.why')}：{why}</p>}
+      {quote && (
+        <blockquote className="ext-quote">
+          <Quote size={13} aria-hidden />
+          <span>“{quote.length > 180 ? `${quote.slice(0, 180)}…` : quote}”
+            {occurredAt && <span className="faint"> — {relTime(occurredAt, lang)}</span>}
+          </span>
+        </blockquote>
+      )}
+      {hits.length > 0 && (
+        <ul className="ext-hits" aria-label={t('inbox.extract.candidate.similar')}>
+          {hits.map((h, i) => (
+            <li key={i}>{t('inbox.extract.candidate.dedupe', { path: h.section ? `${h.path} · ${h.section}` : h.path, score: h.score.toFixed(2) })}</li>
+          ))}
+        </ul>
+      )}
+
+      {!payloadKnown
+        ? <p className="ext-warn" role="status">{t('inbox.extract.candidate.invalid')}</p>
+        : detailLoading
+          ? <div className="ext-diff-loading"><Skeleton h={12} w="80%" /><Skeleton h={12} w="62%" /></div>
+          : detailError
+            ? <p className="ext-error" role="alert">{t('inbox.extract.candidate.previewError', { error: errText(t, detailError) })}{' '}
+                <button type="button" className="ext-link" onClick={() => void loadDetail()}>{t('inbox.extract.retry')}</button>
+              </p>
+            : detail?.preview
+              ? <>
+                  {detail.preview.staleness && <p className="ext-warn">{t('inbox.extract.candidate.stale', { detail: detail.preview.staleness })}</p>}
+                  <DiffView diff={detail.preview.diff} />
+                </>
+              : <p className="ext-faint">{t('inbox.extract.candidate.previewUnavailable')}</p>}
+
+      {error && <p className="ext-error" role="alert">{t('inbox.extract.candidate.error', { error: errText(t, error) })}</p>}
+
+      {ignoring ? (
+        <div className="ext-ignore">
+          <label className="field-label" htmlFor={`ext-reason-${candidate.id}`}>{t('inbox.extract.candidate.ignoreReason')}</label>
+          <textarea id={`ext-reason-${candidate.id}`} className="input ext-reason" rows={2} maxLength={2000}
+            placeholder={t('inbox.extract.candidate.ignoreReasonPlaceholder')}
+            value={reason} onChange={(e) => setReason(e.target.value)} />
+          <div className="ext-actions">
+            <Button size="sm" disabled={busy !== null} onClick={() => void reject()}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.candidate.ignoreConfirm')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setIgnoring(false); setReason('') }}>{t('common.cancel')}</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="ext-actions">
+          {/* Filled neutral, not accent: the screen may show several cards and DESIGN.md allows one accent fill per screen. */}
+          <Button size="sm" disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
+            {busy === 'approve' ? t('common.loading') : t('inbox.extract.candidate.approve')}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setIgnoring(true)}>{t('inbox.extract.candidate.ignore')}</Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+function DiffView({ diff }: { diff: CandidateDiff }) {
+  const t = useT()
+  const { rows, omitted } = diffRows(diff)
+  if (rows.length === 0) return <p className="ext-faint">{t('inbox.extract.candidate.diffEmpty')}</p>
+  return (
+    <div className="ext-diff" aria-label={t('inbox.extract.candidate.diff')}>
+      {rows.map((r, i) => (
+        <div key={i} className={r.kind === 'added' ? 'is-add' : 'is-del'}>{r.kind === 'added' ? '+' : '−'} {r.text}</div>
+      ))}
+      {omitted > 0 && <div className="ext-more">{t('inbox.extract.candidate.moreLines', { n: omitted })}</div>}
+    </div>
+  )
+}
+
+/* ---------------- task proposal (gate 1) ---------------- */
+function TaskProposalCard({ proposal, onChanged, onDispatchFailed }: { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const [message, setMessage] = useState(proposal.message)
+  const [showMessage, setShowMessage] = useState(false)
+  const [autoAccept, setAutoAccept] = useState(false)
+  const [busy, setBusy] = useState<'approve' | 'reject' | 'defer' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [dispatchFail, setDispatchFail] = useState<string | null>(null)
+  const [rejecting, setRejecting] = useState(false)
+  const [reason, setReason] = useState('')
+  const view = proposalTargetView(proposal.target)
+  const edited = message !== proposal.message
+  const messageEmpty = edited && message.trim() === ''
+  const autoAllowed = canAutoAccept(proposal.sideEffects)
+
+  const targetLine = view.mode === 'reuse'
+    ? t('inbox.extract.proposal.targetReuse', { session: view.sessionShort ?? view.sessionId ?? t('inbox.extract.proposal.unknownSession') })
+    : t('inbox.extract.proposal.targetNew', {
+        device: view.deviceId ?? t('inbox.extract.proposal.unknownDevice'),
+        agent: view.agentId ?? t('inbox.extract.proposal.unknownAgent'),
+        cwd: view.cwd ?? t('inbox.extract.proposal.unknownCwd'),
+      })
+
+  const approve = async (): Promise<void> => {
+    if (busy) return
+    setBusy('approve'); setError(null)
+    try {
+      const body: ProposalDecisionBody = {
+        action: 'approve',
+        acceptance: autoAccept ? 'auto' : 'user',
+        ...(edited ? { message } : {}),
+      }
+      const r = await decideProposal(proposal.id, body)
+      if (!r.ok) {
+        if (r.code) { setDispatchFail(r.code); onDispatchFailed(proposal, r.code); toast(t('inbox.extract.proposal.dispatchFailed', { code: r.code })) }
+        else setError('E_VALIDATION')
+        return
+      }
+      toast(t('inbox.extract.proposal.approved'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+  const decide = async (action: 'reject' | 'defer'): Promise<void> => {
+    if (busy) return
+    setBusy(action); setError(null)
+    try {
+      await decideProposal(proposal.id, { action, ...(action === 'reject' && reason.trim() ? { reason: reason.trim() } : {}) })
+      toast(t(action === 'reject' ? 'inbox.extract.proposal.rejected' : 'inbox.extract.proposal.deferred'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+
+  return (
+    <Card as="article" className="ext-card" aria-label={proposal.title}>
+      <div className="ext-meta">
+        <span className="ext-kind">{t('inbox.extract.group.proposals')}</span>
+        <span>{t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${proposal.risk}`) })}</span>
+        <span className="ext-time">{relTime(new Date(proposal.createdAt).toISOString(), lang)}</span>
+      </div>
+      <h3 className="ext-title">{proposal.title}</h3>
+      {proposal.goal && <p className="ext-why">{t('inbox.extract.proposal.goal')}：{proposal.goal}</p>}
+
+      <div className="ext-block">
+        <div className="eyebrow">{t('inbox.extract.proposal.handoff')}</div>
+        <p className="ext-target-line">{targetLine}</p>
+        {view.mode === 'reuse' && (view.contextTurns !== undefined || view.contextSummary) && (
+          <p className="ext-faint">
+            {view.contextTurns !== undefined ? t('inbox.extract.proposal.contextTurns', { n: view.contextTurns }) : ''}
+            {view.contextSummary ? `${view.contextTurns !== undefined ? ' · ' : ''}${view.contextSummary}` : ''}
+          </p>
+        )}
+        {view.mode === 'new' && (view.title || view.permission) && (
+          <p className="ext-faint">
+            {view.title ?? ''}{view.title && view.permission ? ' · ' : ''}{view.permission ? t(`inbox.extract.proposal.permission.${view.permission}`) : ''}
+          </p>
+        )}
+      </div>
+
+      <div className="ext-block">
+        <div className="row between gap-2" style={{ alignItems: 'baseline' }}>
+          <span className="eyebrow">{t('inbox.extract.proposal.message')}</span>
+          <button type="button" className="ext-link" aria-expanded={showMessage} onClick={() => setShowMessage(!showMessage)}>
+            {showMessage ? t('inbox.extract.proposal.hideMessage') : t('inbox.extract.proposal.showMessage')}
+            <ChevronDown size={13} aria-hidden style={{ transform: showMessage ? 'rotate(180deg)' : undefined }} />
+          </button>
+        </div>
+        {showMessage ? (
+          <>
+            <textarea className="input ext-message" aria-label={t('inbox.extract.proposal.message')} rows={6} maxLength={8000}
+              value={message} onChange={(e) => setMessage(e.target.value)} />
+            <p className="ext-faint">{t('inbox.extract.proposal.messageHint')}</p>
+            {edited && <p className="ext-warn">{t('inbox.extract.proposal.messageEdited')}</p>}
+          </>
+        ) : (
+          <p className="ext-message-preview clamp-2">{message}</p>
+        )}
+      </div>
+
+      {proposal.doneWhen.length > 0 && (
+        <div className="ext-block">
+          <div className="eyebrow">{t('inbox.extract.proposal.doneWhen')}</div>
+          <ul className="ext-list">{proposal.doneWhen.map((x, i) => <li key={i}>{x}</li>)}</ul>
+        </div>
+      )}
+
+      <div className="ext-block">
+        <div className="eyebrow">{t('inbox.extract.proposal.sideEffects')}</div>
+        {proposal.sideEffects.length > 0 ? (
+          <div className="ext-chips">
+            {proposal.sideEffects.map((s, i) => (
+              <Pill key={i} tone={sideEffectTone(s.kind)}>
+                {t(`inbox.extract.proposal.sideEffect.${s.kind}`)}{s.detail ? ` · ${s.detail}` : ''}
+              </Pill>
+            ))}
+          </div>
+        ) : <p className="ext-faint">{t('inbox.extract.proposal.noSideEffects')}</p>}
+      </div>
+
+      {(proposal.budget?.tokens !== undefined || proposal.budget?.minutes !== undefined) && (
+        <p className="ext-meta">
+          <span>{t('inbox.extract.proposal.budget')}</span>
+          {proposal.budget?.tokens !== undefined && <span>{t('inbox.extract.proposal.budget.tokens', { n: proposal.budget.tokens })}</span>}
+          {proposal.budget?.minutes !== undefined && <span>{t('inbox.extract.proposal.budget.minutes', { n: proposal.budget.minutes })}</span>}
+        </p>
+      )}
+
+      {messageEmpty && <p className="ext-warn" role="status">{t('inbox.extract.proposal.messageRequired')}</p>}
+      {autoAllowed && !dispatchFail && (
+        <label className="ext-check">
+          <input type="checkbox" checked={autoAccept} onChange={(e) => setAutoAccept(e.target.checked)} />
+          <span>{t('inbox.extract.proposal.autoAccept')}<span className="ext-faint"> {t('inbox.extract.proposal.autoAcceptHint')}</span></span>
+        </label>
+      )}
+
+      {error && <p className="ext-error" role="alert">{t('inbox.extract.proposal.error', { error: errText(t, error) })}</p>}
+
+      {dispatchFail ? (
+        <div className="ext-block">
+          <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: dispatchFail })}</p>
+          <div className="ext-actions">
+            <Button size="sm" variant="ghost" onClick={() => void onChanged()}>{t('inbox.extract.proposal.dispatchAck')}</Button>
+          </div>
+        </div>
+      ) : rejecting ? (
+        <div className="ext-ignore">
+          <label className="field-label" htmlFor={`ext-prop-reason-${proposal.id}`}>{t('inbox.extract.proposal.rejectReason')}</label>
+          <textarea id={`ext-prop-reason-${proposal.id}`} className="input ext-reason" rows={2} maxLength={2000}
+            value={reason} onChange={(e) => setReason(e.target.value)} />
+          <div className="ext-actions">
+            <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.proposal.rejectConfirm')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setRejecting(false); setReason('') }}>{t('common.cancel')}</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="ext-actions">
+          <Button size="sm" disabled={busy !== null || messageEmpty} onClick={() => void approve()}>
+            {busy === 'approve' ? t('common.loading') : t('inbox.extract.proposal.approve')}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.proposal.reject')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => void decide('defer')}>
+            {busy === 'defer' ? t('common.loading') : t('inbox.extract.proposal.defer')}
+          </Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+/* ---------------- delivery acceptance (gate 2) ---------------- */
+const SUMMARY_CLAMP = 220
+function AcceptanceCard({ acceptance, onChanged }: { acceptance: Acceptance; onChanged: () => Promise<void> }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const [expanded, setExpanded] = useState(false)
+  const [rejecting, setRejecting] = useState(false)
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState<'accept' | 'reject' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const summary = acceptance.summary ?? ''
+  const long = summary.length > SUMMARY_CLAMP
+  const shown = expanded || !long ? summary : `${summary.slice(0, SUMMARY_CLAMP)}…`
+
+  const decide = async (action: 'accept' | 'reject'): Promise<void> => {
+    if (busy) return
+    setBusy(action); setError(null)
+    try {
+      await decideAcceptance(acceptance.id, { action, ...(action === 'reject' && reason.trim() ? { reason: reason.trim() } : {}) })
+      toast(t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+
+  return (
+    <Card as="article" className="ext-card" aria-label={t('inbox.extract.group.acceptances')}>
+      <div className="ext-meta">
+        <span className="ext-kind">{t('inbox.extract.group.acceptances')}</span>
+        <span>{t('inbox.extract.acceptance.proposal', { id: shortId(acceptance.proposalId) })}</span>
+        <span className="ext-time">{relTime(new Date(acceptance.createdAt).toISOString(), lang)}</span>
+      </div>
+      <div className="ext-block">
+        <div className="eyebrow">{t('inbox.extract.acceptance.result')}</div>
+        {summary
+          ? <p className={cx('ext-summary', !expanded && long && 'is-clamped')}>{shown}</p>
+          : <p className="ext-faint">{t('inbox.extract.acceptance.noSummary')}</p>}
+        {long && (
+          <button type="button" className="ext-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? t('inbox.extract.acceptance.collapse') : t('inbox.extract.acceptance.expand')}
+          </button>
+        )}
+      </div>
+      {error && <p className="ext-error" role="alert">{t('inbox.extract.acceptance.error', { error: errText(t, error) })}</p>}
+      {rejecting ? (
+        <div className="ext-ignore">
+          <label className="field-label" htmlFor={`ext-acc-reason-${acceptance.id}`}>{t('inbox.extract.acceptance.rejectReason')}</label>
+          <textarea id={`ext-acc-reason-${acceptance.id}`} className="input ext-reason" rows={2} maxLength={2000}
+            value={reason} onChange={(e) => setReason(e.target.value)} />
+          <div className="ext-actions">
+            <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.acceptance.rejectConfirm')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setRejecting(false); setReason('') }}>{t('common.cancel')}</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="ext-actions">
+          <Button size="sm" disabled={busy !== null} onClick={() => void decide('accept')}>
+            {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.acceptance.reject')}</Button>
+        </div>
+      )}
+    </Card>
+  )
+}

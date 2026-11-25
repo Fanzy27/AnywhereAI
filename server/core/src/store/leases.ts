@@ -16,18 +16,11 @@ export function normalizeCwd(cwd: string): string {
 }
 
 export const leases = {
-  /** Take (or refresh) the lease mirror for `cwd` on a device. Another active holder => E_WRITE_LEASE_TAKEN {holder}, unless `deviceGranted` (the device already granted it). */
-  async acquire(c: Tx, deviceId: string, cwdRaw: string, sessionId: string, _title: string, now = Date.now(), deviceGranted = false): Promise<void> {
+  /** Take (or refresh) the lease mirror for `cwd` on a device. Other sessions retain their independent access grants. */
+  async acquire(c: Tx, deviceId: string, cwdRaw: string, sessionId: string, _title: string, now = Date.now(), _deviceGranted = false): Promise<void> {
     const cwd = normalizeCwd(cwdRaw)
-    const held = await c.query<{ id: string; session_id: string; title: string | null }>(
-      `SELECT l.id, l.session_id, s.title FROM leases l JOIN sessions s ON s.id=l.session_id WHERE l.device_id=$1 AND l.cwd=$2 AND l.released_at IS NULL FOR UPDATE OF l`, [deviceId, cwd])
-    const h = held.rows[0]
-    if (h) {
-      if (h.session_id === sessionId) return
-      // The device is the final arbiter: if it granted the lease, a conflicting hub-side mirror row is stale and is closed instead of blocking.
-      if (deviceGranted) await c.query(`UPDATE leases SET released_at=$2, release_reason='reconciled' WHERE id=$1`, [h.id, now])
-      else throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'directory already has a writer', { holder: { sessionId: h.session_id, leaseId: h.id, ...(h.title ? { title: h.title } : {}) } })
-    }
+    const held = await c.query<{id:string}>(`SELECT id FROM leases WHERE device_id=$1 AND cwd=$2 AND session_id=$3 AND released_at IS NULL FOR UPDATE`,[deviceId,cwd,sessionId])
+    if (held.rows.length) return
     // the same session may move directories: drop its previous lease first
     await c.query(`UPDATE leases SET released_at=$2, release_reason='manual' WHERE session_id=$1 AND released_at IS NULL`, [sessionId, now])
     try {
@@ -35,7 +28,7 @@ export const leases = {
       await c.query(`INSERT INTO leases(id, device_id, session_id, cwd, acquired_at) VALUES ($1,$2,$3,$4,$5)`, [newId('lease'), deviceId, sessionId, cwd, now])
     } catch (e) {
       await c.query(`ROLLBACK TO SAVEPOINT lease_ins`)
-      if ((e as { code?: string }).code === '23505') throw new ProtocolError('E_WRITE_LEASE_TAKEN', 'directory already has a writer')
+      if ((e as { code?: string }).code === '23505') throw new ProtocolError('E_CONFLICT', 'session workspace grant already changed; retry after refreshing')
       throw e
     }
   },

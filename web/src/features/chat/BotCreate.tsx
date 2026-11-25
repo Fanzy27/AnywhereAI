@@ -1,0 +1,190 @@
+/**
+ * 「Bot / Agent」dialog, opened by the `+` next to 「Agents」 in the chat sidebar (contract bot-feature §6.1).
+ *
+ * Tab 1 创建 Bot — a Bot runs on the DS-Bot runtime (platform tools, permissions per device) and keeps ONE permanent
+ * conversation. Model / reasoning effort are optional seats taken from the built-in Bot's device catalogue and default
+ * to “inherit”. Submit = `POST /api/v1/bots`; the caller refreshes the live agents/sessions and we enter the returned
+ * session. A failure is shown with its exact hub error code (§6.1).
+ *
+ * Tab 2 添加本机 Agent — lists what each device already declares (`useLiveAgents`) with kind/state, and explains that a
+ * CLI appears here once it is installed/signed in on that device. Installing is Settings › Agents, not this dialog.
+ */
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
+import { Button, Overlay, Segmented } from '../../ui'
+import type { PageProps } from '../../App'
+import { useLiveAgents } from '../live/useLive'
+import { errText } from '../live/errors'
+import { setupValue, type ScanAgent } from '../../lib/setup'
+import './chat-ext.css'
+
+type Tab = 'create' | 'add'
+
+export function BotCreate({ open, onClose, go, onCreated }: {
+  open: boolean
+  onClose: () => void
+  go: PageProps['go']
+  /** Refresh the chat page's live agents/sessions after a create (awaited before navigating into the new session). */
+  onCreated?: () => void | Promise<void>
+}) {
+  const t = useT()
+  const { toast } = useStore()
+  const agents = useLiveAgents()
+  const [tab, setTab] = useState<Tab>('create')
+  const [name, setName] = useState('')
+  const [role, setRole] = useState('')
+  const [model, setModel] = useState('')
+  const [effort, setEffort] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  /** Tab 2 scans THIS machine only (aaSetup.scanAgents); no device list is shown. */
+  const [scan, setScan] = useState<ScanAgent[]>([])
+  const [scanBusy, setScanBusy] = useState(false)
+  const [scanError, setScanError] = useState('')
+  const [chosen, setChosen] = useState<string[]>([])
+  const [connecting, setConnecting] = useState(false)
+
+  // The built-in Bot (super) is the device that runs every created Bot: its device is where the model catalogue lives.
+  // Contract §6.1 pins this to the built-in Bot's catalogue; with no hub the hook is inert (no request, no seats).
+  const chiefDeviceId = agents.data.find((agent) => agent.kind === 'super')?.deviceId ?? null
+  const catalog = useAgentCatalog('chief', chiefDeviceId)
+  const models = catalog.data?.models ?? []
+  const efforts = useMemo(() => effortsOf(catalog.data, model || undefined), [catalog.data, model])
+
+  // Keep stale validation while the dialog is closed from being shown on the next open.
+  useEffect(() => { if (open) setError('') }, [open])
+  const scanLocal = async () => {
+    if (!window.aaSetup) return
+    setScanBusy(true); setScanError('')
+    try {
+      const list = await setupValue(window.aaSetup.scanAgents())
+      setScan(list)
+      setChosen(list.filter((a) => !a.selected && a.installed && a.readiness !== 'needs_login').map((a) => a.id))
+    } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setScanBusy(false) }
+  }
+  useEffect(() => { if (open && tab === 'add') void scanLocal() }, [open, tab]) // eslint-disable-line react-hooks/exhaustive-deps
+  const connectChosen = async () => {
+    if (!window.aaSetup || connecting || chosen.length === 0) return
+    setConnecting(true); setScanError('')
+    try {
+      const keep = scan.filter((a) => a.selected).map((a) => a.id)
+      await setupValue(window.aaSetup.enableAgents({ ids: [...keep, ...chosen] }))
+      toast(t('chat.bot.addAgent.connectedToast', { n: chosen.length }))
+      await scanLocal()
+      await agents.refresh()
+    } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setConnecting(false) }
+  }
+
+  const create = async (event: FormEvent) => {
+    event.preventDefault()
+    const value = name.trim()
+    if (!value || busy) return
+    setBusy(true); setError('')
+    try {
+      const body: Record<string, unknown> = { name: value }
+      if (role.trim()) body.role = role.trim()
+      if (model) body.model = model
+      if (effort) body.effort = effort
+      const result = await hubClient.post<{ session?: { id?: string } }>('/api/v1/bots', body)
+      // The Bot exists from here on: a failed list refresh must not be reported as a failed create (the live hooks poll).
+      try { await onCreated?.() } catch { /* keep going; the next list refresh catches up */ }
+      toast(t('chat.bot.created'))
+      setName(''); setRole(''); setModel(''); setEffort('')
+      onClose()
+      if (result?.session?.id) go('chat', result.session.id)
+    } catch (e) {
+      // §6.1: a failed create shows the concrete hub error code, next to the human-readable reason when we have one.
+      const code = isApiError(e) ? e.code : 'E_NETWORK'
+      setError(`${t('chat.bot.failed', { code })} · ${errText(t, code)}`)
+    } finally { setBusy(false) }
+  }
+
+  // Online devices first: that is where a newly installed CLI will show up.
+
+  return (
+    <Overlay open={open} onClose={onClose} title={t('chat.bot.title')} wide>
+      <div className="stack gap-4">
+        <Segmented value={tab} onChange={setTab} label={t('chat.bot.title')} options={[
+          { value: 'create', label: t('chat.bot.tab.create') },
+          { value: 'add', label: t('chat.bot.tab.add') },
+        ]} />
+        {tab === 'create' ? (
+          <form className="chat-bot-form" onSubmit={create}>
+            <div className="chat-bot-field">
+              <label className="field-label" htmlFor="chat-bot-name">{t('chat.bot.name')}</label>
+              <input id="chat-bot-name" className="input" value={name} maxLength={80} data-autofocus autoFocus
+                placeholder={t('chat.bot.namePh')} disabled={busy} onChange={(e) => setName(e.target.value)} />
+            </div>
+            <div className="chat-bot-field">
+              <label className="field-label" htmlFor="chat-bot-role">{t('chat.bot.role')}</label>
+              <textarea id="chat-bot-role" className="textarea" rows={3} value={role} maxLength={200} disabled={busy}
+                placeholder={t('chat.bot.rolePh')} onChange={(e) => setRole(e.target.value)} />
+            </div>
+            {/* No catalogue read (older device / offline) = no seats at all: never invent models (§6.1). */}
+            {models.length > 0 && (
+              <div className="chat-bot-row">
+                <div className="chat-bot-field">
+                  <label className="field-label" htmlFor="chat-bot-model">{t('chat.bot.model')}</label>
+                  <select id="chat-bot-model" className="select" value={model} disabled={busy}
+                    onChange={(e) => { setModel(e.target.value); setEffort('') }}>
+                    <option value="">{t('chat.bot.inherit')}</option>
+                    {models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
+                  </select>
+                </div>
+                {efforts.length > 0 && (
+                  <div className="chat-bot-field">
+                    <label className="field-label" htmlFor="chat-bot-effort">{t('chat.bot.effort')}</label>
+                    <select id="chat-bot-effort" className="select" value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
+                      <option value="">{t('chat.bot.inherit')}</option>
+                      {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+            {error && <p className="chat-bot-error" role="alert">{error}</p>}
+            <div className="chat-bot-actions">
+              <Button variant="ghost" type="button" onClick={onClose}>{t('common.cancel')}</Button>
+              <Button variant="primary" type="submit" disabled={!name.trim() || busy}>{busy ? t('chat.bot.creating') : t('chat.bot.create')}</Button>
+            </div>
+          </form>
+        ) : (
+          <div className="chat-bot-form">
+            <p className="chat-bot-hint">{t('chat.bot.addAgent.hint')}</p>
+            {!window.aaSetup ? <p className="chat-bot-hint">{t('chat.bot.addAgent.unavailable')}</p> : (
+              <>
+                <div className="chat-bot-actions" style={{ justifyContent: 'flex-start', marginTop: 0 }}>
+                  <Button variant="ghost" size="sm" disabled={scanBusy || connecting} onClick={() => void scanLocal()}>{scanBusy ? t('chat.bot.addAgent.scanning') : t('chat.bot.addAgent.rescan')}</Button>
+                </div>
+                {scanError && <p className="chat-bot-error" role="alert">{errText(t, scanError)}</p>}
+                {!scanBusy && scan.length === 0 && <p className="chat-bot-hint">{t('chat.bot.addAgent.nothing')}</p>}
+                <ul className="chat-bot-agent-list">
+                  {scan.map((a) => {
+                    const connected = a.selected === true
+                    const canConnect = !connected && a.installed && a.readiness !== 'needs_login'
+                    const status = !a.installed ? t('chat.bot.addAgent.absent') : a.readiness === 'needs_login' ? t('chat.bot.addAgent.login') : a.readiness === 'unavailable' ? t('chat.bot.addAgent.agentUnavailable') : connected ? t('chat.bot.addAgent.connected') : t('chat.bot.addAgent.notConnected')
+                    return <li key={a.id} className="chat-bot-agent">
+                      <input type="checkbox" checked={connected || chosen.includes(a.id)} disabled={connected || !canConnect || connecting}
+                        onChange={(e) => setChosen((current) => e.target.checked ? [...current, a.id] : current.filter((x) => x !== a.id))}
+                        aria-label={a.name} />
+                      <span className="grow clamp-1">{a.name}{a.version ? <span className="muted"> · {a.version}</span> : null}</span>
+                      <span className={connected ? 'chat-bot-kind' : 'muted'}>{status}</span>
+                    </li>
+                  })}
+                </ul>
+                <div className="chat-bot-actions">
+                  <Button variant="primary" disabled={connecting || chosen.length === 0} onClick={() => void connectChosen()}>{connecting ? t('chat.bot.addAgent.connecting') : t('chat.bot.addAgent.connect', { n: chosen.length })}</Button>
+                  <Button variant="ghost" onClick={() => { onClose(); go('settings', 'agents') }}>{t('chat.bot.addAgent.settings')}</Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </Overlay>
+  )
+}

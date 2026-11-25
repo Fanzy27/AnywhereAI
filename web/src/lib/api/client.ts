@@ -19,7 +19,7 @@ export class ApiError extends Error {
 export const isApiError = (e: unknown): e is ApiError => e instanceof ApiError || (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'ApiError' && typeof (e as { code?: unknown }).code === 'string')
 
 /** Mirror of ERROR_REGISTRY[*].retryable (packages/protocol/src/errors.ts); scripts/live-api.mjs cross-checks it against the registry. */
-export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_NETWORK'])
+export const RETRYABLE_CODES: ReadonlySet<string> = new Set(['E_RATE_LIMITED', 'E_DEVICE_OFFLINE', 'E_INTERNAL', 'E_TIMEOUT', 'E_AGENT_UNAVAILABLE', 'E_ASK_TIMEOUT', 'E_APPROVAL_REQUIRED', 'E_ANALYSIS_UNAVAILABLE', 'E_NETWORK'])
 /** Codes after which retrying with the same credentials is pointless: the app should ask the user to reconnect. */
 export const AUTH_CODES: ReadonlySet<string> = new Set(['E_UNAUTHENTICATED', 'E_TOKEN_REVOKED', 'E_FORBIDDEN'])
 
@@ -54,6 +54,8 @@ export class HubClient {
     if (!h) throw new ApiError('E_UNAUTHENTICATED', 'no hub configured', 0)
     return h
   }
+  /** Current base URL + token, for transports that cannot go through `request` (SSE mux with an Authorization header). */
+  connection(): { url: string; token: string } { return this.cfg() }
   urlOf(path: string, query?: ReqOptions['query']): string {
     const { url } = this.cfg()
     const qs = query ? Object.entries(query).filter(([, v]) => v !== undefined).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&') : ''
@@ -61,7 +63,7 @@ export class HubClient {
   }
 
   /** One HTTP exchange without error mapping of the body (used by endpoints whose failure body is a result, e.g. docs/commit). */
-  async raw(method: 'GET' | 'POST', path: string, o: ReqOptions = {}): Promise<RawResponse> {
+  async raw(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, o: ReqOptions = {}): Promise<RawResponse> {
     const f = this.o.fetch ?? fetch
     const sleep = this.o.sleep ?? defaultSleep
     const random = this.o.random ?? Math.random
@@ -102,13 +104,16 @@ export class HubClient {
   }
 
   /** Parsed JSON on success; throws `ApiError` mapped from `{error:{code,message,details}}` otherwise. */
-  async request<T>(method: 'GET' | 'POST', path: string, o: ReqOptions = {}): Promise<T> {
+  async request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, o: ReqOptions = {}): Promise<T> {
     const r = await this.raw(method, path, o)
     if (r.ok) return r.json as T
     throw errorFromResponse(r.status, r.json)
   }
   get<T>(path: string, o?: ReqOptions): Promise<T> { return this.request<T>('GET', path, o) }
   post<T>(path: string, body?: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('POST', path, { ...o, body: body ?? {} }) }
+  put<T>(path: string, body: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('PUT', path, { ...o, body }) }
+  patch<T>(path: string, body: unknown, o?: ReqOptions): Promise<T> { return this.request<T>('PATCH', path, { ...o, body }) }
+  delete<T>(path: string, o?: ReqOptions): Promise<T> { return this.request<T>('DELETE', path, o) }
 
   /** `/healthz` (unauthenticated). Resolves true when the hub answers `{ok:true}`. */
   async health(signal?: AbortSignal): Promise<boolean> {

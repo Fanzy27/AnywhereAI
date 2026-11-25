@@ -1,0 +1,93 @@
+/** Workspace control next to the composer: a folder + the current folder's name, opening the DSH-style picker.
+ *  The menu lists the device default workspace + its recent directories (deduped, the current one checked,
+ *  name + grey parent suffix, full path in the tooltip), and a directory browser for anything else.
+ *  Every request carries the session agent's deviceId — a workspace belongs to one device only. */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Check, Folder, FolderOpen, House } from 'lucide-react'
+import { useT } from '../../lib/i18n'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { errText } from '../live/errors'
+import { cx } from '../../ui'
+import { DirectoryBrowser } from './DirectoryBrowser'
+import { basenameOf, parentPath, workspaceRows } from './workspaces'
+import './workspace.css'
+export type WorkspaceMode = 'read' | 'write' | 'full'
+type Defaults = { defaultCwd: string; permissionMode: WorkspaceMode; recentProjects: string[]; home?: string }
+export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onChange }: {
+  /** The device of THIS session's agent; absent = no device, so the control stays disabled (never a fallback device). */
+  deviceId?: string; cwd?: string; disabled: boolean; disabledReason?: string; onChange: (cwd: string) => void
+}) {
+  const t = useT()
+  const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false), [browser, setBrowser] = useState(false)
+  const [defaults, setDefaults] = useState<Defaults>(), [loading, setLoading] = useState(false), [error, setError] = useState<string>()
+  // One loader at a time: a closed (or re-opened) menu must never render a stale device's answer.
+  const seq = useRef(0)
+  const close = useCallback((focus = false) => { setOpen(false); if (focus) trigger.current?.focus() }, [])
+  const load = useCallback(async () => {
+    if (!deviceId) return
+    const mine = ++seq.current
+    setLoading(true); setError(undefined)
+    try {
+      const value = await hubClient.get<Defaults>(`/api/v1/devices/${encodeURIComponent(deviceId)}/workspaces`)
+      if (mine === seq.current) setDefaults(value)
+    } catch (e) {
+      if (mine !== seq.current) return
+      setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
+    } finally { if (mine === seq.current) setLoading(false) }
+  }, [deviceId, t])
+  // The menu is a device read: fetch when it opens, invalidate whatever was in flight when it closes.
+  useEffect(() => {
+    if (!open) { seq.current++; setLoading(false); return }
+    void load()
+  }, [open, load])
+  useEffect(() => {
+    if (!open) return
+    const outside = (e: PointerEvent) => { if (!root.current?.contains(e.target as Node)) close() }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [open, close])
+  const current = cwd ?? defaults?.defaultCwd
+  // Nothing to list until the device answered once: the menu shows the loading line instead of a lone current row.
+  const rows = defaults ? workspaceRows(defaults.defaultCwd, defaults.recentProjects, current) : []
+  // A directory the session already runs in must stay visible (and checked) even when the device did not
+  // report it in `recentProjects` yet: the row is the truth, the recents list is only an index.
+  if (current && !rows.some((row) => row.path === current)) rows.push({ path: current, name: basenameOf(current), suffix: parentPath(current), isDefault: false, current: true })
+  const triggerTitle = [disabled ? disabledReason : cwd ?? t('chat.workspace.default'), cwd && disabled ? cwd : undefined].filter(Boolean).join(' · ')
+  const choose = (path: string) => { close(true); if (path !== current) onChange(path) }
+  const toggle = () => { if (disabled || !deviceId) return; if (open) close(true); else { setOpen(true); setError(undefined) } }
+  const status = loading && !defaults ? <p className="aa-project-empty" role="status">{t('chat.workspace.loading')}</p>
+    : !rows.length && error ? <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p> : null
+  return <div className="aa-workspace-bar" ref={root}>
+    <Button ref={trigger} className="aa-project-trigger" size="sm" variant="toolbar" icon={<Folder size={18}/>} disabled={disabled} title={triggerTitle || undefined}
+      aria-expanded={open} aria-controls="aa-project-picker" aria-haspopup="dialog" aria-label={disabled && disabledReason ? `${t('chat.workspace.menu')} — ${disabledReason}` : t('chat.workspace.menu')} onClick={toggle}>
+      {cwd ? basenameOf(cwd) : t('chat.workspace.default')}
+    </Button>
+    {open && <MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
+      if(e.key==='Escape'){e.preventDefault();close(true)}
+      if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...root.current!.querySelectorAll<HTMLButtonElement>('[data-project-row]:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[(at+(e.key==='ArrowDown'?1:items.length-1)+items.length)%items.length]?.focus()}
+    }}>
+      {status}
+      {rows.length > 0 && <div className="aa-project-list">{rows.map(row=><button type="button" data-project-row key={row.path}
+        className={cx('aa-project-row', row.current && 'is-current')} title={row.path} aria-pressed={row.current} onClick={()=>choose(row.path)}>
+          <Folder size={19}/>
+          <span className="aa-project-row-copy"><span className="aa-project-row-name">{row.name}</span>{row.suffix && <span className="aa-project-row-path">{row.suffix}</span>}</span>
+          {row.current && <Check size={20} className="aa-project-row-check"/>}
+        </button>)}</div>}
+      {error && rows.length > 0 && <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p>}
+      <div className="aa-project-actions">
+        <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={19}/>{t('chat.workspace.open')}</button>
+        <button type="button" data-project-row disabled={!defaults?.defaultCwd || defaults.defaultCwd===current} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={18}/>{t('chat.workspace.defaultAction')}</button>
+      </div>
+    </MenuSurface>}
+    <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? defaults?.defaultCwd}
+      onClose={()=>{setBrowser(false);trigger.current?.focus()}} onOpen={(path)=>{setBrowser(false);choose(path)}}/>
+  </div>
+}
+export function PermissionControl({mode,disabled,onChange}:{mode:WorkspaceMode;disabled:boolean;onChange:(mode:WorkspaceMode)=>void}){
+ const t=useT(),[open,setOpen]=useState(false)
+ return <Menu open={open} onClose={()=>setOpen(false)} side="top" compact selectedId={mode} anchor={<Button className="aa-permission-trigger" size="sm" variant="toolbar" disabled={disabled} onClick={()=>setOpen(!open)}>{t(mode==='write'?'chat.workspace.askApproval':'cx.perm.'+mode)}</Button>}
+ items={(['read','write','full'] as const).map(id=>({id,label:t('cx.perm.'+id)}))} onSelect={id=>{setOpen(false);if(id!==mode)onChange(id as WorkspaceMode)}}/>
+}

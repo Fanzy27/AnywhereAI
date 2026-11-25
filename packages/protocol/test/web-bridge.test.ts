@@ -1,11 +1,28 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { fromAgentEvent, toAgentEvents, createAgentEventProjector, toolKindOf, failureI18nKey } from '../src/web-bridge.ts'
+import { fromAgentEvent, toAgentEvents, createAgentEventProjector, toolKindOf, failureI18nKey, parseToolInput } from '../src/web-bridge.ts'
 import { SessionEventDraftSchema, sealEvent } from '../src/events.ts'
 import { AgentEventSchema, type AgentEvent } from '../src/agent-event.ts'
 
 const A = (e: object): AgentEvent => AgentEventSchema.parse({ at: 1000, ...e })
 const SID = 'sess-w'
+
+test('persistent native question survives turn end with real options, then resolves', () => {
+  const p = createAgentEventProjector()
+  const question = A({ t: 'question.request', requestId: 'native-q', persistent: true, questions: [{ id: 'q', text: 'Choose', multi: true, allowOther: false, secret: true, options: [{ id: 'one', label: 'First', hint: 'hint' }] }] })
+  const draft = fromAgentEvent(question, { sessionId: SID })[0]!
+  assert.equal(draft.kind, 'app_request')
+  const start = fromAgentEvent(A({t:'turn.start',turn:1}), {sessionId:SID})[0]!
+  p.push(sealEvent(start,1))
+  const req=p.push(sealEvent(draft,2)).find(e=>e.t==='question.request')
+  assert.ok(req?.t==='question.request' && req.persistent)
+  assert.deepEqual(req.questions,question.t==='question.request'?question.questions:[])
+  const end=p.push(sealEvent(fromAgentEvent(A({t:'turn.end',turn:1,reason:'done'}),{sessionId:SID})[0]!,3))
+  assert.ok(end.some(e=>e.t==='state' && e.state==='waiting_user'))
+  const answer=p.push(sealEvent(fromAgentEvent(A({t:'question.resolve',requestId:'native-q',answers:{q:'["one"]'}}),{sessionId:SID})[0]!,4))
+  assert.ok(answer.some(e=>e.t==='question.resolve' && e.answers.q==='["one"]'))
+  assert.ok(answer.some(e=>e.t==='state' && e.state==='idle'))
+})
 
 /** A representative web transcript (v1 shapes, as lib/mockAgentRun.ts would emit). */
 const v1: AgentEvent[] = [
@@ -108,3 +125,40 @@ function sortKeys(v: unknown): unknown {
   if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, sortKeys(x)]))
   return v
 }
+
+// ── 2026-11-22 bugfix: tool arguments are JSON strings on the wire and objects in the UI ────────────────────────────
+const S = (body: object, seq: number) => sealEvent({ sessionId: SID, agentPath: [], receivedAt: 1_000 + seq, ...body } as never, seq)
+
+test('parseToolInput: parses JSON strings, drops empty args, keeps unparsable text', () => {
+  assert.deepEqual(parseToolInput('{"command":"ls -la"}'), { command: 'ls -la' })
+  assert.deepEqual(parseToolInput('  [1,2] '), [1, 2])
+  assert.equal(parseToolInput('{}'), undefined)
+  assert.equal(parseToolInput(''), undefined)
+  assert.equal(parseToolInput(undefined), undefined)
+  assert.equal(parseToolInput(null), undefined)
+  assert.equal(parseToolInput('{"command":'), '{"command":')   // streaming partial stays readable
+  assert.deepEqual(parseToolInput({ path: '/tmp/a' }), { path: '/tmp/a' })
+  assert.equal(parseToolInput({}), undefined)
+})
+
+test('tool_call_started projects parsed input and a human title', () => {
+  const p = createAgentEventProjector()
+  const start = p.push(S({ kind: 'tool_call_started', callId: 'c1', tool: 'Bash', input: '{"command":"npm test"}' }, 1)).find((e) => e.t === 'tool.start') as any
+  assert.deepEqual(start.input, { command: 'npm test' })
+  assert.equal(start.title, 'npm test')
+})
+
+test('tool_call_input replaces the streamed partial with the parsed object', () => {
+  const p = createAgentEventProjector()
+  p.push(S({ kind: 'tool_call_input_delta', callId: 'c1', delta: '{"file_path":"/a' }, 1))
+  const upd = p.push(S({ kind: 'tool_call_input', callId: 'c1', input: '{"file_path":"/a/b.md"}' }, 2)).find((e) => e.t === 'tool.update') as any
+  assert.deepEqual(upd.input, { file_path: '/a/b.md' })
+  assert.equal(upd.inputPartial, false)
+})
+
+test('empty tool arguments never materialise an input field', () => {
+  const p = createAgentEventProjector()
+  const start = p.push(S({ kind: 'tool_call_started', callId: 'c2', tool: 'Read', input: '{}' }, 1)).find((e) => e.t === 'tool.start') as any
+  assert.equal(start.input, undefined)
+  assert.equal(start.title, undefined)
+})

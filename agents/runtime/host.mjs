@@ -1,0 +1,233 @@
+// Headless DSH + DS-Bot. Own integration over pinned upstream APIs, no upstream patch.
+import { fileURLToPath } from 'node:url'
+import { join, dirname } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { stringify } from 'yaml'
+import { initProfile, loadLayeredEnv, loadProfileDirectory, resolveProfileDir } from '@deepseek-ai/dsh-app-boot'
+import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import * as bridge from '@anywhereai/agents'
+import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
+import { pendingFromState, questionAnswer } from './requests.mjs'
+import { ANYWHERE_MCP_TOOL, bareModel as bareModelOf, ensureBotTools as mountBotTools, makeCreateBot, resolveOpenBot, selectBot } from './bot-host.mjs'
+import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
+import { providerConfig } from './provider.mjs'
+import { discoverProviderModels } from './models.mjs'
+import { installVaultObserver } from './vault-observer.mjs'
+import { platformContract, roleInstructions } from './platform-prompt.mjs'
+
+const PROFILE = 'anywhere-chief'
+const BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'ds-bot']
+// The packaged desktop nests this file inside @anywhereai/agents. Resolve
+// plugins against the supervisor's complete pinned install manifest.
+const ANCHOR = process.env.AA_DSH_INSTALL_ANCHOR || fileURLToPath(new URL('../package.json', import.meta.url))
+// The real provider catalogue (models.mjs) decides what the bots may run on — every advertised model plus its effort levels.
+const discovered=await discoverProviderModels(process.env)
+const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
+const bareModel=(ref)=>bareModelOf(provider,ref)
+const role=process.env.AA_DSH_ROLE==='agent'?'agent':'chief'
+const vault=process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_HOME,'vault')
+const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set()
+let runningApp, bootStage = 'profile'
+const emit=message=>{if(process.connected)process.send(message)}
+const instructions=roleInstructions(role,vault)
+
+if (role === 'agent') {
+  await import('./ordinary-host.mjs')
+} else try {
+  const dir=resolveProfileDir(PROFILE)
+  initProfile(dir,BUNDLES)
+  const profile=loadProfileDirectory('dsh',dir,ANCHOR)
+  if(profile.skippedBundles.some(b=>BUNDLES.includes(b.packageName)))throw new Error('required DSH bundle was not loaded')
+  const patch=join(dirname(profile.dir),'anywhere-chief.patch.yml')
+  writeFileSync(patch,stringify([
+    {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
+    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:process.env.DSH_PERMISSION_MODE || 'workspace-write',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
+    {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
+    {id:'ui-sidebar-browser',disabled:false},
+    providerPlugin,
+  ]),{mode:0o600})
+  bootStage='run-profile'
+  const app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
+  runningApp=app
+  const {ctx}=app
+  // The platform contract is a fresh system-prompt section for every Chief/Bot session, so it cannot drift with the
+  // editable DS-Bot instructions stored per Bot.
+  ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'chief')}), 'anywhere: platform contract')
+  installVaultObserver(ctx,{root:vault,emit})
+  bootStage='observer'
+  const fiber=ctx.plugin(bridge,{ownSessionIds,...(role==='agent'?{hubUrl:'',token:''}:{}),onSessionEvent:(id,event)=>{if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}emit({type:'session-event',id,event})},onAssistantStream:(id,frame)=>emit({type:'assistant-stream',id,frame})})
+  await fiber.await()
+  bootStage='cookie'
+  const url=ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)
+  emit({type:'dsh-web',url})
+  const res=await fetch(url,{redirect:'manual'})
+  const cookie=res.headers.getSetCookie().map(c=>c.split(';')[0]).join('; '),origin=new URL(url).origin
+  const api=async(endpoint,payload={})=>{
+    const r=await fetch(origin+'/api/bot',{method:'POST',headers:{'content-type':'application/json',cookie},body:JSON.stringify({endpoint,payload})})
+    const out=await r.json();if(!r.ok||out.error)throw new Error('E_DSH_BOT_REQUEST '+String(JSON.stringify(out.error??out)).slice(0,300));return out.value
+  }
+  bootStage='chief-state'
+  let chief
+  for(let i=0;i<60;i++){const state=await api('state',{locale:'zh'});chief=Object.values(state.bots??{}).find(b=>b.name==='Chief');if(chief)break;await new Promise(r=>setTimeout(r,500))}
+  if(!chief)throw new Error('DSH Chief was not created')
+  bootStage='chief-update'
+  await api('update-bot',{id:chief.id,model:`${provider}/${model}`,instructions})
+  const chiefId=chief.sessionId??chief.id
+  bootStage='chief-tools'
+  // The platform MCP server is mounted on each Bot's own agent scope. One idempotent helper serves the
+  // Chief and every Bot created later, so a runtime Bot receives exactly the Chief's platform tools.
+  const mcpConfig={transport:'streamable-http',serverName:'anywhere',url:process.env.ANYWHERE_HUB_URL+'/api/v1/mcp',headers:{authorization:'Bearer '+process.env.ANYWHERE_AGENT_TOKEN},failOnStartupError:true,toolCallTimeoutMs:120000}
+  // The monitor bot (监控员) has its own agent token and therefore its own tool policy: mount it with that token so
+  // the hub's tools/list only exposes doc_* / source_* / candidate_write / window_skip / notify_anywhere.
+  const monitorAgentId=process.env.ANYWHERE_BOT_AGENT_ID, monitorToken=process.env.ANYWHERE_BOT_TOKEN
+  const monitorMcpConfig=monitorToken?{...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}:undefined
+  const isMonitorBot=bot=>monitorAgentId!==undefined&&monitorAgentId!==''&&bot!==undefined&&(bot.id===monitorAgentId||bot.sessionId===monitorAgentId)
+  const pinBotTools=bot=>mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,
+    config:isMonitorBot(bot)&&monitorMcpConfig!==undefined?monitorMcpConfig:mcpConfig,
+    requiredTool:isMonitorBot(bot)?'mcp__anywhere__vault_map':ANYWHERE_MCP_TOOL})
+  const chiefTools=await pinBotTools(chief)
+  const toolNames=()=>chiefTools.toolNames
+  let stopping=false
+  const nativeFor=sid=>bindings.get(sid)?.sessionId??chiefId
+  // Subagent channel ops: one bounded carrier per request (a stuck catalog read or continuation must not pin the IPC call
+  // forever). `requestId` is the durable message identity and MUST be a UUID for the pinned DSH prompt.
+  const SUBAGENT_TIMEOUT_MS=15000
+  const bounded=()=>{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),SUBAGENT_TIMEOUT_MS);timer.unref?.();return{signal:controller.signal,done:()=>clearTimeout(timer)}}
+  const isUuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  const refresh=async()=>{
+    const state=await api('state',{locale:'zh'})
+    for(const bot of Object.values(state.bots??{})){if(!vaultConfigured.has(bot.id)){if(!String(bot.instructions??'').includes(vault))await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+instructions});vaultConfigured.add(bot.id)}}
+    for(const [platformSessionId,held] of bindings){const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
+    const fresh=new Map(pendingFromState(state).map(r=>[r.requestId,r]))
+    for(const r of fresh.values())if(!requests.has(r.requestId))emit({type:'request-open',id:r.sessionId,request:r.body})
+    for(const [id,r]of requests)if(!fresh.has(id))emit({type:'request-closed',id:r.sessionId,requestId:id})
+    requests.clear();for(const [id,r]of fresh)requests.set(id,r)
+    emit({type:'runtime-state',state:{bots:state.bots,work:state.work,partsRunning:state.partsRunning}})
+    return state
+  }
+  let refreshing=Promise.resolve()
+  const update=()=>{refreshing=refreshing.then(refresh).catch(()=>emit({type:'status',code:'E_DSH_STATE_SYNC'}));return refreshing}
+  // DS-Bot persists the new Bot; the host mounts the platform tools on its agent scope and answers with
+  // the identity the device node declares as a `server-bot` agent.
+  const createBot=makeCreateBot({api,ensureBotTools:pinBotTools,refresh:update,provider,defaultModel:model,platformInstructions:instructions,workDir:process.cwd()})
+  const feedAbort=new AbortController()
+  const feed=async()=>{
+    while(!feedAbort.signal.aborted){
+      try{
+        const r=await fetch(origin+'/api/bot/feed',{headers:{cookie},signal:feedAbort.signal})
+        if(!r.ok||!r.body)throw new Error('E_DSH_FEED')
+        const reader=r.body.getReader(),decoder=new TextDecoder();let buffer=''
+        try{while(!feedAbort.signal.aborted){const v=await reader.read();if(v.done)break;buffer+=decoder.decode(v.value,{stream:true});let i;while((i=buffer.indexOf('\n\n'))>=0){const frame=buffer.slice(0,i);buffer=buffer.slice(i+2);if(/^event: (hello|revision|live|notice)\b/m.test(frame))void update()}if(buffer.length>1048576)throw new Error('E_DSH_FEED_SIZE')}}
+        finally{await reader.cancel().catch(()=>{});reader.releaseLock()}
+      }catch{if(!feedAbort.signal.aborted)emit({type:'status',code:'E_DSH_FEED_RECONNECT'})}
+      if(!feedAbort.signal.aborted)await new Promise(r=>setTimeout(r,500))
+    }
+  }
+  ctx.on('subagent/start',info=>{const child=ctx.get('agents')?.get?.(info.id),parent=child?.session?.header?.parentSession;if(parent){childParents.set(info.id,parent);emit({type:'subagent-start',id:parent,childId:info.id,runId:info.runId,info})}})
+  ctx.on('subagent/end',info=>{const parent=childParents.get(info.id);if(parent)emit({type:'subagent-end',id:parent,childId:info.id,runId:info.runId,info})})
+  process.on('message',async message=>{
+    if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
+    if(message?.type!=='request'||stopping)return
+    try{
+      let value;const p=message.params??{}
+      if(message.method==='open'||message.method==='bind'){
+        // A Bot named by the caller (botId, else engineRef matching id/sessionId/parts) binds to that
+        // Bot; everything else keeps the existing Chief / device-Agent semantics.
+        const unboundNew=bindings.size>0&&!bindings.has(p.platformSessionId)
+        const explicit=p.botId!==undefined||p.engineRef!==undefined
+        const bot=await resolveOpenBot({api,p,chief,role,needsState:role!=='chief'||unboundNew||explicit,provider,defaultModel:model,platformInstructions:instructions})
+        const sessionId=bot.sessionId??bot.id
+        bindings.set(p.platformSessionId,{sessionId,botId:bot.id})
+        if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
+        // A Bot bound to a platform session must have the platform tools, even when the Bind happens in
+        // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
+        await pinBotTools(bot)
+        value={engineRef:sessionId,botId:bot.id};await refresh()
+      }else if(message.method==='models'){
+        // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
+        // whether a switch is possible without a restart (it is: DS-Bot applies it to the Bot's next part).
+        const held=bindings.get(p.platformSessionId)
+        const state=await api('state',{locale:'zh'})
+        const bot=selectBot({bots:state.bots,chief,binding:held,botId:p.botId,engineRef:p.engineRef})
+        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:discovered.source}
+      }else if(message.method==='configure'){
+        let botId
+        if(p.botId!==undefined||p.engineRef!==undefined){
+          const state=await api('state',{locale:'zh'})
+          botId=selectBot({bots:state.bots,chief,binding:bindings.get(p.platformSessionId),botId:p.botId,engineRef:p.engineRef})?.id??chief?.id
+        }else botId=p.platformSessionId?(bindings.get(p.platformSessionId)?.botId??chief?.id):chief?.id
+        if(!botId)throw new Error('E_CHIEF_NO_BOT')
+        const patch={...(p.model!==undefined?{model:p.model===null?null:`${provider}/${p.model}`}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
+        if(Object.keys(patch).length===0)value={}
+        else{await api('update-bot',{id:botId,...patch});const held=bindings.get(p.platformSessionId);if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId});value={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}}
+      }else if(message.method==='bot.create')value=await createBot(p)
+      else if(message.method==='bot.delete'){
+        const agentId=String(p.agentId??'')
+        if(agentId==='')throw Object.assign(new Error('E_VALIDATION'),{code:'E_VALIDATION'})
+        try{await api('delete-bot',{id:agentId})}
+        catch(error){
+          const reason=error instanceof Error?error.message:String(error)
+          if(/Unknown Bot/i.test(reason))throw Object.assign(new Error('E_NOT_FOUND'),{code:'E_NOT_FOUND'})
+          if(/Main Bot cannot be deleted/i.test(reason))throw Object.assign(new Error('E_BOT_MAIN'),{code:'E_CONFLICT'})
+          throw error
+        }
+        void refresh()
+        value={deleted:true}
+      }
+      else if(message.method==='send')value=await api('send',{sessionId:nativeFor(p.platformSessionId),text:p.text})
+      else if(message.method==='answer'){
+        const r=requests.get(p.requestId)
+        if(!r||r.sessionId!==nativeFor(p.platformSessionId))value=false
+        else{value=r.body.requestKind==='question'?await api('answer-question',{sessionId:r.sessionId,questionId:r.requestId,answer:questionAnswer(r,p.input)}):await api('approval-answer',{id:r.requestId,choice:p.input?.decision==='deny'?'reject':'allow'});requests.delete(r.requestId)}
+      }else if(message.method==='stop')value=await api('stop-chat',{botId:bindings.get(p.platformSessionId)?.botId??chief.id})
+      else if(message.method==='state')value=await refresh()
+      // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ──────────────────────────────────────
+      // The catalog is the pinned DSH subagent service's durable descendant walk. The service is optional in a profile:
+      // when it is absent the read op answers `supported:false` instead of failing (the UI then degrades).
+      else if(message.method==='subagents.list'){
+        const subagents=ctx.get('subagents')
+        if(!subagents||typeof subagents.listDescendants!=='function')value={supported:false,subagents:[]}
+        else{
+          const carrier=bounded()
+          try{const rows=await subagents.listDescendants(nativeFor(p.platformSessionId),carrier.signal);value={supported:true,subagents:mapSubagentDescendants(rows)}}
+          catch{throw Object.assign(new Error('the runtime cannot list subagents'),{code:'E_SUBAGENT_UNAVAILABLE'})}
+          finally{carrier.done()}
+        }
+      }
+      // Continue one `continuable` direct child through the live parent Agent. The host's own error code is mapped to the
+      // platform's stable code (not-resumable / delivery-unavailable); anything else is E_INTERNAL.
+      else if(message.method==='subagents.prompt'){
+        const subagents=ctx.get('subagents')
+        if(!subagents||typeof subagents.prompt!=='function')throw subagentHostError({code:'subagent/service-unavailable'})
+        const requestId=isUuid(p.requestId)?p.requestId:randomUUID()
+        const carrier=bounded()
+        try{
+          const receipt=await subagents.prompt(buildSubagentPromptRequest({parentSessionId:nativeFor(p.platformSessionId),childSessionId:p.childSessionId,text:p.text,delivery:p.delivery,requestId}),carrier.signal)
+          value=receipt&&typeof receipt.messageId==='string'?{messageId:receipt.messageId}:{}
+        }catch(error){throw subagentHostError(error)}
+        finally{carrier.done()}
+      }
+      else throw new Error('unknown DSH command')
+      emit({type:'response',id:message.id,value})
+    }catch(error){
+      // Structured, payload-free diagnostics: the platform error stays E_CHIEF_COMMAND_FAILED, the journal keeps the reason.
+      console.error(JSON.stringify({level:'error',code:'E_CHIEF_COMMAND_FAILED',method:message.method,name:error instanceof Error?error.name:'Error',reason:error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)}))
+      // A runtime-level, platform-known code (E_CONFLICT for a duplicate Bot name) travels to the hub as-is.
+      const code = error!==null&&typeof error==='object'&&typeof error.code==='string'&&/^E_[A-Z0-9_]+$/.test(error.code)?error.code:'E_CHIEF_COMMAND_FAILED'
+      emit({type:'response',id:message.id,error:code})
+    }
+  })
+  bootStage='first-refresh'
+  void feed();const initialState=await refresh()
+  const shutdown=()=>{feedAbort.abort();void app.shutdown.shutdown(0)}
+  process.once('disconnect',shutdown);process.once('SIGTERM',shutdown)
+  // Bots beyond the Chief are advertised here as well as in every `runtime-state`, so a restarted device
+  // node can declare them from the boot handshake (DS-Bot keeps them in its own state).
+  emit({type:'ready',chiefId,model,provider,role,bots:Object.values(initialState?.bots??{}).map(b=>({id:b.id,name:b.name,role:b.role,model:bareModel(b.model),effort:b.effort,sessionId:b.sessionId})),mcpTools:toolNames().filter(n=>n.startsWith('mcp__anywhere__'))})
+}catch(error){
+  emit({type:'fatal',code:'E_CHIEF_BOOT',stage:bootStage})
+  console.error(JSON.stringify({level:'error',code:'E_CHIEF_BOOT_DETAIL',stage:bootStage,message:error instanceof Error?error.message:String(error)}))
+  await runningApp?.shutdown.shutdown(1);process.exitCode=1;if(process.connected)process.disconnect()
+}

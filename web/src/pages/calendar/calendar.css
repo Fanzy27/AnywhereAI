@@ -129,3 +129,6 @@ button.calendar-dayhead:hover { background: var(--surface-3); }
   .calendar-actions .btn-primary { flex: 1 1 100%; }
   .calendar-dayhead { padding: var(--s1) 0; }
 }
+
+/* Grid is always rendered so a date can open its journal; a quiet hint replaces the old full-screen empty state. */
+.calendar-empty-hint { margin: 0 0 8px; padding: 0 2px; color: var(--text-muted); font-size: 12px; }

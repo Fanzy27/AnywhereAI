@@ -4,17 +4,19 @@
  * All hooks are inert (no fetch, empty data) when no hub is configured.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Agent, Device, Session } from '../../data/types'
+import type { Agent, Device, Session, Source } from '../../data/types'
+import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent } from '../../lib/agentEvents'
-import { put, snapshot as cacheGet, useCached } from '../../lib/cache'
+import { useCached } from '../../lib/cache'
 import { hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
-import { mapAgent, mapDevice, mapSession, visibleSession, type HubAgent, type HubDevice } from '../../lib/api/mappers'
-import { loadProtocol, type DeliverResult, type SessionEvent, type SessionMeta, type SessionQueueState, type SnapshotResponse, type StreamMsg } from '../../lib/api/protocol'
-import { SessionStream, type ConnState } from '../../lib/api/stream'
-import { Timeline, projectAll } from '../../lib/api/timeline'
+import { mapAgent, mapDevice, mapSession, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession } from '../../lib/api/mappers'
+import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
+import type { ConnState } from '../../lib/api/stream'
+import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
+import { ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_MS = 12_000
 function useInterval(fn: () => void, ms: number, on: boolean) {
@@ -27,7 +29,7 @@ const asErr = (e: unknown): ApiError | null => (e == null ? null : isApiError(e)
 
 function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): LiveList<T> {
   const hub = useHub(); const on = hub !== null
-  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, persist: true, enabled: on })
+  const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, enabled: on })
   useInterval(() => { void c.refresh() }, REFRESH_MS, on)
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh: c.refresh }
 }
@@ -46,8 +48,18 @@ export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>('sessions', '/api/v1/sessions?limit=100', (r) => r.sessions.filter(visibleSession))
   return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
 }
+/** Home/settings show the same real metadata as the Sources page; no connector simulations. */
+export function useLiveSources(): LiveList<Source> {
+  const l = useLiveList<{ sources: InfoSource[] }, InfoSource>('sources', '/api/v1/sources', (r) => r.sources)
+  return { ...l, data: useMemo(() => l.data.map((s): Source => ({
+    id: s.id, name: s.name, kind: 'protocol',
+    state: s.state === 'fresh' ? 'ok' : s.state === 'error' ? 'error' : s.state === 'paused' ? 'off' : 'quiet',
+    last: s.lastReceivedAt ? new Date(s.lastReceivedAt).toISOString() : '', perDay: s.events24h,
+    screening: false,
+  })), [l.data]) }
+}
 
-/* ---------------- one session: snapshot + stream ---------------- */
+/* ---------------- one session: cached view + whole-shell stream ---------------- */
 
 export interface LiveSession {
   events: AgentEvent[]
@@ -55,131 +67,100 @@ export interface LiveSession {
   queue: SessionQueueState | null
   conn: ConnState
   lastLiveAt: number | null
+  /** true only while a session that was never cached is fetching its first snapshot (a warm switch never shows a skeleton). */
   loading: boolean
   error: ApiError | null
-  hasMoreBefore: boolean
-  loadOlder: () => Promise<void>
   send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt') => Promise<DeliverResult>
   stop: (dropQueue?: boolean) => Promise<void>
   archive: () => Promise<void>
   retry: () => void
   /** Pending requests the snapshot reported (minus those resolved by later events): for clients that joined after the request was raised. */
   pending: PendingRequestSummary[]
+  /** Older history is loaded in chunks on demand: true while more can still be revealed. */
+  hasMoreHistory: boolean
+  /** A chunk fetch is in flight (the transcript shows a spinner at the top). */
+  loadingOlder: boolean
+  /** Reveal the next older chunk (instant when prefetched, otherwise it fetches and shows the spinner). */
+  loadOlder: () => Promise<void>
   /** Answering (POST /answers): per-request state machine + idempotency-key handling, see lib/api/answers.ts. */
   answers: { stateOf: (requestId: string) => AnswerState; submit: (requestId: string, p: AnswerPayload) => Promise<void>; recheck: (requestId: string) => Promise<void> }
 }
-interface Cached { events: AgentEvent[] }
-const FLUSH_MS = 33
 
+/** A warm session older than this is refreshed in the background (paint first, never block the switch). */
+const REVALIDATE_MS = 120_000
+const connOf = (s: ClientStreamState): ConnState => (s === 'idle' ? 'connecting' : s)
+
+/**
+ * One session, read from the module cache so switching is local. The cache is kept current by the single mux
+ * (`clientStream`, started by the chat page via `installLiveIngest`); this hook only pays a snapshot when the
+ * session was never seen (one RTT), and history is fetched afterwards, in the background.
+ */
 export function useLiveSession(id: string | undefined): LiveSession {
   const hub = useHub()
-  const key = id && hub ? `live:${hubKey(hub)}:sess:${id}` : ''
-  // stale-while-revalidate: the last projected tail of this session paints first, the snapshot replaces it
-  const [events, setEvents] = useState<AgentEvent[]>(() => (key ? cacheGet<Cached>(key)?.value.events ?? [] : []))
-  const [meta, setMeta] = useState<SessionMeta | null>(null)
-  const [queue, setQueue] = useState<SessionQueueState | null>(null)
-  const [conn, setConn] = useState<ConnState>('connecting')
-  const [lastLiveAt, setLastLiveAt] = useState<number | null>(null)
-  const [loading, setLoading] = useState(!!key)
+  const hk = hub ? hubKey(hub) : ''
+  const streaming = hub !== null
+  const [version, setVersion] = useState(0)
+  const [conn, setConn] = useState<ConnState>(() => connOf(clientStream().state))
+  const [lastLiveAt, setLastLiveAt] = useState<number | null>(() => clientStream().liveAt)
   const [error, setError] = useState<ApiError | null>(null)
-  const [hasMoreBefore, setHasMoreBefore] = useState(false)
-  const [pending, setPending] = useState<PendingRequestSummary[]>([])
-  const pendingRef = useRef<PendingRequestSummary[]>([])
   const tracker = useRef(new AnswerTracker())
   const [, bump] = useState(0)
-  const snapRef = useRef<(() => Promise<number>) | null>(null)
-  const raw = useRef<SessionEvent[]>([])
-  const tl = useRef<Timeline | null>(null)
-  const oldest = useRef<number | null>(null)
-  const protoRef = useRef<Awaited<ReturnType<typeof loadProtocol>> | null>(null)
-  const streamRef = useRef<SessionStream | null>(null)
+
+  // Read the cache synchronously: a warm session paints on the first frame of the switch (no skeleton, no "connecting").
+  const view = useMemo(() => (id && hk ? storeView(hk, id) : undefined), [id, hk, version]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    setEvents(key ? cacheGet<Cached>(key)?.value.events ?? [] : []); setMeta(null); setQueue(null); setError(null); setHasMoreBefore(false); setConn('connecting'); setLoading(!!key)
-    raw.current = []; tl.current = null; oldest.current = null; pendingRef.current = []; setPending([]); tracker.current = new AnswerTracker(); snapRef.current = null
-    if (!id || !hub) return
+    if (!id || !hk) return
+    setError(null)
+    const entry = storeEnsure(hk, id)
+    setVersion((v) => v + 1)
+    const unsub = subscribeSession(hk, id, () => setVersion((v) => v + 1))
     let dead = false
-    let flush: number | null = null
-    const publish = () => { flush = null; if (!dead && tl.current) setEvents(tl.current.events) }
-    const schedule = () => { if (flush === null) flush = window.setTimeout(publish, FLUSH_MS) }
-    const cacheNow = () => { if (key && tl.current) put<Cached>(key, { events: tl.current.events.slice(-400) }) }
-
-    const loadSnapshot = async (): Promise<number> => {
-      const proto = protoRef.current ?? (protoRef.current = await loadProtocol())
-      const r = await hubClient.get<SnapshotResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/snapshot`)
-      const ok = proto.SnapshotResponseSchema.safeParse(r)
-      if (!ok.success) throw new ApiError('E_VALIDATION', 'snapshot failed validation')
-      const snap = ok.data as SnapshotResponse
-      raw.current = [...snap.events]
-      tl.current = projectAll(proto, raw.current)
-      oldest.current = snap.oldestOrderSeq
-      setHasMoreBefore(snap.hasMoreBefore); setMeta(snap.session); setQueue(snap.queue ?? null)
-      pendingRef.current = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' })); setPending(pendingRef.current)
-      setEvents(tl.current.events); setLoading(false)
-      return Math.max(snap.asOfSeq, tl.current.lastSeq)
-    }
-  const onMessage = (m: StreamMsg) => {
-      if (dead) return
-      if (m.type === 'event') {
-        if (!tl.current) return
-        if (tl.current.push(m.event)) {
-          raw.current.push(m.event); schedule()
-          const k = m.event.kind
-          if ((k === 'app_resolved' || k === 'app_answered' || k === 'app_request_cancelled') && pendingRef.current.some((p) => p.id === (m.event as { requestId?: string }).requestId)) {
-            pendingRef.current = pendingRef.current.filter((p) => p.id !== (m.event as { requestId?: string }).requestId); setPending(pendingRef.current)
-          }
-        }
-      } else if (m.type === 'meta') setMeta(m.session)
-      else if (m.type === 'queue') setQueue(m.queue)
-      else if (m.type === 'reset') { void loadSnapshot().then((seq) => streamRef.current?.setCursor(seq)).catch((e) => setError(asErr(e))) }
-    }
-
-    snapRef.current = loadSnapshot
     void (async () => {
+      // Paint the device copy FIRST (IndexedDB read is local): the network snapshot only merges the tail afterwards.
+      await hydrateFromCache(hk, id).catch(() => undefined)
+      if (dead) return
+      setVersion((v) => v + 1)
+      const hadCache = (storeGet(hk, id)?.events.length ?? 0) > 0
       try {
-        const proto = (protoRef.current = await loadProtocol())
-        const cursor = await loadSnapshot()
-        if (dead) return
-        const s = new SessionStream({
-          client: hubClient, sessionId: id, after: cursor,
-          validate: (v) => { const r = proto.StreamMsgSchema.safeParse(v); return r.success ? (r.data as StreamMsg) : null },
-          onMessage, onState: (st, info) => { if (!dead) { setConn(st); setError(info?.error ?? null); if (info?.lastLiveAt) setLastLiveAt(info.lastLiveAt) } },
-          onSnapshotRequired: () => loadSnapshot(),
-        })
-        streamRef.current = s; s.start()
-      } catch (e) { if (!dead) { setError(asErr(e)); setLoading(false); setConn('offline') } }
-    })()
-
-    const kick = () => { if (document.visibilityState === 'visible') streamRef.current?.kick() }
-    const kickOnline = () => streamRef.current?.kick()
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        // pause: stop timers to avoid waking a sleeping tab
-        streamRef.current?.stop()
-      } else {
-        streamRef.current?.kick()
+        await ensureSnapshot(hk, id, { history: false })
+      } catch (e) {
+        if (!dead && !hadCache) setError(asErr(e))
       }
-    }
-    document.addEventListener('visibilitychange', handleVisibility); window.addEventListener('online', kickOnline)
-    void kick  // suppress unused-variable lint without removing the reference
-    return () => {
-      dead = true; cacheNow()
-      if (flush !== null) window.clearTimeout(flush)
-      document.removeEventListener('visibilitychange', handleVisibility); window.removeEventListener('online', kickOnline)
-      streamRef.current?.stop(); streamRef.current = null
-    }
-  }, [id, hub?.url, hub?.token, key])  // eslint-disable-line react-hooks/exhaustive-deps
+    })()
+    return () => { dead = true; unsub() }
+  }, [hk, id])
 
-  const retry = useCallback(() => { streamRef.current?.kick() }, [])
+  // The connection state is the tab-wide mux state: switching sessions must never change it.
+  useEffect(() => {
+    if (!streaming) return
+    const cs = clientStream()
+    setConn(connOf(cs.state)); setLastLiveAt(cs.liveAt)
+    return cs.onState((st, info) => {
+      setConn(connOf(st))
+      setLastLiveAt(info.liveAt ?? null)
+      if (info.error) setError(info.error)
+      else if (st === 'live') setError(null)
+    })
+  }, [streaming, hk])
 
-  const loadOlder = useCallback(async () => {
-    const proto = protoRef.current
-    if (!id || !proto || oldest.current === null) return
-    const r = await hubClient.get<{ events: SessionEvent[]; hasMore: boolean; nextBeforeOrderSeq: number | null }>(`/api/v1/sessions/${encodeURIComponent(id)}/history`, { query: { beforeOrderSeq: oldest.current, limit: 200 } })
-    raw.current = [...r.events, ...raw.current]
-    tl.current = projectAll(proto, raw.current)           // history never moves the live cursor: lastSeq is the max seq again
-    oldest.current = r.nextBeforeOrderSeq; setHasMoreBefore(r.hasMore); setEvents(tl.current.events)
-  }, [id])
+  // Stall/watchdog: if the mux is alive but the running session has seen no event for a while, the SSE cursor may
+  // have missed turn_ended/text (observed after app restarts). Poll one snapshot; `fillGap` repairs the missing range.
+  useEffect(() => {
+    if (!id || !hk) return
+    if (view?.meta?.state !== 'running') return
+    const timer = window.setInterval(() => {
+      if (Date.now() - (clientStream().liveAt ?? 0) > 8_000) {
+        void ensureSnapshot(hk, id, { history: false }).catch(() => { /* next tick retries */ })
+      }
+    }, 5_000)
+    return () => window.clearInterval(timer)
+  }, [hk, id, view?.meta?.state])
+
+  const retry = useCallback(() => {
+    clientStream().kick()
+    if (hk && id) void ensureSnapshot(hk, id, { history: false }).catch(() => { /* badge keeps showing the state */ })
+  }, [hk, id])
 
   const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now') => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
@@ -190,18 +171,19 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
 
-  /** Refetch the snapshot (new cursor for the stream) and report whether `requestId` is still pending on the hub. */
+  /** Refetch the snapshot (realigned view) and report whether `requestId` is still pending on the hub. */
   const recheck = useCallback(async (requestId: string) => {
     const tr = tracker.current
     tr.recheck(requestId); bump((n) => n + 1)
     let still = true
     try {
-      const seq = await snapRef.current?.()
-      if (seq !== undefined) streamRef.current?.setCursor(seq)
-      still = pendingRef.current.some((p) => p.id === requestId)
+      if (hk && id) {
+        await ensureSnapshot(hk, id, { history: false })
+        still = (storeGet(hk, id)?.pending ?? []).some((p) => p.id === requestId)
+      }
     } catch { still = true }
     tr.rechecked(requestId, still); bump((n) => n + 1)
-  }, [])
+  }, [hk, id])
   const submit = useCallback(async (requestId: string, p: AnswerPayload) => {
     if (!id) return
     const tr = tracker.current
@@ -215,14 +197,55 @@ export function useLiveSession(id: string | undefined): LiveSession {
     bump((n) => n + 1)
     if (tr.get(requestId).kind === 'conflict') void recheck(requestId)   // already answered elsewhere: show the hub's truth
   }, [id, recheck])
+  const loadOlder = useCallback(async () => {
+    if (!hk || !id) return
+    try { await revealOlder(hk, id) } catch (e) { setError(asErr(e)) }
+  }, [hk, id])
   const answers = useMemo(() => ({ stateOf: (rid: string) => tracker.current.get(rid) ?? IDLE, submit, recheck }), [submit, recheck])
 
-  return { events, meta, queue, conn, lastLiveAt, loading, error, hasMoreBefore, loadOlder, send, stop, archive, retry, pending, answers }
+  const viewError = error ?? view?.error ?? null
+  const loading = streaming && !!id && !view?.ready && !viewError
+  return {
+    events: view?.events ?? [], meta: view?.meta ?? null, queue: view?.queue ?? null,
+    conn, lastLiveAt, loading, error: viewError, pending: view?.pending ?? [],
+    hasMoreHistory: view?.hasMoreBefore ?? false,
+    loadingOlder: view?.loadingOlder ?? false,
+    loadOlder,
+    send, stop, archive, retry, answers,
+  }
 }
 export type { ConnState }
 
-/** Open a session on a device (POST /sessions). Throws ApiError (E_WRITE_LEASE_TAKEN, E_DEVICE_OFFLINE, …). */
-export async function openLiveSession(o: { deviceId: string; agentId: string; cwd?: string; writes: boolean; title?: string }): Promise<Session> {
-  const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, mode: 'new' })
+/**
+ * Open a session on a device (POST /sessions). Throws ApiError (E_WRITE_LEASE_TAKEN, E_DEVICE_OFFLINE, …).
+ * `model`/`effort` are the device catalogue ids chosen in the new-session dialog; `title` is an optional user title
+ * (the hub still auto-names from the first message when it is omitted).
+ */
+export async function openLiveSession(o: { deviceId: string; agentId: string; cwd?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string }): Promise<Session> {
+  const agentId = wireAgentId(o.deviceId, o.agentId)
+  const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' })
   return mapSession(r.session)
+}
+
+/** Fields PATCH /sessions/:id accepts (contract §3.2): title is hub-owned, the rest forwards to node.session.configure. */
+export interface SessionPatch {
+  title?: string
+  permissionMode?: 'read' | 'write' | 'full'
+  /** null = clear (back to the agent default) */
+  model?: string | null
+  effort?: string | null
+  /** null = the device default directory */
+  cwd?: string | null
+  noProject?: boolean
+}
+
+/**
+ * Update an existing session in place: rename, permission mode, model/effort, working directory, project mode.
+ * Never opens a new session for a directory change (the old `onWorkspace` behaviour). Returns the updated session.
+ */
+export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<MappedSession> {
+  return useCallback(async (id: string, patch: SessionPatch) => {
+    const r = await hubClient.patch<{ session: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(id)}`, patch)
+    return mapSession(r.session)
+  }, [])
 }

@@ -1,0 +1,28 @@
+[Unit]
+Description=AnywhereAI Super Agent (DSH + DS-Bot Chief)
+After=network-online.target anywhereai-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anywhereai-chief
+Group=anywhereai-chief
+WorkingDirectory=/opt/anywhereai/chief/current
+Environment=AA_VAULT=/var/lib/anywhereai/vault
+EnvironmentFile=/etc/anywhereai/chief.env
+ExecStart=/opt/anywhereai/runtime/node-v24.22.3-linux-x64/bin/node runtime/device.mjs
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/anywhereai-chief /var/lib/anywhereai/vault
+MemoryHigh=400M
+MemoryMax=600M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -10,6 +10,8 @@
  */
 import type { SessionEvent, StreamMsg } from '@anywhereai/protocol'
 
+export type GlobalSink = (sessionId: string, msg: StreamMsg) => void
+
 export interface Sink {
   /** Non-blocking hand-off to the transport. */
   write(msg: StreamMsg): void
@@ -122,11 +124,26 @@ export class Channel {
 
 export class Fanout {
   private readonly bySession = new Map<string, Set<Channel>>()
+  /** Whole-app subscribers (one connection per client shell instead of one stream per session). */
+  private readonly all = new Set<GlobalSink>()
   readonly stats = { slowConsumers: 0, published: 0 }
   readonly opts: FanoutOpts
   constructor(opts: FanoutOpts = { coalesceMs: 33, maxBacklog: 1_000_000, maxBuffered: 5_000 }) { this.opts = opts }
 
   get subscribers(): number { let n = 0; for (const s of this.bySession.values()) n += s.size; return n }
+
+  /**
+   * Subscribe to EVERY session's committed messages (events/meta/queue). One client connection then covers the whole
+   * shell: switching sessions is a local operation and does not pay a ticket + SSE handshake per switch (the DSH-style
+   * single mux). Messages arrive uncoalesced (no adjacent-delta batching) because there is no per-session channel; the
+   * client merges deltas by id already.
+   */
+  attachAll(sink: GlobalSink): () => void {
+    this.all.add(sink)
+    return () => { this.all.delete(sink) }
+  }
+
+  get globalSubscribers(): number { return this.all.size }
 
   attach(sessionId: string, sink: Sink, opts: { buffering?: boolean } = {}): Channel {
     const wrapped: Sink = {
@@ -146,9 +163,13 @@ export class Fanout {
 
   publish(sessionId: string, msg: StreamMsg): void {
     const set = this.bySession.get(sessionId)
-    if (!set) return
-    this.stats.published++
-    for (const ch of [...set]) ch.push(msg)
+    if (set && set.size > 0) for (const ch of [...set]) ch.push(msg)
+    if (this.all.size > 0) {
+      for (const sink of [...this.all]) {
+        try { sink(sessionId, msg) } catch { this.all.delete(sink) }
+      }
+    }
+    if (set || this.all.size > 0) this.stats.published++
   }
 
   closeAll(reason: string): void { for (const set of [...this.bySession.values()]) for (const ch of [...set]) ch.close(reason) }

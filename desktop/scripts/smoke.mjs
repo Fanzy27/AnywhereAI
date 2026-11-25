@@ -1,7 +1,7 @@
 // Smoke test: launches the real shell under Playwright's Electron driver and checks the security + bridge contract.
 // Needs: npm i -D playwright (or run with NODE_PATH) and a built ../web/dist.  Linux CI: xvfb-run -a node scripts/smoke.mjs
 import { createRequire } from 'node:module'
-import { existsSync, mkdtempSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'aa-smoke-')))
@@ -12,22 +12,31 @@ const ok = (n, c, x = '') => { results.push(!!c); console.log(`${c ? 'âœ“' : 'âœ
 
 if (!existsSync(new URL('../../web/dist/index.html', import.meta.url).pathname)) { console.error('build the web app first: npm run web'); process.exit(2) }
 const executablePath = createRequire(import.meta.url)('electron') // path to the electron binary from this package
-const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox'], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
+const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox','--user-data-dir='+join(tmp,'shell')], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', HOME:join(tmp,'isolated-home'),CLAUDE_CONFIG_DIR:join(tmp,'claude'),CODEX_HOME:join(tmp,'codex'),DSH_HOME:join(tmp,'dsh'),AA_SHELL_DATA:join(tmp,'shell'),AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
 try {
   const page = await app.firstWindow()
+  await page.waitForSelector('.onb', {timeout:20000})
+  await page.evaluate(() => window.aaPreferences.set(JSON.stringify({onboardingDone:true})))
+  await page.reload()
   await page.waitForSelector('#main', { timeout: 20000 })
   await page.waitForTimeout(600)
-  ok('app UI loads from file:// (relative base works)', await page.locator('.sidebar, .tabbar').count() > 0)
+  ok('app UI loads from loopback HTTP (relative base works)', await page.locator('.sidebar, .tabbar').count() > 0)
 
   const info = await page.evaluate(() => ({ bridge: typeof window.aaNative, keys: window.aaNative ? Object.keys(window.aaNative).sort() : [], node: typeof require, proc: typeof process, plat: window.aaNative?.platform, ver: window.aaNative?.version }))
   ok('preload bridge exposed', info.bridge === 'object', info.keys.join(','))
   ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['isFullscreen', 'notify', 'onCapture', 'onFullscreen', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'setTitleBarOverlay', 'titleBar', 'toggleMaximize', 'version']))
   ok('no Node in the page (nodeIntegration off, isolated)', info.node === 'undefined' && info.proc === 'undefined')
+  const browserBridge = await page.evaluate(async () => ({ keys: Object.keys(window.aaBrowser ?? {}).sort(), invalid: await window.aaBrowser?.open({ id: 'smoke_browser', url: 'javascript:alert(1)' }) }))
+  ok('workspace browser bridge exposes only fixed methods', browserBridge.keys.join() === 'action,close,layout,navigate,onEvent,open,state')
+  ok('workspace browser refuses executable URLs', browserBridge.invalid?.ok === false && browserBridge.invalid?.error?.code === 'E_BROWSER_URL')
 
   const wp = await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; const p = w.webContents.getLastWebPreferences(); return { ci: p.contextIsolation, ni: p.nodeIntegration, sb: p.sandbox } })
   ok('contextIsolation + sandbox on, nodeIntegration off', wp.ci === true && wp.sb === true && wp.ni === false, JSON.stringify(wp))
 
   // frameless chrome: the OS title bar is hidden and the web top strip is the drag region
+  // Home intentionally has no window-bar actions; Chat publishes its controls to the shared chrome.
+  await page.evaluate(() => { window.location.hash = '#/chat' })
+  await page.waitForSelector('.topstrip button', { timeout: 20000 })
   const chrome = await page.evaluate(() => ({ tb: window.aaNative?.titleBar, fs: window.aaNative?.isFullscreen?.() }))
   ok('preload reports window chrome geometry', !!chrome.tb && typeof chrome.tb.insetLeft === 'number' && typeof chrome.tb.insetRight === 'number', JSON.stringify(chrome.tb))
   const drag = await page.evaluate(() => {
@@ -72,6 +81,6 @@ try {
   ok('reveal rejects a page-supplied path/unknown key', dev.bad.ok === false)
   ok('validate rejects a relative path', dev.v.ok && dev.v.value.ok === false)
   ok('pair rejects short code / non-ws hub URL without leaving the app', dev.pr.ok === false)
-} catch (e) { console.error('FATAL', e.message); results.push(false) } finally { await app.close() }
+} catch (e) { console.error('FATAL', e.message); results.push(false) } finally { await app.close(); rmSync(tmp,{recursive:true,force:true}) }
 console.log(`\n${results.filter(Boolean).length}/${results.length} passed`)
 process.exit(results.every(Boolean) ? 0 : 1)

@@ -8,7 +8,7 @@ const META = 'path, session, lang, revision, body_hash, created_at, updated_at'
 
 export async function getDoc(q: Queryable, path: string, opts: { revision?: number } = {}): Promise<DocRow | null> {
   if (opts.revision === undefined) {
-    const r = await q.query<DocRow>('SELECT path, session, lang, revision, body, body_hash, created_at, updated_at FROM documents WHERE path = $1', [path])
+    const r = await q.query<DocRow>('SELECT path, session, lang, revision, body, body_hash, created_at, updated_at, agent_access FROM documents WHERE path = $1', [path])
     return r.rows[0] ?? null
   }
   const r = await q.query<DocRow>(

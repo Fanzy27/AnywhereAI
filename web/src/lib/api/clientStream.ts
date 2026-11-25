@@ -1,0 +1,252 @@
+/**
+ * Whole-shell event stream: ONE SSE mux per browser tab carries every session's committed events/meta/queue.
+ *
+ * Why: the hub lives far away (single HTTPS RTT ≈150–250 ms, fresh TLS ≈400 ms). A per-session stream meant every
+ * switch paid snapshot → (maybe history) → stream-ticket → SSE subscribe, so the UI sat on "connecting" for 1–1.5 s.
+ * With one mux the switch is a local operation: the session cache (features/live/sessionStore.ts) paints instantly and
+ * this stream keeps it current. Mirrors DSH's single `$events` mux + client store design (deepseek-harness,
+ * packages/client/connection, packages/client/store; MIT) — see docs/backend/bugfix-round-2026-11-22.md.
+ *
+ * Protocol notes (server: `GET /api/v1/client/events`, client token via `Authorization`, no ticket):
+ *  - Frames are protocol `StreamMsg`s: `event` / `meta` / `queue` / `closing`. There is NO replay and `reset` is not
+ *    forwarded; a reconnecting client realigns by refetching the snapshots of the sessions it has open.
+ *  - The session id is inside the frame (`event.sessionId`, `meta.session.id`, `queue.sessionId`).
+ *  - Backlog overflow closes the connection (`closing: slow_consumer`); we just reconnect.
+ *  - One bad consumer cannot block the hub: this client keeps a bounded parse cost and never replays.
+ */
+import { getHub, onHubChange, type HubConfig } from './hub'
+import { hubClient } from './index'
+import { ApiError, AUTH_CODES, backoffMs, isApiError } from './client'
+import { openFetchSse, type SseSource } from './stream'
+import { loadProtocol, type Protocol, type StreamMsg } from './protocol'
+
+export type ClientStreamState = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'auth'
+
+export interface ClientFrame { sessionId: string; msg: StreamMsg }
+export interface ClientStreamInfo { attempt: number; error?: ApiError; liveAt?: number }
+
+type FrameListener = (frame: ClientFrame) => void
+type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
+
+const FRAME_TYPES = ['event', 'meta', 'queue', 'closing'] as const
+const OFFLINE_AFTER = 3
+
+/** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
+export function sessionIdOf(m: StreamMsg): string | undefined {
+  switch (m.type) {
+    case 'event': return m.event.sessionId
+    case 'meta': return m.session.id
+    case 'queue': return m.queue.sessionId
+    default: return undefined
+  }
+}
+
+export class ClientEventStream {
+  state: ClientStreamState = 'idle'
+  /** Last time the hub accepted the mux (drives "last connected hh:mm"). */
+  liveAt: number | null = null
+  /** Frames dropped because they did not parse / validate (diagnostics only). */
+  invalid = 0
+
+  private readonly frames = new Set<FrameListener>()
+  private readonly states = new Set<StateListener>()
+  private readonly waiters: (() => void)[] = []
+  private proto: Protocol | null = null
+  private protoPromise: Promise<Protocol> | null = null
+  private source: SseSource | null = null
+  private timer: unknown = null
+  private attempt = 0
+  private everLive = false
+  private stopped = true
+  private paused = false
+  private epoch = 0
+  private hub: HubConfig | null = null
+
+  /* ---------------- lifecycle ---------------- */
+
+  start(): void {
+    if (!this.stopped && !this.paused) return
+    this.stopped = false
+    this.paused = false
+    void this.connect()
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.epoch++
+    this.clearTimer()
+    this.closeSource()
+    this.setState('idle')
+  }
+
+  /** Page hidden: drop the socket (no wakeups while the tab sleeps) but remember to resume. */
+  pause(): void {
+    if (this.stopped) return
+    this.paused = true
+    this.epoch++
+    this.clearTimer()
+    this.closeSource()
+  }
+
+  /** Page visible again: reconnect immediately when we were live before. */
+  resume(): void {
+    if (this.stopped || !this.paused) return
+    this.paused = false
+    this.attempt = 0
+    void this.connect()
+  }
+
+  /** Credentials changed (settings save / logout): rebuild with the new hub, forget the old generation. */
+  restart(): void {
+    this.epoch++
+    this.closeSource()
+    this.clearTimer()
+    this.attempt = 0
+    this.everLive = false
+    this.hub = getHub()
+    if (!this.hub) { this.stopped = true; this.setState('idle'); return }
+    this.stopped = false
+    this.paused = false
+    void this.connect()
+  }
+
+  /** Reconnect now (user pressed "retry", network is back, or a snapshot realignment asked for it). */
+  kick(): void {
+    if (this.stopped) { this.start(); return }
+    this.paused = false
+    this.attempt = 0
+    this.clearTimer()
+    void this.connect()
+  }
+
+  /** Resolves once the mux is live (used by prefetch / tests); never rejects. */
+  next(): Promise<void> {
+    if (this.state === 'live') return Promise.resolve()
+    return new Promise((resolve) => { this.waiters.push(resolve) })
+  }
+
+  subscribe(fn: FrameListener): () => void { this.frames.add(fn); return () => { this.frames.delete(fn) } }
+  onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
+
+  /* ---------------- connection ---------------- */
+
+  private setState(s: ClientStreamState, error?: ApiError): void {
+    if (this.state === s && !error) return
+    this.state = s
+    const info: ClientStreamInfo = { attempt: this.attempt, ...(error ? { error } : {}), ...(this.liveAt !== null ? { liveAt: this.liveAt } : {}) }
+    for (const fn of this.states) { try { fn(s, info) } catch { /* a bad listener cannot kill the stream */ } }
+    if (s === 'live') { const w = this.waiters.splice(0); for (const resolve of w) resolve() }
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) { window.clearTimeout(this.timer as number); this.timer = null }
+  }
+  private closeSource(): void { const s = this.source; this.source = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
+
+  private async protocol(): Promise<Protocol> {
+    if (this.proto) return this.proto
+    this.protoPromise ??= loadProtocol()
+    this.proto = await this.protoPromise
+    return this.proto
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped || this.paused) return
+    const epoch = ++this.epoch
+    this.closeSource()
+    this.setState(this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting')
+    let url = ''
+    let token = ''
+    try {
+      this.hub = getHub()
+      if (!this.hub) { this.stopped = true; this.setState('idle'); return }
+      token = hubClient.connection().token
+      url = hubClient.urlOf('/api/v1/client/events')
+      await this.protocol()
+    } catch (e) {
+      if (!this.stopped && epoch === this.epoch) this.fail(isApiError(e) ? e : undefined)
+      return
+    }
+    if (this.stopped || this.paused || epoch !== this.epoch) return
+    const h = await openFetchSse(url, { headers: { authorization: `Bearer ${token}` } })
+    if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
+    if (!h.ok) {
+      const auth = h.status === 401 || h.status === 403
+      this.fail(auth ? new ApiError('E_UNAUTHENTICATED', 'the hub rejected the client token', h.status) : undefined, h.status)
+      return
+    }
+    const source = h.source
+    this.source = source
+    source.onerror = () => { if (epoch === this.epoch && !this.stopped) this.fail() }
+    for (const type of FRAME_TYPES) {
+      source.addEventListener(type, (ev) => { if (epoch === this.epoch && !this.stopped && !this.paused) void this.handle(type, ev.data) })
+    }
+    // A 200 means the hub accepted the mux; frames follow without any subscribe round trip.
+    this.attempt = 0
+    this.everLive = true
+    this.liveAt = Date.now()
+    this.setState('live')
+  }
+
+  private async handle(type: string, data: string | undefined): Promise<void> {
+    let raw: unknown
+    try { raw = JSON.parse(data ?? '') } catch { this.invalid++; return }
+    const proto = await this.protocol()
+    const parsed = proto.StreamMsgSchema.safeParse(raw)
+    if (!parsed.success) { this.invalid++; return }
+    const msg = parsed.data as StreamMsg
+    if (msg.type === 'closing') {
+      // `slow_consumer` = backlog overflow: reconnect at once; anything else gets the normal backoff.
+      this.fail(undefined, 0, msg.reason === 'slow_consumer')
+      return
+    }
+    if (msg.type === 'reset' || msg.type === 'subscribed' || msg.type === 'snapshot_required') return
+    const sessionId = sessionIdOf(msg)
+    if (!sessionId) { void type; return }
+    const frame: ClientFrame = { sessionId, msg }
+    for (const fn of this.frames) { try { fn(frame) } catch { /* one bad consumer must not stop delivery */ } }
+  }
+
+  private fail(error?: ApiError, status = 0, immediate = false): void {
+    if (this.stopped || this.paused) return
+    this.closeSource()
+    if (error && AUTH_CODES.has(error.code)) { this.stopped = true; this.setState('auth', error); return }
+    this.attempt++
+    this.setState(this.attempt >= OFFLINE_AFTER ? 'offline' : 'reconnecting', error ?? (status ? new ApiError('E_NETWORK', `hub unreachable (${String(status)})`, status) : undefined))
+    const delay = immediate ? 0 : backoffMs(this.attempt - 1, Math.random, 400, 15_000)
+    this.timer = window.setTimeout(() => { this.timer = null; void this.connect() }, delay)
+  }
+}
+
+/* ---------------- singleton + browser wiring ---------------- */
+
+let singleton: ClientEventStream | null = null
+let visibilityBound = false
+
+function bindVisibility(): void {
+  if (visibilityBound || typeof document === 'undefined') return
+  visibilityBound = true
+  const on = (): void => { if (document.visibilityState === 'hidden') singleton?.pause(); else singleton?.resume() }
+  document.addEventListener('visibilitychange', on)
+  if (typeof window !== 'undefined') window.addEventListener('online', () => singleton?.kick())
+}
+
+/**
+ * The tab-wide mux. Callers must not create more than one: the whole point is a single connection whose state every
+ * session view shares (`clientStream().state`), so switching sessions never changes the connection state.
+ */
+export function clientStream(): ClientEventStream {
+  if (!singleton) {
+    singleton = new ClientEventStream()
+    bindVisibility()
+    // A credentials change invalidates the old connection generation; rebuild instead of re-authorizing it.
+    onHubChange(() => singleton?.restart())
+  }
+  return singleton
+}
+
+/** Test seam: forget the singleton (the next `clientStream()` is a new, stopped generation). */
+export function __resetClientStream(): void {
+  singleton?.stop()
+  singleton = null
+}

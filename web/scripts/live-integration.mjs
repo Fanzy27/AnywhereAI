@@ -14,6 +14,7 @@ const load = async (rel) => {
 }
 const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts')
 const proto = await P.loadProtocol()
+const Nav = await load('../../packages/docs/src/navDoc.ts')
 
 const port = await new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)) }) })
 const coreDir = fileURLToPath(new URL('../../server/core/', import.meta.url))
@@ -53,7 +54,11 @@ try {
   ws.onmessage = (m) => { const f = JSON.parse(m.data)
     if (f.type === 'request' && f.method === 'node.session.answer') { deviceAnswers.push(f.params); ws.send(JSON.stringify({ type: 'response', id: f.id, ok: true, result: { accepted: true } })); void rpc('core.events.append', { sessionId: f.params.sessionId, events: [{ sessionId: f.params.sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'ans', seq: 1000 + deviceAnswers.length, index: 0 }, kind: 'app_resolved', requestId: f.params.requestId, by: f.params.by, ...(f.params.decision ? { decision: f.params.decision } : {}), ...(f.params.optionId ? { optionId: f.params.optionId } : {}) }] }); return }
     if (f.type === 'response') { const p = pend.get(f.id); pend.delete(f.id); f.ok ? p.res(f.result) : p.rej(Object.assign(new Error(f.error.message), { code: f.error.code })) } }
-  const rpc = (method, params) => new Promise((res, rej) => { const i = 'd' + id++; pend.set(i, { res, rej }); ws.send(JSON.stringify({ type: 'request', id: i, method, params })) })
+  const rpc = (method, params) => new Promise((res, rej) => {
+    const i = 'd' + id++, timer=setTimeout(()=>{pend.delete(i);rej(new Error('test device RPC timeout: '+method))},10000)
+    pend.set(i, { res:v=>{clearTimeout(timer);res(v)}, rej:e=>{clearTimeout(timer);rej(e)} })
+    ws.send(JSON.stringify({ type: 'request', id: i, method, params }))
+  })
   await rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: devPair.deviceToken, client: { kind: 'node', version: '0' }, node: {
     device: { id: 'local-fake-dev', name: 'fake-dev', platform: 'linux', os: { name: 'linux' }, app: { name: 'it', version: '0' } }, presence: { state: 'online' }, tools: [], revision: 1,
     agents: [{ id: 'agent-1', kind: 'cli', engine: { runtime: 'claude' }, state: 'ready', capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false } }],
@@ -139,19 +144,20 @@ try {
   // docs: commit with base_revision, stale base, validation issues, approval, revert
   const http = D.createHttpBackend(web)
   const body = (t) => `---\ntype: note\ncreated: 2026-11-18\n---\n\n# ${t}\n`
-  // NOTE: the server's GET /docs/:path route uses Fastify's `:path` param, which matches a single segment.
-  // Multi-segment paths (my-notes/it) need `:path*` on the server; that is server-owned and not in scope here. Test with single-segment paths.
-  const P = 'it'   // single-segment document path
+  const P = 'projects/it/nested'
   const c1 = await http.commit({ path: P, body: body('one'), lang: 'en' }); assert.equal(c1.ok, true); assert.equal(c1.revisions[0].revision, 1)
   const c2 = await http.commit({ path: P, body: body('two'), baseRevision: 1, lang: 'en' }); assert.equal(c2.ok, true)
   const stale = await http.commit({ path: P, body: body('three'), baseRevision: 1, lang: 'en' }); assert.equal(stale.ok, false); assert.equal(stale.code, 'E_CONFLICT'); assert.ok(stale.issues.flatMap((i) => i.issues).some((i) => i.code === 'E_STALE_BASE')); ok('docs: commit rev1→rev2; stale base_revision → E_CONFLICT + E_STALE_BASE issue')
   const bad = await http.commit({ path: 'bad', body: 'no frontmatter here', lang: 'en' }); assert.equal(bad.ok, false); const iss = bad.issues.flatMap((i) => i.issues)[0]; assert.ok(iss.code && typeof iss.line === 'number' && iss.expected && iss.fix); ok('docs: invalid body → structured issue {code,line,expected,fix} (' + iss.code + ')')
   const got = await http.get(P); assert.equal(got.revision, 2); assert.equal(got.body, body('two')); assert.equal((await http.list()).some((d) => d.path === P), true); ok('docs: list/get return the committed revision')
   const rv = await http.revert(c2.changesetId); assert.equal(rv.ok, true); assert.equal((await http.get(P)).body, body('one')); ok('docs: revert by changeset id restores the previous body')
-  const NAV = '---\ntype: nav\ncreated: 2026-11-20\n---\n# Nav\n\n## core\n\n## mounted\n'
+  const NAV = Nav.defaultNavText('en')
   const nav = await http.commit({ path: 'system/nav', body: NAV, lang: 'en' })
-  if (!nav.ok && nav.code === 'E_APPROVAL_REQUIRED') { const { token } = await http.approve([{ path: 'system/nav', body: NAV }]); const again = await http.commit({ path: 'system/nav', body: NAV, lang: 'en', approvalToken: token }); console.log('  system/nav: approval required → token minted → recommit ok=' + again.ok + (again.ok ? '' : ' code=' + again.code)); ok('docs: system/nav goes through E_APPROVAL_REQUIRED → /docs/approvals → recommit') }
-  else console.log('  system/nav first commit:', JSON.stringify(nav).slice(0, 200))
+  assert.equal(nav.ok, false); assert.equal(nav.code, 'E_APPROVAL_REQUIRED')
+  const { token } = await http.approve([{ path: 'system/nav', body: NAV }]); assert.ok(token)
+  const again = await http.commit({ path: 'system/nav', body: NAV, lang: 'en', approvalToken: token })
+  assert.equal(again.ok, true); assert.equal((await http.get('system/nav')).body, NAV)
+  ok('docs: valid system/nav requires approval → /docs/approvals → persisted recommit')
   ws.close()
   console.log(`\n${n} integration checks passed`)
 } catch (e) { console.error('FAILED:', e); process.exitCode = 1 } finally { await stop() }

@@ -1,0 +1,16 @@
+export default {
+  "browser.address": 'Web address',
+  "browser.address.placeholder": 'Enter a URL…',
+  "browser.go": 'Open page',
+  "browser.back": 'Back',
+  "browser.forward": 'Forward',
+  "browser.reload": 'Reload page',
+  "browser.stop": 'Stop loading',
+  "browser.empty": 'Enter a URL to start browsing',
+  "browser.unavailable": 'The embedded browser requires the desktop app. Open this tab on desktop.',
+  "browser.error.url": 'Enter a valid HTTP or HTTPS URL. Application addresses, URLs containing credentials, and other protocols are not supported.',
+  "browser.error.certificate": 'The website certificate could not be verified. Check the certificate before retrying.',
+  "browser.error.limit": 'Too many browser tabs are open. Close some tabs first.',
+  "browser.error.load": 'The page could not load. Check the network or address and retry.',
+  "browser.retry": 'Retry',
+}

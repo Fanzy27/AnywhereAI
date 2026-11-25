@@ -138,10 +138,15 @@ export const EVENT_BODY_SCHEMAS = [
   looseObject({ kind: k('effort'), effort: z.string().max(60) }),
   looseObject({ kind: k('service_tier'), serviceTier: z.string().max(60) }),
   looseObject({ kind: k('goal_changed'), goal: z.record(z.string(), Json).nullable() }),
+  /** The ENGINE's own name for this conversation (DSH session-title, Codex thread/name/updated). Node-side only: the node
+   *  turns it into a `core.session.upsert` title and never appends it to the timeline. */
+  looseObject({ kind: k('session_title'), title: z.string().min(1).max(500), source: z.string().max(60).optional() }),
   // runtime → app requests
   looseObject({
     kind: k('app_request'), requestId: Id, /** native method/subtype, kept verbatim */ type: z.string().max(200),
     requestKind: AppRequestKindSchema,
+    /** DS-Bot questions can end their turn while awaiting an answer. */
+    persistent: z.boolean().optional(),
     action: ShortText.optional(), detail: ShortText.optional(), callId: Id.optional(),
     /** approval: the runtime's real options (`optionsSource: native`) or the minimal allow/deny pair we synthesise when the runtime names none. */
     options: z.array(ApprovalOptionSchema).max(20).optional(),

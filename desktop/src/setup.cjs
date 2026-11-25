@@ -1,0 +1,943 @@
+// Own first-run runtime. Reuses core/embedded PG, DeviceManager and Electron safeStorage.
+"use strict";
+const path = require("node:path"),
+  fs = require("node:fs"),
+  http = require("node:http"),
+  https = require("node:https");
+const { randomBytes } = require("node:crypto"),
+  { pathToFileURL } = require("node:url");
+const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
+const { spawn } = require("node:child_process");
+const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
+// Product-published release artifacts (the Agent installs from these; users never fill URLs).
+const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://<your-server>/downloads/install-server.sh";
+const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://<your-server>/downloads/aa-core.tgz";
+function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
+  const dir = app.getPath("userData"),
+    file = path.join(dir, "setup-secrets.bin");
+  let cachedSecrets,
+    cachedStamp,
+    data = {},
+    core,
+    pg,
+    gateway,
+    target,
+    origin,
+    starting,
+    statusTask,
+    dshAdapter,
+    dshSignature,
+    dshWebUrl;
+  const available = () => {
+    try {
+      return safeStorage.isEncryptionAvailable() &&
+        (process.platform !== "linux" ||
+          safeStorage.getSelectedStorageBackend?.() !== "basic_text");
+    } catch { return false; }
+  };
+  const read = () => {
+    if (!fs.existsSync(file)) return {};
+    const stat = fs.statSync(file);
+    const stamp = stat.mtimeMs + ':' + stat.size;
+    if (cachedSecrets && cachedStamp === stamp) return cachedSecrets;
+    if (!available()) throw new Error("E_SECURE_STORAGE_UNAVAILABLE");
+    try {
+      const decoded = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
+      cachedSecrets = decoded;
+      cachedStamp = stamp;
+      return decoded;
+    } catch (e) {
+      if (e.code === "ENOENT") return {};
+      throw new Error("E_SECURE_STORAGE_UNAVAILABLE");
+    }
+  };
+  const save = () => {
+    if (!available()) throw new Error("E_SECURE_STORAGE_UNAVAILABLE");
+    let encrypted;
+    try { encrypted = safeStorage.encryptString(JSON.stringify(data)); }
+    catch { throw new Error("E_SECURE_STORAGE_UNAVAILABLE"); }
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = file + ".tmp";
+    fs.writeFileSync(tmp, encrypted, {
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, file);
+    const stat = fs.statSync(file);
+    cachedStamp = stat.mtimeMs + ':' + stat.size;
+    cachedSecrets = data;
+  };
+  const load = () => {
+    data = read();
+    return data;
+  };
+  const secretStore = {
+    get: (k) => {
+      load();
+      return data.browser?.[k] ?? null;
+    },
+    set: (k, v) => {
+      if (k !== "aa.hub") throw new Error("E_VALIDATION");
+      load();
+      data.browser = { ...data.browser, [k]: v };
+      save();
+    },
+    remove: (k) => {
+      load();
+      delete data.browser?.[k];
+      save();
+    },
+  };
+  const credentials = {
+    load: () => {
+      load();
+      return data.device;
+    },
+    save: (c) => {
+      load();
+      data.device = c;
+      save();
+    },
+    clear: () => {
+      load();
+      delete data.device;
+      save();
+    },
+  };
+  const validateUrl = (s) => {
+    const u = new URL(s);
+    if (
+      !["http:", "https:"].includes(u.protocol) ||
+      u.username ||
+      u.password ||
+      u.search ||
+      u.hash
+    )
+      throw new Error("E_VALIDATION");
+    if (
+      u.protocol === "http:" &&
+      !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
+    )
+      throw new Error("E_HTTPS_REQUIRED");
+    return u.href.replace(/\/$/, "");
+  };
+  const request = async (base, route, body, token) => {
+    const r = await fetch(base + route, {
+      method: body ? "POST" : "GET",
+      headers: {
+        ...(token ? { authorization: "Bearer " + token } : {}),
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15000),
+      redirect: "error",
+    });
+    const j = await r.json();
+    if (!r.ok)
+      throw new Error(
+        /^E_[A-Z_]+$/.test(j?.error?.code)
+          ? j.error.code
+          : "E_CONNECTION_FAILED",
+      );
+    return j;
+  };
+  const pairing = (code, kind) => ({
+    protocolVersions: ["1.0"],
+    pairingCode: code,
+    device: {
+      id: "desktop-" + randomBytes(10).toString("hex"),
+      name: "AnywhereAI Desktop",
+      platform:
+        process.platform === "darwin"
+          ? "macos"
+          : process.platform === "win32"
+            ? "windows"
+            : "linux",
+      os: { name: process.platform },
+      app: { name: "AnywhereAI", version: app.getVersion() },
+    },
+    client: { kind, version: app.getVersion() },
+  });
+  const wsUrl = (base) => base.replace(/^http/, "ws") + "/api/v1/link";
+  async function startGateway() {
+    if (gateway) return origin;
+    gateway = http.createServer((req, res) => {
+      if (req.headers.host !== new URL(origin).host) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const u = new URL(req.url, origin);
+      if (u.pathname.startsWith("/api/") || u.pathname === "/healthz") {
+        if (!target) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        if (req.headers.origin && req.headers.origin !== origin) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        const dst = new URL(target + u.pathname + u.search),
+          mod = dst.protocol === "https:" ? https : http;
+        const headers = { ...req.headers, host: dst.host };
+        delete headers.origin;
+        delete headers.cookie;
+        delete headers.referer;
+        const proxy = mod.request(dst, { method: req.method, headers }, (r) => {
+          res.writeHead(r.statusCode, r.headers);
+          r.pipe(res);
+        });
+        proxy.on("error", () => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
+        req.on("aborted", () => proxy.destroy());
+        res.on("close", () => proxy.destroy());
+        req.pipe(proxy);
+        return;
+      }
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      let dest;
+      try {
+        dest = path.resolve(
+          path.dirname(webIndex),
+          "." +
+            decodeURIComponent(u.pathname === "/" ? "/index.html" : u.pathname),
+        );
+      } catch {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
+      if (!dest.startsWith(path.dirname(webIndex) + path.sep)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      fs.readFile(dest, (err, b) => {
+        if (err) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const type =
+          {
+            ".html": "text/html",
+            ".js": "text/javascript",
+            ".css": "text/css",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+          }[path.extname(dest)] ?? "application/octet-stream";
+        res.writeHead(200, {
+          "content-type": type,
+          "cache-control": "no-store",
+          "Content-Security-Policy":
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:",
+        });
+        res.end(b);
+      });
+    });
+    await new Promise((r, j) => {
+      gateway.once("error", j);
+      gateway.listen(0, "127.0.0.1", r);
+    });
+    origin = "http://127.0.0.1:" + gateway.address().port;
+    return origin;
+  }
+  const hub = () => ({ url: origin, token: data.clientToken });
+  const runtimeEntry = () => path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'node_modules', '@anywhereai', 'agents', 'runtime', 'adapter.mjs');
+  const dshAvailable = () => fs.existsSync(path.join(path.dirname(runtimeEntry()), 'host.mjs'));
+  async function stopManager() {
+    const owned = dshAdapter; dshAdapter = undefined; dshSignature = undefined;
+    await (await getManager()).stop();
+    await owned?.dispose();
+  }
+  async function waitOnline(manager) {
+    for (let i=0;i<150;i++) {
+      const status=manager.status();
+      if (status.state==='online') return;
+      if (dshAdapter?.channel?.dead) throw new Error('E_DSH_RUNTIME_START');
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    throw new Error('E_DEVICE_OFFLINE');
+  }
+  async function makeDshAdapter() {
+    if (!data.model) throw new Error('E_MODEL_REQUIRED');
+    if (!fs.existsSync(runtimeEntry())) throw new Error('E_DSH_RUNTIME_MISSING');
+    const manager = await getManager(), locations = manager.storage.resolve(), m = data.model;
+    const signature = JSON.stringify([m.protocol,m.url,m.model,data.mode,locations.home.path,locations.vault.path,target]);
+    if (dshAdapter && !dshAdapter.channel?.dead && dshSignature === signature) return dshAdapter;
+    await dshAdapter?.dispose();
+    const [mod, ipc, node] = await Promise.all([
+      import(pathToFileURL(runtimeEntry()).href),
+      import(pathToFileURL(path.join(path.dirname(runtimeEntry()), 'channel.mjs')).href),
+      loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged)),
+    ]);
+    const root = path.join(locations.home.path, 'dsh-runtime'), isolatedHome = path.join(root, 'home');
+    for (const d of [root, isolatedHome, path.join(root, 'dsh'), locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: path.join(root, 'dsh'), AA_HOME: root, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: m.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-responses', AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    delete env.AA_PAIR_CODE;
+    if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
+    const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
+    child.stdout.on('data',()=>{}); child.stderr.on('data',()=>{});
+    const channel = new ipc.HostChannel(child, { onExit: () => { if (dshAdapter?.channel === channel) void stopManager().catch(()=>{}); }, onMessage: (m) => { if (m && m.type === 'dsh-web' && typeof m.url === 'string') dshWebUrl = m.url } });
+    dshAdapter = mod.createDshAdapter({channel,DraftEmitter:node.DraftEmitter,model:m.model,role:data.mode==='local'?'chief':'agent',forkSupported:data.mode!=='local',observeVault:p=>manager.observeVault(p)});
+    dshAdapter.channel = channel;
+    dshSignature = signature;
+    return dshAdapter;
+  }
+  async function local() {
+    if (starting) return starting;
+    starting = (async () => {
+      load();
+      if (data.mode === "remote") {
+        delete data.clientToken;
+        delete data.device;
+        delete data.agentToken;
+        save();
+      }
+      if (core) {
+        target = data.target;
+        if (data.model && !dshAdapter) { currentAdapters = await adapters(); const manager = await getManager(); await manager.start(); await waitOnline(manager); }
+        return { hub: hub(), deviceId: data.device?.deviceId };
+      }
+      const root = app.isPackaged
+        ? path.join(
+            process.resourcesPath,
+            "runtime",
+            "node_modules",
+            "@anywhereai",
+            "core",
+            "dist",
+          )
+        : path.join(__dirname, "..", "..", "server", "core", "dist");
+      const [B, E, D, C, L] = await Promise.all(
+        ["boot", "db/embedded", "db/pool", "config", "util/logger"].map(
+          (p) => import(pathToFileURL(path.join(root, p + ".js")).href),
+        ),
+      );
+      data.adminToken ??= "aa-admin-" + randomBytes(24).toString("base64url");
+      save();
+      const manager = await getManager(),
+        base = path.join(manager.storage.resolve().home.path, "core");
+      pg = await E.startEmbedded({ dir: path.join(base, "pg"), keep: true });
+      const log = L.createRootLogger({ level: "silent" });
+      try {
+        core = await B.bootCore(
+          C.loadConfig({
+            AA_DATA_DIR: base,
+            AA_ADMIN_TOKEN: data.adminToken,
+            AA_VAULT: manager.storage.resolve().vault.path,
+            AA_PORT: "0",
+          }),
+          log,
+          new D.Db(pg.url, log),
+          { tokenizer: false },
+        );
+      } catch (e) {
+        await pg.stop();
+        pg = undefined;
+        throw e;
+      }
+      target = "http://127.0.0.1:" + core.app.server.address().port;
+      data.target = target;
+      data.mode = "local";
+      if (!data.clientToken) {
+        const c = await request(
+          target,
+          "/api/v1/pairing",
+          { role: "client", scope: "write" },
+          data.adminToken,
+        );
+        data.clientToken = (
+          await request(target, "/api/v1/pair", pairing(c.pairingCode, "web"))
+        ).deviceToken;
+      }
+      if (!data.agentToken) {
+        const c = await request(target, '/api/v1/pairing', { role: 'client', scope: 'write', agent: true }, data.adminToken);
+        data.agentToken = (await request(target, '/api/v1/pair', pairing(c.pairingCode, 'node'))).deviceToken;
+      }
+      save();
+      await stopManager();
+      if (data.model) currentAdapters = await adapters();
+      managerEnv.AA_HUB_URL = wsUrl(target);
+      if (!data.device) {
+        const c = await request(
+          target,
+          "/api/v1/pairing",
+          { role: "device", scope: "write" },
+          data.adminToken,
+        );
+        await manager.pair({ code: c.pairingCode, hubUrl: wsUrl(target) });
+      }
+      await manager.start();
+      await waitOnline(manager);
+      return { hub: hub(), deviceId: data.device?.deviceId };
+    })().finally(() => {
+      starting = undefined;
+    });
+    return starting;
+  }
+  const managerEnv = { ...process.env };
+  async function remote(input) {
+    load();
+    const url = validateUrl(input?.url);
+    if (typeof input.clientToken !== "string" || input.clientToken.length < 16)
+      throw new Error("E_VALIDATION");
+    await request(url, "/api/v1/devices", null, input.clientToken);
+    await request(
+      url,
+      "/api/v1/docs/approvals",
+      { session: "ui", items: [{ path: "system/home", body: null }] },
+      input.clientToken,
+    );
+    const manager = await getManager();
+    await stopManager();
+    if (core) {
+      await core.stop();
+      await pg.stop();
+      core = pg = undefined;
+    }
+    if (data.target !== url) {
+      credentials.clear();
+    }
+    data.mode = "remote";
+    data.target = url;
+    data.clientToken = input.clientToken;
+    save();
+    target = url;
+    managerEnv.AA_HUB_URL = wsUrl(url);
+    if (data.model) currentAdapters = await adapters();
+    if (input.pairingCode) {
+      await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
+      await manager.start();
+      await waitOnline(manager);
+    } else if (data.device) { await manager.start(); await waitOnline(manager); }
+    return { hub: hub(), deviceId: data.device?.deviceId };
+  }
+  /**
+   * 个人版连接码：一个短码换本机 device token + UI client token，不需要 client token/配对码两个字段。
+   * 服务器 URL + code 来自安装卡/电脑设置页的“添加设备/手机”。
+   */
+  async function joinRemote(input) {
+    load();
+    const url = validateUrl(input?.url);
+    const code = String(input?.code ?? "").trim();
+    if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) throw new Error("E_VALIDATION");
+    const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+    const response = await fetch(url + "/api/v1/join", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code,
+        deviceName: (input.deviceName ? String(input.deviceName) : require("node:os").hostname()).slice(0, 120),
+        platform,
+        appVersion: app.getVersion(),
+      }),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !body || body.role !== "device" || typeof body.deviceToken !== "string" || typeof body.clientToken !== "string") {
+      throw new Error(body && body.error && body.error.code ? body.error.code : "E_PAIRING_INVALID");
+    }
+    const manager = await getManager();
+    await stopManager();
+    if (core) { await core.stop(); await pg.stop(); core = pg = undefined; }
+    if (data.target !== url) credentials.clear();
+    data.mode = "remote";
+    data.target = url;
+    data.clientToken = body.clientToken;
+    data.device = { deviceId: body.deviceId };
+    save();
+    target = url;
+    managerEnv.AA_HUB_URL = wsUrl(url);
+    if (data.model) currentAdapters = await adapters();
+    await manager.adoptDevice({ hubUrl: wsUrl(url), deviceId: body.deviceId, deviceToken: body.deviceToken });
+    await manager.start();
+    await waitOnline(manager);
+    return { hub: hub(), deviceId: body.deviceId };
+  }
+  /**
+   * Agent 配置助手（个人版）：通过 SSH 在一台 Linux 服务器上执行安装脚本（脚本由用户/产品提供 URL 或本机路径），
+   * 返回安装卡 {url, deviceCode, clientCode}。只接受密钥登录；不落盘密码、不记录命令输出中的密钥。
+   */
+  async function provisionServer(input) {
+    const host = String(input?.host ?? "").trim();
+    const user = String(input?.user ?? "root").trim();
+    const port = Number(input?.port ?? 22);
+    const keyPath = String(input?.keyPath ?? "").trim();
+    const installerUrl = String(input?.installerUrl ?? DEFAULT_SERVER_INSTALLER_URL).trim();
+    const bundleUrl = String(input?.bundleUrl ?? DEFAULT_SERVER_BUNDLE_URL).trim();
+    const domain = String(input?.domain ?? "").trim();
+    if (!/^[A-Za-z0-9.-]{1,253}$/.test(host)) throw new Error("E_VALIDATION");
+    if (!/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user)) throw new Error("E_VALIDATION");
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("E_VALIDATION");
+    const resolvedKey = keyPath.replace(/^~(?=\/)/, require("node:os").homedir());
+    if (!resolvedKey || !fs.existsSync(resolvedKey)) throw new Error("E_SSH_KEY_MISSING");
+    const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
+    if (!urlish(installerUrl)) throw new Error("E_VALIDATION");
+    if (!urlish(bundleUrl)) throw new Error("E_VALIDATION");
+    if (domain && !/^[A-Za-z0-9.-]{1,253}$/.test(domain)) throw new Error("E_VALIDATION");
+    const common = ["-i", resolvedKey, "-p", String(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15"];
+    const exec = (args, timeoutMs = 30 * 60_000) => new Promise((resolve, reject) => {
+      const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = "";
+      const timer = setTimeout(() => { child.kill("SIGTERM"); reject(new Error("E_SSH_TIMEOUT")); }, timeoutMs);
+      child.stdout.on("data", (d) => { out += String(d) });
+      child.stderr.on("data", (d) => { err += String(d) });
+      child.on("error", (e) => { clearTimeout(timer); reject(e); });
+      child.on("close", (code) => { clearTimeout(timer); code === 0 ? resolve({ out, err }) : reject(Object.assign(new Error("E_SSH_FAILED"), { output: err.slice(-2000), code })) });
+    });
+    const target = `${user}@${host}`;
+    await exec([...common, target, "sudo -n true"], 60_000).catch((e) => { throw Object.assign(new Error("E_SSH_SUDO"), { output: e.output }) });
+    const cmd = [
+      "set -euo pipefail",
+      `curl -fsSL '${installerUrl}' -o /tmp/aa-install.sh`,
+      `sudo -n bash /tmp/aa-install.sh --bundle '${bundleUrl}'` + (domain ? ` --domain '${domain}'` : "") + " --print-json",
+    ].join(" && ");
+    const result = await exec([...common, target, cmd]);
+    const lines = result.out.trim().split(/\r?\n/).reverse();
+    for (const line of lines) {
+      try {
+        const card = JSON.parse(line.trim());
+        if (card && card.ok === true && typeof card.url === "string" && typeof card.deviceCode === "string" && typeof card.clientCode === "string") return card;
+      } catch { /* keep looking for the final JSON card */ }
+    }
+    throw Object.assign(new Error("E_INSTALL_NO_CARD"), { output: result.out.slice(-2000) });
+  }
+  async function status() {
+    if (statusTask) return statusTask;
+    statusTask = (async () => {
+      load();
+      await startGateway();
+      if (data.mode === "local") await local();
+      else if (data.mode === "remote") {
+        target = data.target;
+        managerEnv.AA_HUB_URL = wsUrl(target);
+        if (data.device) {
+          const manager = await getManager();
+          await manager.start();
+          // Let the device register before the page's first /agents fetch, otherwise the UI paints "本机离线" for
+          // up to one poll interval even though the node is still connecting. Bounded so a real outage still loads.
+          await Promise.race([waitOnline(manager), new Promise((resolve) => setTimeout(resolve, 4000))]).catch(() => undefined);
+        }
+      }
+      if (data.clientToken) {
+        data.browser = { ...data.browser, "aa.hub": JSON.stringify(hub()) };
+        save();
+      }
+      return {
+        mode: data.mode,
+        ...(data.target ? { serverUrl: data.target } : {}),
+        ...(data.device?.deviceId ? { deviceId: data.device.deviceId } : {}),
+        agents: await scanAgents(),
+        ...(data.clientToken ? { hub: hub() } : {}),
+        model: data.model
+          ? {
+              protocol: data.model.protocol,
+              url: data.model.url,
+              model: data.model.model,
+              configured: true,
+            }
+          : undefined,
+      };
+    })().finally(() => {
+      statusTask = undefined;
+    });
+    return statusTask;
+  }
+  async function scanAgents() {
+    const mod = await loadNodePackage(
+      nodeDist(process.resourcesPath, app.isPackaged),
+    );
+    const cli = await Promise.all(
+      ["claude", "codex"].map(async (id) => {
+        const bin = installedAgent(mod, id);
+        if (!bin)
+          return {
+            id,
+            name: id === "claude" ? "Claude Code" : "Codex",
+            installed: false,
+          };
+        const p = await mod.probeVersion(bin);
+        const launcher = installedAgent(mod, id);
+        const native = data.nativeAgents?.[id] ?? nativeAgentConfig(app.getPath('home'), id, id === 'codex' ? { codexHome: codexRealHome(launcher) } : {});
+        const compatible = data.model && ((id === 'claude' && data.model.protocol === 'anthropic') || (id === 'codex' && data.model.protocol === 'openai'));
+        // The user's real CLI may already be signed in with its own OAuth login (e.g. Claude Code desktop / `claude auth login`).
+        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin) : false;
+        return {
+          id,
+          name: id === "claude" ? "Claude Code" : "Codex",
+          installed: p.ok,
+          path: bin,
+          selected: (data.agentIds ?? []).includes(id),
+          // A user launcher (wrapper) manages its own auth: the platform must not demand a login it cannot see.
+          readiness: !p.ok ? 'unavailable' : native.ready || compatible || userSignedIn || (id === 'codex' && isUserLauncher(launcher)) ? 'ready' : 'needs_login',
+          configured: !!(native.ready || compatible || userSignedIn || (id === 'codex' && isUserLauncher(launcher))),
+          ...(userSignedIn ? { signedIn: 'yes' } : {}),
+          ...(p.version ? { version: p.version.slice(0, 200) } : {}),
+          ...(!p.ok ? { error: "E_AGENT_UNAVAILABLE" } : {}),
+        };
+      }),
+    );
+    return [{ id: "dsh", name: "DSH", installed: dshAvailable(), version: "0.2.2-rc.1", selected:(data.agentIds??[]).includes('dsh'), readiness:data.model?'ready':'needs_login', configured:!!data.model }, ...cli];
+  }
+  /** The user's own `codex` entrypoint (a wrapper script is legitimate: it is what their terminal runs). */
+  function codexUserLauncher(mod) {
+    const home = app.getPath("home");
+    const dirs = [
+      path.join(home, ".local", "bin"),
+      ...(process.env.PATH ?? "").split(":").filter(Boolean),
+      ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+    ];
+    for (const dir of dirs) {
+      const candidate = path.join(dir, process.platform === "win32" ? "codex.cmd" : "codex");
+      if (mod.findExecutable(candidate)) return candidate;
+    }
+    return undefined;
+  }
+  /** The user's own Claude Code CLI (native installer puts a symlink in ~/.local/bin; a GUI-launched app PATH may not carry it). */
+  function claudeLauncher(mod) {
+    const home = app.getPath("home");
+    const dirs = [
+      path.join(home, ".local", "bin"),
+      path.join(home, ".claude", "local"),
+      ...(process.env.PATH ?? "").split(":").filter(Boolean),
+      ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+    ];
+    for (const dir of dirs) {
+      const candidate = path.join(dir, process.platform === "win32" ? "claude.cmd" : "claude");
+      if (mod.findExecutable(candidate)) return candidate;
+    }
+    return undefined;
+  }
+  /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on every status poll. */
+  let claudeAuthCache = { bin: "", at: 0, ok: false };
+  function claudeLoggedIn(bin) {
+    if (!bin) return Promise.resolve(false);
+    if (bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
+    return new Promise((resolve) => {
+      try {
+        require("node:child_process").execFile(bin, ["auth", "status"], { encoding: "utf8", timeout: 8_000, windowsHide: true }, (_error, stdout) => {
+          let ok = false;
+          try { ok = JSON.parse(stdout)?.loggedIn === true } catch { ok = false }
+          claudeAuthCache = { bin, at: Date.now(), ok };
+          resolve(ok);
+        });
+      } catch { resolve(false) }
+    });
+  }
+  /** The codex home the user's CLI really uses: $CODEX_HOME, the launcher's own assignment, a managed gateway home, else ~/.codex. */
+  function codexRealHome(launcher) {
+    const home = app.getPath("home");
+    const fromEnv = process.env.CODEX_HOME;
+    if (typeof fromEnv === "string" && fromEnv) return fromEnv;
+    try {
+      if (launcher) {
+        const src = fs.readFileSync(launcher, "utf8").slice(0, 16384);
+        const m = /^\s*(?:export\s+)?CODEX_HOME=["']?([^"'\s;]+)/m.exec(src);
+        if (m) return m[1].replace(/^\$HOME/, home).replace(/^~/, home);
+      }
+    } catch { /* binary or unreadable: fall through */ }
+    if (fs.existsSync(path.join(home, ".codex-gw", "config.toml"))) return path.join(home, ".codex-gw");
+    return path.join(home, ".codex");
+  }
+  /** True for a user-owned entrypoint (wrapper script / PATH binary), false for a binary inside a vendor .app bundle. */
+  const isUserLauncher = (p) => typeof p === "string" && !/\.app\/Contents\//.test(p);
+  function installedAgent(mod, id) {
+    // The REAL codex. The user asked for the platform to run exactly what their CLI runs: gateway, model, catalogue and auth
+    // therefore come from their own entrypoint (a wrapper that picks CODEX_HOME/tunnel) rather than from the vendor app binary
+    // plus a copied config. Vendor binaries remain the fallback when no user launcher exists.
+    if (id === "codex") {
+      const real = codexUserLauncher(mod);
+      if (real) return real;
+      if (process.platform === "darwin") {
+        for (const candidate of [
+          "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+          "/Applications/Codex.app/Contents/Resources/codex",
+        ]) { if (mod.findExecutable(candidate)) return candidate; }
+      }
+      return mod.findExecutable("codex", process.env.PATH ?? "", process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []);
+    }
+    if (id === "claude") {
+      const real = claudeLauncher(mod);
+      if (real) return real;
+    }
+    return mod.findExecutable(id, process.env.PATH ?? "",
+      process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []);
+  }
+  async function configureModel(i) {
+    if (
+      !i ||
+      !["anthropic", "openai"].includes(i.protocol) ||
+      typeof i.key !== "string" ||
+      i.key.length < 8 ||
+      i.key.length > 512 ||
+      typeof i.model !== "string" ||
+      !i.model.trim() ||
+      i.model.length > 200
+    )
+      throw new Error("E_VALIDATION");
+    const url = validateUrl(i.url);
+    const started = Date.now();
+    const anthropic = i.protocol === "anthropic",
+      route = anthropic ? "/v1/messages" : "/responses";
+    const body = anthropic
+      ? {
+          model: i.model,
+          max_tokens: 8,
+          messages: [{ role: "user", content: "Reply OK" }],
+        }
+      : { model: i.model, input: "Reply OK", max_output_tokens: 16 };
+    let r;
+    try {
+      r = await fetch(url + route, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(anthropic
+            ? { "x-api-key": i.key, "anthropic-version": "2023-06-01" }
+            : { authorization: "Bearer " + i.key }),
+        },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      throw new Error("E_MODEL_UNREACHABLE");
+    }
+    if (!r.ok) {
+      await r.body?.cancel();
+      throw new Error(
+        r.status === 401 || r.status === 403
+          ? "E_MODEL_AUTH"
+          : "E_MODEL_REJECTED",
+      );
+    }
+    const j = await r.json();
+    if (anthropic ? !Array.isArray(j.content) : j.object !== "response")
+      throw new Error("E_MODEL_RESPONSE");
+    load();
+    data.model = { ...i, url };
+    dshSignature = undefined;
+    save();
+    data.agentIds = [...new Set(['dsh', ...(data.agentIds ?? [])])]; save();
+    if (!data.mode) { await startGateway(); await local(); }
+    else {
+      const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); }
+    }
+    return { latencyMs: Date.now() - started };
+  }
+  async function adapters() {
+    load();
+    for (const id of ["codex", "claude", "dsh"])
+      fs.mkdirSync(path.join(dir, "agents", id), { recursive: true, mode: 0o700 });
+    const mod = await loadNodePackage(
+      nodeDist(process.resourcesPath, app.isPackaged),
+    );
+    const result = [];
+    for (const id of data.agentIds ?? []) {
+      if (id === 'dsh') {
+        if (!data.model) continue;
+        result.push({ id: 'dsh', name: data.mode === 'local' ? 'Anywhere' : 'DSH', kind: data.mode === 'local' ? 'super' : 'cli', model: data.model.model, eagerResume: true, adapter: await makeDshAdapter() });
+        continue;
+      }
+      const m = data.model;
+      // Codex runs the user's own entrypoint verbatim (no copied CODEX_HOME, no -c overrides): the real CLI decides gateway,
+      // model, model catalogue, auth and even its tunnel. This is the only way "same as my real codex" can stay true when the
+      // user edits that config later — a snapshot copy would silently drift.
+      const launcher = id === 'codex' ? installedAgent(mod, id) : undefined;
+      if (id === 'codex' && launcher !== undefined && isUserLauncher(launcher)) {
+        const realHome = codexRealHome(launcher);
+        const realConfig = nativeAgentConfig(app.getPath('home'), 'codex', { codexHome: realHome });
+        fs.mkdirSync(path.join(dir, 'agents', 'home'), { recursive: true, mode: 0o700 });
+        const adapter = mod.createCodexAdapter({ command: launcher });
+        const detect = adapter.detect.bind(adapter);
+        adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' }; };
+        result.push({ id: 'codex', name: 'Codex', adapter, realCli: launcher, realHome });
+        continue;
+      }
+      // Claude: the user's own signed-in CLI (OAuth in ~/.claude, keychain) is what they asked the platform to use.
+      // Run it verbatim with its real HOME/CLAUDE_CONFIG_DIR instead of a sandbox copy that would lose the login.
+      if (id === 'claude') {
+        const launcher = installedAgent(mod, id);
+        if (launcher !== undefined && await claudeLoggedIn(launcher)) {
+          const adapter = mod.createClaudeAdapter({ command: launcher });
+          const detect = adapter.detect.bind(adapter);
+          adapter.detect = async () => ({ ...(await detect()), signedIn: 'yes' });
+          result.push({ id: 'claude', name: 'Claude Code', adapter, realCli: launcher });
+          continue;
+        }
+      }
+      const native = data.nativeAgents?.[id];
+      if (native?.ready) materializeNativeConfig(path.join(dir, 'agents', id), native);
+      const configured =
+        !native?.ready &&
+        m &&
+        ((id === "claude" && m.protocol === "anthropic") ||
+          (id === "codex" && m.protocol === "openai"));
+      const spec = {
+        command: installedAgent(mod, id) ?? id,
+        env: {
+          HOME: path.join(dir, 'agents', 'home'),
+          CODEX_HOME: path.join(dir, "agents", "codex"),
+          CLAUDE_CONFIG_DIR: path.join(dir, "agents", "claude"),
+          DSH_HOME: path.join(dir, "agents", "dsh"),
+        },
+      };
+      fs.mkdirSync(spec.env.HOME, { recursive: true, mode: 0o700 });
+      if (configured) {
+        if (id === "claude") {
+          spec.args = ["--model", m.model];
+          spec.env = { ...spec.env, ANTHROPIC_BASE_URL: m.url, ANTHROPIC_API_KEY: m.key };
+        } else {
+          spec.env = { ...spec.env, OPENAI_API_KEY: m.key };
+          spec.args = [
+            "-c",
+            "model=" + JSON.stringify(m.model),
+            "-c",
+            'model_provider="anywhereai"',
+            "-c",
+            'model_providers.anywhereai.name="AnywhereAI"',
+            "-c",
+            "model_providers.anywhereai.base_url=" + JSON.stringify(m.url),
+            "-c",
+            'model_providers.anywhereai.env_key="OPENAI_API_KEY"',
+            "-c",
+            'model_providers.anywhereai.wire_api="responses"',
+          ];
+        }
+      }
+      const adapter = id === 'claude' ? mod.createClaudeAdapter(spec) : mod.createCodexAdapter(spec);
+      const detect = adapter.detect.bind(adapter);
+      adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: native?.ready || configured ? 'yes' : 'no' }; };
+      result.push({
+        id,
+        name: id === "claude" ? "Claude Code" : "Codex",
+        adapter,
+      });
+    }
+    return result;
+  }
+  let currentAdapters = [];
+  async function enableAgents(i) {
+    if (
+      !i ||
+      !Array.isArray(i.ids) ||
+      i.ids.some((id) => !["claude", "codex", "dsh"].includes(id))
+    )
+      throw new Error("E_VALIDATION");
+    load();
+    const scans = await scanAgents();
+    if (i.ids.some((id) => !scans.find((s) => s.id === id && s.installed)))
+      throw new Error("E_AGENT_UNAVAILABLE");
+    data.agentIds = [...new Set(data.model ? ['dsh', ...i.ids] : i.ids)];
+    data.nativeAgents ??= {};
+    for (const id of i.ids.filter(id => id !== 'dsh')) {
+      const native = nativeAgentConfig(app.getPath('home'), id);
+      if (native.ready) data.nativeAgents[id] = native;
+    }
+    save();
+    const manager = await getManager();
+    await stopManager();
+    currentAdapters = await adapters();
+    if (data.device) { await manager.start(); await waitOnline(manager); }
+    else if (data.mode === "remote") throw new Error("E_PAIRING_REQUIRED");
+    return manager.status();
+  }
+  /**
+   * 取消接入一个本机 Agent（Claude Code / Codex）：把它从本机 Agent 列表移除，停掉设备节点后带着新的声明重启。
+   * 设备重连时 hello 不再声明该 Agent，平台侧随之消失；已存在的会话保留（历史仍在本地/中枢）。
+   * DSH 是 App 自带的配置助手宿主，不允许移除（E_VALIDATION）。
+   */
+  async function disconnectAgent(input) {
+    const id = input?.id;
+    if (!["claude", "codex"].includes(id)) throw new Error("E_VALIDATION");
+    load();
+    if (!(data.agentIds ?? []).includes(id)) throw new Error("E_NOT_CONNECTED");
+    data.agentIds = (data.agentIds ?? []).filter((entry) => entry !== id);
+    if (data.nativeAgents) delete data.nativeAgents[id];
+    save();
+    await stopManager();
+    currentAdapters = await adapters();
+    if (data.device) {
+      const manager = await getManager();
+      await manager.start();
+      await waitOnline(manager);
+      return { status: manager.status(), agents: await scanAgents() };
+    }
+    return { status: undefined, agents: await scanAgents() };
+  }
+  async function openAssistant() {
+    load();
+    if (!data.model) throw new Error('E_MODEL_REQUIRED');
+    if (!data.mode) await local();
+    if (!data.device) throw new Error('E_PAIRING_REQUIRED');
+    if (!(data.agentIds ?? []).includes('dsh')) await enableAgents({ ids: ['dsh', ...(data.agentIds ?? [])] });
+    await waitOnline(await getManager());
+    const list = await request(target, '/api/v1/sessions', null, data.clientToken);
+    let session = list.sessions?.find(s => s.deviceId === data.device.deviceId && s.agentId === 'dsh' && s.state !== 'archived');
+    if (!session) {
+      const locations = (await getManager()).storage.resolve();
+      const r = await request(target, '/api/v1/sessions', { deviceId: data.device.deviceId, agentId: 'dsh', cwd: locations.workspace.path, mode: 'new', title: 'DSH configuration assistant', writes: true }, data.clientToken);
+      session = r.session;
+    }
+    return { hub: hub(), sessionId: session.id };
+  }
+  async function restoreAdapters() {
+    try {
+      currentAdapters = await adapters();
+    } catch {}
+  }
+  return {
+    status,
+    startLocal: local,
+    connectRemote: remote,
+    scanAgents,
+    configureModel,
+    enableAgents,
+    openAssistant,
+    dshWeb: () => ({ url: dshWebUrl }),
+    joinRemote,
+    provisionServer,
+    disconnectAgent,
+    startGateway,
+    secretStore,
+    credentials,
+    managerEnv,
+    vaultSync: { clientToken: () => { load(); return data.clientToken; } },
+    configuredAgents: () => currentAdapters,
+    restoreAdapters,
+    beforeStorageMove: async (key) => {
+      if (key === "home" && core) {
+        await stopManager();
+        await core.stop();
+        await pg.stop();
+        core = pg = undefined;
+      }
+    },
+    afterStorageMove: async (key) => {
+      if (key === "home" && data.mode === "local") await local();
+    },
+    shutdown: async () => {
+      const failures = [];
+      // A locked credential store can make manager.stop's final status read fail.
+      // Still close every owned runtime before exiting.
+      for (const stop of [async () => stopManager(),
+        async () => dshAdapter?.dispose(), async () => core?.stop(), async () => pg?.stop()]) {
+        try { await stop(); } catch (e) { failures.push(e); }
+      }
+      if (gateway) {
+        gateway.closeAllConnections();
+        await new Promise((r) => gateway.close(r));
+        gateway = undefined;
+      }
+      if (failures.length) throw failures[0];
+    },
+  };
+}
+module.exports = { createSetupRuntime };

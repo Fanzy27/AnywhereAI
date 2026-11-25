@@ -1,0 +1,121 @@
+/**
+ * Pure workspace helpers (no React, no network — unit-tested by scripts/live-api.mjs).
+ *
+ * A "workspace" is a directory that exists on ONE device: the UI only ever names paths that device
+ * reported (`recentProjects`, browse results), and every request carries that device's id. These
+ * helpers turn such paths into menu rows (folder name + grey parent suffix + one current check) and
+ * decide when an agent's existing session is blank, so a new-chat click reuses it (DSH parity)
+ * instead of opening a second empty session.
+ */
+
+/** One row of the workspace menu. */
+export interface WorkspaceRow {
+  /** The directory (row identity). */
+  readonly path: string
+  /** Last path segment — the row's title. */
+  readonly name: string
+  /** Directory part shown grey after the name; '' at a filesystem root. */
+  readonly suffix: string
+  /** The device's default workspace (always listed first). */
+  readonly isDefault: boolean
+  /** The session's effective working directory (trailing check). */
+  readonly current: boolean
+}
+
+/** Path segments with empty segments dropped: `/a/b/` → ['a', 'b']. */
+export function pathSegments(path: string): string[] {
+  return path.split(/[\\/]+/).filter((segment) => segment.length > 0)
+}
+
+/** Last non-empty segment of a path (the whole path when it has none). */
+export function basenameOf(path: string): string {
+  return pathSegments(path).at(-1) ?? path
+}
+
+/** Directory part of a path without a trailing separator; '' when the parent is a filesystem root. */
+export function parentPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '')
+  const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return cut <= 0 ? '' : trimmed.slice(0, cut)
+}
+
+/**
+ * The menu rows: the device default first, then the recently used directories (deduped, order kept —
+ * the device reports recents most-recent first). `currentCwd` is the session's working directory;
+ * absent means "no explicit directory", i.e. the device default is effective. Exactly one row is
+ * `current`.
+ */
+export function workspaceRows(
+  defaultCwd: string | undefined,
+  recentProjects: readonly string[],
+  currentCwd: string | undefined,
+): WorkspaceRow[] {
+  const paths: string[] = []
+  const add = (path: string | undefined): void => { if (path && !paths.includes(path)) paths.push(path) }
+  add(defaultCwd)
+  for (const path of recentProjects) add(path)
+  const current = currentCwd ?? defaultCwd
+  return paths.map((path) => ({
+    path,
+    name: basenameOf(path),
+    suffix: parentPath(path),
+    isDefault: path === defaultCwd,
+    current: path === current,
+  }))
+}
+
+/** The subset of a session the blank rule reads (the UI `Session` / a hub SessionMeta projection). */
+export interface BlankSessionInput {
+  readonly state: string
+  readonly titleSource?: string
+  readonly queued?: number
+  readonly pendingCount?: number
+}
+
+/**
+ * A session is blank when nothing ever happened in it: the placeholder title is untouched (the hub
+ * names a session from its first message, so `titleSource` stays `default` exactly while there are
+ * no events — the chat page only holds history for warm sessions), nothing is queued for a running
+ * turn, and nothing waits on the user. Such a session is what `+` should enter instead of creating
+ * another one.
+ */
+export function isBlankSession(session: BlankSessionInput): boolean {
+  if (session.state === 'archived' || session.state === 'running' || session.state === 'waiting_user') return false
+  if ((session.queued ?? 0) > 0 || (session.pendingCount ?? 0) > 0) return false
+  return session.titleSource === 'default'
+}
+
+/** The first blank session of `agentId` (session lists are ordered by last activity). */
+export function findBlankSession<T extends BlankSessionInput & { readonly agentId: string }>(
+  sessions: readonly T[],
+  agentId: string,
+): T | undefined {
+  return sessions.find((session) => session.agentId === agentId && isBlankSession(session))
+}
+
+/**
+ * Where `+` should go for an agent.
+ *
+ * Reuse is only worth a click when it lands you somewhere ELSE: an untouched blank session of the same agent is entered
+ * instead of opening yet another empty conversation (DSH behaviour). But when the blank one is the session you are
+ * already looking at, "reuse" would be a no-op — the button would appear dead (user report: "新建会话窗口甚至都没变").
+ * In that case the caller creates a fresh session (and retires the previous blank), so every press visibly opens a
+ * new conversation window.
+ */
+export function resolveNewSessionTarget<T extends BlankSessionInput & { readonly id: string; readonly agentId: string }>(
+  sessions: readonly T[],
+  agentId: string,
+  selectedId?: string,
+): T | undefined {
+  return sessions.find((session) => session.agentId === agentId && session.id !== selectedId && isBlankSession(session))
+}
+
+/** Route prefix for the unsaved "new session" composer page: `#/chat/new~<agent ui id>`. Nothing is created until the first message. */
+export const DRAFT_PREFIX = 'new~'
+export function draftParamOf(agentId: string): string { return DRAFT_PREFIX + agentId }
+/** The agent id carried by a draft route param, or undefined for a real session/agent route. */
+export function draftAgentOf(param: string | undefined): string | undefined {
+  if (!param?.startsWith(DRAFT_PREFIX)) return undefined
+  const id = param.slice(DRAFT_PREFIX.length)
+  return id.length > 0 ? id : undefined
+}

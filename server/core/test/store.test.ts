@@ -161,12 +161,11 @@ test('state is derived by the hub from events: running / waiting_user / idle / q
   await dev.append(s, [ev(s, 'turn_started', 9)]); assert.equal(await st(), 'archived', 'late events never un-archive')
 })
 
-test('write lease: second session in the same cwd gets E_WRITE_LEASE_TAKEN with holder; archive releases; read-only sessions never conflict', async () => {
+test('shared workspace: second writable session keeps independent grant; archive releases only its own', async () => {
   const a = await newSession({ cwd: '/work/proj', writes: true })
   assert.equal((await env.store.getMeta(a))?.writes, true)
   const b = 'sess-lease-b'
-  await assert.rejects(dev.upsertSession(b, { cwd: '/work//proj/', writes: true }), (e: { code?: string; details?: { holder?: { sessionId?: string } } }) => e.code === 'E_WRITE_LEASE_TAKEN' && e.details?.holder?.sessionId === a)
-  assert.equal(await env.store.getMeta(b), undefined, 'failed upsert must not leave a session behind')
+  await dev.upsertSession(b, { cwd: '/work//proj/', writes: true });assert.equal((await env.store.getMeta(b))?.writes,true)
   const ro = await newSession({ cwd: '/work/proj', writes: false })
   assert.equal((await env.store.getMeta(ro))?.writes, false)
   await assert.rejects(dev.upsertSession('sess-lease-c', { cwd: '/work/proj/../x', writes: true }), (e: { code?: string }) => e.code === 'E_VALIDATION')

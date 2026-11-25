@@ -17,13 +17,14 @@ export interface Protocol {
   StreamMsgSchema: Index['StreamMsgSchema']
   SnapshotResponseSchema: Index['SnapshotResponseSchema']
   EventsAfterResponseSchema: Index['EventsAfterResponseSchema']
+  HistoryResponseSchema: Index['HistoryResponseSchema']
   createAgentEventProjector: Bridge['createAgentEventProjector']
   toAgentEvents: Bridge['toAgentEvents']
 }
 let p: Promise<Protocol> | undefined
 export function loadProtocol(): Promise<Protocol> {
   p ??= Promise.all([import('../../../../packages/protocol/src/index.ts'), import('../../../../packages/protocol/src/web-bridge.ts')]).then(([i, b]) => ({
-    StreamMsgSchema: i.StreamMsgSchema, SnapshotResponseSchema: i.SnapshotResponseSchema, EventsAfterResponseSchema: i.EventsAfterResponseSchema,
+    StreamMsgSchema: i.StreamMsgSchema, SnapshotResponseSchema: i.SnapshotResponseSchema, EventsAfterResponseSchema: i.EventsAfterResponseSchema, HistoryResponseSchema: i.HistoryResponseSchema,
     createAgentEventProjector: b.createAgentEventProjector, toAgentEvents: b.toAgentEvents,
   }))
   return p

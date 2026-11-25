@@ -25,6 +25,8 @@ export interface Prefs {
   importMap: Record<string, DocType>
   archiveCleared: boolean
   onboardingDone: boolean
+  /** Non-secret draft; an interrupted installation resumes at this step. */
+  setup: { version: number; step: number; mode: 'local' | 'remote'; serverUrl: string; selectedAgents: string[]; modelDeferred: boolean; agentsDeferred: boolean; documentTypes: string[] }
   /** chosen starter pack (src/presets); the pack is the source of truth for "reset to defaults" */
   pack: PackId
   /** the pack's documents were written once (first run / skip). Switching later goes through Settings → Home. */
@@ -39,10 +41,10 @@ export const defaults: Prefs = {
   models: {},
   budgets: {},
   providers: {
-    deepseek: { url: 'https://api.deepseek.com', keySet: true },
-    anthropic: { url: 'https://api.anthropic.com', keySet: true },
-    openai: { url: 'https://api.example.com/v1', keySet: false },
-    ccgw: { url: 'http://192.168.1.20:8080', keySet: true },
+    deepseek: { url: 'https://api.deepseek.com', keySet: false },
+    anthropic: { url: 'https://api.anthropic.com', keySet: false },
+    openai: { url: 'https://api.openai.com/v1', keySet: false },
+    ccgw: { url: '', keySet: false },
   },
   screeningAll: true,
   screening: {},
@@ -53,14 +55,19 @@ export const defaults: Prefs = {
   importMap: { Projects: 'project', Daily: 'daily', People: 'person', Papers: 'paper', Misc: 'note' },
   archiveCleared: false,
   onboardingDone: false,
+  setup: { version: 2, step: 1, mode: 'remote', serverUrl: '', selectedAgents: [], modelDeferred: false, agentsDeferred: false, documentTypes: ['project', 'daily', 'note', 'tasks', 'paper', 'person'] },
   pack: DEFAULT_PACK,
   packApplied: false,
 }
 
 const KEY = 'aa.settings.v1'
+declare global {interface Window {aaPreferences?: {get(): string|null;set(v:string):boolean}}}
+const readPrefs = () => window.aaPreferences ? window.aaPreferences.get() : localStorage.getItem(KEY)
 const load = (): Prefs => {
   try {
-    const p = { ...defaults, ...JSON.parse(localStorage.getItem(KEY) || '{}') } as Prefs
+    const p = { ...defaults, ...JSON.parse(readPrefs() || '{}') } as Prefs
+    p.setup = { ...defaults.setup, ...p.setup }
+    if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
     return p
   } catch { return defaults }
@@ -88,7 +95,7 @@ export const useSaved = (id: string) =>
 
 export function setPrefs(patch: Partial<Prefs>, flashId?: string) {
   state = { ...state, ...patch }
-  try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* private mode: keep in memory */ }
+  try { window.aaPreferences ? window.aaPreferences.set(JSON.stringify(state)) : localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* private mode: keep in memory */ }
   emit()
   if (flashId) flash(flashId)
 }

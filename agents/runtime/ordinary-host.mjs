@@ -1,0 +1,134 @@
+// Native DSH root sessions. Uses pinned upstream sessionController, questions,
+// approvals and subagents; DS-Bot is deliberately absent from this profile.
+import { fileURLToPath } from 'node:url'
+import { join, dirname } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { stringify } from 'yaml'
+import { initProfile, loadLayeredEnv, loadProfileDirectory, resolveProfileDir } from '@deepseek-ai/dsh-app-boot'
+import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import * as bridge from '@anywhereai/agents'
+import { NativeRequests } from './native-requests.mjs'
+import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
+import { providerConfig } from './provider.mjs'
+import { discoverProviderModels } from './models.mjs'
+import { installVaultObserver } from './vault-observer.mjs'
+import { platformContract } from './platform-prompt.mjs'
+
+const PROFILE='anywhere-agent',BUNDLES=['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']
+const ANCHOR=process.env.AA_DSH_INSTALL_ANCHOR||fileURLToPath(new URL('../package.json',import.meta.url))
+// Real provider catalogue (models.mjs): every advertised model + its reasoning-effort levels.
+const discovered=await discoverProviderModels(process.env)
+const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
+const vault=process.env.AA_VAULT||join(process.env.AA_HOME||process.env.DSH_HOME,'vault')
+const emit=message=>{if(process.connected)process.send(message)}
+const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map()
+let app,stage='profile',stopping=false
+try {
+  const dir=resolveProfileDir(PROFILE)
+  initProfile(dir,BUNDLES)
+  const profile=loadProfileDirectory('dsh',dir,ANCHOR)
+  if(profile.skippedBundles.some(b=>BUNDLES.includes(b.packageName)))throw new Error('E_DSH_REQUIRED_BUNDLE')
+  const patch=join(dirname(profile.dir),'anywhere-agent.patch.yml')
+  writeFileSync(patch,stringify([
+    {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
+    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:'workspace-write',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
+    {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
+    {id:'ui-sidebar-browser',disabled:false},
+    providerPlugin,
+  ]),{mode:0o600})
+  stage='run-profile'
+  app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
+  const {ctx}=app,controller=ctx.get('sessionController')
+  try { emit({type:'dsh-web',url:ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)}) } catch {}
+  // Keep native DSH identity/tools. Only add the shared Markdown location.
+  ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'agent')}), 'anywhere: platform contract')
+  installVaultObserver(ctx,{root:vault,emit})
+  await ctx.plugin(bridge,{hubUrl:'',token:'',onSessionEvent:(id,event)=>{
+    if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}
+    emit({type:'session-event',id,event})
+  },onAssistantStream:(id,frame)=>emit({type:'assistant-stream',id,frame})}).await()
+  const pending=new NativeRequests({emit,owns:id=>owned.has(id)})
+  // DSH's browser answerer precedes late listeners and holds the request. Our
+  // platform is the human UI for these owned roots, so claim before forwarding.
+  ctx.on('user-questions/request',(request,next)=>pending.question(request,next),{prepend:true})
+  ctx.on('approval/request',(request,next)=>pending.approval(request,next),{prepend:true})
+  ctx.on('subagent/start',info=>{const child=ctx.get('agents')?.get?.(info.id),parent=child?.session?.header?.parentSession;if(parent){childParents.set(info.id,parent);emit({type:'subagent-start',id:parent,childId:info.id,runId:info.runId,info})}})
+  ctx.on('subagent/end',info=>{const parent=childParents.get(info.id);if(parent)emit({type:'subagent-end',id:parent,childId:info.id,runId:info.runId,info})})
+  const nativeFor=sid=>{const id=bindings.get(sid);if(!id)throw new Error('E_DSH_SESSION_NOT_BOUND');return id}
+  // Bounded subagent calls: a cold catalog read must not hang the inspector panel.
+  const bounded=()=>{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),15000);timer.unref?.();return{signal:controller.signal,done:()=>clearTimeout(timer)}}
+  const shutdown=async()=>{if(stopping)return;stopping=true;pending.cancelAll();await app.shutdown.shutdown(0);if(process.connected)process.disconnect()}
+  process.on('message',async message=>{
+    if(message?.type==='shutdown'){await shutdown();return}
+    if(message?.type!=='request'||stopping)return
+    const p=message.params??{}
+    try {
+      let value
+      if(message.method==='open'||message.method==='bind'){
+        let sessionId=bindings.get(p.platformSessionId)||p.engineRef
+        if(!sessionId)sessionId=(await controller.create({sessionId:randomUUID(),cwd:p.cwd})).sessionId
+        const {agent}=await controller.resolveAgent(sessionId)
+        if(!agent)throw new Error('E_DSH_SESSION_NOT_FOUND')
+        const wantModel=p.model||model
+        const wantEffort=p.effort
+        await controller.selectModel({sessionId,provider,model:wantModel,...(wantEffort?{reasoningEffort:wantEffort}:{})})
+        selections.set(p.platformSessionId,{model:wantModel,...(wantEffort?{effort:wantEffort}:{})})
+        const mode={read:'read-only',write:'workspace-write',full:'danger-full-access'}[p.mode??'write']
+        if(!mode)throw new Error('E_DSH_PERMISSION_MODE')
+        setSandboxMode(agent.session,mode)
+        // DSH's `never` means reject every escalation, not auto-approve.
+        // Full file access is the sandbox mode; other privileged tools still ask.
+        setApprovalPolicy(agent.session,'ask')
+        bindings.set(p.platformSessionId,sessionId);owned.add(sessionId)
+        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name)}
+      }else if(message.method==='models'){
+        const held=selections.get(p.platformSessionId)
+        value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),model:held?.model??model,...(held?.effort?{effort:held.effort}:{}),canSwitch:true,source:discovered.source}
+      }else if(message.method==='configure'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const held=selections.get(p.platformSessionId)??{model}
+        const nextModel=p.model===null?model:(p.model??held.model)
+        const nextEffort=p.effort===null?undefined:(p.effort??held.effort)
+        await controller.selectModel({sessionId,provider,model:nextModel,...(nextEffort?{reasoningEffort:nextEffort}:{})})
+        selections.set(p.platformSessionId,{model:nextModel,...(nextEffort?{effort:nextEffort}:{})})
+        value={model:nextModel,...(nextEffort?{effort:nextEffort}:{})}
+      }else if(message.method==='send')value=await controller.prompt({requestId:p.inputId||randomUUID(),sessionId:nativeFor(p.platformSessionId),mode:'queue',content:[{type:'text',text:p.text}]},new AbortController().signal)
+      // ── subagents (right-hand inspector panel): the native DSH catalog + continuation, same contract as host.mjs ──
+      else if(message.method==='subagents.list'){
+        const subagents=ctx.get('subagents')
+        if(!subagents||typeof subagents.listDescendants!=='function')value={supported:false,subagents:[]}
+        else{const carrier=bounded();try{const rows=await subagents.listDescendants(nativeFor(p.platformSessionId),carrier.signal);value={supported:true,subagents:mapSubagentDescendants(rows)}}catch{throw Object.assign(new Error('the runtime cannot list subagents'),{code:'E_SUBAGENT_UNAVAILABLE'})}finally{carrier.done()}}
+      }
+      else if(message.method==='subagents.prompt'){
+        const subagents=ctx.get('subagents')
+        if(!subagents||typeof subagents.prompt!=='function')throw subagentHostError({code:'subagent/service-unavailable'})
+        const requestId=typeof p.requestId==='string'&&/^[0-9a-f-]{36}$/i.test(p.requestId)?p.requestId:randomUUID()
+        const carrier=bounded()
+        try{const receipt=await subagents.prompt(buildSubagentPromptRequest({parentSessionId:nativeFor(p.platformSessionId),childSessionId:p.childSessionId,text:p.text,delivery:p.delivery,requestId}),carrier.signal);value=receipt&&typeof receipt.messageId==='string'?{messageId:receipt.messageId}:{}}
+        catch(error){throw subagentHostError(error)}
+        finally{carrier.done()}
+      }
+      else if(message.method==='answer')value=pending.answer(nativeFor(p.platformSessionId),p.requestId,p.input)
+      else if(message.method==='fork'){
+        // Native session fork: DSH copies the completed-turn prefix into a NEW ordinary session (same tree, same cwd).
+        const r=await controller.fork({sessionId:nativeFor(p.platformSessionId)})
+        if(!r||typeof r.sessionId!=='string'||r.sessionId==='')throw Object.assign(new Error('fork returned no session id'),{code:'E_FORK_UNSUPPORTED'})
+        value={forkRef:r.sessionId}
+      }
+      else if(message.method==='stop')value=await controller.cancel({sessionId:nativeFor(p.platformSessionId)})
+      else if(message.method==='state')value={nativeRequests:pending.snapshot(),runtime:'native-dsh',sessions:[...bindings.values()]}
+      else throw new Error('E_DSH_UNKNOWN_COMMAND')
+      emit({type:'response',id:message.id,value})
+    }catch(error){const code=error!==null&&typeof error==='object'&&typeof error.code==='string'&&/^E_[A-Z0-9_]+$/.test(error.code)?error.code:'E_DSH_COMMAND_FAILED';emit({type:'response',id:message.id,error:code})}
+  })
+  process.once('disconnect',()=>void shutdown());process.once('SIGTERM',()=>void shutdown())
+  emit({type:'ready',provider,model,role:'agent',runtime:'native-dsh',mcpTools:[]})
+}catch(error){
+  emit({type:'fatal',code:'E_DSH_BOOT',stage})
+  console.error('E_DSH_BOOT',error instanceof Error?error.name:'Error')
+  await app?.shutdown.shutdown(1);process.exitCode=1;if(process.connected)process.disconnect()
+}

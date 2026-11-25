@@ -11,9 +11,23 @@ export const inject = ['sessionController']
 export interface PluginConfig extends BridgeConfigInput {
   /** Receives one digest per finished turn of any dsh session (hub endpoint pending). */
   onTurnEnd?: TurnSink
+  /** Host-owned observer; the host forwards only its bound sessions over DeviceNode WS. */
+  onSessionEvent?: (sessionId: string, event: SessionEventLike) => void
+  onAssistantStream?: (sessionId: string, frame: unknown) => void
 }
 
 export async function apply(ctx: DshCtx, config: PluginConfig = {}): Promise<void> {
+  if (config.onTurnEnd !== undefined) {
+    const collector = new TurnCollector(config.onTurnEnd)
+    ctx.on('session/event', ((session: { id: string }, event: SessionEventLike) => { collector.onEvent(session.id, event) }) as never)
+  }
+  if (config.onSessionEvent !== undefined) {
+    ctx.on('session/event', ((session: { id: string }, event: SessionEventLike) => config.onSessionEvent?.(session.id, event)) as never)
+  }
+  if (config.onAssistantStream !== undefined) {
+    ctx.on('agent/assistant-stream', ((payload: { agent: DshAgent; frame: unknown }) => config.onAssistantStream?.(payload.agent.id, payload.frame)) as never)
+  }
+
   const resolved = resolveConfig(config)
   if (resolved === undefined) {
     ctx.logger?.info('anywhere-bridge: ANYWHERE_HUB_URL / ANYWHERE_AGENT_TOKEN not set; bridge inactive')
@@ -50,10 +64,6 @@ export async function apply(ctx: DshCtx, config: PluginConfig = {}): Promise<voi
     }
   }) as never)
 
-  if (config.onTurnEnd !== undefined) {
-    const collector = new TurnCollector(config.onTurnEnd)
-    ctx.on('session/event', ((session: { id: string }, event: SessionEventLike) => { collector.onEvent(session.id, event) }) as never)
-  }
 
   bridge.start()
   ctx.effect(() => () => bridge.stop(), 'anywhere-bridge: events stream')

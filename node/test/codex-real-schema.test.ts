@@ -48,7 +48,7 @@ test('thread/list: the REAL recorded thread (seconds timestamps, preview, name n
   const a = createCodexAdapter({ command: process.execPath, args: [FAKE], env: { FAKE_CODEX_LIST_FIXTURE: fixture } })
   try {
     const [m] = await a.listSessions!()
-    assert.equal(m!.engineRef, '01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf'); assert.equal(m!.title, 'hi'); assert.equal(m!.cwd, '/tmp/codex-smoke')
+    assert.equal(m!.engineRef, '01a1f4d6-1cd8-7ed2-8b96-3970d4c20ebf'); assert.equal(m!.title, '', 'preview (first user message) is never used as the title; name is null here'); assert.equal(m!.cwd, '/tmp/codex-smoke')
     assert.equal(m!.lastAt, 1795109039 * 1000); assert.equal(m!.createdAt, 1795109035 * 1000); assert.equal(m!.parentEngineRef, undefined)
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
   const b = createCodexAdapter({ command: process.execPath, args: [FAKE], env: { FAKE_CODEX_PAGES: '3' } })

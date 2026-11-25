@@ -1,0 +1,46 @@
+/* Guide sizing and visual rhythm adapted from DSH ui-sidebar-right GuideBody.module.css (MIT, DeepSeek 2026).
+   Tabs use the shared top strip; each tool keeps its own body and lifetime. */
+.wb-panel { position: relative; }
+.page.chat .wb-panel.wb-expanded { width: min(980px, calc(100vw - var(--sidebar-w-compact) - var(--chat-list-w, 260px) - 80px)); }
+.wb-body { overflow: hidden; }
+.wb-tab-body { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+.wb-tab-body[hidden] { display: none; }
+.wb-tabbar { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; height: 100%; overflow-x: auto; scrollbar-width: none; padding: 0 4px; }
+.wb-tabbar::-webkit-scrollbar { display: none; }
+.wb-tab { display: inline-flex; align-items: center; flex: none; min-width: 80px; max-width: 170px; height: 28px; border-radius: 8px; color: var(--text-2); }
+.wb-tab.is-on { background: var(--surface-3); color: var(--text); }
+.wb-tab-label { display: inline-flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: 28px; padding: 0 6px 0 8px; font-size: 13px; text-align: left; }
+.wb-tab-label > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-tab-label > svg { flex: none; }
+.wb-tab-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex: none; border-radius: 5px; margin-right: 3px; color: var(--text-3); opacity: 0; }
+.wb-tab.is-on .wb-tab-close, .wb-tab:hover .wb-tab-close, .wb-tab:focus-within .wb-tab-close { opacity: 1; }
+.wb-tab-close:hover { background: var(--line); color: var(--text); }
+.wb-tab-label:focus-visible, .wb-tab-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.wb-start { display: flex; flex: 1; flex-direction: column; gap: 14px; align-items: center; justify-content: safe center; padding: 14px 24px; overflow-y: auto; }
+.wb-start::after { content: ''; flex: 0 1 10%; }
+.wb-start-hero { flex: none; margin-bottom: 16px; color: var(--dsw-specific-guide-hero, var(--line)); }
+.wb-start-entry { display: flex; align-items: center; gap: 14px; flex: none; width: 380px; max-width: 100%; min-height: 56px; padding: 14px 20px; border: .5px solid var(--dsw-alias-border-l3, var(--line)); border-radius: var(--dsw-radius-xl, 20px); background: var(--surface); text-align: left; color: var(--text); }
+.wb-start-entry:hover { background: var(--surface-3); }
+.wb-start-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wb-start-icon { flex: none; color: var(--text-3); }
+.wb-start-icon.is-files { color: #f5b744; }
+.wb-start-icon.is-terminal { color: #6199ff; }
+.wb-start-icon.is-browser { color: #559cff; }
+.wb-start-copy { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.wb-start-title { font-size: 14px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-start-description { color: var(--text-3); font-size: 11px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-start-shortcut { flex: none; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.wb-start-more { width: 380px; max-width: 100%; flex: none; position: relative; }
+.wb-start-more > .wb-start-entry { width: 100%; }
+.wb-more-menu { display: flex; flex-direction: column; position: absolute; bottom: calc(100% + 6px); left: 0; right: 0; z-index: 2; padding: 5px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow-float); }
+.wb-more-menu button { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 10px; border-radius: 6px; font-size: 13px; text-align: left; }
+.wb-more-menu button:hover { background: var(--surface-3); }
+.wb-workspace-note { margin: 0; padding: 10px 14px; color: var(--text-3); font-size: 11px; }
+.wb-tab-body > .cx-browser { flex: 1; min-height: 0; overflow-y: auto; }
+.wb-tab-body > .cx-files, .wb-tab-body > .cx-sub-list, .wb-tab-body > .cx-sub-detail { flex: 1; min-height: 0; }
+.cx-file-document { overflow: hidden; }
+.cx-file-document > .cx-file-body { overflow-y: auto; flex: 1; min-height: 0; }
+@media (max-width: 1199px) { .wb-start { padding: 14px 18px; } .wb-start-entry { padding: 12px 14px; } .wb-start-shortcut { display: none; } }
+
+/* DSH native right sidebar host: the native WebContentsView covers this placeholder exactly. */
+.dsh-sidebar-host { width: 100%; height: 100%; min-height: 0; overflow: hidden; background: var(--surface-1); }

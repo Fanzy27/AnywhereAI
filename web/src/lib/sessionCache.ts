@@ -1,0 +1,136 @@
+/**
+ * Local, durable session cache (IndexedDB) — the device's copy of what it has already seen.
+ *
+ * The hub stays the source of truth, but a chat view must not re-download a session's history every time it opens: the
+ * loaded window is persisted here and painted synchronously-ish on the next open, then only the small tail delta is
+ * fetched. Bounded by `MAX_CACHED_EVENTS` per session (oldest events dropped first).
+ *
+ * No dependency: raw IndexedDB with an in-memory fallback when it is unavailable (tests, private-mode quirks).
+ */
+import type { SessionEvent } from './api/protocol'
+
+const DB_NAME = 'anywhereai-local'
+const DB_VERSION = 1
+const STORE = 'sessions'
+/** Keep at most this many events per session on disk (the visible window is much smaller). */
+export const MAX_CACHED_EVENTS = 8000
+
+export interface CachedSession {
+  hub: string
+  id: string
+  events: SessionEvent[]
+  /** Durable seq of the last event we hold. */
+  lastSeq: number
+  /** Oldest seq we hold; the cursor for paging further back. */
+  beforeSeq: number | null
+  hasMoreBefore: boolean
+  updatedAt: number
+}
+
+const memory = new Map<string, CachedSession>()
+/** Seqs already present in the device JSONL, per space+session: the file is append-only, so only new seqs are written. */
+const persistedSeqs = new Map<string, Set<number>>()
+
+/**
+ * Desktop shell bridge: an append-only JSONL file per session in the device data dir (main process). When present it is
+ * the primary cache (survives restarts, append-only, no IndexedDB quota surprises); the IndexedDB path stays for
+ * Web/PWA/mobile where no file system is available.
+ */
+interface NativeSessionLog {
+  read(space: string, id: string): Promise<{ ok: boolean; value?: unknown; error?: string }>
+  append(space: string, id: string, events: unknown[]): Promise<{ ok: boolean; value?: { appended: number; lastSeq: number }; error?: string }>
+  meta(space: string, id: string): Promise<{ ok: boolean; value?: { lastSeq?: number; beforeSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }; error?: string }>
+  setMeta(space: string, id: string, meta: unknown): Promise<{ ok: boolean; error?: string }>
+  drop(space: string, id: string): Promise<{ ok: boolean; error?: string }>
+}
+const nativeLog = (): NativeSessionLog | undefined => (typeof window === 'undefined' ? undefined : (window as unknown as { aaSessionLog?: NativeSessionLog }).aaSessionLog)
+const keyOf = (hub: string, id: string): string => `${hub}\u0000${id}`
+let dbPromise: Promise<IDBDatabase | null> | null = null
+
+function open(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
+  dbPromise ??= new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION)
+      req.onupgradeneeded = () => { const db = req.result; if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE) }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+      req.onblocked = () => resolve(null)
+    } catch { resolve(null) }
+  })
+  return dbPromise
+}
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve) => { tx.oncomplete = () => resolve(); tx.onerror = () => resolve(); tx.onabort = () => resolve() })
+}
+
+export async function cacheLoad(hub: string, id: string): Promise<CachedSession | undefined> {
+  const native = nativeLog()
+  if (native !== undefined) {
+    try {
+      const [events, meta] = await Promise.all([native.read(hub, id), native.meta(hub, id)])
+      const list = Array.isArray(events.value) ? (events.value as SessionEvent[]) : []
+      if (list.length > 0) {
+        persistedSeqs.set(keyOf(hub, id), new Set(list.map((e) => e.seq)))
+        const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
+        return {
+          hub, id, events: list.slice(Math.max(0, list.length - MAX_CACHED_EVENTS)),
+          lastSeq: m.lastSeq ?? (list[list.length - 1]?.seq ?? 0),
+          beforeSeq: m.beforeSeq ?? (list[0]?.seq ?? null),
+          hasMoreBefore: m.hasMoreBefore === true,
+          updatedAt: m.updatedAt ?? Date.now(),
+        }
+      }
+    } catch { /* fall through to IndexedDB */ }
+  }
+  const db = await open()
+  if (!db) return memory.get(keyOf(hub, id))
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE, 'readonly')
+      const req = tx.objectStore(STORE).get(keyOf(hub, id))
+      req.onsuccess = () => resolve(req.result as CachedSession | undefined)
+      req.onerror = () => resolve(undefined)
+    } catch { resolve(undefined) }
+  })
+}
+
+/** Persist the loaded window. Never throws: a cache miss must not break the chat. */
+export async function cacheSave(rec: CachedSession): Promise<void> {
+  const native = nativeLog()
+  if (native !== undefined) {
+    try {
+      const key = keyOf(rec.hub, rec.id)
+      const seen = persistedSeqs.get(key) ?? new Set<number>()
+      const fresh = rec.events.filter((e) => !seen.has(e.seq))
+      const appended = fresh.length > 0 ? await native.append(rec.hub, rec.id, fresh) : { ok: true as const, value: { appended: 0, lastSeq: 0 } }
+      if (appended.ok) {
+        for (const e of fresh) seen.add(e.seq)
+        persistedSeqs.set(key, seen)
+        await native.setMeta(rec.hub, rec.id, { lastSeq: rec.lastSeq, beforeSeq: rec.beforeSeq, hasMoreBefore: rec.hasMoreBefore, updatedAt: rec.updatedAt })
+        memory.set(keyOf(rec.hub, rec.id), rec)
+        return
+      }
+    } catch { /* fall back to IndexedDB */ }
+  }
+  const events = rec.events.length > MAX_CACHED_EVENTS ? rec.events.slice(rec.events.length - MAX_CACHED_EVENTS) : rec.events
+  const value: CachedSession = { ...rec, events }
+  memory.set(keyOf(rec.hub, rec.id), value)
+  const db = await open()
+  if (!db) return
+  try {
+    const tx = db.transaction(STORE, 'readwrite')
+    tx.objectStore(STORE).put(value, keyOf(rec.hub, rec.id))
+    await txDone(tx)
+  } catch { /* cache is best-effort */ }
+}
+
+export async function cacheDrop(hub: string, id: string): Promise<void> {
+  const native = nativeLog()
+  if (native !== undefined) { try { await native.drop(hub, id) } catch { /* best-effort */ } }
+  memory.delete(keyOf(hub, id))
+  const db = await open()
+  if (!db) return
+  try { const tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(keyOf(hub, id)); await txDone(tx) } catch { /* best-effort */ }
+}

@@ -1,0 +1,137 @@
+/** Real device PTY view. xterm.js (MIT) renders raw ANSI; HTTP only transports the existing node WebSocket's output. */
+import { useEffect, useRef, useState } from 'react'
+import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
+import { TerminalInfoSchema, TerminalReadResultSchema } from '../../../../packages/protocol/src/terminal.ts'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { useT } from '../../lib/i18n'
+
+export interface TerminalTabProps { sessionId: string; deviceId?: string; cwd?: string; visible: boolean }
+export function TerminalTab({ sessionId, deviceId, cwd, visible }: TerminalTabProps) {
+  const t = useT()
+  const host = useRef<HTMLDivElement>(null)
+  const terminal = useRef<Terminal | null>(null)
+  const fit = useRef<FitAddon | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [status, setStatus] = useState<'opening' | 'running' | 'exited' | 'error'>('opening')
+  const [attempt, setAttempt] = useState(0)
+  const [mode, setMode] = useState<'detecting' | 'local' | 'remote'>('detecting')
+  const [resourceId, setResourceId] = useState<string | null>(null)
+  const labels = useRef(t); labels.current = t
+  useEffect(() => {
+    let cancelled = false
+    setMode('detecting')
+    void (async () => {
+      let local = false
+      try {
+        if (deviceId && window.aaTerminal && window.aaDevice) {
+          const status = await window.aaDevice.status()
+          local = status.ok && status.value.deviceId === deviceId
+        }
+      } catch { /* fall through to the hub path */ }
+      if (!cancelled) setMode(local ? 'local' : 'remote')
+    })()
+    return () => { cancelled = true }
+  }, [deviceId, attempt])
+  // Local device: main-process PTY over IPC, no hub round-trip and no 200 ms input debounce.
+  useEffect(() => {
+    if (mode !== 'local' || !host.current || !window.aaTerminal) return
+    let closed = false
+    const bridge = window.aaTerminal
+    const id = `local_${crypto.randomUUID()}`
+    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 5000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' } })
+    const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
+    setStatus('opening'); setError(null)
+    const offData = bridge.onData((event) => { if (!closed && event.id === id) screen.write(event.data) })
+    const offExit = bridge.onExit((event) => { if (!closed && event.id === id) { setStatus('exited'); screen.write(`\r\n${labels.current('insp.terminal.exited', { code: event.exitCode ?? '?' })}\r\n`) } })
+    const resize = () => {
+      if (!host.current || host.current.getBoundingClientRect().width === 0) return
+      fitting.fit()
+      if (!closed) void bridge.resize({ id, cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }).catch(() => undefined)
+    }
+    const observer = new ResizeObserver(resize); observer.observe(host.current)
+    void bridge.open({ id, cols: 80, rows: 24, ...(cwd ? { cwd } : {}) }).then((result) => {
+      if (closed) { void bridge.close({ id }).catch(() => undefined); return }
+      if (!result.ok) { setStatus('error'); setError(result.error.code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${result.error.code})\r\n`); return }
+      setResourceId(result.value.terminalId); setStatus('running'); resize(); screen.focus()
+    }).catch(() => { if (!closed) { setStatus('error'); setError('E_TERMINAL_UNAVAILABLE') } })
+    const input = screen.onData((data) => { if (!closed) void bridge.input({ id, data }).catch(() => undefined) })
+    window.addEventListener('pagehide', () => { void bridge.close({ id }).catch(() => undefined) })
+    return () => {
+      closed = true; offData(); offExit(); observer.disconnect(); input.dispose(); void bridge.close({ id }).catch(() => undefined)
+      screen.dispose(); terminal.current = null; fit.current = null
+    }
+  }, [mode, sessionId, attempt, cwd])
+
+  useEffect(() => {
+    if (!host.current || mode === 'detecting' || mode === 'local') return
+    let closed = false, terminalId: string | undefined, cursor = 0, polling: ReturnType<typeof setTimeout> | undefined
+    let inputBuffer = '', inputTimer: ReturnType<typeof setTimeout> | undefined, writes = Promise.resolve(), inputFailed = false
+    const screen = new Terminal({ cursorBlink: true, convertEol: false, fontSize: 13, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', scrollback: 3000, theme: { background: '#14171c', foreground: '#e1e5ec', cursor: '#e1e5ec' } })
+    const fitting = new FitAddon(); screen.loadAddon(fitting); screen.open(host.current); terminal.current = screen; fit.current = fitting
+    const path = () => `/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals/${encodeURIComponent(terminalId!)}`
+    const fail = (reason: unknown) => { inputFailed = true; if (!closed) { const code = isApiError(reason) ? reason.code : 'E_NETWORK'; setStatus('error'); setError(code); screen.write(`\r\n${labels.current('insp.terminal.disconnected')} (${code})\r\n`) } }
+    const flush = () => {
+      inputTimer = undefined
+      const data = inputBuffer; inputBuffer = ''
+      if (!data || !terminalId || closed || inputFailed) return
+      for (let offset = 0; offset < data.length;) {
+        let end = Math.min(data.length, offset + 8192)
+        if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--
+        const chunk = data.slice(offset, end), inputId = crypto.randomUUID()
+        offset = end
+        writes = writes.then(async () => { if (closed || inputFailed) return; await hubClient.post(path() + '/input', { data: chunk, inputId }, { retries: 0 }) }).catch(fail)
+      }
+    }
+    const input = screen.onData(data => {
+      if (!terminalId || closed || inputFailed) return
+      inputBuffer += data
+      if (inputBuffer.length >= 8192) { clearTimeout(inputTimer); flush() }
+      else if (!inputTimer) inputTimer = setTimeout(flush, 8)
+    })
+    const resize = () => {
+      if (!host.current || host.current.getBoundingClientRect().width === 0) return
+      fitting.fit()
+      if (terminalId && !closed) void hubClient.post(path() + '/resize', { cols: Math.max(10, Math.min(500, screen.cols)), rows: Math.max(2, Math.min(300, screen.rows)) }, { retries: 0 }).catch(fail)
+    }
+    const observer = new ResizeObserver(resize); observer.observe(host.current)
+    const poll = async () => {
+      if (closed || !terminalId) return
+      try {
+        const data = TerminalReadResultSchema.parse(await hubClient.get(path() + '?after=' + cursor, { retries: 0 }))
+        if (closed) return
+        if (data.truncated) screen.write(`\r\n${labels.current('insp.terminal.truncated')}\r\n`)
+        for (const chunk of data.chunks) {
+          if (chunk.seq <= cursor) continue
+          if (!data.truncated && chunk.seq !== cursor + 1) throw new Error('terminal cursor gap')
+          screen.write(chunk.data); cursor = chunk.seq
+        }
+        setStatus(data.status)
+        if (data.status === 'exited' && data.chunks.length < 8) { screen.write(`\r\n${labels.current('insp.terminal.exited', { code: data.exitCode ?? '?' })}\r\n`); return }
+        polling = setTimeout(() => { void poll() }, 80)
+      } catch (reason) { fail(reason) }
+    }
+    setStatus('opening'); setError(null)
+    void hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/terminals`, { cols: 80, rows: 24 }, { retries: 0 })
+      .then(async data => {
+        const opened = TerminalInfoSchema.parse(data); terminalId = opened.terminalId
+        if (closed) { await hubClient.delete(path(), { retries: 0 }); return }
+        setResourceId(terminalId); setStatus('running'); resize(); screen.focus(); void poll()
+      }).catch(fail)
+    const hide = () => { if (terminalId) void hubClient.delete(path(), { retries: 0 }).catch(() => {}) }
+    window.addEventListener('pagehide', hide)
+    return () => {
+      closed = true; clearTimeout(polling); clearTimeout(inputTimer); observer.disconnect(); input.dispose(); hide(); window.removeEventListener('pagehide', hide)
+      screen.dispose(); terminal.current = null; fit.current = null
+    }
+  }, [sessionId, attempt, mode])
+  useEffect(() => { if (visible) { fit.current?.fit(); terminal.current?.focus() } }, [visible])
+  return <div className="cx-terminal-tab" data-testid="terminal-tab" data-terminal-id={resourceId} data-status={status} style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', background: '#14171c' }}>
+    {(status === 'opening' || status === 'error' || error) && <div className="cx-inspector-note" role={error ? 'alert' : 'status'}>
+      {error ? <span className="row gap-2" style={{ flexWrap: 'wrap' }}><span>{t('insp.terminal.error', { code: error })}{error === 'E_DEVICE_OFFLINE' ? ` · ${t('insp.terminal.hintOffline')}` : error === 'E_UNSUPPORTED_METHOD' ? ` · ${t('insp.terminal.hintUnsupported')}` : error === 'E_AGENT_UNAVAILABLE' ? ` · ${t('insp.terminal.hintUnavailable')}` : ''}</span><button type="button" className="cx-link-btn" onClick={() => { setError(null); setAttempt((n) => n + 1) }}>{t('insp.terminal.retry')}</button></span> : t('insp.terminal.opening')}
+    </div>}
+    <div ref={host} aria-label={t('insp.terminal.label')} style={{ flex: 1, minHeight: 0, padding: '8px' }} />
+  </div>
+}

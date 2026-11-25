@@ -135,10 +135,10 @@ try {
   hub.failBoard(false)
   // (e) wake-up from an SSE event.
   const before = lastModelInputs().length
-  hub.push({ id: 'ev-1', data: { type: 'session_completed', session: 'se_cc1', summary: 'run.py finished, B group +2.1' } })
+  hub.push({ id: 'ev-1', data: { kind: 'turn_done', sessionId: 'se_cc1', summary: 'run.py finished, B group +2.1', details: { receipt: true, replyTo: 'chief', recipientSessionId: 'demo-platform-chief', requestId: 'demo-dispatch-1' } } })
   for (let i = 0; i < 60 && !lastModelInputs().slice(before).some((e) => (e.last ?? '').includes('[Anywhere hub event]')); i++) await sleep(250)
   const wake = lastModelInputs().slice(before).find((e) => (e.last ?? '').includes('[Anywhere hub event]'))
-  check('SSE event woke the Chief with its summary', wake !== undefined && wake.last.includes('run.py finished'), '')
+  check('explicit dispatch receipt woke the Chief with its summary', wake !== undefined && wake.last.includes('run.py finished'), '')
   hub.dropEvents()
   for (let i = 0; i < 40 && hub.seen.eventConnects.length < 2; i++) await sleep(250)
   check('SSE reconnects after the stream is dropped', hub.seen.eventConnects.length >= 2, `${hub.seen.eventConnects.length} connects`)

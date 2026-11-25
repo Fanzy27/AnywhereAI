@@ -185,6 +185,7 @@ export class DeviceLink {
         }
         return { count }
       }
+      case 'core.vault.observe': { requireScope({kind:'token',role:'device',deviceId:this.dev(),tokenId:this.tokenId,scope:this.scope},'write','vault writes'); if(!hub.vault)throw new ProtocolError('E_UNSUPPORTED_METHOD','Markdown workspace is not configured');return hub.vault.observe(this.dev(),params) }
       case 'core.digest.push': return { accepted: hub.digest ? await hub.digest.push(this.dev(), params as ParamsOf<'core.digest.push'>) : 0 }
       default: throw new ProtocolError('E_UNSUPPORTED_METHOD', 'method not handled by the hub', { method })
     }
@@ -196,12 +197,26 @@ export class DeviceLink {
     if (this.deviceId) throw new ProtocolError('E_CONFLICT', 'already authenticated on this connection')
     const who = await this.hub.auth.authenticate(p.deviceToken, this.ip)
     if (who.kind !== 'token' || who.role !== 'device') throw new ProtocolError('E_FORBIDDEN', 'a device token is required on the device link')
+    // Read the PREVIOUS declaration before it is overwritten: `meta.bootId` identifies the device runtime process.
+    const prevRow = (await this.hub.db.query<{ node_hello: unknown }>(`SELECT node_hello FROM devices WHERE id=$1`, [who.deviceId])).rows[0]
+    const wasOnline = this.hub.isOnline(who.deviceId)
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
-    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node)
+    // A fresh connection's hello is authoritative: a restarted node starts its revision counter over.
+    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true })
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) clearTimeout(this.helloTimer)
     this.hub.attach(this, who.deviceId)
+    // A device that reconnects after being offline with a DIFFERENT runtime boot cannot still be running a turn: the
+    // old host process (DSH/CLI) is gone. Finalize those turns instead of leaving the UI "running" forever.
+    if (!wasOnline && prevRow !== undefined) {
+      const prevBoot = (prevRow.node_hello as { meta?: Record<string, unknown> } | null | undefined)?.meta?.['bootId']
+      const nextBoot = (p.node as { meta?: Record<string, unknown> }).meta?.['bootId']
+      if (typeof nextBoot === 'string' && prevBoot !== nextBoot) {
+        const n = await this.hub.finalizeInterruptedSessions(who.deviceId, 'runtime_restarted')
+        if (n > 0) this.log.info({ deviceId: who.deviceId, sessions: n }, 'finalized interrupted turns after device runtime restart')
+      }
+    }
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
     this.heartbeat.unref()
     const cursors = await this.hub.store.cursorsFor(who.deviceId)

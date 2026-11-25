@@ -12,8 +12,12 @@ import { SessionEventDraftSchema } from './events.ts'
 import { SessionQueueStateSchema, DeliverParamsSchema, DeliverResultSchema, WithdrawParamsSchema, WithdrawResultSchema } from './deliver.ts'
 import { LeaseAcquireParamsSchema, LeaseAcquireResultSchema, LeaseReleaseParamsSchema, LeaseReleaseResultSchema } from './lease.ts'
 import { DigestPullParamsSchema, DigestPullResultSchema, DigestPushParamsSchema } from './digest.ts'
+import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParamsSchema, SubagentPromptResultSchema } from './subagent.ts'
+import { FileListParamsSchema, FileListResultSchema, FileReadParamsSchema, FileReadResultSchema } from './files.ts'
+import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
-import { PresenceSchema, AskModeSchema } from './node-hello.ts'
+import { PresenceSchema, AskModeSchema, AgentDeclSchema } from './node-hello.ts'
+import { AgentCatalogSchema } from './agent-model.ts'
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
 
@@ -34,11 +38,26 @@ export const SessionListParamsSchema = looseObject({ agentId: Id, cwd: z.string(
 export const SessionListResultSchema = looseObject({ sessions: z.array(SessionMetaSchema).max(200), nextCursor: z.string().max(500).optional() })
 
 export const SessionOpenParamsSchema = looseObject({
-  agentId: Id, mode: z.enum(['new', 'resume', 'attach']), cwd: z.string().max(4_096).optional(), title: z.string().max(500).optional(),
-  writes: z.boolean().default(false), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
+  agentId: Id, noProject: z.boolean().optional(), mode: z.enum(['new', 'resume', 'attach']), cwd: z.string().max(4_096).optional(), title: z.string().max(500).optional(),
+  writes: z.boolean().default(false), permissionMode: z.enum(['read', 'write', 'full']).optional(), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
   startedBy: z.enum(['you', 'chief', 'device']).optional(),
+  /** From `node.agent.catalog`; absent = the engine default. */
+  model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
+
+/** Mutable session attributes. `null` clears a value back to the engine default; absent leaves it unchanged. */
+export const SessionConfigureParamsSchema = looseObject({
+  sessionId: Id,
+  permissionMode: z.enum(['read', 'write', 'full']).optional(),
+  model: z.string().max(200).nullable().optional(),
+  effort: z.string().max(100).nullable().optional(),
+  /** Switch the working directory / project without opening a new session. `null` = device default directory. */
+  cwd: z.string().max(4_096).nullable().optional(),
+  noProject: z.boolean().optional(),
+})
+/** `null` means "leave unchanged"; the hub fills it before forwarding, so devices see a plain value. */
+export type SessionConfigureParams = z.infer<typeof SessionConfigureParamsSchema>
 
 export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() })
 export const SessionStopResultSchema = looseObject({ stopped: z.boolean(), droppedInputs: z.number().int().min(0) })
@@ -67,6 +86,50 @@ export const SessionTranscriptParamsSchema = looseObject({
   includeTools: z.boolean().default(false), maxChars: z.number().int().min(100).max(200_000).default(6_000),
 })
 export const SessionTranscriptResultSchema = looseObject({ events: z.array(z.json()).max(LIMITS.maxPageEvents), truncated: z.boolean() })
+
+// ── device workspaces (2026-11-22 workspace round) ───────────────────────────────────────────────────────────────
+/** Read-only listing of one device directory; `path` absent = the device's default workspace. */
+export const WorkspaceBrowseParamsSchema = looseObject({ path: z.string().max(4_096).optional(), showHidden: z.boolean().optional() })
+export const WorkspaceEntrySchema = looseObject({ name: z.string().min(1).max(500), path: z.string().min(1).max(4_096), hidden: z.boolean().optional() })
+export const WorkspaceBrowseResultSchema = looseObject({
+  path: z.string().max(4_096),
+  /** The device account's home directory (browsing starts from the device's own workspace). */
+  home: z.string().max(4_096).optional(),
+  /** Parent directory, absent at a filesystem root. */
+  parent: z.string().max(4_096).optional(),
+  /** Breadcrumb chain from the anchor (home when inside it) to `path`. */
+  crumbs: z.array(looseObject({ name: z.string().max(500), path: z.string().max(4_096) })).max(100),
+  /** Directories only: a workspace is a directory. */
+  entries: z.array(WorkspaceEntrySchema).max(2_000),
+})
+/** `parent` absent = the legacy project root (`<workspace>/projects/<name>`); present = inside the browsed folder. */
+export const WorkspaceCreateParamsSchema = looseObject({ name: z.string().min(1).max(120).regex(/^[^\/\\\x00]+$/), parent: z.string().max(4_096).optional() })
+
+// ── bots (2026-11-22 bot round) ──────────────────────────────────────────────────────────────────────────────────
+/**
+ * Create one Bot on a device (`node.bot.create`, hub → device). The DEVICE owns the runtime object (its own state keeps
+ * the Bot across restarts); the hub only names it and opens its one permanent conversation. A Bot is an ordinary
+ * `AgentDecl` with `kind:'server-bot'` (`super` = the built-in chief), so every per-agent route keeps working unchanged.
+ */
+export const BotCreateParamsSchema = looseObject({
+  name: z.string().min(1).max(80),
+  /** One-line role/duty written into the Bot's role. */
+  role: z.string().min(1).max(200).optional(),
+  /** Extra guidance appended to the platform's shared instructions. */
+  instructions: LongText.optional(),
+  model: z.string().max(200).optional(),
+  effort: z.string().max(100).optional(),
+  color: z.string().max(40).optional(),
+})
+/** The declaration as it appears in the device's next `node.hello` (the device, not the hub, mints the id). */
+export const BotCreateResultSchema = looseObject({ agent: AgentDeclSchema })
+/**
+ * Delete one Bot on the device's runtime (`node.bot.delete`, hub → device). The runtime object is removed there (its
+ * conversation history stays in the platform's timeline; the hub archives that conversation). The device answers only
+ * after it has dropped the `server-bot` agent from its declaration, so a successful reply means the id is unroutable.
+ */
+export const BotDeleteParamsSchema = looseObject({ agentId: Id })
+export const BotDeleteResultSchema = looseObject({ deleted: z.boolean() })
 
 export const ToolCallParamsSchema = looseObject({ tool: z.string().min(1).max(100), args: JsonObject, requestId: Id })
 export const ToolCallResultSchema = looseObject({ result: Json.optional() })
@@ -107,7 +170,25 @@ export const METHODS = {
   'core.session.upsert': m('device_to_hub', SessionUpsertParamsSchema, SessionUpsertResultSchema, 'device', false),
   'core.sessions.sync': m('device_to_hub', SessionsSyncParamsSchema, SessionsSyncResultSchema, 'device', false),
   'core.digest.push': m('device_to_hub', DigestPushParamsSchema, DigestPushResultSchema, 'device', false),
+  'core.vault.observe': m('device_to_hub', z.object({sessionId:Id,reads:z.array(z.object({path:z.string().min(1).max(512),body:LongText})).max(100).default([]),writes:z.array(z.object({path:z.string().min(1).max(512),body:LongText,base_revision:z.number().int().min(0).optional()})).max(100).default([])}),z.object({accepted:z.number().int(),results:z.array(Json)}),'device',true),
   // hub → device
+  'node.workspace.list': m('hub_to_device', z.object({}), z.object({
+    defaultCwd: z.string().max(4_096),
+    permissionMode: z.enum(['read', 'write', 'full']),
+    /** Device-local known workspaces, most recently used first. */
+    recentProjects: z.array(z.string().max(4_096)).max(50),
+    home: z.string().max(4_096).optional(),
+  }), 'device', false),
+  /** Read-only directory browser over the DEVICE's own filesystem (the device is the authority; the hub never reads local paths). */
+  'node.workspace.browse': m('hub_to_device', WorkspaceBrowseParamsSchema, WorkspaceBrowseResultSchema, 'device', false),
+  /** Create one directory on the device: under `parent` (the folder the browser shows) or the device's default workspace root. */
+  'node.workspace.create': m('hub_to_device', WorkspaceCreateParamsSchema, z.object({ cwd: z.string().max(4_096) }), 'device', true),
+  'node.agent.catalog': m('hub_to_device', looseObject({ agentId: Id }), AgentCatalogSchema, 'device', false),
+  /** Create one Bot on the device's runtime (a side effect: never auto-retried after a disconnect). */
+  'node.bot.create': m('hub_to_device', BotCreateParamsSchema, BotCreateResultSchema, 'device', true),
+  /** Delete one Bot runtime object (a side effect: never auto-retried after a disconnect). */
+  'node.bot.delete': m('hub_to_device', BotDeleteParamsSchema, BotDeleteResultSchema, 'device', true),
+  'node.session.configure': m('hub_to_device', SessionConfigureParamsSchema, SessionOpenResultSchema, 'device', true),
   'node.ping': m('hub_to_device', PingParamsSchema, PingResultSchema, 'device', false),
   'node.session.list': m('hub_to_device', SessionListParamsSchema, SessionListResultSchema, 'device', false),
   'node.session.open': m('hub_to_device', SessionOpenParamsSchema, SessionOpenResultSchema, 'device', true),
@@ -120,6 +201,19 @@ export const METHODS = {
   'node.session.ask': m('hub_to_device', SessionAskParamsSchema, SessionAskResultSchema, 'device', false),
   'node.session.transcript': m('hub_to_device', SessionTranscriptParamsSchema, SessionTranscriptResultSchema, 'device', false),
   'node.session.digest_pull': m('hub_to_device', DigestPullParamsSchema, DigestPullResultSchema, 'device', false),
+  // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ─────────────────────────────────────────────
+  /** Read-only child-session catalog of one platform session; `supported:false` = engine has no subagent API. */
+  /** Read-only file access for the inspector panel (device scopes apply). */
+  'node.file.read': m('hub_to_device', FileReadParamsSchema, FileReadResultSchema, 'device', false),
+  'node.file.list': m('hub_to_device', FileListParamsSchema, FileListResultSchema, 'device', false),
+  'node.terminal.open': m('hub_to_device', TerminalOpenParamsSchema, TerminalInfoSchema, 'device', true),
+  'node.terminal.input': m('hub_to_device', TerminalInputParamsSchema, TerminalOkSchema, 'device', true),
+  'node.terminal.resize': m('hub_to_device', TerminalResizeParamsSchema, TerminalOkSchema, 'device', false),
+  'node.terminal.read': m('hub_to_device', TerminalReadParamsSchema, TerminalReadResultSchema, 'device', false),
+  'node.terminal.close': m('hub_to_device', TerminalCloseParamsSchema, TerminalCloseResultSchema, 'device', true),
+  'node.subagent.list': m('hub_to_device', SubagentListParamsSchema, SubagentListResultSchema, 'device', false),
+  /** Continue one `continuable` child (a side effect: never auto-retried after a disconnect). */
+  'node.subagent.prompt': m('hub_to_device', SubagentPromptParamsSchema, SubagentPromptResultSchema, 'device', true),
   'node.lease.acquire': m('hub_to_device', LeaseAcquireParamsSchema, LeaseAcquireResultSchema, 'device', true),
   'node.lease.release': m('hub_to_device', LeaseReleaseParamsSchema, LeaseReleaseResultSchema, 'device', true),
   'node.tool.call': m('hub_to_device', ToolCallParamsSchema, ToolCallResultSchema, 'device', true),

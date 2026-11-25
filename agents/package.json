@@ -12,7 +12,7 @@
     "./core": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./package.json": "./package.json"
   },
-  "files": ["dist", "cordis.patch.yml"],
+  "files": ["dist", "runtime", "cordis.patch.yml"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

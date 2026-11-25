@@ -21,7 +21,7 @@ let sharedPg: EmbeddedDb | undefined
 export interface Env {
   db: Db; hub: Hub; auth: AuthService; store: SessionStore; fanout: Fanout; app: FastifyInstance; cfg: Config; maint: Maintenance; core: Core
   base: string; wsUrl: string; logs: string[]
-  http(method: string, path: string, opts?: { body?: unknown; token?: string | null; headers?: Record<string, string> }): Promise<{ status: number; body: any }>
+  http(method: string, path: string, opts?: { body?: unknown; token?: string | null; headers?: Record<string, string>; query?: Record<string, string | number | boolean | undefined> }): Promise<{ status: number; body: any }>
   pairDevice(name?: string, role?: 'device' | 'client', scope?: TokenScope): Promise<{ deviceId: string; token: string }>
   close(): Promise<void>
 }
@@ -48,7 +48,8 @@ export async function makeEnv(over: Record<string, string> = {}, boot: { docNow?
       const tok = opts.token === undefined ? ADMIN : opts.token
       if (tok) headers['authorization'] = 'Bearer ' + tok
       if (opts.body !== undefined) headers['content-type'] = 'application/json'
-      const r = await fetch(base + path, { method, headers, ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}) })
+      const qs = opts.query ? Object.entries(opts.query).filter(([, v]) => v !== undefined).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&') : ''
+      const r = await fetch(base + path + (qs ? (path.includes('?') ? '&' : '?') + qs : ''), { method, headers, ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}) })
       const text = await r.text()
       let body: unknown = text
       try { body = JSON.parse(text) } catch { /* not json */ }
@@ -68,9 +69,9 @@ export async function stopShared(): Promise<void> { if (sharedPg) { await shared
 export function deviceInfo(name: string) {
   return { id: 'local-' + name, name, platform: 'linux' as const, os: { name: 'linux' }, app: { name: 'test', version: '0' } }
 }
-export function nodeHello(name = 'test-dev', revision = 1, agents?: unknown[]): NodeHello {
+export function nodeHello(name = 'test-dev', revision = 1, agents?: unknown[], tools: unknown[] = []): NodeHello {
   return {
-    device: deviceInfo(name), presence: { state: 'online' }, tools: [], revision,
+    device: deviceInfo(name), presence: { state: 'online' }, tools: tools as NodeHello['tools'], revision,
     agents: (agents as NodeHello['agents'] | undefined) ?? [{ id: 'agent-1', kind: 'cli', engine: { runtime: 'claude' }, state: 'ready', capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false } }],
     paths: { home: { path: '/tmp/h', source: 'default' }, vault: { path: '/tmp/v', source: 'default' }, workspace: { path: '/tmp/w', source: 'default' }, denied: ['~/.claude'] },
   }
@@ -91,6 +92,8 @@ export class TestDevice {
   readonly name: string
   /** custom agent declarations sent in core.hello (default: one `agent-1`, fork none, ask digest) */
   agents: unknown[] | undefined
+  /** custom device tool declarations sent in core.hello (default: none) */
+  tools: unknown[] | undefined
   constructor(env: Env, token: string, name = 'test-dev') { this.env = env; this.token = token; this.name = name }
   async connect(opts: { hello?: boolean; revision?: number } = {}): Promise<any> {
     this.ws = new WebSocket(this.env.wsUrl, { maxPayload: 64 * 1024 * 1024 })
@@ -102,7 +105,7 @@ export class TestDevice {
     return this.hello(opts.revision)
   }
   hello(revision = 1) {
-    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node: nodeHello(this.name, revision, this.agents) })
+    return this.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: this.token, client: { kind: 'node', version: '0' }, node: nodeHello(this.name, revision, this.agents, this.tools ?? []) })
   }
   private async onMsg(text: string): Promise<void> {
     const f = JSON.parse(text) as Frame
@@ -169,5 +172,5 @@ export async function openSse(url: string, token: string | null, headers: Record
       ended = true
     })()
   }
-  return { status: res.status, msgs, abort: () => ac.abort(), get ended() { return ended } }
+  return { status: res.status, headers: res.headers, msgs, abort: () => ac.abort(), get ended() { return ended } }
 }

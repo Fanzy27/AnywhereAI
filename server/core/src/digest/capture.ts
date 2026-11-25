@@ -6,7 +6,7 @@
  *  - tools    = counts per tool name; files = distinct paths of root edit tools (cap 20 stored, total counted)
  *  - sub-agent (agentPath non-empty) events are ignored entirely: sub-agent turns are not part of the root digest
  */
-import { LIMITS } from '@anywhereai/protocol'
+import { LIMITS, nativeQuestionReply } from '@anywhereai/protocol'
 import { headTail } from './summarize.ts'
 
 export interface TurnEvent { seq: number; kind: string; payload: Record<string, unknown>; agentPath: string[]; receivedAt: number }
@@ -78,6 +78,7 @@ export class TurnFold {
     this.firstSeq ??= e.seq
     switch (e.kind) {
       case 'user_message': {
+        if (typeof p['input'] === 'string' && nativeQuestionReply(p['input'])) break
         this.content = true; this.closeBlock()
         if (this.query === undefined && typeof p['input'] === 'string') { this.query = p['input']; this.origin = originLabel(p['origin']) }
         break

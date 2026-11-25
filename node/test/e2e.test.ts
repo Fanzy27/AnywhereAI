@@ -64,7 +64,7 @@ test('e2e: pairing -> hello -> discovery -> open -> stream with seq/source dedup
     const work = cwd('work')
     const opened = await hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: work, writes: true, title: 'task A', sessionId: 'S1' })
     assert.equal(opened.session.writes, true)
-    await assert.rejects(hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: work, writes: true, sessionId: 'S2' }), (e: any) => e.code === 'E_WRITE_LEASE_TAKEN' && e.details.holder.sessionId === 'S1')
+    assert.equal((await hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: work, writes: true, sessionId: 'S2' })).session.writes,true)
     const ro = await hub.call('node.session.open', { agentId: 'claude-1', mode: 'new', cwd: work, writes: false, sessionId: 'S3' })
     assert.equal(ro.session.writes, false, 'read-only sessions are fine')
 
@@ -106,9 +106,10 @@ test('e2e: pairing -> hello -> discovery -> open -> stream with seq/source dedup
     await waitFor(() => hub.eventsOf('S1').filter((e) => e.draft.kind === 'user_message').length >= 4, 8000, 'queued input delivered')
 
     // 8. hub cannot make the node run things
-    await assert.rejects(hub.call('node.tool.call', { tool: 'exec', args: { cmd: 'rm -rf /' }, requestId: 'r1' }), (e: any) => e.code === 'E_FORBIDDEN')
+    await assert.rejects(hub.call('node.tool.call', { tool: 'exec', args: { cmd: 'rm -rf /' }, requestId: 'r1' }), (e: any) => e.code === 'E_TOOL_NOT_DECLARED')
     await assert.rejects(hub.call('node.exec', {}), (e: any) => e.code === 'E_UNSUPPORTED_METHOD')
-    await assert.rejects(hub.call('node.session.fork', { sessionId: 'S1' }), (e: any) => e.code === 'E_UNSUPPORTED_METHOD', 'catalogued but unregistered')
+    // `node.session.fork` is a real method now: an adapter without native fork answers E_FORK_UNSUPPORTED.
+    await assert.rejects(hub.call('node.session.fork', { sessionId: 'S1' }), (e: any) => e.code === 'E_FORK_UNSUPPORTED', 'the fake adapter has no fork')
 
     // 9. archive releases the lease
     await hub.call('node.session.archive', { sessionId: 'S1' })

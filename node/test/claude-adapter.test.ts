@@ -22,9 +22,9 @@ test('claude adapter: prompt -> events validate against protocol schema; resume 
   await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
   assert.equal(await s.whenEngineRef(), 'old-id-r', 'resume may mint a new id')
   for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, `schema: ${e.kind}`)
-  assert.deepEqual(evs.map((e) => e.kind), ['user_message', 'model', 'usage', 'text_delta', 'turn_ended'])
+  assert.deepEqual(evs.map((e) => e.kind), ['user_message', 'turn_started', 'model', 'usage', 'text_delta', 'turn_ended'])
   const srcs = evs.map((e) => e.source!.seq)
-  assert.deepEqual(srcs, [0, 1, 2, 3, 4], 'source counter is dense and monotonic')
+  assert.deepEqual(srcs, [0, 1, 2, 3, 4, 5], 'source counter is dense and monotonic')
   assert.equal(s.state(), 'idle')
   await a.dispose()
   delete process.env.ANTHROPIC_API_KEY
@@ -90,4 +90,52 @@ test('claude adapter: idle reclaim ends the process; blocked while a request is 
 test('claude adapter: detect on a missing binary is found:false', async () => {
   const a = createClaudeAdapter({ command: '/nonexistent/claude' })
   assert.deepEqual(await a.detect(), { found: false, signedIn: 'unknown' })
+})
+
+test('claude adapter: static catalogue fallback (aliases + effort levels) and real tool arguments (never an empty {})', async () => {
+  const missing = createClaudeAdapter({ command: '/nonexistent/claude' })
+  const fallback = await missing.catalog()
+  assert.equal(fallback.source, 'static')
+  assert.deepEqual(fallback.models.map((m) => m.id), ['default', 'opus', 'sonnet', 'haiku'])
+  assert.deepEqual(fallback.models.find((m) => m.id === 'sonnet')!.efforts, ['low', 'medium', 'high', 'max'])
+  assert.equal(fallback.canSwitch, true)
+  const a = createClaudeAdapter(spec)
+  assert.equal(a.defaultModel!(), 'default')
+  const s = await a.open({ sessionId: 's-cat', cwd: cwd(), model: 'sonnet', effort: 'high' })
+  const evs: SessionEventDraft[] = []
+  s.onEvent((e) => evs.push(e))
+  await s.prompt('77777777-7777-4777-8777-777777777777', 'NEEDTOOL')
+  await waitFor(() => evs.some((e) => e.kind === 'tool_call_started'))
+  const started = evs.find((e) => e.kind === 'tool_call_started')!
+  assert.ok(started.kind === 'tool_call_started' && started.input !== undefined)
+  assert.deepEqual(JSON.parse((started as any).input), { command: 'rm -rf /tmp/x' })
+  assert.notEqual((started as any).input, '{}')
+  await waitFor(() => evs.some((e) => e.kind === 'app_request'))
+  await s.answer((evs.find((e) => e.kind === 'app_request') as any).requestId, { decision: 'deny' })
+  await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+  await a.dispose()
+})
+
+test('claude adapter: catalogue comes from the CLI list_models and shows concrete model versions', async () => {
+  const a = createClaudeAdapter(spec)
+  try {
+    const cat = await a.catalog()
+    assert.equal(cat.source, 'runtime', 'the CLI answered list_models; this is a live capability, not the static fallback')
+    const opus = cat.models.find((m) => m.id === 'opus')
+    assert.ok(opus, 'opus alias present: ' + JSON.stringify(cat.models))
+    assert.match(opus!.name, /Opus 5\.5/, 'display name keeps the human label: ' + opus!.name)
+    assert.match(opus!.name, /claude-opus-5\.5/, 'display name carries the concrete version: ' + opus!.name)
+    assert.deepEqual(opus!.efforts, ['low', 'medium', 'high', 'xhigh', 'max'])
+    const def = cat.models.find((m) => m.id === 'default')
+    assert.equal(def?.default, true)
+    // A second alias for the same concrete model stays selectable (existing sessions may store it) but is labelled with
+    // the alias and the concrete version, never an ambiguous duplicate.
+    const haiku = cat.models.find((m) => m.id === 'haiku')
+    assert.ok(haiku, 'haiku alias kept: ' + JSON.stringify(cat.models))
+    assert.match(haiku!.name, /\(haiku\)/, haiku!.name)
+    assert.match(haiku!.name, /claude-sonnet-5\.5/, haiku!.name)
+    // listModels and catalog agree (same probe/cache)
+    const list = await a.listModels()
+    assert.equal(list.length, cat.models.length)
+  } finally { await a.dispose() }
 })

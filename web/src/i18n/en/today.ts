@@ -79,5 +79,9 @@ export default {
   "home.embed.noDoc": "Embedded document not found: “{target}”",
   "home.embed.noSection": "Section not found: “{target}”",
   "home.embed.open": "Open source",
-  "home.embed.more": "Long content — open the source to see all"
+  "home.embed.more": "Long content — open the source to see all",
+  "today.tl.due": "Due {date}",
+  "today.tl.dueToday": "Due today",
+  "today.tl.dueOverdue": "Due {date} · {n}d overdue",
+  "today.tl.noDue": "No due date",
 } as Record<string, string>

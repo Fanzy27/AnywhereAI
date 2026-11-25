@@ -14,6 +14,8 @@ import { setStatusBarDark } from './native'
 import { docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
+import { withBodyNodes } from './allFiles'
+import { useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources } from '../features/live/useLive'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
 interface ApproveOptions { edited?: boolean; title?: string; agentId?: string; events?: CalEvent[] }
@@ -24,6 +26,7 @@ const readDocumentMeta = (): Record<string, DocumentMeta> => {
 const applyDocumentMeta = (nodes: DocNode[], metadata: Record<string, DocumentMeta>): DocNode[] => nodes.map((node) => ({ ...node, ...metadata[node.path], ...(node.children ? { children: applyDocumentMeta(node.children, metadata) } : {}) }))
 
 const flatDocs = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flatDocs(n.children) : [])])
+const removeDocNode = (nodes: DocNode[], path: string): DocNode[] => nodes.filter(n => n.path !== path).map(n => n.children ? { ...n, children: removeDocNode(n.children, path) } : n)
 const CAL_RE = /^calendar\/\d{4}-\d{2}$/
 /** Calendar docs created at runtime (one per month) need a tree node, or the Docs page cannot list them. */
 function withCalendarNodes(docsIn: DocNode[], paths: string[], lang: Lang): DocNode[] {
@@ -31,7 +34,7 @@ function withCalendarNodes(docsIn: DocNode[], paths: string[], lang: Lang): DocN
   const have = new Set(flatDocs(docs).map((n) => n.path))
   const missing = paths.filter((p) => CAL_RE.test(p) && !have.has(p)).sort()
   if (!missing.length) return withJournalNodes(docs, paths, have, lang)
-  const node = (path: string): DocNode => ({ id: 'd_cal_' + path.slice(9).replace('-', '_'), title: lang === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, path, type: 'calendar', zone: 'open', updatedAt: localIso(NOW), by: 'human' })
+  const node = (path: string): DocNode => ({ id: 'd_cal_' + path.slice(9).replace('-', '_'), title: lang === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, path, type: 'calendar', zone: 'open', updatedAt: localIso(new Date()), by: 'human' })
   const folder = docs.find((n) => n.path === 'calendar')
   if (!folder) return withJournalNodes([...docs, { id: 'd_calendar', title: lang === 'zh' ? '日历' : 'Calendar', path: 'calendar', type: 'folder', zone: 'open', children: missing.map(node) }], paths, have, lang)
   return withJournalNodes(docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...missing.map(node)].sort((a, b) => a.path.localeCompare(b.path)) } : n), paths, have, lang)
@@ -41,7 +44,7 @@ function withJournalNodes(docs: DocNode[], paths: string[], have: Set<string>, l
   const want = paths.filter((p) => { const i = parseShardPath(p); return i?.ok && !have.has(p) }).sort()
   if (!want.length) return docs
   const type = (k: string) => k === 'daily' ? 'daily' : k === 'week' ? 'review-week' : 'review-month'
-  const nodes = want.map((path): DocNode => ({ id: 'd_jr_' + path.replace(/[^\w]+/g, '_'), title: path.slice(path.lastIndexOf('/') + 1), path, type: type(parseShardPath(path)!.kind), zone: 'open', updatedAt: localIso(NOW), by: 'human' }))
+  const nodes = want.map((path): DocNode => ({ id: 'd_jr_' + path.replace(/[^\w]+/g, '_'), title: path.slice(path.lastIndexOf('/') + 1), path, type: type(parseShardPath(path)!.kind), zone: 'open', updatedAt: localIso(new Date()), by: 'human' }))
   const folder = docs.find((n) => n.path === 'journal')
   if (!folder) return [...docs, { id: 'd_journal', title: lang === 'zh' ? '日记' : 'Journal', path: 'journal', type: 'folder', zone: 'open', children: nodes }]
   return docs.map((n) => n === folder ? { ...n, children: [...(n.children ?? []), ...nodes] } : n)
@@ -92,6 +95,8 @@ interface Store extends Mock {
   removeTask: (id: string) => void
   documentBodies: Record<string, string>
   putDocumentBody: (path: string, body: string | undefined, metadata?: DocumentMeta) => void
+  /** A server-confirmed body, without producing a second HTTP write. */
+  hydrateDocumentBody: (path: string, body: string | undefined) => void
   /** Files that appeared outside the app (Finder / git / sync; the future vault scanner calls this). Unknown `.md` paths get a body, existing ones are left alone. Returns the new paths. */
   syncExternalFiles: (files: ExternalFile[]) => string[]
   // prefs
@@ -127,31 +132,36 @@ const initialTheme = (): ThemePref => {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
+  const hub = useHub(), live = Boolean(hub)
+  const liveRef = useRef(live); liveRef.current = live
+  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveSources = useLiveSources()
+  const clockNow = () => liveRef.current ? new Date() : NOW
+  const emptyData = (): Mock => ({devices:[],agents:[],tasks:[],inbox:[],events:[],todos:[],settled:[],docs:[],sources:[],chat:[],sessions:[]})
   const [lang, setLangState] = useState<Lang>(initialLang)
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
   const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
-    try { return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
+    try { if (live) return {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
   })
-  const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
+  const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = live ? emptyData() : buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
   // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang].
   // `todos` / `events` below are a derived index of those bodies; every mutation is a patch of a doc.
   const overridesRef = useRef(documentBodies)
   const langRef = useRef(lang); langRef.current = lang
   const dataRef = useRef(data); dataRef.current = data
-  const bodyOf = useCallback((path: string): string | undefined => overridesRef.current[path] ?? BODIES[langRef.current][path], [])
-  const docInfos = useCallback((): DocInfo[] => docOrder(dataRef.current.docs, [...Object.keys(BODIES[langRef.current]), ...Object.keys(overridesRef.current)]), [])
+  const bodyOf = useCallback((path: string): string | undefined => overridesRef.current[path] ?? (liveRef.current ? undefined : BODIES[langRef.current][path]), [])
+  const docInfos = useCallback((): DocInfo[] => docOrder(dataRef.current.docs, [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]), [])
   const liveIndex = useCallback(() => buildIndex(docInfos(), bodyOf), [docInfos, bodyOf])
-  const { todos, events } = useMemo(() => buildIndex(docOrder(data.docs, [...Object.keys(BODIES[lang]), ...Object.keys(documentBodies)]), (p) => documentBodies[p] ?? BODIES[lang][p]), [data.docs, documentBodies, lang])
-  useEffect(() => { try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies])
-  useEffect(() => { try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta])
+  const { todos, events } = useMemo(() => buildIndex(docOrder(data.docs, [...Object.keys(live ? {} : BODIES[lang]), ...Object.keys(documentBodies)]), (p) => documentBodies[p] ?? (live ? undefined : BODIES[lang][p])), [data.docs, documentBodies, lang, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta])
   /** Apply a document change locally (state + persisted bodies). Everything else goes through `putDocumentBody`, which also hands the change to the DocBackend. */
   const putLocal = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
     const next = { ...overridesRef.current }; if (body === undefined) delete next[path]; else next[path] = body
     overridesRef.current = next; setDocumentBodies(next)
-    const change = { [path]: metadata ?? { updatedAt: localIso(NOW), by: 'human' as const } }
+    const change = { [path]: metadata ?? { updatedAt: localIso(clockNow()), by: 'human' as const } }
     setDocumentMeta((current) => ({ ...current, ...change }))
-    setData((current) => ({ ...current, docs: applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
+    setData((current) => ({ ...current, docs: body === undefined ? removeDocNode(current.docs, path) : applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
   // DocBackend seam: demo mode = localBackend (docSync.push is a no-op, behaviour unchanged); live mode = POST /docs/commit (features/live/docSync.ts)
   const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => { putLocal(path, body, metadata); docSync.push(path, body) }, [putLocal])
@@ -160,7 +170,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const f of files) {
       const path = normalizeExternalPath(f.path)
       if (!path || bodyOf(path) !== undefined || added.includes(path)) continue
-      putDocumentBody(path, f.body ?? '', { updatedAt: localIso(NOW), by: 'human' }); added.push(path)
+      putDocumentBody(path, f.body ?? '', { updatedAt: localIso(clockNow()), by: 'human' }); added.push(path)
     }
     return added
   }, [bodyOf, putDocumentBody])
@@ -180,7 +190,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (after === cur) continue
       const node = flatDocs(dataRef.current.docs).find((n) => n.path === path)
       rec.push({ path, before, after, meta: node ? { updatedAt: node.updatedAt, by: node.by } : undefined, inverses: mine.map((e) => e.inverse).filter((f): f is (md: string) => string => !!f).reverse() })
-      putDocumentBody(path, after, { updatedAt: localIso(NOW), by: 'human' })
+      putDocumentBody(path, after, { updatedAt: localIso(clockNow()), by: 'human' })
     }
     if (!rec.length) return null
     return () => { for (const r of rec) { const now = bodyOf(r.path); if (now === r.after) putDocumentBody(r.path, r.before, r.meta); else if (r.inverses.length && now !== undefined) putDocumentBody(r.path, r.inverses.reduce((md, f) => f(md), now)) } }
@@ -192,7 +202,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /** Edits that make `next` true in the calendar docs (create / patch in place / move to another month's doc). */
   const eventEdits = useCallback((prev: CalEvent | undefined, next: CalEvent): DocEdit[] => {
     const ev = without(next, 'doc') as CalEvent
-    const add = (path: string): DocEdit => ({ path, create: () => newCalendarDoc(path.slice(9), langRef.current === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, localIso(NOW).slice(0, 10)), update: (md) => appendEvent(md, ev, { docPath: path }), inverse: (md) => removeEvent(md, ev.id, { docPath: path }) })
+    const add = (path: string): DocEdit => ({ path, create: () => newCalendarDoc(path.slice(9), langRef.current === 'zh' ? `${path.slice(9)} 日历` : `${path.slice(9)} calendar`, localIso(clockNow()).slice(0, 10)), update: (md) => appendEvent(md, ev, { docPath: path }), inverse: (md) => removeEvent(md, ev.id, { docPath: path }) })
     if (!prev) return [add(eventDocPath(ev))]
     const from = prev.doc?.path ?? eventDocPath(prev), to = isCalendarPath(from) ? eventDocPath(ev) : from
     if (from === to) return [{ path: from, update: (md) => applyEventPatch(md, prev.id, fullPatch(prev, ev), { docPath: from }), inverse: (md) => applyEventPatch(md, prev.id, fullPatch(ev, without(prev, 'doc') as CalEvent), { docPath: from }) }]
@@ -216,7 +226,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const setLang = useCallback((l: Lang) => {
     localStorage.setItem('aa.lang', l); setLangState(l)
     setData((prev) => {
-      const fresh = buildMock(l)
+      if (liveRef.current) return prev
+      const fresh = liveRef.current ? emptyData() : buildMock(l)
       return { ...fresh, docs: applyDocumentMeta(withCalendarNodes(fresh.docs, Object.keys(overridesRef.current), l), documentMeta), inbox: fresh.inbox.filter((i) => prev.inbox.some((p) => p.id === i.id)), sessions: [...fresh.sessions.map((x) => { const p = prev.sessions.find((y) => y.id === x.id); return p ? { ...x, state: p.state, writes: p.writes, todoIds: p.todoIds } : x }), ...prev.sessions.filter((p) => p.id.startsWith('se_td_'))], chat: [...fresh.chat, ...prev.chat.filter((m) => m.todoId || m.id.startsWith('td_'))], tasks: [...fresh.tasks, ...prev.tasks.filter((k) => k.id.startsWith('tk_td_'))] }
     })
   }, [documentMeta])
@@ -244,9 +255,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const tr = useCallback((k: string, p?: Record<string, string | number>) => translate(lang, k, p), [lang])
   // live mode: wire the doc write-through to this store and pull the hub's documents when a hub is configured
-  const hub = useHub()
-  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
-  useEffect(() => { if (!hub) return; docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, lang: () => langRef.current, toast, t: tr }); void docSync.hydrate().catch(() => {}) }, [hub?.url, hub?.token]) // eslint-disable-line react-hooks/exhaustive-deps
+  const namespace = useRef(hub)
+  useEffect(() => { if (namespace.current === hub) return; namespace.current = hub; overridesRef.current = {}; setDocumentBodies({}); setDocumentMeta({}); setData(live ? emptyData() : buildMock(langRef.current)); docSync.reset() }, [hub])
+  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
+  useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
 
   const removeInbox = useCallback((id: string) => {
     let removed: InboxItem | undefined
@@ -265,7 +277,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const edits = [...affectedIds].flatMap((eid) => { const prev = events.find((event) => event.id === eid); const next = after.get(eid) ?? (prev && { ...prev, status: 'confirmed' as const }); return next ? eventEdits(prev, next) : [] })
     const undoDocs = editDocs(edits)
     const restore = removeInbox(id)
-    const receipt = { id: 'approval_' + id, kind: 'approval' as const, text: opts?.title?.trim() || item.title, docTitle: tr('capture.inboxDoc'), docPath: 'inbox/tasks', at: localIso(NOW), by: data.agents.find((agent) => agent.id === (opts?.agentId ?? item.agentId))?.name ?? tr('common.agent') }
+    const receipt = { id: 'approval_' + id, kind: 'approval' as const, text: opts?.title?.trim() || item.title, docTitle: tr('capture.inboxDoc'), docPath: 'inbox/tasks', at: localIso(clockNow()), by: data.agents.find((agent) => agent.id === (opts?.agentId ?? item.agentId))?.name ?? tr('common.agent') }
     setData((d) => ({ ...d, settled: [receipt, ...d.settled.filter((entry) => entry.id !== receipt.id)] }))
     const undo = () => {
       if (!settledUndos.current.has(receipt.id)) return
@@ -306,7 +318,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const proj = todo.project ? docInfos().find((d) => d.type === 'project' && d.title === todo.project && bodyOf(d.path) !== undefined) : undefined
     const path = proj?.path ?? INBOX_TASKS
     const defaultProject = defaultProjectOf(proj)
-    return editDocs([{ path, create: () => `---\ntype: tasks\ncreated: ${localIso(NOW).slice(0, 10)}\n---\n# ${tr('capture.inboxDoc')}\n\n## ${langRef.current === 'zh' ? '待办' : 'Tasks'}\n`, update: (md) => appendTodo(md, todo, { defaultProject }), inverse: (md) => removeTodo(md, todo.id, { docPath: path, defaultProject }) }])
+    return editDocs([{ path, create: () => `---\ntype: tasks\ncreated: ${localIso(clockNow()).slice(0, 10)}\n---\n# ${tr('capture.inboxDoc')}\n\n## ${langRef.current === 'zh' ? '待办' : 'Tasks'}\n`, update: (md) => appendTodo(md, todo, { defaultProject }), inverse: (md) => removeTodo(md, todo.id, { docPath: path, defaultProject }) }])
   }, [docInfos, bodyOf, editDocs, tr])
   const addTodo = useCallback((todo: Omit<TodoItem, 'id' | 'done' | 'by' | 'doc'> & { id?: string; by?: TodoItem['by'] }) => {
     const id = todo.id ?? `td_${Date.now().toString(36)}`
@@ -314,14 +326,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return id
   }, [createTodo])
   const ensureJournalDoc = useCallback((date?: string) => {
-    const day = date ?? localIso(NOW).slice(0, 10), path = journalPathOf(day)
+    const day = date ?? localIso(clockNow()).slice(0, 10), path = journalPathOf(day)
     if (bodyOf(path) !== undefined) return { path, created: false, undo: () => {} }
-    putDocumentBody(path, newJournalDoc(day, langRef.current), { updatedAt: localIso(NOW), by: 'human' })
+    putDocumentBody(path, newJournalDoc(day, langRef.current), { updatedAt: localIso(clockNow()), by: 'human' })
     return { path, created: true, undo: () => putDocumentBody(path, undefined) }
   }, [bodyOf, putDocumentBody])
   const addCapture = useCallback((text: string) => {
-    const s = { id: `s_${Date.now()}`, kind: 'capture' as const, text, docTitle: tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(NOW), by: tr('common.you') }
-    const undoDoc = createTodo({ id: s.id, text, done: false, by: 'human', due: localIso(NOW).slice(0, 10) })
+    const s = { id: `s_${Date.now()}`, kind: 'capture' as const, text, docTitle: tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(clockNow()), by: tr('common.you') }
+    const undoDoc = createTodo({ id: s.id, text, done: false, by: 'human', due: localIso(clockNow()).slice(0, 10) })
     setData((d) => ({ ...d, settled: [s, ...d.settled] }))
     const undo = () => {
       if (!settledUndos.current.has(s.id)) return
@@ -337,7 +349,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const launching = useRef(new Set<string>())
   const settleSession = useCallback((d: Mock, sessionId: string, state: SessionState): Mock => {
     const s = d.sessions.find((x) => x.id === sessionId); if (!s) return d
-    const sessions = d.sessions.map((x) => x.id === sessionId ? { ...x, state, lastAt: localIso(NOW), queued: state === 'queued' ? x.queued : 0, ...(state === 'archived' ? { writes: false } : {}) } : x)
+    const sessions = d.sessions.map((x) => x.id === sessionId ? { ...x, state, lastAt: localIso(clockNow()), queued: state === 'queued' ? x.queued : 0, ...(state === 'archived' ? { writes: false } : {}) } : x)
     const agents = d.agents.map((a) => a.id !== s.agentId || a.state === 'offline' ? a : sessions.some((x) => x.agentId === a.id && x.state === 'waiting_user') ? { ...a, state: 'waiting_user' as const } : sessions.some((x) => x.agentId === a.id && x.state === 'running') ? { ...a, state: 'working' as const } : { ...a, state: 'idle' as const, doing: undefined })
     const tasks = d.tasks.map((k) => k.id === s.taskId && k.id.startsWith('tk_td_') ? { ...k, state: state === 'running' ? 'running' as const : state === 'waiting_user' ? 'waiting_user' as const : state === 'idle' ? 'review' as const : k.state } : k)
     return { ...d, sessions, agents, tasks }
@@ -356,6 +368,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [settleSession, settleTodos])
 
   const launchTodo = useCallback((todoId: string, o: LaunchOptions = {}): LaunchResult => {
+    if (liveRef.current) { toast(langRef.current === 'zh' ? '请在对话页选择真实 Agent 发起会话' : 'Open a real agent session from Chat'); return {ok:false,code:'E_NO_AGENT'} }
     const todos = liveIndex().todos
     const todo = todos.find((x) => x.id === todoId)
     if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
@@ -368,7 +381,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (pv.mode === 'attach' && !pv.attachable.some((x) => x.id === target!.id) && !todo.sessionIds?.includes(target!.id)) return { ok: false, code: 'E_SESSION_BOUND_ELSEWHERE', sessionId: target!.id }
     if (pv.mode === 'resume' && (!target || (agent.kind === 'cli' && !target.engineRef))) return { ok: false, code: 'E_NO_ENGINE_REF', sessionId: target?.id }
     const mode = pv.mode
-    const now = localIso(NOW), stamp = Date.now().toString(36)
+    const now = localIso(clockNow()), stamp = Date.now().toString(36)
     const sessionId = target?.id ?? `se_td_${stamp}`
     const taskId = `tk_td_${stamp}`
     const queued = pv.willQueue
@@ -400,7 +413,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const summary = tr('todoLaunch.sim.result', { text: todo.text })
         setData((d) => {
           const next = settleSession(d, sessionId, 'idle')
-          return { ...next, chat: [...next.chat, { id: `td_r_${stamp}`, sessionId, role: 'agent', agentId: agent.id, text: summary, at: localIso(NOW), result: true, card: { type: 'write', docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: 'inbox/tasks', summary: tr('todoLaunch.sim.write') } }] }
+          return { ...next, chat: [...next.chat, { id: `td_r_${stamp}`, sessionId, role: 'agent', agentId: agent.id, text: summary, at: localIso(clockNow()), result: true, card: { type: 'write', docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: 'inbox/tasks', summary: tr('todoLaunch.sim.write') } }] }
         })
         settleTodos(sessionId, 'idle', { resultSummary: summary })
       }, 4700)
@@ -432,7 +445,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const spawn: TodoItem | undefined = to === 'done' && todo.recur ? { ...without(todo, 'doc'), id: `${todoId}_r${Date.now().toString(36)}`, done: false, state: 'open', sessionIds: undefined, activeSessionId: undefined, taskId: undefined, resultSummary: undefined } : undefined
     editDocs([{ ...patch, update: (md) => { const next = patch.update(md); return spawn ? appendTodo(next, spawn, { defaultProject }) : next } }])
     if (to === 'done' && todo.resultSummary) {
-      const receipt = { id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(NOW), by: data.agents.find((a) => a.id === data.sessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }
+      const receipt = { id: `td_done_${todoId}`, kind: 'approval' as const, text: todo.resultSummary, docTitle: todo.project ?? tr('capture.inboxDoc'), docPath: INBOX_TASKS, at: localIso(clockNow()), by: data.agents.find((a) => a.id === data.sessions.find((x) => x.id === todo.activeSessionId)?.agentId)?.name ?? tr('common.you') }
       setData((d) => ({ ...d, settled: [receipt, ...d.settled] }))
     }
     if (to === 'review') toast(tr('todoLaunch.toast.review'))
@@ -442,13 +455,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
   }, [liveIndex, editDocs, todoEdit])
 
+  const visibleDocs = live ? withBodyNodes([], Object.keys(documentBodies), p => documentBodies[p], lang) : data.docs
   const value: Store = useMemo(() => ({
-    ...data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
+    ...data, ...(live ? {docs:visibleDocs, devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
-    putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles,
+    putEvent, putTask, removeTask, documentBodies, putDocumentBody, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

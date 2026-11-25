@@ -18,7 +18,7 @@ function fakeHost() {
   return { host, mounts, add }
 }
 
-const cfg = (hubUrl: string, token: string) => resolveConfig({ hubUrl, token, wakeBatchMs: 15, sseBackoffInitialMs: 20, sseBackoffMaxMs: 80, boardTimeoutMs: 400 }, {})!
+const cfg = (hubUrl: string, token: string) => resolveConfig({ hubUrl, token, ownSessionIds:['platform-chief'], wakeBatchMs: 15, wakeTransport: 'sse', sseBackoffInitialMs: 20, sseBackoffMaxMs: 80, boardTimeoutMs: 400 }, {})!
 
 test('Chief agent gets the hub MCP mounted with the token; other agents are left alone', async () => {
   const hub = await startFakeHub()
@@ -88,15 +88,15 @@ test('events: SSE wake-up reaches the Chief via followup, batched; reconnects af
     bridge.start()
     for (let i = 0; i < 100 && bridge.streamState !== 'open'; i++) await new Promise((r) => setTimeout(r, 20))
     assert.equal(bridge.streamState, 'open')
-    hub.push({ id: '1', data: { type: 'session_completed', session: 'se_1', summary: 'done A' } })
-    hub.push({ id: '2', data: { type: 'session_stuck', session: 'se_2', summary: 'needs input' } })
+    hub.push({ id: '1', data: { type: 'turn_done', session: 'se_1', summary: 'done A',details:{receipt:true,replyTo:'chief',recipientSessionId:'platform-chief',requestId:'request-a'} } })
+    hub.push({ id: '2', data: { type: 'turn_done', session: 'se_2', summary: 'done B',details:{receipt:true,replyTo:'chief',recipientSessionId:'platform-chief',requestId:'request-b'} } })
     hub.push({ event: 'ping', data: '{}' })
     for (let i = 0; i < 100 && chief.followups.length === 0; i++) await new Promise((r) => setTimeout(r, 20))
     await bridge.drain()
     assert.equal(chief.followups.length, 1, 'two events in one window -> one wake')
     const wake = chief.followups[0] as { text: string; kind: string }
     assert.equal(wake.kind, 'anywhere-event')
-    assert.match(wake.text, /x2/); assert.match(wake.text, /done A/); assert.match(wake.text, /needs input/)
+    assert.match(wake.text, /x2/); assert.match(wake.text, /done A/); assert.match(wake.text, /done B/)
     hub.dropEvents()
     for (let i = 0; i < 100 && hub.seen.eventConnects.length < 2; i++) await new Promise((r) => setTimeout(r, 20))
     assert.equal(hub.seen.eventConnects.length, 2)
@@ -112,7 +112,7 @@ test('events with no live Chief session are counted as dropped, not thrown', asy
   try {
     bridge.start()
     for (let i = 0; i < 100 && bridge.streamState !== 'open'; i++) await new Promise((r) => setTimeout(r, 20))
-    hub.push({ id: '9', data: { type: 'x', summary: 'y' } })
+    hub.push({ id: '9', data: { type: 'turn_done',sessionId:'worker', summary: 'y',details:{receipt:true,replyTo:'chief',recipientSessionId:'platform-chief',requestId:'request-y'} } })
     for (let i = 0; i < 100 && bridge.stats.eventsSeen < 1; i++) await new Promise((r) => setTimeout(r, 20))
     await bridge.drain()
     assert.equal(bridge.stats.wakesDropped, 1)

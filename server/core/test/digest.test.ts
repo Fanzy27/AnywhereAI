@@ -318,3 +318,45 @@ test('TurnFold unit: commentary-phase text loses to a final-phase block; the las
   assert.equal(g.result()?.reply?.text, 'complete message'); assert.equal(g.result()?.queryText, 'hello')
   assert.equal(new TurnFold().result(), undefined, 'no turn_ended => no result')
 })
+
+test('device digest cursor stays independent of timeline seq and survives service reconstruction', async () => {
+  const sid = await newSession()
+  await run(sid, turnEvents(sid, { final: 'online final' }))
+  const headBefore = await q1(env, 'SELECT last_event_seq FROM session_digest_head WHERE session_id=$1', [sid])
+  assert.ok(headBefore.last_event_seq > 3)
+  const seen: number[] = []
+  dev.handlers.set('node.session.digest_pull', (p: { sessionId: string; sinceSeq: number }) => {
+    seen.push(p.sinceSeq)
+    return { entries: p.sinceSeq === 0 ? [{ sessionId: sid, turn: 1, queryText: 'offline', replyText: 'offline final', replyLen: 13, replyTruncated: false, outcome: 'done' }] : [], throughSeq: 3, hasMore: false }
+  })
+  try {
+    assert.equal(await digest().pullFromDevice(sid), 1)
+    assert.equal(await digest().pullFromDevice(sid), 0)
+    assert.deepEqual(seen, [0, 3])
+    const h = await q1(env, 'SELECT device_digest_seq,last_event_seq FROM session_digest_head WHERE session_id=$1', [sid])
+    assert.equal(h.device_digest_seq, 3); assert.equal(h.last_event_seq, headBefore.last_event_seq)
+    assert.deepEqual((await rows(sid)).map(r => r.turn), [0, 1])
+    const { DigestService } = await import('../src/digest/service.ts')
+    const fresh = new DigestService({ db: env.db, log: env.hub.log, store: env.store, callDevice: (id, p) => env.hub.callDevice(id, 'node.session.digest_pull', p) })
+    assert.equal(await fresh.pullFromDevice(sid), 0)
+    assert.equal(seen.at(-1), 3)
+  } finally { dev.handlers.delete('node.session.digest_pull') }
+})
+
+test('reconnect automatically pulls offline ledger entries without timeline changes', async () => {
+  const sid = await newSession()
+  const before = (await env.store.require(sid)).last_seq
+  let calls = 0
+  dev.handlers.set('node.session.digest_pull', (p: { sessionId: string; sinceSeq: number }) => {
+    if (p.sessionId !== sid) return { entries: [], throughSeq: p.sinceSeq, hasMore: false }
+    calls++
+    return { entries: p.sinceSeq === 0 ? [{ sessionId: sid, turn: 0, replyText: 'offline-only', replyLen: 12, replyTruncated: false, outcome: 'done' }] : [], throughSeq: 42, hasMore: false }
+  })
+  try {
+    dev.close(); await waitFor(() => !env.hub.isOnline(devId)); await dev.connect()
+    await waitFor(async () => (await rows(sid)).length === 1)
+    assert.ok(calls > 0)
+    assert.equal((await env.store.require(sid)).last_seq, before)
+    assert.equal((await rows(sid))[0].reply_text, 'offline-only')
+  } finally { dev.handlers.delete('node.session.digest_pull') }
+})

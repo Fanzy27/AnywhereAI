@@ -23,6 +23,7 @@ export default {
   "nav.more": "More",
   "shell.nav": "Main navigation",
   "shell.search": "Search or run a command",
+  "shell.pageActions": "Page actions",
   "shell.notifications": "Notifications",
   "shell.statusOpen": "Open the console to see agents and devices",
   "shell.working": "{n} working",

@@ -3,11 +3,19 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
+const { createSetupRuntime } = require('./setup.cjs')
 
+// The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
+// Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
+app.commandLine.appendSwitch('disable-background-timer-throttling')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+if (process.env.AA_SHELL_DATA) app.setPath('userData', process.env.AA_SHELL_DATA)
+let uiOrigin
 const DEV = process.argv.includes('--dev')
 const DEV_URL = process.env.AA_DEV_URL || 'http://127.0.0.1:5180/'
 const SHORTCUT = process.env.AA_CAPTURE_SHORTCUT || 'CommandOrControl+Shift+Space'
@@ -42,7 +50,7 @@ const saveState = () => {
 const onScreen = (b) => screen.getAllDisplays().some(({ workArea: a }) =>
   b.x + b.width > a.x + 80 && b.x < a.x + a.width - 80 && b.y + b.height > a.y + 40 && b.y < a.y + a.height - 40)
 
-const isAppUrl = (url) => { try { const u = new URL(url); return u.protocol === 'file:' || (DEV && u.origin === new URL(DEV_URL).origin) } catch { return false } }
+const isAppUrl = (url) => { try { const u = new URL(url); return u.origin === uiOrigin || (DEV && u.origin === new URL(DEV_URL).origin) } catch { return false } }
 
 function createWindow() {
   const st = readState()
@@ -63,6 +71,11 @@ function createWindow() {
   // Navigation lock: the window may only ever show our own UI. Everything else opens in the system browser.
   win.webContents.on('will-navigate', (e, url) => { if (!isAppUrl(url)) { e.preventDefault(); openExternal(url) } })
   win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
+  win.webContents.on('console-message', (_event, _level, message) => {
+    // Electron reports only safe diagnostics; never echo user messages or secrets.
+    if (/Uncaught|Maximum update depth|Minified React error|Refused to/.test(message))
+      console.error('E_RENDERER_FAILURE')
+  })
 
   win.on('resize', saveState); win.on('move', saveState); win.on('maximize', saveState); win.on('unmaximize', saveState)
   // Full screen changes the traffic-light inset (it disappears), so the UI has to know.
@@ -72,7 +85,7 @@ function createWindow() {
   win.on('close', (e) => { saveState(); if (!quitting && process.platform !== 'darwin' && tray) { e.preventDefault(); win.hide() } })
   win.on('closed', () => { win = null })
 
-  if (DEV) win.loadURL(DEV_URL); else win.loadFile(WEB_INDEX)
+  if (DEV) win.loadURL(DEV_URL); else win.loadURL(uiOrigin)
   return win
 }
 
@@ -133,8 +146,30 @@ ipcMain.on('aa:badge', (_e, n) => {
 })
 ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
-const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl })
+const setup = createSetupRuntime({ app, safeStorage, webIndex: WEB_INDEX, getManager: () => deviceIpc.manager() })
+const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
+const trusted = e => { if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || !isAppUrl(e.senderFrame.url)) throw new Error('forbidden') }
+// Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
+require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: () => win, isAppUrl })
+require('./local-terminal.cjs').registerLocalTerminal({ ipcMain, trusted, app, getWindow: () => win })
+// DSH's own right sidebar (client plugins) embedded in the app's right pane.
+require('./dsh-sidebar.cjs').registerDshSidebar({ ipcMain, trusted, getWindow: () => win, setup, isAppUrl })
+// Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
+require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
+for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'configureModel', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'provisionServer']) {
+  ipcMain.handle('aa:setup:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:'E_SETUP_FAILED',message:'Setup failed'}} } })
+}
+for (const method of ['get', 'set', 'remove']) ipcMain.on('aa:secrets:' + method, (e, ...args) => { try { trusted(e); e.returnValue = {ok:true,value:setup.secretStore[method](...args)} } catch { e.returnValue = {ok:false} } })
 
+// Reminder bookkeeping (which pending requests the user was already told about). The UI's origin is a random loopback port,
+// so localStorage is wiped on every launch; this file lives in userData instead so a request is announced exactly once.
+const pendingSeenFile = () => path.join(app.getPath('userData'), 'pending-seen.json')
+ipcMain.on('aa:pending-seen:get', e => { try { trusted(e); e.returnValue = fs.readFileSync(pendingSeenFile(), 'utf8') } catch { e.returnValue = null } })
+ipcMain.on('aa:pending-seen:set', (e, value) => { try { trusted(e); if (typeof value !== 'string' || value.length > 200000) throw new Error('invalid'); JSON.parse(value); const file = pendingSeenFile(); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file + '.tmp', value, { mode: 0o600 }); fs.renameSync(file + '.tmp', file); e.returnValue = true } catch { e.returnValue = false } })
+
+// Installation preferences survive changing loopback ports; only the fixed non-secret settings key is allowed.
+ipcMain.on('aa:prefs:get', e => { try { trusted(e); e.returnValue = fs.readFileSync(path.join(app.getPath('userData'),'preferences.json'),'utf8') } catch { e.returnValue = null } })
+ipcMain.on('aa:prefs:set', (e, value) => { try { trusted(e); if (typeof value !== 'string' || value.length > 100000) throw new Error('invalid'); JSON.parse(value);const file=path.join(app.getPath('userData'),'preferences.json');fs.mkdirSync(app.getPath('userData'),{recursive:true});fs.writeFileSync(file+'.tmp',value,{mode:0o600});fs.renameSync(file+'.tmp',file);e.returnValue=true } catch {e.returnValue=false} })
 // ---------- app menu (gives macOS the standard Edit/Window commands so copy/paste/⌘Q work) ----------
 function buildMenu() {
   const mac = process.platform === 'darwin'
@@ -148,7 +183,18 @@ function buildMenu() {
 }
 
 // ---------- lifecycle ----------
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // A package without the device runtime cannot load @anywhereai/node: say so instead of silently showing the
+  // local computer as offline in the UI.
+  const deviceRuntime = path.join(process.resourcesPath, 'runtime', 'node_modules', '@anywhereai', 'node', 'dist', 'index.js')
+  if (app.isPackaged && !fs.existsSync(deviceRuntime)) {
+    dialog.showErrorBox('AnywhereAI 安装包不完整', '缺少设备运行时（resources/runtime）。请重新安装完整版本；本次启动将退出。')
+    app.quit()
+    return
+  }
+  await setup.restoreAdapters()
+  uiOrigin = await setup.startGateway()
+  await setup.status().catch(() => undefined)
   // Deny every permission request except notifications; the UI never needs camera/mic/geo from the shell.
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'notifications'))
   // Tight CSP for the packaged (file://) UI: only own files, inline styles (React style props), data: images.
@@ -157,6 +203,7 @@ app.whenReady().then(() => {
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())
 })
-app.on('before-quit', () => { quitting = true; void deviceIpc.shutdown() })
+let stopped = false
+app.on('before-quit', e => { quitting = true; if (stopped) return; e.preventDefault(); void setup.shutdown().catch(() => undefined).finally(() => { stopped = true; app.quit() }) })
 app.on('will-quit', () => globalShortcut.unregisterAll())
 app.on('window-all-closed', () => { if (process.platform !== 'darwin' && !tray) app.quit() })

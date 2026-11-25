@@ -22,6 +22,22 @@ export const LIMITS = {
     /** Default byte budget of one tool result (design: <= 8 KB). */
     toolResultBytes: 8_192,
   },
+  /** Information-source extraction pipeline (docs/backend/source-extraction-pipeline.md). */
+  extract: {
+    /** candidates one window may produce */
+    maxCandidatesPerWindow: 20,
+    /** candidates accepted by one `candidate_write` call */
+    maxDraftsPerCall: 20,
+    /** characters of one source event put into the prompt */
+    eventChars: 2_000,
+    /** characters of the whole window packet */
+    packetChars: 40_000,
+    /** window closing rules (matches information-sources §健康监控 defaults) */
+    idleMinutes: 10,
+    maxEventsPerWindow: 50,
+    /** candidates kept pending per source before new ones are deferred */
+    maxOpenCandidates: 500,
+  },
   /** Longest method name. */
   maxMethodLength: 64,
 } as const

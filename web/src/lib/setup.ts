@@ -1,0 +1,51 @@
+/** First-run orchestration. Reuses the real hub client, document pipeline and starter packs. Own work. */
+import { HubClient, ApiError } from './api/client'
+import { createHttpBackend } from './api/docBackend'
+import { normalizeHubUrl, type HubConfig } from './api/hub'
+import { type PackId } from './presets'
+import { setupDocuments, initializeSetupDocs } from './setupDocs'
+import type { Lang } from '../data/types'
+
+export interface ScanAgent { id: string; name: string; installed: boolean; path?: string; version?: string; error?: string; selected?: boolean; configured?: boolean; readiness?: 'ready' | 'needs_login' | 'unavailable' }
+export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key: string; model: string }
+export interface SetupStatus { mode?: 'local' | 'remote'; hub?: HubConfig; deviceId?: string; /** Public hub URL (remote mode target); absent in browser/local mode. */
+  serverUrl?: string; agents?: ScanAgent[]; model?: { protocol: string; url: string; model: string; configured: boolean } }
+export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: { message: string; code?: string } }
+export interface SetupBridge {
+  status(): Promise<SetupResult<SetupStatus>>
+  startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
+  connectRemote(input: { url: string; clientToken: string; pairingCode?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
+  scanAgents(): Promise<SetupResult<ScanAgent[]>>
+  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number }>>
+  openAssistant(): Promise<SetupResult<{ hub: HubConfig; sessionId: string }>>
+  enableAgents(input: { ids: string[] }): Promise<SetupResult<unknown>>
+  /** 取消接入本机 CLI Agent（Claude / Codex）：设备重启并刷新声明后，平台侧不再出现。 */
+  disconnectAgent(input: { id: string }): Promise<SetupResult<unknown>>
+  /** 连接码加入服务器：换 device/client token 并启动设备节点（桌面）。 */
+  joinRemote(input: { url: string; code: string; deviceName?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
+  /** 让 Agent 经 SSH 安装服务器并返回安装卡（URL + 两个连接码）。 */
+  provisionServer(input: { host: string; user?: string; port?: number; keyPath: string; domain?: string; installerUrl?: string; bundleUrl?: string }): Promise<SetupResult<{ ok: true; url: string; deviceCode: string; clientCode: string }>>
+}
+declare global { interface Window { aaSetup?: SetupBridge } }
+export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> { const r = await p; if (!r.ok) throw new Error(r.error.code ?? 'E_SETUP_FAILED'); return r.value }
+
+/** Health alone does not validate credentials. This also checks client role and write permission. */
+export async function checkServer(input: HubConfig): Promise<{ hub: HubConfig; devices: number; documents: number }> {
+  const url = normalizeHubUrl(input.url || '/')
+  if (url === null || !input.token.trim()) throw new ApiError('E_VALIDATION', 'invalid connection')
+  const hub = { url, token: input.token.trim() }
+  const client = new HubClient({ hub: () => hub, retries: 0 })
+  if (!(await client.health())) throw new ApiError('E_NETWORK', 'server unavailable')
+  const [devices, docs] = await Promise.all([client.get<{ devices: unknown[] }>('/api/v1/devices'), createHttpBackend(client).list()])
+  // Minting an approval checks write scope without editing a document. Its unused token expires.
+  await createHttpBackend(client).approve([{ path: 'system/home', body: null }])
+  return { hub, devices: devices.devices.length, documents: docs.length }
+}
+
+export function starterDocuments(pack: PackId, lang: Lang, selectedTypes: readonly string[]) {
+  return setupDocuments(pack, lang, new Date(), selectedTypes)
+}
+export async function initializeDocuments(hub: HubConfig, pack: PackId, lang: Lang, types: readonly string[]) {
+  const result = await initializeSetupDocs(pack, lang, new HubClient({ hub: () => hub, retries: 0 }), new Date(), types)
+  return { existing: result.preserved > 0, ...result }
+}

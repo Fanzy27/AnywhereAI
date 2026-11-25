@@ -62,6 +62,8 @@ export class SessionStream {
   setCursor(seq: number): void { if (seq > this.cursor) this.cursor = seq }
 
   start(): void { this.stopped = false; void this.connect() }
+  /** Resume a paused owner without opening a second stream when already active. */
+  resume(): void { if (this.stopped) this.start(); else this.kick() }
   stop(): void {
     this.stopped = true; this.epoch++
     this.closeSource()
@@ -153,16 +155,48 @@ export class SessionStream {
   }
 }
 
-/** Minimal fetch-based SSE source for environments without `EventSource` (Node integration checks). Same surface as SseSource. */
-export function fetchSseSource(url: string, fetchFn: typeof fetch = fetch): SseSource {
-  const listeners = new Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>()
+export interface FetchSseOptions {
+  fetchFn?: typeof fetch
+  /** Extra request headers (the whole-shell mux authenticates with `Authorization`, not a URL ticket). */
+  headers?: Record<string, string>
+  /** Caller abort (unmount / page hidden). */
+  signal?: AbortSignal
+}
+
+export interface FetchSseHandle {
+  /** false = the request itself failed (status 0 = transport error); `source` then already fired `onerror`. */
+  ok: boolean
+  status: number
+  source: SseSource
+  close(): void
+}
+
+interface SourceBase { source: SseSource; listeners: Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>; ctl: AbortController; release: () => void }
+
+/** A ready-to-use source: listeners can be attached synchronously, before the HTTP request resolves. */
+function makeSource(signal?: AbortSignal): SourceBase {
   const ctl = new AbortController()
-  const src: SseSource = { onopen: null, onerror: null, addEventListener: (t, cb) => { listeners.set(t, [...(listeners.get(t) ?? []), cb]) }, close: () => ctl.abort() }
+  const onAbort = (): void => ctl.abort()
+  signal?.addEventListener('abort', onAbort, { once: true })
+  const listeners = new Map<string, ((ev: { data?: string; lastEventId?: string }) => void)[]>()
+  const release = (): void => { signal?.removeEventListener('abort', onAbort) }
+  const source: SseSource = {
+    onopen: null, onerror: null,
+    addEventListener: (t, cb) => { listeners.set(t, [...(listeners.get(t) ?? []), cb]) },
+    close: () => { release(); ctl.abort() },
+  }
+  return { source, listeners, ctl, release }
+}
+
+async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined): Promise<{ ok: boolean; status: number }> {
+  let res: Response
+  try {
+    res = await f(url, { headers: { accept: 'text/event-stream', ...(headers ?? {}) }, signal: base.ctl.signal, cache: 'no-store' })
+  } catch { base.source.onerror?.({}); return { ok: false, status: 0 } }   // transport failure: no status; source reports the error
+  if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
   void (async () => {
     try {
-      const res = await fetchFn(url, { headers: { accept: 'text/event-stream' }, signal: ctl.signal })
-      if (!res.ok || !res.body) { src.onerror?.({}); return }
-      src.onopen?.({})
+      base.source.onopen?.({})
       const dec = new TextDecoder(); let buf = ''
       for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
         buf += dec.decode(chunk, { stream: true })
@@ -176,11 +210,27 @@ export function fetchSseSource(url: string, fetchFn: typeof fetch = fetch): SseS
             else if (line.startsWith('id:')) id = line.slice(3).trim()
             else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).replace(/^ /, '')
           }
-          for (const cb of listeners.get(type) ?? []) cb({ data, lastEventId: id })
+          for (const cb of base.listeners.get(type) ?? []) cb({ data, lastEventId: id })
         }
       }
-      if (!ctl.signal.aborted) src.onerror?.({})
-    } catch { if (!ctl.signal.aborted) src.onerror?.({}) }
+      if (!base.ctl.signal.aborted) base.source.onerror?.({})
+    } catch { if (!base.ctl.signal.aborted) base.source.onerror?.({}) }
+    finally { base.release() }
   })()
-  return src
+  return { ok: true, status: res.status }
+}
+
+/** One fetch-based SSE exchange for callers that need the HTTP status (auth detection) before reading frames. */
+export async function openFetchSse(url: string, o: FetchSseOptions = {}): Promise<FetchSseHandle> {
+  const base = makeSource(o.signal)
+  const { ok, status } = await pump(base, url, o.fetchFn ?? fetch, o.headers)
+  if (!ok) base.source.close()
+  return { ok, status, source: base.source, close: () => base.source.close() }
+}
+
+/** Minimal fetch-based SSE source (EventSource replacement). Listeners may be attached synchronously. */
+export function fetchSseSource(url: string, fetchFn: typeof fetch = fetch, o: Omit<FetchSseOptions, 'fetchFn'> = {}): SseSource {
+  const base = makeSource(o.signal)
+  void pump(base, url, fetchFn, o.headers)
+  return base.source
 }

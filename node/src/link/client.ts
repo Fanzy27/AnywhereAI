@@ -38,6 +38,8 @@ export interface HubLinkOptions {
   backoff?: { baseMs?: number; capMs?: number }
   /** Called after each successful hello with the resume cursors. */
   onCursors?: (cursors: HelloResult['cursors']) => void
+  /** Called after each successful hello with the whole result (used to adopt the hub's node-revision watermark). */
+  onHello?: (result: HelloResult) => void
   onState?: (s: LinkState) => void
   onRevoked?: () => void
   /** Test hook: extra WebSocket options. */
@@ -60,6 +62,8 @@ export class HubLink {
   private readonly pending = new Map<string, Pending>()
   private readonly handlers = new Map<string, Handler>()
   private readonly ledger = new Map<string, Settled>()
+  private readonly socketIds = new WeakMap<WebSocket, number>()
+  private nextSocketId = 0
   private inflight = new Set<string>()
   private unsent: Settled[] = []
   private flushing = false
@@ -134,6 +138,7 @@ export class HubLink {
     let ws: WebSocket
     try { ws = await this.open() } catch (e) { this.log('warn', 'connect failed', { error: String((e as Error).message) }); this.scheduleReconnect(); return }
     this.ws = ws
+    this.socketIds.set(ws, ++this.nextSocketId)
     ws.on('message', (data) => { this.onMessage(ws, typeof data === 'string' ? data : (data as Buffer).toString('utf8')) })
     ws.on('close', () => { this.onClose(ws) })
     ws.on('error', () => { /* close follows */ })
@@ -157,6 +162,7 @@ export class HubLink {
     }
     this.attempt = 0
     this.setState('online')
+    this.o.onHello?.(this.hello_)
     this.o.onCursors?.(this.hello_.cursors)
     for (const c of this.hello_.cursors) if (c.lastSource) this.outbox.pruneToCursor(c.sessionId, c.lastSource)
     clearInterval(this.hbTimer)
@@ -298,9 +304,10 @@ export class HubLink {
     const params = parsed.value.params as { tool?: string }
     if (method === 'node.tool.call') {
       const declared = new Set(this.o.hello().tools.map((t) => t.name))
-      if (typeof params.tool !== 'string' || !declared.has(params.tool)) { this.respond(ws, f.id, false, makeError('E_FORBIDDEN', 'tool not declared in node.hello', { tool: String(params.tool) })); return }
+      if (typeof params.tool !== 'string' || !declared.has(params.tool)) { this.respond(ws, f.id, false, makeError('E_TOOL_NOT_DECLARED' as never, 'tool not declared in node.hello', { tool: String(params.tool) })); return }
     }
-    const key = f.idempotencyKey ?? (METHODS[method].sideEffects ? `req:${f.id}` : undefined)
+    // Request ids belong to one socket; explicit keys survive reconnection.
+    const key = f.idempotencyKey !== undefined ? `idem:${f.idempotencyKey}` : (METHODS[method].sideEffects ? `req:${this.socketIds.get(ws)}:${f.id}` : undefined)
     if (key !== undefined && METHODS[method].sideEffects) {
       const done = this.ledger.get(key)
       if (done !== undefined) { done.ok ? this.respond(ws, f.id, true, done.result) : this.respond(ws, f.id, false, done.error!); return }
@@ -310,10 +317,10 @@ export class HubLink {
     let settled: Settled
     try {
       const result = await handler(params as never, { requestId: f.id, idempotencyKey: f.idempotencyKey })
-      settled = { id: f.id, method, idempotencyKey: key, ok: true, result: result ?? {}, at: Date.now() }
+      settled = { id: f.id, method, idempotencyKey: f.idempotencyKey, ok: true, result: result ?? {}, at: Date.now() }
     } catch (e) {
       const err = e instanceof ProtocolError ? e.toObject() : makeError('E_INTERNAL', e instanceof Error ? e.message : 'handler failed')
-      settled = { id: f.id, method, idempotencyKey: key, ok: false, error: err, at: Date.now() }
+      settled = { id: f.id, method, idempotencyKey: f.idempotencyKey, ok: false, error: err, at: Date.now() }
     }
     if (key !== undefined && METHODS[method].sideEffects) {
       this.inflight.delete(key)

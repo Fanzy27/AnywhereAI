@@ -1,0 +1,236 @@
+/** Durable Chief wake queue (P0): events/schedulers enqueue here; the bridge claims, delivers and acks. */
+import type { Db } from '../db/pool.ts'
+import type { Log } from '../util/logger.ts'
+import type { ChiefEvent } from '@anywhereai/protocol'
+import type { ProactivitySettings } from './proactivity.ts'
+
+export interface WakeRow {
+  id: number
+  kind: string
+  text: string
+  priority: number
+  hidden: boolean
+  payload: Record<string, unknown>
+  attempts: number
+  createdAt: number
+}
+
+/** P2-4 observability types (do not change the existing stats()/recent() shapes). */
+export type WakeStatus = 'pending' | 'delivered' | 'acked' | 'failed' | 'dropped'
+const WAKE_STATUSES: readonly WakeStatus[] = ['pending', 'delivered', 'acked', 'failed', 'dropped']
+const isWakeStatus = (s: string): s is WakeStatus => (WAKE_STATUSES as readonly string[]).includes(s)
+export interface WakeStatusCounts { pending: number; delivered: number; acked: number; failed: number; dropped: number; total: number }
+export interface WakeDetailedRow {
+  id: number
+  kind: string
+  text: string
+  priority: number
+  hidden: boolean
+  status: WakeStatus
+  attempts: number
+  lastError: string | null
+  claimedAt: number | null
+  ackedAt: number | null
+  availableAt: number
+  expiresAt: number | null
+  createdAt: number
+}
+export interface WakeStatsDetailed { total: number; byStatus: WakeStatusCounts; byKind: Record<string, WakeStatusCounts>; recent: WakeDetailedRow[] }
+const emptyWakeCounts = (): WakeStatusCounts => ({ pending: 0, delivered: 0, acked: 0, failed: 0, dropped: 0, total: 0 })
+const WAKE_TEXT_PREVIEW = 280
+
+export interface EnqueueInput {
+  kind: string
+  text: string
+  priority?: number
+  dedupeKey?: string
+  availableAt?: number
+  hidden?: boolean
+  payload?: Record<string, unknown>
+  expiresAt?: number
+}
+
+const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
+  turn_done: { priority: 80, wake: true },
+  task_candidate: { priority: 85, wake: true },
+  task_review: { priority: 75, wake: true },
+  task_failed: { priority: 75, wake: true },
+  approval_waiting: { priority: 60, wake: true },
+  agent_stuck: { priority: 40, wake: true },
+  task_stall: { priority: 55, wake: true },
+  morning_brief: { priority: 65, wake: true },
+  evening_brief: { priority: 65, wake: true },
+  weekly_review: { priority: 65, wake: true },
+  custom_rule: { priority: 60, wake: true },
+  task_done: { priority: 50, wake: false },
+  reminder_due: { priority: 80, wake: true },
+  todo_due: { priority: 75, wake: true },
+  calendar_soon: { priority: 70, wake: true },
+  daily_digest: { priority: 60, wake: true },
+}
+
+/** Which emitted Chief event becomes a durable wake. Unknown kinds stay board-only. */
+export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
+  const spec = WAKE_KINDS[ev.kind]
+  if (!spec?.wake) return undefined
+  // A turn_done becomes a wake only for an explicitly routed dispatch receipt; ordinary session completions stay board/digest material.
+  if (ev.kind === 'turn_done') {
+    const details = (ev.details ?? {}) as Record<string, unknown>
+    if (details['receipt'] !== true || details['replyTo'] !== 'chief') return undefined
+  }
+  // Approval waiting is an inbox card first; only the 10-minute timeout sweep wakes the Chief.
+  if (ev.kind === 'approval_waiting') return undefined
+  // Only tasks issued by the built-in Super Agent trigger acceptance/failure wakes; user/bot tasks stay quiet.
+  if (ev.kind === 'task_review' || ev.kind === 'task_failed') {
+    const details = (ev.details ?? {}) as Record<string, unknown>
+    if (details['origin'] !== 'chief') return undefined
+  }
+  const details = (ev.details ?? {}) as Record<string, unknown>
+  const dedupeKey = typeof details['candidateId'] === 'string'
+    ? `task_candidate:${details['candidateId']}`
+    : typeof details['requestId'] === 'string'
+      ? `${ev.kind}:request:${details['requestId']}`
+      : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
+  const reply = typeof ev.replySummary === 'string' ? `｜${ev.replySummary}` : ''
+  const reviewHint = ev.kind === 'task_review' ? ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。' : ''
+  return {
+    kind: ev.kind, priority: spec.priority, dedupeKey,
+    text: `${ev.summary}${reply}${reviewHint}`.slice(0, 12_000),
+    payload: { eventId: ev.id, sessionId: ev.sessionId ?? null, deviceId: ev.deviceId ?? null, taskId: ev.taskId ?? null, ...details },
+  }
+}
+
+export class ChiefWakes {
+  private readonly db: Db
+  private readonly log: Log
+  private readonly now: () => number
+  private readonly settings: ProactivitySettings | undefined
+  constructor(db: Db, log: Log, now: () => number = Date.now, settings?: ProactivitySettings) { this.db = db; this.log = log; this.now = now; this.settings = settings }
+
+  async enqueue(input: EnqueueInput): Promise<number | undefined> {
+    const now = this.now()
+    let availableAt = input.availableAt ?? now
+    if (this.settings) {
+      const s = await this.settings.get()
+      if (!s.enabled) return undefined
+      if (this.settings.kindRule(s, input.kind).enabled === false) return undefined
+      if (await this.settings.wakesToday(s) >= s.maxWakesPerDay) { this.log.warn({ kind: input.kind }, 'wake skipped: daily cap'); return undefined }
+      const cooldown = this.settings.kindRule(s, input.kind).cooldownSec ?? 0
+      if (cooldown > 0) {
+        const since = now - cooldown * 1_000
+        const sid = input.payload?.['sessionId']
+        const r = await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND created_at >= $2${typeof sid === 'string' ? " AND payload->>'sessionId'=$3" : ''}`,
+          typeof sid === 'string' ? [input.kind, since, sid] : [input.kind, since])
+        if (Number(r.rows[0]?.n ?? 0) > 0) { this.log.info({ kind: input.kind }, 'wake skipped: cooldown'); return undefined }
+      }
+      availableAt = this.settings.deferForQuiet(s, availableAt, input.priority ?? 50)
+    }
+    const r = await this.db.query<{ id: number }>(
+      `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,created_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+       ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 12_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), now, input.expiresAt ?? now + 86_400_000])
+    return r.rows[0]?.id
+  }
+
+  /** Atomically claim the next due pending wake. */
+  async claim(): Promise<WakeRow | undefined> {
+    if (this.settings) {
+      const s = await this.settings.get()
+      if (s.maxModelTurnsPerDay > 0 && await this.settings.modelTurnsToday(s) >= s.maxModelTurnsPerDay) return undefined
+    }
+    return this.db.tx(async (c) => {
+      const now = this.now()
+      const r = await c.query<Record<string, unknown>>(
+        `SELECT id,kind,text,priority,hidden,payload,attempts,created_at FROM chief_wakes
+          WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
+            AND (expires_at IS NULL OR expires_at > $1)
+          ORDER BY priority DESC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [now])
+      const row = r.rows[0]
+      if (!row) return undefined
+      await c.query(`UPDATE chief_wakes SET status='delivered', attempts=attempts+1, claimed_at=$1, lease_until=$2 WHERE id=$3`, [now, now + 60_000, row['id']])
+      return {
+        id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
+        hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']) + 1,
+        createdAt: Number(row['created_at']),
+      }
+    })
+  }
+
+  async ack(id: number, ok: boolean, error?: string): Promise<WakeRow | undefined> {
+    const now = this.now()
+    if (ok) {
+      const r = await this.db.query(`UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id=$2 RETURNING *`, [now, id])
+      const row = r.rows[0]
+      return row === undefined ? undefined : { id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']), hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']), createdAt: Number(row['created_at']) }
+    }
+    // Retry with backoff up to 5 attempts, otherwise leave failed for observability/UI.
+    await this.db.query(
+      `UPDATE chief_wakes SET status=CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
+              available_at=$1, last_error=$2, lease_until=NULL
+        WHERE id=$3`, [now + 5_000, (error ?? '').slice(0, 1_000), id])
+    return undefined
+  }
+
+  async stats(): Promise<{ pending: number; failed: number; acked: number }> {
+    const r = await this.db.query<{ status: string; n: string }>(`SELECT status, count(*)::text AS n FROM chief_wakes GROUP BY status`)
+    const m = new Map(r.rows.map((x) => [x.status, Number(x.n)]))
+    return { pending: m.get('pending') ?? 0, failed: m.get('failed') ?? 0, acked: m.get('acked') ?? 0 }
+  }
+
+  async recent(limit = 50): Promise<WakeRow[]> {
+    const r = await this.db.query<Record<string, unknown>>(`SELECT * FROM chief_wakes ORDER BY id DESC LIMIT $1`, [Math.min(Math.max(1, limit), 200)])
+    return r.rows.map((row) => ({
+      id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
+      hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']),
+      createdAt: Number(row['created_at']),
+    }))
+  }
+
+  /** P2-4: per-kind/status delivery aggregates for the settings observability panel; recent rows carry attempts/errors/timestamps. */
+  async statsDetailed(): Promise<WakeStatsDetailed> {
+    const r = await this.db.query<{ kind: string; status: string; n: string }>(`SELECT kind, status, count(*)::text AS n FROM chief_wakes GROUP BY kind, status`)
+    const byStatus = emptyWakeCounts()
+    const byKind: Record<string, WakeStatusCounts> = {}
+    let total = 0
+    for (const row of r.rows) {
+      const n = Number(row.n)
+      total += n
+      byStatus.total += n
+      const counts = (byKind[row.kind] ??= emptyWakeCounts())
+      counts.total += n
+      if (isWakeStatus(row.status)) { byStatus[row.status] += n; counts[row.status] += n }
+    }
+    return { total, byStatus, byKind, recent: await this.recentDetailed(50) }
+  }
+
+  /** P2-4: recent wakes with delivery diagnostics; `text` is truncated so the settings panel stays small. */
+  async recentDetailed(limit = 50): Promise<WakeDetailedRow[]> {
+    const r = await this.db.query<Record<string, unknown>>(
+      `SELECT id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at
+         FROM chief_wakes ORDER BY id DESC LIMIT $1`, [Math.min(Math.max(1, limit), 200)])
+    return r.rows.map((row) => this.toDetailed(row))
+  }
+
+  /** P2-4: put a failed wake back in the queue. attempts/last_error are kept so the delivery history stays visible. */
+  async retry(id: number): Promise<WakeDetailedRow | undefined> {
+    const r = await this.db.query<Record<string, unknown>>(
+      `UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL
+        WHERE id=$2 AND status='failed'
+        RETURNING id,kind,text,priority,hidden,status,attempts,last_error,claimed_at,acked_at,available_at,expires_at,created_at`, [this.now(), id])
+    const row = r.rows[0]
+    return row === undefined ? undefined : this.toDetailed(row)
+  }
+
+  private toDetailed(row: Record<string, unknown>): WakeDetailedRow {
+    const text = String(row['text'] ?? '')
+    const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v))
+    return {
+      id: Number(row['id']), kind: String(row['kind']), text: text.length > WAKE_TEXT_PREVIEW ? `${text.slice(0, WAKE_TEXT_PREVIEW)}…` : text,
+      priority: Number(row['priority']), hidden: Boolean(row['hidden']), status: isWakeStatus(String(row['status'])) ? String(row['status']) as WakeStatus : 'pending',
+      attempts: Number(row['attempts']), lastError: row['last_error'] === null || row['last_error'] === undefined ? null : String(row['last_error']),
+      claimedAt: num(row['claimed_at']), ackedAt: num(row['acked_at']), availableAt: num(row['available_at']) ?? Number(row['created_at']), expiresAt: num(row['expires_at']),
+      createdAt: Number(row['created_at']),
+    }
+  }
+}

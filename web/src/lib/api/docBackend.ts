@@ -8,6 +8,8 @@
 import { ApiError, errorFromResponse, type HubClient } from './client'
 import { getHub } from './hub'
 
+export type AgentAccess = 'open' | 'read' | 'none'
+
 export interface DocIssue { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
 export interface PathIssues { path: string; issues: DocIssue[] }
 export interface RemoteDoc { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }
@@ -57,7 +59,7 @@ export function createHttpBackend(client: HubClient): DocBackend {
       try {
         const r = await client.get<{ doc: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updated_at: number } }>(`/api/v1/docs/${path}`)
         return { path: r.doc.path, revision: r.doc.revision, body: r.doc.body, lang: r.doc.lang, updatedAt: r.doc.updated_at }
-      } catch (e) { if (e instanceof ApiError && e.code === 'E_NOT_FOUND') return null; throw e }
+      } catch (e) { if (e instanceof ApiError && (e.code === 'E_NOT_FOUND' || e.code === 'E_DOC_NOT_FOUND')) return null; throw e }
     },
     async commit(req) {
       const body = {

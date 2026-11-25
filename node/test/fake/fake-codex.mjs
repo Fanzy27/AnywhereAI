@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync } from 'node:fs'
 // Request log (FAKE_CODEX_LOG=<file>) so tests can prove what the node did and did not send to the engine.
 const LOG = process.env.FAKE_CODEX_LOG
 const logCall = (method, params) => { if (LOG) appendFileSync(LOG, `${JSON.stringify({ method, params })}\n`) }
+logCall('argv', { args: process.argv.slice(2) })
 const rl = createInterface({ input: process.stdin })
 const write = (o) => process.stdout.write(`${JSON.stringify(o)}\n`)
 let nextId = 100
@@ -27,7 +28,8 @@ rl.on('line', async (line) => {
   if (m.method === 'initialized') return
   if (m.method === 'thread/start') {
     const id = `thread-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd, turn: null, ephemeral: m.params?.ephemeral === true, preview: '', createdAt: 1795109035 })
-    respond({ thread: { id, ephemeral: m.params?.ephemeral === true } }); return
+    respond({ thread: { id, ephemeral: m.params?.ephemeral === true } });
+    if (m.params?.ephemeral !== true) notify('thread/name/updated', { threadId: id, threadName: 'Fake Thread Name' }); return
   }
   if (m.method === 'thread/fork') {
     const src = threads.get(m.params?.threadId)
@@ -42,6 +44,16 @@ rl.on('line', async (line) => {
   if (m.method === 'thread/list' && process.env.FAKE_CODEX_PAGES) {
     const n = Number(process.env.FAKE_CODEX_PAGES); const at = Number(m.params?.cursor ?? 0)
     respond({ data: [{ id: `p${at}`, cwd: '/w', preview: `page ${at}`, updatedAt: 1, createdAt: 1 }], nextCursor: at + 1 < n ? String(at + 1) : null, backwardsCursor: null }); return
+  }
+  // The real app-server exposes the *effective* config (what the user's CLI is actually configured with).
+  if (m.method === 'config/read') {
+    respond({ config: { model: 'gpt-mini', model_provider: 'custom', model_reasoning_effort: 'high', model_catalog_json: '/tmp/models.json' } }); return
+  }
+  if (m.method === 'model/list') {
+    respond({ data: [
+      { model: 'gpt-6.1-sol', displayName: 'GPT 6.1 Sol', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }], defaultReasoningEffort: 'low' },
+      { model: 'gpt-mini', displayName: 'GPT Mini', supportedReasoningEfforts: [] },
+    ] }); return
   }
   if (m.method === 'thread/list') { respond({ data: [...threads.entries()].filter(([, t]) => !t.ephemeral && t.preview !== '').map(([id, t]) => ({ id, cwd: t.cwd, preview: t.preview, updatedAt: 1795109039, createdAt: t.createdAt, parentThreadId: null, forkedFromId: null })), nextCursor: null, backwardsCursor: null }); return }
   if (m.method === 'turn/start') {
@@ -62,15 +74,35 @@ rl.on('line', async (line) => {
       ['FILEAPPROVAL', 'item/fileChange/requestApproval', { threadId: tid, turnId, itemId: 'fc-1', startedAtMs: 1, reason: 'write outside', grantRoot: '/w' }],
       ['PERMSAPPROVAL', 'item/permissions/requestApproval', { threadId: tid, turnId, itemId: 'pm-1', environmentId: null, startedAtMs: 1, cwd: '/w', reason: 'net', permissions: { network: { enabled: true }, fileSystem: null } }],
       ['ASKUSER', 'item/tool/requestUserInput', { threadId: tid, turnId, itemId: 'qi-1', isBlocking: true, autoResolutionMs: null, questions: [{ id: 'color', header: 'Pick', question: 'Which color?', isOther: true, isSecret: false, options: [{ label: 'red', description: 'warm' }] }] }],
+      ['ASKSTRICT', 'item/tool/requestUserInput', { threadId: tid, turnId, itemId: 'qi-2', isBlocking: true, autoResolutionMs: null, questions: [{ id: 'db', header: 'DB', question: 'Which database?', isOther: false, isSecret: false, options: [{ label: 'Postgres', description: 'pg' }, { label: 'SQLite', description: 'file' }] }] }],
+      ['ELICIT', 'mcpServer/elicitation/request', { threadId: tid, turnId, serverName: 'probe', environmentId: null, mode: 'form', _meta: null, message: 'MCP wants input', requestedSchema: { type: 'object', properties: { token: { type: 'string' } } } }],
+      ['DYNAMICTOOL', 'item/tool/call', { threadId: tid, turnId, callId: 'dyn-1', namespace: null, tool: 'host_tool', arguments: {} }],
     ]) {
       if (text.includes(tag)) { const r = await send(method, params); logCall(`response:${method}`, r) }
     }
+    if (text.includes('ASYNCUSER')) {
+      const item = { type: 'agentMessage', id: 'am-async-1', text: '这是提问工具测试：你希望我接下来用哪种语言回复？', phase: 'final_answer', memoryCitation: null, delivery: 'async', questions: [{ title: '这是提问工具测试：你希望我接下来用哪种语言回复？', options: ['中文', 'English'] }], startedAtMs: Date.now(), completedAtMs: null }
+      notify('item/started', { threadId: tid, turnId, item: { ...item, completedAtMs: null } })
+      notify('item/completed', { threadId: tid, turnId, item: { ...item, completedAtMs: Date.now() } })
+      notify('item/completed', { threadId: tid, turnId, item: { type: 'agentMessage', id: 'am-async-2', text: '已发出一个测试问题，你可以选择“中文”或“English”，也可以直接输入文字。' } })
+    }
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 700))
+    if (text.includes('CHILD')) {
+      const child = 'child-thread-1'
+      notify('thread/started', { thread: { id: child, parentThreadId: tid, preview: 'child work', cwd: '/w' } })
+      notify('turn/started', { threadId: child, turn: { id: `child-turn-${threadSeq}` } })
+      notify('item/started', { threadId: child, item: { type: 'agentMessage', id: 'child-am1' } })
+      notify('item/completed', { threadId: child, item: { type: 'agentMessage', id: 'child-am1', text: 'child says hi' } })
+      notify('item/started', { threadId: child, item: { type: 'commandExecution', id: 'child-cx1', command: 'echo child', cwd: '/w' } })
+      notify('item/completed', { threadId: child, item: { type: 'commandExecution', id: 'child-cx1', command: 'echo child', aggregatedOutput: 'child', exitCode: 0 } })
+      notify('turn/completed', { threadId: child, turn: { id: `child-turn-${threadSeq}`, status: 'completed' } })
+      notify('thread/closed', { threadId: child })
+    }
     if (text.includes('TOOLTHEN')) {
       notify('item/started', { threadId: tid, item: { type: 'agentMessage', id: 'am0' } })
       notify('item/completed', { threadId: tid, item: { type: 'agentMessage', id: 'am0', text: 'thinking out loud' } })
-      notify('item/started', { threadId: tid, item: { type: 'commandExecution', id: 'cx9' } })
-      notify('item/completed', { threadId: tid, item: { type: 'commandExecution', id: 'cx9', aggregatedOutput: 'x' } })
+      notify('item/started', { threadId: tid, item: { type: 'commandExecution', id: 'cx9', command: 'echo hi', cwd: '/w' } })
+      notify('item/completed', { threadId: tid, item: { type: 'commandExecution', id: 'cx9', command: 'echo hi', cwd: '/w', aggregatedOutput: 'hi', exitCode: 0 } })
     }
     const side = thread.ephemeral ? `side(${thread.forkedFrom ?? 'snapshot'}):${text.includes('Conversation snapshot') ? 'with-snapshot:' : ''}${text.split('Question: ')[1]?.split('\n')[0] ?? text}` : `echo:${text}`
     notify('item/started', { threadId: tid, item: { type: 'agentMessage', id: 'am1' } })

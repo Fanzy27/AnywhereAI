@@ -25,7 +25,7 @@
     "productName": "AnywhereAI",
     "directories": { "output": "dist", "buildResources": "build" },
     "files": ["src/**/*", "package.json"],
-    "extraResources": [{ "from": "../web/dist", "to": "web" }, { "from": "../node/dist", "to": "node/dist" }],
+    "extraResources": [{ "from": "../web/dist", "to": "web" }, { "from": "runtime", "to": "runtime" }, { "from": "../node/dist", "to": "node/dist" }],
     "mac": { "category": "public.app-category.productivity", "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }], "hardenedRuntime": true, "gatekeeperAssess": false, "entitlements": "build/entitlements.mac.plist", "entitlementsInherit": "build/entitlements.mac.plist" },
     "win": { "target": [{ "target": "nsis", "arch": ["x64", "arm64"] }] },
     "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true },

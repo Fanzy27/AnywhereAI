@@ -89,6 +89,12 @@ export const HelloResultSchema = looseObject({
   heartbeatMs: z.number().int().min(1_000),
   limits: looseObject({ maxFrameBytes: z.number().int().min(1_024), maxBatchEvents: z.number().int().min(1) }),
   cursors: z.array(SessionCursorSchema).max(5_000),
+  /**
+   * The hub's durable `node_rev` watermark for this device. A node restarts its own counter at 1, so it adopts this
+   * value after hello; otherwise its later `core.node.update` frames (e.g. a freshly created Bot joining node.hello)
+   * would be below the hub's watermark and silently ignored.
+   */
+  nodeRevision: z.number().int().min(0).optional(),
 })
 export type HelloResult = z.infer<typeof HelloResultSchema>
 

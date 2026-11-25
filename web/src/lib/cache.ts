@@ -106,18 +106,23 @@ export interface CachedOptions {
  */
 export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: CachedOptions = {}): Cached<T> {
   const { ttl = 30_000, persist = false, enabled = true } = opts
-  const [state, setState] = useState<{ data: T | undefined; at: number; error: unknown; refreshing: boolean }>(() => {
+  const [state, setState] = useState<{ key: string; data: T | undefined; at: number; error: unknown; refreshing: boolean }>(() => {
     const hit = snapshot<T>(key)
-    return { data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
+    return { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
   })
   const fetchRef = useRef(fetcher); fetchRef.current = fetcher
   const seq = useRef(0)
+  const activeKey = useRef(key)
+  if (activeKey.current !== key) { activeKey.current = key; seq.current++ }
+  const hit = state.key === key ? null : snapshot<T>(key)
+  const current = state.key === key ? state : { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
 
   const run = useCallback(async (force = false) => {
+    if (activeKey.current !== key) return
     const hit = snapshot<T>(key)
     const fresh = hit && !force && Date.now() - hit.at < ttl
     // Adopt anything newer that another component already fetched for this key.
-    setState((s) => (hit && hit.at > s.at ? { ...s, data: hit.value, at: hit.at } : s))
+    setState((s) => s.key !== key ? { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false } : (hit && hit.at > s.at ? { ...s, data: hit.value, at: hit.at } : s))
     if (fresh) return
     const mine = ++seq.current
     setState((s) => ({ ...s, refreshing: true }))
@@ -125,18 +130,18 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
       const value = await fetchRef.current()
       if (mine !== seq.current) return
       put(key, value, persist)
-      setState({ data: value, at: Date.now(), error: null, refreshing: false })
+      setState({ key, data: value, at: Date.now(), error: null, refreshing: false })
     } catch (error) {
       if (mine !== seq.current) return
       setState((s) => ({ ...s, error, refreshing: false }))
     }
   }, [key, ttl, persist])
 
-  useEffect(() => { if (enabled) void run() }, [enabled, run])
+  useEffect(() => { if (enabled) void run(); return () => { seq.current++ } }, [enabled, run])
 
   const refresh = useCallback(() => run(true), [run])
-  const age = Date.now() - state.at
-  return { data: state.data, refreshing: state.refreshing, stale: state.at === 0 || age > ttl, error: state.error, refresh }
+  const age = Date.now() - current.at
+  return { data: current.data, refreshing: current.refreshing, stale: current.at === 0 || age > ttl, error: current.error, refresh }
 }
 
 /* ---------------- helpers ---------------- */

@@ -1,19 +1,30 @@
 /**
  * INBOX — the single question this screen answers: "Which things need my decision? Let me clear them one by one, fast."
- * Progress bar (goal gradient) → filter → blocking group, then pending group, all as ProposalCards.
- * Desktop: J/K/A/X/E/Enter, edit panel on the right. Phone: edit sheet. Empty: a calm "done" moment.
+ * Two modes share the page:
+ *  - demo (no hub): the mock proposals/confirmations, progress bar, filter, J/K/A/X/E/Enter and the edit panel.
+ *  - live (hub configured): `GET /api/v1/inbox` — approvals/questions raised by *any* session, answerable right here
+ *    (same docks + answer API as the chat), disappearing as soon as the hub acks. Empty = a calm "nothing waiting".
  * De-noise (DESIGN.md §5.1): cards are separated by space only; with a keyboard only the focused card's primary action
  * is accent-filled (Von Restorff), the shortcut legend is folded behind one quiet toggle instead of a resident Kbd row.
  */
 import './inbox.css'
 import { useEffect, useId, useMemo, useState } from 'react'
-import { ChevronDown, Inbox as InboxIcon, Keyboard, X } from 'lucide-react'
+import { ChevronDown, Inbox as InboxIcon, Keyboard, RefreshCw, X } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
-import { useLang, useT } from '../../lib/i18n'
+import { useLang, useT, type TFn } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
-import { clock, dayLabel } from '../../lib/format'
+import { clock, dayLabel, relTime } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
+import { getHub, HubClient, useLiveMode } from '../../lib/api'
+import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
+import { extractionPendingCount, useExtractionInbox } from '../../lib/api/extraction'
+import { ExtractionSection } from '../../features/extraction/ExtractionCards'
+import { useLiveAgents } from '../../features/live/useLive'
+import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
+import { errText } from '../../features/live/errors'
+import { DecisionPanel, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
+import { dockUi } from '../../features/chat/answerUi'
 import type { CalEvent, InboxItem } from '../../data/types'
 import { localIso } from '../../data/mock'
 import { suggestSlot, toItem } from '../calendar/cal-utils'
@@ -27,20 +38,151 @@ const matches = (f: Filter, i: InboxItem) =>
   : f === 'proposal' ? i.kind === 'proposal' || i.kind === 'confirm' || i.kind === 'conflict'
   : i.kind === 'suggestion' || i.kind === 'question'
 
-function useFakeLoad(ms = 300) {
-  const [loading, setLoading] = useState(true)
-  useEffect(() => { const id = setTimeout(() => setLoading(false), ms); return () => clearTimeout(id) }, [ms])
-  return loading
+export default function Page({ param, go }: PageProps) {
+  // The inbox is a different screen in live mode: the hub is the only source of pending requests (no mock merge).
+  return useLiveMode() ? <LiveInbox go={go} /> : <DemoPage param={param} go={go} />
 }
 
-export default function Page({ param, go }: PageProps) {
+/** Live mode: everything waiting on you across all sessions, answerable here. */
+function LiveInbox({ go }: { go: PageProps['go'] }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const inbox = useLiveInbox()
+  const ext = useExtractionInbox()
+  const agents = useLiveAgents()
+  const [done, setDone] = useState<Set<string>>(() => new Set())
+  const [reviews, setReviews] = useState<{ id: number; title: string; body: string; ref: string | null }[]>([])
+  const answers = useInboxAnswers((item) => {
+    setDone((p) => { const n = new Set(p); n.add(inboxItemKey(item)); return n })
+    toast(t('inbox.live.synced'))
+    void inbox.refresh()
+  })
+  const loadReviews = () => {
+    if (!getHub()) return
+    void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: { id: number; kind: string; title: string; body: string; ref: string | null }[] }>('GET', '/api/v1/notifications', { query: { status: 'unread', limit: 20 } })
+      .then((r) => setReviews(r.notifications.filter((n) => n.kind === 'task_review'))).catch(() => undefined)
+  }
+  useEffect(loadReviews, [])
+  const decideReview = async (n: typeof reviews[number], decision: 'accept' | 'reject') => {
+    if (!n.ref) return
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/tasks/${encodeURIComponent(n.ref)}/review`, { body: { decision, notification_id: n.id } })
+      setReviews((p) => p.filter((x) => x.id !== n.id))
+      toast(t(decision === 'accept' ? 'inbox.review.accepted' : 'inbox.review.rejected'))
+    } catch { toast(t('inbox.review.failed'), { tone: 'danger' }) }
+  }
+  const items = useMemo(() => inbox.data.filter((i) => !done.has(inboxItemKey(i))), [inbox.data, done])
+  const extCount = extractionPendingCount(ext.data)
+  const total = items.length + extCount + reviews.length
+  const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh()]) }
+  // Friendly agent name when the registry knows it; the wire id is the fallback (never invented).
+  const agentLabel = (i: InboxPending): string => {
+    const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
+    return agents.data.find((a) => a.id === ui || a.id === i.agentId)?.name ?? i.agentId ?? i.deviceId ?? '—'
+  }
+
+  // Same panel as the chat composer takeover (surface 'inbox'): only the chrome differs — session title,
+  // kind/time, agent and "open session"; answering state and errors share `dockUi`.
+  const card = (item: InboxPending) => {
+    const base = dockUi(t, answers.stateOf(item.requestId), () => { void answers.recheck(item) })
+    const ui = item.kind === 'unknown' ? { ...base, busy: false } : base
+    const handlers: DecisionHandlers = {
+      ui: () => ui,
+      decide: (_node, decision, optionId) => void answers.submit(item, { decision, ...(optionId ? { optionId } : {}) }),
+      answer: (_node, _labels, ids) => void answers.submit(item, { answers: ids }),
+    }
+    return (
+      <DecisionPanel key={inboxItemKey(item)} item={toDecisionItem(item, t)} surface="inbox" handlers={handlers}
+        eyebrow={`${t(`inbox.live.kind.${item.kind}`)} · ${t('inbox.live.asked', { when: relTime(new Date(item.askedAt).toISOString(), lang) })}`}
+        sessionTitle={item.title?.trim() || t('inbox.live.untitled')}
+        detailLine={t('inbox.live.agent', { id: agentLabel(item) })}
+        onOpenSession={() => go('chat', item.sessionId)} />
+    )
+  }
+
+  const loadingNow = (inbox.loading || ext.loading) && items.length === 0 && extCount === 0
+  const emptyNow = items.length === 0 && extCount === 0 && reviews.length === 0
+  const loadFailed = (inbox.error !== null || ext.error !== null) && emptyNow
+  return (
+    <div className="page page-narrow">
+      <div className="inbox-head">
+        <div className="row between gap-3 wrap">
+          <div className="stack">
+            <strong>{t('inbox.live.title')}</strong>
+            <span className="faint" style={{ fontSize: 'var(--fs-sm)' }}>{t('inbox.live.sub')}</span>
+          </div>
+          <div className="row gap-2">
+            {total > 0 && <span className="inbox-count" aria-label={t('inbox.live.count', { n: total })}>{t('inbox.live.count', { n: total })}</span>}
+            <Button icon={RefreshCw} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading}>{t('inbox.live.refresh')}</Button>
+          </div>
+        </div>
+        {inbox.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.live.loadError', { error: errText(t, inbox.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void inbox.refresh()}>{t('inbox.live.retry')}</button>
+          </p>
+        )}
+        {ext.error && (
+          <p className="inbox-error" role="alert">
+            {t('inbox.extract.loadError', { error: errText(t, ext.error.code) })}{' '}
+            <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
+          </p>
+        )}
+      </div>
+      {loadingNow
+        ? <div className="stack gap-3" role="status" aria-label={t('inbox.live.loading')}>{[0, 1].map((i) => <Card key={i}><div className="stack gap-3"><Skeleton w="45%" /><Skeleton h={16} /><Skeleton w="80%" /></div></Card>)}</div>
+        : emptyNow
+          ? loadFailed
+            ? null
+            : <EmptyState icon={InboxIcon} title={t('inbox.live.empty.title')} body={t('inbox.live.empty.body')} action={<Button onClick={() => go('today')}>{t('inbox.done.cta')}</Button>} />
+          : <div className="stack gap-6" aria-label={t('inbox.live.title')}>
+              {reviews.length > 0 && (
+                <section className="stack gap-3" aria-label={t('inbox.review.section')}>
+                  <h2 className="inbox-group"><span>{t('inbox.review.section')}</span><span className="inbox-count">{reviews.length}</span></h2>
+                  {reviews.map((n) => <Card key={n.id}>
+                    <div className="stack gap-2">
+                      <strong>{n.title}</strong>
+                      <p className="muted">{n.body}</p>
+                      <div className="row gap-2">
+                        <Button onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>
+                        <Button variant="ghost" onClick={() => void decideReview(n, 'reject')}>{t('inbox.review.reject')}</Button>
+                      </div>
+                    </div>
+                  </Card>)}
+                </section>
+              )}
+              {items.length > 0 && (
+                <section className="stack gap-3" aria-label={t('inbox.live.section.decisions')}>
+                  <h2 className="inbox-group"><span>{t('inbox.live.section.decisions')}</span><span className="inbox-count">{items.length}</span></h2>
+                  {items.map(card)}
+                </section>
+              )}
+              {extCount > 0 && <ExtractionSection data={ext.data} refresh={ext.refresh} />}
+            </div>}
+    </div>
+  )
+}
+
+function toDecisionItem(i: InboxPending, t: TFn): DecisionItem {
+  if (i.kind === 'approval') return { kind: 'approval', id: i.requestId, at: i.askedAt, node: approvalNode(i) }
+  if (i.kind === 'question') return { kind: 'question', id: i.requestId, at: i.askedAt, node: questionNode(i) }
+  return { kind: 'unknown', id: i.requestId, at: i.askedAt, hint: t('inbox.live.unknown.hint') }
+}
+function approvalNode(i: InboxPending): ApprovalNode {
+  return { k: 'approval', id: i.requestId, action: i.action ?? '', ...(i.detail ? { detail: i.detail } : {}), options: i.options ?? [], state: 'pending', at: i.askedAt, turn: 0 }
+}
+function questionNode(i: InboxPending): QuestionNode {
+  return { k: 'question', id: i.requestId, questions: i.questions ?? [], ...(i.persistent ? { persistent: true } : {}), at: i.askedAt, turn: 0 }
+}
+
+/** The demo inbox (mock store): behaviour unchanged. */
+function DemoPage({ param, go }: PageProps) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { inbox, handledIds, inboxTotal, approve, reject } = useStore()
   const t = useT()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
   const kbd = bp !== 'phone'
-  const loading = useFakeLoad()
   const [filter, setFilter] = useState<Filter>('all')
   const [focusIdx, setFocusIdx] = useState(0)
   const [editId, setEditId] = useState<string | null>(null)
@@ -59,7 +201,7 @@ export default function Page({ param, go }: PageProps) {
 
   // Deep link: #/inbox/<id> scrolls to and focuses that card.
   useEffect(() => {
-    if (loading || !param) return
+    if (!param) return
     const i = flat.findIndex((x) => x.id === param)
     if (i < 0) return
     setFocusIdx(i)
@@ -69,7 +211,7 @@ export default function Page({ param, go }: PageProps) {
       el?.focus({ preventScroll: true })
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, param])
+  }, [param])
 
   // Keep the keyboard-focused card in view.
   useEffect(() => {
@@ -104,13 +246,6 @@ export default function Page({ param, go }: PageProps) {
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
   }, [kbd, onActive, desktop, editId, flat, fi, approve, reject])
-
-  if (loading) return (
-    <div className="page page-narrow" role="status" aria-label={t('inbox.loading')}>
-      <div className="stack gap-3"><Skeleton w={140} h={16} /><Skeleton h={6} /></div>
-      {[0, 1, 2].map((i) => <Card key={i}><div className="stack gap-3"><Skeleton w="40%" /><Skeleton h={18} /><Skeleton w="75%" /><Skeleton w="60%" /></div></Card>)}
-    </div>
-  )
 
   if (inbox.length === 0) return <Done count={handledIds.length} go={go} />
 

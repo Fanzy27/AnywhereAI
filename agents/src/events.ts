@@ -1,6 +1,7 @@
 // Hub events -> Chief wake-up messages. The wire shape of /api/v1/chief/events is owned by the hub
 // (being built); this module accepts JSON `{id?, type|kind, text|summary?, session?, agent?, device?, task?}`
-// and degrades to the raw data string, so a field rename on the hub side never silences a wake-up.
+// Unknown shapes remain observable, but only explicit routed dispatch receipts
+// may start a model turn. Ordinary events merely maintain Core's digest/board.
 import type { SseMessage } from './sse.ts'
 
 export const EVENT_SOURCE_KIND = 'anywhere-event'
@@ -11,6 +12,12 @@ export interface HubEvent {
   id: string | undefined
   type: string
   text: string
+  sessionId?: string | undefined
+  receipt?: boolean
+  replyTo?: string
+  recipientSessionId?: string
+  requestId?: string
+  deliveryId?: string
 }
 
 const pick = (record: Record<string, unknown>, keys: string[]): string | undefined => {
@@ -37,12 +44,21 @@ export function parseHubEvent(message: SseMessage): HubEvent | undefined {
   const type = pick(record, ['type', 'kind', 'event']) ?? named ?? 'event'
   if (QUIET_EVENTS.has(type)) return undefined
   const body = pick(record, ['text', 'summary', 'message', 'reply_summary'])
-  const tags = ['session', 'session_id', 'agent', 'device', 'task'].map((key) => {
+  const tags = ['session', 'session_id', 'sessionId', 'agent', 'device', 'deviceId', 'task', 'taskId'].map((key) => {
     const value = pick(record as Record<string, unknown>, [key])
     return value === undefined ? undefined : `${key.replace('_id', '')}=${value}`
   }).filter((tag): tag is string => tag !== undefined)
-  const text = [tags.join(' '), body].filter((part) => part !== undefined && part !== '').join(' · ')
-  return { id: message.id ?? pick(record, ['id', 'event_id']), type, text: clip(text === '' ? raw : text) }
+  const details=record['details'] && typeof record['details']==='object' ? record['details'] as Record<string,unknown> : {}
+  const reply=pick(record,['replySummary','reply_summary'])
+  const text = [tags.join(' '), body,reply].filter((part) => part !== undefined && part !== '').join(' · ')
+  return { id: message.id ?? pick(record, ['id', 'event_id']), type, text: clip(text === '' ? raw : text), sessionId: pick(record, ['sessionId', 'session', 'session_id']), ...(details['receipt']===true?{receipt:true}:{}), ...(typeof details['replyTo']==='string'?{replyTo:details['replyTo']}:{}), ...(typeof details['recipientSessionId']==='string'?{recipientSessionId:details['recipientSessionId']}:{}), ...(pick(details,['requestId']) ? {requestId:pick(details,['requestId'])!} : {}), ...(pick(details,['intentId']) ? {deliveryId:pick(details,['intentId'])!} : {}) }
+}
+
+/** Positive routing is required: ambiguous deliveries never choose a Chief. */
+export function isChiefDelivery(event: HubEvent, ownSessionIds: readonly string[]): boolean {
+  return event.type === 'turn_done' && event.receipt === true && event.replyTo === 'chief' &&
+    event.requestId !== undefined && event.recipientSessionId !== undefined && ownSessionIds.includes(event.recipientSessionId) &&
+    event.sessionId !== undefined && !ownSessionIds.includes(event.sessionId)
 }
 
 const clip = (text: string): string => (text.length > MAX_EVENT_CHARS ? `${text.slice(0, MAX_EVENT_CHARS)} ... [clipped]` : text)
@@ -69,10 +85,15 @@ export class WakeQueue {
   }
 
   add(event: HubEvent): boolean {
-    if (event.id !== undefined) {
-      if (this.seenSet.has(event.id)) return false
-      this.seenSet.add(event.id)
-      this.seen.push(event.id)
+    // A recovered receipt can have a new feed id while retaining the logical
+    // request id. Deduplicate delivery identity, not transport identity.
+    const key = event.receipt && event.requestId && event.recipientSessionId
+      ? JSON.stringify(['receipt',event.deliveryId ?? event.requestId,event.recipientSessionId,event.sessionId])
+      : event.id === undefined ? undefined : JSON.stringify(['event',event.id])
+    if (key !== undefined) {
+      if (this.seenSet.has(key)) return false
+      this.seenSet.add(key)
+      this.seen.push(key)
       if (this.seen.length > 512) this.seenSet.delete(this.seen.shift() as string)
     }
     this.pending.push(event)

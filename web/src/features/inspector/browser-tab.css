@@ -1,0 +1,11 @@
+.aa-browser-tab { display:flex; flex:1; flex-direction:column; min-height:0; height:100%; background:var(--surface); }
+.aa-browser-toolbar { display:flex; align-items:center; gap:3px; padding:5px 6px; height:38px; flex:none; border-bottom:1px solid var(--line); }
+.aa-browser-tool, .aa-browser-go { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; flex:none; border-radius:5px; color:var(--text-2); }
+.aa-browser-tool:hover:not(:disabled), .aa-browser-go:hover:not(:disabled) { background:var(--surface-3); color:var(--text); }
+.aa-browser-address-box { display:flex; align-items:center; flex:1; min-width:0; height:28px; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
+.aa-browser-address { flex:1; min-width:0; width:100%; padding:0 7px; height:26px; border:0; outline:none; background:transparent; font-size:12px; }
+.aa-browser-address-box:focus-within { border-color:var(--accent); }
+.aa-browser-viewport { flex:1; min-height:0; position:relative; }
+.aa-browser-empty { display:flex; align-items:center; justify-content:center; gap:16px; flex-direction:column; height:100%; padding:24px; text-align:center; color:var(--text-3); font-size:var(--fs-sm); }
+.aa-browser-empty button { padding:6px 12px; border:1px solid var(--line); border-radius:6px; color:var(--text); }
+@media (pointer:coarse) { .aa-browser-toolbar { height:48px; } .aa-browser-tool, .aa-browser-go { width:36px; height:36px; } .aa-browser-address-box { height:36px; } .aa-browser-address { height:34px; } }

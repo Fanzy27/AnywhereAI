@@ -9,7 +9,7 @@ const { pathToFileURL } = require('node:url')
 
 /** Where the compiled node package lives: packaged -> resources/node/dist, dev -> ../../node/dist. */
 function nodeDist(resourcesPath, isPackaged) {
-  return isPackaged ? path.join(resourcesPath, 'node', 'dist', 'index.js') : path.join(__dirname, '..', '..', 'node', 'dist', 'index.js')
+  return isPackaged ? path.join(resourcesPath, 'runtime', 'node_modules', '@anywhereai', 'node', 'dist', 'index.js') : path.join(__dirname, '..', '..', 'node', 'dist', 'index.js')
 }
 
 let modPromise

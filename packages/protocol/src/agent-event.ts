@@ -27,7 +27,11 @@ const base = { at: EpochMs, seq: Seq.optional(), agentPath: AgentPath.optional()
 const ev = <T extends string, S extends z.ZodRawShape>(t: T, shape: S) => looseObject({ t: z.literal(t), ...base, ...shape })
 
 export const AgentEventSchema = z.discriminatedUnion('t', [
-  ev('user', { id: Id, text: LongText, from: z.enum(['you', 'chief']).optional(), attachments: z.array(UserAttachmentSchema).optional(), inputId: Id.optional() }),
+  ev('user', {
+    id: Id, text: LongText, from: z.enum(['you', 'chief']).optional(), attachments: z.array(UserAttachmentSchema).optional(), inputId: Id.optional(),
+    /** `automation` = a hub/runtime injection (wake batch, agent message, sub-agent settlement), not the human's own words. */
+    origin: looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() }).optional(),
+  }),
   ev('message', { id: Id, role: z.enum(['user', 'agent']), text: LongText, agentId: Id.optional(), from: z.enum(['you', 'chief']).optional(), result: z.boolean().optional(), card: Json.optional(), executedOn: Json.optional() }),
   ev('turn.start', { turn: z.number().int() }),
   ev('turn.end', {
@@ -48,7 +52,7 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
     requestKind: AppRequestKindSchema.optional(), optionsSource: z.enum(['native', 'synthesized']).optional(),
   }),
   ev('approval.resolve', { requestId: Id, decision: z.enum(['allow_once', 'allow_always', 'deny', 'cancelled', 'unknown']), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional(), optionId: Id.optional() }),
-  ev('question.request', { requestId: Id, questions: z.array(AppQuestionSchema) }),
+  ev('question.request', { requestId: Id, questions: z.array(AppQuestionSchema), persistent: z.boolean().optional() }),
   ev('question.resolve', { requestId: Id, answers: z.record(z.string(), z.string()), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional() }),
   ev('request.cancel', { requestId: Id }),
   ev('usage', { used: z.number().optional(), window: z.number().optional(), tokens: looseObject({ input: z.number(), output: z.number() }).optional() }),

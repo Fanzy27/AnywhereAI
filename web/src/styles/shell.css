@@ -44,14 +44,6 @@
 .tab-capture { justify-self: center; width: 48px; height: 48px; border-radius: 16px; background: var(--accent); color: var(--on-accent); display: inline-flex; align-items: center; justify-content: center; margin-top: -14px; box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 40%, transparent); transition: transform var(--t-micro); }
 .tab-capture:active { transform: scale(.94); }
 
-/* command palette */
-.cmd { margin: 0 calc(var(--s4) * -1); }
-.cmd-input { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s4); border-bottom: 1px solid var(--line); color: var(--text-3); }
-.cmd-input input { flex: 1; min-height: 52px; border: 0; background: transparent; font-size: var(--fs-lg); outline: none; color: var(--text); }
-.cmd-list { padding: var(--s2); max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
-.cmd-item { display: flex; align-items: center; gap: var(--s3); min-height: 44px; padding: 0 var(--s3); border-radius: 10px; width: 100%; }
-.cmd-item.sel { background: var(--accent-soft); color: var(--accent); }
-.modal .sheet-body:has(.cmd) { padding: 0 var(--s4) var(--s2); }
 
 /* skip link */
 .skip { position: absolute; left: -999px; top: 8px; z-index: 100; background: var(--accent); color: var(--on-accent); padding: 8px 12px; border-radius: 8px; }
@@ -63,7 +55,7 @@
 .split-detail { width: var(--detail-w); flex: none; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 @media (max-width: 1099px) { .split-detail { display: none; } }
 
-@media (pointer: coarse) { .status-strip { min-height: var(--tap); } .tab, .cmd-item { min-height: var(--tap); } }
+@media (pointer: coarse) { .status-strip { min-height: var(--tap); } .tab { min-height: var(--tap); } }
 
 /* De-noise: content sits on the surface colour; the sidebar is the only grey area. Sections are separated by space and hairlines, not boxes. */
 .main { background: var(--surface); }
@@ -78,8 +70,8 @@
 .app-phone .main { min-height: 0; }
 
 /* ---------------- window top strip (frameless chrome) ----------------
- * One continuous strip across the whole window: drag region, history, page title, capture/search. It replaces the old
- * "AnywhereAI" text row and the per-layout top bars. Insets come from lib/native.ts (preload reports where the OS draws
+ * One quiet strip across the whole window: native controls, empty drag space, active-page action slots.
+ * The current page is identified by the sidebar. Insets come from lib/native.ts (preload reports where the OS draws
  * its own buttons): --strip-inset-left clears the macOS traffic lights, --strip-inset-right the Windows/Linux caption
  * buttons. In a browser/PWA both are 0. `env(titlebar-area-*)` is honoured for Window Controls Overlay installs.
  * Layout: grid over the same columns as .app, so the strip spans sidebar + content in one piece.
@@ -99,19 +91,37 @@
 }
 /* Anything clickable has to opt out of the drag region or it cannot be clicked at all. */
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
-.topstrip .strip-nav { display: flex; align-items: center; gap: 2px; flex: none; }
-.topstrip .strip-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: var(--r-control); color: var(--text-2); transition: background var(--t-micro), color var(--t-micro); }
-.topstrip .strip-btn:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
-.topstrip .strip-btn:active:not(:disabled) { transform: scale(.94); }
-.topstrip .strip-btn:disabled { opacity: .35; }
 .topstrip .strip-title { font-size: var(--fs-md); font-weight: 620; letter-spacing: -.005em; color: var(--text); min-width: 0; }
-.topstrip .strip-actions { display: flex; align-items: center; gap: var(--s1); flex: none; }
+.topstrip .strip-actions {
+  display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; height: 100%;
+}
+.topstrip .strip-slot { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.topstrip[data-panel-open="on"] .strip-panel {
+  width: max(30px, calc(var(--strip-panel-width) - var(--tb-r) - var(--s3)));
+  height: 100%; flex: none; justify-content: flex-end; border-left: 1px solid var(--line);
+}
+.topstrip .strip-panel { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.topstrip .strip-panel-tabs { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; overflow: hidden; }
+.topstrip[data-panel-open="off"] .strip-panel-tabs { display: none; }
+.topstrip .strip-panel-toggle, .topstrip .strip-panel-tools { flex: none; }
+.topstrip .strip-slot:empty, .topstrip .strip-panel:not(:has(button)), .topstrip .strip-actions:not(:has(button)) { display: none; }
+.topstrip .strip-action { width: 30px; height: 30px; min-width: 30px; min-height: 30px; border-radius: 6px; color: var(--text-2); }
+.topstrip .strip-action:hover { background: var(--surface-3); color: var(--text); }
+.topstrip .strip-action[aria-pressed="true"] { background: var(--surface-3); color: var(--text); }
+.topstrip .strip-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.topstrip .conn-badge { max-width: 40vw; white-space: nowrap; }
+.topstrip .conn-badge-last, .topstrip .conn-badge-auth { display: none; }
+.topstrip .conn-badge-retry { min-height: 30px !important; min-width: 30px !important; }
 /* Full screen: the OS hides its buttons, so the strip may use the whole width. (native.ts also zeroes the values.) */
 .topstrip.is-fullscreen { --tb-l: 0px; --tb-r: 0px; }
 :root[data-fullscreen="on"] .topstrip { --tb-l: 0px; --tb-r: 0px; }
 /* Phone: the strip is the only top bar left, so it carries the status-bar safe area and the title. */
-.app-phone > .topstrip { height: calc(var(--strip-h, 44px) + var(--safe-top)); min-height: calc(var(--strip-h, 44px) + var(--safe-top)); padding-top: var(--safe-top); padding-left: var(--s3); padding-right: var(--s2); }
+.app-phone > .topstrip { height: calc(max(var(--strip-h, 44px), 48px) + var(--safe-top)); min-height: calc(max(var(--strip-h, 44px), 48px) + var(--safe-top)); padding-top: var(--safe-top); padding-left: var(--s3); padding-right: var(--s2); }
 .app-phone > .topstrip .strip-title { font-size: var(--fs-lg); }
+@media (pointer: coarse) {
+  .topstrip .strip-action { width: var(--tap); height: var(--tap); min-width: var(--tap); min-height: var(--tap); }
+  .topstrip .conn-badge-retry { min-height: var(--tap) !important; min-width: var(--tap) !important; }
+}
 
 /* ---------------- keep-alive page slots ----------------
  * Each visited page is one .page-slot. Only the active one is visible; the rest stay in the DOM so their state and

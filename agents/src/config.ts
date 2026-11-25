@@ -20,8 +20,10 @@ export interface BridgeConfig {
   boardMaxChars: number
   /** Hard timeout of one board fetch; the turn never waits longer. */
   boardTimeoutMs: number
-  /** Wake-up events arriving within this window are merged into one message. */
+  /** Wake-up events arriving within this window are merged into one message (SSE transport only). */
   wakeBatchMs: number
+  /** queue = durable Core wake queue (production); sse = legacy event-stream delivery (tests/fallback). */
+  wakeTransport: 'queue' | 'sse'
   /** Reconnect backoff for the SSE stream. */
   sseBackoffInitialMs: number
   sseBackoffMaxMs: number
@@ -29,6 +31,8 @@ export interface BridgeConfig {
   injectBoard: boolean
   wakeOnEvents: boolean
   mountMcp: boolean
+  /** Core session ids belonging to this Chief. Its own completion must never wake it. */
+  ownSessionIds: string[]
 }
 
 export type BridgeConfigInput = Partial<Omit<BridgeConfig, 'hubUrl' | 'token'>> & {
@@ -45,6 +49,7 @@ export const DEFAULTS = {
   boardMaxChars: 2500,
   boardTimeoutMs: 1500,
   wakeBatchMs: 400,
+  wakeTransport: 'queue' as const,
   sseBackoffInitialMs: 500,
   sseBackoffMaxMs: 30_000,
 } as const
@@ -85,11 +90,13 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     boardMaxChars: positive('boardMaxChars', input.boardMaxChars, DEFAULTS.boardMaxChars),
     boardTimeoutMs: positive('boardTimeoutMs', input.boardTimeoutMs, DEFAULTS.boardTimeoutMs),
     wakeBatchMs: positive('wakeBatchMs', input.wakeBatchMs, DEFAULTS.wakeBatchMs),
+    wakeTransport: input.wakeTransport ?? (env.ANYWHERE_WAKE_TRANSPORT === 'sse' ? 'sse' : DEFAULTS.wakeTransport),
     sseBackoffInitialMs: positive('sseBackoffInitialMs', input.sseBackoffInitialMs, DEFAULTS.sseBackoffInitialMs),
     sseBackoffMaxMs: positive('sseBackoffMaxMs', input.sseBackoffMaxMs, DEFAULTS.sseBackoffMaxMs),
     injectBoard: input.injectBoard ?? true,
     wakeOnEvents: input.wakeOnEvents ?? true,
     mountMcp: input.mountMcp ?? true,
+    ownSessionIds: input.ownSessionIds ?? [],
   }
 }
 

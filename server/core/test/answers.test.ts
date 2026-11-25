@@ -140,12 +140,17 @@ test('double answer: second call returns 409 E_CONFLICT (pending is gone); devic
 test('idempotent replay: same idempotencyKey + same params replays first response without calling device again', async () => {
   const { sessionId, requestId } = await makeSessionWithRequest()
   let callCount = 0
-  dev.handlers.set('node.session.answer', () => { callCount++; return { accepted: true } })
+  dev.handlers.set('node.session.answer', async () => {
+    callCount++
+    await dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 10), requestId, by: 'user', decision: 'allow_once' } as unknown as Parameters<typeof dev.append>[1][0]])
+    return { accepted: true }
+  })
 
   const body = { requestId, by: 'user', decision: 'allow_once', idempotencyKey: 'idem-key-replay-1' }
   const r1 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
   assert.equal(r1.status, 202)
   assert.equal(r1.body.accepted, true)
+  await waitFor(async () => !(await env.store.getRow(sessionId))?.pending_requests.includes(requestId))
 
   const r2 = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
   assert.equal(r2.status, 202)
@@ -255,6 +260,27 @@ test('pending requests visible in snapshot for a client that connects after app_
   assert.ok(detail?.kind, 'kind field present')
 })
 
+test('persistent question outside the snapshot history window retains native options and restrictions', async () => {
+  const {sessionId}=await makeSessionWithRequest()
+  const questions=[{id:'native-choice',text:'Which paths?',options:[{id:'a',label:'First',hint:'Native option'}],multi:true,allowOther:false,secret:true}]
+  await env.store.append(null,sessionId,[{sessionId,agentPath:[],receivedAt:Date.now(),kind:'app_request',requestId:'old-native-q',type:'ask_user',requestKind:'question',persistent:true,questions}])
+  await env.store.append(null,sessionId,Array.from({length:20},(_,i)=>({sessionId,agentPath:[],receivedAt:Date.now(),kind:'notice' as const,tone:'info' as const,text:String(i)})))
+  const snap=await env.http('GET',`/api/v1/sessions/${sessionId}/snapshot?limit=5`,{token:clientToken})
+  assert.equal(snap.status,200)
+  assert.ok(!snap.body.events.some((e: {requestId?:string})=>e.requestId==='old-native-q'))
+  const card=snap.body.pendingRequestDetails.find((d: {id:string})=>d.id==='old-native-q')
+  assert.equal(card.persistent,true);assert.deepEqual(card.questions,questions)
+})
+
+test('late-client snapshot keeps allowOther:true so a free-text answer is still offered', async () => {
+  const { sessionId } = await makeSessionWithRequest()
+  const questions = [{ id: 'color', text: 'Which color?', options: [{ id: 'red', label: 'red' }], allowOther: true }]
+  await env.store.append(null, sessionId, [{ sessionId, agentPath: [], receivedAt: Date.now(), kind: 'app_request', requestId: 'codex-free-q', type: 'item/tool/requestUserInput', requestKind: 'question', persistent: true, questions }])
+  const snap = await env.http('GET', `/api/v1/sessions/${sessionId}/snapshot`, { token: clientToken })
+  const card = snap.body.pendingRequestDetails.find((d: { id: string }) => d.id === 'codex-free-q')
+  assert.equal(card.questions[0].allowOther, true, 'allowOther:true must survive into the snapshot summary')
+})
+
 // ── doc path multi-segment ─────────────────────────────────────────────────────────────────────────
 
 test('GET /api/v1/docs/* accepts multi-segment paths', async () => {
@@ -302,4 +328,39 @@ test('GET /api/v1/docs/revisions/* serves revisions for multi-segment path', asy
   // legacy path/:path/revisions form
   const r2 = await env.http('GET', '/api/v1/docs/' + encodeURIComponent('journal/2026/11/2026-11-20') + '/revisions', { token: cp.token })
   assert.equal(r2.status, 200)
+})
+
+test('device refusal after native answer but before timeline catchup returns conflict',async()=>{
+ const {sessionId,requestId}=await makeSessionWithRequest()
+ dev.handlers.set('node.session.answer',()=>({accepted:false}))
+ const r=await env.http('POST',`/api/v1/sessions/${sessionId}/answers`,{token:clientToken,body:{requestId,by:'user',decision:'deny',idempotencyKey:'refusal-before-timeline'}})
+ assert.equal(r.status,409);assert.equal(r.body.error.code,'E_CONFLICT')
+ dev.handlers.delete('node.session.answer')
+})
+
+test('single-choice question can be answered with only optionId (normalized to answers map)', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest({
+    type: 'dsh/ask_user', requestKind: 'question',
+    questions: [{ id: 'q-one', text: 'Pick', options: [{ id: 'Alpha', label: 'Alpha' }, { id: 'Beta', label: 'Beta' }], multi: false }],
+  })
+  const received: Array<Record<string, unknown>> = []
+  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => {
+    received.push(p)
+    void dev.append(sessionId, [{ ...ev(sessionId, 'app_resolved', 20), requestId, by: 'user', answers: p['answers'] } as unknown as Parameters<typeof dev.append>[1][0]])
+    return { accepted: true }
+  })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', optionId: 'Beta' } })
+  assert.equal(r.status, 202)
+  assert.equal(received.length, 1)
+  assert.deepEqual(received[0]?.['answers'], { 'q-one': 'Beta' })
+  dev.handlers.delete('node.session.answer')
+})
+
+test('optionId outside a question options is E_VALIDATION, not a device call', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest({
+    type: 'dsh/ask_user', requestKind: 'question',
+    questions: [{ id: 'q-one', text: 'Pick', options: [{ id: 'Alpha', label: 'Alpha' }], multi: false }],
+  })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', optionId: 'Nope' } })
+  assert.equal(r.status, 400)
 })

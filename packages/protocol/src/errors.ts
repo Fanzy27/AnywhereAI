@@ -63,6 +63,15 @@ export const ERROR_REGISTRY = {
   E_AGENT_DELETE: spec(403, false, 'own', 'Agents may not delete documents'),
   E_HTML_INJECTION: spec(422, false, 'own', 'HTML injection detected in document body'),
   E_SHARD_PATH: spec(422, false, 'own', 'Path does not match the required shard pattern'),
+  E_TOOL_NOT_DECLARED: spec(404, false, 'own', 'The device did not declare this tool in node.hello, so the hub must not call it.'),
+  E_ANALYSIS_UNAVAILABLE: spec(503, true, 'own', 'Source analysis is disabled, paused or has no model configured.'),
+  E_EXTRACT_BUDGET: spec(429, false, 'own', 'Daily extraction budget exhausted; windows stay queued.'),
+  E_CANDIDATE_DECIDED: spec(409, false, 'own', 'Candidate already approved/rejected/applied.'),
+  E_PROPOSAL_STATE: spec(409, false, 'own', 'Proposal is not in a state that allows this action.'),
+  E_CANDIDATE_TARGET: spec(422, false, 'own', 'Candidate target is not allowed (zone, sealed, system or policy).'),
+  E_SUBAGENT_NOT_RESUMABLE: spec(409, false, 'own', 'This subagent cannot take a continuation (one-shot/unknown mode).'),
+  E_SUBAGENT_UNAVAILABLE: spec(503, false, 'own', 'The device runtime cannot list or message subagents.'),
+  E_BROWSER_UNAVAILABLE: spec(503, false, 'own', 'The server-side headless browser is not available on this hub.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

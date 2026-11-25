@@ -64,7 +64,7 @@ export function getHub(): HubConfig | null {
   return value
 }
 export function setHub(cfg: HubConfig): void {
-  try { tokenStore.set(KEY, JSON.stringify({ url: cfg.url, token: cfg.token })) } catch { /* ignore */ }
+  tokenStore.set(KEY, JSON.stringify({ url: cfg.url, token: cfg.token }))
   window.dispatchEvent(new Event(EVT))
 }
 export function clearHub(): void {
@@ -78,6 +78,30 @@ function subscribe(cb: () => void): () => void {
 }
 /** Reactive hub config; null = demo mode. */
 export const useHub = (): HubConfig | null => useSyncExternalStore(subscribe, getHub, () => null)
+/** Subscribe to hub config changes outside React (the singleton SSE mux rebuilds on credentials change). */
+export const onHubChange = (cb: () => void): (() => void) => subscribe(cb)
 export const useLiveMode = (): boolean => useHub() !== null
-/** Stable, token-free identifier for cache keys. */
-export const hubKey = (h: HubConfig | null): string => (h ? `h${Array.from(h.url).reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7).toString(36)}` : 'demo')
+const connectionKeys = new WeakMap<HubConfig, string>()
+/**
+ * Stable, token-free namespace for ON-DISK caches (IndexedDB): survives reloads, unlike `hubKey` (a per-connection random id
+ * used for in-memory isolation when credentials switch). Two tokens for the same hub share it, which is safe because the
+ * cache is keyed by session id as well.
+ */
+export function stableHubKey(h: HubConfig | null): string {
+  if (!h) return 'demo'
+  try {
+    const u = new URL(h.url)
+    // The desktop shell serves the UI from a random loopback port (new port every launch), so a loopback origin is NOT a
+    // stable identity: treat it as one local app space. Remote hubs keep their real origin.
+    const host = u.hostname
+    if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') return 'local-app'
+    return u.origin + u.pathname.replace(/\/$/, '')
+  } catch { return h.url }
+}
+/** Token-free, in-memory namespace. Changing credentials discards the previous connection's cached view. */
+export function hubKey(h: HubConfig | null): string {
+  if (!h) return 'demo'
+  let key = connectionKeys.get(h)
+  if (!key) { key = crypto.randomUUID(); connectionKeys.set(h, key) }
+  return key
+}

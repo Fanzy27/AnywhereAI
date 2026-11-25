@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { SseParser, subscribe, type SseMessage } from '../src/sse.ts'
-import { formatWake, parseHubEvent, WakeQueue } from '../src/events.ts'
+import { formatWake, isChiefDelivery, parseHubEvent, WakeQueue } from '../src/events.ts'
 import type { HubClient } from '../src/hub-client.ts'
 
 test('SseParser: chunk splits, CRLF, multi-line data, comments, id and retry', () => {
@@ -16,7 +16,7 @@ test('SseParser: chunk splits, CRLF, multi-line data, comments, id and retry', (
 test('parseHubEvent: json, text, keep-alive and unknown shapes', () => {
   assert.equal(parseHubEvent({ id: undefined, event: 'ping', data: '{}' }), undefined)
   assert.equal(parseHubEvent({ id: undefined, event: 'message', data: '' }), undefined)
-  assert.deepEqual(parseHubEvent({ id: '1', event: 'message', data: JSON.stringify({ type: 'session_completed', session: 's1', summary: 'done' }) }), { id: '1', type: 'session_completed', text: 'session=s1 · done' })
+  assert.deepEqual(parseHubEvent({ id: '1', event: 'message', data: JSON.stringify({ type: 'session_completed', session: 's1', summary: 'done' }) }), { id: '1', type: 'session_completed', text: 'session=s1 · done', sessionId: 's1' })
   assert.deepEqual(parseHubEvent({ id: undefined, event: 'stuck', data: 'plain words' }), { id: undefined, type: 'stuck', text: 'plain words' })
   assert.equal(parseHubEvent({ id: undefined, event: 'message', data: JSON.stringify({ kind: 'heartbeat' }) }), undefined)
   const big = parseHubEvent({ id: undefined, event: 'message', data: 'z'.repeat(5000) })
@@ -33,6 +33,17 @@ test('WakeQueue merges a burst into one message and dedupes ids', async () => {
   assert.equal(out.length, 1)
   assert.match(out[0] as string, /x2/)
   assert.equal(formatWake([{ id: undefined, type: 'x', text: 'y' }]).split('\n')[0], '[Anywhere hub event]')
+})
+
+test('receipt replay dedupes stable intent but different actors sharing a request id remain distinct', () => {
+  const batches: string[]=[]
+  const q=new WakeQueue(1000,text=>batches.push(text))
+  const receipt={id:'1',type:'turn_done',text:'delivery',receipt:true,requestId:'same-request',recipientSessionId:'chief',sessionId:'worker',deliveryId:'intent-1'}
+  assert.equal(q.add(receipt),true)
+  assert.equal(q.add({...receipt,id:'2'}),false)
+  assert.equal(q.add({...receipt,id:'3',deliveryId:'intent-2'}),true)
+  q.flush();assert.equal(batches.length,1);assert.match(batches[0]!,/x2/)
+  q.dispose()
 })
 
 const streamOf = (text: string): Response => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close() } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -59,4 +70,15 @@ test('subscribe: reconnects with backoff and resumes with Last-Event-ID, stops o
   assert.deepEqual(connects, [undefined, '5', '5'])
   assert.equal(seen.length, 2)
   assert.deepEqual(delays, [10, 20, 10], 'backoff doubles on consecutive failures and resets after data')
+})
+
+test('dispatch wake retains the worker delivery and recipient identity', () => {
+  const e = parseHubEvent({ id:undefined,event:'message', data:JSON.stringify({kind:'turn_done',sessionId:'worker',summary:'finished',replySummary:'Delivered result',details:{receipt:true,replyTo:'chief',recipientSessionId:'chief',requestId:'task-request'}}) })
+  assert.ok(e)
+  assert.match(e.text,/Delivered result/)
+  assert.equal(e.recipientSessionId,'chief')
+  assert.equal(e.receipt,true)
+  assert.equal(e.requestId,'task-request')
+  assert.equal(isChiefDelivery(e,['chief']),true)
+  assert.equal(isChiefDelivery({...e,requestId:undefined},['chief']),false)
 })

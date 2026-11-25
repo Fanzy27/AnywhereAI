@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry } from '@anywhereai/protocol'
 
 export type PermissionTier = 'read' | 'write' | 'full'
 
@@ -24,7 +24,30 @@ export interface DetectResult {
   signedIn: 'yes' | 'no' | 'unknown'
 }
 
-export interface ModelInfo { id: string; name: string; efforts?: string[] }
+export interface ModelInfo {
+  id: string
+  name: string
+  /** Reasoning levels the engine accepts for this model; absent/empty = no effort knob. */
+  efforts?: string[]
+  /** Level the engine uses when the caller passes none. */
+  defaultEffort?: string
+  /** The runtime's own default model (OAR `ModelEntry.default`). */
+  default?: boolean
+}
+
+/**
+ * What one agent currently serves: the device catalogue behind `node.agent.catalog`. `source:'runtime'` = read from the
+ * engine; `source:'static'` = the adapter's declared fallback (never presented as a live capability).
+ */
+export interface CatalogInfo {
+  models: ModelInfo[]
+  /** Current model/effort as reported by the runtime (facts, not the user's last click). */
+  model?: string
+  effort?: string
+  /** false = a change only applies to the next session (the running turn keeps its model). */
+  canSwitch: boolean
+  source: 'runtime' | 'static'
+}
 
 /** Meta of an engine-side session (what discovery and `thread/list` return). */
 export interface EngineSessionMeta {
@@ -55,6 +78,8 @@ export interface OpenOptions {
   mode?: PermissionTier | undefined
   /** Extra system prompt (Claude `--append-system-prompt`). */
   system?: string | undefined
+  /** Display name for engines that keep one natively (DSH bot name, `--name`). Empty = engine default. */
+  title?: string | undefined
 }
 
 export interface AnswerInput {
@@ -64,6 +89,12 @@ export interface AnswerInput {
 }
 
 export type AdapterSessionState = 'idle' | 'running' | 'closed'
+
+/** What an engine's subagent catalog currently holds (`supported:false` = this engine has no subagent API). */
+export interface SubagentListOutcome { supported: boolean; subagents: SubagentEntry[] }
+
+/** One human continuation of a `continuable` child (inspector-panel contract §1: node.subagent.prompt). */
+export interface SubagentPromptInput { childId: string; text: string; delivery: 'queue' | 'steer'; requestId?: string | undefined }
 
 export interface AdapterSession {
   readonly sessionId: string
@@ -79,18 +110,26 @@ export interface AdapterSession {
   /** Number of unanswered permission/question requests. */
   pendingRequests(): number
   onEvent(cb: (draft: SessionEventDraft) => void): () => void
-  /** Start a turn. `inputId` identifies the logical input (events echo it as `user_message.inputId`). */
-  prompt(inputId: string, text: string): Promise<void>
+  /** Start a turn. `inputId` identifies the logical input (events echo it as `user_message.inputId`).
+   *  `origin` is the delivery provenance (a Chief-sent message is `{kind:'automation', source:'chief'}`), so the emitted
+   *  `user_message` can be rendered as who actually sent it instead of the local owner. */
+  prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void>
   /** Insert text into the running turn; resolves false when the engine cannot take it now. */
-  steer?(inputId: string, text: string): Promise<boolean>
+  steer?(inputId: string, text: string, origin?: InputOrigin): Promise<boolean>
   /** Interrupt the running turn (the only call that ever stops a turn; the node's queue never calls it implicitly). */
   cancel(): Promise<void>
   /** Answer a pending app_request. false = unknown / already answered. */
   answer(requestId: string, input: AnswerInput): Promise<boolean>
   /** Last COMPLETED turn id of the engine thread (fork boundary `last_turn_end`), when the engine names turns. */
   lastTurnId?(): string | undefined
+  /** Durable child-session catalog (`node.subagent.list`). Absent = unsupported: the node answers `supported:false`. */
+  listSubagents?(): Promise<SubagentListOutcome>
+  /** Continue one continuable child (`node.subagent.prompt`). Absent = the node answers E_SUBAGENT_UNAVAILABLE. */
+  promptSubagent?(input: SubagentPromptInput): Promise<{ messageId?: string }>
   /** Release the process / thread. A later `open` with the engine ref resumes. */
   close(): Promise<void>
+  /** Native fork of this session's engine conversation (a NEW engine session id); absent = the runtime cannot fork. */
+  fork?(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }>
 }
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */
@@ -113,6 +152,13 @@ export interface AgentAdapter {
   readonly kind: string
   detect(): Promise<DetectResult>
   listModels(): Promise<ModelInfo[]>
+  /**
+   * The real per-agent catalogue for `node.agent.catalog`. Optional: when absent the node falls back to
+   * `listModels()` with `source:'static'`. Results are cached by the node for 60 s.
+   */
+  catalog?(): Promise<CatalogInfo>
+  /** Model the engine runs when a session passes none (reported in `node.hello` `AgentDecl.engine.model`). */
+  defaultModel?(): string | undefined
   /** Capabilities declared in node.hello. */
   capabilities(): AgentCapabilities
   /** Engine-side sessions the CLI created itself, when the adapter can ask the engine (Codex `thread/list`). */
@@ -122,6 +168,16 @@ export interface AgentAdapter {
   /** Refresh capabilities that need the engine (e.g. an ACP agent's advertised fork). Failures are ignored. */
   probeCapabilities?(): Promise<void>
   open(opts: OpenOptions): Promise<AdapterSession>
+  /**
+   * Change model / reasoning effort of an OPEN session without reopening it (hosts that store it as a setting, e.g. DSH).
+   * Absent => the node reopens the engine session at the turn boundary instead.
+   */
+  configure?(opts: { sessionId: string; model?: string | null; effort?: string | null }): Promise<unknown>
+  /**
+   * Ask the engine's OWN model for a short conversation title (no session/transcript is disturbed). Used only when the
+   * engine did not name the session itself and the platform must not fall back to the first user message. Optional.
+   */
+  suggestTitle?(snapshot: string): Promise<string | undefined>
   /** Release everything (processes, timers). */
   dispose(): Promise<void>
 }

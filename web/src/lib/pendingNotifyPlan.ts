@@ -1,0 +1,35 @@
+/**
+ * Pure planning helpers for "an agent is waiting on you" notifications (no React, no DOM, no i18n import at runtime).
+ * Own work; unit-tested by scripts/live-api.mjs.
+ */
+import type { TFn } from './i18n'
+import { inboxItemKey, type InboxPending } from './api/inbox'
+
+export const SEEN_KEY = 'aa.pending.seen'
+export type SeenMap = Record<string, number>
+
+/** Drop entries older than `keepMs`, cap the map (oldest out) so localStorage cannot grow without bound. */
+export function pruneSeen(seen: SeenMap, now: number, keepMs = 7 * 24 * 60 * 60 * 1000, max = 500): SeenMap {
+  const out: [string, number][] = []
+  for (const [k, at] of Object.entries(seen)) if (Number.isFinite(at) && now - at < keepMs) out.push([k, at])
+  out.sort((a, b) => b[1] - a[1])
+  return Object.fromEntries(out.slice(0, max))
+}
+
+/** Requests the user has never been told about (identity = session + request id). */
+export function newPendingItems(seen: SeenMap, items: readonly InboxPending[]): InboxPending[] {
+  return items.filter((i) => seen[inboxItemKey(i)] === undefined)
+}
+
+/** One notification for the whole batch: the session title plus what is being asked (or how many are waiting). */
+export function notificationFor(t: TFn, items: readonly InboxPending[]): { title: string; body: string } {
+  const first = items[0]
+  const title = t('inbox.notify.title')
+  if (!first) return { title, body: '' }
+  const who = first.title?.trim() || t('inbox.live.untitled')
+  const asks = (first.action ?? first.detail ?? '').replace(/\s+/g, ' ').trim()
+  const body = items.length > 1
+    ? t('inbox.notify.more', { n: items.length, first: who })
+    : t('inbox.notify.body', { title: who, asks: asks.slice(0, 180) })
+  return { title, body }
+}

@@ -9,13 +9,120 @@
  * (`parent_tool_use_id`) events keep an agentPath; tool results mapped to `tool_call_ended`; typed.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import type { AgentCapabilities, SessionEventDraft } from '@anywhereai/protocol'
+import type { AgentCapabilities, InputOrigin, SessionEventDraft } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec } from './types.ts'
+import { ClaudeStreamProjection } from './claude-stream.ts'
+import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo } from './types.ts'
 
 /** Claude Code tools that only read; everything else may change files or run something. */
 export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
+
+/**
+ * The CLI accepts model aliases (`--model`) and reasoning levels (`--effort`). No binary was available to run the
+ * stream-json `list_models` control request, so this catalogue is the adapter's STATIC fallback (source:'static').
+ * Effort levels are the ones the CLI documents (low/medium/high/max) and mirror DS-Bot's local-agents pass-through.
+ */
+export const CLAUDE_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'max']
+const CLAUDE_MODELS: readonly ModelInfo[] = ['default', 'opus', 'sonnet', 'haiku'].map((id) => ({
+  id, name: id === 'default' ? 'CLI default' : id[0]!.toUpperCase() + id.slice(1), efforts: [...CLAUDE_EFFORTS],
+}))
+
+/** Raw model entries from the CLI's own list_models control response (aliases resolved to concrete model ids). */
+interface ClaudeModelEntry { value?: unknown; resolvedModel?: unknown; displayName?: unknown; supportedEffortLevels?: unknown; supportsEffort?: unknown }
+
+/** Friendly, version-bearing labels: the user must see WHICH Opus/Sonnet this option actually runs. */
+function mapClaudeModels(raw: readonly ClaudeModelEntry[]): ModelInfo[] {
+  const out: ModelInfo[] = []
+  const seen = new Set<string>()
+  /** A second alias for the same concrete model (e.g. haiku -> sonnet) keeps its row but is labelled with the alias so the
+   *  two options are distinguishable; existing sessions that stored the alias still resolve to a visible option. */
+  const byResolved = new Map<string, string>()
+  for (const m of raw) {
+    const id = typeof m.value === 'string' ? m.value : undefined
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const resolved = typeof m.resolvedModel === 'string' && m.resolvedModel ? m.resolvedModel : undefined
+    const label = typeof m.displayName === 'string' && m.displayName ? m.displayName : id
+    const duplicated = resolved !== undefined && id !== 'default' && byResolved.has(resolved)
+    if (resolved && id !== 'default' && !byResolved.has(resolved)) byResolved.set(resolved, label)
+    const base = duplicated ? `${label} (${id})` : label
+    const name = resolved && resolved !== id && !base.toLowerCase().includes(resolved.toLowerCase()) ? `${base} · ${resolved}` : base
+    const efforts = m.supportsEffort === false ? undefined : Array.isArray(m.supportedEffortLevels)
+      ? m.supportedEffortLevels.filter((x): x is string => typeof x === 'string')
+      : undefined
+    out.push({ id, name, ...(efforts && efforts.length > 0 ? { efforts } : {}), ...(id === 'default' ? { default: true } : {}) })
+  }
+  return out
+}
+
+const MODEL_CACHE_MS = 5 * 60_000
+const modelCache = new Map<string, { at: number; value: ModelInfo[] }>()
+
+/**
+ * Ask the real CLI for its model catalogue (`list_models` control request, 2.1.x). This is what makes the picker show
+ * "Opus 5.5 · claude-opus-5.5" instead of a bare alias, and it honours whatever gateway/config the user's CLI uses.
+ * One short-lived `--print` process; failures fall back to the static alias list.
+ */
+function probeModels(bin: string, spec: LaunchSpec): Promise<ModelInfo[] | undefined> {
+  const key = `${bin}\u0000${JSON.stringify(spec.env ?? {})}`
+  const hit = modelCache.get(key)
+  if (hit && Date.now() - hit.at < MODEL_CACHE_MS) return Promise.resolve(hit.value)
+  return new Promise((resolve) => {
+    let done = false
+    let buf = ''
+    let timer: NodeJS.Timeout
+    const child = spawn(bin, [...(spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--permission-prompt-tool', 'stdio'], {
+      env: cleanEnv(process.env, spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    })
+    const finish = (value: ModelInfo[] | undefined): void => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      try { child.stdin?.end() } catch { /* already closed */ }
+      try { child.kill('SIGTERM') } catch { /* already gone */ }
+      if (value !== undefined) modelCache.set(key, { at: Date.now(), value })
+      resolve(value)
+    }
+    timer = setTimeout(() => finish(undefined), 12_000)
+    child.on('error', () => finish(undefined))
+    child.on('exit', () => finish(undefined))
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      buf += chunk
+      for (;;) {
+        const i = buf.indexOf('\n')
+        if (i < 0) break
+        const line = buf.slice(0, i).trim()
+        buf = buf.slice(i + 1)
+        if (!line) continue
+        let msg: { type?: unknown; response?: { subtype?: unknown; response?: { models?: unknown } } }
+        try { msg = JSON.parse(line) } catch { continue }
+        if (msg.type !== 'control_response') continue
+        if (msg.response?.subtype !== 'success') { finish(undefined); return }
+        const models = msg.response?.response?.models
+        if (!Array.isArray(models)) { finish(undefined); return }
+        const mapped = mapClaudeModels(models as ClaudeModelEntry[])
+        finish(mapped.length > 0 ? mapped : undefined)
+        return
+      }
+    })
+    setTimeout(() => {
+      try { child.stdin?.write(JSON.stringify({ type: 'control_request', request_id: 'anywhere-list-models', request: { subtype: 'list_models' } }) + '\n') } catch { finish(undefined) }
+    }, 600)
+  })
+}
+
+/** Dynamic catalogue if the CLI answers; otherwise the static alias fallback. */
+async function claudeModels(spec: LaunchSpec): Promise<{ models: ModelInfo[]; live: boolean }> {
+  const bin = findExecutable(spec.command)
+  if (bin !== undefined) {
+    const live = await probeModels(bin, spec)
+    if (live !== undefined && live.length > 0) return { models: live, live: true }
+  }
+  return { models: CLAUDE_MODELS.map((m) => ({ ...m, efforts: [...(m.efforts ?? [])] })), live: false }
+}
 
 const MODE_FLAG = { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' } as const
 
@@ -28,7 +135,7 @@ function totals(u: Record<string, number>): { input: number; output: number; cac
   }
 }
 
-type AnswerFn = (allow: boolean, always: boolean) => void
+type AnswerFn = (allow: boolean, always: boolean, input?: AnswerInput) => void
 
 class ClaudeSession implements AdapterSession {
   readonly sessionId: string
@@ -45,6 +152,8 @@ class ClaudeSession implements AdapterSession {
   private idleTimer: NodeJS.Timeout | undefined
   private started: Promise<void> | undefined
   private exitEmitted = false
+  private readonly content = new ClaudeStreamProjection()
+  private readonly toolParents = new Map<string, string[]>()
 
   constructor(sessionId: string, spec: LaunchSpec, idleMs: number) {
     this.sessionId = sessionId
@@ -76,18 +185,19 @@ class ClaudeSession implements AdapterSession {
   }
   private pathOf(ev: Record<string, unknown>): string[] {
     const p = ev.parent_tool_use_id
-    return typeof p === 'string' && p !== '' ? [p] : []
+    return typeof p === 'string' && p !== '' ? [...(this.toolParents.get(p) ?? []), p] : []
   }
 
   private async doStart(opts: OpenOptions): Promise<void> {
     const bin = findExecutable(this.spec.command)
     if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
     // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
-    const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+    const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
     if (opts.engineRef !== undefined) args.push('--resume', opts.engineRef)
     if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
     if (opts.mode !== undefined) args.push('--permission-mode', MODE_FLAG[opts.mode])
     if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)
+    if (opts.effort !== undefined) args.push('--effort', opts.effort)
     // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
     args.push('--permission-prompt-tool', 'stdio')
 
@@ -141,21 +251,19 @@ class ClaudeSession implements AdapterSession {
         } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
         else if (ev.subtype === 'status' && ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
         break
+      case 'stream_event':
       case 'assistant': {
         const message = ev.message as { usage?: Record<string, number>; content?: unknown[] } | undefined
         if (message?.usage !== undefined && path.length === 0) {
           const t = totals(message.usage)
           if (t.input > 0 || t.output > 0) this.emitter.emit({ kind: 'usage', usage: { tokens: t } })
         }
-        for (const raw of message?.content ?? []) {
-          const b = raw as Record<string, unknown>
-          if (b.type === 'text') this.emitter.emit({ kind: 'text_delta', text: String(b.text ?? '') }, path)
-          else if (b.type === 'thinking') this.emitter.emit({ kind: 'reasoning', content: { kind: 'text', text: String(b.thinking ?? '') } }, path)
-          else if (b.type === 'tool_use') {
-            const callId = String(b.id ?? '')
-            this.tasks.add(callId)
-            this.emitter.emit({ kind: 'tool_call_started', callId, tool: String(b.name ?? 'tool'), input: JSON.stringify(b.input ?? {}) }, path)
+        for (const body of this.content.project(ev, path)) {
+          if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
+            this.tasks.add(body.callId)
+            this.toolParents.set(body.callId, path)
           }
+          this.emitter.emit(body, path)
         }
         break
       }
@@ -177,6 +285,16 @@ class ClaudeSession implements AdapterSession {
         const requestId = String(ev.request_id ?? '')
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
+        if (tool === 'AskUserQuestion') {
+          let questions
+          try { questions=claudeQuestions(req.input).questions } catch { this.emitter.emit({kind:'notice',tone:'error',code:'E_CLAUDE_QUESTION_SCHEMA'}); break }
+          this.pending.set(requestId,(allow,_always,input)=>{
+            const updatedInput=allow?claudeQuestionInput(req.input,input?.answers):undefined
+            this.send({type:'control_response',response:{subtype:'success',request_id:requestId,response:allow?{behavior:'allow',updatedInput}:{behavior:'deny',message:'The user cancelled the question.'}}})
+          })
+          this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:questions[0]!.text,questions,...(typeof req.tool_use_id==='string'?{callId:req.tool_use_id}:{})},path)
+          break
+        }
         this.pending.set(requestId, (allow) => {
           this.send({
             type: 'control_response',
@@ -199,6 +317,8 @@ class ClaudeSession implements AdapterSession {
         const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
         this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: 'unknown', reason: String(ev.result ?? 'the agent failed') } : { kind: 'completed' } })
         this.scheduleIdle()
+        this.content.reset()
+        this.toolParents.clear()
         break
       }
       default: break
@@ -215,10 +335,12 @@ class ClaudeSession implements AdapterSession {
     this.idleTimer.unref()
   }
 
-  prompt(inputId: string, text: string): Promise<void> {
+  prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
     clearTimeout(this.idleTimer)
     this.running = true
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    // The turn boundary is a fact of the engine (print mode starts one per user message).
+    this.emitter.emit({ kind: 'turn_started' })
     this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
     return Promise.resolve()
   }
@@ -235,12 +357,12 @@ class ClaudeSession implements AdapterSession {
     return Promise.resolve()
   }
 
-  answer(requestId: string, input: AnswerInput): Promise<boolean> {
+  async answer(requestId: string, input: AnswerInput): Promise<boolean> {
     const fn = this.pending.get(requestId)
     if (fn === undefined) return Promise.resolve(false)
+    const allow = input.answers !== undefined || (input.optionId !== undefined ? input.optionId === 'allow' : input.decision === 'allow_once' || input.decision === 'allow_always')
+    fn(allow, input.decision === 'allow_always', input)
     this.pending.delete(requestId)
-    const allow = input.optionId !== undefined ? input.optionId === 'allow' : input.decision === 'allow_once' || input.decision === 'allow_always'
-    fn(allow, input.decision === 'allow_always')
     return Promise.resolve(true)
   }
 
@@ -269,13 +391,37 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       const { version } = await probeVersion(path)
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
     },
-    listModels(): Promise<ModelInfo[]> {
-      // The CLI accepts aliases; real catalogues come from the OAR adapter.
-      return Promise.resolve(['default', 'opus', 'sonnet', 'haiku'].map((id) => ({ id, name: id === 'default' ? 'CLI default' : id })))
+    async listModels(): Promise<ModelInfo[]> {
+      return (await claudeModels(spec)).models
     },
+    async catalog(): Promise<CatalogInfo> {
+      const { models, live } = await claudeModels(spec)
+      return { models, canSwitch: true, source: live ? 'runtime' : 'static' }
+    },
+    defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
       // `--fork-session` exists in the CLI per docs but was NEVER run here (no `claude` binary): forkProbe 'unverified', nothing advertised as servable.
       return { fork: 'none', ask: [], forkProbe: 'unverified', steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
+    },
+    /**
+     * Engine-model title fallback: one non-interactive `--print` call on the user's own launcher. UNVERIFIED against a real
+     * `claude` binary in this repo (no binary available); failures simply leave the session untitled.
+     */
+    suggestTitle(snapshot: string): Promise<string | undefined> {
+      return new Promise((resolve) => {
+        const bin = findExecutable(spec.command)
+        if (bin === undefined) { resolve(undefined); return }
+        const prompt = `Give this conversation a short title (2-6 words, same language as the conversation). Reply with only the title.\n\n${snapshot.slice(0, 4_000)}`
+        let done = false
+        const child = spawn(bin, [...(spec.args ?? []), '--print', prompt], { env: cleanEnv(process.env, spec.env ?? {}), stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+        let out = ''
+        const finish = (value: string | undefined): void => { if (done) return; done = true; clearTimeout(timer); child.kill(); resolve(value) }
+        const timer = setTimeout(() => finish(undefined), 25_000)
+        child.stdout?.setEncoding('utf8')
+        child.stdout?.on('data', (chunk: string) => { out = (out + chunk).slice(-4_000) })
+        child.on('error', () => finish(undefined))
+        child.on('exit', (code) => finish(code === 0 ? out : undefined))
+      })
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       let s = sessions.get(opts.sessionId)

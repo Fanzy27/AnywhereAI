@@ -35,7 +35,21 @@ interface CapacitorGlobal {
   getPlatform?: () => 'ios' | 'android' | 'web'
   Plugins?: Record<string, any>
 }
-declare global { interface Window { aaNative?: ElectronBridge; Capacitor?: CapacitorGlobal } }
+interface TerminalBridge {
+  open(input: { id: string; cols: number; rows: number; cwd?: string }): Promise<{ ok: true; value: { terminalId: string; pid: number; shell: string; cwd: string } } | { ok: false; error: { code: string } }>
+  input(input: { id: string; data: string }): Promise<{ ok: boolean }>
+  resize(input: { id: string; cols: number; rows: number }): Promise<{ ok: boolean }>
+  close(input: { id: string }): Promise<{ ok: boolean }>
+  onData(cb: (event: { id: string; data: string }) => void): () => void
+  onExit(cb: (event: { id: string; exitCode: number; signal?: number }) => void): () => void
+}
+interface DeviceBridge { status(): Promise<{ ok: true; value: { deviceId?: string; state?: string } } | { ok: false; error: { code: string } }> }
+interface DshSidebarBridge {
+  open(input: { engineRef: string; bounds?: { x: number; y: number; width: number; height: number } }): Promise<{ engineRef: string; sessionId: string }>
+  layout(input: { visible: boolean; bounds?: { x: number; y: number; width: number; height: number } }): Promise<boolean>
+  close(): Promise<boolean>
+}
+declare global { interface Window { aaNative?: ElectronBridge; aaTerminal?: TerminalBridge; aaDevice?: DeviceBridge; aaDshSidebar?: DshSidebarBridge; Capacitor?: CapacitorGlobal } }
 
 export const kind = (): Kind => (window.aaNative ? 'electron' : window.Capacitor?.isNativePlatform?.() ? 'capacitor' : 'web')
 export const isNativeApp = () => kind() !== 'web'

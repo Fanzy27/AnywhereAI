@@ -1,28 +1,36 @@
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { useRoute, useHistoryNav, type PageId } from './lib/router'
+import { Suspense, lazy, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useRoute, type PageId } from './lib/router'
 import { Shell } from './shell/Shell'
-import { loadPage, prefetchPage, PREFETCH_ORDER, type PageProps } from './lib/pagePreload'
+import { loadPage, preloadAllPages, type PageProps } from './lib/pagePreload'
 import { PageActiveProvider } from './lib/active'
 import { onIdle } from './lib/cache'
+import { usePrefs } from './pages/settings/prefs'
+import { useT } from './lib/i18n'
+import { Button } from './ui'
+
+const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
+const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
 
 export type { PageProps }
 
 /* ---------------- keep-alive ----------------
- * Visited pages stay mounted and are hidden with `content-visibility: hidden` + `visibility: hidden` (not `display:none`):
+ * Every page stays mounted and is hidden with `content-visibility: hidden` + `visibility: hidden` (not `display:none`):
  * the DOM stays alive, so local component state survives, and because each slot is its own scroll container the scroll
- * position comes back untouched. At most KEEP_ALIVE heavy slots are retained, LRU by last visit — the next page to go is
- * the least recently seen one, never the current one.
+ * position comes back untouched. KEEP_ALIVE is the number of routable pages (8): nothing is ever evicted, so switching
+ * back never re-mounts a page or refetches its data — the DSH behaviour, and the reason switching is instant.
  *
  * A hidden page can still run effects; `PageActiveProvider` tells each page whether it is the visible one, so pages
  * that own global keys can skip their listeners (see lib/active.tsx).
  */
-const KEEP_ALIVE = 5
+const KEEP_ALIVE = 8
 
 interface Slot { page: PageId; param?: string; key: number; visited: number }
 
 export function App() {
+  const prefs = usePrefs()
+  const t = useT()
+  const [setupPaused, setSetupPaused] = useState(false)
   const [route, go] = useRoute()
-  const nav = useHistoryNav()
   const tick = useRef(0)
   const [slots, setSlots] = useState<Slot[]>(() => [{ page: route.page, param: route.param, key: 0, visited: ++tick.current }])
 
@@ -44,24 +52,29 @@ export function App() {
     })
   }, [route.page, route.param])
 
-  // Chunk prefetch: warm the rest of the nav once the first page is on screen (idle only; never competes with the page).
+  // Chunk prefetch: fetch *every* page chunk right after the first paint, concurrently (a serial idle chain left the
+  // last pages cold for seconds — the reported "every switch is slow"). The idle callback stays as a low-end fallback
+  // and as a retry for chunks that failed on a flaky first connection; both calls are idempotent and never block the
+  // page that is on screen. Nav hover/focus also prefetches its target (see shell/Shell.tsx).
   useEffect(() => {
-    const queue = PREFETCH_ORDER.filter((id) => id !== route.page)
     let stop: (() => void) | undefined
-    let i = 0
-    const step = () => {
-      const id = queue[i++]
-      if (!id) return
-      prefetchPage(id)
-      stop = onIdle(step, 2000)
-    }
-    stop = onIdle(step, 1200)
-    return () => stop?.()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let cancelled = false
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return
+      preloadAllPages()
+      stop = onIdle(preloadAllPages, 3000)
+    })
+    return () => { cancelled = true; cancelAnimationFrame(frame); stop?.() }
   }, [])   // once
 
+  if (!prefs.onboardingDone) {
+    const phoneShell = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative
+    if (phoneShell) return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><MobileFirstRun go={go} /></Suspense>
+    if (setupPaused) return <div className="first-run-paused"><h1>{t('first.paused')}</h1><p>{t('first.paused.sub')}</p><Button variant="primary" onClick={() => setSetupPaused(false)}>{t('first.continue')}</Button></div>
+    return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense>
+  }
   return (
-    <Shell page={route.page} go={go} nav={nav}>
+    <Shell page={route.page} go={go}>
       {slots.map((slot) => (
         <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
       ))}
@@ -69,7 +82,18 @@ export function App() {
   )
 }
 
-function PageSlot({ slot, active, routeParam, go }: { slot: Slot; active: boolean; routeParam?: string; go: PageProps['go'] }) {
+interface PageSlotProps { slot: Slot; active: boolean; routeParam?: string; go: PageProps['go'] }
+
+/**
+ * A route change only re-renders the two slots it concerns (the one leaving, the one entering). Without this, every
+ * navigation re-rendered all kept-alive page trees — the second half of the switch latency.
+ */
+function pageSlotEqual(a: PageSlotProps, b: PageSlotProps): boolean {
+  return a.active === b.active && a.routeParam === b.routeParam && a.go === b.go &&
+    a.slot.page === b.slot.page && a.slot.key === b.slot.key && a.slot.param === b.slot.param
+}
+
+const PageSlot = memo(function PageSlot({ slot, active, routeParam, go }: PageSlotProps) {
   const Page = loadPage(slot.page)
   const ref = useRef<HTMLDivElement>(null)
   // Last scroll offset seen while this slot was visible. Recorded from `onScroll` only: by the time a deactivating
@@ -105,7 +129,7 @@ function PageSlot({ slot, active, routeParam, go }: { slot: Slot; active: boolea
       </PageActiveProvider>
     </div>
   )
-}
+}, pageSlotEqual)
 
 /** Cold visit only (chunk not downloaded yet): no skeleton theatre — the strip and sidebar are already painted. */
 const SlotFallback = (): ReactNode => <div className="page page-cold" aria-busy="true" />

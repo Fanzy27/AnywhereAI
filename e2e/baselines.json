@@ -1,0 +1,28 @@
+{
+  "core": {
+    "tests": 153,
+    "pass": 153,
+    "fail": 0,
+    "skip": 0,
+    "durationMs": 24045.750917
+  },
+  "node": {
+    "tests": 49,
+    "pass": 48,
+    "fail": 0,
+    "skip": 1,
+    "durationMs": 8599.905125
+  },
+  "protocol": {
+    "tests": 158,
+    "pass": 158,
+    "fail": 0,
+    "skip": 0,
+    "durationMs": 322.810208
+  },
+  "webTypecheck": "exit 0",
+  "liveApi": "53 checks passed",
+  "liveIntegration": "23 integration checks passed",
+  "webBuild": "success",
+  "i18n": "exit 0"
+}

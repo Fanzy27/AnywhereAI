@@ -13,6 +13,10 @@ export class FakeHub {
   readonly hellos: Array<Record<string, unknown>> = []
   readonly synced: unknown[] = []
   readonly upserts: unknown[] = []
+  /** `core.node.update` payloads (the node pushes a refreshed hello after a declaration change, e.g. a new Bot). */
+  readonly updates: unknown[] = []
+  /** `core.vault.observe` payloads (guide reads / native Vault writes). */
+  readonly vaultObserves: unknown[] = []
   conn: WebSocket | undefined
   pairCodes = new Set<string>()
   tokens = new Map<string, string>()
@@ -22,6 +26,8 @@ export class FakeHub {
   dropAfterNextAppend = false
   /** Pretend to be an older hub that returns no resume cursors (node must re-send; dedupe is by source). */
   omitCursors = false
+  /** Durable `node_rev` watermark this hub reports in `core.hello` (a restarted node must adopt it). */
+  nodeRevision = 0
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
   private n = 0
   port = 0
@@ -69,7 +75,7 @@ export class FakeHub {
             const last = evs[evs.length - 1]!
             return { sessionId, lastSeq: last.seq, ...(last.draft.source ? { lastSource: { streamId: last.draft.source.streamId, seq: last.draft.source.seq, index: last.draft.source.index ?? 0 } } : {}) }
           })
-          reply({ selectedVersion: '1.0', serverVersion: 'fake', features: [], deviceId, connectionId: randomUUID(), serverTime: Date.now(), heartbeatMs: 1000, limits: { maxFrameBytes: 1048576, maxBatchEvents: 500 }, cursors }); return
+          reply({ selectedVersion: '1.0', serverVersion: 'fake', features: [], deviceId, connectionId: randomUUID(), serverTime: Date.now(), heartbeatMs: 1000, limits: { maxFrameBytes: 1048576, maxBatchEvents: 500 }, cursors, nodeRevision: this.nodeRevision }); return
         }
         default: break
       }
@@ -91,16 +97,18 @@ export class FakeHub {
         }
         case 'core.session.upsert': this.upserts.push(params.session); reply({ session: params.session }); return
         case 'core.sessions.sync': this.synced.push(params); reply({ count: params.sessions.length }); return
+        case 'core.node.update': this.updates.push(params.node); reply({ revision: (params.node as { revision?: number }).revision ?? 1 }); return
+        case 'core.vault.observe': this.vaultObserves.push(params); reply({ accepted: (params.writes as unknown[] | undefined)?.length ?? 0, results: [] }); return
         default: fail('E_UNSUPPORTED_METHOD', 'fake hub'); return
       }
     })
   }
 
   /** Hub -> node RPC. Rejects with the wire error object. */
-  call(method: string, params: unknown, idempotencyKey?: string): Promise<any> {
+  call(method: string, params: unknown, idempotencyKey?: string, requestId?: string): Promise<any> {
     const ws = this.conn
     if (ws === undefined) return Promise.reject(new Error('no node connected'))
-    const id = `h${String(++this.n)}`
+    const id = requestId ?? `h${String(++this.n)}`
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
       ws.send(encodeFrame({ type: 'request', id, method, params: params as never, ...(idempotencyKey ? { idempotencyKey } : {}) }))

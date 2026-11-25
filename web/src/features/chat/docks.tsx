@@ -1,86 +1,48 @@
-/** Things that sit between the transcript and the composer: approval, question, queue, read-only notice, todo strip. */
-import { useEffect, useRef, useState } from 'react'
-import { Check, CornerDownRight, Lock, Pencil, ShieldQuestion, Trash2, X } from 'lucide-react'
+/**
+ * Composer-slot furniture around chat: queued messages, the read-only notice, the todo strip — plus the
+ * legacy dock names. `QuestionDock` / `ApprovalDock` / `GenericPendingDock` are thin aliases over the ONE
+ * decision implementation in `decisionCards.tsx` (kept for the presentation script and older callers);
+ * there is no second visual/interaction path here anymore.
+ */
+import { useState } from 'react'
+import { Check, CornerDownRight, Lock, Pencil, Trash2 } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { TodoSessionChip } from '../todo-launch'
-import { Button, cx } from '../../ui'
+import { Button } from '../../ui'
 import type { QueuedMsg } from './useChatRuns'
+import { DecisionPanel, type DecisionHandlers, type DockUi } from './decisionCards'
 import './chat-ext.css'
 
-/** Live-mode answer state shown by the docks: `busy` disables every button; `note` explains the current state; `recheck` offers "Check again". */
-export interface DockUi { busy: boolean; note?: string; tone?: 'info' | 'danger'; recheck?: { label: string; busy: boolean; onClick: () => void } }
+export type { DockUi } from './decisionCards'
 
-function DockNote({ ui }: { ui?: DockUi }) {
-  if (!ui?.note && !ui?.recheck) return null
-  return <p className={cx('cx-dock-note', ui.tone === 'danger' && 'is-error')} role="status">{ui.note}{ui.recheck && <> <button type="button" className="cx-queue-btn" disabled={ui.recheck.busy} onClick={ui.recheck.onClick}>{ui.recheck.label}</button></>}</p>
-}
-
-/** Takes over the composer slot while the agent waits for a decision. Fail-closed: closing it never allows.
- *  `ui` (live mode) carries the pending/ack/error state of the hub call; `disabledReason` is a static "not available" reason. */
-export function ApprovalDock({ node, onDecide, disabledReason, ui }: { node: ApprovalNode; onDecide: (d: ApprovalDecision, optionId?: string) => void; disabledReason?: string; ui?: DockUi }) {
-  const t = useT()
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => { ref.current?.querySelector<HTMLButtonElement>('button')?.focus() }, [node.id])
-  const by = (k: ApprovalDecision) => node.options.find((o) => o.kind === k)
-  const off = !!disabledReason || !!ui?.busy
-  const pick = (k: ApprovalDecision) => () => { if (!off) onDecide(k, by(k)?.id) }
-  return (
-    <div className="cx-dock cx-approval" role="alertdialog" aria-labelledby={`ap-${node.id}`} aria-describedby={`apd-${node.id}`} aria-busy={ui?.busy || undefined} ref={ref}>
-      <div className="cx-dock-head"><ShieldQuestion size={16} aria-hidden /><b id={`ap-${node.id}`}>{t('cx.approval.title')}</b></div>
-      <pre className="cx-cmd" id={`apd-${node.id}`} tabIndex={0}>{node.action || t('live.pending.noAction')}</pre>
-      {node.detail && <p className="cx-dock-note">{node.detail}</p>}
-      {disabledReason && <p className="cx-dock-note">{disabledReason}</p>}
-      <DockNote ui={ui} />
-      <div className="cx-dock-actions">
-        <Button variant="primary" disabled={off} title={disabledReason} onClick={pick('allow_once')}>{by('allow_once')?.name ?? t('cx.approval.once')}</Button>
-        {by('allow_always') && <Button disabled={off} title={disabledReason} onClick={pick('allow_always')}>{by('allow_always')!.name}</Button>}
-        <Button variant="ghost" disabled={off} title={disabledReason} onClick={pick('deny')}>{by('deny')?.name ?? t('cx.approval.deny')}</Button>
-      </div>
-    </div>
-  )
+/** Takes over the composer slot while the agent waits for a decision. Alias → `DecisionPanel` (surface `dock`). */
+export function ApprovalDock({ node, onDecide, disabledReason, ui }: {
+  node: ApprovalNode
+  onDecide: (decision: ApprovalDecision, optionId?: string) => void
+  disabledReason?: string
+  ui?: DockUi
+}) {
+  const handlers: DecisionHandlers = { decide: (_node, decision, optionId) => onDecide(decision, optionId), ui: () => ui }
+  return <DecisionPanel item={{ kind: 'approval', id: node.id, at: node.at, node }} surface="dock" handlers={handlers} disabledReason={disabledReason} />
 }
 
 /** `onAnswer(labels, ids)`: `labels` maps question id -> chosen option label (or free text); `ids` -> chosen option id (or free text). Demo uses labels, live mode ids. */
-export function QuestionDock({ node, onAnswer, disabledReason, ui }: { node: QuestionNode; onAnswer: (labels: Record<string, string>, ids: Record<string, string>) => void; disabledReason?: string; ui?: DockUi }) {
-  const t = useT()
-  const [picked, setPicked] = useState<Record<string, string>>({})
-  const [other, setOther] = useState<Record<string, string>>({})
-  const value = (id: string) => (picked[id] === '__other' ? other[id]?.trim() : picked[id])
-  const ready = node.questions.every((q) => !!value(q.id))
-  const off = !!disabledReason || !!ui?.busy
-  return (
-    <form className="cx-dock cx-question" aria-label={t('cx.question.title')} aria-busy={ui?.busy || undefined} onSubmit={(e) => { e.preventDefault(); if (!ready || off) return
-      onAnswer(Object.fromEntries(node.questions.map((q) => { const v = value(q.id)!; return [q.id, q.options.find((o) => o.id === v)?.label ?? v] })), Object.fromEntries(node.questions.map((q) => [q.id, value(q.id)!]))) }}>
-      {node.questions.map((q) => (
-        <fieldset key={q.id} className="cx-q" disabled={off}>
-          <legend>{q.text}</legend>
-          {q.options.map((o) => (
-            <label key={o.id} className={cx('cx-opt', picked[q.id] === o.id && 'is-on')}><input type="radio" name={q.id} checked={picked[q.id] === o.id} onChange={() => setPicked({ ...picked, [q.id]: o.id })} /><span><b>{o.label}</b>{o.hint && <small>{o.hint}</small>}</span></label>
-          ))}
-          <label className={cx('cx-opt', picked[q.id] === '__other' && 'is-on')}><input type="radio" name={q.id} checked={picked[q.id] === '__other'} onChange={() => setPicked({ ...picked, [q.id]: '__other' })} />
-            <span className="grow"><b>{t('cx.question.other')}</b>{picked[q.id] === '__other' && <input className="input cx-other" autoFocus value={other[q.id] ?? ''} onChange={(e) => setOther({ ...other, [q.id]: e.target.value })} aria-label={t('cx.question.other')} />}</span></label>
-        </fieldset>
-      ))}
-      {disabledReason && <p className="cx-dock-note">{disabledReason}</p>}
-      <DockNote ui={ui} />
-      <div className="cx-dock-actions"><Button variant="primary" type="submit" disabled={!ready || off} title={disabledReason}>{t('cx.question.submit')}</Button></div>
-    </form>
-  )
+export function QuestionDock({ node, onAnswer, disabledReason, ui }: {
+  node: QuestionNode
+  onAnswer: (labels: Record<string, string>, ids: Record<string, string>) => void
+  disabledReason?: string
+  ui?: DockUi
+}) {
+  const handlers: DecisionHandlers = { answer: (_node, labels, ids) => onAnswer(labels, ids), ui: () => ui }
+  return <DecisionPanel item={{ kind: 'question', id: node.id, at: node.at, node }} surface="dock" handlers={handlers} disabledReason={disabledReason} />
 }
 
-/** Live mode, request kind the web cannot render (or details missing): no invented options, just a pointer to the device. */
+/** A pending request this client cannot answer: the same panel, pointing at the device. */
 export function GenericPendingDock({ id, ui }: { id: string; ui?: DockUi }) {
-  const t = useT()
-  return (
-    <div className="cx-dock cx-approval" role="status" aria-labelledby={`gp-${id}`}>
-      <div className="cx-dock-head"><ShieldQuestion size={16} aria-hidden /><b id={`gp-${id}`}>{t('live.pending.generic')}</b></div>
-      <p className="cx-dock-note">{t('live.pending.generic.hint')}</p>
-      <DockNote ui={ui} />
-    </div>
-  )
+  return <DecisionPanel item={{ kind: 'unknown', id }} surface="dock" handlers={{ ui: () => ui }} />
 }
 
 /** Queued messages: edit, remove, or send into the running turn as guidance. */
@@ -135,4 +97,3 @@ export function TodoStrip({ todos, onOpenTodo }: { todos: TodoItem[]; onOpenTodo
     </div>
   )
 }
-export { X as _unusedX }

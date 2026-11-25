@@ -27,6 +27,48 @@ Changes:   Zod instead of generated JSON Schema; durable `seq` per session with 
            `snapshotRequired.reason`; our own event kinds (see §2); device-token pairing added (not in upstream).
 No JSON schema files were vendored.
 
+DSH client UI primitives (@deepseek-ai/dsh-client-ui-primitives 0.2.2-rc.1, MIT)
+Copyright (c) 2026 DeepSeek. Runtime npm dependency of web, with its pinned
+Markdown dependencies. Used in web/src/features/chat/Transcript.tsx: MarkdownText
+incremental GFM, fenced-code highlighting, TeX, safe URI and frozen-block rendering;
+UserMessageBubble, DisclosureRow, StateDot, TerminalBlock, ReadBlock, DiffBlock and
+JsonTree. DSH Button and StateDot are also used by the approval/question docks.
+Installed from npm; the pinned package source is not modified.
+
+DSH right workbench guide and tab layout (2026-11-23): web/src/features/inspector/{Inspector,StartTab}.tsx and
+workbench.css reference/adapt packages/client/ui-sidebar-right/tabs/guide and ui-dockkit. The existing MIT license is
+retained in web/src/features/chat/DSH-UI-LICENSE.txt. Platform device routing and tab lifecycle are independently wired.
+
+Interactive workspace terminals use Microsoft node-pty 1.1.0 (MIT), xterm.js @xterm/xterm 5.5.0 (MIT), and
+@xterm/addon-fit 0.10.0 (MIT). Package license files are retained in installed dependencies and the desktop runtime.
+Terminal ownership, REST/WebSocket cursor transport, input idempotency, and lifecycle glue are AnywhereAI code.
+
+DSH client UI presentation (deepseek-harness, MIT, Copyright (c) 2026 DeepSeek):
+ADAPTED into web/src/features/chat/{dsh-questions.module.css,dsh-approval.module.css,
+dsh-theme.css,docks.tsx}. Sources: client/ui-user-questions/QuestionComposer and
+client/ui-approval/ApprovalCard/ApprovalPanel; ui-theme styles/{base,design-platform,
+gradient-shadow-text}. Native visual rules retained; theme selector adapted to the
+platform data-theme; question/approval state remains the platform's durable answer
+protocol, with a pre-render submission latch and IME protection. License text:
+web/src/features/chat/DSH-UI-LICENSE.txt. No Cordis session runtime is imported by web.
+
+Portions adapted from deepseek-harness (MIT, Copyright (c) 2026 DeepSeek), packages/client/ui-sidebar-documentpreview
+and ui-subagent:
+Used in:   web/src/features/inspector/{Inspector,SubagentsTab,FilesTab}.tsx and model.ts; the right-hand
+           subagent/file inspector mounted by web/src/pages/chat/index.tsx.
+What:      ADAPTED (re-implemented against this platform's own SubagentEntry contract and session events, not copied
+           verbatim): ui-sidebar-documentpreview `code/CodeBody.tsx`'s thin wrapper over the shared CodeBlock
+           (line numbers, wrap preference, copy), its file-title/preview chrome, and the ui-subagent catalog
+           interaction pattern (row with activity dot + mode + depth, read-only composer explanation for
+           one-shot/unknown lanes). The CodeBlock/MarkdownText primitives themselves come from the npm package
+           @deepseek-ai/dsh-client-ui-primitives already credited above.
+
+DSH sidebar browser (deepseek-harness, MIT, Copyright (c) 2026 DeepSeek), read as a design reference:
+Used in: desktop/src/browser-host.cjs and web/src/features/inspector/BrowserTab.tsx.
+What: own implementation of navigation / presentation / guest-lifetime separation, HTTP(S) address validation,
+      native history controls and a compact address toolbar. Electron WebContentsView replaces the upstream
+      webview lease / Cordis transport. No browser source files or vendor runtime were copied.
+
 ------------------------------------------------------------------------------------------------------------------
 2. OAR — Open Agent Runtime  (botiverse/oar)  —  Apache License 2.0
 ------------------------------------------------------------------------------------------------------------------
@@ -74,3 +116,9 @@ OpenAI Codex CLI (codex-cli 0.167.0-alpha.3.2): node/test/fixtures/codex-real/sc
   `codex app-server generate-ts` of that binary, and recorded.json/methods.json are recorded responses from it (throwaway temp dirs, no credentials).
   They are kept only as conformance fixtures for node/src/adapters/codex.ts (extension .txt so they are never compiled). Upstream licence: Apache-2.0
   (openai/codex) — NOT verified from the binary here; confirm before any public release and keep this entry.
+
+DSH conversation turn chrome and flow layout adaptation (2026-11-22):
+web/src/features/chat/Transcript.tsx and chat-ext.css follow DeepSeek
+ui-chat TurnProcessNodeView, TurnTailNodeView, ReasoningRow, ChatView and
+MessageIconActions; MIT, Copyright (c) 2026 DeepSeek. Retained license:
+web/src/features/chat/DSH-UI-LICENSE.txt. Platform event/transport state retained.

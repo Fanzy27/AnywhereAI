@@ -1,8 +1,8 @@
-import { NOW } from '../data/mock'
+import { currentTime } from './clock'
 import type { Lang } from '../data/types'
 
 /** Relative time in the owner's language ("15 分钟前" / "15 min ago"). Uses the fixed demo NOW. */
-export function relTime(iso: string, lang: Lang, now: Date = NOW): string {
+export function relTime(iso: string, lang: Lang, now: Date = currentTime()): string {
   const diff = (now.getTime() - new Date(iso).getTime()) / 1000
   const abs = Math.abs(diff)
   const future = diff < 0
@@ -19,7 +19,7 @@ export function clock(iso: string): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-export function dayLabel(iso: string, lang: Lang, now: Date = NOW): string {
+export function dayLabel(iso: string, lang: Lang, now: Date = currentTime()): string {
   const a = new Date(iso); a.setHours(0, 0, 0, 0)
   const b = new Date(now); b.setHours(0, 0, 0, 0)
   const diff = Math.round((a.getTime() - b.getTime()) / 86400000)

@@ -21,14 +21,14 @@ test('leases: acquire, hold, release, persist, expire', async () => {
   const l2 = store.acquire('/workspace/a', 's1')
   assert.equal(l2.leaseId, l.leaseId)
   // different session is rejected
-  assert.throws(() => store.acquire('/workspace/a', 's2'), (e: unknown) => e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN')
+  const shared = store.acquire('/workspace/a', 's2');assert.notEqual(shared.leaseId,l.leaseId);assert.equal(store.all().length,2)
   // persist
   const store2 = new LeaseStore('dev-1', f)
   assert.ok(store2.get('/workspace/a') !== undefined)
   assert.equal(store2.get('/workspace/a')!.sessionId, 's1')
   // release
   assert.equal(store.release({ sessionId: 's1', reason: 'manual' }), true)
-  assert.equal(store.get('/workspace/a'), undefined)
+  assert.equal(store.get('/workspace/a','s1'), undefined);assert.equal(store.get('/workspace/a','s2')?.sessionId,'s2')
   assert.equal(store.release({ sessionId: 's1', reason: 'manual' }), false)
   // expiry
   const ls = new LeaseStore('dev-1')
@@ -108,4 +108,16 @@ test('queue: flush drains all items to idle session', async () => {
   const idle = makeSession()
   const n = await q.flush(idle)
   assert.equal(n, 3, 'mock prompt immediately returns session to idle so all 3 drain')
+})
+
+test('delivery origin reaches the adapter prompt (a Chief-sent message keeps who sent it)', async () => {
+  const q = new SessionQueue()
+  const s = makeSession()
+  const seen: Array<{ text: string; origin?: { kind: string; source?: string } }> = []
+  const prompt = s.prompt
+  s.prompt = async (id, text, origin) => { seen.push({ text, ...(origin ? { origin } : {}) }); return prompt(id, text, origin) }
+  await q.deliver({ text: '请测试一下', when: 'now', inputId: '22222222-2222-4222-8222-222222222222', origin: { kind: 'automation', source: 'chief' } }, s)
+  assert.deepEqual(seen, [{ text: '请测试一下', origin: { kind: 'automation', source: 'chief' } }])
+  // A human message keeps its own provenance too (the UI labels it "you").
+  await q.deliver({ text: '我自己说的', when: 'now', inputId: '33333333-3333-4333-8333-333333333333', origin: { kind: 'user' } }, makeSession())
 })

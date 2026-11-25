@@ -2,13 +2,24 @@
  * OAR-backed adapter: detection, models, usage and non-approval sessions via `@botiverse/oar` (Apache-2.0).
  * Approval-capable runtimes (Claude, Codex) are driven by our own thin adapters (claude.ts / codex.ts); this adapter is
  * the "does not need approvals" path and also the testing path (scripted runtime). Own work.
+ *
+ * Requests are read from the RECORD stream (`rawEvents` → `fromOarRecord`), not the lossy flat events: only a `toApp`
+ * record carries the native body, which is what turns `app_request` into real options/questions. Pending requests are
+ * tracked from those records so `pendingRequests()` is a fact, not a constant. OAR's `Session` surface has no answer
+ * channel (codex requests are auto-declined by OAR itself, claude's are recorded unanswered — see
+ * `oar/dist/runtimes/codex/runtime-requests.js`), so `answer()` only succeeds where the session exposes one.
  */
-import type { AgentCapabilities, SessionEventDraft } from '@anywhereai/protocol'
-import { fromOar } from '@anywhereai/protocol/oar'
+import type { AgentCapabilities, InputOrigin, SessionEventDraft } from '@anywhereai/protocol'
+import { fromOarRecord, type OarRecord } from '@anywhereai/protocol/oar'
 import * as oar from '@botiverse/oar'
 import { scriptedRuntime } from '@botiverse/oar/testing'
 import { DraftEmitter } from './emitter.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo } from './types.ts'
+
+/** A pending runtime→app request, as read from the record stream. */
+interface PendingReq { type: string; native: unknown }
+/** Optional native answer channel a session implementation may expose (no such member in OAR 0.120's public Session). */
+type AnswerChannel = { answerAppRequest?: (requestId: string, native: unknown) => unknown }
 
 class OarSession implements AdapterSession {
   readonly sessionId: string
@@ -19,6 +30,13 @@ class OarSession implements AdapterSession {
   private readonly runtime: oar.Runtime
   private readonly install: oar.AvailableInstallation | undefined
   private readonly opts: OpenOptions
+  readonly pending = new Map<string, PendingReq>()
+  /** requestId → native request body / automatic answer / original action, fed into the record mapper. */
+  private readonly appRequests = new Map<string, { type: string; native: unknown }>()
+  private readonly appAnswers = new Map<string, unknown>()
+  private readonly requestActions = new Map<string, string>()
+  model: string | undefined
+  effort: string | undefined
 
   constructor(sessionId: string, runtime: oar.Runtime, install: oar.AvailableInstallation | undefined, opts: OpenOptions) {
     this.sessionId = sessionId
@@ -29,13 +47,47 @@ class OarSession implements AdapterSession {
   }
 
   async start(): Promise<void> {
-    const so: oar.SessionOptions = { cwd: this.opts.cwd, resume: this.opts.engineRef }
+    const so: oar.SessionOptions = {
+      cwd: this.opts.cwd,
+      ...(this.opts.engineRef !== undefined ? { resume: this.opts.engineRef } : {}),
+      ...(this.opts.model !== undefined && this.opts.model !== 'default' ? { model: this.opts.model } : {}),
+      ...(this.opts.effort !== undefined ? { effort: this.opts.effort } : {}),
+      ...(this.opts.title !== undefined && this.opts.title !== '' ? { name: this.opts.title } : {}),
+    }
     this.session = await this.runtime.session(this.install ?? { kind: 'available', via: 'bundled' }, so)
-    this.off = this.session.events((ev: oar.Event) => {
-      // Pure mapper in the protocol package; unknown kinds become unknown_runtime_event (nothing dropped).
-      const draft = fromOar(ev as Parameters<typeof fromOar>[0], { streamId: this.emitter.streamId })
-      this.emitter.emit(draft as Parameters<DraftEmitter['emit']>[0])
-    })
+    // The open option is what the engine was asked for; later `model`/`effort` events are the runtime's own report.
+    this.model = this.opts.model !== undefined && this.opts.model !== 'default' ? this.opts.model : undefined
+    this.effort = this.opts.effort
+    const streamId = this.emitter.streamId
+    this.off = this.session.rawEvents((record) => this.onRecord(record as OarRecord, streamId))
+  }
+
+  private onRecord(record: OarRecord, streamId: string): void {
+    this.trackRequest(record)
+    const drafts = fromOarRecord(record, { streamId, appRequests: this.appRequests, appAnswers: this.appAnswers, requestActions: this.requestActions })
+    for (const draft of drafts) {
+      if (draft.kind === 'app_request') this.pending.set(draft.requestId, { type: draft.type, native: this.appRequests.get(draft.requestId)?.native })
+      else if (draft.kind === 'app_answered' || draft.kind === 'app_request_cancelled') this.pending.delete(draft.requestId)
+      else if (draft.kind === 'exited') this.pending.clear()
+      else if (draft.kind === 'model') this.model = draft.model
+      else if (draft.kind === 'effort') this.effort = draft.effort
+      this.emitter.emit(draft)
+    }
+  }
+
+  /** Keep the context maps the mapper needs (native body for `app_request`, the real decision for `app_answered`). */
+  private trackRequest(record: OarRecord): void {
+    if (record.kind === 'request') {
+      if (record.direction === 'toApp' && record.body.kind === 'native') this.appRequests.set(record.id, { type: String(record.body.type), native: record.body.native })
+      else if (record.direction === 'toRuntime') this.requestActions.set(record.id, String(record.body.kind))
+      return
+    }
+    if (record.kind === 'response') {
+      const body = record.body
+      if (body.kind === 'answered') this.appAnswers.set(record.requestId, body.native)
+      // Keep the request body: `fromOarRecord` needs it to turn a bare optionId into the real decision kind.
+      if (body.kind === 'answered' || body.kind === 'rejected') this.pending.delete(record.requestId)
+    }
   }
 
   engineRef(): string | undefined { return this.session?.id }
@@ -43,9 +95,10 @@ class OarSession implements AdapterSession {
   state(): 'idle' | 'running' | 'closed' { return this.dead ? 'closed' : this.session === undefined ? 'idle' : 'running' }
   canSteer(): boolean { return this.session?.steer !== undefined && !this.dead }
   activeTasks(): number { return 0 }
-  pendingRequests(): number { return 0 }
+  pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
-  async prompt(inputId: string, text: string): Promise<void> {
+  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+    void origin
     if (this.session === undefined) throw new Error('session not open')
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
     const r = await this.session.deliver(text, { when: 'now', origin: { kind: 'user' } })
@@ -57,9 +110,23 @@ class OarSession implements AdapterSession {
     return r.landed === 'steered'
   }
   async cancel(): Promise<void> { await this.session?.abort() }
-  async answer(_requestId: string, _input: AnswerInput): Promise<boolean> { return false }
+  /**
+   * Answer a pending request where the session exposes a native channel; otherwise `false` (OAR 0.120's `Session` has
+   * none: its codex adapter auto-declines and its claude adapter records without answering). Never pretends success.
+   */
+  async answer(requestId: string, input: AnswerInput): Promise<boolean> {
+    if (!this.pending.has(requestId)) return false
+    const channel = this.session as unknown as AnswerChannel | undefined
+    if (channel?.answerAppRequest === undefined) return false
+    try {
+      await channel.answerAppRequest(requestId, input)
+      this.pending.delete(requestId)
+      return true
+    } catch { return false }
+  }
   async close(): Promise<void> {
     this.dead = true
+    this.pending.clear()
     this.off?.()
     this.off = undefined
     await this.session?.dispose()
@@ -69,21 +136,41 @@ class OarSession implements AdapterSession {
 
 export interface OarAdapterOptions { runtime?: oar.Runtime; runtimeId?: string }
 
+/** Runtime model directory: id/name plus the OAR `effortLevels`/`defaultEffort` the old adapter threw away. */
+async function readOarModels(runtime: oar.Runtime, install: oar.AvailableInstallation | undefined, fallbackInstall: oar.AvailableInstallation): Promise<ModelInfo[] | undefined> {
+  const r = await runtime.listModels?.(install ?? fallbackInstall).catch(() => undefined)
+  if (r?.kind !== 'ok') return undefined
+  return r.models.map((m) => {
+    const entry = m as { id: string; displayName?: string; effortLevels?: readonly string[]; defaultEffort?: string; default?: boolean }
+    const efforts = Array.isArray(entry.effortLevels) ? [...entry.effortLevels] : undefined
+    return {
+      id: String(entry.id), name: String(entry.displayName ?? entry.id),
+      ...(efforts !== undefined && efforts.length > 0 ? { efforts } : {}),
+      ...(typeof entry.defaultEffort === 'string' ? { defaultEffort: entry.defaultEffort } : {}),
+      ...(entry.default === true ? { default: true } : {}),
+    }
+  })
+}
+
 export function createOarAdapter(options: OarAdapterOptions = {}): AgentAdapter {
   const runtime = options.runtime ?? (options.runtimeId === 'scripted' ? scriptedRuntime({ turn: async (t) => { t.say(`echo:${t.input}`) } }) : oar.claudeRuntime)
   let install: oar.AvailableInstallation | undefined
+  const fallbackInstall: oar.AvailableInstallation = { kind: 'available', via: 'bundled' }
   return {
     kind: `oar:${runtime.id}`,
     async detect(): Promise<DetectResult> {
       try { const r = await runtime.installation?.(); if (r && r.kind === 'available') { install = r; const path = (r as { via?: string }).via === 'bundled' ? undefined : (r as { path?: string }).path; const version = (r as { version?: string }).version; return { found: true, signedIn: 'unknown', ...(path ? { path } : {}), ...(version ? { version } : {}) } } if (r && (r.kind === 'not_found' || r.kind === 'unsupported')) return { found: false, signedIn: 'unknown' } } catch { /* installation probe optional */ }
       return { found: true, signedIn: 'unknown' }
     },
-    async listModels(): Promise<ModelInfo[]> {
-      const r = await runtime.listModels?.(install ?? { kind: 'available', via: 'bundled' }).catch(() => undefined)
-      if (r?.kind !== 'ok') return []
-      return r.models.map((m) => ({ id: String(m.id), name: String((m as { displayName?: string }).displayName ?? m.id) }))
+    async listModels(): Promise<ModelInfo[]> { return (await readOarModels(runtime, install, fallbackInstall)) ?? [] },
+    async catalog(): Promise<CatalogInfo> {
+      const models = await readOarModels(runtime, install, fallbackInstall)
+      if (models === undefined) return { models: [], canSwitch: true, source: 'static' }
+      const current = models.find((m) => m.default === true)
+      return { models, ...(current !== undefined ? { model: current.id } : {}), canSwitch: true, source: 'runtime' }
     },
-    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], forkProbe: 'unsupported', steer: runtime.sessionCapabilities?.(install ?? { kind: 'available', via: 'bundled' })?.steer === true, queue: { supported: true, durable: false }, withdraw: true, discover: false, resume: true } },
+    defaultModel(): string | undefined { return undefined },
+    capabilities(): AgentCapabilities { return { fork: 'none', ask: [], forkProbe: 'unsupported', steer: runtime.sessionCapabilities?.(install ?? fallbackInstall)?.steer === true, queue: { supported: true, durable: false }, withdraw: true, discover: false, resume: true } },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const s = new OarSession(opts.sessionId, runtime, install, opts)
       await s.start()

@@ -14,7 +14,7 @@ const BODIES: Record<string, object> = {
   session_linked: { parent: 'a', child: 'b', via: 'tool_call' }, task_started: { taskId: 't', taskType: 'agent' }, task_updated: { taskId: 't', status: 'running' },
   task_ended: { taskId: 't', status: 'completed' }, compaction_started: {}, compaction_ended: { outcome: 'completed' }, retry: { attempt: 1 },
   usage: { usage: { context: { tokens: 1, contextWindow: 2, percent: 50 } } }, model: { model: 'm' }, effort: { effort: 'high' }, service_tier: { serviceTier: 'default' },
-  goal_changed: { goal: null }, app_request: { requestId: 'r', type: 'session/request_permission', requestKind: 'approval' }, app_answered: { requestId: 'r' },
+  goal_changed: { goal: null }, session_title: { title: 'Engine named me' }, app_request: { requestId: 'r', type: 'session/request_permission', requestKind: 'approval' }, app_answered: { requestId: 'r' },
   app_request_cancelled: { requestId: 'r' }, released: { reason: 'dispose', nativeTurnMayContinue: true, workStartedAfterCleanupMayContinue: true }, exited: { code: 0 },
   app_resolved: { requestId: 'r', by: 'user', decision: 'deny' }, doc_written: { path: 'notes/a', revision: 1, changesetId: 'cs_1', change: 'create' }, state_changed: { state: 'idle' }, plan: { entries: [{ text: 'a', status: 'done' }] },
   message: { id: 'm', role: 'agent', text: 't' }, text_end: { id: 'm' }, result_marked: { messageId: 'm', on: true }, notice: { tone: 'info' },

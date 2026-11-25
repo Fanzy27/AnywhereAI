@@ -53,7 +53,7 @@ export type ParsedCommitInput = z.output<typeof CommitInputSchema>
 export interface CommitIssue { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
 export interface PathIssues { path: string; issues: CommitIssue[] }
 
-export type CommitFailCode = 'E_CONFLICT' | 'E_GUIDE_UNREAD' | 'E_CORE_LOCKED' | 'E_SHARD_PATH' | 'E_DOC_INVALID' | 'E_APPROVAL_REQUIRED' | 'E_DOC_NOT_FOUND'
+export type CommitFailCode = 'E_CONFLICT' | 'E_GUIDE_UNREAD' | 'E_CORE_LOCKED' | 'E_AGENT_ACCESS' | 'E_SHARD_PATH' | 'E_DOC_INVALID' | 'E_APPROVAL_REQUIRED' | 'E_DOC_NOT_FOUND'
 /** A commit that changed something. `unchanged` lists paths whose body was identical to the stored one (skipped: no revision, no event). */
 export interface CommitChanged { ok: true; changeset_id: string; revisions: { path: string; revision: number }[]; unchanged?: string[] }
 /** Every write was an identical body: nothing was written (no changeset, no revision, no event). */
@@ -75,4 +75,5 @@ export type RevertResult =
 export interface DocWrittenEvent { kind: 'doc_written'; session: string; sessionId: string; path: string; revision: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
 export type DocEventSink = (e: DocWrittenEvent) => void | Promise<void>
 
-export interface DocRow { path: string; session: string; lang: 'zh' | 'en'; revision: number; body: string; body_hash: string; created_at: number; updated_at: number }
+export interface DocRow { path: string; session: string; lang: 'zh' | 'en'; revision: number; body: string; body_hash: string; created_at: number; updated_at: number; agent_access?: AgentAccess }
+export type AgentAccess = 'open' | 'read' | 'none'

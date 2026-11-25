@@ -37,7 +37,9 @@ export const LedgerEntrySchema = looseObject({
 export type LedgerEntry = z.infer<typeof LedgerEntrySchema>
 
 /** Events that wake the Chief (v1.3 §6.4). */
-export const ChiefEventKindSchema = z.enum(['task_done', 'task_review', 'task_failed', 'turn_done', 'agent_stuck', 'device_offline', 'device_online', 'approval_waiting'])
+// device_online/device_offline are deliberately NOT wake events: presence is a list the Chief reads on demand
+// (board/device_list), so a flapping laptop never starts a model turn or lands a user-visible message.
+export const ChiefEventKindSchema = z.enum(['task_done', 'task_review', 'task_failed', 'turn_done', 'agent_stuck', 'approval_waiting', 'task_candidate'])
 export type ChiefEventKind = z.infer<typeof ChiefEventKindSchema>
 export const ChiefEventSchema = looseObject({
   /** Monotonic per hub process; `Last-Event-ID` / `?after=` resume by it. */
@@ -69,5 +71,6 @@ export type AgentToolError = z.infer<typeof AgentToolErrorSchema>
 export const AGENT_TOOL_NAMES = [
   'agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop',
   'session_open', 'session_resume', 'session_archive', 'task_create', 'task_update', 'task_list', 'task_accept', 'chief_board',
+  'device_list', 'device_tools', 'device_call',
 ] as const
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number]

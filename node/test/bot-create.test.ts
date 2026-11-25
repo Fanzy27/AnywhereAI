@@ -1,0 +1,185 @@
+/**
+ * Multi-Bot round, device node side (bot-feature contract §3): `node.bot.create` forwards to the runtime host, registers
+ * the new agent, republishes the hello and returns the declaration from it. Real WebSocket (FakeHub) + fake adapters.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DeviceNode, type DeviceBotHost } from '../src/node.ts'
+import { DraftEmitter } from '../src/adapters/emitter.ts'
+import type { AgentAdapter, CatalogInfo, OpenOptions } from '../src/adapters/types.ts'
+import { resolveLocations } from '../src/locations/resolve.ts'
+import { fileTokenStore } from '../src/link/token-store.ts'
+import { FakeHub, waitFor } from './helpers/fake-hub.ts'
+
+const catalogInfo = (model: string): CatalogInfo => ({
+  models: [{ id: model, name: model.toUpperCase(), efforts: ['low', 'high'], defaultEffort: 'low' }],
+  model, source: 'runtime', canSwitch: true,
+})
+
+interface FakeAdapter { adapter: AgentAdapter; opens: OpenOptions[]; configureCalls: Array<{ sessionId: string; model?: string | null; effort?: string | null }>; catalogCalls: () => number }
+
+function fakeAdapter(model: string): FakeAdapter {
+  const opens: OpenOptions[] = []
+  const configureCalls: Array<{ sessionId: string; model?: string | null; effort?: string | null }> = []
+  let catalogCalls = 0
+  const emitters = new Map<string, DraftEmitter>()
+  const adapter: AgentAdapter = {
+    kind: 'fake-bot',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    catalog: async () => { catalogCalls++; return catalogInfo(model) },
+    capabilities: () => ({ fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false }),
+    dispose: async () => undefined,
+    configure: async (o) => { configureCalls.push({ ...o }) },
+    async open(o) {
+      opens.push({ ...o })
+      const emitter = new DraftEmitter(o.sessionId); emitters.set(o.sessionId, emitter)
+      return {
+        sessionId: o.sessionId, engineRef: () => 'engine-' + o.sessionId, whenEngineRef: async () => 'engine-' + o.sessionId,
+        state: () => 'idle', canSteer: () => false, activeTasks: () => 0, pendingRequests: () => 0,
+        onEvent: (cb) => emitter.onEvent(cb), prompt: async () => undefined, cancel: async () => undefined,
+        answer: async () => false, close: async () => undefined,
+      }
+    },
+  }
+  return { adapter, opens, configureCalls, catalogCalls: () => catalogCalls }
+}
+
+async function setup(opts: { botHost?: boolean; nodeRevision?: number } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-bot-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+  if (opts.nodeRevision !== undefined) hub.nodeRevision = opts.nodeRevision
+  const base = fakeAdapter('base-model')
+  const created: Array<{ id: string; name: string; kind: string; model?: string; adapter: AgentAdapter; fake: FakeAdapter }> = []
+  const forwarded: Array<Record<string, unknown>> = []
+  const deleted: string[] = []
+  let n = 0
+  let forcedId: string | undefined
+  const botHost: DeviceBotHost = {
+    async delete(input) {
+      deleted.push(input.agentId)
+      return { deleted: true }
+    },
+    async create(input) {
+      forwarded.push(input as unknown as Record<string, unknown>)
+      n++
+      const fake = fakeAdapter(input.model ?? 'bot-model')
+      const id = forcedId ?? `bot-${String(n)}`
+      const entry = { id, name: input.name, kind: 'server-bot', ...(input.model !== undefined ? { model: input.model } : {}), adapter: fake.adapter, fake }
+      created.push(entry)
+      return { agent: { id, name: input.name, kind: 'server-bot', ...(entry.model !== undefined ? { model: entry.model } : {}), adapter: fake.adapter } }
+    },
+  }
+  const locations = resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace } })
+  const node = new DeviceNode({
+    hubUrl: hub.url, homeDir, stateDir: join(root, 'state'), locations,
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'test', platform: 'linux', os: { name: 'test' }, app: { name: 'test', version: '0' } },
+    agents: [{ id: 'base', name: 'Base', adapter: base.adapter }],
+    ...(opts.botHost === false ? {} : { botHost }),
+    backoff: { baseMs: 20, capMs: 100 },
+  })
+  hub.pairCodes.add('bot-code-1234')
+  await node.link.pair('bot-code-1234')
+  await node.start()
+  await waitFor(() => hub.hellos.length > 0, 6000, 'hello')
+  /** Make the NEXT host.create return `id` (simulates a runtime clash when an id is already live). */
+  const forceNextId = (id: string): void => { forcedId = id }
+  return { root, homeDir, workspace, hub, node, base, created, forwarded, deleted, botHost, forceNextId }
+}
+
+test('the node adopts the hub node-revision watermark so its next hello update is not dropped as stale', async () => {
+  const { hub, node } = await setup({ nodeRevision: 9 })
+  try {
+    await hub.call('node.bot.create', { name: 'Watermark' })
+    const update = hub.updates.at(-1) as { revision: number }
+    assert.ok(update.revision > 9, 'hello update revision must outrank the hub watermark: ' + String(update.revision))
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('node without a bot host refuses node.bot.create with E_UNSUPPORTED_METHOD', async () => {
+  const { hub, node } = await setup({ botHost: false })
+  try {
+    await assert.rejects(hub.call('node.bot.create', { name: 'No Host' }), (e: { code?: string }) => e.code === 'E_UNSUPPORTED_METHOD')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('node.bot.create forwards the request, registers the agent, republishes hello and returns its declaration', async () => {
+  const { hub, node, forwarded, created } = await setup()
+  try {
+    const r = await hub.call('node.bot.create', { name: 'Release Bot', role: 'ship releases', instructions: 'Always write a changelog.', model: 'claude-opus-4', effort: 'high', color: '#3b82f6' })
+    assert.deepEqual(forwarded, [{ name: 'Release Bot', role: 'ship releases', instructions: 'Always write a changelog.', model: 'claude-opus-4', effort: 'high', color: '#3b82f6' }], 'every field is forwarded to the runtime host, nothing invented')
+    assert.equal(r.agent.id, 'bot-1'); assert.equal(r.agent.kind, 'server-bot'); assert.equal(r.agent.name, 'Release Bot')
+    assert.equal(r.agent.engine.runtime, 'fake-bot'); assert.equal(r.agent.engine.model, 'claude-opus-4', 'the declaration comes from the refreshed hello')
+    assert.equal(r.agent.state, 'ready')
+    // the refreshed hello was pushed to the hub before the create answered
+    assert.ok((hub.updates.at(-1) as any).agents.some((a: any) => a.id === 'bot-1'), 'core.node.update carries the new agent')
+    // a bot only sends the fields it was given (no undefined keys across the wire)
+    const minimal = await hub.call('node.bot.create', { name: 'Minimal Bot' })
+    assert.deepEqual(forwarded.at(-1), { name: 'Minimal Bot' })
+    assert.equal(minimal.agent.name, 'Minimal Bot'); assert.equal(minimal.agent.kind, 'server-bot')
+    assert.equal(created.length, 2)
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('node.bot.create rejects a second create that returns an id already in the registry (E_CONFLICT)', async () => {
+  const { hub, node, forceNextId } = await setup()
+  try {
+    const first = await hub.call('node.bot.create', { name: 'Twin' })
+    forceNextId(first.agent.id)
+    await assert.rejects(hub.call('node.bot.create', { name: 'Twin again' }), (e: { code?: string }) => e.code === 'E_CONFLICT')
+    const hello = (hub.updates.at(-1) as any)
+    assert.equal(hello.agents.filter((a: any) => a.id === first.agent.id).length, 1, 'the live entry is not shadowed')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('a new Bot is routable immediately: agent catalogue and session open/configure use its own adapter', async () => {
+  const { hub, node, created, workspace } = await setup()
+  try {
+    const r = await hub.call('node.bot.create', { name: 'Routable', model: 'bot-model' })
+    const bot = created[0]!
+    const cat = await hub.call('node.agent.catalog', { agentId: r.agent.id })
+    assert.deepEqual(cat.models.map((m: any) => m.id), ['bot-model'], 'catalog probes the BOT adapter, not the base one')
+    assert.equal(bot.fake.catalogCalls() >= 1, true)
+    const opened = await hub.call('node.session.open', { sessionId: 'BOT-S1', agentId: r.agent.id, mode: 'new', cwd: workspace, writes: false, permissionMode: 'read', title: 'Routable' })
+    assert.equal(opened.session.agentId, r.agent.id); assert.equal(opened.session.writes, false); assert.equal(opened.session.permissionMode, 'read')
+    assert.equal(bot.fake.opens.length, 1, 'the session was opened on the bot adapter')
+    assert.equal(bot.fake.opens[0]!.mode, 'read', 'a Bot conversation is read-only on the device (no CLI write lease)')
+    // model switch on the Bot's own conversation goes through its adapter.configure
+    const cfg = await hub.call('node.session.configure', { sessionId: 'BOT-S1', model: 'bot-model-2', effort: 'high' })
+    assert.equal(cfg.session.model, 'bot-model-2'); assert.equal(cfg.session.effort, 'high')
+    assert.deepEqual(bot.fake.configureCalls, [{ sessionId: 'BOT-S1', model: 'bot-model-2', effort: 'high' }])
+    assert.deepEqual((hub.updates.at(-1) as any).agents.map((a: any) => a.id), ['base', r.agent.id], 'the hello advertises the new Bot next to the base agent')
+  } finally { await node.stop(); await hub.close() }
+})
+
+
+
+test('node.bot.delete removes the server-bot agent, republishes the hello and answers deleted', async () => {
+  const { hub, node, deleted } = await setup()
+  try {
+    const created = await hub.call('node.bot.create', { name: 'Temporary Bot' })
+    const helloBefore = (hub.updates.at(-1) as any)
+    assert.ok(helloBefore.agents.some((a: any) => a.id === created.agent.id))
+    const result = await hub.call('node.bot.delete', { agentId: created.agent.id })
+    assert.deepEqual(result, { deleted: true })
+    assert.deepEqual(deleted, [created.agent.id], 'the runtime host is asked to delete exactly that id')
+    const helloAfter = (hub.updates.at(-1) as any)
+    assert.ok(!helloAfter.agents.some((a: any) => a.id === created.agent.id), 'the declaration no longer lists the deleted Bot')
+    assert.ok(helloAfter.revision > helloBefore.revision)
+    // the id is now unroutable: deleting it again cannot find an agent
+    await assert.rejects(hub.call('node.bot.delete', { agentId: created.agent.id }), (e: { code?: string }) => e.code === 'E_NOT_FOUND')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('node without a bot host refuses node.bot.delete with E_UNSUPPORTED_METHOD', async () => {
+  const { hub, node } = await setup({ botHost: false })
+  try {
+    await assert.rejects(hub.call('node.bot.delete', { agentId: 'bot-1' }), (e: { code?: string }) => e.code === 'E_UNSUPPORTED_METHOD')
+  } finally { await node.stop(); await hub.close() }
+})

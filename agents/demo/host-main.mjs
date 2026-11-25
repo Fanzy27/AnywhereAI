@@ -22,7 +22,10 @@ try {
   const lost = profile.skippedBundles.filter(({ packageName }) => BUNDLES.includes(packageName))
   if (lost.length > 0) throw new Error(`bundles not loaded: ${lost.map((l) => `${l.packageName}: ${l.reason}`).join('; ')}`)
   const patch = join(dirname(profile.dir), 'demo-onboarding.patch.yml')
-  writeFileSync(patch, stringify([{ id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models', config: { credentialOnboarding: false } }]), 'utf8')
+  writeFileSync(patch, stringify([
+    { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models', config: { credentialOnboarding: false } },
+    { id: 'anywhere-bridge', name: '@anywhereai/agents', config: { ownSessionIds: ['demo-platform-chief'] } },
+  ]), 'utf8')
   const application = runProfile({
     environment: loadLayeredEnv('dsh'),
     profile: PROFILE,

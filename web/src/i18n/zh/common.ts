@@ -23,6 +23,7 @@ export default {
   "nav.more": "更多",
   "shell.nav": "主导航",
   "shell.search": "搜索或执行命令",
+  "shell.pageActions": "页面操作",
   "shell.notifications": "通知",
   "shell.statusOpen": "打开控制台查看 Agent 与设备",
   "shell.working": "{n} 个在工作",

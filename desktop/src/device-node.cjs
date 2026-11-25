@@ -23,7 +23,7 @@ function registerDeviceIpc(deps) {
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged))
     return mod.createDeviceManager({
       userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
-      env: process.env, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
+      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
     })
   })())
 
@@ -56,7 +56,8 @@ function registerDeviceIpc(deps) {
       if (r.canceled || !r.filePaths[0]) return { cancelled: true }
       target = { key: input.key, path: r.filePaths[0] }
     }
-    return (await manager()).moveStorage(target)
+    await deps.setup?.beforeStorageMove(target?.key)
+    try { return await (await manager()).moveStorage(target) } finally { await deps.setup?.afterStorageMove(target?.key) }
   })
   handle('aa:storage:reveal', async (input) => {
     if (!input || !KEYS.has(input.key)) throw new Error('unknown location')
@@ -65,7 +66,7 @@ function registerDeviceIpc(deps) {
     return { revealed: true }
   })
 
-  return { CHANNELS, shutdown: async () => { if (managerPromise) await (await managerPromise).stop().catch(() => undefined) } }
+  return { CHANNELS, manager, shutdown: async () => { if (managerPromise) await (await managerPromise).stop().catch(() => undefined) } }
 }
 
 module.exports = { registerDeviceIpc, CHANNELS }

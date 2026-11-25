@@ -17,26 +17,11 @@ import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
-import { NOW } from '../../data/mock'
+import { NOW } from '../../lib/clock'
 import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
-import { Pill, Skeleton, cx } from '../../ui'
+import { Pill, cx } from '../../ui'
 import { HomeCardView, useHomeCtx } from './Cards'
-
-// ---- loading skeleton -------------------------------------------------------
-
-function HomeSkeleton({ label }: { label: string }) {
-  return (
-    <div className="page page-narrow" role="status" aria-label={label}>
-      <div className="stack gap-2 mb-4"><Skeleton w={180} h={30} /><Skeleton w={130} h={16} /></div>
-      <div className="wb-grid">
-        {[1, 2, 3, 4].map((i) => (
-          <div key={i} className="wb-widget"><Skeleton h={120} /></div>
-        ))}
-      </div>
-    </div>
-  )
-}
 
 // ---- main page --------------------------------------------------------------
 
@@ -47,16 +32,31 @@ export default function Page({ go }: PageProps) {
   const bp = useBreakpoint()
   const ctx = useHomeCtx(go)
 
-  // fake load
-  const [loading, setLoading] = useState(true)
-  useEffect(() => { const id = setTimeout(() => setLoading(false), 280); return () => clearTimeout(id) }, [])
+  // No artificial loading state: the home layout is parsed synchronously from the document (or the packaged default),
+  // so a kept-alive home paints in the same frame as the click.
 
   // layout = the document system/home, parsed on every change (the page never writes it)
   const { documentBodies, putDocumentBody } = s
   const phoneHome = bp === 'phone'
-  const source = phoneHome ? (documentBodies[WORKBENCH_MOBILE_PATH] ?? defaultMobileWorkbenchText(lang)) : (documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang))
+  // Phone: prefer the phone-specific document, then the REAL desktop home document (its widgets resolve live docs/todos),
+  // and only fall back to the packaged phone default when neither document exists.
+  const source = phoneHome
+    ? (documentBodies[WORKBENCH_MOBILE_PATH] ?? documentBodies[WORKBENCH_PATH] ?? defaultMobileWorkbenchText(lang))
+    : (documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang))
   const parsed = useMemo(() => parseWorkbench(source), [source])
-  const layout = parsed.layout
+  // The mini calendar is a permanent part of Home, anchored at the BOTTOM of the right (side) column. Whatever the
+  // workbench document says, there is exactly one calendar card and it sits last on the side; it is never removed.
+  const layout = useMemo(() => {
+    const hasCal = (c: { blocks: { kind: string; id?: string }[] }) => c.blocks.some((b) => b.kind === 'widget' && b.id === 'calendar')
+    const fromSide = parsed.layout.side.find(hasCal)
+    const fromMain = parsed.layout.main.find(hasCal)
+    const calendar = fromSide ?? fromMain ?? { title: t('home.widget.calendar'), line: -1, blocks: [{ kind: 'widget' as const, id: 'calendar' as const, line: -1 }] }
+    return {
+      ...parsed.layout,
+      main: parsed.layout.main.filter((c) => !hasCal(c)),
+      side: [...parsed.layout.side.filter((c) => !hasCal(c)), calendar],
+    }
+  }, [parsed, t])
   const docError = parsed.errors[0]
 
   // one-off: move the old localStorage layout into the document
@@ -81,10 +81,12 @@ export default function Page({ go }: PageProps) {
   const stacked = bp === 'phone' || bp === 'tablet'
   const capped = (cards: typeof layout.main, used: number) => cards.slice(0, Math.max(0, HOME_LIMITS.cards - used))
   const mainCards = capped(layout.main, 0)
-  const sideCards = capped(layout.side, mainCards.length)
+  // Reserve the last side slot for the calendar so a full side column can never clip it.
+  const calendarCard = layout.side[layout.side.length - 1]
+  const sideOthers = layout.side.slice(0, -1)
+  const sideSlots = Math.max(0, HOME_LIMITS.cards - mainCards.length)
+  const sideCards = [...sideOthers.slice(0, Math.max(0, sideSlots - 1)), ...(calendarCard ? [calendarCard] : [])]
   const cols: [string, typeof mainCards][] = stacked ? [['main', [...mainCards, ...sideCards]]] : [['main', mainCards], ['side', sideCards]]
-
-  if (loading) return <HomeSkeleton label={t('today.loading')} />
 
   return (
     <div className={cx('page', 'wb-page', `wb-density-${layout.density}`, `wb-cards-${layout.cards}`)}>

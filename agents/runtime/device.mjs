@@ -1,0 +1,120 @@
+// Real DeviceNode + DSH/ds-bot Chief over the same authenticated WS as every other device. Own integration.
+import { fork } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { hostname } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { DeviceNode, DraftEmitter, fileTokenStore, buildDeviceTools } from '@anywhereai/node'
+import { ProtocolError } from '@anywhereai/protocol'
+import { createDshAdapter } from './adapter.mjs'
+import { bareModel, botList, removeMissingBotAgents, runBotAgentSync } from './bot-host.mjs'
+import { providerConfig } from './provider.mjs'
+import { HostChannel } from './channel.mjs'
+
+const root = process.env.AA_HOME
+if (!root || !process.env.ANYWHERE_HUB_URL) throw new Error('AA_HOME and ANYWHERE_HUB_URL are required')
+for (const d of ['home', 'node', 'workspace', 'vault', 'shell', 'dsh']) mkdirSync(join(root, d), { recursive: true, mode: 0o700 })
+const store = fileTokenStore(join(root, 'node', 'device-token.json'))
+const hostEnv = { ...process.env, AA_VAULT: process.env.AA_VAULT || join(root,'vault'), HOME: join(root, 'home'), DSH_HOME: join(root, 'dsh') }; delete hostEnv.AA_PAIR_CODE
+const child = fork(fileURLToPath(new URL('./host.mjs', import.meta.url)), [], { cwd: join(root, 'workspace'), execArgv: ['--expose-internals'], env: hostEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+const issuedSecrets = [process.env.AA_MODEL_API_KEY, process.env.DEEPSEEK_API_KEY, process.env.ANYWHERE_AGENT_TOKEN, process.env.AA_PAIR_CODE].filter(Boolean)
+// Structured status only: never relay third-party logs containing request bodies or credentials.
+child.stdout.on('data', () => {})
+child.stderr.on('data', bytes => {
+  // The host's own structured error lines (payload-free diagnostics) are forwarded; third-party log bodies stay dropped.
+  for (const line of String(bytes).split('\n')) {
+    const text = line.trim()
+    if (text === '') continue
+    try { const record = JSON.parse(text); if (record && record.level === 'error' && typeof record.code === 'string') console.log(JSON.stringify(record)) } catch { /* not ours: drop */ }
+  }
+})
+const provider = providerConfig()
+const model = provider.model
+const isChief=process.env.AA_DSH_ROLE !== 'agent'
+let adapter
+const channel = new HostChannel(child, {
+  onExit() {
+    // A dead engine must not remain advertised as an online agent.
+    if (!stopping) void stop().then(() => { process.exitCode = 1 })
+  },
+})
+const ready = channel.ready
+const observeVault = params => node.link.request('core.vault.observe', params)
+const catalog = { models: (provider.plugin?.config?.models??[{id:model,name:model}]).map(m=>({id:String(m.id),name:String(m.name??m.id)})), model }
+adapter = createDshAdapter({channel,DraftEmitter,model,role:process.env.AA_DSH_ROLE === 'agent' ? 'agent' : 'chief',forkSupported:process.env.AA_DSH_ROLE === 'agent',observeVault,catalog})
+// Every non-Chief Bot is its own DSH agent: one adapter pinned to that Bot id over the same host process.
+const serverBotAgent = ({ id, name, model: botModel }) => ({ id, name, kind: 'server-bot', ...(botModel ? { model: botModel } : {}), adapter: createDshAdapter({ channel, DraftEmitter, model: botModel || model, role: 'chief', fixedBotId: id, forkSupported: false, observeVault, catalog }) })
+// The hub's `node.bot.create` path: DS-Bot creates (and persists) the Bot, the host pins the platform
+// tools on it and answers with its identity; the node declares that identity as a `server-bot` agent.
+// A create in flight is held out of the runtime-state mirror: node.bot.create declares it itself, so
+// a feed refresh racing the create cannot add the same Bot twice.
+const pendingBotNames = new Set()
+const botHost = isChief ? {
+  async delete(input) {
+    try {
+      const r = await channel.request('bot.delete', { agentId: input.agentId })
+      return { deleted: r?.deleted === true }
+    } catch (error) {
+      const code = typeof error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(error.code) ? error.code : 'E_INTERNAL'
+      throw new ProtocolError(code, error instanceof Error ? error.message : 'bot delete failed')
+    }
+  },
+  async create(input) {
+    if (typeof input?.name === 'string' && input.name !== '') pendingBotNames.add(input.name)
+    try {
+      const r = await channel.request('bot.create', input)
+      return { agent: serverBotAgent({ id: r.agentId, name: r.name, model: r.model ?? model }) }
+    } catch (error) {
+      // Keep the runtime's platform-known code (E_CONFLICT for a duplicate Bot name): the hub turns it into the right HTTP
+      // status and the create dialog explains it instead of a generic runtime failure.
+      const code = typeof error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(error.code) ? error.code : 'E_INTERNAL'
+      throw new ProtocolError(code, error instanceof Error ? error.message : 'bot create failed')
+    } finally {
+      if (typeof input?.name === 'string') pendingBotNames.delete(input.name)
+    }
+  },
+} : undefined
+const location = key => ({ path: key === 'vault' ? process.env.AA_VAULT || join(root,key) : join(root, key), source: 'env' })
+const url = new URL(process.env.ANYWHERE_HUB_URL); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'; url.pathname = '/api/v1/link';
+const locations = { home: location('home'), workspace: location('workspace'), vault: location('vault'), shellData: location('shell') }
+// The built-in Super Agent is shown as `Anywhere`; DS-Bot keeps calling it Chief internally (host.mjs finds it by that name).
+const agents = [{ id: isChief ? 'chief' : 'dsh', name: isChief ? 'Anywhere' : 'DSH', kind: isChief ? 'super' : 'local', model, eagerResume: true, adapter }]
+const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.0' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host'], log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
+// DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
+// a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
+const refreshAgents = async () => {
+  await node.refreshAgents()
+  if (node.link.state() === 'online') void node.link.request('core.node.update', { node: node.buildHello() }).catch(() => undefined)
+}
+let botSyncTimer, pendingBots, botSyncBooted = false
+const applyBots = bots => {
+  const visible = pendingBotNames.size === 0 ? botList(bots) : botList(bots).filter(bot => !pendingBotNames.has(bot.name))
+  let changed = runBotAgentSync({ agents, bots: visible, addAgent: spec => serverBotAgent({ id: spec.id, name: spec.name, model: spec.model ? (bareModel(provider.provider, spec.model) ?? model) : model }), renameAgent: (agent, name) => { agent.name = name } })
+  // A Bot deleted on the runtime must leave the declaration too (add/rename alone would keep a ghost agent).
+  if (removeMissingBotAgents({ agents, bots: visible })) changed = true
+  if (changed) void refreshAgents().catch(() => undefined)
+}
+if (botHost) channel.onMessage(message => {
+  if (message?.type !== 'runtime-state') return
+  pendingBots = message.state?.bots ?? []
+  // The boot snapshot is applied at once (before node.start), so a restart's first hello already
+  // carries the persisted Bots; later snapshots are debounced because a feed burst is one state.
+  if (!botSyncBooted) { botSyncBooted = true; applyBots(pendingBots); return }
+  if (botSyncTimer) return
+  botSyncTimer = setTimeout(() => { botSyncTimer = undefined; applyBots(pendingBots) }, 250)
+  botSyncTimer.unref?.()
+})
+let stopping
+const stop = () => stopping ??= channel.dispose().then(() => node.stop()).then(() => { process.exitCode = 0 })
+process.once('SIGTERM', () => void stop()); process.once('SIGINT', () => void stop())
+try {
+  if (!store.load()) { if (!process.env.AA_PAIR_CODE) throw new Error('AA_PAIR_CODE is required for initial pairing'); await node.link.pair(process.env.AA_PAIR_CODE) }
+  // The pairing code is one use and is not inherited by the model host.
+  delete process.env.AA_PAIR_CODE
+  await ready
+  await node.start()
+  console.log(JSON.stringify({ level: 'info', message: 'Chief DeviceNode started', hostname: hostname(), model }))
+} catch (error) {
+  console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_RUNTIME_START', error: error instanceof Error ? error.message : String(error) }))
+  await stop(); process.exitCode = 1
+}

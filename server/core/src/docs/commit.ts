@@ -32,6 +32,8 @@ export interface DocDeps {
 
 export const DOC_LOCK_NS = 727_002
 export const SYSTEM_SESSION = 'system'
+const mirrors=new WeakMap<Db,(paths:string[])=>Promise<void>>()
+export function registerDocMirror(db:Db,mirror:(paths:string[])=>Promise<void>):()=>void{mirrors.set(db,mirror);return()=>{if(mirrors.get(db)===mirror)mirrors.delete(db)}}
 
 type Stage = 'B' | 'G' | 'C' | 'X' | 'M' | 'P'
 interface Found { path: string; stage: Stage; issue: CommitIssue }
@@ -39,6 +41,9 @@ interface Cur { revision: number; body: string; lang: 'zh' | 'en' }
 
 /** Take the per-path advisory locks (sorted: deadlock free). Shared by commit and revert. */
 export async function lockPaths(c: Tx, paths: string[]): Promise<void> {
+  // Acquire before any path lock: the library cursor must follow commit order,
+  // and mixed multi-document transactions must share one lock order.
+  await c.query('SELECT pg_advisory_xact_lock(727003)')
   for (const p of [...new Set(paths)].sort()) await c.query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [DOC_LOCK_NS, p])
 }
 
@@ -78,7 +83,7 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
       if (x.base_revision === undefined) continue
       const have = cur.get(x.path)?.revision ?? 0
       if (have !== x.base_revision) add(x.path, 'B', { code: 'E_STALE_BASE', line: 1, params: { path: x.path, base_revision: x.base_revision, current_revision: have },
-        expected: `"${x.path}" is at revision ${String(x.base_revision)}`, fix: `the document is now at revision ${String(have)}: re-read it (doc_read), re-apply your change on that revision and commit again` })
+        expected: `"${x.path}" is at revision ${String(x.base_revision)}`, fix: `the document is now at revision ${String(have)}: re-read the current Markdown file, re-apply your change on that revision and commit again` })
     }
     for (const d of input.deletes) if (!cur.has(d.path)) add(d.path, 'B', { code: 'E_DOC_NOT_FOUND', line: 1, params: { path: d.path }, expected: 'an existing document', fix: 'drop this path from deletes' })
 
@@ -122,6 +127,17 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
           fix: `write the document at "${sh.expected}"` })
       }
       for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
+    }
+
+    // C2: per-document agent write access set in the docs inspector. Default open; 'read' and 'none' block agent writes.
+    if (untrustedAgent && effective.length > 0) {
+      const acc = await c.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])', [effective])
+      const restricted = new Map(acc.rows.filter((r) => r.agent_access !== 'open').map((r) => [r.path, r.agent_access]))
+      for (const p of effective) {
+        const a = restricted.get(p)
+        if (a !== undefined) add(p, 'C', { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: a },
+          expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
+      }
     }
 
     // X: `_module.md` field declarations. Validating tier only (hint tier is informational). Human + agent writes; `sync` writes only warn (spec §3.7) so they are not checked.
@@ -216,7 +232,8 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
 }
 
 /** Hand every changed path to the sink, in order, after COMMIT. A failing sink is logged and skipped: the document write is already durable. */
-export async function emitAll(deps: Pick<DocDeps, 'emit' | 'log'>, session: string, sessionId: string, changesetId: string, revisions: { path: string; revision: number; change: DocWrittenEvent['change'] }[]): Promise<void> {
+export async function emitAll(deps: Pick<DocDeps, 'db' | 'emit' | 'log'>, session: string, sessionId: string, changesetId: string, revisions: { path: string; revision: number; change: DocWrittenEvent['change'] }[]): Promise<void> {
+  try { await mirrors.get(deps.db)?.(revisions.map(r=>r.path)) } catch { deps.log?.warn({code:'E_VAULT_MIRROR'},'document committed; Markdown mirror requires recovery') }
   if (!deps.emit) return
   for (const r of revisions) {
     try { await deps.emit({ kind: 'doc_written', session, sessionId, path: r.path, revision: r.revision, changesetId, change: r.change }) }

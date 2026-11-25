@@ -9,8 +9,9 @@
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
+import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -23,19 +24,29 @@ import { RateLimiter } from '../util/ratelimit.ts'
 import { newId } from '../util/ids.ts'
 import { registerDocRoutes } from '../docs/routes.ts'
 import { timelineSink } from '../docs/timeline.ts'
+import type { DocEventSink } from '../docs/types.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import { requireScope } from '../auth/service.ts'
 import type { ChiefService } from '../chief/service.ts'
 import { registerChiefRoutes } from '../chief/routes.ts'
+import { registerSourceRoutes } from '../sources/routes.ts'
+import { registerExtractRoutes } from '../extract/routes.ts'
+import type { ExtractionWorker } from '../extract/worker.ts'
+import type { TaskService } from '../chief/tasks.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
-const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false) })
+const DeleteBotQuery = z.object({ deviceId: Id.optional() })
+const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false), /** bind the agent token to a server bot (its tool policy then applies) */ agentId: z.string().min(1).max(200).optional() })
 const MessageBody = z.object({
   text: LongText.min(1), when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+/** `POST /sessions/:id/subagents/:childId/messages` (inspector panel, 2026-11-22 contract §1): one human continuation. */
+const SubagentMessageBody = z.object({ text: LongText.min(1), delivery: z.enum(['queue', 'steer']).default('queue'), clientMessageId: Id.optional() })
+/** Client-minted identities are only used as the durable DSH `requestId` when they are real UUIDs; otherwise the device mints one. */
+const UuidLike = z.uuid()
 const AnswerBody = z.object({
   requestId: Id,
   by: z.enum(['user', 'chief']).default('user'),
@@ -46,9 +57,28 @@ const AnswerBody = z.object({
 })
 const OpenBody = z.object({
   deviceId: Id, agentId: Id, mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
-  writes: z.boolean().default(false), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
+  noProject:z.boolean().optional(), writes: z.boolean().optional(), permissionMode:z.enum(['read','write','full']).optional(), taskId: Id.optional(), engineRef: z.string().max(500).optional(), sessionId: Id.optional(),
+  model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
 })
+/** `PATCH /sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default; an absent field is left alone. */
+const PatchSessionBody = z.object({
+  title: z.string().max(500).optional(),
+  permissionMode: z.enum(['read', 'write', 'full']).optional(),
+  model: z.string().max(200).nullable().optional(),
+  effort: z.string().max(100).nullable().optional(),
+  cwd: z.string().min(1).max(4_096).nullable().optional(),
+  noProject: z.boolean().optional(),
+})
+const InboxQuery = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) })
 const SetupBody = z.object({ setupToken: z.string().min(8).max(256) })
+/** 连接码兑换：一个短码换一台设备/客户端的 token。码由服务器/已登录设备生成，角色由码本身决定。 */
+const JoinBody = z.object({
+  code: z.string().min(4).max(64),
+  deviceName: z.string().min(1).max(120).optional(),
+  platform: z.enum(['macos', 'windows', 'linux', 'android', 'ios', 'web']).optional(),
+  appVersion: z.string().max(40).optional(),
+  protocolVersions: z.array(z.string().max(20)).min(1).max(20).optional(),
+})
 const TicketBody = z.object({ sessionId: Id })
 const SessionsQuery = z.object({ deviceId: Id.optional(), agentId: Id.optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), before: z.coerce.number().int().min(0).optional(), hidden: z.enum(['true', 'false']).optional() })
 const SnapshotQuery = z.object({ limit: Limit.default(LIMITS.defaultPageEvents) })
@@ -56,9 +86,11 @@ const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.default
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
 
-export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined }
+export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
+  /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
+  monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -86,6 +118,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     principalOf.set(req, p)
     return p
   }
+  terminalRoutes(app, hub, clientAuth)
   const parse = <T extends z.ZodType>(schema: T, data: unknown): z.infer<T> => {
     const r = schema.safeParse(data)
     if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid request', { issues: issuesOf(r.error) as unknown as JsonValue })
@@ -105,6 +138,21 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
       deviceConnects: hub.metrics.connects,
     }
   })
+
+  // ── CORS (personal edition: the desktop/mobile app's WebView origin differs from the hub URL; the API is
+  //    token-authenticated and never uses cookies, so a permissive origin is safe and required for a browser client) ──
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('access-control-allow-origin', '*')
+    reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept')
+    reply.header('access-control-max-age', '600')
+  })
+  // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
+  // cannot answer a preflight for a path that has no OPTIONS route. Keep these before the normal API routes.
+  const preflight = async (_req: FastifyRequest, reply: FastifyReply) => { await reply.status(204).send('') }
+  app.options('/api/v1/*', preflight)
+  app.options('/healthz', preflight)
+  app.options('/*', preflight)
 
   // ── first-run setup (unauthenticated: guarded by the one-time token printed in the server log, rate limited + locked out) ──
   app.get('/api/v1/setup', async (req) => { rest.hit(req.ip); return { needsSetup: !hub.auth.hasAdmin } })
@@ -126,12 +174,59 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     return hub.auth.createPairingCode(p, b)
   })
 
+  /**
+   * `POST /api/v1/join` — 个人版「连接码」入口：客户端不需要理解 client token/配对码，
+   * 只提交服务器 URL + 一个短码；服务器用码的 role（device/client）签发对应 token。
+   * 与 `/pair` 共用同一张一次性码表（单次使用、过期失效、失败限流）。
+   */
+  app.post('/api/v1/join', async (req) => {
+    rest.hit(req.ip)
+    const b = parse(JoinBody, req.body ?? {})
+    const platform = b.platform ?? 'web'
+    const out = await hub.auth.pair({
+      protocolVersions: b.protocolVersions ?? ['1.0'],
+      pairingCode: b.code,
+      device: { id: 'join-' + Date.now(), name: b.deviceName ?? 'AnywhereAI device', platform, os: { name: platform }, app: { name: 'AnywhereAI', version: b.appVersion ?? '0' } },
+      client: { kind: platform === 'ios' || platform === 'android' ? 'mobile' : 'web', version: b.appVersion ?? '0' },
+    }, req.ip)
+    // A computer needs the device token for its node link and a client token for the UI; a phone only needs the latter.
+    if (out.role === 'device') {
+      const client = await hub.auth.issueTokenForDevice(out.deviceId, 'client', out.scope)
+      return { ...out, clientToken: client.token }
+    }
+    return out
+  })
+
+  app.get('/api/v1/devices/:id/workspaces',async req=>{
+    await clientAuth(req)
+    const id=parse(IdParam,req.params).id
+    return hub.callDevice(id,'node.workspace.list',{})
+  })
+  // Device-local directory browser (the device reads its own filesystem; the hub never touches a device path).
+  app.get('/api/v1/devices/:id/workspaces/browse', async req => {
+    await clientAuth(req)
+    const id = parse(IdParam, req.params).id
+    const q = parse(z.object({ path: z.string().max(4_096).optional(), showHidden: z.string().optional() }), req.query ?? {})
+    return hub.callDevice(id, 'node.workspace.browse', { ...(q.path !== undefined ? { path: q.path } : {}), ...(q.showHidden === '1' || q.showHidden === 'true' ? { showHidden: true } : {}) })
+  })
+  app.post('/api/v1/devices/:id/workspaces',async req=>{
+    await clientAuth(req, 'write')
+    const id=parse(IdParam,req.params).id
+    // `parent` (browsed folder) creates a workspace anywhere the device allows; absent keeps the legacy `<workspace>/projects/<name>`.
+    return hub.callDevice(id,'node.workspace.create',parse(z.object({ name: z.string().min(1).max(120).regex(/^[^\/\\\x00]+$/), parent: z.string().max(4_096).optional() }),req.body))
+  })
   // ── devices / agents ──────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/devices', async (req) => {
     await clientAuth(req)
-    const r = await hub.db.query<{ id: string; name: string; platform: string; created_at: number; revoked_at: number | null; node_hello: { agents?: unknown[]; presence?: unknown } | null }>(
+    const r = await hub.db.query<{ id: string; name: string; platform: string; created_at: number; revoked_at: number | null; node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[] } | null }>(
       `SELECT id, name, platform, created_at, revoked_at, node_hello FROM devices ORDER BY created_at DESC LIMIT 500`)
-    return { devices: r.rows.map((d) => ({ id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id), presence: hub.presenceOf(d.id), agents: d.node_hello?.agents ?? [] })) }
+    return { devices: r.rows.map((d) => ({
+      id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id),
+      presence: hub.presenceOf(d.id),
+      // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
+      tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
+      agents: d.node_hello?.agents ?? [],
+    })) }
   })
   app.post('/api/v1/devices/:id/revoke', async (req) => {
     const p = await clientAuth(req, 'full')
@@ -139,10 +234,183 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     return { revoked: await hub.auth.revokeDevice(p, id) }
   })
+  // ── user-defined proactive rules (P2-1) ─────────────────────────────────────────────────────────────────
+  app.get('/api/v1/proactive/rules', async (req) => {
+    await clientAuth(req)
+    return { rules: (await hub.rules?.list()) ?? [] }
+  })
+  app.post('/api/v1/proactive/rules', async (req) => {
+    await clientAuth(req, 'write')
+    if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
+    return { rule: await hub.rules.create((req.body ?? {}) as never) }
+  })
+  app.patch('/api/v1/proactive/rules/:id', async (req) => {
+    await clientAuth(req, 'write')
+    if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    return { rule: await hub.rules.update(id, (req.body ?? {}) as never) }
+  })
+  app.delete('/api/v1/proactive/rules/:id', async (req) => {
+    await clientAuth(req, 'write')
+    if (!hub.rules) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'rules are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    return { ok: await hub.rules.remove(id) }
+  })
+  app.get('/api/v1/proactive/rules/preview', async (req) => {
+    await clientAuth(req)
+    const q = (req.query ?? {}) as Record<string, string | undefined>
+    return { preview: (await hub.rules?.preview(q['id'], { timezone: 'Asia/Shanghai' })) ?? [] }
+  })
+
+  // ── proactive wake policy (P0-2/P0-3) ───────────────────────────────────────────────────────────────────
+  app.get('/api/v1/proactivity', async (req) => {
+    await clientAuth(req)
+    if (!hub.proactivity) return { settings: null }
+    return { settings: await hub.proactivity.get() }
+  })
+  app.patch('/api/v1/proactivity', async (req) => {
+    await clientAuth(req, 'write')
+    if (!hub.proactivity) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'proactivity is not configured')
+    const b = parse(z.object({
+      enabled: z.boolean().optional(), timezone: z.string().min(1).max(80).optional(),
+      quietStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), quietEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+      quietMinPriority: z.number().int().min(0).max(100).optional(), maxWakesPerDay: z.number().int().min(0).max(500).optional(),
+      maxModelTurnsPerDay: z.number().int().min(0).max(500).optional(),
+      kinds: z.record(z.string(), z.object({ enabled: z.boolean().optional(), cooldownSec: z.number().int().min(0).max(86_400).optional(), leadMin: z.number().int().min(0).max(10_080).optional() })).optional(),
+      briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), weekday: z.number().int().min(0).max(6).optional() })).optional(),
+    }), req.body ?? {})
+    const { kinds, briefs, ...rest } = b
+    const s = await hub.proactivity.update({ ...rest, ...(kinds ? { kinds } : {}), ...(briefs ? { briefs } : {}) })
+    return { settings: s }
+  })
+
+  // ── user notifications (P0-4) ──────────────────────────────────────────────────────────────────────────
+  app.get('/api/v1/notifications', async (req) => {
+    await clientAuth(req)
+    if (!hub.notifications) return { notifications: [], unread: 0 }
+    const q = (req.query ?? {}) as Record<string, string | undefined>
+    return hub.notifications.list({ unreadOnly: q['status'] === 'unread', limit: Number(q['limit'] ?? 50) || 50 })
+  })
+  app.post('/api/v1/notifications/:id/read', async (req) => {
+    await clientAuth(req, 'write')
+    const { id } = parse(z.object({ id: z.coerce.number().int().positive() }), req.params)
+    return { ok: !!(await hub.notifications?.read(id)) }
+  })
+  app.post('/api/v1/notifications/:id/dismiss', async (req) => {
+    await clientAuth(req, 'write')
+    const { id } = parse(z.object({ id: z.coerce.number().int().positive() }), req.params)
+    return { ok: !!(await hub.notifications?.dismiss(id)) }
+  })
+  app.post('/api/v1/notifications/read-all', async (req) => {
+    await clientAuth(req, 'write')
+    return { read: (await hub.notifications?.readAll()) ?? 0 }
+  })
+
+  // ── reminders (2026-11-23): server-owned time-based alerts ───────────────────────────────────────────────
+  app.get('/api/v1/reminders', async (req) => {
+    await clientAuth(req)
+    if (!hub.reminders) return { reminders: [] }
+    const q = (req.query ?? {}) as Record<string, string | undefined>
+    const limit = Math.min(Math.max(Number(q['limit'] ?? 50) || 50, 1), 200)
+    if (q['due'] === '1' || q['due'] === 'true') return { reminders: await hub.reminders.due(limit), now: Date.now() }
+    const status = q['status'] === 'pending' || q['status'] === 'fired' || q['status'] === 'cancelled' ? q['status'] : undefined
+    return { reminders: await hub.reminders.list({ ...(status ? { status } : {}), limit }) }
+  })
+  app.post('/api/v1/reminders/:id/cancel', async (req) => {
+    const p = await clientAuth(req, 'write')
+    if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
+    const { id } = parse(z.object({ id: Id }), req.params)
+    const reminder = await hub.reminders.cancel(id)
+    if (!reminder) throw new ProtocolError('E_NOT_FOUND', 'reminder not found')
+    await hub.auth.audit(p, 'reminder.cancel', 'reminder', id, { status: reminder.status })
+    return { reminder }
+  })
+  app.post('/api/v1/reminders/:id/ack', async (req) => {
+    const p = await clientAuth(req, 'write')
+    if (!hub.reminders) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'reminders are not configured')
+    const { id } = parse(z.object({ id: Id }), req.params)
+    const reminder = await hub.reminders.ack(id)
+    if (!reminder) throw new ProtocolError('E_NOT_FOUND', 'reminder not found')
+    await hub.auth.audit(p, 'reminder.ack', 'reminder', id, { status: reminder.status })
+    return { reminder }
+  })
+
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
     const r = await hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[] } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)
     return { agents: r.rows.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => ({ ...a, deviceId: d.id, deviceName: d.name, deviceOnline: hub.isOnline(d.id) }))) }
+  })
+/** `?deviceId=` disambiguates agent ids, which are device-local (`codex` exists on several devices). */
+const CatalogQuery = z.object({ deviceId: Id.optional() })
+  /** Real model/effort catalogue of one agent, read from its device and cached for 60 s (bugfix-contract §3.1). */
+  app.get('/api/v1/agents/:id/catalog', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(CatalogQuery, req.query)
+    return { catalog: await hub.agentCatalog(id, q.deviceId) }
+  })
+  /** Cross-session approvals/questions, derived from durable state so it survives a restart (bugfix-contract §3.3). */
+  app.get('/api/v1/inbox', async (req) => {
+    await clientAuth(req)
+    const q = parse(InboxQuery, req.query)
+    return { items: await hub.store.inbox(q.limit) }
+  })
+
+  // ── bots (2026-11-22 bot round) ────────────────────────────────────────────────────────────────────────
+  /**
+   * Create one Bot on the single online Bot host and open its one permanent conversation. A creation is a side effect, so
+   * the audit row is written even when opening the conversation fails afterwards (the runtime object already exists).
+   */
+  app.post('/api/v1/bots', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const b = parse(BotCreateParamsSchema, req.body ?? {})
+    const r = await hub.createBot(b)
+    await hub.auth.audit(p, 'bot.create', 'agent', r.agent.id, { name: b.name, sessionId: r.session.id, ...(b.model !== undefined ? { model: b.model } : {}) })
+    void reply.status(201)
+    return r
+  })
+  // ── Super Agent headless browser (2026-11-24) ─────────────────────────────────────────────────────────
+  /** Login state of the persistent headless browser: cookie counts by domain only, never values. */
+  app.get('/api/v1/browser/status', async (req) => {
+    await clientAuth(req, 'full')
+    if (!chief) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'the Chief browser is not available')
+    return chief.browser.loginStatus()
+  })
+  /**
+   * Bootstrap/refresh the browser login by importing cookies exported from a signed-in desktop browser.
+   * Values are written only into the server profile; the response reports the count.
+   */
+  app.post('/api/v1/browser/cookies', async (req) => {
+    const p = await clientAuth(req, 'full')
+    if (!chief) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'the Chief browser is not available')
+    const cookie = z.object({
+      name: z.string().min(1).max(200), value: z.string().max(20_000), domain: z.string().min(1).max(300),
+      path: z.string().max(500).optional(), expires: z.number().optional(), httpOnly: z.boolean().optional(),
+      secure: z.boolean().optional(), sameSite: z.enum(['Strict', 'Lax', 'None']).optional(),
+    })
+    const body = parse(z.object({ cookies: z.array(cookie).min(1).max(500) }), req.body ?? {})
+    const r = await chief.browser.importCookies(body.cookies)
+    await hub.auth.audit(p, 'browser.cookies', 'browser', null, { count: r.imported })
+    return r
+  })
+
+  /** The chief + every Bot with the id of its (single) unarchived conversation. */
+  app.get('/api/v1/bots', async (req) => {
+    await clientAuth(req)
+    return { bots: await hub.listBots() }
+  })
+
+  /**
+   * Delete one Bot (`DELETE /api/v1/bots/:agentId`, optional `?deviceId=`). Only `server-bot` agents may be deleted;
+   * the runtime object is removed on the device and the Bot's conversation is archived. The built-in Chief is refused.
+   */
+  app.delete('/api/v1/bots/:agentId', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const agentId = parse(z.object({ agentId: Id }), req.params).agentId
+    const q = parse(DeleteBotQuery, req.query)
+    const r = await hub.deleteBot({ agentId, ...(q.deviceId !== undefined ? { deviceId: q.deviceId } : {}) })
+    await hub.auth.audit(p, 'bot.delete', 'agent', agentId, { deviceId: q.deviceId })
+    return r
   })
 
   // ── sessions ──────────────────────────────────────────────────────────────────────────────────────────
@@ -152,6 +420,27 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     return hub.store.list({ deviceId: q.deviceId, agentId: q.agentId, state: q.state, limit: q.limit, before: q.before, includeHidden: q.hidden === 'true' })
   })
   app.get('/api/v1/sessions/:id', async (req) => { await clientAuth(req); return { session: await hub.store.require(parse(IdParam, req.params).id).then((r) => hub.store.getMeta(r.id)) } })
+  /** Rename / switch model, effort, permission or project in place (bugfix-contract §3.2). */
+  app.patch('/api/v1/sessions/:id', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(PatchSessionBody, req.body ?? {})
+    try {
+      const out = await hub.patchSession(id, b)
+      const changed = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined)
+      await hub.auth.audit(p, 'session.patch', 'session', id, { fields: changed, ...(b.title !== undefined ? { titleChars: b.title.length } : {}) })
+      return out
+    } catch (e) {
+      // the contract maps "the device cannot do this" to a conflict, not to a transport-level 501
+      if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') throw new ProtocolError('E_CONFLICT', 'the device does not support this change', e.details)
+      throw e
+    }
+  })
+  app.post('/api/v1/sessions/:id/permissions', async req => {
+    await clientAuth(req, 'write')
+    const { permissionMode } = parse(z.object({ permissionMode: z.enum(['read', 'write', 'full']) }), req.body)
+    return hub.configureSession(parse(IdParam, req.params).id, permissionMode)
+  })
   app.get('/api/v1/sessions/:id/snapshot', async (req) => {
     await clientAuth(req)
     return hub.store.snapshot(parse(IdParam, req.params).id, parse(SnapshotQuery, req.query).limit)
@@ -165,6 +454,49 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     await clientAuth(req)
     const q = parse(HistoryQuery, req.query)
     return hub.store.history(parse(IdParam, req.params).id, q.beforeOrderSeq, q.limit)
+  })
+  /** Native session fork (a side effect: never auto-retried); a NEW conversation bound to the device's fork. */
+  app.post('/api/v1/sessions/:id/fork', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(z.object({ upToAt: z.number().int().min(0).optional() }), req.body ?? {})
+    const r = await hub.forkSession(id, b.upToAt)
+    await hub.auth.audit(p, 'session.fork', 'session', id, { forked: r.session.id })
+    void reply.status(201)
+    return r
+  })
+
+  // ── read-only file access for the inspector panel ───────────────────────────────────────────────────────────
+  /** Read one file from the session's device for the right-hand reader. */
+  app.get('/api/v1/sessions/:id/files', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({ path: z.string().min(1).max(4_000), maxBytes: z.coerce.number().int().min(1).max(1_048_576).optional() }), req.query)
+    return hub.readFile(id, q.path, q.maxBytes)
+  })
+  /** List one directory so the owner can open a file in the panel. */
+  app.get('/api/v1/sessions/:id/files/list', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({ path: z.string().min(1).max(4_000) }), req.query)
+    return hub.listFiles(id, q.path)
+  })
+  // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ───────────────────────────────────────────
+  /** Read-only child-session catalog of one session; an engine that cannot list subagents is a 200 `{supported:false}`. */
+  app.get('/api/v1/sessions/:id/subagents', async (req) => {
+    await clientAuth(req)
+    return hub.listSubagents(parse(IdParam, req.params).id)
+  })
+  /** Continue one `continuable` subagent: side effect (202, never auto-retried); the device's error code passes through. */
+  app.post('/api/v1/sessions/:id/subagents/:childId/messages', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const { id, childId } = parse(z.object({ id: Id, childId: Id }), req.params)
+    const b = parse(SubagentMessageBody, req.body)
+    const identity = UuidLike.safeParse(b.clientMessageId)
+    const r = await hub.promptSubagent(id, childId, { text: b.text, delivery: b.delivery, ...(identity.success ? { requestId: identity.data } : {}) })
+    await hub.auth.audit(p, 'subagent.prompt', 'session', id, { childId, delivery: b.delivery, textChars: b.text.length })
+    void reply.status(202)
+    return r
   })
   app.post('/api/v1/sessions/:id/messages', async (req, reply) => {
     const p = await clientAuth(req, 'write')
@@ -236,7 +568,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
 
     reply.hijack()
     const raw = reply.raw
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' })
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
     keepalive.unref()
@@ -273,6 +605,42 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
     }
   })
 
+  /**
+   * Whole-shell stream: ONE SSE connection carries every session's committed events/meta/queue, so the web client never
+   * pays a ticket + subscribe round trip when switching sessions (one mux per client, like DSH's `$events` stream).
+   * No replay: a (re)connecting client refreshes the sessions it has open with their snapshot; `reset` frames carry no
+   * session id in the protocol, so they are not forwarded here (clients refetch snapshots on reconnect anyway).
+   */
+  app.get('/api/v1/client/events', async (req, reply) => {
+    await clientAuth(req)
+    reply.hijack()
+    const raw = reply.raw
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
+    raw.write(': ok\n\n')
+    const maxBacklog = 4_000_000
+    let closed = false, detach: (() => void) | undefined
+    const cleanup = (reason: string): void => {
+      if (closed) return
+      closed = true
+      clearInterval(keepalive)
+      detach?.()
+      try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ }
+    }
+    const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 15_000)
+    keepalive.unref()
+    detach = hub.fanout.attachAll((sessionId, msg) => {
+      if (closed) return
+      if (msg.type === 'reset') return
+      void sessionId
+      try {
+        raw.write(frameOf(msg))
+        if (raw.writableLength > maxBacklog) cleanup('slow_consumer')
+      } catch { cleanup('gone') }
+    })
+    raw.on('close', () => cleanup('client_gone'))
+    raw.on('error', () => cleanup('client_error'))
+  })
+
   // ── device link ───────────────────────────────────────────────────────────────────────────────────────
   await app.register(async (scope) => {
     scope.get('/api/v1/link', { websocket: true }, (socket, req) => { new DeviceLink(socket, hub, req.ip).start() })
@@ -282,6 +650,27 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief }: Se
   // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
   await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) })
 
+  await registerSourceRoutes(app, hub)
+  const taskStore = tasks ?? chief?.tasks
+  // User decision on a Super-Agent acceptance card (inbox card created by the Chief's review_request tool).
+  app.post('/api/v1/tasks/:id/review', async (req) => {
+    await clientAuth(req, 'write')
+    if (taskStore === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'tasks are not configured')
+    const { id } = parse(z.object({ id: z.string().min(1) }), req.params)
+    const b = parse(z.object({ decision: z.enum(['accept', 'reject']), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional(), result: z.string().max(20_000).optional(), notification_id: z.number().int().positive().optional() }), req.body ?? {})
+    if (b.decision === 'accept') {
+      const { task } = await taskStore.accept(id, b.evidence ?? ['user accepted from inbox'], b.result)
+      chief?.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted by user`, ...(task.result ? { replySummary: task.result.slice(0, 1_000) } : {}) })
+      if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+      return { task, decision: 'accept' }
+    }
+    const { task } = await taskStore.update(id, { state: 'running', ...(b.result !== undefined ? { result: b.result } : {}) })
+    if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+    return { task, decision: 'reject' }
+  })
+  if (taskStore !== undefined) {
+    await registerExtractRoutes(app, { hub, log, tasks: taskStore, ...(monitor !== undefined ? { worker: monitor } : {}), ...(tokenize ? { tokenize } : {}), ...(chief !== undefined ? { events: chief.events } : {}), emit: timelineSink(hub.store) })
+  }
   if (chief) await registerChiefRoutes(app, { hub, chief, rest })
 
   // anyAuth is exported for future endpoints that accept device tokens too

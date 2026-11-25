@@ -1,0 +1,16 @@
+export default {
+  "browser.address": '网页地址',
+  "browser.address.placeholder": '输入网址…',
+  "browser.go": '打开网页',
+  "browser.back": '后退',
+  "browser.forward": '前进',
+  "browser.reload": '刷新网页',
+  "browser.stop": '停止加载',
+  "browser.empty": '输入网址，开始浏览',
+  "browser.unavailable": '内嵌浏览器需要桌面 App，请在桌面端打开此标签页。',
+  "browser.error.url": '请输入有效的 HTTP 或 HTTPS 网址。应用内部地址、包含凭证的地址和其他协议不可打开。',
+  "browser.error.certificate": '网页证书验证失败，请检查网站证书后重试。',
+  "browser.error.limit": '打开的浏览器标签过多，请先关闭部分标签页。',
+  "browser.error.load": '网页加载失败，请检查网络或地址后重试。',
+  "browser.retry": '重试',
+}

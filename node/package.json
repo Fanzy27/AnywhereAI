@@ -4,12 +4,20 @@
   "description": "AnywhereAI device node: hub link, agent adapters, session discovery, write leases, DSH host, data locations.",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.9" },
+  "engines": {
+    "node": ">=24.9"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./locations": { "types": "./dist/locations/index.d.ts", "default": "./dist/locations/index.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./locations": {
+      "types": "./dist/locations/index.d.ts",
+      "default": "./dist/locations/index.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -21,6 +29,7 @@
   "dependencies": {
     "@anywhereai/protocol": "0.1.0",
     "@botiverse/oar": "0.120.0",
+    "node-pty": "1.1.0",
     "ws": "8.18.2",
     "zod": "4.6.7"
   },

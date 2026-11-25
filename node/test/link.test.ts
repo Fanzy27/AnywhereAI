@@ -82,6 +82,24 @@ test('link: declared tool runs once; connection lost mid-call -> real result re-
     assert.deepEqual(replay, { result: { echoed: 7 } })
     assert.equal(runs, 1, 'executed once (replay served from the ledger)')
     // an undeclared tool is refused even though the method exists
-    await assert.rejects(hub.call('node.tool.call', { tool: 'fs.write', args: {}, requestId: 'r2' }), (e: any) => e.code === 'E_FORBIDDEN')
+    await assert.rejects(hub.call('node.tool.call', { tool: 'fs.write', args: {}, requestId: 'r2' }), (e: any) => e.code === 'E_TOOL_NOT_DECLARED')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('link: request id replay is scoped to socket; explicit idempotency survives reconnect', async () => {
+  let runs = 0
+  const { hub, node } = await setup([{ decl: { name: 'echo', tier: 'read', scope: 'device', schema: { type: 'object' } }, run: async (a) => { runs++; return { echoed: a.v } } }])
+  const params = (v: number) => ({ tool: 'echo', args: { v }, requestId: 'inner' })
+  try {
+    assert.deepEqual(await hub.call('node.tool.call', params(1), undefined, 'h1'), { result: { echoed: 1 } })
+    assert.deepEqual(await hub.call('node.tool.call', params(1), undefined, 'h1'), { result: { echoed: 1 } })
+    assert.equal(runs, 1)
+    await hub.call('node.tool.call', params(7), 'durable-idem-1', 'h2')
+    hub.conn!.terminate()
+    await waitFor(() => hub.hellos.length >= 2)
+    assert.deepEqual(await hub.call('node.tool.call', params(2), undefined, 'h1'), { result: { echoed: 2 } })
+    assert.equal(runs, 3)
+    assert.deepEqual(await hub.call('node.tool.call', params(7), 'durable-idem-1', 'h3'), { result: { echoed: 7 } })
+    assert.equal(runs, 3)
   } finally { await node.stop(); await hub.close() }
 })

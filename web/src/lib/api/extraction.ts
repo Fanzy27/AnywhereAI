@@ -1,0 +1,797 @@
+/**
+ * Information-source extraction pipeline (design: docs/backend/source-extraction-pipeline.md §4/§6/§9).
+ *
+ * Own authenticated client mirroring `packages/protocol/src/extraction.ts` — the web does not depend on that package,
+ * so the wire types are restated here and every untrusted `payload` is narrowed by a guard before the UI reads it.
+ * Backend source of truth: server/core/src/extract/routes.ts (+ proposals/service.ts for views).
+ *
+ * Contract notes (verified against the running routes, 2026-11-22):
+ *  - `payload` is model output: never trusted, only read through `docPatchPayloadOf` / `todoPayloadOf` / `taskPayloadOf`.
+ *  - `POST /proposals/:id/decide` returns HTTP 200 `{ok:false, code, proposal}` when the proposal is approved but the
+ *    dispatch failed (device offline etc.); the proposal stays `approved` and the worker retries. That is a success
+ *    for the approval, not an HTTP error, so it is surfaced as `ok:false` + `code` for the card to explain inline.
+ *  - `GET /windows` currently answers raw snake_case rows (`source_id`, `event_count`, `closed_at`, …), so
+ *    `parseWindows` normalizes both spellings and drops rows it cannot identify.
+ *  - `PUT /sources/:id/policy` is the only PUT in the client (`HubClient.request` accepts it).
+ *
+ * Pure helpers (diff rows, confidence tiers, proposal target summary, policy presets, window parsing) are checked by
+ * scripts/live-api.mjs; the hook is inert without a hub (demo mode never renders fake extraction data).
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ApiError, isApiError } from './client'
+import { hubClient } from './index'
+import { useHub } from './hub'
+
+// ── mirrored protocol types ───────────────────────────────────────────────────────────────────────────────
+export type CandidateKind = 'doc_patch' | 'todo' | 'task'
+export type CandidateStatus = 'pending' | 'needs_review' | 'approved' | 'rejected' | 'applied' | 'superseded' | 'expired'
+export type DedupeAction = 'new' | 'append' | 'update' | 'suppress'
+export type ProposalStatus = 'draft' | 'pending' | 'approved' | 'dispatched' | 'running' | 'awaiting_acceptance' | 'done' | 'failed' | 'rejected' | 'deferred'
+export type ProposalRisk = 'low' | 'medium' | 'high'
+export type SideEffectKind = 'doc_write' | 'external_send' | 'device_tool' | 'spend' | 'delete'
+export type PolicyLevel = 'off' | 'approve' | 'auto_append' | 'auto_all'
+export type PolicyPreset = 'conservative' | 'daily' | 'hands_off'
+export type WindowState = 'closed' | 'processing' | 'done' | 'skipped' | 'failed'
+export type AcceptanceStatus = 'pending' | 'accepted' | 'rejected'
+export type PermissionMode = 'read' | 'write' | 'full'
+
+export interface EvidenceRef {
+  sourceId: string
+  externalId: string
+  occurredAt?: string
+  quote?: string
+  subjectId?: string
+}
+export interface DedupeHit { path: string; section?: string; score: number; excerpt?: string }
+export interface DedupeInfo { hits: DedupeHit[]; action: DedupeAction }
+
+/** Raw candidate row. `payload` stays `unknown` until a kind-specific guard reads it. */
+export interface Candidate {
+  id: string
+  sourceId: string
+  windowId?: string
+  kind: CandidateKind
+  title: string
+  confidence: number
+  evidence: EvidenceRef[]
+  payload: unknown
+  dedupe?: DedupeInfo
+  status: CandidateStatus
+  decisionBy?: 'user' | 'system'
+  decisionAt?: number
+  decisionReason?: string
+  appliedChangesetId?: string
+  proposalId?: string
+  createdAt: number
+  expiresAt?: number
+}
+
+export interface DocTarget { path: string; section?: string; base_revision: number; create: boolean; template?: string }
+export interface PatchOp { op: 'append' | 'replace_text' | 'set_field'; text: string; find?: string }
+export interface DocPatchPayload { target: DocTarget; patch: PatchOp; why: string }
+export interface TodoTarget { path: string; section: string; base_revision: number }
+export interface TodoLine { text: string; due?: string; prio?: 'high' | 'medium' | 'low'; project?: string; source?: string }
+export interface TodoPayload { target: TodoTarget; line: TodoLine; why: string }
+export interface SideEffect { kind: SideEffectKind; detail: string }
+export interface TaskPayload { goal: string; doneWhen: string[]; sideEffectsHint: SideEffect[]; why: string }
+
+export interface ProposalContext { turns?: number; cwd?: string; taskId?: string; summary?: string }
+export interface ProposalTarget {
+  mode: 'reuse' | 'new'
+  sessionId?: string
+  context?: ProposalContext
+  agentId?: string
+  deviceId?: string
+  cwd?: string
+  permission?: PermissionMode
+  title?: string
+}
+export interface ProposalBudget { tokens?: number; minutes?: number }
+export interface Proposal {
+  id: string
+  candidateId?: string
+  title: string
+  goal: string
+  doneWhen: string[]
+  target: ProposalTarget
+  message: string
+  sideEffects: SideEffect[]
+  budget?: ProposalBudget
+  risk: ProposalRisk
+  contentHash: string
+  status: ProposalStatus
+  taskId?: string
+  resultSummary?: string
+  rejectionReason?: string
+  evidence?: EvidenceRef[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface Acceptance {
+  id: string
+  proposalId: string
+  taskId?: string
+  status: AcceptanceStatus
+  summary?: string
+  createdAt: number
+}
+
+export interface CandidateDiff { added: string[]; removed: string[] }
+export interface CandidatePreview {
+  path: string
+  section?: string
+  current: string
+  body: string
+  diff: CandidateDiff
+  staleness?: string
+}
+export interface CandidateDetail { candidate: Candidate; preview: CandidatePreview | null }
+export interface ProposalDetail { proposal: Proposal; acceptance: Acceptance | null }
+
+export interface PolicyRule {
+  candidateKind?: CandidateKind
+  zone: string
+  level: PolicyLevel
+  threshold: number
+  dailyCap: number
+}
+export interface ExtractionPolicy { sourceId: string; defaultLevel: PolicyLevel; rules: PolicyRule[]; updatedAt?: number }
+export interface PolicyUpdateInput { preset?: PolicyPreset; defaultLevel?: PolicyLevel; rules?: PolicyRule[]; dailyCap?: number }
+
+export interface SourceAnalysis {
+  sourceId: string
+  configured: boolean
+  model?: string
+  paused: boolean
+  cloudAnalysis: boolean
+  pendingWindows: number
+  processingWindows: number
+  lastProcessedAt?: number
+  lastError?: string
+  candidates24h: Record<string, number>
+  tokens24h: number
+  policy: ExtractionPolicy
+}
+
+export interface AnalysisRunResult {
+  ok: boolean
+  closedWindows: number
+  windows: number
+  candidates: number
+  proposals: number
+  autoApplied: number
+  errors: number
+}
+
+/** `GET /windows` row normalized to camelCase (the route still answers snake_case for most fields). */
+export interface SourceWindow {
+  id: string
+  sourceId: string
+  subjectId?: string
+  subjectKind?: string
+  eventCount: number
+  state: WindowState
+  attempts: number
+  closedReason?: string
+  closedAt: number
+  processedAt?: number
+  lastError?: string
+  firstOccurredAt?: number
+  lastOccurredAt?: number
+}
+
+export interface CandidateQuery { status?: CandidateStatus; kind?: CandidateKind; source?: string; limit?: number }
+export interface ExtractionInboxData { candidates: Candidate[]; proposals: Proposal[]; acceptances: Acceptance[] }
+
+export interface CandidateDecisionBody { action: 'approve' | 'reject'; reason?: string; payload?: unknown; expectedTitle?: string }
+export interface CandidateDecisionResult { ok: boolean; candidateId?: string; changesetId?: string; diff?: CandidateDiff; candidate?: Candidate }
+export interface ProposalDecisionBody { action: 'approve' | 'reject' | 'defer'; acceptance?: 'user' | 'auto'; message?: string; reason?: string }
+/** `ok:false` + `code` = approved but dispatch failed (worker retries); the proposal is still approved. */
+export interface ProposalDecisionResult { ok: boolean; proposal: Proposal | null; code?: string }
+export interface AcceptanceDecisionBody { action: 'accept' | 'reject'; reason?: string }
+
+// ── runtime guards ─────────────────────────────────────────────────────────────────────────────────────────
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined)
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+
+const candidateKindOf = (v: unknown): CandidateKind | undefined => (v === 'doc_patch' || v === 'todo' || v === 'task' ? v : undefined)
+const candidateStatusOf = (v: unknown): CandidateStatus | undefined =>
+  v === 'pending' || v === 'needs_review' || v === 'approved' || v === 'rejected' || v === 'applied' || v === 'superseded' || v === 'expired' ? v : undefined
+const proposalStatusOf = (v: unknown): ProposalStatus | undefined =>
+  v === 'draft' || v === 'pending' || v === 'approved' || v === 'dispatched' || v === 'running' || v === 'awaiting_acceptance' || v === 'done' || v === 'failed' || v === 'rejected' || v === 'deferred' ? v : undefined
+const riskOf = (v: unknown): ProposalRisk | undefined => (v === 'low' || v === 'medium' || v === 'high' ? v : undefined)
+const policyLevelOf = (v: unknown): PolicyLevel | undefined => (v === 'off' || v === 'approve' || v === 'auto_append' || v === 'auto_all' ? v : undefined)
+const policyZoneOf = (v: unknown): string => (typeof v === 'string' && v !== '' ? v : 'any')
+const windowStateOf = (v: unknown): WindowState | undefined =>
+  v === 'closed' || v === 'processing' || v === 'done' || v === 'skipped' || v === 'failed' ? v : undefined
+const acceptanceStatusOf = (v: unknown): AcceptanceStatus | undefined => (v === 'pending' || v === 'accepted' || v === 'rejected' ? v : undefined)
+const sideEffectKindOf = (v: unknown): SideEffectKind | undefined =>
+  v === 'doc_write' || v === 'external_send' || v === 'device_tool' || v === 'spend' || v === 'delete' ? v : undefined
+const permissionOf = (v: unknown): PermissionMode | undefined => (v === 'read' || v === 'write' || v === 'full' ? v : undefined)
+const prioOf = (v: unknown): TodoLine['prio'] => (v === 'high' || v === 'medium' || v === 'low' ? v : undefined)
+
+function parseEvidence(raw: unknown): EvidenceRef[] {
+  const out: EvidenceRef[] = []
+  for (const e of arr(raw)) {
+    if (!isObj(e)) continue
+    const sourceId = str(e.sourceId), externalId = str(e.externalId)
+    if (!sourceId || !externalId) continue
+    out.push({
+      sourceId, externalId,
+      ...(str(e.occurredAt) ? { occurredAt: str(e.occurredAt) as string } : {}),
+      ...(str(e.quote) ? { quote: str(e.quote) as string } : {}),
+      ...(str(e.subjectId) ? { subjectId: str(e.subjectId) as string } : {}),
+    })
+  }
+  return out
+}
+
+function parseSideEffects(raw: unknown): SideEffect[] {
+  const out: SideEffect[] = []
+  for (const s of arr(raw)) {
+    if (!isObj(s)) continue
+    const kind = sideEffectKindOf(s.kind)
+    if (!kind) continue
+    out.push({ kind, detail: typeof s.detail === 'string' ? s.detail : '' })
+  }
+  return out
+}
+
+function parseDedupe(raw: unknown): DedupeInfo | undefined {
+  if (!isObj(raw)) return undefined
+  const hits: DedupeHit[] = []
+  for (const h of arr(raw.hits)) {
+    if (!isObj(h)) continue
+    const path = str(h.path), score = num(h.score)
+    if (!path || score === undefined) continue
+    hits.push({
+      path, score: Math.max(0, Math.min(1, score)),
+      ...(str(h.section) ? { section: str(h.section) as string } : {}),
+      ...(str(h.excerpt) ? { excerpt: str(h.excerpt) as string } : {}),
+    })
+  }
+  const action: DedupeAction = raw.action === 'append' || raw.action === 'update' || raw.action === 'suppress' ? raw.action : 'new'
+  return { hits, action }
+}
+
+/** Parse one candidate row; malformed rows are dropped (never invented). */
+export function parseCandidate(raw: unknown): Candidate | undefined {
+  if (!isObj(raw)) return undefined
+  const id = str(raw.id), sourceId = str(raw.sourceId), title = str(raw.title), kind = candidateKindOf(raw.kind)
+  if (!id || !sourceId || !title || !kind) return undefined
+  const status = candidateStatusOf(raw.status) ?? 'pending'
+  const dedupe = parseDedupe(raw.dedupe)
+  return {
+    id, sourceId, kind, title, status,
+    confidence: num(raw.confidence) ?? 0,
+    evidence: parseEvidence(raw.evidence),
+    payload: raw.payload ?? null,
+    ...(str(raw.windowId) ? { windowId: str(raw.windowId) as string } : {}),
+    ...(dedupe ? { dedupe } : {}),
+    ...(raw.decisionBy === 'user' || raw.decisionBy === 'system' ? { decisionBy: raw.decisionBy } : {}),
+    ...(num(raw.decisionAt) !== undefined ? { decisionAt: num(raw.decisionAt) as number } : {}),
+    ...(str(raw.decisionReason) ? { decisionReason: str(raw.decisionReason) as string } : {}),
+    ...(str(raw.appliedChangesetId) ? { appliedChangesetId: str(raw.appliedChangesetId) as string } : {}),
+    ...(str(raw.proposalId) ? { proposalId: str(raw.proposalId) as string } : {}),
+    createdAt: num(raw.createdAt) ?? 0,
+    ...(num(raw.expiresAt) !== undefined ? { expiresAt: num(raw.expiresAt) as number } : {}),
+  }
+}
+
+/** Read a `doc_patch` payload (target + patch) or undefined when the stored JSON is not one. */
+export function docPatchPayloadOf(payload: unknown): DocPatchPayload | undefined {
+  if (!isObj(payload)) return undefined
+  const target = payload.target, patch = payload.patch
+  if (!isObj(target) || !isObj(patch)) return undefined
+  const path = str(target.path)
+  const op = patch.op === 'append' || patch.op === 'replace_text' || patch.op === 'set_field' ? patch.op : undefined
+  const text = str(patch.text)
+  if (!path || !op || text === undefined) return undefined
+  return {
+    target: {
+      path,
+      base_revision: num(target.base_revision) ?? 0,
+      create: target.create === true,
+      ...(str(target.section) ? { section: str(target.section) as string } : {}),
+      ...(str(target.template) ? { template: str(target.template) as string } : {}),
+    },
+    patch: { op, text, ...(str(patch.find) ? { find: str(patch.find) as string } : {}) },
+    why: typeof payload.why === 'string' ? payload.why : '',
+  }
+}
+
+/** Read a `todo` payload (target + line) or undefined when the stored JSON is not one. */
+export function todoPayloadOf(payload: unknown): TodoPayload | undefined {
+  if (!isObj(payload)) return undefined
+  const target = payload.target, line = payload.line
+  if (!isObj(target) || !isObj(line)) return undefined
+  const path = str(target.path), section = str(target.section), text = str(line.text)
+  if (!path || !section || !text) return undefined
+  return {
+    target: { path, section, base_revision: num(target.base_revision) ?? 0 },
+    line: {
+      text,
+      ...(str(line.due) ? { due: str(line.due) as string } : {}),
+      ...(prioOf(line.prio) ? { prio: prioOf(line.prio) } : {}),
+      ...(str(line.project) ? { project: str(line.project) as string } : {}),
+      ...(str(line.source) ? { source: str(line.source) as string } : {}),
+    },
+    why: typeof payload.why === 'string' ? payload.why : '',
+  }
+}
+
+/** Read a `task` payload (goal + doneWhen + sideEffect hints) or undefined when the stored JSON is not one. */
+export function taskPayloadOf(payload: unknown): TaskPayload | undefined {
+  if (!isObj(payload)) return undefined
+  const goal = str(payload.goal)
+  const doneWhen = arr(payload.doneWhen).filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+  if (!goal || doneWhen.length === 0) return undefined
+  return { goal, doneWhen, sideEffectsHint: parseSideEffects(payload.sideEffectsHint), why: typeof payload.why === 'string' ? payload.why : '' }
+}
+
+function parseProposalTarget(raw: unknown): ProposalTarget | undefined {
+  if (!isObj(raw)) return undefined
+  const mode = raw.mode === 'reuse' || raw.mode === 'new' ? raw.mode : undefined
+  if (!mode) return undefined
+  const c = raw.context
+  const context: ProposalContext | undefined = isObj(c)
+    ? {
+        ...(num(c.turns) !== undefined ? { turns: num(c.turns) as number } : {}),
+        ...(str(c.cwd) ? { cwd: str(c.cwd) as string } : {}),
+        ...(str(c.taskId) ? { taskId: str(c.taskId) as string } : {}),
+        ...(str(c.summary) ? { summary: str(c.summary) as string } : {}),
+      }
+    : undefined
+  const permission = permissionOf(raw.permission)
+  return {
+    mode,
+    ...(str(raw.sessionId) ? { sessionId: str(raw.sessionId) as string } : {}),
+    ...(context ? { context } : {}),
+    ...(str(raw.agentId) ? { agentId: str(raw.agentId) as string } : {}),
+    ...(str(raw.deviceId) ? { deviceId: str(raw.deviceId) as string } : {}),
+    ...(str(raw.cwd) ? { cwd: str(raw.cwd) as string } : {}),
+    ...(permission ? { permission } : {}),
+    ...(str(raw.title) ? { title: str(raw.title) as string } : {}),
+  }
+}
+
+function parseBudget(raw: unknown): ProposalBudget | undefined {
+  if (!isObj(raw)) return undefined
+  const tokens = num(raw.tokens), minutes = num(raw.minutes)
+  if (tokens === undefined && minutes === undefined) return undefined
+  return { ...(tokens !== undefined ? { tokens } : {}), ...(minutes !== undefined ? { minutes } : {}) }
+}
+
+/** Parse one proposal view; malformed rows are dropped. */
+export function parseProposal(raw: unknown): Proposal | undefined {
+  if (!isObj(raw)) return undefined
+  const id = str(raw.id), title = str(raw.title), status = proposalStatusOf(raw.status)
+  if (!id || !title || !status) return undefined
+  const target = parseProposalTarget(raw.target) ?? { mode: 'new' }
+  const doneWhen = arr(raw.doneWhen).filter((x): x is string => typeof x === 'string')
+  const budget = parseBudget(raw.budget)
+  const evidence = parseEvidence(raw.evidence)
+  return {
+    id, title, status,
+    goal: typeof raw.goal === 'string' ? raw.goal : '',
+    doneWhen,
+    target,
+    message: typeof raw.message === 'string' ? raw.message : '',
+    sideEffects: parseSideEffects(raw.sideEffects),
+    ...(budget ? { budget } : {}),
+    risk: riskOf(raw.risk) ?? 'medium',
+    contentHash: str(raw.contentHash) ?? '',
+    ...(str(raw.candidateId) ? { candidateId: str(raw.candidateId) as string } : {}),
+    ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
+    ...(str(raw.resultSummary) ? { resultSummary: str(raw.resultSummary) as string } : {}),
+    ...(str(raw.rejectionReason) ? { rejectionReason: str(raw.rejectionReason) as string } : {}),
+    ...(evidence.length > 0 ? { evidence } : {}),
+    createdAt: num(raw.createdAt) ?? 0,
+    updatedAt: num(raw.updatedAt) ?? 0,
+  }
+}
+
+export function parseAcceptance(raw: unknown): Acceptance | undefined {
+  if (!isObj(raw)) return undefined
+  const id = str(raw.id), proposalId = str(raw.proposalId), status = acceptanceStatusOf(raw.status)
+  if (!id || !proposalId || !status) return undefined
+  return {
+    id, proposalId, status,
+    ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
+    ...(str(raw.summary) ? { summary: str(raw.summary) as string } : {}),
+    createdAt: num(raw.createdAt) ?? 0,
+  }
+}
+
+function parseCandidateList(raw: unknown): Candidate[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.candidates) ? raw.candidates : []
+  return list.flatMap((x) => parseCandidate(x) ?? [])
+}
+
+function parseProposalList(raw: unknown): Proposal[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.proposals) ? raw.proposals : []
+  return list.flatMap((x) => parseProposal(x) ?? [])
+}
+
+function parseAcceptanceList(raw: unknown): Acceptance[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.acceptances) ? raw.acceptances : []
+  return list.flatMap((x) => parseAcceptance(x) ?? [])
+}
+
+/** `{candidates, proposals, acceptances}` → typed lists (malformed rows dropped). */
+export function parseExtractionInbox(raw: unknown): ExtractionInboxData {
+  if (!isObj(raw)) return { candidates: [], proposals: [], acceptances: [] }
+  return { candidates: parseCandidateList(raw.candidates), proposals: parseProposalList(raw.proposals), acceptances: parseAcceptanceList(raw.acceptances) }
+}
+
+function parseDiff(raw: unknown): CandidateDiff {
+  return {
+    added: arr(isObj(raw) ? raw.added : undefined).filter((x): x is string => typeof x === 'string'),
+    removed: arr(isObj(raw) ? raw.removed : undefined).filter((x): x is string => typeof x === 'string'),
+  }
+}
+
+/** Parse one candidate + preview; throws `E_VALIDATION` when the response is not a candidate at all. */
+export function parseCandidateDetail(raw: unknown): CandidateDetail {
+  const o = isObj(raw) ? raw : {}
+  const candidate = parseCandidate(o.candidate)
+  if (!candidate) throw new ApiError('E_VALIDATION', 'malformed candidate response')
+  const p = o.preview
+  if (!isObj(p) || !str(p.path)) return { candidate, preview: null }
+  return {
+    candidate,
+    preview: {
+      path: str(p.path) as string,
+      ...(str(p.section) ? { section: str(p.section) as string } : {}),
+      current: typeof p.current === 'string' ? p.current : '',
+      body: typeof p.body === 'string' ? p.body : '',
+      diff: parseDiff(p.diff),
+      ...(str(p.staleness) ? { staleness: str(p.staleness) as string } : {}),
+    },
+  }
+}
+
+export function parseProposalDetail(raw: unknown): ProposalDetail {
+  const o = isObj(raw) ? raw : {}
+  const proposal = parseProposal(o.proposal)
+  if (!proposal) throw new ApiError('E_VALIDATION', 'malformed proposal response')
+  return { proposal, acceptance: parseAcceptance(o.acceptance) ?? null }
+}
+
+function parsePolicyRule(raw: unknown): PolicyRule | undefined {
+  if (!isObj(raw)) return undefined
+  const level = policyLevelOf(raw.level)
+  if (!level) return undefined
+  const kind = candidateKindOf(raw.candidateKind)
+  return {
+    zone: policyZoneOf(raw.zone),
+    level,
+    threshold: num(raw.threshold) ?? 0.8,
+    dailyCap: num(raw.dailyCap) ?? 20,
+    ...(kind ? { candidateKind: kind } : {}),
+  }
+}
+
+export function parsePolicy(raw: unknown, sourceId: string): ExtractionPolicy {
+  const o = isObj(raw) ? raw : {}
+  return {
+    sourceId: str(o.sourceId) ?? sourceId,
+    defaultLevel: policyLevelOf(o.defaultLevel) ?? 'approve',
+    rules: arr(o.rules).flatMap((x) => parsePolicyRule(x) ?? []),
+    ...(num(o.updatedAt) !== undefined ? { updatedAt: num(o.updatedAt) as number } : {}),
+  }
+}
+
+function parseCounts(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!isObj(raw)) return out
+  for (const [k, v] of Object.entries(raw)) { const n = num(v); if (n !== undefined) out[k] = n }
+  return out
+}
+
+export function parseAnalysis(raw: unknown, fallbackSourceId: string): SourceAnalysis {
+  const o = isObj(raw) ? raw : {}
+  return {
+    sourceId: str(o.sourceId) ?? fallbackSourceId,
+    configured: o.configured === true,
+    paused: o.paused === true,
+    cloudAnalysis: o.cloudAnalysis === true,
+    pendingWindows: num(o.pendingWindows) ?? 0,
+    processingWindows: num(o.processingWindows) ?? 0,
+    candidates24h: parseCounts(o.candidates24h),
+    tokens24h: num(o.tokens24h) ?? 0,
+    policy: parsePolicy(o.policy, fallbackSourceId),
+    ...(str(o.model) ? { model: str(o.model) as string } : {}),
+    ...(num(o.lastProcessedAt) !== undefined ? { lastProcessedAt: num(o.lastProcessedAt) as number } : {}),
+    ...(str(o.lastError) ? { lastError: str(o.lastError) as string } : {}),
+  }
+}
+
+/** Backend window rows are snake_case today; accept both spellings and drop unidentifiable rows. */
+export function parseWindows(raw: unknown): SourceWindow[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) ? arr(raw.windows) : []
+  const out: SourceWindow[] = []
+  for (const it of list) {
+    if (!isObj(it)) continue
+    const id = str(it.id), sourceId = str(it.sourceId) ?? str(it.source_id)
+    if (!id || !sourceId) continue
+    const first = num(it.firstOccurredAt) ?? num(it.first_occurred_at)
+    const last = num(it.lastOccurredAt) ?? num(it.last_occurred_at)
+    const processed = num(it.processedAt) ?? num(it.processed_at)
+    const reason = str(it.closedReason) ?? str(it.closed_reason)
+    const subjectId = str(it.subjectId) ?? str(it.subject_id)
+    const subjectKind = str(it.subjectKind) ?? str(it.subject_kind)
+    const lastError = str(it.lastError) ?? str(it.last_error)
+    out.push({
+      id, sourceId,
+      eventCount: num(it.eventCount) ?? num(it.event_count) ?? 0,
+      state: windowStateOf(it.state) ?? 'closed',
+      attempts: num(it.attempts) ?? 0,
+      closedAt: num(it.closedAt) ?? num(it.closed_at) ?? 0,
+      ...(subjectId ? { subjectId } : {}),
+      ...(subjectKind ? { subjectKind } : {}),
+      ...(reason ? { closedReason: reason } : {}),
+      ...(processed !== undefined ? { processedAt: processed } : {}),
+      ...(lastError ? { lastError } : {}),
+      ...(first !== undefined ? { firstOccurredAt: first } : {}),
+      ...(last !== undefined ? { lastOccurredAt: last } : {}),
+    })
+  }
+  return out
+}
+
+// ── pure card helpers (checked by scripts/live-api.mjs) ───────────────────────────────────────────────────
+export type ConfidenceTier = 'high' | 'medium' | 'low'
+/** Three honest levels (DESIGN.md §4: no pseudo-precise percentages). */
+export function confidenceTier(confidence: number): ConfidenceTier {
+  if (confidence >= 0.75) return 'high'
+  if (confidence >= 0.5) return 'medium'
+  return 'low'
+}
+
+export const DEDUPE_MIN_SCORE = 0.6
+/** Dedupe hits worth showing on the card (design §5.3): high enough to matter, strongest first. */
+export function visibleDedupeHits(dedupe: DedupeInfo | undefined, min = DEDUPE_MIN_SCORE): DedupeHit[] {
+  return (dedupe?.hits ?? []).filter((h) => h.score >= min).slice().sort((a, b) => b.score - a.score)
+}
+
+export interface DiffRow { kind: 'added' | 'removed'; text: string }
+/** At most `max` diff lines for the card; `omitted` is the count behind "还有 N 行". Removals lead, then additions. */
+export function diffRows(diff: CandidateDiff | undefined, max = 12): { rows: DiffRow[]; omitted: number } {
+  const all: DiffRow[] = [
+    ...(diff?.removed ?? []).map((text) => ({ kind: 'removed' as const, text })),
+    ...(diff?.added ?? []).map((text) => ({ kind: 'added' as const, text })),
+  ]
+  const cap = Math.max(0, Math.floor(max))
+  return { rows: all.slice(0, cap), omitted: Math.max(0, all.length - cap) }
+}
+
+/** Shorten an opaque wire id for display without inventing a name. */
+export function shortId(id: string, keep = 6): string {
+  const s = id.trim()
+  return s.length <= keep + 4 ? s : '…' + s.slice(-keep)
+}
+
+export interface ProposalTargetView {
+  mode: 'reuse' | 'new'
+  sessionId?: string
+  sessionShort?: string
+  contextSummary?: string
+  contextTurns?: number
+  deviceId?: string
+  agentId?: string
+  cwd?: string
+  permission?: PermissionMode
+  title?: string
+}
+/** "Reuse this session" vs "new session on device/agent" — the one thing the approval is about (design §6.0). */
+export function proposalTargetView(target: ProposalTarget): ProposalTargetView {
+  return {
+    mode: target.mode,
+    ...(target.sessionId ? { sessionId: target.sessionId, sessionShort: shortId(target.sessionId) } : {}),
+    ...(target.context?.summary ? { contextSummary: target.context.summary } : {}),
+    ...(target.context?.turns !== undefined ? { contextTurns: target.context.turns } : {}),
+    ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+    ...(target.agentId ? { agentId: target.agentId } : {}),
+    ...(target.cwd ? { cwd: target.cwd } : {}),
+    ...(target.permission ? { permission: target.permission } : {}),
+    ...(target.title ? { title: target.title } : {}),
+  }
+}
+
+/** Inline "later auto-accept" is only offered for reversible document writes (design §6.3). */
+export function canAutoAccept(sideEffects: readonly SideEffect[]): boolean {
+  return sideEffects.length > 0 && sideEffects.every((s) => s.kind === 'doc_write')
+}
+
+/** Visual weight for a side effect: outward sends / spending / deletion warn, device control is amber, doc writes are agent-purple. */
+export function sideEffectTone(kind: SideEffectKind): 'danger' | 'warn' | 'agent' {
+  if (kind === 'external_send' || kind === 'spend' || kind === 'delete') return 'danger'
+  return kind === 'device_tool' ? 'warn' : 'agent'
+}
+
+/** Infer the shipped preset from a stored policy; undefined = custom rules. */
+export function policyPresetOf(policy: ExtractionPolicy): PolicyPreset | undefined {
+  if (policy.defaultLevel === 'auto_all') return 'hands_off'
+  if (policy.defaultLevel !== 'approve') return undefined
+  if (policy.rules.length === 0) return 'conservative'
+  if (policy.rules.some((r) => r.level === 'auto_append')) return 'daily'
+  return undefined
+}
+
+export type AnalysisBlockReason = 'paused' | 'cloud_off' | 'model' | 'unknown'
+/** Map the hub's `E_ANALYSIS_UNAVAILABLE` message to a concrete reason (the route sends plain English). */
+export function analysisUnavailableReason(message: string | undefined): AnalysisBlockReason {
+  const m = (message ?? '').toLowerCase()
+  if (m.includes('paused')) return 'paused'
+  if (m.includes('cloud analysis')) return 'cloud_off'
+  if (m.includes('no model') || m.includes('aa_llm')) return 'model'
+  return 'unknown'
+}
+
+/** The candidate kinds that get their own card in the inbox (task candidates surface as proposals instead). */
+export const candidateCardsOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind !== 'task')
+/** Task candidates are handed to Anywhere (wake event); the inbox only shows that they are waiting for its proposal. */
+export const taskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'pending')
+export const extractionPendingCount = (data: ExtractionInboxData): number =>
+  candidateCardsOf(data).length + taskCandidatesOf(data).length + data.proposals.length + data.acceptances.length
+
+/** ApiError code (or E_NETWORK for a transport failure) — the same convention the live pages use. */
+export const errorCodeOf = (e: unknown): string => (isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.message) ? e.message : 'E_NETWORK')
+
+// ── endpoints ─────────────────────────────────────────────────────────────────────────────────────────────
+const seg = (id: string): string => encodeURIComponent(id)
+const decisionError = (what: string): ApiError => new ApiError('E_VALIDATION', `malformed ${what} response`)
+
+/** Everything waiting in the extraction pipeline (candidates + proposals + delivery acceptances). */
+export async function listExtractionInbox(): Promise<ExtractionInboxData> {
+  return parseExtractionInbox(await hubClient.get<unknown>('/api/v1/extraction/inbox'))
+}
+
+export async function listCandidates(query: CandidateQuery = {}): Promise<Candidate[]> {
+  const r = await hubClient.get<unknown>('/api/v1/candidates', {
+    query: {
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.kind !== undefined ? { kind: query.kind } : {}),
+      ...(query.source !== undefined ? { source: query.source } : {}),
+      ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    },
+  })
+  return parseCandidateList(r)
+}
+
+/** One candidate with the exact diff approval would produce (null preview = target cannot be previewed). */
+export async function getCandidate(id: string): Promise<CandidateDetail> {
+  return parseCandidateDetail(await hubClient.get<unknown>(`/api/v1/candidates/${seg(id)}`))
+}
+
+export async function decideCandidate(id: string, body: CandidateDecisionBody): Promise<CandidateDecisionResult> {
+  const raw = await hubClient.post<unknown>(`/api/v1/candidates/${seg(id)}/decide`, body)
+  const o = isObj(raw) ? raw : {}
+  const diff = o.diff !== undefined ? parseDiff(o.diff) : undefined
+  const candidate = parseCandidate(o.candidate)
+  return {
+    ok: o.ok === true,
+    ...(str(o.candidateId) ? { candidateId: str(o.candidateId) as string } : {}),
+    ...(str(o.changesetId) ? { changesetId: str(o.changesetId) as string } : {}),
+    ...(diff !== undefined && (diff.added.length > 0 || diff.removed.length > 0) ? { diff } : {}),
+    ...(candidate ? { candidate } : {}),
+  }
+}
+
+export async function getProposal(id: string): Promise<ProposalDetail> {
+  return parseProposalDetail(await hubClient.get<unknown>(`/api/v1/proposals/${seg(id)}`))
+}
+
+/** Approve/reject/defer one proposal. `ok:false` + `code` means approved but dispatch failed (worker retries). */
+export async function decideProposal(id: string, body: ProposalDecisionBody): Promise<ProposalDecisionResult> {
+  const raw = await hubClient.post<unknown>(`/api/v1/proposals/${seg(id)}/decide`, body)
+  if (!isObj(raw)) throw decisionError('proposal decision')
+  const proposal = parseProposal(raw.proposal)
+  if (proposal === undefined && raw.ok === true) throw decisionError('proposal decision')
+  return {
+    ok: raw.ok === true,
+    proposal: proposal ?? null,
+    ...(str(raw.code) ? { code: str(raw.code) as string } : {}),
+  }
+}
+
+/** Second approval gate: accept or return the delivered result. */
+export async function decideAcceptance(id: string, body: AcceptanceDecisionBody): Promise<boolean> {
+  const raw = await hubClient.post<unknown>(`/api/v1/acceptances/${seg(id)}/decide`, body)
+  return isObj(raw) && raw.ok === true
+}
+
+export async function getAnalysis(sourceId: string): Promise<SourceAnalysis> {
+  const raw = await hubClient.get<unknown>(`/api/v1/sources/${seg(sourceId)}/analysis`)
+  return parseAnalysis(raw, sourceId)
+}
+
+/** Runs up to 3 closed windows; a missing model answers 503 `E_ANALYSIS_UNAVAILABLE` (mapped to an ApiError). */
+export async function runAnalysis(sourceId: string): Promise<AnalysisRunResult> {
+  const raw = await hubClient.post<unknown>(`/api/v1/sources/${seg(sourceId)}/analysis/run`, {})
+  const o = isObj(raw) ? raw : {}
+  return {
+    ok: o.ok === true,
+    closedWindows: num(o.closedWindows) ?? 0,
+    windows: num(o.windows) ?? 0,
+    candidates: num(o.candidates) ?? 0,
+    proposals: num(o.proposals) ?? 0,
+    autoApplied: num(o.autoApplied) ?? 0,
+    errors: num(o.errors) ?? 0,
+  }
+}
+
+export async function getPolicy(sourceId: string): Promise<ExtractionPolicy> {
+  const raw = await hubClient.get<unknown>(`/api/v1/sources/${seg(sourceId)}/policy`)
+  return parsePolicy(isObj(raw) ? raw.policy : undefined, sourceId)
+}
+
+export async function putPolicy(sourceId: string, body: PolicyUpdateInput): Promise<ExtractionPolicy> {
+  const raw = await hubClient.request<unknown>('PUT', `/api/v1/sources/${seg(sourceId)}/policy`, { body })
+  return parsePolicy(isObj(raw) ? raw.policy : undefined, sourceId)
+}
+
+export async function listWindows(sourceId?: string): Promise<SourceWindow[]> {
+  return parseWindows(await hubClient.get<unknown>('/api/v1/windows', { query: sourceId ? { source: sourceId, limit: 20 } : { limit: 20 } }))
+}
+
+export async function retryWindow(id: string): Promise<boolean> {
+  const raw = await hubClient.post<unknown>(`/api/v1/windows/${seg(id)}/retry`, {})
+  return isObj(raw) && raw.ok === true
+}
+
+// ── live inbox hook (inert without a hub: demo mode stays mock-only) ─────────────────────────────────────
+export const EXTRACTION_POLL_MS = 30_000
+const EMPTY_INBOX = (): ExtractionInboxData => ({ candidates: [], proposals: [], acceptances: [] })
+
+export interface LiveExtractionInbox {
+  data: ExtractionInboxData
+  loading: boolean
+  error: ApiError | null
+  refresh(): Promise<void>
+  count: number
+}
+
+/** Extraction queue for the inbox page. Polls every 30 s while a hub is configured; manual `refresh()` after decisions. */
+export function useExtractionInbox(): LiveExtractionInbox {
+  const hub = useHub()
+  const on = hub !== null
+  const [data, setData] = useState<ExtractionInboxData>(EMPTY_INBOX)
+  const [loading, setLoading] = useState(on)
+  const [error, setError] = useState<ApiError | null>(null)
+  const alive = useRef(true)
+  const hubRef = useRef(hub); hubRef.current = hub
+  const lastAt = useRef(0)
+
+  const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
+    if (!hubRef.current) return
+    if (!opts.silent) setLoading(true)
+    try {
+      const next = await listExtractionInbox()
+      if (!alive.current) return
+      setData(next); setError(null); lastAt.current = Date.now()
+    } catch (e) {
+      if (!alive.current) return
+      setError(isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
+    } finally {
+      if (alive.current && !opts.silent) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    alive.current = true
+    if (!on) { setData(EMPTY_INBOX()); setError(null); setLoading(false); return () => { alive.current = false } }
+    setLoading(true)
+    void load()
+    const id = window.setInterval(() => { void load({ silent: true }) }, EXTRACTION_POLL_MS)
+    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - lastAt.current > EXTRACTION_POLL_MS) void load({ silent: true }) }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { alive.current = false; window.clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
+  }, [on, load, hub?.url, hub?.token])
+
+  return { data, loading, error, refresh: load, count: extractionPendingCount(data) }
+}

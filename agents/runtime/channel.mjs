@@ -1,0 +1,61 @@
+// Own bounded IPC lifecycle. No third-party error body is relayed into logs.
+import { randomUUID } from 'node:crypto'
+export class HostChannel {
+  constructor(child, { bootTimeoutMs = 90000, callTimeoutMs = 60000, onMessage = () => {}, onExit = () => {} } = {}) {
+    this.listeners = new Set(); this.child = child; this.pending = new Map(); this.dead = false; this.callTimeoutMs = callTimeoutMs
+    this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject })
+    // Boot can fail before detect/open awaits it; keep failure observable without
+    // a process-level unhandled rejection during initial REST pairing.
+    this.ready.catch(() => {})
+    this.bootTimer = setTimeout(() => { this.fail('E_CHIEF_BOOT_TIMEOUT'); child.kill('SIGTERM') }, bootTimeoutMs)
+    child.on('message', message => {
+      if (!message || typeof message !== 'object') return
+      if (message.type === 'ready') { clearTimeout(this.bootTimer); this.resolveReady(message) }
+      if (message.type === 'fatal') { this.fail('E_CHIEF_BOOT'); child.kill('SIGTERM') }
+      if (message.type === 'response') {
+        const p = this.pending.get(message.id)
+        if (p) {
+          clearTimeout(p.timer); this.pending.delete(message.id)
+          if (message.error) {
+            // Keep the host's own code (E_CONFLICT for a duplicate Bot name, E_VALIDATION, …) so the hub and the UI can
+            // explain the failure; only truly unknown host failures collapse to E_CHIEF_COMMAND_FAILED.
+            const code = typeof message.error === 'string' && /^E_[A-Z0-9_]+$/.test(message.error) ? message.error : 'E_CHIEF_COMMAND_FAILED'
+            p.reject(Object.assign(new Error(code), { code }))
+          } else p.resolve(message.value)
+        }
+      }
+      onMessage(message)
+      for (const listener of this.listeners) listener(message)
+    })
+    child.once('error', () => this.fail('E_CHIEF_HOST_START'))
+    child.once('exit', () => { this.fail('E_CHIEF_HOST_EXIT'); onExit() })
+  }
+  onMessage(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener) }
+  fail(code) {
+    this.dead = true; clearTimeout(this.bootTimer); this.rejectReady(new Error(code))
+    for (const p of this.pending.values()) { clearTimeout(p.timer); const failure = p.method === 'send' ? 'E_OUTCOME_UNKNOWN' : code; p.reject(Object.assign(new Error(failure), { code: failure })) }
+    this.pending.clear()
+  }
+  async request(method, params = {}) {
+    await this.ready
+    if (this.dead || !this.child.connected) throw new Error('E_CHIEF_HOST_EXIT')
+    return new Promise((resolve, reject) => {
+      const timeoutCode = method === 'send' ? 'E_OUTCOME_UNKNOWN' : 'E_CHIEF_TIMEOUT'
+      const id = randomUUID(); const timer = setTimeout(() => { this.pending.delete(id); reject(Object.assign(new Error(timeoutCode), { code: timeoutCode })) }, this.callTimeoutMs)
+      this.pending.set(id, { resolve, reject, timer, method })
+      try { this.child.send({ type: 'request', id, method, params }, error => { if (!error) return; const p = this.pending.get(id); if (p) { clearTimeout(p.timer); this.pending.delete(id); reject(new Error('E_CHIEF_HOST_EXIT')) } }) } catch { clearTimeout(timer); this.pending.delete(id); reject(new Error('E_CHIEF_HOST_EXIT')) }
+    })
+  }
+  async dispose(graceMs = 10000, termMs = 3000) {
+    const c = this.child
+    if (c.exitCode !== null || c.signalCode !== null) return
+    const wait = ms => new Promise(resolve => { const timer = setTimeout(() => { c.off('exit', done); resolve(false) }, ms); const done = () => { clearTimeout(timer); resolve(true) }; c.once('exit', done) })
+    const graceful = wait(graceMs)
+    if (c.connected) { try { c.send({ type: 'shutdown' }, () => {}) } catch {} }
+    if (await graceful) return
+    const terminated = wait(termMs); c.kill('SIGTERM')
+    if (await terminated) return
+    const killed = wait(termMs); c.kill('SIGKILL')
+    if (!await killed) throw new Error('E_CHIEF_PROCESS_REMAINS')
+  }
+}

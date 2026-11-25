@@ -16,7 +16,10 @@ export class ChiefEvents {
   private readonly ringSize: number
   private readonly maxBacklog: number
   private readonly now: () => number
+  private sink: ((ev: ChiefEvent) => void) | undefined
   readonly stats = { emitted: 0, slowConsumers: 0 }
+
+  setSink(fn: (ev: ChiefEvent) => void): void { this.sink = fn }
 
   constructor(o: { ringSize?: number; maxBacklog?: number; now?: () => number } = {}) { this.ringSize = o.ringSize ?? 500; this.maxBacklog = o.maxBacklog ?? 262_144; this.now = o.now ?? Date.now }
 
@@ -28,6 +31,7 @@ export class ChiefEvents {
     this.ring.push(ev)
     if (this.ring.length > this.ringSize) this.ring.shift()
     this.stats.emitted++
+    try { this.sink?.(ev) } catch { /* queue failures never break the event ring */ }
     for (const s of [...this.subs]) this.send(s, ev)
     return ev
   }

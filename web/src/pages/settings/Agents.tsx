@@ -1,23 +1,110 @@
-import { useState } from 'react'
-import { ChevronDown, KeyRound } from 'lucide-react'
-import { AgentTile, Button, Card, Dot, Progress, cx } from '../../ui'
+import { useEffect, useState } from 'react'
+import { Bot, PlugZap, Trash2 } from 'lucide-react'
+import { AgentTile, Button, Card, ConfirmDialog, Progress, StatusLabel } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { setPrefs, usePrefs } from './prefs'
-import { Advanced, Row, Saved } from './shared'
+import { Advanced, Row } from './shared'
+import { setupValue, type ScanAgent } from '../../lib/setup'
+import { useLiveMode, hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { wireAgentId } from '../../lib/api/mappers'
+import { useLiveAgents } from '../../features/live/useLive'
+import { errText } from '../../features/live/errors'
 
 const MODELS = ['deepseek-v4', 'deepseek-v4-flash', 'claude', 'ccgw'] as const
-const PROVIDERS = ['deepseek', 'anthropic', 'openai', 'ccgw'] as const
-type Conn = 'idle' | 'testing' | 'ok' | 'fail'
+import { ModelConfiguration } from './ModelConfiguration'
+
 const DEFAULT_BUDGET = 100000
 
 export function Agents() {
   const t = useT()
   const { agents } = useStore()
+  const [scan, setScan] = useState<ScanAgent[]>([]), [busy,setBusy]=useState(false), [error,setError]=useState('')
+  const refresh = async () => { if (!window.aaSetup) return; try {setScan(await setupValue(window.aaSetup.scanAgents()))} catch {setError(t('chat.init.failed'))} }
+  useEffect(()=>{void refresh()},[])
+  const enable = async () => {
+    if (!window.aaSetup || busy) return
+    setBusy(true);setError('')
+    try {
+      await setupValue(window.aaSetup.enableAgents({ids:scan.filter(a=>a.installed && a.selected).map(a=>a.id)}))
+      await refresh()
+    } catch {setError(t('chat.init.failed'))} finally {setBusy(false)}
+  }
   const p = usePrefs()
+  const liveOn = useLiveMode()
+  const liveAgents = useLiveAgents()
+  const { toast } = useStore()
+  const [manageBusy, setManageBusy] = useState(false)
+  const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string } | null>(null)
+  const [disconnectTarget, setDisconnectTarget] = useState<{ name: string; engine: string } | null>(null)
+  const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    if (!window.aaSetup) return
+    let alive = true
+    void window.aaSetup.status().then((r) => { if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId) }).catch(() => undefined)
+    return () => { alive = false }
+  }, [])
+  const confirmDeleteBot = async () => {
+    const target = botDeleteTarget
+    if (!target || manageBusy) return
+    setManageBusy(true)
+    try {
+      await hubClient.delete(`/api/v1/bots/${encodeURIComponent(target.agentId)}`, { query: target.deviceId ? { deviceId: target.deviceId } : undefined })
+      toast(t('chat.bot.deleted'))
+      setBotDeleteTarget(null)
+      await liveAgents.refresh()
+    } catch (error) {
+      toast(errText(t, isApiError(error) ? error.code : 'E_INTERNAL'), { tone: 'danger' })
+    } finally { setManageBusy(false) }
+  }
+  const confirmDisconnect = async () => {
+    const target = disconnectTarget
+    if (!target || manageBusy) return
+    if (!window.aaSetup) { toast(t('chat.agent.disconnect.unavailable'), { tone: 'danger' }); return }
+    setManageBusy(true)
+    try {
+      await setupValue(window.aaSetup.disconnectAgent({ id: target.engine }))
+      toast(t('chat.agent.disconnected'))
+      setDisconnectTarget(null)
+      await liveAgents.refresh()
+    } catch (error) {
+      toast(errText(t, isApiError(error) ? error.code : (error instanceof Error && /^E_/.test(error.message) ? error.message : 'E_INTERNAL')), { tone: 'danger' })
+    } finally { setManageBusy(false) }
+  }
+  const manageRow = (a: (typeof liveAgents.data)[number]): { kind: string; action?: 'delete' | 'disconnect'; engine?: string } => {
+    if (a.kind === 'super') return { kind: t('settings.agents.kind.super') }
+    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), action: 'delete' }
+    const engine = a.id.split(':').pop() ?? a.id
+    const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && (engine === 'claude' || engine === 'codex')
+    return { kind: t(`settings.agents.kind.${a.kind}`), ...(isLocalCli ? { action: 'disconnect' as const, engine } : {}) }
+  }
   return (
     <div className="settings-stack">
-      <Providers />
+      <ModelConfiguration />
+      {liveOn && <Card className="settings-card">
+        <div className="row between gap-3"><h3>{t('settings.agents.manage.title')}</h3>{liveAgents.loading && <span className="settings-hint">{t('common.loading')}</span>}</div>
+        <p className="settings-hint">{t('settings.agents.manage.hint')}</p>
+        {!liveAgents.loading && liveAgents.data.length === 0 && <p className="settings-hint">{t('settings.agents.manage.empty')}</p>}
+        {liveAgents.data.map((a) => {
+          const row = manageRow(a)
+          return <div key={a.id} className="settings-agent-manage">
+            <AgentTile agent={a} />
+            <span className="grow stack">
+              <span className="row gap-2"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
+              <span className="row gap-2 settings-hint"><StatusLabel state={a.state} kind="agent" />{a.deviceName ?? a.deviceId ?? ''}</span>
+            </span>
+            {row.action === 'delete' && <Button variant="danger" size="sm" icon={Trash2} disabled={manageBusy}
+              onClick={() => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id })}>{t('chat.bot.delete')}</Button>}
+            {row.action === 'disconnect' && <Button variant="ghost" size="sm" icon={PlugZap} disabled={manageBusy}
+              onClick={() => setDisconnectTarget({ name: a.name, engine: row.engine ?? '' })}>{t('chat.agent.disconnect')}</Button>}
+          </div>
+        })}
+      </Card>}
+      {window.aaSetup && <Card className="settings-card"><h3>{t('chat.init.title')}</h3><p className="settings-hint">{t('chat.init.hint')}</p>
+        {scan.map(a=><label key={a.id} className="row gap-2" style={{padding:'8px 0'}}><input type="checkbox" checked={!!a.selected} disabled={!a.installed || busy} onChange={e=>setScan(s=>s.map(x=>x.id===a.id?{...x,selected:e.target.checked}:x))} /><span className="grow">{a.name}{a.version ? ` · ${a.version}` : ''}</span><span className="settings-hint">{t(!a.installed ? 'chat.init.absent' : a.readiness==='needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}</span></label>)}
+        {error && <p role="alert">{error}</p>}<Button disabled={busy} onClick={()=>void enable()}>{t('chat.init.connect')}</Button>
+      </Card>}
       <div className="settings-agents">
         {agents.map((a) => {
           const model = p.models[a.id] ?? a.model
@@ -52,73 +139,12 @@ export function Agents() {
           )
         })}
       </div>
+      <ConfirmDialog open={botDeleteTarget !== null} danger title={t('chat.bot.delete.title')}
+        body={t('chat.bot.delete.body', { name: botDeleteTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.bot.deleting') : t('chat.bot.delete')}
+        onConfirm={() => { if (!manageBusy) void confirmDeleteBot() }} onClose={() => { if (!manageBusy) setBotDeleteTarget(null) }} />
+      <ConfirmDialog open={disconnectTarget !== null} danger title={t('chat.agent.disconnect.title')}
+        body={t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.agent.disconnecting') : t('chat.agent.disconnect')}
+        onConfirm={() => { if (!manageBusy) void confirmDisconnect() }} onClose={() => { if (!manageBusy) setDisconnectTarget(null) }} />
     </div>
-  )
-}
-
-function Providers() {
-  const t = useT()
-  const p = usePrefs()
-  const [open, setOpen] = useState(false)
-  const [conn, setConn] = useState<Record<string, Conn>>({ deepseek: 'ok', anthropic: 'ok', ccgw: 'ok' })
-  const [replacing, setReplacing] = useState<string | null>(null)
-  const [draftKey, setDraftKey] = useState('')
-  const ready = PROVIDERS.filter((k) => p.providers[k].keySet).length
-  const test = (k: string) => {
-    setConn((c) => ({ ...c, [k]: 'testing' }))
-    window.setTimeout(() => setConn((c) => ({ ...c, [k]: getKey(k) ? 'ok' : 'fail' })), 700)
-  }
-  const getKey = (k: string) => p.providers[k]?.keySet
-  const saveKey = (k: string) => {
-    setPrefs({ providers: { ...p.providers, [k]: { ...p.providers[k], keySet: true } } }, `prov-${k}`)
-    setReplacing(null); setDraftKey(''); setConn((c) => ({ ...c, [k]: 'idle' }))
-  }
-  return (
-    <Card className="settings-dev" pad={false}>
-      <button className="settings-dev-head" aria-expanded={open} aria-controls="settings-providers" onClick={() => setOpen(!open)}>
-        <span className="tile tile-lg tile-accent" aria-hidden><KeyRound size={19} strokeWidth={1.75} /></span>
-        <span className="grow stack"><span className="settings-dev-name">{t('settings.prov.title')}</span><span className="settings-hint">{t('settings.prov.sub', { n: ready, m: PROVIDERS.length })}</span></span>
-        <ChevronDown size={18} strokeWidth={1.8} aria-hidden className={cx('settings-chev', open && 'is-open')} />
-      </button>
-      {open && (
-        <div id="settings-providers" className="settings-dev-body">
-          {PROVIDERS.map((k) => {
-            const c = conn[k] ?? (p.providers[k].keySet ? 'idle' : 'fail')
-            const status = !p.providers[k].keySet ? 'nokey' : c
-            return (
-              <div key={k} className="settings-prov">
-                <div className="row between gap-3 wrap">
-                  <h4 className="settings-prov-name">{t(`settings.prov.${k}`)}</h4>
-                  <span className="row gap-2 settings-conn" role="status"><Dot state={status === 'ok' ? 'ok' : status === 'fail' || status === 'nokey' ? 'danger' : 'warn'} />{t(`settings.prov.status.${status}`)}</span>
-                </div>
-                <div><label className="field-label" htmlFor={`settings-url-${k}`}>{t('settings.prov.url')}</label>
-                  <input id={`settings-url-${k}`} className="input num" inputMode="url" value={p.providers[k].url} onChange={(e) => setPrefs({ providers: { ...p.providers, [k]: { ...p.providers[k], url: e.target.value } } }, `prov-${k}`)} /></div>
-                <div>
-                  <span className="field-label" id={`settings-keylabel-${k}`}>{t('settings.prov.key')}</span>
-                  {replacing === k ? (
-                    <div className="row gap-2 wrap">
-                      <input className="input grow" type="password" autoComplete="new-password" aria-labelledby={`settings-keylabel-${k}`} placeholder={t('settings.prov.key.placeholder')} value={draftKey} onChange={(e) => setDraftKey(e.target.value)} data-autofocus />
-                      <Button disabled={!draftKey.trim()} onClick={() => saveKey(k)}>{t('settings.prov.key.save')}</Button>
-                      <Button variant="ghost" onClick={() => { setReplacing(null); setDraftKey('') }}>{t('common.cancel')}</Button>
-                    </div>
-                  ) : (
-                    <div className="row gap-2 between wrap">
-                      <span className="settings-key">{p.providers[k].keySet ? t('settings.prov.key.set') : t('settings.prov.key.unset')}</span>
-                      <Button size="sm" onClick={() => { setReplacing(k); setDraftKey('') }}>{p.providers[k].keySet ? t('settings.prov.key.replace') : t('settings.prov.key.add')}</Button>
-                    </div>
-                  )}
-                </div>
-                <div className="row gap-3 wrap">
-                  <Button size="sm" disabled={c === 'testing'} onClick={() => test(k)}>{c === 'testing' ? t('settings.prov.testing') : t('settings.prov.test')}</Button>
-                  {status === 'fail' && <span className="settings-err">{t('settings.prov.fail')}</span>}
-                  {status === 'nokey' && <span className="settings-err">{t('settings.prov.nokey.hint')}</span>}
-                  <Saved id={`prov-${k}`} />
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </Card>
   )
 }

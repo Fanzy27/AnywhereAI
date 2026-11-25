@@ -17,3 +17,10 @@ mobile/ios/App/Pods/
 .env.*
 !.env.example
 *.local.json
+
+# Reproducible desktop runtime staging (manifest/lock are tracked)
+desktop/runtime/
+
+
+# Packaged app build outputs (large, reproducible)
+desktop/dist-*/

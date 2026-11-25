@@ -1,0 +1,84 @@
+/**
+ * "An Agent is waiting on you" notifications + app badge — driven by the live inbox (bugfix round 2026-11-22, follow-up).
+ *
+ * Why a global hook: a pending question/approval is raised in a session the user may not be looking at. The inbox page
+ * cannot be the only voice, so the shell mounts this hook on every page (and even when the app is in the background).
+ *
+ * Rules that keep it non-annoying:
+ *  - one notification per request id, ever (a `seen` map in localStorage survives reloads/restarts);
+ *  - a request that was already pending before this install does notify once (that is exactly the "no reminder" gap),
+ *    then never again;
+ *  - answered/vanished requests leave the list; the `seen` entry is pruned after 7 days (max 500 entries);
+ *  - notification text is the session title + what the agent asks; never invented content;
+ *  - the badge mirrors the current count (desktop dock / PWA app badge).
+ *
+ * The pure planning rules live in `pendingNotifyPlan.ts` (no React/DOM) and are unit-tested by scripts/live-api.mjs.
+ */
+import { useEffect, useRef } from 'react'
+import { useT } from './i18n'
+import { notifyNow, setBadge } from './native'
+import { useLiveMode } from './api'
+
+declare global { interface Window { aaPendingSeen?: { get(): string | null; set(value: string): boolean } } }
+import { inboxItemKey, useLiveInbox } from './api/inbox'
+import { installLiveIngest } from '../features/live/liveIngest'
+import { newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
+
+export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
+export type { SeenMap } from './pendingNotifyPlan'
+function loadSeen(): SeenMap {
+  try {
+    // Desktop shell: userData file, because the UI origin is a random loopback port (localStorage would reset each launch).
+    const raw = window.aaPendingSeen ? window.aaPendingSeen.get() : localStorage.getItem(SEEN_KEY)
+    const v = raw ? (JSON.parse(raw) as unknown) : null
+    if (!v || typeof v !== 'object') return {}
+    const out: SeenMap = {}
+    for (const [k, at] of Object.entries(v as Record<string, unknown>)) if (typeof at === 'number') out[k] = at
+    return out
+  } catch { return {} }
+}
+function saveSeen(seen: SeenMap): void {
+  try {
+    const text = JSON.stringify(seen)
+    if (window.aaPendingSeen) { window.aaPendingSeen.set(text); return }
+    localStorage.setItem(SEEN_KEY, text)
+  } catch { /* storage full: notifications just repeat */ }
+}
+
+/**
+ * Mount once in the shell. Returns the current live pending count (0 in demo mode) so the nav badge and the dock badge
+ * can share one source of truth with the notifications.
+ */
+export function usePendingNotifications(): number {
+  const live = useLiveMode()
+  const inbox = useLiveInbox()
+  const t = useT()
+  const seen = useRef<SeenMap | null>(null)
+
+  // The badge and the "an agent is waiting" notification must work on every page, not only where a chat view mounted the
+  // mux: install the global frame ingest here (idempotent, no-op without a hub).
+  useEffect(() => {
+    if (live) installLiveIngest()
+  }, [live])
+
+  useEffect(() => {
+    if (!live || inbox.loading) return
+    const now = Date.now()
+    seen.current ??= loadSeen()
+    const fresh = newPendingItems(seen.current, inbox.data)
+    if (fresh.length > 0) {
+      const { title, body } = notificationFor(t, fresh)
+      void notifyNow(title, body)
+    }
+    // Record only the requests we just announced (and prune); an answered request simply stops arriving.
+    if (fresh.length > 0) {
+      const next = { ...seen.current, ...Object.fromEntries(fresh.map((i) => [inboxItemKey(i), now])) }
+      seen.current = pruneSeen(next, now)
+      saveSeen(seen.current)
+    }
+  }, [live, inbox.loading, inbox.data, t])
+
+  const count = live ? inbox.count : 0
+  useEffect(() => { if (live) setBadge(count) }, [live, count])
+  return count
+}

@@ -38,7 +38,9 @@
  {
   "t": "tool.update",
   "callId": "k1",
-  "input": "{\"command\":\"ls -la\"}",
+  "input": {
+   "command": "ls -la"
+  },
   "inputPartial": false,
   "at": 1006,
   "seq": 5

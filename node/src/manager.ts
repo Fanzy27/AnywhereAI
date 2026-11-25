@@ -6,12 +6,15 @@ import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { z } from 'zod'
-import type { DeviceInfo } from '@anywhereai/protocol'
+import { ProtocolError,type DeviceInfo,type ParamsOf } from '@anywhereai/protocol'
 import { DeviceNode, type DeviceNodeOptions } from './node.ts'
+import { buildDeviceTools } from './tools.ts'
 import { createStorageService, type StorageService } from './storage.ts'
 import { fileTokenStore } from './link/token-store.ts'
 import { createClaudeAdapter } from './adapters/claude.ts'
+import type { StoredCredentials, TokenStore } from './link/token-store.ts'
 import { createCodexAdapter } from './adapters/codex.ts'
+import { VaultReplica } from './vault-replica.ts'
 import { DshHost, type DshHostOptions } from './dsh/host.ts'
 import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { readLocationsFile } from './locations/store.ts'
@@ -34,6 +37,11 @@ export interface ManagerOptions {
   /** Overrides for tests. */
   agents?: DeviceNodeOptions['agents']
   log?: DeviceNodeOptions['log']
+  /** Desktop supplies encrypted credentials and the explicitly selected registered adapters. */
+  credentialStore?: TokenStore
+  configuredAgents?: () => DeviceNodeOptions['agents']
+  /** Ordinary Markdown library replica. Only token getters cross this seam. */
+  vaultSync?: { clientToken?:()=>string|undefined; canUpload?:(path:string)=>boolean; onState?: (s:{state:string;documents:number;conflicts:number;error?:string})=>void }
 }
 
 export interface DeviceStatus { state: string; paired: boolean; deviceId?: string; hubUrl?: string; dsh: { available: boolean; state: string }; node: boolean }
@@ -42,20 +50,26 @@ export function createDeviceManager(o: ManagerOptions) {
   const storage: StorageService = createStorageService({ userDataDir: o.userDataDir, ...(o.homeDir ? { homeDir: o.homeDir } : {}), ...(o.programDir ? { programDir: o.programDir } : {}), ...(o.env ? { env: o.env } : {}) })
   let node: DeviceNode | undefined
   let dsh: DshHost | undefined
+  let replica: VaultReplica | undefined
   const stateDir = (): string => { const d = join(storage.resolve().home.path, 'node'); mkdirSync(d, { recursive: true }); return d }
   const tokenFile = (): string => join(stateDir(), 'device-token.json')
+  const credentials = (): TokenStore => o.credentialStore ?? fileTokenStore(tokenFile())
   const hubFile = (): string => join(stateDir(), 'hub.json')
   const hubUrl = (): string | undefined => o.env?.AA_HUB_URL ?? HubFile.safeParse(readJsonFile(hubFile())).data?.hubUrl
 
   function build(url: string): DeviceNode {
     const locations = storage.resolve()
     const device: Omit<DeviceInfo, 'id'> = { name: hostname().slice(0, 100), platform: o.platform === 'darwin' ? 'macos' : o.platform === 'win32' ? 'windows' : 'linux', os: { name: o.platform }, app: { name: 'AnywhereAI', version: o.appVersion } }
-    const agents = o.agents ?? [
+    const agents = o.configuredAgents?.() ?? o.agents ?? [
       { id: 'claude', name: 'Claude Code', adapter: createClaudeAdapter({ command: 'claude' }) },
       { id: 'codex', name: 'Codex', adapter: createCodexAdapter({ command: 'codex' }) },
     ]
+    const homeDir = o.homeDir ?? locations.home.path
     return new DeviceNode({
-      hubUrl: url, stateDir: stateDir(), locations, homeDir: o.homeDir ?? process.env.HOME ?? '', store: fileTokenStore(tokenFile()), device, agents,
+      hubUrl: url, stateDir: stateDir(), locations, homeDir, store: credentials(), device, agents,
+      // The desktop device node is the only place the Super Agent can touch this computer: it declares the minimum
+      // read/act tool set here (the hub still checks the declaration and the node re-validates every path).
+      tools: buildDeviceTools({ locations, homeDir, ...(o.env ? { env: o.env } : {}) }),
       ...(o.discovery ? { discovery: o.discovery } : {}), capabilities: o.dsh ? ['dsh-host'] : [], ...(o.log ? { log: o.log } : {}),
     })
   }
@@ -63,11 +77,11 @@ export function createDeviceManager(o: ManagerOptions) {
   return {
     storage,
     status(): DeviceStatus {
-      const creds = fileTokenStore(tokenFile()).load()
+      const creds: StoredCredentials | undefined = credentials().load()
       return { state: node?.link.state() ?? 'stopped', paired: creds !== undefined, ...(creds ? { deviceId: creds.deviceId } : {}), ...(hubUrl() ? { hubUrl: hubUrl() } : {}), dsh: { available: o.dsh !== undefined, state: dsh?.state() ?? 'stopped' }, node: node !== undefined } as DeviceStatus
     },
     /** Pair with a one-time code. Hub URL must be ws:// or wss://. */
-    async pair(input: unknown): Promise<{ deviceId: string }> {
+    async pair(input: unknown): Promise<{ deviceId: string; deviceToken: string }> {
       const p = PairInputSchema.parse(input)
       const url = p.hubUrl ?? hubUrl()
       if (url === undefined || !isWs(url)) throw new Error('a ws:// or wss:// hub URL is required')
@@ -75,7 +89,15 @@ export function createDeviceManager(o: ManagerOptions) {
       const r = await n.link.pair(p.code)
       writeFileAtomic(hubFile(), JSON.stringify({ hubUrl: url }))
       node = n
-      return { deviceId: r.deviceId }
+      return { deviceId: r.deviceId, deviceToken: r.deviceToken }
+    },
+    /** Adopt credentials issued by the hub's connection-code exchange (desktop `joinRemote`): token already exists. */
+    async adoptDevice(input: { hubUrl: string; deviceId: string; deviceToken: string }): Promise<DeviceStatus> {
+      if (!isWs(input.hubUrl)) throw new Error('a ws:// or wss:// hub URL is required')
+      credentials().save({ deviceId: input.deviceId, deviceToken: input.deviceToken, hubUrl: input.hubUrl })
+      writeFileAtomic(hubFile(), JSON.stringify({ hubUrl: input.hubUrl }))
+      node = build(input.hubUrl)
+      return this.status()
     },
     /** Lazy start: only when asked (and paired). */
     async start(): Promise<DeviceStatus> {
@@ -83,9 +105,10 @@ export function createDeviceManager(o: ManagerOptions) {
       if (url === undefined || !isWs(url)) throw new Error('not configured: pair with a hub first')
       node ??= build(url)
       await node.start()
+      if(o.vaultSync&&!replica){const l=storage.resolve();const base=new URL(url);base.protocol=base.protocol==='wss:'?'https:':'http:';base.pathname='';base.search='';base.hash='';replica=new VaultReplica({root:l.vault.path,stateDir:stateDir(),hubUrl:base.toString().replace(/\/$/,''),token:()=>credentials().load()?.deviceToken,clientToken:o.vaultSync.clientToken,isAgentActive:()=>node?.hasActiveAgentWork()??false,canUpload:o.vaultSync.canUpload,onState:o.vaultSync.onState});await replica.start()}
       return this.status()
     },
-    async stop(): Promise<DeviceStatus> { await node?.stop(); node = undefined; await dsh?.stop(); dsh = undefined; return this.status() },
+    async stop(): Promise<DeviceStatus> { await replica?.stop();replica=undefined;await node?.stop(); node = undefined; await dsh?.stop(); dsh = undefined; return this.status() },
     async dshStart(): Promise<DeviceStatus> {
       if (o.dsh === undefined) throw new Error('DSH host is not installed in this build')
       const l = storage.resolve()
@@ -94,6 +117,7 @@ export function createDeviceManager(o: ManagerOptions) {
       return this.status()
     },
     async dshStop(): Promise<DeviceStatus> { await dsh?.stop(); return this.status() },
+    async observeVault(input: ParamsOf<'core.vault.observe'>):Promise<unknown> { if(!node)throw new ProtocolError('E_DEVICE_OFFLINE','device is not started');replica?.claimAgentWrites(input.writes);return node.link.request('core.vault.observe',input) },
     async health(): Promise<{ node: string; dsh: boolean | null }> { return { node: node?.link.state() ?? 'stopped', dsh: dsh ? (await dsh.health()).ok : null } },
     /** Pause node + DSH around a data move (data-locations §4), then restart if it was running. */
     async moveStorage(input: unknown): Promise<unknown> {

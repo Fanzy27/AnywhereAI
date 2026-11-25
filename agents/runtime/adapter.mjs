@@ -1,0 +1,120 @@
+// Own multi-session adapter over real DSH IPC. DraftEmitter supplied by the caller
+// keeps this runtime usable from both Electron and the standalone device bundle.
+import { DshProjector } from './projector.mjs'
+import { pendingFromState } from './requests.mjs'
+
+export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendants, subagentErrorCode, subagentHostError } from './subagent-mapping.mjs'
+
+export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false}) {
+  const sessions=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
+  // A server Bot's adapter speaks for exactly one Bot: every command pins that Bot id so the host never
+  // falls back to the platform session's current binding (a restarted host may not have it yet).
+  const botParam=fixedBotId===undefined?{}:{botId:fixedBotId}
+  // The provider configuration is the runtime fact a DSH host can serve; no invented model names.
+  const catalogModels=Array.isArray(catalog?.models)&&catalog.models.length>0?catalog.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:[...m.efforts]}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})):[{id:model,name:model}]
+  const applied={model, ...(catalog?.effort?{effort:String(catalog.effort)}:{})}
+  // Ask the host for the REAL provider catalogue (models + effort levels). The static list stays as a fallback so a host
+  // that cannot answer still reports an honest single-model catalogue instead of an empty one.
+  const fallbackCatalog=()=>({models:catalogModels.map(m=>({...m})),...(applied.model?{model:applied.model}:{}),...(applied.effort?{effort:applied.effort}:{}),canSwitch:true,source:'runtime'})
+  const readCatalog=async()=>{
+    try{const r=await channel.request('models',{...botParam});if(r&&Array.isArray(r.models)&&r.models.length)return{models:r.models.map(m=>({...m})),...(typeof r.model==='string'?{model:r.model}:{}),...(typeof r.effort==='string'?{effort:r.effort}:{}),canSwitch:r.canSwitch!==false,source:r.source==='static'?'static':'runtime'}}catch{}
+    return fallbackCatalog()
+  }
+  const routeMessage=message=>{
+    if(message.type==='runtime-state'){
+      const bots=Object.values(message.state?.bots??{})
+      for(const bot of bots){
+        if(!bot?.sessionId||routes.has(bot.sessionId)||!bot.createdBy)continue
+        const parent=bots.find(b=>b.id===bot.createdBy), parentRoute=routes.get(parent?.sessionId??bot.createdBy)
+        if(!parentRoute)continue
+        const owner=sessions.get(parentRoute.sessionId),path=[...parentRoute.path,bot.id]
+        routes.set(bot.sessionId,{sessionId:owner.sessionId,path});owner.projectors.set(bot.sessionId,new DshProjector(e=>owner.emitter.emit(e,path)))
+        botTasks.set(bot.sessionId,{id:bot.id,name:bot.name,parentPath:parentRoute.path})
+        owner.emitter.emit({kind:'session_linked',parent:parent?.sessionId??bot.createdBy,child:bot.sessionId,via:'tool_call'})
+        for(const pending of unrouted.get(bot.sessionId)??[])routeMessage(pending)
+        unrouted.delete(bot.sessionId)
+      }
+      return
+    }
+
+    if(message.type==='binding'){const s=sessions.get(message.platformSessionId);if(s){s.ref=message.engineRef;routes.set(message.engineRef,{sessionId:s.sessionId,path:[]});s.projector=new DshProjector(e=>s.emitter.emit(e));s.projectors.set(message.engineRef,s.projector)}return}
+    const route=routes.get(message.id),s=route? sessions.get(route.sessionId):undefined
+    if(!s){if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}return}
+    if(!s.observing&&message.id&&['session-event','assistant-stream','request-open','request-closed','vault-observation','subagent-linked','subagent-start','subagent-end'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);return}
+    const projector=s.projectors.get(message.id)
+    if(message.type==='vault-observation'&&observeVault){void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{if(result?.results?.some(r=>!r.ok))s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_DOC_VALIDATION'})}).catch((error)=>{const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK');console.error('E_DSH_VAULT_SYNC',detail);const text=detail==='E_CONFLICT'?'Vault 同步失败：读取的 AGENTS.md 与 core 版本不一致，请用原生 read 重读后再写。':'Vault 同步失败（'+detail+'）：core 连接中断或校验异常；请用原生 write/edit 保存（不要用 bash 重定向），稍后重试。';s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text})});return}
+    if(message.type==='session-event'){
+      const bot=botTasks.get(message.id)
+      if(bot&&message.event?.type==='turn/start'){bot.turn=message.event.data?.turn??message.event.seq;s.children.add(message.id);s.emitter.emit({kind:'task_started',taskId:bot.id+':'+String(bot.turn),taskType:'agent',childSessionId:message.id,description:bot.name,background:true},bot.parentPath)}
+      projector?.event(message.event)
+      if(bot&&message.event?.type==='turn/end'){s.children.delete(message.id);s.emitter.emit({kind:'task_ended',taskId:bot.id+':'+String(bot.turn),status:message.event.data?.reason?.kind==='completed'?'completed':'failed'},bot.parentPath)}
+    }
+
+    if(message.type==='assistant-stream')projector?.stream(message.frame)
+    if(message.type==='request-open'&&message.request&&!s.pending.has(message.request.requestId)){s.pending.set(message.request.requestId,{...message.request,nativeSessionId:message.id});s.emitter.emit(message.request,route.path)}
+    if(message.type==='request-closed'&&s.pending.has(message.requestId)&&!s.answering?.has(message.requestId)){s.pending.delete(message.requestId);s.emitter.emit({kind:'app_request_cancelled',requestId:message.requestId},route.path)}
+    if(message.type==='subagent-linked'||message.type==='subagent-start'){
+      const path=[...route.path,message.childId];const first=!routes.has(message.childId);routes.set(message.childId,{sessionId:s.sessionId,path})
+      if(!s.projectors.has(message.childId))s.projectors.set(message.childId,new DshProjector(e=>s.emitter.emit(e,path)))
+      if(first)s.emitter.emit({kind:'session_linked',parent:message.id,child:message.childId,via:'tool_call'})
+      if(message.type==='subagent-start'){s.children.add(message.childId);const run=message.runId||message.childId;if(!runs.has(run)){runs.add(run);s.emitter.emit({kind:'task_started',taskId:message.runId||message.childId,taskType:'agent',childSessionId:message.childId,description:message.info?.label||'DSH subagent'},route.path)}}
+      const buffered=unrouted.get(message.childId)??[];unrouted.delete(message.childId);for(const pending of buffered)routeMessage(pending)
+    }
+    if(message.type==='subagent-end'){runs.delete(message.runId||message.childId);s.children.delete(message.childId);s.emitter.emit({kind:'task_ended',taskId:message.runId||message.childId,status:message.info?.stopReason==='completed'?'completed':message.info?.stopReason==='interrupted'?'stopped':'failed',summary:(message.info?.lastAssistantMessage??[]).filter(b=>b.type==='text').map(b=>b.text).join('')},route.path)}
+  }
+  const off=channel.onMessage(routeMessage)
+  return {
+    kind:'dsh',
+    async detect(){await channel.ready;return{found:true,version:'0.2.2-rc.1',signedIn:'yes'}},
+    async listModels(){(await readCatalog()).models},
+    async catalog(){return readCatalog()},
+    defaultModel(){return applied.model||model},
+    capabilities(){return{steer:false,queue:{supported:true,durable:false},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['digest'],resume:true}},
+    async open(opts){
+      await channel.ready
+      if(sessions.has(opts.sessionId))return sessions.get(opts.sessionId)
+      const emitter=new DraftEmitter(opts.sessionId)
+      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false}
+      sessions.set(s.sessionId,s)
+      const projector=new DshProjector(e=>emitter.emit(e));s.projector=projector
+      // Prevent a newly started native user/message from duplicating the input
+      // already acknowledged by the IPC send call. Automation remains visible.
+      let held
+      try { held=await channel.request('open',{platformSessionId:s.sessionId,cwd:opts.cwd,engineRef:opts.engineRef,mode:opts.mode,role,title:opts.title,...(opts.model?{model:opts.model}:{}),...(opts.effort?{effort:opts.effort}:{}),...botParam}) } catch(error) { sessions.delete(s.sessionId);throw error }
+      if(opts.model)applied.model=opts.model
+      if(opts.effort)applied.effort=opts.effort
+      s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
+      Object.assign(s,{
+        engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,
+        state:()=>s.closed?'closed':[...s.projectors.values()].some(p=>p.running)?'running':'idle',
+        canSteer:()=>false,activeTasks:()=>s.children.size,pendingRequests:()=>s.pending.size,
+        onEvent:cb=>emitter.onEvent(cb),
+        async prompt(inputId,text,origin){s.projector.expectInput(inputId,text,origin);await channel.request('send',{platformSessionId:s.sessionId,inputId,text});emitter.emit({kind:'model',model:applied.model||model});if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})},
+        ...(forkSupported ? { fork: async (boundary) => { const r = await channel.request('fork', { platformSessionId: s.sessionId, boundary }); if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' }); return { forkRef: r.forkRef } } } : {}),
+        cancel:()=>channel.request('stop',{platformSessionId:s.sessionId}),
+        async answer(requestId,input){if(!s.pending.has(requestId)||s.answering.has(requestId))return false;s.answering.add(requestId);try{const result=await channel.request('answer',{platformSessionId:s.sessionId,requestId,input});if(result!==false)s.pending.delete(requestId);return result!==false}finally{s.answering.delete(requestId)}},
+        // Subagent catalog / continuation: the HOST owns the DSH service; this adapter only forwards the two channel ops
+        // (the node treats a missing method as an unsupported engine, so both are optional there).
+        async listSubagents(){const r=await channel.request('subagents.list',{platformSessionId:s.sessionId});return{supported:r?.supported!==false,subagents:Array.isArray(r?.subagents)?r.subagents:[]}},
+        async promptSubagent(input){const r=await channel.request('subagents.prompt',{platformSessionId:s.sessionId,childSessionId:input.childId,text:input.text,delivery:input.delivery,...(typeof input.requestId==='string'?{requestId:input.requestId}:{})});return r&&typeof r==='object'?r:{}},
+        async close(){await channel.request('stop',{platformSessionId:s.sessionId});s.closed=true;sessions.delete(s.sessionId);for(const [id,r]of routes)if(r.sessionId===s.sessionId)routes.delete(id)},
+      })
+      // Opens that predated binding are replayed after listener registration by
+      // one explicit native snapshot, without inventing a pending request.
+      s.snapshot=async()=>{const state=await channel.request('state');for(const r of pendingFromState(state))if(routes.get(r.sessionId)?.sessionId===s.sessionId)routeMessage({type:'request-open',id:r.sessionId,request:r.body})}
+      const onEvent=s.onEvent;s.onEvent=cb=>{const off=onEvent(cb);if(!s.observing){s.observing=true;for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];unrouted.delete(id);for(const message of buffered)routeMessage(message)}}void s.snapshot().catch(()=>emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'}));return off}
+      return s
+    },
+    async configure(opts){
+      // Switch the Bot's model / thinking level in place: DS-Bot stores it as a Bot setting and the next part uses it.
+      await channel.ready
+      const r=await channel.request('configure',{platformSessionId:opts.sessionId,...(opts.model!==undefined?{model:opts.model}:{}) ,...(opts.effort!==undefined?{effort:opts.effort}:{}),...botParam})
+      if(opts.model)applied.model=opts.model
+      if(opts.effort!==undefined)applied.effort=opts.effort??undefined
+      return r??{}
+    },
+    async dispose(){off();await channel.dispose()},
+    routeMessage,
+    setVaultObserver(callback){observeVault=callback},
+  }
+}

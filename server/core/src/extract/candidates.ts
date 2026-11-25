@@ -1,0 +1,240 @@
+/**
+ * Candidate store, deterministic re-check and application (design §4–§5). Own work.
+ * Flow: drafts from the model → validated against the window (evidence must be a verbatim quote) → dedupe
+ * (Core decides, not the model) → candidate row → user approval (or policy auto-apply for appends) → docs.commit().
+ */
+import { createHash } from 'node:crypto'
+import {
+  CandidateDraft, DocPatchDraft, TodoDraft, type Candidate, type CandidateKind, type DedupeInfo, type EvidenceRef,
+} from '@anywhereai/protocol'
+import type { Db } from '../db/pool.ts'
+import { commit } from '../docs/commit.ts'
+import type { DocEventSink } from '../docs/types.ts'
+import { getDoc } from '../docs/query.ts'
+import type { Tokenizer } from '../docs/tokenize.ts'
+import type { Log } from '../util/logger.ts'
+import { newId } from '../util/ids.ts'
+import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
+import { decide, findSimilarDocs, similarCandidates, similarTodoLines, similarity, type SimilarDocHit } from './dedupe.ts'
+import { pickTodoDoc, zoneOf, type DocStructure } from './structure.ts'
+import type { EventRow } from './windows.ts'
+import { forbiddenTarget } from './policy.ts'
+
+export interface CandidateRow {
+  id: string; source_id: string; window_id: string | null; kind: CandidateKind; title: string; payload: Record<string, unknown>
+  confidence: number; evidence: EvidenceRef[]; dedupe: DedupeInfo | null; status: string
+  decided_by: string | null; decided_at: number | null; decision_reason: string | null
+  applied_changeset_id: string | null; proposal_id: string | null; idempotency_key: string | null
+  created_at: number; expires_at: number | null
+}
+
+export function viewOf(r: CandidateRow): Candidate {
+  return {
+    id: r.id, sourceId: r.source_id, ...(r.window_id !== null ? { windowId: r.window_id } : {}), kind: r.kind, title: r.title,
+    confidence: r.confidence, evidence: r.evidence, payload: r.payload as Candidate['payload'], ...(r.dedupe !== null ? { dedupe: r.dedupe } : {}),
+    status: r.status as Candidate['status'], ...(r.decided_by !== null ? { decisionBy: r.decided_by as 'user' | 'system' } : {}),
+    ...(r.decided_at !== null ? { decisionAt: r.decided_at } : {}), ...(r.decision_reason !== null ? { decisionReason: r.decision_reason } : {}),
+    ...(r.applied_changeset_id !== null ? { appliedChangesetId: r.applied_changeset_id } : {}),
+    ...(r.proposal_id !== null ? { proposalId: r.proposal_id } : {}),
+    createdAt: r.created_at, ...(r.expires_at !== null ? { expiresAt: r.expires_at } : {}),
+  }
+}
+
+const normWs = (s: string): string => s.replace(/\s+/g, ' ').trim()
+
+/** Keep only evidence whose quote really appears in one of the window events (whitespace-insensitive). */
+export function verifyEvidence(events: EventRow[], evidence: EvidenceRef[]): EvidenceRef[] {
+  const out: EvidenceRef[] = []
+  for (const ev of evidence) {
+    const source = events.find((e) => String(e.id) === ev.externalId || e.external_id === ev.externalId)
+    if (source === undefined) continue
+    const quote = ev.quote ?? ''
+    if (quote === '' || !normWs(source.text).includes(normWs(quote))) continue
+    out.push(ev)
+  }
+  return out
+}
+
+/** The text used for similarity / idempotency of a draft. */
+export function draftText(d: CandidateDraft): string {
+  if (d.kind === 'doc_patch') return `${d.title} ${d.patch.text}`
+  if (d.kind === 'todo') return `${d.title} ${d.line.text}`
+  return `${d.title} ${d.goal}`
+}
+
+export interface InsertCtx {
+  db: Db
+  sourceId: string
+  windowId: string
+  sourceKind: string
+  events: EventRow[]
+  structure: DocStructure
+  tokenize?: ((t: string) => string) | undefined
+  log?: Log | undefined
+  now?: (() => number) | undefined
+  /** false for derived candidates (e.g. a task turned into a todo by Anywhere): evidence was verified on the source task */
+  verifyEvidence?: boolean | undefined
+}
+
+export interface InsertResult { inserted: Candidate[]; skipped: number; suppressed: number; needsReview: number }
+
+/** Validate + dedupe + persist the drafts of one window. Core-owned: a model suggestion cannot force a duplicate. */
+export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promise<InsertResult> {
+  const now = ctx.now ?? Date.now
+  const inserted: Candidate[] = []
+  let skipped = 0, suppressed = 0, needsReview = 0
+  for (const raw of drafts) {
+    const parsed = CandidateDraft.safeParse(raw)
+    if (!parsed.success) { skipped++; continue }
+    const d = parsed.data
+    const evidence = ctx.verifyEvidence === false ? d.evidence : verifyEvidence(ctx.events, d.evidence)
+    if (evidence.length === 0) { skipped++; continue }
+
+    // ── target resolution + similarity (Core, not the model) ──────────────────────────────────────────────
+    let payload: Record<string, unknown> = d as unknown as Record<string, unknown>
+    let similar: SimilarDocHit[] = []
+    let action: DedupeInfo['action'] = 'new'
+    if (d.kind === 'doc_patch') {
+      const target = d.target
+      if (!target.create) {
+        const known = ctx.structure.docs.find((x) => x.path === target.path)
+        if (known === undefined) { needsReview++; continue }
+        const forbidden = forbiddenTarget(target.path)
+        if (forbidden !== undefined) { needsReview++; continue }
+        const current = await getDoc(ctx.db, target.path)
+        if (current === null) { needsReview++; continue }
+        similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
+        const todoLines = similarTodoLines(current.body, d.patch.text, target.path)
+        const dup = decide([...todoLines, ...similar.filter((h) => h.path === target.path)], similar.filter((h) => h.path !== target.path), [], {})
+        similar = [...todoLines, ...similar]
+        action = dup.action === 'suppress' ? 'suppress' : 'new'
+        payload = { ...d, target: { ...target, base_revision: current.revision } } as unknown as Record<string, unknown>
+      } else {
+        if (forbiddenTarget(target.path) !== undefined) { needsReview++; continue }
+        const exists = ctx.structure.docs.find((x) => x.path === target.path)
+        if (exists !== undefined) { needsReview++; continue }
+        similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
+        action = 'new'
+      }
+    } else if (d.kind === 'todo') {
+      const chosen = pickTodoDoc(ctx.structure, { ...(d.line.project !== undefined ? { project: d.line.project } : {}), ...(d.target.path !== '' ? { path: d.target.path } : {}) })
+      if (chosen === undefined) { needsReview++; continue }
+      const forbidden = forbiddenTarget(chosen.path)
+      if (forbidden !== undefined || zoneOf(chosen.path) === 'system') { needsReview++; continue }
+      const current = await getDoc(ctx.db, chosen.path)
+      if (current === null) { needsReview++; continue }
+      const todoLines = similarTodoLines(current.body, d.line.text, chosen.path)
+      similar = todoLines
+      action = decide(todoLines, [], await similarCandidates(ctx.db, ctx.sourceId, d.line.text), { duplicateAt: 0.86 }).action
+      payload = { ...d, target: { path: chosen.path, section: chosen.section, base_revision: current.revision } } as unknown as Record<string, unknown>
+    } else {
+      similar = await similarCandidates(ctx.db, ctx.sourceId, `${d.title} ${d.goal}`)
+      action = decide([], [], similar, { duplicateAt: 0.85 }).action
+      payload = d as unknown as Record<string, unknown>
+    }
+
+    const dedupe: DedupeInfo = { hits: (similar ?? []).slice(0, 6).map((h) => ({ path: h.path, ...(h.section !== undefined ? { section: h.section } : {}), score: h.score, ...(h.excerpt !== undefined ? { excerpt: h.excerpt } : {}) })), action }
+    const idem = createHash('sha256').update([ctx.sourceId, ctx.windowId, d.kind, normWs(draftText(d))].join('\u0000')).digest('hex')
+    const status = action === 'suppress' ? 'superseded' : 'pending'
+    if (action === 'suppress') suppressed++
+    const r = await ctx.db.query<CandidateRow>(
+      `INSERT INTO candidates(id, source_id, window_id, kind, title, payload, confidence, evidence, dedupe, status, idempotency_key, created_at, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13)
+       ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
+      [newId('cand'), ctx.sourceId, ctx.windowId, d.kind, d.title, JSON.stringify(payload), d.confidence, JSON.stringify(evidence), JSON.stringify(dedupe), status, idem, now(), now() + 30 * 86_400_000])
+    const row = r.rows[0]
+    if (row === undefined) { skipped++; continue }
+    if (status === 'pending') inserted.push(viewOf(row))
+  }
+  return { inserted, skipped, suppressed, needsReview }
+}
+
+// ── reading ────────────────────────────────────────────────────────────────────────────────────────────────
+export interface ListFilter { status?: string | undefined; kind?: CandidateKind | undefined; sourceId?: string | undefined; limit: number; before?: number | undefined }
+export async function listCandidates(db: Db, f: ListFilter): Promise<Candidate[]> {
+  const where: string[] = []
+  const args: unknown[] = []
+  if (f.status !== undefined) { args.push(f.status); where.push(`status = $${String(args.length)}`) }
+  if (f.kind !== undefined) { args.push(f.kind); where.push(`kind = $${String(args.length)}`) }
+  if (f.sourceId !== undefined) { args.push(f.sourceId); where.push(`source_id = $${String(args.length)}`) }
+  if (f.before !== undefined) { args.push(f.before); where.push(`created_at < $${String(args.length)}`) }
+  args.push(Math.min(Math.max(f.limit, 1), 200))
+  const rows = (await db.query<CandidateRow>(`SELECT * FROM candidates ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC, id DESC LIMIT $${String(args.length)}`, args)).rows
+  return rows.map(viewOf)
+}
+
+export async function getCandidate(db: Db, id: string): Promise<CandidateRow | undefined> {
+  return (await db.query<CandidateRow>(`SELECT * FROM candidates WHERE id=$1`, [id])).rows[0]
+}
+
+// ── applying ──────────────────────────────────────────────────────────────────────────────────────────────
+export interface ApplyDeps { db: Db; tokenize?: ((t: string) => string) | undefined; log?: Log | undefined; emit?: DocEventSink | undefined; now?: (() => number) | undefined }
+export type ApplyOutcome = { ok: true; changesetId: string; body: string; diff: { added: string[]; removed: string[] } } | { ok: false; code: string; message: string; hint: string }
+
+/** Apply an approved doc_patch / todo candidate through the single commit pipeline. */
+export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promise<ApplyOutcome> {
+  const payload = row.payload
+  const now = deps.now ?? Date.now
+  const docDeps = { db: deps.db, ...(deps.log ? { log: deps.log } : {}), ...(deps.tokenize ? { tokenize: deps.tokenize } : {}), ...(deps.emit ? { emit: deps.emit } : {}), now }
+  let path: string, body: string, before: string
+  if (row.kind === 'doc_patch') {
+    const d = DocPatchDraft.safeParse(payload)
+    if (!d.success) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '候选内容不完整', hint: '重新生成候选' }
+    const t = d.data.target
+    const forbidden = forbiddenTarget(t.path)
+    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由监控员写' }
+    const current = await getDoc(deps.db, t.path)
+    if (current === null) {
+      if (!t.create) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标文档不存在', hint: '重新分析这一窗，或批准时改目标' }
+      if (t.template === undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '新建文档必须带模板', hint: '批准前补一个模板（note/project/person/paper/tasks/daily）' }
+      const created = newDocumentOf(t.path, t.template, d.data.title, now())
+      path = t.path; before = ''; body = created
+    } else {
+      path = t.path; before = current.body
+      const res = applyPatch(current.body, t, d.data.patch)
+      if (!res.ok) return { ok: false, code: res.issue.code, message: res.issue.message, hint: res.issue.hint }
+      body = res.body
+    }
+  } else if (row.kind === 'todo') {
+    const d = TodoDraft.safeParse(payload)
+    if (!d.success) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '候选内容不完整', hint: '重新生成候选' }
+    path = d.data.target.path
+    const forbidden = forbiddenTarget(path)
+    if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由监控员写' }
+    const current = await getDoc(deps.db, path)
+    if (current === null) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标待办文档不存在', hint: '重新分析这一窗' }
+    before = current.body
+    const res = appendTodoLine(current.body, d.data.target.section, d.data.line, path)
+    if (!res.ok) return { ok: false, code: res.issue.code, message: res.issue.message, hint: res.issue.hint }
+    body = res.body
+  } else {
+    return { ok: false, code: 'E_CANDIDATE_TARGET', message: 'task 候选不走文档写入', hint: 'task 候选应当生成提案' }
+  }
+  const base = (payload.target as { base_revision?: number } | undefined)?.base_revision ?? 0
+  const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [{ path, body, base_revision: base }], description: `监控员：${row.title.slice(0, 300)}` }, docDeps)
+  if (!committed.ok) {
+    const first = committed.issues[0]?.issues[0]
+    return { ok: false, code: committed.code, message: first?.expected ?? '文档写入被拒绝', hint: first?.fix ?? '重新读取文档后再试' }
+  }
+  if (committed.changeset_id === undefined) return { ok: false, code: 'E_CONFLICT', message: '内容与现有文档相同，未产生修改', hint: '忽略即可' }
+  return { ok: true, changesetId: committed.changeset_id, body, diff: renderDiff(before, body) }
+}
+
+/** Minimal new-document body for a template (validated again by commit). */
+function newDocumentOf(path: string, template: string, title: string, now: number): string {
+  const day = new Date(now).toISOString().slice(0, 10)
+  const type = template === 'project' ? 'project' : template === 'person' ? 'person' : template === 'paper' ? 'note' : template === 'tasks' ? 'tasks' : 'note'
+  const sections = type === 'project' ? ['目标', '进展', '决策'] : type === 'tasks' ? ['待办'] : type === 'person' ? ['背景', '互动'] : ['正文']
+  const name = title.replace(/\s+/g, ' ').slice(0, 80) || path.split('/').pop() || '未命名'
+  return ['---', `type: ${type}`, `created: ${day}`, '---', `# ${name}`, '', ...sections.flatMap((s) => [`## ${s}`, ''])].join('\n')
+}
+
+/** Mark a candidate decided (rejected / applied / superseded). */
+export async function markCandidate(db: Db, id: string, o: { status: string; by: 'user' | 'system'; reason?: string | undefined; changesetId?: string | undefined; proposalId?: string | undefined }, now = Date.now()): Promise<void> {
+  await db.query(
+    `UPDATE candidates SET status=$2, decided_by=$3, decided_at=$4, decision_reason=$5, applied_changeset_id=COALESCE($6, applied_changeset_id), proposal_id=COALESCE($7, proposal_id) WHERE id=$1`,
+    [id, o.status, o.by, now, o.reason === undefined ? null : o.reason.slice(0, 2000), o.changesetId ?? null, o.proposalId ?? null])
+}
+
+/** Dedupe decision for one payload (used by the API when the user edits a card before approving). */
+export function similarityOf(a: string, b: string): number { return similarity(a, b) }

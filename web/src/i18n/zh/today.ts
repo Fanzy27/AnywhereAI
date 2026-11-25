@@ -79,5 +79,9 @@ export default {
   "home.embed.noDoc": "找不到嵌入的文档「{target}」",
   "home.embed.noSection": "文档里没有这一节：「{target}」",
   "home.embed.open": "打开原文",
-  "home.embed.more": "内容较长，打开原文看全部"
+  "home.embed.more": "内容较长，打开原文看全部",
+  "today.tl.due": "截止 {date}",
+  "today.tl.dueToday": "今天截止",
+  "today.tl.dueOverdue": "{date} 截止 · 已逾期 {n} 天",
+  "today.tl.noDue": "无截止日期",
 } as Record<string, string>

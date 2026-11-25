@@ -1,0 +1,210 @@
+// Multi-Bot host logic shared by the DSH host process and the device node.
+// Kept out of host.mjs/device.mjs (both boot-level scripts) so the DS-Bot wiring is unit-testable:
+// create-bot parameters, Bot binding for open/models/configure, the per-Bot Anywhere MCP mount and
+// the runtime-state -> server-bot agent synchronisation.
+export const DEFAULT_BOT_ROLE = 'AnywhereAI Bot'
+export const CHIEF_BOT_NAME = 'Chief'
+/** The platform tools every Bot must see once its Anywhere MCP server is mounted. */
+export const ANYWHERE_MCP_TOOL = 'mcp__anywhere__agent_list'
+
+/** A model is stored provider-qualified; a ref that already carries the provider is left alone. */
+export function modelRef(provider, model) {
+  if (typeof model !== 'string' || model === '') return undefined
+  return model.startsWith(provider + '/') ? model : `${provider}/${model}`
+}
+
+/** The UI speaks in bare model ids; DS-Bot stores provider-qualified refs. */
+export function bareModel(provider, ref) {
+  if (typeof ref !== 'string' || ref === '') return undefined
+  return ref.startsWith(provider + '/') ? ref.slice(provider.length + 1) : ref
+}
+
+/** Both DS-Bot state shapes are valid here: the view's array and the stored id -> Bot map. */
+export function botList(bots) {
+  if (Array.isArray(bots)) return bots.filter(bot => bot !== null && typeof bot === 'object')
+  if (bots !== null && typeof bots === 'object') return Object.values(bots).filter(bot => bot !== null && typeof bot === 'object')
+  return []
+}
+
+/** The platform's common instructions first, the caller's own words after them. */
+export function joinInstructions(...parts) {
+  return parts.filter(part => typeof part === 'string' && part.trim() !== '').map(part => part.trim()).join('\n\n')
+}
+
+/**
+ * The `/api/bot` `create-bot` payload. The model is always provider-qualified (falling back to the
+ * host's default model), and `workDir` pins the Bot to the runtime's workspace just like the Chief's.
+ * `role` is the platform marker that separates platform Bots from other DS-Bot bots (device-agent
+ * helpers, bots made in DS-Bot's own UI); the caller's human role line travels as `brief` + instructions.
+ */
+export function buildCreateBotPayload({ name, role, color, instructions, model, effort, provider, defaultModel, platformInstructions, workDir }) {
+  const ref = modelRef(provider, model ?? defaultModel)
+  return {
+    name,
+    role: DEFAULT_BOT_ROLE,
+    ...(typeof role === 'string' && role.trim() !== '' ? { brief: role.trim() } : {}),
+    ...(typeof color === 'string' && color !== '' ? { color } : {}),
+    instructions: joinInstructions(platformInstructions, typeof role === 'string' && role.trim() !== '' ? `职责：${role.trim()}` : undefined, instructions),
+    ...(ref !== undefined ? { model: ref } : {}),
+    ...(typeof effort === 'string' && effort !== '' ? { effort } : {}),
+    ...(typeof workDir === 'string' && workDir !== '' ? { workDir } : {}),
+  }
+}
+
+/** A Bot is addressable by its id, its live chat session id or one of its earlier parts. */
+export function botByRef(bots, ref) {
+  if (typeof ref !== 'string' || ref === '') return undefined
+  return botList(bots).find(bot => bot.id === ref || bot.sessionId === ref || (Array.isArray(bot.parts) && bot.parts.includes(ref)))
+}
+
+/**
+ * The Bot a `models` / `configure` command targets: an explicit botId, else an explicit engineRef,
+ * else the session's current binding, else the Chief — the previous behaviour when nothing is named.
+ */
+export function selectBot({ bots, chief, binding, botId, engineRef } = {}) {
+  const list = botList(bots)
+  const named = (botId !== undefined ? botByRef(list, botId) : undefined) ?? (engineRef !== undefined ? botByRef(list, engineRef) : undefined)
+  if (named !== undefined) return named
+  if (typeof binding?.botId === 'string') {
+    const held = list.find(bot => bot.id === binding.botId)
+    if (held !== undefined) return held
+  }
+  return chief
+}
+
+/**
+ * Bind an `open` / `bind` request. A Bot named by the caller (botId first, then an engineRef matching
+ * the Bot's id, sessionId or parts) wins over the Chief; without one the previous Chief semantics are
+ * kept, including the device-Agent path that creates its own Bot for a new native session. A model or
+ * effort carried by the request is applied to the bound Bot's settings, as before.
+ */
+export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needsState = false, provider = '', defaultModel, platformInstructions = '' }) {
+  let bot = chief
+  if (!needsState) return bot
+  const state = await api('state', { locale: 'zh' })
+  const bots = botList(state?.bots)
+  const explicit = p.botId !== undefined || p.engineRef !== undefined
+  const named = (p.botId !== undefined ? botByRef(bots, p.botId) : undefined) ?? (p.engineRef !== undefined ? botByRef(bots, p.engineRef) : undefined)
+  let hasSettings = false
+  if (named !== undefined) { bot = named; hasSettings = true }
+  // An explicit ref that names no live Bot keeps the Chief: creating a Bot for a stale ref would
+  // silently spawn a bot nobody asked for.
+  else if (!explicit || role !== 'chief') {
+    bot = await api('create-bot', {
+      name: p.title || 'AnywhereAI DSH',
+      role: 'Device Agent',
+      model: modelRef(provider, p.model ?? defaultModel),
+      ...(p.effort ? { effort: p.effort } : {}),
+      instructions: platformInstructions,
+      workDir: p.cwd,
+    })
+    hasSettings = true
+  }
+  // A model/effort change is a Bot-setting change: DS-Bot resolves the level against that model's own catalogue.
+  if (hasSettings && bot !== undefined) {
+    const wantModel = p.model ? modelRef(provider, p.model) : undefined
+    const modelDiff = wantModel !== undefined && String(bot.model ?? '') !== wantModel
+    const effortDiff = p.effort !== undefined && String(bot.effort ?? '') !== p.effort
+    if (modelDiff || effortDiff) {
+      await api('update-bot', { id: bot.id, ...(modelDiff ? { model: wantModel } : {}), ...(effortDiff ? { effort: p.effort } : {}) })
+      if (modelDiff) bot.model = wantModel
+      if (effortDiff) bot.effort = p.effort
+    }
+  }
+  return bot
+}
+
+/**
+ * Mount the platform MCP server on one Bot's agent scope (idempotent: an agent that already publishes
+ * `mcp__anywhere__*` is left alone). The Chief and every Bot share this mount path, so a Bot created at
+ * runtime has the same tools as the built-in one.
+ */
+export async function ensureBotTools({ sessionController, mcpClient, bot, config, requiredTool = ANYWHERE_MCP_TOOL }) {
+  const sessionId = typeof bot?.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : bot?.id
+  if (typeof sessionId !== 'string' || sessionId === '') throw new Error('E_BOT_NO_SESSION')
+  const resolved = await sessionController.resolveAgent(sessionId)
+  const agent = resolved?.agent
+  if (agent === undefined || agent === null) throw new Error('E_BOT_AGENT_UNAVAILABLE')
+  const toolNames = () => agent.ctx.get('tools').definitions(agent).map(tool => tool.name)
+  if (!toolNames().includes(requiredTool)) await agent.ctx.plugin(mcpClient, config).await()
+  const names = toolNames()
+  if (!names.includes(requiredTool)) throw new Error('E_BOT_TOOLS_UNAVAILABLE')
+  return { agent, toolNames: names }
+}
+
+/**
+ * The `bot.create` command: DS-Bot creates (and persists) the Bot, the platform tools are mounted on
+ * its agent scope, then the host state is refreshed so every device sees the new Bot. Returns the
+ * identity the device node needs to declare its `server-bot` agent.
+ */
+export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, workDir }) {
+  return async function createBot(input = {}) {
+    let bot
+    try {
+      bot = await api('create-bot', buildCreateBotPayload({
+        name: input.name, role: input.role, color: input.color, instructions: input.instructions,
+        model: input.model, effort: input.effort, provider, defaultModel, platformInstructions, workDir,
+      }))
+    } catch (error) {
+      // DS-Bot refuses duplicate Bot names; surface that as a conflict instead of a generic runtime failure.
+      const reason = error instanceof Error ? error.message : String(error)
+      if (/already exists|bot\/refused/i.test(reason)) throw Object.assign(new Error('E_BOT_NAME_TAKEN'), { code: 'E_CONFLICT' })
+      throw error
+    }
+    await mountTools(bot)
+    void refresh()
+    return { botId: bot.id, agentId: bot.id, name: bot.name, model: bareModel(provider, bot.model), effort: bot.effort, sessionId: bot.sessionId ?? bot.id }
+  }
+}
+
+/**
+ * Which `server-bot` agents the DS-Bot Bot list is missing, and which known ones were renamed.
+ * The Chief is already declared by the host, so it is never duplicated here.
+ */
+export function planBotAgentSync({ agents, bots, chiefName = CHIEF_BOT_NAME }) {
+  const known = new Map((agents ?? []).map(agent => [agent.id, agent]))
+  const seen = new Set()
+  const add = [], rename = []
+  for (const bot of botList(bots)) {
+    const id = typeof bot.id === 'string' ? bot.id : ''
+    // Only platform Bots are advertised as agents. DS-Bot also holds other bots (device-agent helpers created by the
+    // old per-session path, bots made in DS-Bot's own UI); they are not part of this platform's Bot list.
+    if (id === '' || bot.name === chiefName || bot.role !== DEFAULT_BOT_ROLE || seen.has(id)) continue
+    seen.add(id)
+    const name = typeof bot.name === 'string' && bot.name !== '' ? bot.name : id
+    const model = typeof bot.model === 'string' && bot.model !== '' ? bot.model : undefined
+    const agent = known.get(id)
+    if (agent === undefined) add.push({ id, name, ...(model !== undefined ? { model } : {}) })
+    else if (agent.name !== name) rename.push({ agent, name })
+  }
+  return { add, rename }
+}
+
+/**
+ * Drop `server-bot` agents whose Bot no longer exists in the runtime snapshot (a Bot deleted through DS-Bot).
+ * Without this, a deletion would leave a ghost declaration until the host restarts. Returns whether anything changed.
+ */
+export function removeMissingBotAgents({ agents, bots, chiefName = CHIEF_BOT_NAME }) {
+  const live = new Set(botList(bots).filter(bot => typeof bot.id === 'string' && bot.id !== '' && bot.name !== chiefName).map(bot => bot.id))
+  let changed = false
+  for (const agent of [...agents]) {
+    if (agent.kind === 'server-bot' && !live.has(agent.id)) {
+      agents.splice(agents.indexOf(agent), 1)
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Apply one `runtime-state` Bot snapshot to the device's agent list. Returns whether anything changed,
+ * so the caller only refreshes node.hello when a Bot was added or renamed (a repeated snapshot is a
+ * no-op: no duplicate agents, no refresh storm).
+ */
+export function runBotAgentSync({ agents, bots, addAgent, renameAgent, chiefName = CHIEF_BOT_NAME }) {
+  const { add, rename } = planBotAgentSync({ agents, bots, chiefName })
+  if (add.length === 0 && rename.length === 0) return false
+  for (const spec of add) agents.push(addAgent(spec))
+  for (const change of rename) renameAgent(change.agent, change.name)
+  return true
+}

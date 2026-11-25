@@ -44,15 +44,15 @@ test('device refuses without holder details: still E_WRITE_LEASE_TAKEN', async (
   assert.equal(r.status, 409); assert.equal(r.body.error.code, 'E_WRITE_LEASE_TAKEN'); assert.equal(r.body.error.details, undefined)
 })
 
-test('device is the final arbiter: a stale hub mirror row does not block a lease the device granted', async () => {
+test('device grants: concurrent writers keep independent hub rows', async () => {
   dev.handlers.set('node.lease.acquire', (p) => ({ lease: { leaseId: 'l2', deviceId: devId, cwd: p.cwd, sessionId: p.sessionId, acquiredAt: 1 } }))
   const first = await open({ cwd: '/w/c', writes: true }); assert.equal(first.status, 201)
   const second = await open({ cwd: '/w/c', writes: true })
   assert.equal(second.status, 201, 'device granted it, so the stale mirror is reconciled')
   const rows = await leaseRows('/w/c')
-  assert.equal(rows.length, 1); assert.equal(rows[0]!.session_id, second.body.session.id)
+  assert.equal(rows.length, 2); assert.deepEqual(new Set(rows.map(r=>r.session_id)),new Set([first.body.session.id,second.body.session.id]))
   const old = (await env.db.query(`SELECT release_reason FROM leases WHERE session_id=$1`, [first.body.session.id])).rows[0]
-  assert.equal(old!.release_reason, 'reconciled')
+  assert.equal(old!.release_reason, null)
 })
 
 test('device offline: E_DEVICE_OFFLINE, nothing created', async () => {
@@ -83,12 +83,18 @@ test('session.open fails after the lease was granted: lease is released on the d
   dev.handlers.set('node.session.open', orig)
 })
 
-test('read-only sessions do not touch the lease protocol; writes without cwd is a validation error', async () => {
+test('read-only sessions do not touch leases; omitted cwd uses advertised workspace and permission', async () => {
   calls.length = 0
-  dev.handlers.set('node.lease.acquire', () => { calls.push('acquire'); return { lease: {} } })
+  dev.handlers.set('node.lease.acquire', p => { calls.push('acquire'); return { lease: { leaseId:'default-l',deviceId:devId,cwd:p.cwd,sessionId:p.sessionId,acquiredAt:1 } } })
   const r = await open({ cwd: '/w/g', writes: false })
   assert.equal(r.status, 201); assert.deepEqual(calls, ['open'])
-  assert.equal((await open({ writes: true })).status, 400)
+  calls.length = 0
+  const defaults = await open({})
+  assert.equal(defaults.status, 201, JSON.stringify(defaults.body))
+  assert.equal(defaults.body.session.cwd, '/tmp/w')
+  assert.equal(defaults.body.session.permissionMode, 'write')
+  assert.equal(defaults.body.session.writes, true)
+  assert.deepEqual(calls,['acquire','open'])
 })
 
 test('stop and archive release the device lease, then the hub mirror', async () => {

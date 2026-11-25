@@ -8,7 +8,7 @@
  *  read    : head + entries with filters, FTS over query/reply text (application-layer tokenizer hook, substring fallback), freshness (fresh/stale/degraded).
  * No network calls: summarisation is a pluggable `Summarizer` (default truncation).
  */
-import { ProtocolError, LIMITS, type ParamsOf, type ResultOf, type DigestEntry } from '@anywhereai/protocol'
+import { ProtocolError, LIMITS, nativeQuestionReply, type ParamsOf, type ResultOf, type DigestEntry } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore, CommitInfo } from '../store/sessions.ts'
@@ -66,7 +66,7 @@ export interface DigestResult { items: DigestItem[]; asOf: number; stale: string
 /** Emitted after a NEW live entry was committed (not for pushed/backfilled ones). Drives the Chief wake-up events. */
 export interface EntryEvent {
   sessionId: string; turn: number; outcome: string; querySummary: string | null; replySummary: string | null; endedAt: number
-  agentId: string; deviceId: string | null; startedBy: string; taskId: string | null; privacy: string
+  agentId: string; deviceId: string | null; startedBy: string; taskId: string | null; privacy: string; fromSeq?: number; toSeq?: number
 }
 
 export interface DigestDeps {
@@ -107,6 +107,7 @@ interface RawEntry {
 
 export class DigestService {
   private readonly lane = new KeyedQueue()
+  private readonly pulls = new KeyedQueue()
   private readonly worker: SummaryWorker
   private readonly d: DigestDeps
   private readonly now: () => number
@@ -142,7 +143,7 @@ export class DigestService {
       const e = ev as unknown as { seq: number; kind: string; input?: unknown; receivedAt: number }
       if (e.kind === 'turn_ended') this.enqueue(c.sessionId, () => this.capture(c.sessionId, e.seq))
       else if (e.kind === 'turn_started') this.enqueue(c.sessionId, () => this.setLive(c.sessionId, e.receivedAt, typeof e.input === 'string' ? e.input : undefined, true))
-      else if (e.kind === 'user_message' && typeof e.input === 'string') this.enqueue(c.sessionId, () => this.setLive(c.sessionId, e.receivedAt, e.input as string, false))
+      else if (e.kind === 'user_message' && typeof e.input === 'string' && !nativeQuestionReply(e.input)) this.enqueue(c.sessionId, () => this.setLive(c.sessionId, e.receivedAt, e.input as string, false))
     }
   }
 
@@ -266,7 +267,7 @@ export class DigestService {
 
   private emitEntry(s: SessionRow, e: BuiltEntry): void {
     try {
-      this.d.onEntry?.({ sessionId: s.id, turn: e.turn, outcome: e.outcome, querySummary: e.querySummary, replySummary: e.replySummary, endedAt: e.endedAt ?? this.now(), agentId: s.agent_id, deviceId: s.device_id, startedBy: s.started_by, taskId: s.task_id, privacy: s.privacy })
+      this.d.onEntry?.({ sessionId: s.id, turn: e.turn, outcome: e.outcome, querySummary: e.querySummary, replySummary: e.replySummary, endedAt: e.endedAt ?? this.now(), agentId: s.agent_id, deviceId: s.device_id, startedBy: s.started_by, taskId: s.task_id, privacy: s.privacy, ...(e.turnRef && typeof e.turnRef === 'object' ? { fromSeq: (e.turnRef as {fromSeq?:number}).fromSeq, toSeq: (e.turnRef as {toSeq?:number}).toSeq } : {}) })
     } catch (err) { this.d.log.error({ err: (err as Error).message }, 'digest onEntry listener failed') }
   }
 
@@ -312,6 +313,10 @@ export class DigestService {
 
   /** Hub-initiated back-fill (`node.session.digest_pull`): degraded while pulling, fresh once the device reports `hasMore:false`. Returns the number of new entries. */
   async pullFromDevice(sessionId: string): Promise<number> {
+    return this.pulls.run(sessionId, () => this.pullPages(sessionId))
+  }
+
+  private async pullPages(sessionId: string): Promise<number> {
     const call = this.d.callDevice
     if (!call) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'digest pull is not wired')
     const s = await this.d.store.require(sessionId)
@@ -319,14 +324,17 @@ export class DigestService {
     await this.lane.run(sessionId, () => this.upsertHead(sessionId, { digestState: 'degraded' }))
     let total = 0
     for (let guard = 0; guard < 100; guard++) {
-      const since = (await this.d.db.query<{ last_event_seq: number }>(`SELECT last_event_seq FROM session_digest_head WHERE session_id=$1`, [sessionId])).rows[0]?.last_event_seq ?? 0
+      const since = (await this.d.db.query<{ device_digest_seq: number }>('SELECT device_digest_seq FROM session_digest_head WHERE session_id=$1', [sessionId])).rows[0]?.device_digest_seq ?? 0
       const r = await call(s.device_id, { sessionId, sinceSeq: since, limit: 200 })
       const wrong = r.entries.find((e) => e.sessionId !== sessionId)
       if (wrong) throw new ProtocolError('E_VALIDATION', 'digest_pull returned an entry for another session')
       total += await this.lane.run(sessionId, async () => {
         const n = await this.ingest(await this.d.store.require(sessionId), r.entries, 'pull')
         const maxEnd = Math.max(0, ...r.entries.map((e) => e.endedAt ?? 0))
-        await this.upsertHead(sessionId, { lastEventSeq: r.throughSeq, ...(maxEnd > 0 ? { lastTurnAt: maxEnd } : {}), ...(r.hasMore ? {} : { digestState: 'fresh' as const }) })
+        if (r.throughSeq < since || (r.hasMore && r.throughSeq <= since)) throw new ProtocolError('E_VALIDATION', 'digest_pull cursor did not advance')
+        // Advance only after ingest; a crash before this write safely repeats the page.
+        await this.d.db.query('UPDATE session_digest_head SET device_digest_seq=$2 WHERE session_id=$1', [sessionId, r.throughSeq])
+        await this.upsertHead(sessionId, { ...(maxEnd > 0 ? { lastTurnAt: maxEnd } : {}), ...(r.hasMore ? {} : { digestState: 'fresh' as const }) })
         return n.inserted
       })
       if (!r.hasMore || r.throughSeq <= since) break

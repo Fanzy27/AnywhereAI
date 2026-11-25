@@ -10,6 +10,12 @@ export type BoardResult =
 
 export interface HubClient {
   fetchBoard(signal?: AbortSignal, etag?: string): Promise<BoardResult>
+  /** Claim the next durable Chief wake; `wake` is null when none is due. */
+  nextWake(signal?: AbortSignal): Promise<{ wake?: { id: number; kind: string; text: string; hidden?: boolean; payload?: Record<string, unknown> } }>
+  /** Acknowledge a delivered wake (retry on failure, ack on success). */
+  ackWake(id: number, ok: boolean, error?: string, signal?: AbortSignal): Promise<void>
+  /** Poll the Core-owned daily journal schedule; returns a hidden prompt only for the run that is due. */
+  dailyRun(signal?: AbortSignal): Promise<{ prompt?: string; date?: string }>
   /** Open the events stream (caller owns the response body). */
   openEvents(signal: AbortSignal, lastEventId?: string): Promise<Response>
 }
@@ -34,6 +40,35 @@ export function mcpServerConfig(config: BridgeConfig): { transport: 'streamable-
 export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (input, init) => fetch(input, init)): HubClient {
   const base = config.hubUrl
   return {
+    async nextWake(signal) {
+      try {
+        const response = await fetchImpl(base + '/api/v1/chief/wakes/next', { headers: authHeaders(config.token), signal: signal === undefined ? AbortSignal.timeout(15_000) : AbortSignal.any([signal, AbortSignal.timeout(15_000)]) })
+        if (!response.ok) return {}
+        const out = await response.json() as { wake?: { id?: unknown; kind?: unknown; text?: unknown; hidden?: unknown; payload?: unknown } | null }
+        const w = out.wake
+        if (!w || typeof w.id !== 'number' || typeof w.kind !== 'string' || typeof w.text !== 'string') return {}
+        return { wake: { id: w.id, kind: w.kind, text: w.text, hidden: w.hidden === true, payload: w.payload !== null && typeof w.payload === 'object' ? w.payload as Record<string, unknown> : {} } }
+      } catch { return {} }
+    },
+    async ackWake(id, ok, error, signal) {
+      try {
+        await fetchImpl(base + '/api/v1/chief/wakes/' + encodeURIComponent(String(id)) + '/ack', {
+          method: 'POST', headers: { ...authHeaders(config.token), 'content-type': 'application/json' },
+          body: JSON.stringify({ ok, ...(error === undefined ? {} : { error }) }),
+          signal: signal === undefined ? AbortSignal.timeout(15_000) : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        })
+      } catch { /* Core will redeliver after lease/attempts */ }
+    },
+    async dailyRun(signal) {
+      const timeout = AbortSignal.timeout(15_000)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(base + '/api/v1/daily-digest/run', { method: 'POST', headers: { ...authHeaders(config.token), 'content-type': 'application/json' }, body: '{}', signal: merged })
+        if (!response.ok) return {}
+        const out = await response.json() as { ok?: boolean; prompt?: unknown; date?: unknown }
+        return out.ok === true && typeof out.prompt === 'string' ? { prompt: out.prompt, ...(typeof out.date === 'string' ? { date: out.date } : {}) } : {}
+      } catch { return {} }
+    },
     async fetchBoard(signal, etag) {
       const timeout = AbortSignal.timeout(config.boardTimeoutMs)
       const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])

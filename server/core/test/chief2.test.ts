@@ -4,7 +4,7 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
+import { makeEnv, TestDevice, ev, sleep, waitFor, type Env } from './helpers.ts'
 import { capResult } from '../src/chief/tools.ts'
 import { buildChiefBoard } from '../src/chief/board.ts'
 import { ChiefEvents } from '../src/chief/events.ts'
@@ -253,18 +253,24 @@ test('ChiefEvents ring: ids monotonic, resume after N, gap flag, slow consumer c
   for (let i = 0; i < 5; i++) ev1.emit({ kind: 'turn_done', summary: 's' + String(i) })
   const all = ev1.since(0); assert.deepEqual(all.events.map((x) => x.id), [3, 4, 5]); assert.equal(all.gap, true)
   assert.equal(ev1.since(2).gap, false); assert.deepEqual(ev1.since(4).events.map((x) => x.id), [5])
-  assert.deepEqual(ev1.since(0, new Set(['device_offline'])).events, [])
+  assert.deepEqual(ev1.since(0, new Set(['agent_stuck'])).events, [])
   const got: number[] = []; let closed = ''; let backlog = 0
   const sub = ev1.subscribe({ write: (e) => got.push(e.id), backlog: () => backlog, close: (r) => { closed = r } }, 3)
-  assert.deepEqual(got, [4, 5]); ev1.emit({ kind: 'device_offline', summary: 'd' }); assert.deepEqual(got, [4, 5, 6])
-  backlog = 1_000; ev1.emit({ kind: 'device_online', summary: 'd' }); assert.equal(closed, 'slow_consumer'); assert.equal(ev1.subscribers, 0); assert.equal(ev1.stats.slowConsumers, 1)
+  assert.deepEqual(got, [4, 5]); ev1.emit({ kind: 'turn_done', summary: 'd' }); assert.deepEqual(got, [4, 5, 6])
+  backlog = 1_000; ev1.emit({ kind: 'task_done', summary: 'd' }); assert.equal(closed, 'slow_consumer'); assert.equal(ev1.subscribers, 0); assert.equal(ev1.stats.slowConsumers, 1)
   sub.unsubscribe()
 })
 
-test('device_offline / device_online events when the link drops and returns', async () => {
+test('device presence is durable and never a Chief wake event (bugfix-contract §3.8)', async () => {
   const before = env.core.chief.events.lastId
-  dev.close(); await waitFor(() => env.core.chief.events.since(before).events.some((x) => x.kind === 'device_offline' && x.deviceId === devId))
-  await dev.connect(); await waitFor(() => env.core.chief.events.since(before).events.some((x) => x.kind === 'device_online' && x.deviceId === devId))
+  const seen = async () => (await env.db.query<{ state: string; offline_since: number | null; revision: number }>(`SELECT state, offline_since, revision FROM device_presence WHERE device_id=$1`, [devId])).rows[0]
+  assert.equal((await seen())?.state, 'online')
+  dev.close(); await waitFor(async () => (await seen())?.state === 'offline')
+  assert.ok(((await seen())?.offline_since ?? 0) > 0)
+  await dev.connect(); await waitFor(async () => (await seen())?.state === 'online')
+  await sleep(50)
+  const kinds = env.core.chief.events.since(before).events.map((x) => x.kind)
+  assert.ok(!kinds.some((k) => String(k).startsWith('device_')), kinds.join(','))
 })
 
 test('maintenance: finished ledgers older than the TTL are purged (answer_ledger unknown/acked, deliveries, tool_requests); fresh and in-flight rows stay', async () => {

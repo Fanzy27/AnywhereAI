@@ -1,0 +1,35 @@
+/**
+ * Bot rules shared by the chat page and scripts/live-api.mjs (pure: no React, no fetch).
+ *
+ * A Bot is the built-in super agent (`super`) or a user-created server Bot (`server-bot`). Both keep exactly ONE
+ * permanent conversation: the hub returns the same session for every open and refuses to archive it. CLI agents
+ * (`cli` / `device-bot` / `external`) keep the normal multi-session behaviour. Contract: bot-feature §2/§4/§6.
+ */
+import type { Agent, Session } from '../../data/types'
+
+const BOT_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
+
+/** `true` for the kinds that are Bots. `kind` is an open string in the protocol, so anything unknown is never a Bot. */
+export function isBotKind(kind: string | null | undefined): boolean {
+  return typeof kind === 'string' && BOT_KINDS.has(kind)
+}
+
+/** Bot check for a mapped UI agent; an absent agent (a session whose agent is gone) is not a Bot. */
+export const isBot = (agent: Pick<Agent, 'kind'> | null | undefined): boolean => isBotKind(agent?.kind)
+
+/** Ids of the Bot agents in a list, so a session list can drop their single conversations in one pass. */
+export function botAgentIds(agents: readonly Pick<Agent, 'id' | 'kind'>[]): Set<string> {
+  const ids = new Set<string>()
+  for (const agent of agents) if (isBotKind(agent.kind)) ids.add(agent.id)
+  return ids
+}
+
+/**
+ * Sessions shown under 「全部会话」: Bot conversations are excluded by design — they stay reachable only through the
+ * Bot's agent row (one Bot = one conversation). Sessions whose agent is unknown are kept: a missing agent row is no
+ * evidence of a Bot. Returns a shallow copy in every case, so callers may sort the result.
+ */
+export function chatListSessions<T extends Pick<Session, 'agentId'>>(sessions: readonly T[], agents: readonly Pick<Agent, 'id' | 'kind'>[]): T[] {
+  const bots = botAgentIds(agents)
+  return bots.size ? sessions.filter((session) => !bots.has(session.agentId)) : sessions.slice()
+}

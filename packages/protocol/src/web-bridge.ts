@@ -14,6 +14,7 @@
 import type { SessionEvent, SessionEventDraft, ApprovalOption } from './events.ts'
 import type { AgentEvent, ToolKind } from './agent-event.ts'
 import { failureInfoOf } from './failure.ts'
+import { nativeQuestionReply } from './native-question.ts'
 
 type Src = SessionEvent | SessionEventDraft
 
@@ -31,6 +32,39 @@ const laneKey = (path: readonly string[]): string => path.join('/')
 export const laneId = (path: readonly string[], id: string): string => (path.length ? `${laneKey(path)}#${id}` : id)
 const SYNTH_ALLOW_DENY: ApprovalOption[] = [{ id: 'allow_once', kind: 'allow_once', name: 'Allow once' }, { id: 'deny', kind: 'deny', name: 'Deny' }]
 
+/**
+ * Tool arguments reach the hub as a JSON string (every adapter stringifies) and the transcript renders them as objects.
+ * Parse once here so the UI never prints a raw JSON blob or an empty `{}` tree:
+ *  - `'{}'` / `''` / `null` → undefined (a call with no arguments shows no argument tree);
+ *  - valid JSON object/array → the parsed value;
+ *  - anything unparsable → the original string (streaming partial arguments stay readable).
+ */
+export function parseToolInput(input: unknown): unknown {
+  if (input === undefined || input === null) return undefined
+  if (typeof input === 'object') return Object.keys(input as object).length > 0 ? input : undefined
+  if (typeof input !== 'string') return input
+  const s = input.trim()
+  if (!s || s === '{}' || s === 'null') return undefined
+  try {
+    const v: unknown = JSON.parse(s)
+    if (Array.isArray(v)) return v.length > 0 ? v : undefined
+    if (v && typeof v === 'object') return Object.keys(v as object).length > 0 ? v : undefined
+    return input                     // a primitive is not an argument object: keep the raw text
+  } catch { return input }
+}
+
+/** One-line summary used when a runtime sends no `title`: prefer the argument field a human recognises. */
+export function toolTitleOf(input: unknown, fallback?: string): string | undefined {
+  const args = parseToolInput(input)
+  if (!args || typeof args !== 'object') return typeof args === 'string' && args.trim() ? args.trim().slice(0, 120) : fallback
+  const o = args as Record<string, unknown>
+  for (const key of ['command', 'cmd', 'file_path', 'path', 'query', 'pattern', 'url', 'description', 'name']) {
+    const v = o[key]
+    if (typeof v === 'string' && v.trim()) return v.trim().slice(0, 120)
+  }
+  return fallback
+}
+
 interface Lane { text?: { id: string; native?: string }; thought?: { id: string; native?: string } }
 type Pending = 'approval' | 'question' | 'unknown'
 
@@ -46,6 +80,8 @@ export function createAgentEventProjector(): AgentEventProjector {
   const streamed = new Map<string, string>()      // tool input fragments (delta accumulation)
   const outputs = new Map<string, string>()       // tool output preview (outputDelta accumulation)
   const pending = new Map<string, Pending>()      // requestId → kind
+  const persistent = new Set<string>()
+  const questionCalls = new Map<string,string>()
 
   const lane = (path: readonly string[]): Lane => { const k = laneKey(path); let l = lanes.get(k); if (!l) { l = {}; lanes.set(k, l) } return l }
 
@@ -56,7 +92,7 @@ export function createAgentEventProjector(): AgentEventProjector {
     const out: AgentEvent[] = []
     const L = lane(path)
     const endText = (): void => { if (L.text) { out.push({ t: 'text.end', id: L.text.id, ...base }); L.text = undefined } }
-    const settle = (): void => { if (running && pending.size === 0) out.push({ t: 'state', state: 'running', ...base }) }
+    const settle = (): void => { out.push({ t: 'state', state: pending.size ? 'waiting_user' : running ? 'running' : 'idle', ...base }) }
     const startTurn = (n?: number): void => {
       if (running) return
       turn = n ?? turn + 1; running = true; lanes.clear()
@@ -65,8 +101,14 @@ export function createAgentEventProjector(): AgentEventProjector {
 
     switch (e.kind) {
       case 'user_message': {
+        const reply=nativeQuestionReply(e.input)
+        if(reply){
+          const requestId=questionCalls.get(reply.requestId)??reply.requestId
+          if(!questionCalls.has(reply.requestId)){out.push({t:'question.request',requestId,questions:reply.questions,...base});questionCalls.set(reply.requestId,requestId)}
+          out.push({t:'question.resolve',requestId,answers:reply.answers,by:'user',...base});pending.delete(requestId);persistent.delete(requestId);settle();break
+        }
         const from = e.origin?.source === 'chief' ? ('chief' as const) : ('you' as const)
-        out.push({ t: 'user', id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`, text: e.input, from, ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.size !== undefined ? { size: x.size } : {}) })) } : {}), ...base })
+        out.push({ t: 'user', id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`, text: e.input, from, ...(e.origin ? { origin: e.origin } : {}), ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.size !== undefined ? { size: x.size } : {}) })) } : {}), ...base })
         break
       }
       case 'turn_started': if (root) startTurn(e.turn); break
@@ -81,8 +123,9 @@ export function createAgentEventProjector(): AgentEventProjector {
           ...(o.kind === 'failed' ? { error: o.reason, failure: { class: o.failure, ...(o.status !== undefined ? { status: o.status } : {}), ...(o.resetsAt ? { resetsAt: o.resetsAt } : {}), ...(o.credential ? { credential: o.credential } : {}) } } : {}),
           ...base,
         })
-        out.push({ t: 'state', state: 'idle', ...base })
-        running = false; pending.clear(); lanes.clear()
+        for (const id of pending.keys()) if (!persistent.has(id)) pending.delete(id)
+        out.push({ t: 'state', state: pending.size ? 'waiting_user' : 'idle', ...base })
+        running = false; lanes.clear()
         break
       }
       case 'text_delta': {
@@ -101,10 +144,11 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'tool_call_started': {
         endText(); L.thought = undefined
         const id = laneId(path, e.callId)
+        const input = parseToolInput(e.input)
         out.push({
           t: 'tool.start', callId: id, name: e.toolName ?? e.tool, kind: e.toolKind ?? toolKindOf(e.tool),
-          ...(e.title !== undefined ? { title: e.title } : e.input !== undefined ? { title: e.input } : {}),
-          ...(e.input !== undefined ? { input: e.input } : {}), ...(e.locations ? { locations: e.locations } : {}), ...base,
+          ...(e.title !== undefined ? { title: e.title } : toolTitleOf(e.input) ? { title: toolTitleOf(e.input) } : {}),
+          ...(input !== undefined ? { input } : {}), ...(e.locations ? { locations: e.locations } : {}), ...base,
         })
         break
       }
@@ -114,7 +158,8 @@ export function createAgentEventProjector(): AgentEventProjector {
       }
       case 'tool_call_input': {
         const id = laneId(path, e.callId); streamed.delete(id)
-        out.push({ t: 'tool.update', callId: id, input: e.input, inputPartial: false, ...base }); break
+        const input = parseToolInput(e.input)
+        out.push({ t: 'tool.update', callId: id, ...(input !== undefined ? { input } : {}), inputPartial: false, ...base }); break
       }
       case 'tool_call_progress': {
         const id = laneId(path, e.callId)
@@ -153,8 +198,10 @@ export function createAgentEventProjector(): AgentEventProjector {
         if (e.requestKind === 'service') break
         endText(); L.thought = undefined
         if (e.requestKind === 'question') {
+          if(e.callId)questionCalls.set(e.callId,e.requestId)
+          if (e.persistent) persistent.add(e.requestId)
           pending.set(e.requestId, 'question')
-          out.push({ t: 'question.request', requestId: e.requestId, questions: e.questions ?? [{ id: 'q1', text: e.action ?? e.detail ?? e.type, options: [] }], ...base })
+          out.push({ t: 'question.request', requestId: e.requestId, questions: e.questions ?? [{ id: 'q1', text: e.action ?? e.detail ?? e.type, options: [] }], ...(e.persistent ? { persistent: true } : {}), ...base })
         } else {
           pending.set(e.requestId, e.requestKind === 'approval' ? 'approval' : 'unknown')
           const options = e.options ?? (e.requestKind === 'approval' ? SYNTH_ALLOW_DENY : [])
@@ -167,6 +214,7 @@ export function createAgentEventProjector(): AgentEventProjector {
         break
       }
       case 'app_answered': {
+        persistent.delete(e.requestId)
         const kind = pending.get(e.requestId); pending.delete(e.requestId)
         out.push(kind === 'question'
           ? { t: 'question.resolve', requestId: e.requestId, answers: {}, by: 'auto', ...base }
@@ -174,13 +222,14 @@ export function createAgentEventProjector(): AgentEventProjector {
         settle(); break
       }
       case 'app_resolved': {
+        persistent.delete(e.requestId)
         const kind = pending.get(e.requestId); pending.delete(e.requestId)
         out.push(e.answers !== undefined || kind === 'question'
           ? { t: 'question.resolve', requestId: e.requestId, answers: e.answers ?? {}, by: e.by, ...base }
           : { t: 'approval.resolve', requestId: e.requestId, decision: e.decision ?? 'unknown', by: e.by, ...(e.optionId ? { optionId: e.optionId } : {}), ...base })
         settle(); break
       }
-      case 'app_request_cancelled': pending.delete(e.requestId); out.push({ t: 'request.cancel', requestId: e.requestId, ...base }); settle(); break
+      case 'app_request_cancelled': pending.delete(e.requestId); persistent.delete(e.requestId); out.push({ t: 'request.cancel', requestId: e.requestId, ...base }); settle(); break
       case 'input_queued': out.push({ t: 'input.state', inputId: e.inputId, state: 'queued', ...base }); break
       case 'input_handled': out.push({ t: 'input.state', requestId: e.requestId, ...(e.inputId ? { inputId: e.inputId } : {}), state: 'handled', ...base }); break
       case 'input_dropped': out.push({ t: 'input.state', ...(e.inputId ? { inputId: e.inputId } : {}), ...(e.requestId ? { requestId: e.requestId } : {}), state: 'dropped', reason: e.reason, ...(e.failure ? { failure: e.failure } : {}), ...base }); break
@@ -220,7 +269,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
   const env = { sessionId: ctx.sessionId, agentPath: a.agentPath ? [...a.agentPath] : [], receivedAt: a.at }
   const one = (body: object): SessionEventDraft[] => [{ ...body, ...env } as SessionEventDraft]
   switch (a.t) {
-    case 'user': return one({ kind: 'user_message', input: a.text, inputId: a.id, evidence: 'conversation', ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}), ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.size !== undefined ? { size: x.size } : {}) })) } : {}) })
+    case 'user': return one({ kind: 'user_message', input: a.text, inputId: a.id, evidence: 'conversation', ...(a.origin ? { origin: a.origin } : {}), ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}), ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.size !== undefined ? { size: x.size } : {}) })) } : {}) })
     case 'message': return one({ kind: 'message', id: a.id, role: a.role, text: a.text, ...(a.agentId ? { agentId: a.agentId } : {}), ...(a.from ? { from: a.from } : {}), ...(a.result !== undefined ? { result: a.result } : {}), ...(a.card !== undefined ? { card: a.card } : {}), ...(a.executedOn !== undefined ? { executedOn: a.executedOn } : {}) })
     case 'turn.start': return one({ kind: 'turn_started', turn: a.turn })
     case 'turn.end': {
@@ -251,7 +300,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'approval.resolve': return a.by === 'auto' || a.decision === 'cancelled' || a.decision === 'unknown'
       ? one({ kind: 'app_answered', requestId: a.requestId, by: 'auto', decision: a.decision, ...(a.optionId ? { optionId: a.optionId } : {}) })
       : one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', decision: a.decision, ...(a.optionId ? { optionId: a.optionId } : {}) })
-    case 'question.request': return one({ kind: 'app_request', requestId: a.requestId, type: 'question', requestKind: 'question', questions: a.questions })
+    case 'question.request': return one({ kind: 'app_request', requestId: a.requestId, type: 'question', requestKind: 'question', questions: a.questions, ...(a.persistent ? { persistent: true } : {}) })
     case 'question.resolve': return one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', answers: a.answers })
     case 'request.cancel': return one({ kind: 'app_request_cancelled', requestId: a.requestId })
     case 'usage': return one({ kind: 'usage', usage: { context: { tokens: a.used ?? null, contextWindow: a.window ?? null, percent: null }, ...(a.tokens ? { tokens: a.tokens } : {}) } })

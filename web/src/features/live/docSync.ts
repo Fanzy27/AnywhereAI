@@ -9,10 +9,12 @@
  *   - local-edit conflicts on hydrate: show a dialog (task 1) letting the user choose per-document
  * Writes are serialised per path. In demo mode (`localBackend`) `push` does nothing, so default behaviour is unchanged.
  */
-import { docBackend } from '../../lib/api'
+import { docBackend, hubClient } from '../../lib/api'
+import { getHub } from '../../lib/api/hub'
+import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { isApiError } from '../../lib/api/client'
 import { errText } from './errors'
-import type { CommitOutcome, DocBackend, DocIssue } from '../../lib/api/docBackend'
+import type { CommitOutcome, DocBackend, DocIssue, RemoteDoc } from '../../lib/api/docBackend'
 
 type Lang = 'zh' | 'en'
 
@@ -54,13 +56,13 @@ export function safeCopyPath(path: string): string {
   return `${path.slice(0, slash)}/${path.slice(slash + 1)}-local-copy`
 }
 
-const UNSYNCED_PERSIST_KEY = 'aa.docSync.unsynced'
-
-function loadPersistedUnsynced(): string[] {
-  try { const v = localStorage.getItem(UNSYNCED_PERSIST_KEY); return v ? (JSON.parse(v) as string[]) : [] } catch { return [] }
-}
+// Persist actual unsent drafts, never accepted cache, by credential fingerprint.
+let draftKey: string | undefined
+let drafts: Record<string, string | null> = {}
 function persistUnsynced(list: string[]): void {
-  try { if (list.length) localStorage.setItem(UNSYNCED_PERSIST_KEY, JSON.stringify(list)); else localStorage.removeItem(UNSYNCED_PERSIST_KEY) } catch { /* ignore */ }
+  if (!draftKey) return
+  const keep = Object.fromEntries(list.filter(p => p in drafts).map(p => [p, drafts[p]]))
+  try { if (list.length) localStorage.setItem(draftKey, JSON.stringify(keep)); else localStorage.removeItem(draftKey) } catch { /* storage unavailable */ }
 }
 
 export interface DocSyncState {
@@ -79,11 +81,12 @@ export interface DocSyncHost {
   putLocal: (path: string, body: string | undefined) => void
   bodyOf: (path: string) => string | undefined
   lang: () => Lang
+  paths?: () => string[]
   toast: (text: string, o?: { undo?: () => void; tone?: 'default' | 'ok' | 'danger' }) => void
   t: (key: string, p?: Record<string, string | number>) => string
 }
 
-const empty = (): DocSyncState => ({ hydrated: false, unsynced: loadPersistedUnsynced(), stale: null, issues: null, approval: null, conflicts: null, unsyncedConflicts: loadPersistedUnsynced() })
+const empty = (): DocSyncState => ({ hydrated: false, unsynced: [], stale: null, issues: null, approval: null, conflicts: null, unsyncedConflicts: [] })
 let state = empty()
 const subs = new Set<() => void>()
 const set = (p: Partial<DocSyncState>): void => {
@@ -92,9 +95,13 @@ const set = (p: Partial<DocSyncState>): void => {
   for (const s of subs) s()
 }
 const revisions = new Map<string, number>()
+const latest = new Map<string, number>()
 const changesets = new Map<string, string>()
 const chains = new Map<string, Promise<void>>()
 let host: DocSyncHost | null = null
+let library: DocumentStream | undefined
+let libraryEpoch = 0
+let libraryCursor = 0
 let pendingApproval: { path: string; body: string | null; lang: Lang } | null = null
 
 export const docSync = {
@@ -102,48 +109,71 @@ export const docSync = {
   get state(): DocSyncState { return state },
   attach(h: DocSyncHost): void { host = h },
   /** Forget everything (hub disconnected / switched). */
-  reset(): void { revisions.clear(); changesets.clear(); chains.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
+  reset(): void { libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
   revisionOf: (path: string): number | undefined => revisions.get(path),
+  /** First-run writes have already passed commit/approval; mirror them without a second HTTP write or conflict. */
+  acceptCommitted(docs: RemoteDoc[]): void {
+    for (const d of docs) { latest.set(d.path, d.revision); revisions.set(d.path, d.revision); host?.putLocal(d.path, d.body) }
+    const accepted = new Set(docs.map(d => d.path))
+    set({ unsynced: state.unsynced.filter(p => !accepted.has(p)), unsyncedConflicts: state.unsyncedConflicts.filter(p => !accepted.has(p)),
+      conflicts: state.conflicts?.filter(d => !accepted.has(d.path)) ?? null })
+  },
   changesetOf: (path: string): string | undefined => changesets.get(path),
+  /** Session and library notifications deduplicate by accepted revision. */
+  async receiveWrite(path: string, revision: number, changesetId: string): Promise<void> {
+    const b = docBackend()
+    if (b.kind !== 'http' || revision <= (latest.get(path) ?? 0)) return
+    const d = await b.get(path)
+    applyAccepted(path, d?.body, d?.revision ?? revision, changesetId)
+  },
 
-  /** Pull every hub document into the local store.
-   *  For paths that have local edits (unsynced) or diverged content, collect conflicts and show the dialog instead of silently skipping.
-   *  Hub-only paths are pulled in directly. Local-only paths are left alone. */
+  /** Transaction-consistent library followed by its durable change log. */
   async hydrate(): Promise<number> {
-    const b = docBackend(); const h = host
-    if (b.kind !== 'http' || !h) return 0
-    const list = await b.list()
-    let n = 0
-    const conflicts: ConflictEntry[] = []
-    const queue = [...list]
-    const worker = async (): Promise<void> => {
-      for (let it = queue.shift(); it; it = queue.shift()) {
-        const localBody = h.bodyOf(it.path)
-        const isUnsynced = state.unsynced.includes(it.path)
-        const d = await b.get(it.path)
-        if (!d) continue
-        revisions.set(d.path, d.revision)
-        const kind = classify(localBody, d.body)
-        if (kind === 'identical') {
-          // already in sync
-        } else if (kind === 'hubOnly') {
-          h.putLocal(d.path, d.body); n++
-        } else if (kind === 'diverged' || (kind === 'localOnly' && isUnsynced)) {
-          // local edits exist — record conflict, do not overwrite
-          conflicts.push({ path: d.path, kind, hubBody: d.body, hubRevision: d.revision })
-        } else {
-          // localOnly and not unsynced: local content the hub doesn't know about yet, keep it
-          h.putLocal(d.path, d.body); n++
-        }
+    if (docBackend().kind !== 'http' || !host) return 0
+    const epoch = libraryEpoch
+    const snapshot = await hubClient.get<LibrarySnapshot>('/api/v1/docs/sync')
+    if (epoch !== libraryEpoch || !host) return 0
+    const present = new Set(snapshot.docs.map(d => d.path))
+    const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
+    for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision)
+    for (const path of previous) if (!present.has(path)) applyAccepted(path, undefined, revisions.get(path) ?? 0)
+    libraryCursor = snapshot.asOfSeq
+    set({ hydrated: true })
+    return snapshot.docs.length
+  },
+
+  startLibrary(): () => void {
+    const epoch = ++libraryEpoch
+    library?.stop()
+    let stopped = false
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const start = async (): Promise<void> => {
+      try {
+        const hub = getHub()
+        if (!hub) return
+        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(hub.url + '\0' + hub.token))
+        if (stopped || epoch !== libraryEpoch) return
+        draftKey = 'aa.docSync.drafts.' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+        try {
+          const value: unknown = JSON.parse(localStorage.getItem(draftKey) ?? '{}')
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            drafts = { ...Object.fromEntries(Object.entries(value).filter(([, b]) => typeof b === 'string' || b === null)), ...drafts } as Record<string, string | null>
+            for (const [p, body] of Object.entries(drafts)) host?.putLocal(p, body ?? undefined)
+            set({ unsynced: Object.keys(drafts) })
+          }
+        } catch { /* malformed or unavailable cache */ }
+        await docSync.hydrate()
+        if (stopped || epoch !== libraryEpoch) return
+        library = new DocumentStream({ client: hubClient, after: libraryCursor, onChange: (change: LibraryChange) => {
+          if (epoch === libraryEpoch) applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
+        } })
+        library.start()
+      } catch {
+        if (!stopped && epoch === libraryEpoch) retry = setTimeout(() => void start(), 1000)
       }
     }
-    await Promise.all([worker(), worker(), worker(), worker()])
-    if (conflicts.length > 0) {
-      set({ hydrated: true, conflicts, unsyncedConflicts: conflicts.map((c) => c.path) })
-    } else {
-      set({ hydrated: true })
-    }
-    return n
+    void start()
+    return () => { stopped = true; if (retry) clearTimeout(retry); if (epoch === libraryEpoch) { libraryEpoch++; library?.stop(); library = undefined } }
   },
 
   /** Apply conflict choices (from the dialog). */
@@ -157,7 +187,7 @@ export const docSync = {
       if (op.action === 'overwriteLocal') {
         // take hub version
         const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) }
+        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
         // remove from unsynced
         set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
       } else if (op.action === 'writeCopy') {
@@ -165,7 +195,7 @@ export const docSync = {
         const localBody = h.bodyOf(op.path)
         if (localBody !== undefined && op.copyPath) h.putLocal(op.copyPath, localBody)
         const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) }
+        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
         set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
       } else if (op.action === 'upload') {
         // upload local version; on E_STALE_BASE re-prompt with current hub revision
@@ -174,7 +204,7 @@ export const docSync = {
         try {
           const r = await b.commit({ path: op.path, body: localBody, baseRevision: conflict?.hubRevision, lang })
           if (r.ok) {
-            for (const x of r.revisions) revisions.set(x.path, x.revision)
+            for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
             set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
           } else if (r.code === 'E_CONFLICT' && r.issues.flatMap((i) => i.issues).some((i) => i.code === 'E_STALE_BASE')) {
             // hub advanced again: re-fetch and re-add to conflicts
@@ -208,10 +238,15 @@ export const docSync = {
   push(path: string, body: string | undefined): void {
     const b = docBackend()
     if (b.kind !== 'http' || !host) return
+    drafts[path] = body ?? null
+    markUnsynced(path)
+    persistUnsynced(state.unsynced)
     const lang = host.lang()
     const prev = chains.get(path) ?? Promise.resolve()
-    const next = prev.then(() => doCommit(b, path, body ?? null, lang)).catch(() => { /* handled inside */ })
+    const epoch = libraryEpoch
+    const next = prev.then(() => epoch === libraryEpoch ? doCommit(b, path, body ?? null, lang, epoch) : undefined).catch(() => { /* handled inside */ })
     chains.set(path, next)
+    void next.finally(() => { if (chains.get(path) === next) chains.delete(path) })
   },
 
   /** Approval dialog answers. */
@@ -253,20 +288,20 @@ export const docSync = {
   },
 }
 
-async function doCommit(b: DocBackend, path: string, body: string | null, lang: Lang): Promise<void> {
+async function doCommit(b: DocBackend, path: string, body: string | null, lang: Lang, epoch: number): Promise<void> {
   try {
     const r = await b.commit({ path, body, ...(revisions.has(path) ? { baseRevision: revisions.get(path)! } : {}), lang })
-    await settle(b, path, body, lang, r, false)
-  } catch (e) { fail(path, e) }
+    if (epoch === libraryEpoch) await settle(b, path, body, lang, r, false)
+  } catch (e) { if (epoch === libraryEpoch) fail(path, e) }
 }
 
 async function settle(b: DocBackend, path: string, body: string | null, lang: Lang, r: CommitOutcome, approved: boolean): Promise<void> {
   const h = host
   if (!h) return
   if (r.ok) {
-    for (const x of r.revisions) revisions.set(x.path, x.revision)
+    for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
     if (r.changesetId) changesets.set(path, r.changesetId)
-    set({ unsynced: state.unsynced.filter((x) => x !== path) })
+    if ((h.bodyOf(path) ?? null) === body) set({ unsynced: state.unsynced.filter((x) => x !== path), unsyncedConflicts: state.unsyncedConflicts.filter(x => x !== path), conflicts: state.conflicts?.filter(x => x.path !== path) ?? null })
     if (approved && r.changesetId) h.toast(h.t('live.doc.approved', { path }), { tone: 'ok', undo: () => { void docSync.revert(r.changesetId, path) } })
     return
   }
@@ -288,4 +323,20 @@ function fail(path: string, e: unknown): void {
   if (!h) return
   const code = isApiError(e) ? e.code : 'E_INTERNAL'
   h.toast(h.t('live.doc.syncFail', { path, error: errText(h.t, code) }), { tone: 'danger' })
+}
+
+function applyAccepted(path: string, body: string | undefined, revision: number, changesetId?: string): void {
+  const h = host
+  if (!h || revision < (latest.get(path) ?? 0)) return
+  const local = h.bodyOf(path)
+  if (local !== body && (state.unsynced.includes(path) || chains.has(path))) {
+    const conflict: ConflictEntry = { path, kind: classify(local, body), hubBody: body, hubRevision: body === undefined ? 0 : revision }
+    set({ conflicts: [...(state.conflicts ?? []).filter(c => c.path !== path), conflict], unsyncedConflicts: [...new Set([...state.unsyncedConflicts, path])] })
+    return
+  }
+  latest.set(path, revision)
+  if (body === undefined) revisions.delete(path); else revisions.set(path, revision)
+  if (changesetId) changesets.set(path, changesetId)
+  if (local !== body) h.putLocal(path, body)
+  if (state.unsynced.includes(path)) set({ unsynced: state.unsynced.filter(p => p !== path), unsyncedConflicts: state.unsyncedConflicts.filter(p => p !== path), conflicts: state.conflicts?.filter(c => c.path !== path) ?? null })
 }

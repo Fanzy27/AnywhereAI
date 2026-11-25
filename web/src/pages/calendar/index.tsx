@@ -6,13 +6,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CalendarPlus, CalendarX2, ChevronLeft, ChevronRight, X } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { NOW, localIso } from '../../data/mock'
+import { NOW } from '../../lib/clock'
+import { localIso } from '../../data/mock'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, dayLabel } from '../../lib/format'
-import { Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Segmented, Skeleton, cx } from '../../ui'
+import { Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Segmented, cx } from '../../ui'
 import { addDays, conflictMap, hm, mondayOf, onDay, parseStoreISO, sameDay, startOfDay, suggestSlot, toItem, type Item } from './cal-utils'
+import { openDailyDoc } from '../../lib/dailyDoc'
 import { DEFAULT_AGENT, PROVENANCE } from './data'
 import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
@@ -28,7 +30,7 @@ const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => add
 
 export default function Page({ param, go }: PageProps) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
-  const { events, inbox, agents, docs, toast, putEvent } = useStore()
+  const { events, inbox, agents, docs, toast, putEvent, putDocumentBody } = useStore()
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
   const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
@@ -38,11 +40,8 @@ export default function Page({ param, go }: PageProps) {
   const [anchor, setAnchor] = useState(() => startOfDay(NOW))
   const [side, setSide] = useState<Side>(null)
   const [onlyPending, setOnlyPending] = useState(false)
-  const [loading, setLoading] = useState(true)
   const [cancelId, setCancelId] = useState<string | null>(null)
   const view: DeskView | PhoneView = phone ? phoneView : deskView
-
-  useEffect(() => { const h = window.setTimeout(() => setLoading(false), 300); return () => window.clearTimeout(h) }, [])
 
   /* ---------- data: shared store events ---------- */
   const items = useMemo(() => events.map(toItem), [events])
@@ -76,6 +75,9 @@ export default function Page({ param, go }: PageProps) {
 
   const step = (dir: 1 | -1) => setAnchor((a) => (view === 'month' ? new Date(a.getFullYear(), a.getMonth() + dir, 1) : addDays(a, dir * ({ week: 7, day: 1, three: 3, agenda: 7 } as Record<string, number>)[view])))
   const goToday = () => setAnchor(startOfDay(NOW))
+
+  /** A calendar date opens its journal entry (`journal/YYYY/MM/YYYY-MM-DD`), creating the daily note on first visit. */
+  const openDaily = (d: Date) => openDailyDoc(d, { docs, putDocumentBody, go, lang })
 
   /* ---------- mutations: shared events + a Toast with undo ---------- */
   const saveItem = (item: Item) => putEvent({ ...item, start: localIso(item.start), end: localIso(item.end) })
@@ -167,18 +169,15 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- body ---------- */
   const gridProps = { days, items: live, conflicts, selectedId: side?.kind === 'event' ? side.id : null, onlyPending }
   let body: ReactNode
-  if (loading) {
-    body = <div className="calendar-skel" aria-busy="true" aria-label={t('common.loading')}>{Array.from({ length: 7 }, (_, i) => <Skeleton key={i} h={i % 2 ? 56 : 88} />)}</div>
-  } else if (!hasEvents) {
-    body = <EmptyState icon={CalendarX2} title={t('calendar.empty.title')} body={t('calendar.empty.body')} action={<Button variant="primary" onClick={newSlot} icon={CalendarPlus}>{t('calendar.new')}</Button>} />
-  } else if (view === 'month') {
-    body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={(d) => { setAnchor(d); setDeskView('day') }} />
+  // The grid stays visible even with no events: clicking a date is the entry point to that day's journal note.
+  if (view === 'month') {
+    body = <MonthGrid days={days} month={month} items={live} conflicts={conflicts} selectedId={gridProps.selectedId} onlyPending={onlyPending} onSelect={select} onDay={openDaily} />
   } else if (view === 'agenda') {
     body = <Agenda days={days} items={onlyPending ? live.filter((i) => i.status === 'pending') : live} conflicts={conflicts} selectedId={gridProps.selectedId} onSelect={select} />
   } else {
     body = <TimeGrid {...gridProps} phone={phone} canDrag={!phone && bp === 'desktop'} onSelect={select}
       onBlank={(d, m) => setSide({ kind: 'create', ...defaultSlot(d, m) })} onMove={moveTo}
-      onDayClick={view === 'week' && !phone ? (d) => { setAnchor(d); setDeskView('day') } : undefined} />
+      onDayClick={view === 'week' && !phone ? openDaily : undefined} />
   }
 
   return (
@@ -213,7 +212,7 @@ export default function Page({ param, go }: PageProps) {
         )}
       </div>
 
-      {phone && hasEvents && !loading && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
+      {phone && hasEvents && !side && <Button className="calendar-fab" variant="primary" size="lg" icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
 
       {!desktop && side && sideBody && <Overlay key={sideKey} open title={sideTitle} onClose={() => setSide(null)}>{sideBody}</Overlay>}
       <ConfirmDialog open={!!cancelTarget} danger title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}

@@ -1,0 +1,9 @@
+# Generated stdout artifacts. Sanitized results.json and REPORT.md are intentional evidence.
+baseline-*.log
+run*.log
+release-path.txt
+browser-tools-path.txt
+build.log
+private-session-path.txt
+browser-run.log
+remote-local-validation.log

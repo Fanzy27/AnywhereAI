@@ -8,11 +8,13 @@ import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import type { AuthService } from '../auth/service.ts'
 import type { TicketStore } from '../auth/tickets.ts'
+import { purgeExpiredSources } from '../sources/service.ts'
 
 export interface MaintOpts {
   intervalMs: number; ticketSweepMs: number; rawRetentionDays: number; idempotencyTtlHours: number; pairingRetentionHours: number
   /** finished answer_ledger / deliveries / tool_requests rows older than this are deleted; job is off when undefined */
   ledgerTtlDays?: number | undefined
+  sources?: boolean
   now?: () => number
 }
 export interface MaintDeps { db: Db; log: Log; store: SessionStore; auth: AuthService; tickets: TicketStore }
@@ -46,6 +48,7 @@ export class Maintenance {
 
   start(): void {
     if (this.timers.length > 0) return
+    if (this.o.sources) this.every('sourceEvents', this.o.intervalMs, async () => purgeExpiredSources(this.d.db, this.now))
     this.every('pruneRaw', this.o.intervalMs, async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000))
     this.every('pairingCodes', this.o.intervalMs, async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000))
     this.every('idempotencyKeys', this.o.intervalMs, async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now))
@@ -65,6 +68,7 @@ export class Maintenance {
   private jobs(): [string, () => Promise<number>][] {
     const ttl = this.o.ledgerTtlDays
     return [
+      ...(this.o.sources ? [['sourceEvents', async () => purgeExpiredSources(this.d.db, this.now)] as [string, () => Promise<number>]] : []),
       ...(ttl !== undefined ? [['ledgers', async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now)] as [string, () => Promise<number>]] : []),
       ['pruneRaw', async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000)],
       ['pairingCodes', async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000)],

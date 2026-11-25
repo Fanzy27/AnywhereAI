@@ -6,6 +6,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
 import type { ToolOutcome } from '../src/chief/tools.ts'
+import { completeDispatches, recoverDispatches } from '../src/chief/receipts.ts'
 
 let env: Env, dev: TestDevice, devId: string, agentToken: string, clientToken: string
 let src = 0
@@ -28,7 +29,7 @@ after(async () => { dev.close(); await env.close() })
 const chief = () => env.core.chief
 const router = () => chief().router
 const events = () => chief().events
-const idle = () => chief().digest.idle()
+const idle = () => chief().idle()
 type Draft = Parameters<typeof dev.append>[1][0]
 const e = (sid: string, kind: string, extra: Record<string, unknown> = {}): Draft => ({ ...ev(sid, kind, n(), extra), agentPath: [] } as unknown as Draft)
 
@@ -150,7 +151,54 @@ test('agent_send: delivered to an idle session; request_id idempotent; E_WAITING
   assert.equal(loop.ok, false); assert.equal((loop as any).code, 'E_WAITING_LOOP')
 })
 
+test('dispatch completion returns one receipt to requester, not to another queued input; recovery never re-sends', async () => {
+  const requester = await newSession(), worker = await newSession()
+  const inputs: Array<{inputId:string}> = []
+  dev.handlers.set('node.session.send', (p: {sessionId:string;inputId:string}) => { inputs.push(p); return {sessionId:p.sessionId,inputId:p.inputId,landed:'prompt',queued:false} })
+  await call('agent_send', {session:worker,message:'first work',from_session:requester,request_id:'receipt-first'})
+  await call('agent_send', {session:worker,message:'second work',from_session:requester,request_id:'receipt-second'})
+  assert.equal(inputs.length,2)
+  const finish=async (id:string,text:string) => { await dev.append(worker,[e(worker,'user_message',{inputId:id,input:'work',evidence:'acknowledged'}),e(worker,'turn_started'),e(worker,'text_delta',{messageId:id,text}),e(worker,'turn_ended',{outcome:{kind:'completed'}})]); await idle() }
+  await finish(inputs[0]!.inputId,'Delivered result one')
+  await waitFor(async () => (await env.db.query(`SELECT 1 FROM agent_dispatch_receipts WHERE request_id='receipt-first' AND delivered_at IS NOT NULL`)).rowCount===1)
+  assert.equal((await env.db.query(`SELECT 1 FROM agent_dispatch_receipts WHERE request_id='receipt-second' AND completed_at IS NOT NULL`)).rowCount,0)
+  const first=(await env.db.query<{payload:Record<string,unknown>}>(`SELECT payload FROM session_events WHERE session_id=$1 AND source_stream='dispatch-receipts'`,[requester])).rows
+  assert.equal(first.length,1); assert.equal(first[0]!.payload['text'],'Delivered result one')
+  await finish(inputs[1]!.inputId,'Delivered result two')
+  await waitFor(async () => (await env.db.query(`SELECT 1 FROM agent_dispatch_receipts WHERE request_id='receipt-second' AND delivered_at IS NOT NULL`)).rowCount===1)
+  const {recoverDispatches}=await import('../src/chief/receipts.ts')
+  await env.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=NULL WHERE request_id='receipt-first'`)
+  await recoverDispatches(env.hub,events(),chief().ledger)
+  assert.equal((await env.db.query(`SELECT 1 FROM session_events WHERE session_id=$1 AND source_stream='dispatch-receipts'`,[requester])).rowCount,2,'stable source drops re-delivery duplicates')
+  assert.equal((await env.db.query(`SELECT 1 FROM message_ledger WHERE request_id IN ('receipt-first','receipt-second') AND kind='answered'`)).rowCount,2)
+  assert.equal(inputs.length,2,'recovery sends no commands to worker')
+})
+
 // ── tasks ─────────────────────────────────────────────────────────────────────────────────────────────────
+test('dispatch completion delivers once to requester timeline and recovers after notification failure', async () => {
+  const requester=await newSession(), worker=await newSession()
+  let inputId=''
+  dev.handlers.set('node.session.send',(p: any)=> { inputId=p.inputId; return {sessionId:p.sessionId,inputId:p.inputId,landed:'prompt',queued:false} })
+  const r=await call('agent_send',{session:worker,from_session:requester,message:'work now',request_id:'receipt-test-1'})
+  assert.equal(r.ok,true)
+  await dev.append(worker,[e(worker,'user_message',{input:'work now',inputId,evidence:'acknowledged'}),e(worker,'turn_started'),e(worker,'text_delta',{text:'worker delivery',messageId:'receipt-text'}),e(worker,'turn_ended',{outcome:{kind:'completed'}})])
+  await idle()
+  await waitFor(async()=>Number((await env.db.query(`SELECT count(*)::int n FROM agent_dispatch_receipts WHERE request_id='receipt-test-1' AND delivered_at IS NOT NULL`)).rows[0]?.n)===1)
+  const receipts=()=>env.db.query(`SELECT payload FROM session_events WHERE session_id=$1 AND source_stream='dispatch-receipts'`,[requester])
+  assert.equal((await receipts()).rows.length,1)
+  assert.equal((await receipts()).rows[0]?.payload.text,'worker delivery')
+  const counts=await env.db.query(`SELECT count(*)::int n FROM message_ledger WHERE request_id='receipt-test-1' AND kind='answered'`)
+  assert.equal(counts.rows[0]?.n,1)
+  // Simulates a crash after timeline publication but before the receipt ack.
+  await env.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=NULL WHERE request_id='receipt-test-1'`)
+  await recoverDispatches(env.hub,events(),chief().ledger)
+  assert.equal((await receipts()).rows.length,1,'durable source key dedupes publication')
+  const row=await env.db.query<{completion: import('../src/digest/service.ts').EntryEvent}>(`SELECT completion FROM agent_dispatch_receipts WHERE request_id='receipt-test-1'`)
+  await completeDispatches(env.hub,row.rows[0]!.completion,events(),chief().ledger)
+  assert.equal((await receipts()).rows.length,1)
+  assert.equal((await env.db.query(`SELECT count(*)::int n FROM message_ledger WHERE request_id='receipt-test-1' AND kind='answered'`)).rows[0]?.n,1)
+})
+
 test('task_create -> task_update -> task_accept (with evidence) -> done; task_update cannot set done directly', async () => {
   const cr = await call('task_create', { title: 'Train model on dataset B', goal: 'achieve ≥80% accuracy', done_when: ['accuracy >= 80%'], agent: 'ag1' })
   assert.equal(cr.ok, true)
@@ -164,6 +212,7 @@ test('task_create -> task_update -> task_accept (with evidence) -> done; task_up
   const sid = await newSession({ taskId: tk.id }); await runTurn(sid, 'accuracy is 83%', 'run evaluation')
   const eid = (await env.db.query(`SELECT id FROM session_digest_entry WHERE session_id=$1 ORDER BY turn DESC LIMIT 1`, [sid])).rows[0]!.id
   const acc = await call('task_accept', { task: tk.id, evidence: [eid, 'Manual check passed'], result: 'accuracy 83%' })
+  assert.ok(events().since(0).events.some(e => e.kind === 'task_done' && e.taskId === tk.id), 'accept wakes Chief through real event feed')
   assert.equal(acc.ok, true); assert.equal((acc as any).task.state, 'done'); assert.equal((acc as any).from_state, 'review', 'the session finished a turn, so the running task moved to review by itself')
   // E_TODO_CLOSED on a done task
   const cl = await call('task_update', { task: tk.id, state: 'cancelled' }); assert.equal(cl.ok, false); assert.equal((cl as any).code, 'E_TODO_CLOSED')
@@ -173,6 +222,7 @@ test('task_create -> task_update -> task_accept (with evidence) -> done; task_up
 test('turn_done event emitted after a turn, carries reply_summary; agent_stuck fired for silent running sessions', async () => {
   const before = events().lastId
   const sid = await newSession(); await runTurn(sid, 'the result is here', 'run it')
+  await waitFor(() => events().since(before).events.some(e => e.kind==='turn_done' && e.sessionId===sid))
   const ev1 = events().since(before).events.find((e) => e.kind === 'turn_done' && e.sessionId === sid)
   assert.ok(ev1); assert.ok(ev1!.replySummary); assert.ok((ev1!.replySummary as string).includes('the result is here'))
   // task_review: a running task transitions when its session finishes a turn

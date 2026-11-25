@@ -10,12 +10,12 @@
  *  - Reads (snapshot / after / history) run in one REPEATABLE READ READ ONLY transaction so the watermark and the rows agree.
  */
 import { ProtocolError, LIMITS, QUEUE_LIMIT, formatCursor, type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionQueueState,
-  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary } from '@anywhereai/protocol'
+  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary, type ApprovalOption, type AppQuestion } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
-import { rowToEvent, rowToMeta, sourceKey, splitDraft, type EventRow, type SessionRow } from './rows.ts'
+import { rowToEvent, rowToMeta, sourceKey, splitDraft, isEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
 import { applyEvent, deriveState, type DerivedState } from './derive.ts'
 
 export interface CommitInfo { sessionId: string; events: SessionEvent[]; meta: SessionMeta }
@@ -32,8 +32,24 @@ export interface AppendResult { lastSeq: number; accepted: number; duplicates: n
 
 export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined }
 
-const SESSION_COLS = `id, agent_id, device_id, title, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at`
+const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
+  no_project, permission_mode, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
+  (SELECT COALESCE(
+      CASE e.payload->>'reason' WHEN 'done' THEN 'done' WHEN 'cancelled' THEN 'cancelled' WHEN 'error' THEN 'error' WHEN 'overflow' THEN 'overflow' END,
+      CASE e.payload->'outcome'->>'kind' WHEN 'completed' THEN 'done' WHEN 'aborted' THEN 'cancelled' WHEN 'failed' THEN 'error' END
+    ) FROM session_events e WHERE e.session_id = sessions.id AND e.kind='turn_ended' ORDER BY e.seq DESC LIMIT 1) AS last_turn_reason`
+
+/** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
+export interface InboxItem {
+  sessionId: string; agentId: string; deviceId?: string
+  requestId: string; kind: 'approval' | 'question' | 'unknown'
+  action?: string; detail?: string
+  options?: ApprovalOption[]
+  questions?: AppQuestion[]
+  persistent?: boolean
+  askedAt: number
+  title?: string
+}
 
 export class SessionStore {
   private readonly lanes = new KeyedQueue()
@@ -73,33 +89,84 @@ export class SessionStore {
     return r
   }
 
-  /** Create/update a session reported by its device. State is derived by the hub; only an explicit device-side `archived` is honoured. */
+  /**
+   * Create/update a session reported by its device. State is derived by the hub; only an explicit device-side `archived` is honoured.
+   * Titles: the hub owns them (bugfix-contract §3.7) - a device may only propose one while the title is still `default`/`auto`; it is then adopted as
+   * `engine`. A user-renamed title (`user`) is never overwritten by a device. `model`/`effort` are runtime facts and are stored when reported.
+   */
   async upsertSession(deviceId: string, m: SessionMeta, leases?: { acquire(c: Tx, deviceId: string, cwd: string, sessionId: string, title: string): Promise<void>; release(c: Tx, sessionId: string, reason: string): Promise<void> }): Promise<SessionMeta> {
     const t = this.now()
+    const engineTitle = isEngineTitle(m.title) ? m.title : undefined
+    const incomingSource: TitleSource | undefined = m.titleSource
     const out = await this.lanes.run(m.id, () => this.db.tx(async (c) => {
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [m.id])).rows[0]
       if (cur && cur.device_id !== deviceId) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'session belongs to another device')
       const wantWrites = m.writes && m.cwd !== undefined
       if (!cur) {
+        const src: TitleSource = incomingSource ?? (engineTitle !== undefined ? 'engine' : 'default')
+        const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
         await c.query(
-          `INSERT INTO sessions(id, agent_id, device_id, title, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, created_at, last_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,false,$9,$10,$11,$12,$13,$13)`,
-          [m.id, m.agentId, deviceId, m.title, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
-            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.createdAt ?? t])
+          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16)`,
+          [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
+            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t])
       } else {
         const archived = cur.state === 'archived' || m.state === 'archived'
+        const curSource: TitleSource = cur.title_source ?? 'default'
+        // Engine names may be REFINED (DSH first-prompt fallback → LLM title, Codex rename): an engine title may replace
+        // default/auto/engine, but never a user rename.
+        const adopt = engineTitle !== undefined && curSource !== 'user' && (incomingSource === 'engine' || incomingSource === 'auto' || curSource === 'default' || curSource === 'auto')
+        const title = incomingSource === 'user' ? m.title : adopt ? (engineTitle as string) : cur.title
+        const titleSource: TitleSource = incomingSource === 'user' ? 'user' : adopt ? (incomingSource === 'auto' ? 'auto' : 'engine') : curSource
         await c.query(
-          `UPDATE sessions SET agent_id=$2, title=$3, cwd=COALESCE($4,cwd), engine_ref=COALESCE($5,engine_ref), task_id=COALESCE($6,task_id), privacy=$7,
-                  state=$8, last_at=GREATEST(last_at,$9) WHERE id=$1`,
-          [m.id, m.agentId, m.title, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, m.privacy ?? cur.privacy,
-            archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at])
+          `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), engine_ref=COALESCE($6,engine_ref), task_id=COALESCE($7,task_id), privacy=$8,
+                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12) WHERE id=$1`,
+          [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, m.privacy ?? cur.privacy,
+            m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at])
       }
+      if(m.noProject!==undefined)await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1',[m.id,m.noProject])
+      if(m.permissionMode)await c.query('UPDATE sessions SET permission_mode=$2 WHERE id=$1',[m.id,m.permissionMode])
       if (leases) {
         const archivedNow = (cur?.state === 'archived') || m.state === 'archived'
         if (wantWrites && !archivedNow) { await leases.acquire(c, deviceId, m.cwd as string, m.id, m.title); await c.query(`UPDATE sessions SET writes=true WHERE id=$1`, [m.id]) }
         else { await leases.release(c, m.id, archivedNow ? 'archived' : 'manual'); await c.query(`UPDATE sessions SET writes=false WHERE id=$1`, [m.id]) }
       }
       return rowToMeta((await this.getRow(m.id, c)) as SessionRow)
+    }))
+    this.emit('onMeta', out)
+    return out
+  }
+
+  /** Rename by hand: the title becomes the user's (`titleSource='user'`) and no device may replace it afterwards. */
+  async patchTitle(sessionId: string, title: string): Promise<SessionMeta> {
+    const meta = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      await c.query(`UPDATE sessions SET title=$2, title_source='user' WHERE id=$1`, [sessionId, title])
+      return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
+    }))
+    this.emit('onMeta', meta)
+    return meta
+  }
+
+  /**
+   * Persist the outcome of `node.session.configure` (bugfix-contract §3.2): the fields the user asked for are authoritative, so `null` clears a value
+   * back to the engine default instead of being ignored (an upsert can only fill values in).
+   */
+  async applyConfigure(sessionId: string, f: { permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined }, meta?: SessionMeta): Promise<SessionMeta> {
+    const sets: string[] = []; const v: unknown[] = []
+    const put = (sql: string, val: unknown): void => { v.push(val); sets.push(sql.replace('?', `$${v.length + 1}`)) }
+    if (f.model !== undefined) put('model = ?', f.model)
+    if (f.effort !== undefined) put('effort = ?', f.effort)
+    if (f.cwd !== undefined) put('cwd = ?', f.cwd)
+    if (f.noProject !== undefined) put('no_project = ?', f.noProject)
+    if (f.permissionMode !== undefined) put('permission_mode = ?', f.permissionMode)
+    if (sets.length === 0 && meta === undefined) return this.require(sessionId).then((r) => rowToMeta(r))
+    const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      if (sets.length > 0) await c.query(`UPDATE sessions SET ${sets.join(', ')} WHERE id=$1`, [sessionId, ...v])
+      return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
     }))
     this.emit('onMeta', out)
     return out
@@ -213,17 +280,74 @@ export class SessionStore {
         }
         const lastSource = toInsert[toInsert.length - 1]?.source ?? cur.last_source
         const state = deriveState(cur.state, ds, cur.queued_count)
+        // 3) Titles belong to the ENGINE: the hub never invents one from the first user message. A device reports the
+        // engine's own name (DSH session/title, Codex thread/name/updated) through `core.session.upsert`
+        // (`titleSource='engine'`), and an explicit rename is `user`. Without one the title stays `default` (untitled).
+        const autoTitle: string | undefined = undefined
         await c.query(
-          `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8 WHERE id=$1`,
-          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state])
-        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state })
-        return { cur, events, duplicates, meta, accepted: events.length }
+          `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
+                  title=CASE WHEN $9::text IS NULL THEN title ELSE $9::text END,
+                  title_source=CASE WHEN $9::text IS NULL THEN title_source ELSE 'auto' END WHERE id=$1`,
+          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, autoTitle ?? null])
+        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state,
+          ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
+        return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined }
       })
       this.stats.appendBatches++; this.stats.appended += res.accepted; this.stats.duplicates += res.duplicates
       if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta })
-      if (res.events.length > 0 && res.meta.state !== res.cur.state) this.emit('onMeta', res.meta)
+      if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state)) this.emit('onMeta', res.meta)
       return { lastSeq: res.meta.lastSeq ?? res.cur.last_seq, accepted: res.accepted, duplicates: res.duplicates }
     })
+  }
+
+  /** Durable app_request payload for one still-pending request (used to normalize `optionId` answers). */
+  async pendingRequestDetail(sessionId: string, requestId: string): Promise<Record<string, unknown> | undefined> {
+    const r = await this.db.query<{ payload: Record<string, unknown> }>(
+      `SELECT payload FROM session_events WHERE session_id=$1 AND kind='app_request' AND payload->>'requestId'=$2 ORDER BY seq DESC LIMIT 1`,
+      [sessionId, requestId])
+    return r.rows[0]?.payload
+  }
+
+  /**
+   * Cross-session inbox: every open approval/question, derived from durable state (bugfix-contract §3.3).
+   * The source of truth is the `pending_requests` column plus the `app_request` events, so the list survives a hub restart and a device reconnect -
+   * it is deliberately NOT a hub-process memory map.
+   */
+  async inbox(limit = 50): Promise<InboxItem[]> {
+    const lim = Math.min(Math.max(1, limit), 200)
+    const rows = (await this.db.query<Pick<SessionRow, 'id' | 'agent_id' | 'device_id' | 'title' | 'pending_requests' | 'last_at'>>(
+      `SELECT id, agent_id, device_id, title, pending_requests, last_at FROM sessions
+        WHERE kind = 'normal' AND state <> 'archived' AND jsonb_array_length(pending_requests) > 0
+        ORDER BY last_at DESC, id LIMIT $1`, [lim])).rows
+    if (rows.length === 0) return []
+    const wanted = [...new Set(rows.flatMap((r) => r.pending_requests.filter((x) => typeof x === 'string')))]
+    if (wanted.length === 0) return []
+    const details = (await this.db.query<EventRow & { session_id: string }>(
+      `SELECT DISTINCT ON (session_id, payload->>'requestId') session_id, seq, agent_path, payload, source, received_at
+         FROM session_events
+        WHERE session_id = ANY($1::text[]) AND kind = 'app_request' AND payload->>'requestId' = ANY($2::text[])
+        ORDER BY session_id, payload->>'requestId', seq DESC`, [rows.map((r) => r.id), wanted])).rows
+    const byKey = new Map<string, EventRow>()
+    for (const d of details) byKey.set(`${d.session_id}\u0000${String((d.payload as Record<string, unknown>)['requestId'])}`, d)
+    const items: InboxItem[] = []
+    for (const r of rows) {
+      for (const requestId of r.pending_requests) {
+        const ev = byKey.get(`${r.id}\u0000${requestId}`)
+        const p = (ev?.payload ?? {}) as Record<string, unknown>
+        const rawKind = typeof p['requestKind'] === 'string' ? p['requestKind'] : typeof p['type'] === 'string' ? p['type'] : 'unknown'
+        const kind: InboxItem['kind'] = rawKind === 'approval' || rawKind === 'question' ? rawKind : 'unknown'
+        const item: InboxItem = { sessionId: r.id, agentId: r.agent_id, requestId, kind, askedAt: ev?.received_at ?? r.last_at }
+        if (r.device_id !== null) item.deviceId = r.device_id
+        if (typeof p['action'] === 'string') item.action = p['action']
+        if (typeof p['detail'] === 'string') item.detail = p['detail']
+        if (Array.isArray(p['options'])) item.options = p['options'] as ApprovalOption[]
+        if (Array.isArray(p['questions'])) item.questions = p['questions'] as AppQuestion[]
+        if (p['persistent'] === true) item.persistent = true
+        item.title = r.title
+        items.push(item)
+      }
+    }
+    return items.sort((a, b) => b.askedAt - a.askedAt || (a.sessionId + a.requestId < b.sessionId + b.requestId ? -1 : 1)).slice(0, lim)
   }
 
   // ── queue ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -284,11 +408,15 @@ export class SessionStore {
       const win = rows.slice(0, lim).reverse()
 
       // Build PendingRequestSummary for the still-open request ids so a client joining late
-      // can render and answer them. We scan ALL events in the window (not just the page) for
-      // app_request bodies; pending ids not covered by the window still appear in the id list.
+      // can render and answer them, including persistent DSH cards older than
+      // the history window. Query by still-pending ids at this snapshot watermark.
       const pendingIds: string[] = s.pending_requests
+      const requestRows = pendingIds.length ? (await c.query<EventRow>(
+        `SELECT DISTINCT ON (payload->>'requestId') seq,agent_path,payload,source,received_at FROM session_events
+         WHERE session_id=$1 AND seq<=$2 AND kind='app_request' AND payload->>'requestId'=ANY($3::text[])
+         ORDER BY payload->>'requestId',seq DESC`, [sessionId,s.last_seq,pendingIds])).rows : []
       const detailMap = new Map<string, PendingRequestSummary>()
-      for (const r of win) {
+      for (const r of requestRows) {
         const p = r.payload as Record<string, unknown>
         const kind = p['kind']
         const rid = p['requestId']
@@ -296,7 +424,10 @@ export class SessionStore {
           const rkind = typeof p['requestKind'] === 'string' ? p['requestKind'] : (typeof p['type'] === 'string' ? p['type'] : 'unknown')
           const summary: PendingRequestSummary = { id: rid, kind: rkind }
           if (Array.isArray(p['options'])) summary.options = (p['options'] as Array<Record<string, unknown>>).map((o) => ({ id: String(o['id'] ?? ''), kind: String(o['kind'] ?? ''), name: String(o['name'] ?? '') }))
-          if (Array.isArray(p['questions'])) summary.questions = (p['questions'] as Array<Record<string, unknown>>).map((q) => ({ id: String(q['id'] ?? ''), text: String(q['text'] ?? '') }))
+          if (Array.isArray(p['questions'])) summary.questions = (p['questions'] as Array<Record<string, unknown>>).map((q) => ({ id: String(q['id'] ?? ''), text: String(q['text'] ?? ''), options: Array.isArray(q['options']) ? q['options'] as Array<{id: string; label: string; hint?: string}> : [], ...(q['multi'] === true ? { multi: true } : {}), ...(q['allowOther'] === true ? { allowOther: true } : q['allowOther'] === false ? { allowOther: false } : {}), ...(q['secret'] === true ? { secret: true } : {}) }))
+          if (typeof p['action'] === 'string') summary.action = p['action']
+          if (typeof p['detail'] === 'string') summary.detail = p['detail']
+          if (p['persistent'] === true) summary.persistent = true
           detailMap.set(rid, summary)
         }
       }

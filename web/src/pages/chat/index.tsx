@@ -3,14 +3,14 @@
  * 「我想让总管 / 某个 Agent（的某个会话）做点什么，或者问它点什么」
  *
  * Model: Agent → Sessions. Device CLIs (Claude Code, Codex, dsh) are natively multi-session (session id + working dir);
- * Chief keeps a default long-lived session and supports new threads. A session can be started by you, by Chief, or on the device itself (discovered).
+ * Chief keeps one permanent conversation. A session can be started by you, by Chief, or on the device itself (discovered).
  * Chief can message any session; those messages are labelled "Chief →" so you always know who said what.
  *
  * Visual rules (DESIGN.md §5.1 de-noise): no bubbles for agent text, no icon plates, no boxes for informational
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, CornerDownRight, Cpu, FileText, FolderGit2, FolderOpen, House, Laptop, Lock, Menu, MoreHorizontal, Plus, Search, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -19,25 +19,41 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
-import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx } from '../../ui'
+import { useActivePage } from '../../lib/active'
+import { WindowBarContent } from '../../shell/WindowBar'
+import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx, platformIcon } from '../../ui'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
-import { chatToEvents, estimateTokens, foldEvents, type UserAttachment } from '../../lib/agentEvents'
+import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
 import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { Composer } from '../../features/chat/Composer'
-import { ConnectAgent } from '../../features/chat/ConnectAgent'
-import { ApprovalDock, GenericPendingDock, QuestionDock, QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { DraftSession } from '../../features/chat/DraftSession'
+import type { PendingSend } from '../../features/chat/OptimisticSend'
+import { WorkspaceControl, PermissionControl } from '../../features/chat/WorkspaceControl'
+import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
+import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
+import { BotCreate } from '../../features/chat/BotCreate'
+import { chatListSessions, isBot } from '../../features/chat/botUi'
+import { useAgentCatalog } from '../../lib/api/catalog'
+import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
+import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
+import { orderPending } from '../../features/chat/decisionRules'
 import { dockUi } from '../../features/chat/answerUi'
 import { pendingCards } from '../../lib/api/answers'
 import { extraChat, reply, suggestions } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
-import { useLiveMode, hubClient } from '../../lib/api'
+import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession } from '../../features/live/useLive'
+import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch } from '../../features/live/useLive'
+import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
+import { installLiveIngest } from '../../features/live/liveIngest'
+import { prefetchSession } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
+import { Inspector } from '../../features/inspector/Inspector'
+import { useInspector } from '../../features/inspector/useInspector'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
 const CHAT_STATE_KEY = 'anywhereai.chat.sessions.v1'
@@ -49,42 +65,97 @@ function readSavedChatState(): Partial<SavedChatState> {
 }
 
 const NO_CHAT: ChatMsg[] = []
-function useLoading(ms = 280) {
-  const [l, setL] = useState(true)
-  useEffect(() => { const id = window.setTimeout(() => setL(false), ms); return () => window.clearTimeout(id) }, [ms])
-  return l
-}
 
 export default function Page({ param, go }: PageProps) {
   const { agents: demoAgents, sessions: demoSessions, chat: demoChat, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
   const t = useT()
+  const activePage = useActivePage()
   const liveOn = useLiveMode()
+  const hub = useHub()
   const liveAgents = useLiveAgents(), liveSessions = useLiveSessions()
-  const agents = liveOn ? liveAgents.data : demoAgents
+  // The monitor lives in Sources: it never appears as a chat agent (its single conversation is not a chat).
+  const monitorAgentId = useMonitor().data?.agentId ?? null
+  // A server Bot only exists once its single conversation exists; a runtime Bot without one is a half-created artifact
+  // (failed create) and must not clutter the agent list.
+  const agents = liveOn ? liveAgents.data.filter((a) => (a.kind !== 'server-bot' || liveSessions.data.some((s) => s.agentId === a.id)) && a.id !== monitorAgentId) : demoAgents
   const baseSessions = liveOn ? liveSessions.data : demoSessions
   const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
+  const patchSession = useSessionPatch()
+  // One mux per tab keeps every cached session current; switching sessions never reconnects.
+  useEffect(() => { if (liveOn) installLiveIngest() }, [liveOn])
+  // Startup presence: the desktop node may finish its hello a moment after the page paints. Poll the shell's
+  // device health and refresh agents as soon as it is online, so the local computer never looks "offline" for
+  // a whole 12 s poll interval.
+  useEffect(() => {
+    if (!liveOn) return
+    const bridge = (window as unknown as { aaDevice?: { health?: () => Promise<{ ok: boolean; value?: { node?: string } }> } }).aaDevice
+    if (bridge?.health === undefined) return
+    let stopped = false
+    let tries = 0
+    const tick = async () => {
+      if (stopped) return
+      const r = await bridge.health?.().catch(() => null)
+      if (r?.ok && r.value?.node === 'online') { await liveAgents.refresh().catch(() => undefined); return }
+      if (++tries < 16) window.setTimeout(() => { void tick() }, 1500)
+    }
+    void tick()
+    return () => { stopped = true }
+  }, [liveOn]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const bp = useBreakpoint()
   const phone = bp === 'phone'
-  const loading = useLoading() || (liveOn && liveSessions.loading)
+  // Only the list waits for its first fetch; an open session paints from the local cache (never a timer-based skeleton).
+  const loading = liveOn && liveSessions.loading
   const [saved] = useState(readSavedChatState)
   const [created, setCreated] = useState<Session[]>(() => saved.created ?? [])
+  /** A session the draft page just created but the list has not refreshed yet (prevents a blank/no-selection flash). */
+  const [createdPending, setCreatedPending] = useState<Session | null>(null)
+  /** Draft hand-over: the first message was painted optimistically before the real session existed. */
+  const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; at: number } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
+  // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
+  const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
+  // Live unread: a session finished since we last looked at it. Chief-assigned sessions count as read.
+  const [seenAt, setSeenAt] = useState<Record<string, number>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.session-seen.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  const markSeen = useCallback((id: string) => {
+    setSeenAt((current) => {
+      const next = { ...current, [id]: Date.now() }
+      try { localStorage.setItem('aa.session-seen.v1', JSON.stringify(next)) } catch { /* storage blocked: the dot reappears next launch */ }
+      return next
+    })
+  }, [])
   const [activity, setActivity] = useState<Record<string, string>>(() => saved.activity ?? {})
   const [showNavigation, setShowNavigation] = useState(false)
-  const [newFor, setNewFor] = useState<Agent | null>(null)
+  const panes = usePaneWidths()
+  const [creating, setCreating] = useState(false)
+  const [botOpen, setBotOpen] = useState(false)
+  const archiving = useRef(false)
 
   useEffect(() => {
     try { localStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ created, archived, activity })) } catch { /* Keep the current tab usable when storage is unavailable. */ }
   }, [created, archived, activity])
 
-  const allSessions = useMemo(() => (liveOn ? baseSessions : [...baseSessions, ...created]), [baseSessions, created, liveOn])
+  const allSessions = useMemo(() => {
+    if (!liveOn) return [...baseSessions, ...created]
+    return createdPending && !baseSessions.some((s) => s.id === createdPending.id) ? [...baseSessions, createdPending] : baseSessions
+  }, [baseSessions, created, createdPending, liveOn])
+  // The hub list has caught up: drop the optimistic copy so the row is not duplicated.
+  useEffect(() => {
+    if (createdPending && baseSessions.some((s) => s.id === createdPending.id)) setCreatedPending(null)
+  }, [baseSessions, createdPending])
+  useEffect(() => {
+    if (!draftPendingSend) return
+    const id = window.setTimeout(() => setDraftPendingSend((cur) => (cur === draftPendingSend ? null : cur)), 5_000)
+    return () => window.clearTimeout(id)
+  }, [draftPendingSend])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
 
   const base = useCallback((s: Session): ChatMsg[] => {
-    const all = [...chat, ...(s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
+    const all = [...chat, ...(!liveOn && s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
     return all.sort((x, y) => (x.at < y.at ? -1 : 1))
-  }, [chat, lang])
+  }, [chat, lang, liveOn])
 
   const touch = useCallback((sid: string) => setActivity((cur) => {
     const prev = Math.max(NOW.getTime(), ...Object.values(cur).map((v) => new Date(v).getTime()).filter(Number.isFinite))
@@ -113,7 +184,31 @@ export default function Page({ param, go }: PageProps) {
     for (const [sid, evs] of Object.entries(runs.data.events)) { const st = foldEvents(evs).state; if (st !== 'idle') m[sid] = st }
     return m
   }, [runs.data.events])
-  const sessions = useMemo(() => allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events])
+  const sessions = useMemo(() => liveOn ? allSessions : allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events, liveOn])
+  /** First visit after this feature shipped: everything older counts as read; only completions from now on get a dot. */
+  const seenInitialized = useRef(false)
+  useEffect(() => {
+    if (seenInitialized.current || liveOn === false || sessions.length === 0) return
+    seenInitialized.current = true
+    try {
+      const initialized = localStorage.getItem('aa.session-seen.init.v1') === '1'
+      if (!initialized) {
+        const now = Date.now()
+        const seeded: Record<string, number> = {}
+        for (const s of sessions) seeded[s.id] = now
+        setSeenAt(seeded)
+        localStorage.setItem('aa.session-seen.v1', JSON.stringify(seeded))
+        localStorage.setItem('aa.session-seen.init.v1', '1')
+      }
+    } catch { /* storage blocked: the feature still works for this session, the dots may start noisy next launch */ }
+  }, [liveOn, sessions])
+  // Warm the sessions the user is most likely to open next (list order = recent activity).
+  const warmIds = useMemo(() => sessions.filter((s) => s.state !== 'archived').slice(0, 5).map((s) => s.id).join(','), [sessions])
+  useEffect(() => {
+    if (!liveOn || !hub) return
+    const hk = hubKey(hub)
+    for (const sid of warmIds ? warmIds.split(',') : []) prefetchSession(hk, sid)
+  }, [liveOn, hub, warmIds])
 
   // Keep bound todos in step with what the session does (only for sessions this page drives).
   const lastState = useRef<Record<string, string>>({})
@@ -129,126 +224,480 @@ export default function Page({ param, go }: PageProps) {
   // route param: a session id, or an agent id (→ its most recent session)
   const bySession = sessions.find((s) => s.id === param)
   const byAgent = !bySession && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
-  const selected = bySession && bySession.state !== 'archived' ? bySession : byAgent ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  const selected = bySession && bySession.state !== 'archived' ? bySession : byAgent ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
   const selAgent = selected ? agents.find((a) => a.id === selected.agentId) : undefined
+  /** Seed messages of the selected session, cached by id: `base(selected)` returns a fresh array on every call, which made
+   *  `foldEvents([...chatToEvents(base), ...events])` re-fold the whole transcript on every render. */
+  const baseMsgs = useMemo(() => (selected ? base(selected) : []), [base, selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   const selectedAgentId = selected?.agentId ?? (agents.some((a) => a.id === param) ? param : undefined)
+  useEffect(() => { if (selected) markSeen(selected.id) }, [selected?.id, selected?.lastAt, markSeen])
   const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
+  /** `#/chat/new~<agent>`: an unsaved composer page; the session exists only after its first message. */
+  const draftAgent = useMemo(() => {
+    const id = draftAgentOf(param)
+    return id ? agents.find((a) => a.id === id) ?? ordered.find((a) => a.id === id) : undefined
+  }, [param, agents, ordered])
+  const isDraft = draftAgent !== undefined
   const { markRead } = runs
   const selId = selected?.id
   useEffect(() => { if (selId) markRead(selId) }, [selId, markRead, runs.data.events])
 
   const quickNewRef = useRef<(a?: Agent) => void>(() => {})
   useEffect(() => {
+    if (!activePage) return
     const openNew = () => quickNewRef.current(newSessionAgent)
     window.addEventListener('anywhereai:new-chat', openNew)
     return () => window.removeEventListener('anywhereai:new-chat', openNew)
-  }, [newSessionAgent])
+  }, [activePage, newSessionAgent])
 
 
-  // One click = a new session with defaults (the agent/chief titles it after the first message). Already in a blank session: do nothing.
+  // One click = a new session in the agent's device default workspace. Live: no dialog — the agent's blank session is
+  // entered instead (DSH parity), otherwise the hub creates one (POST /sessions without a cwd → device default). Demo
+  // keeps creating inline.
   const quickNew = (a?: Agent) => {
-    if (!a) return
-    const blank = selected && (runs.data.events[selected.id]?.length ?? 0) === 0 && base(selected).length === 0 && !runs.data.queue[selected.id]?.length
-    if (blank) { document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(); return }
-    const mine = sessions.filter((s) => s.agentId === a.id && s.cwd && s.state !== 'archived').sort((x, y) => y.lastAt.localeCompare(x.lastAt))
-    const cwd = mine[0]?.cwd ?? ''
-    const taken = cwd ? sessions.some((s) => s.cwd === cwd && s.writes && s.state !== 'archived') : false
-    createSession(a, '', cwd, !taken)
-  }
-  quickNewRef.current = quickNew
-  const createSession = (a: Agent, title: string, cwd: string, writes: boolean) => {
-    if (liveOn) {
-      if (!a.deviceId) { toast(t('live.chat.noDevice')); return }
-      openLiveSession({ deviceId: a.deviceId, agentId: a.id, ...(cwd ? { cwd } : {}), writes, ...(title ? { title } : {}) })
-        .then((s) => { void liveSessions.refresh(); setShowNavigation(false); setNewFor(null); go('chat', s.id) })
-        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))   // E_WRITE_LEASE_TAKEN, E_DEVICE_OFFLINE, ...
+    if (!a || creating) return
+    // The unsaved draft page IS the new session: any "new session" request there is a no-op (including a Bot's).
+    if (isDraft) { document.querySelector<HTMLTextAreaElement>('.chat-draft textarea')?.focus(); return }
+    if (isBot(a)) {
+      // A Bot has ONE permanent conversation: clicking it always targets that session (live: POST /sessions returns the
+      // existing one), never a second thread, never the unsaved draft page.
+      if (liveOn) { createLiveSession({ deviceId: a.deviceId ?? undefined, agentId: a.id }, a); return }
+      const current = sessions.find((s) => s.agentId === a.id && s.state !== 'archived')
+      if (current) go('chat', current.id); else createSession(a)
       return
     }
+    if (liveOn) {
+      // Live: `+` opens the unsaved composer page. Nothing is created until the first message.
+      setShowNavigation(false)
+      go('chat', draftParamOf(a.id))
+      return
+    }
+    const blank = selected?.agentId === a.id && (runs.data.events[selected.id]?.length ?? 0) === 0 && base(selected).length === 0 && !runs.data.queue[selected.id]?.length
+    if (blank) { document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(); return }
+    createSession(a)
+  }
+  quickNewRef.current = quickNew
+
+  /** Live create — the single live path for `+` (chief and every other agent). Never carries a cwd: the device default applies. */
+  const createLiveSession = (o: { deviceId?: string; agentId: string; cwd?: string; noProject?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string }, preset?: Agent) => {
+    if (!liveOn) { const a = preset ?? agents.find((x) => x.id === o.agentId); if (a) createSession(a, o.title ?? '', o.cwd, o.permissionMode ? o.permissionMode !== 'read' : true, o.permissionMode, o.noProject); return }
+    const agent = preset ?? agents.find((a) => a.id === o.agentId)
+    const deviceId = o.deviceId ?? agent?.deviceId
+    if (!agent || !deviceId) { toast(t('live.chat.noDevice')); return }
+    if (creating) return
+    setCreating(true)
+    const permissionMode = o.permissionMode
+    openLiveSession({ deviceId, agentId: agent.id, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
+      .then((s) => {
+        void liveSessions.refresh(); setShowNavigation(false); go('chat', s.id)
+        window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
+      })
+      .catch((e) => {
+        if (isApiError(e) && e.code === 'E_WRITE_LEASE_TAKEN') toast(t('chat.workspace.lease'), { tone: 'danger' })
+        else toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      })
+      .finally(() => setCreating(false))
+  }
+  const createSession = (a: Agent, title = '', cwd?: string, writes?: boolean, permissionMode?: 'read' | 'write' | 'full', noProject = false) => {
+    if (liveOn) { createLiveSession({ agentId: a.id, ...(cwd ? { cwd } : {}), noProject, ...(permissionMode ? { permissionMode } : {}), ...(title ? { title } : {}) }, a); return }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
-    const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd || undefined, state: 'idle', startedBy: 'you', writes, lastAt: localIso(new Date(previous + 1000)) }
-    setCreated((c) => [...c, s]); setShowNavigation(false); setNewFor(null); go('chat', s.id)
+    const prior = sessions.filter(s=>s.agentId===a.id).sort((a,b)=>b.lastAt.localeCompare(a.lastAt))[0]
+    const mode = permissionMode ?? prior?.permissionMode ?? a.defaultPermission ?? 'write'
+    const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd ?? prior?.cwd, state: 'idle', startedBy: 'you', writes: writes ?? mode !== 'read', permissionMode:mode, lastAt: localIso(new Date(previous + 1000)) }
+    setCreated((c) => [...c, s]); setShowNavigation(false); go('chat', s.id)
+  }
+  const togglePin = useCallback((id: string) => {
+    setPinnedIds((current) => {
+      const next = current.includes(id) ? current.filter((x) => x !== id) : [...current, id]
+      try { localStorage.setItem('aa.pinned.v1', JSON.stringify(next)) } catch { /* storage blocked: pin still applies this session */ }
+      return next
+    })
+  }, [])
+  const renameSession = useCallback(async (id: string, title: string) => {
+    if (liveOn) {
+      try { await hubClient.patch(`/api/v1/sessions/${encodeURIComponent(id)}`, { title }); await liveSessions.refresh(); toast(t('chat.renamed.toast')) }
+      catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
+      return
+    }
+    setCreated((current) => current.map((session) => session.id === id ? { ...session, title } : session))
+    toast(t('chat.renamed.toast'))
+  }, [liveOn, liveSessions, toast, t])
+  const archiveSessionById = useCallback(async (id: string) => {
+    const target = sessions.find((session) => session.id === id)
+    if (!target || isBot(agents.find((agent) => agent.id === target.agentId) ?? ({} as Agent)) || archiving.current) return
+    if (liveOn) {
+      archiving.current = true
+      try {
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {})
+        await liveSessions.refresh()
+        toast(t('chat.archived.toast'))
+        if (selected?.id === id) go('chat', target.agentId)
+      } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
+      finally { archiving.current = false }
+      return
+    }
+    setArchived((current) => [...current, id])
+    tl.syncSession(id, 'archived')
+    toast(t('chat.archived.toast'))
+    if (selected?.id === id) go('chat', target.agentId)
+  }, [sessions, agents, archiving, liveOn, liveSessions, toast, t, selected, go, tl])
+  /** Native session fork: the device forks its engine session, the hub opens a new conversation bound to the fork. */
+  const forkSession = useCallback(async (target: Session, targetAgent: Agent | undefined, upToAt?: number) => {
+    if (targetAgent?.fork !== 'native') { toast(t('chat.fork.unsupported'), { tone: 'danger' }); return }
+    if (!liveOn) { toast(t('chat.fork.liveOnly'), { tone: 'danger' }); return }
+    try {
+      const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, upToAt !== undefined ? { upToAt } : {})
+      await liveSessions.refresh()
+      toast(t('chat.fork.done'))
+      if (r?.session?.id) go('chat', r.session.id)
+    } catch (e) {
+      if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED') toast(t('chat.fork.unsupported'), { tone: 'danger' })
+      else toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, liveSessions, toast, t, go])
+  const archiveSelected = async () => {
+    if (!selected || !selAgent || isBot(selAgent) || archiving.current) return
+    const next = sessions.filter((s) => s.agentId === selAgent.id && s.id !== selected.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+    if (liveOn) {
+      archiving.current = true
+      try {
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(selected.id)}/archive`, {})
+        await liveSessions.refresh()
+        toast(t('chat.archived.toast')); go('chat', next?.id ?? selAgent.id)
+      } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
+      finally { archiving.current = false }
+      return
+    }
+    runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived')
+    toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } })
+    go('chat', next?.id ?? selAgent.id)
   }
 
-  const previews = useMemo(() => {
-    const m = new Map<string, string>()
-    for (const [sid, evs] of Object.entries(runs.data.events)) for (let i = evs.length - 1; i >= 0; i--) { const e = evs[i]; if ((e.t === 'text.delta' || e.t === 'user') && e.text.trim()) { m.set(sid, e.text.trim().replace(/\s+/g, ' ')); break } }
-    return m
-  }, [runs.data.events])
+  const unreadMap = useMemo(() => {
+    if (!liveOn) return runs.data.unread
+    const out: Record<string, true> = {}
+    for (const s of sessions) {
+      if (s.startedBy === 'chief' || s.id === selected?.id || s.state === 'running') continue
+      if (new Date(s.lastAt).getTime() > (seenAt[s.id] ?? 0)) out[s.id] = true
+    }
+    return out
+  }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt])
+
+  const inView = !!selected || isDraft
+  const windowAgent = draftAgent ?? selAgent ?? newSessionAgent
 
   return (
     <div className={cx('page page-full chat', phone && 'chat-phone', bp === 'tablet' && 'chat-tablet')}>
-      {(!phone || !selected || showNavigation) && (
+      {phone && inView && <WindowBarContent slot="navigation">
+        <IconButton className="strip-action" size={18} icon={showNavigation ? ArrowLeft : Menu}
+          label={t(showNavigation ? 'chat.back' : 'chat.list.label')} onClick={() => setShowNavigation((open) => !open)} />
+      </WindowBarContent>}
+      {windowAgent && !isBot(windowAgent) && !isDraft && <WindowBarContent slot="primary">
+        <IconButton className="strip-action" size={18} icon={Plus} label={t('chat.new.button')}
+          disabled={creating} onClick={() => quickNew(windowAgent)} />
+      </WindowBarContent>}
+      {(!phone || !inView || showNavigation) && (
         <>
-        {phone && (!selected || showNavigation) && <div className="chat-nav-head"><ChatTools go={go} onNew={() => quickNew(newSessionAgent)} />{selected && <IconButton icon={ArrowLeft} label={t('chat.back')} onClick={() => setShowNavigation(false)} />}</div>}
-        <SessionList agents={ordered} sessions={sessions} messages={chat} unread={runs.data.unread} previews={previews} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading}
-          onPick={(id) => { setShowNavigation(false); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); setNewFor(agent) } }} />
+        <SessionList agents={ordered} sessions={sessions} unread={unreadMap} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading} onAddBot={() => setBotOpen(true)}
+          pinned={pinned}
+          onPin={togglePin}
+          onRename={(id, title) => void renameSession(id, title)}
+          onArchive={(id) => void archiveSessionById(id)}
+          onFork={(s, a) => void forkSession(s, a)}
+          onHoverSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
+          onPick={(id) => { setShowNavigation(false); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
+        {!phone && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.list')} onPointerDown={panes.startListDrag} />}
         </>
       )}
-      {!phone && !selected && <section className="chat-no-selection"><div className="chat-empty-tools"><ChatTools go={go} onNew={() => quickNew(newSessionAgent)} /></div><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
+      {!phone && !inView && <section className="chat-no-selection"><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
+      {isDraft && draftAgent && (!phone || !showNavigation) && (
+        <DraftSession agent={draftAgent}
+          onCreated={(session, firstMessage, sentAt) => {
+            // Show the new conversation immediately (optimistic row) and deliver the first message in the background; the
+            // draft page already painted the bubble + working header at `sentAt`, keep it across the route change until the
+            // device echo lands.
+            setCreatedPending(session)
+            setDraftPendingSend({ sid: session.id, text: firstMessage, at: sentAt })
+            void liveSessions.refresh()
+            go('chat', session.id)
+            const inputId = crypto.randomUUID()
+            void hubClient.post(`/api/v1/sessions/${encodeURIComponent(session.id)}/messages`, {
+              text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
+            }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+          }} />
+      )}
+      {phone && selected && selAgent && !showNavigation && (
+        <div className="chat-phone-head">
+          <span className="chat-phone-head-copy">
+            <b className="clamp-1">{sessionTitle(selected.title, t)}</b>
+            <span className="settings-hint">{selAgent.name} · {isBot(selAgent) ? t('chat.bot.badge') : t(`status.agent.${selAgent.state}`)}</span>
+          </span>
+        </div>
+      )}
       {selected && selAgent && (!phone || !showNavigation) && (
-        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={base(selected)} runs={runs} loading={loading} phone={phone}
-          onBack={() => setShowNavigation(true)} onNew={() => quickNew(selAgent)} go={go}
-          onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && s.title === t('chat.new.untitled') ? { ...s, title } : s)))}
+        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
+          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          onNew={() => quickNew(selAgent)}
+          onCwd={(cwd) => {
+            void patchSession(selected.id, { cwd, noProject: false })
+              .then(() => { void liveSessions.refresh() })
+              .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+          }}
+          onRename={(title) => {
+            if (liveOn) void patchSession(selected.id, { title }).then(() => { void liveSessions.refresh() }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+            else setCreated((c) => c.map((s) => (s.id === selected.id ? { ...s, title } : s)))
+          }}
+          onSessionsChanged={() => { void liveSessions.refresh() }}
+          go={go}
+          onTitle={(title) => setCreated((c) => c.map((s) => (s.id === selected.id && isUntitled(s.title) ? { ...s, title } : s)))}
           onStopExternal={() => { stopSession(selected.id); setCreated((current) => current.map((s) => s.id === selected.id ? { ...s, state: 'idle' } : s)) }}
           onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
-          onArchive={() => { if (liveOn) void hubClient.post(`/api/v1/sessions/${encodeURIComponent(selected.id)}/archive`, {}).then(() => liveSessions.refresh()).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })); const next = sessions.filter((session) => session.agentId === selAgent.id && session.id !== selected.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived'); toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } }); go('chat', next?.id ?? selAgent.id) }} />
+          onResizeInspector={panes.startInspectorDrag}
+          onForkMessage={(at) => void forkSession(selected, selAgent, at)}
+          onArchive={() => void archiveSelected()} />
       )}
+      {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}
+      <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
+        onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
     </div>
   )
 }
 
-function ChatTools({ go, onNew }: { go: PageProps['go']; onNew: () => void }) {
-  const t = useT(); const { setCommandOpen } = useStore()
-  return <div className="chat-tools">
-    <IconButton icon={House} label={t('nav.today')} onClick={() => go('today')} />
-    <IconButton icon={FolderOpen} label={t('nav.docs')} onClick={() => go('docs')} />
-    <IconButton icon={Search} label={t('shell.search')} onClick={() => setCommandOpen(true)} />
-    <IconButton icon={Plus} label={t('chat.new.button')} onClick={onNew} />
-  </div>
-}
-
 /* ---------------- Compact Agent picker + one globally time-sorted session list ---------------- */
-function SessionList({ agents, sessions, messages, unread, previews, selectedId, selectedAgentId, loading, onPick, onPickAgent }: { agents: Agent[]; sessions: Session[]; messages: ChatMsg[]; unread: Record<string, boolean>; previews: Map<string, string>; selectedId?: string; selectedAgentId?: string; loading: boolean; onPick: (id: string) => void; onPickAgent: (agent: Agent) => void }) {
-  const t = useT(); const lang = useLang()
+function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, loading, pinned, onPick, onPickAgent, onAddBot, onHoverSession, onPin, onRename, onArchive, onFork }: {
+  agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; selectedId?: string; selectedAgentId?: string; loading: boolean
+  pinned: Set<string>
+  onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void; onHoverSession?: (id: string) => void
+  onPin: (id: string) => void
+  onRename: (id: string, title: string) => void
+  onArchive: (id: string) => void
+  onFork: (session: Session, agent: Agent | undefined) => void
+}) {
+  const t = useT(); const lang = useLang(); const { devices, toast } = useStore()
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [menuFor, setMenuFor] = useState<string | null>(null)
+  const [editText, setEditText] = useState('')
+  // View options (persisted): grouping (all / by agent / by workspace) and which state of sessions to list.
+  const [groupMode, setGroupMode] = useState<'all' | 'agent' | 'workspace'>(() => viewPref().group)
+  const [filterMode, setFilterMode] = useState<'all' | 'active' | 'archived'>(() => viewPref().filter)
+  const [viewMenu, setViewMenu] = useState(false)
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  const viewMenuRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => { try { localStorage.setItem('aa.chat-list-view.v1', JSON.stringify({ group: groupMode, filter: filterMode })) } catch { /* storage blocked */ } }, [groupMode, filterMode])
+  useEffect(() => { try { localStorage.setItem('aa.chat-list-collapsed.v1', JSON.stringify(collapsedGroups)) } catch { /* storage blocked */ } }, [collapsedGroups])
+  useEffect(() => {
+    if (!viewMenu) return
+    const outside = (e: PointerEvent) => { if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) setViewMenu(false) }
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setViewMenu(false) }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+  }, [viewMenu])
+
+  useEffect(() => {
+    if (menuFor === null) return
+    const outside = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.closest('.chat-session-menu') || target.closest('.chat-session-actions'))) return
+      setMenuFor(null)
+    }
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuFor(null) }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+  }, [menuFor])
+
   if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
-  const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-  const previewBySession = new Map<string, string>()
-  for (const message of [...messages].sort((a, b) => b.at.localeCompare(a.at))) {
-    const id = message.sessionId ?? 'se_chief'
-    if (message.text.trim() && !previewBySession.has(id)) previewBySession.set(id, message.text.trim().replace(/\s+/g, ' '))
+  const filtered = sessions.filter((session) => filterMode === 'all' ? true : filterMode === 'active' ? session.state !== 'archived' : session.state === 'archived')
+  // Bots have exactly one conversation each; they belong to the agent rows above, not to the global session list (§6.3).
+  const listedSessions = chatListSessions(filtered, agents)
+  const byPinned = (items: Session[]) => [...items].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || b.lastAt.localeCompare(a.lastAt))
+  const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? t('chat.group.unknownAgent')
+  const workspaceName = (cwd?: string) => cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd : t('chat.group.noWorkspace')
+  interface SessionGroup { key: string; label: string; items: Session[] }
+  let groups: SessionGroup[] = []
+  if (groupMode === 'agent') {
+    const seen = new Set<string>()
+    for (const agent of agents) {
+      const items = listedSessions.filter((session) => session.agentId === agent.id)
+      if (items.length === 0) continue
+      seen.add(agent.id)
+      groups.push({ key: 'a:' + agent.id, label: agent.name, items: byPinned(items) })
+    }
+    const leftovers = listedSessions.filter((session) => !seen.has(session.agentId))
+    if (leftovers.length > 0) groups.push({ key: 'a:?', label: t('chat.group.unknownAgent'), items: byPinned(leftovers) })
+  } else if (groupMode === 'workspace') {
+    const map = new Map<string, Session[]>()
+    for (const session of listedSessions) {
+      const key = session.cwd ?? ''
+      const bucket = map.get(key)
+      if (bucket) bucket.push(session)
+      else map.set(key, [session])
+    }
+    groups = [...map.entries()].map(([cwd, items]) => ({ key: 'w:' + cwd, label: workspaceName(cwd || undefined), items: byPinned(items) }))
+      .sort((a, b) => (b.items[0]?.lastAt ?? '').localeCompare(a.items[0]?.lastAt ?? ''))
+  } else {
+    groups = [{ key: 'all', label: '', items: byPinned(listedSessions) }]
   }
+  // Agent rows still show the latest conversation of each agent; archived ones do not count.
+  const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+  // DSH-style title marquee: only when the title actually overflows, measured per hover (no re-render, CSS var driven).
+  const startMarquee = (row: HTMLElement) => {
+    const outer = row.querySelector<HTMLElement>('.chat-session-title')
+    const inner = row.querySelector<HTMLElement>('.chat-session-title-inner')
+    if (!outer || !inner) return
+    const distance = inner.scrollWidth - outer.clientWidth
+    if (distance <= 2) return
+    inner.style.setProperty('--maq-dist', `-${distance}px`)
+    inner.style.setProperty('--maq-dur', `${Math.min(9, Math.max(1.4, distance / 45))}s`)
+    inner.classList.add('is-marquee')
+  }
+  const stopMarquee = (row: HTMLElement) => {
+    const inner = row.querySelector<HTMLElement>('.chat-session-title-inner')
+    if (!inner) return
+    inner.classList.remove('is-marquee')
+    inner.style.removeProperty('--maq-dist')
+    inner.style.removeProperty('--maq-dur')
+  }
+  const copyId = (id: string) => {
+    const write = navigator.clipboard?.writeText(id)
+    if (write === undefined) { toast(id); return }
+    void write.then(() => toast(t('chat.copyId.done'))).catch(() => toast(id))
+  }
+  const totalShown = groups.reduce((n, group) => n + group.items.length, 0)
   return (
     <nav className="chat-list" aria-label={t('chat.list.label')}>
       <section className="chat-agent-section" aria-label={t('chat.agents')}>
-        <div className="chat-list-heading"><h3>{t('chat.agents')}</h3></div>
+        <div className="chat-list-heading"><h3>{t('chat.agents')}</h3><IconButton icon={Plus} size={16} label={t('chat.bot.add')} onClick={onAddBot} /></div>
         <div className="chat-agent-list">
           {agents.map((agent) => {
             const latest = visibleSessions.find((session) => session.agentId === agent.id)
-            return <button key={agent.id} className={cx('chat-agent-row', selectedAgentId === agent.id && 'is-sel')} aria-label={`${agent.name} · ${t(`status.agent.${agent.state}`)}`} aria-current={selectedAgentId === agent.id ? 'true' : undefined} onClick={() => onPickAgent(agent)} title={`${agent.role} · ${t(`status.agent.${agent.state}`)}`}>
+            // Device agents are natively multi-session: a transient "Idle/Working" flag says nothing useful. What the user
+            // needs is WHICH computer this agent runs on, so the subtitle is the device identity instead of the state.
+            const device = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
+            const deviceName = device?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : undefined)
+            // Only genuinely multi-session device runtimes (installed CLIs / device bots) get the computer as their subtitle;
+            // platform agents (Super Agent, server Bots) keep their conversation state next to the BOT badge.
+            const multiSession = agent.kind === 'cli' || agent.kind === 'device-bot'
+            const stateLabel = t(`status.agent.${agent.state}`)
+            const offline = agent.state === 'offline'
+            const presence = offline ? 'offline' : device?.state === 'intermittent' ? 'intermittent' : 'online'
+            const presenceLabel = t(`status.device.${presence}`)
+            const DevIcon = device ? platformIcon[device.platform] : undefined
+            return <button key={agent.id} className={cx('chat-agent-row', selectedAgentId === agent.id && 'is-sel')} aria-label={`${agent.name} · ${multiSession && deviceName ? `${deviceName} · ${presenceLabel}` : stateLabel}`} aria-current={selectedAgentId === agent.id ? 'true' : undefined} onClick={() => onPickAgent(agent)} title={[agent.role, multiSession ? deviceName : undefined, ...(multiSession && deviceName ? [presenceLabel, stateLabel] : [])].filter(Boolean).join(' · ')}>
               <AgentIcon agent={agent} />
-              <span className="chat-agent-copy"><span>{agent.name}</span><span className="chat-agent-status"><Dot state={agent.state} />{t(`status.agent.${agent.state}`)}</span></span>
+              <span className="chat-agent-copy"><span>{agent.name}</span>
+                <span className={cx('chat-agent-status', multiSession && deviceName && 'chat-agent-device', multiSession && deviceName && offline && 'is-offline')}>
+                  {multiSession && deviceName ? <><Dot state={presence} /><span className="chat-agent-presence-label">{presenceLabel}</span>{DevIcon && <DevIcon size={12} aria-hidden />}{deviceName}</> : <><Dot state={agent.state} />{stateLabel}</>}
+                  {isBot(agent) && <BotBadge />}
+                </span>
+              </span>
               {latest && <span className="chat-agent-session-dot"><StateDot s={latest} /></span>}
             </button>
           })}
         </div>
       </section>
       <section className="chat-session-section" aria-label={t('chat.sessions.all')}>
-        <div className="chat-list-heading"><h3>{t('chat.sessions.all')}</h3><span>{visibleSessions.length}</span></div>
+        <div className="chat-list-heading">
+          <h3>{t('chat.sessions.all')}</h3><span>{totalShown}</span>
+          <div className="chat-view-wrap" ref={viewMenuRef}>
+            <IconButton icon={MoreHorizontal} size={16} label={t('chat.list.options')} aria-expanded={viewMenu} onClick={() => setViewMenu((v) => !v)} />
+            {viewMenu && (
+              <div className="chat-view-menu" role="dialog" aria-label={t('chat.list.options')}>
+                <div className="chat-view-section">
+                  <div className="chat-view-label">{t('chat.group.title')}</div>
+                  {(['all', 'agent', 'workspace'] as const).map((mode) => (
+                    <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
+                      className={cx('chat-view-option', groupMode === mode && 'is-on')}
+                      onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
+                      {mode === 'all' ? <List size={14} aria-hidden /> : mode === 'agent' ? <Bot size={14} aria-hidden /> : <Folder size={14} aria-hidden />}
+                      <span className="chat-view-option-label">{t('chat.group.' + mode)}</span>
+                      {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                    </button>
+                  ))}
+                </div>
+                <div className="chat-view-sep" />
+                <div className="chat-view-section">
+                  <div className="chat-view-label">{t('chat.filter.title')}</div>
+                  {(['all', 'active', 'archived'] as const).map((mode) => (
+                    <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
+                      className={cx('chat-view-option', filterMode === mode && 'is-on')}
+                      onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
+                      {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
+                      <span className="chat-view-option-label">{t('chat.filter.' + mode)}</span>
+                      {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
         <ul className="chat-sessions-all">
-          {visibleSessions.map((session) => {
+          {groups.map((group) => (
+            <Fragment key={group.key}>
+              {group.label !== '' && <li className="chat-group-title" role="presentation">
+                <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
+                  onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
+                  {collapsedGroups[group.key] === true ? <ChevronRight size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+                  {groupMode === 'agent' ? <Bot size={13} aria-hidden /> : <Folder size={13} aria-hidden />}
+                  <span className="chat-group-label">{group.label}</span>
+                  <span className="chat-group-count">{group.items.length}</span>
+                </button>
+              </li>}
+              {(collapsedGroups[group.key] !== true || group.label === '') && group.items.map((session) => {
             const agent = agents.find((item) => item.id === session.agentId)
-            const preview = previews.get(session.id) || previewBySession.get(session.id) || ''
-            return <li key={session.id}>
-              <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)}
-                title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
-                <AgentIcon agent={agent} />
-                {unread[session.id] && <span className="chat-unread" role="img" aria-label={t('cx.unread')} />}<span className="chat-session-copy"><span className="chat-session-title" style={unread[session.id] ? { fontWeight: 600 } : undefined}>{session.title}</span><span className="chat-session-preview">{agent?.name}{preview ? ' · ' + preview : ''}</span></span>
-                <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
-              </button>
+            const isPinned = pinned.has(session.id)
+            const canFork = agent?.fork === 'native'
+            const runningNow = session.state === 'running'
+            const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
+            const statusKind: 'running' | 'interrupted' | 'unread' | 'time' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'time'
+            return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned')} data-session={session.id} data-pinned={isPinned || undefined}
+              onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
+              {editingId === session.id ? (
+                <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); const v = editText.trim(); if (!v) return; onRename(session.id, v); setEditingId(null) }}>
+                  <input className="input" autoFocus value={editText} aria-label={t('chat.rename.title')} placeholder={t('chat.new.namePh')}
+                    onChange={(e) => setEditText(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Escape') setEditingId(null) }}
+                    onBlur={() => setEditingId(null)} />
+                </form>
+              ) : (
+                <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
+                  title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
+                  {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
+                  <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled')} style={statusKind === 'unread' ? { fontWeight: 600 } : undefined}>{isPinned && <Pin size={11} className="chat-session-pinmark" aria-hidden />}<span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+                  <span className={cx('chat-session-status', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : fullDate(session.lastAt, lang)}>
+                    {statusKind === 'running'
+                      ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
+                      : statusKind === 'interrupted'
+                        ? <AlertTriangle size={13} aria-label={t('chat.interrupted')} />
+                        : statusKind === 'unread'
+                          ? <span className="chat-unread" role="img" aria-label={t('cx.unread')} />
+                          : <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>}
+                  </span>
+                </button>
+              )}
+              {editingId !== session.id && (
+                <div className="chat-session-actions" role="group" aria-label={t('chat.actions')}>
+                  <button type="button" className="chat-session-act" aria-label={isPinned ? t('chat.pin.off') : t('chat.pin.on')} title={isPinned ? t('chat.pin.off') : t('chat.pin.on')} aria-pressed={isPinned} onClick={() => onPin(session.id)}><Pin size={14} aria-hidden /></button>
+                  <button type="button" className="chat-session-act" aria-label={t('chat.menu.archive')} title={t('chat.menu.archive')} onClick={() => onArchive(session.id)}><Archive size={14} aria-hidden /></button>
+                  <button type="button" className="chat-session-act" aria-label={t('common.more')} title={t('common.more')} aria-expanded={menuFor === session.id} onClick={() => setMenuFor(menuFor === session.id ? null : session.id)}><MoreHorizontal size={14} aria-hidden /></button>
+                </div>
+              )}
+              {menuFor === session.id && (
+                <div className="chat-session-menu" role="menu">
+                  <button role="menuitem" onClick={() => { setMenuFor(null); setEditingId(session.id); setEditText(isUntitled(session.title) ? '' : session.title) }}>{t('chat.menu.rename')}</button>
+                  <button role="menuitem" disabled={!canFork} title={canFork ? undefined : t('chat.fork.unsupported')}
+                    onClick={() => { if (!canFork) return; setMenuFor(null); onFork(session, agent) }}><GitFork size={13} aria-hidden />{t('chat.fork.action')}</button>
+                  <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
+                </div>
+              )}
             </li>
           })}
-          {!visibleSessions.length && <li className="chat-none">{t('chat.list.none')}</li>}
+            </Fragment>
+          ))}
+          {totalShown === 0 && <li className="chat-none">{t('chat.list.none')}</li>}
         </ul>
       </section>
     </nav>
@@ -260,6 +709,12 @@ function AgentIcon({ agent }: { agent?: Agent }) {
   return <span className="chat-agent-icon" aria-hidden><Icon size={18} strokeWidth={1.75} /></span>
 }
 
+/** `BOT` marker: an agent that keeps exactly one permanent conversation (super | server-bot). */
+function BotBadge() {
+  const t = useT()
+  return <span className="chat-bot-badge" role="img" aria-label={t('chat.bot.badge')} title={t('chat.bot.badge')}>BOT</span>
+}
+
 /** Session state as a single dot with an accessible label; idle sessions get an invisible spacer so titles align. */
 function StateDot({ s }: { s: Session }) {
   const t = useT()
@@ -269,149 +724,314 @@ function StateDot({ s }: { s: Session }) {
   return <span className="chat-sdot" role="img" aria-label={t(m[1])} title={t(m[1])}><Dot state={m[0]} /></span>
 }
 
+/* ---------------- resizable panes ---------------- */
+const LAYOUT_KEY = 'aa.chat-layout.v1'
+const viewPref = (): { group: 'all' | 'agent' | 'workspace'; filter: 'all' | 'active' | 'archived' } => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-view.v1') || '{}'); return { group: v.group === 'agent' || v.group === 'workspace' ? v.group : 'all', filter: v.filter === 'all' || v.filter === 'archived' ? v.filter : 'active' } } catch { return { group: 'all', filter: 'active' } } }
+const clampWidth = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
+const defaultInspectorWidth = (): number => (typeof window === 'undefined' ? 380 : Math.round(Math.min(400, Math.max(360, window.innerWidth * 0.3))))
+
+/** Session list + right inspector widths: drag with pointer capture, paint through CSS vars (one rAF), persist on release. */
+function usePaneWidths() {
+  const [listW, setListW] = useState<number>(() => {
+    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 260 } catch { return 260 }
+  })
+  const [inspectorW, setInspectorW] = useState<number>(() => {
+    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.inspectorW === 'number' ? clampWidth(v.inspectorW, 300, 640) : defaultInspectorWidth() } catch { return defaultInspectorWidth() }
+  })
+  const widths = useRef({ list: listW, inspector: inspectorW })
+  useEffect(() => { widths.current = { list: listW, inspector: inspectorW } }, [listW, inspectorW])
+  useEffect(() => {
+    document.documentElement.style.setProperty('--chat-list-w', listW + 'px')
+    document.documentElement.style.setProperty('--cx-inspector-w', inspectorW + 'px')
+  }, [listW, inspectorW])
+  useEffect(() => {
+    try { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ listW, inspectorW })) } catch { /* storage blocked: the width still applies this session */ }
+  }, [listW, inspectorW])
+  const startDrag = useCallback((side: 'list' | 'inspector') => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    const handle = e.currentTarget
+    const startX = e.clientX
+    const base = side === 'list' ? widths.current.list : widths.current.inspector
+    const min = side === 'list' ? 200 : 300
+    const max = side === 'list' ? 420 : 640
+    let next = base
+    let frame = 0
+    handle.setPointerCapture?.(e.pointerId)
+    handle.classList.add('is-dragging')
+    document.body.classList.add('is-pane-resizing')
+    const apply = () => {
+      frame = 0
+      document.documentElement.style.setProperty(side === 'list' ? '--chat-list-w' : '--cx-inspector-w', next + 'px')
+      if (side === 'list') widths.current.list = next
+      else widths.current.inspector = next
+    }
+    const move = (ev: PointerEvent) => {
+      const delta = side === 'list' ? ev.clientX - startX : startX - ev.clientX
+      next = clampWidth(base + delta, min, max)
+      if (frame === 0) frame = requestAnimationFrame(apply)
+    }
+    const end = () => {
+      if (frame !== 0) { cancelAnimationFrame(frame); apply() }
+      handle.classList.remove('is-dragging')
+      document.body.classList.remove('is-pane-resizing')
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      setListW(widths.current.list)
+      setInspectorW(widths.current.inspector)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+  }, [])
+  return { listW, inspectorW, startListDrag: startDrag('list'), startInspectorDrag: startDrag('inspector') }
+}
+
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, onTitle, onBack, onNew, onStopExternal, onResult, onArchive, go }: {
+function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
   session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
-  onBack: () => void; onNew: () => void; onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onArchive: () => void; go: PageProps['go']
-; onTitle?: (title: string) => void}) {
+  onNew: () => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
+  onRename: (title: string) => void; onSessionsChanged: () => void
+  onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
+  /** Drag handle for the right inspector width (kept on the desktop panes). */
+  onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
+; onTitle?: (title: string) => void
+  /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend }) {
   const t = useT(); const lang = useLang()
   const { toast, online } = useStore()
   const tl = useTodoLaunch()
+  const patchSession = useSessionPatch()
   const sid = session.id
-  const [menu, setMenu] = useState(false)
-  const menuRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!menu) return
-    const outside = (e: PointerEvent) => { if (!menuRef.current?.contains(e.target as Node)) setMenu(false) }
-    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') { setMenu(false); menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus() } }
-    document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
-  }, [menu])
-
+  // Composer takeover: which pending request the user folded away (null = expanded). A new request expands.
+  const [foldedDecision, setFoldedDecision] = useState<string | null>(null)
+  // Optimistic send: bubble + ticking "working" header appear the instant send is pressed, before the hub/device react.
+  // `turnBase` is the turn this send will create; its header borrows our send time so the timer never restarts when the
+  // engine finally starts (and the indicator never blanks while waiting for the first turn event).
+  const [sendMark, setSendMark] = useState<{ text: string; at: number; turnBase: number; echoed: boolean } | undefined>(
+    initialPendingSend ? { ...initialPendingSend, turnBase: 1, echoed: false } : undefined,
+  )
+  const [renameOpen, setRenameOpen] = useState(false)
+  const [renameText, setRenameText] = useState('')
   const liveOn = useLiveMode()
   const ls = useLiveSession(liveOn ? sid : undefined)
   const events = liveOn ? ls.events : runs.data.events[sid]
   const tr = useMemo(() => foldEvents([...chatToEvents(base), ...(events ?? [])]), [base, events])
-  const running = liveOn ? (ls.meta?.state ?? session.state) === 'running' || tr.state === 'running' : runs.live.includes(sid)
-  const extBusy = !running && session.state === 'running' && agent.kind !== 'super'
+  /** Highest turn number seen (turns is a sparse Record keyed by turn number, not an array). */
+  const lastTurnNumber = useMemo(() => Math.max(0, ...Object.keys(tr.turns).map((k) => Number(k))), [tr.turns])
+  // Right-hand inspector (contract §2): subagent catalog + files the agent opened. Enabled in demo mode too — the
+  // pure derivation works on whatever events this conversation has; the hub API calls are inert without a hub.
+  const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, cwd: ls.meta?.cwd ?? session.cwd })
+  // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
+  const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
+  // The real user message arrived: stop painting the optimistic bubble, but KEEP the send mark for the timer/hand-off.
+  useEffect(() => {
+    if (!sendMark || sendMark.echoed) return
+    if (viewNodes.some((n) => n.k === 'user' && n.from === 'you' && n.text.trim() === sendMark.text.trim() && n.at >= sendMark.at - 10_000))
+      setSendMark((cur) => (cur ? { ...cur, echoed: true } : cur))
+  }, [viewNodes, sendMark])
+  // Safety net: a send that never reaches the hub (and never starts a turn) must not tick forever.
+  useEffect(() => {
+    if (!sendMark || lastTurnNumber >= sendMark.turnBase) return
+    const id = window.setTimeout(() => setSendMark((cur) => (cur && cur.at === sendMark.at ? undefined : cur)), 60_000)
+    return () => window.clearTimeout(id)
+  }, [sendMark, lastTurnNumber])
+  // Live truth first: the sessions LIST can be up to a poll interval stale, so `session.state` here would keep the composer
+  // saying "running, messages will queue" for up to ~12s after a turn had already ended. The mux `meta` frame is per-event.
+  const liveState = liveOn ? (ls.meta?.state ?? session.state) : session.state
+  const running = liveOn ? liveState === 'running' || tr.state === 'running' : runs.live.includes(sid)
+  // One timer from the send press: the turn this send created starts its header at `sendMark.at` instead of the later
+  // `turn_started` timestamp (engine boot time is part of what the user is waiting for). The provisional header below stays
+  // on screen until that real turn header has content, so there is never a blank gap between "mock working" and real work.
+  const displayTurns = useMemo(() => {
+    const t = sendMark ? tr.turns[sendMark.turnBase] : undefined
+    if (!sendMark || !t || t.startedAt <= sendMark.at) return tr.turns
+    return { ...tr.turns, [sendMark.turnBase]: { ...t, startedAt: sendMark.at } }
+  }, [tr.turns, sendMark])
+  const sendTurn = sendMark ? tr.turns[sendMark.turnBase] : undefined
+  const workDone = sendTurn?.endedAt !== undefined
+  // No replacement: the header keeps ticking from the send press for the whole turn (the transcript swaps its running header
+  // for this same clock); it only stops when the turn ends and the completed header takes over.
+  const pendingForTranscript = liveOn && sendMark
+    ? {
+        text: sendMark.text, at: sendMark.at, showHeader: !workDone,
+        // Keep the optimistic bubble if the echoed user node is not actually in the transcript (a cold cache/stream can
+        // report the echo before history includes it). The old condition hid the bubble and left the sent text invisible.
+        showBubble: !sendMark.echoed || !viewNodes.some((n) => n.k === 'user' && n.from === 'you' && n.text.trim() === sendMark.text.trim()),
+      }
+    : undefined
+  const extBusy = !running && liveState === 'running' && !isBot(agent)
   const queue = liveOn ? [] : runs.data.queue[sid] ?? []   // live: the hub owns the queue (ls.queue / session.queued)
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
+  const runtimeInfo = [...tr.nodes].reverse().find(n=>n.k==='info'&&n.model)
+  const actualModel = runtimeInfo?.k==='info'&&runtimeInfo.model ? runtimeInfo.model : agent.model
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
   const todos = tl.todosOf(sid)
-  const chief = agent.kind === 'super'
+  // A Bot (super | server-bot) runs on the platform runtime, not a CLI: permission tiers, the workspace directory and
+  // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
+  const isBotAgent = isBot(agent)
   const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
   const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
   const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
+  // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
+  const catalog = useAgentCatalog(liveOn && agent.deviceId ? agent.id : undefined, agent.deviceId)
+  const liveModelValue = ls.meta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
+  const liveEffortValue = ls.meta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
+  const catalogNote = catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
+  const configureSession = (patch: { model?: string; effort?: string }) => {
+    if (catalog.data && !catalog.data.canSwitch) { toast(t('cx.model.nextSession')); return }
+    void patchSession(sid, patch)
+      .then(() => { void catalog.refresh(); onSessionsChanged() })
+      .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+  }
   const offline = agent.state === 'offline'
+  // The workspace control reads and writes the AGENT's device only: no device / offline / a running turn keeps it disabled,
+  // and the trigger explains why instead of silently doing nothing.
+  const workspaceDisabled = running || offline || !online || !agent.deviceId
+  const workspaceReason = !agent.deviceId ? t('chat.workspace.noDevice') : offline || !online ? t('chat.workspace.offline') : running ? t('chat.workspace.busy') : undefined
   const liveConn = liveOn ? ls.conn : undefined
   const liveLastLiveAt = liveOn ? ls.lastLiveAt : null
+  // Right after a send: our bubble is on screen but the engine has not started a turn yet (Codex opens its app-server /
+  // thread first). Say so instead of showing a silent, apparently-dead conversation.
+  const lastNode = tr.nodes.at(-1)
+  const awaitingStart = liveOn && !running && !offline && lastNode?.k === 'user' && lastNode.from === 'you'
+    && !tr.nodes.some((n) => n.k === 'assistant' || n.k === 'tool' || n.k === 'thought' || n.k === 'plan')
   const notes = [
-    !online ? t('chat.netOffline', { name: agent.name }) : offline ? t('chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : '',
+    !online ? t('chat.netOffline', { name: agent.name }) : offline ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
   ].filter(Boolean)
-  const holder = cli && session.writes && session.cwd ? sessions.find((x) => x.cwd === session.cwd && x.writes && x.id !== session.id && x.state !== 'archived' && x.startedBy !== 'device') : undefined
-  const roReason = cli && offline ? t('cx.ro.offline', { name: agent.name }) : holder ? t('cx.ro.lease', { title: holder.title }) : ''
+  const roReason = !isBotAgent && cli && offline ? t('cx.ro.offline', { name: agent.name }) : ''
   const liveUi = (rid: string) => dockUi(t, ls.answers.stateOf(rid), () => { void ls.answers.recheck(rid) })
-  // Live, late-joining client: the snapshot lists requests the folded transcript has no node for (raised before the window). Render what the summary
-  // holds (real options / question texts) or degrade to a generic "open it on the device" card; never invent options.
-  const knownIds = new Set(tr.nodes.flatMap((n) => (n.k === 'approval' || n.k === 'question' ? [n.id] : [])))
-  const lateCard = liveOn && !tr.pendingApproval && !tr.pendingQuestion ? pendingCards(ls.pending, knownIds)[0] : undefined
-  const unknownId = liveOn ? tr.pendingUnknown?.id ?? (lateCard?.kind === 'unknown' ? lateCard.id : undefined) : undefined
-  const dock = !lateCard ? null
-    : lateCard.kind === 'approval' ? <ApprovalDock node={{ k: 'approval', id: lateCard.id, action: '', options: lateCard.options.filter((o): o is { id: string; kind: 'allow_once' | 'allow_always' | 'deny'; name: string } => o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'deny'), state: 'pending', at: 0, turn: 0 }}
-        onDecide={(d, optionId) => void ls.answers.submit(lateCard.id, { decision: d, ...(optionId ? { optionId } : {}) })} ui={liveUi(lateCard.id)} />
-    : lateCard.kind === 'question' ? <QuestionDock node={{ k: 'question', id: lateCard.id, questions: lateCard.questions.map((q) => ({ ...q, options: [] })), at: 0, turn: 0 }} onAnswer={(_l, ids) => void ls.answers.submit(lateCard.id, { answers: ids })} ui={liveUi(lateCard.id)} />
-    : null
-  // an unknown kind cannot be answered here: a card above the composer (the composer stays usable; the request may be stale)
-  const generic = unknownId ? <GenericPendingDock id={unknownId} ui={{ ...liveUi(unknownId), busy: false, recheck: { label: t('live.answer.recheck'), busy: ls.answers.stateOf(unknownId).phase === 'rechecking', onClick: () => { void ls.answers.recheck(unknownId) } } }} /> : null
+  // ONE pending queue for the session: fold-order requests (question, approval, unknown) merged with the
+  // late-join snapshot (`pendingRequestDetails`) and de-duplicated by request id. Agent kind never branches here.
+  const pending = useMemo<DecisionItem[]>(() => {
+    const items: DecisionItem[] = []
+    for (const n of tr.nodes) {
+      if (n.k === 'question' && !n.answers && !n.expired) items.push({ kind: 'question', id: n.id, at: n.at, node: n })
+      else if (n.k === 'approval' && n.state === 'pending') {
+        if (n.requestKind === 'unknown') items.push({ kind: 'unknown', id: n.id, at: n.at })
+        else items.push({ kind: 'approval', id: n.id, at: n.at, node: n })
+      }
+    }
+    // Snapshot entries the fold has no node for (raised before this client joined) join the same queue.
+    const known = new Set(tr.nodes.flatMap((n) => (n.k === 'approval' || n.k === 'question' ? [n.id] : [])))
+    for (const card of liveOn ? pendingCards(ls.pending, known) : []) {
+      if (card.kind === 'approval') {
+        items.push({ kind: 'approval', id: card.id, at: 0, node: { k: 'approval', id: card.id, action: card.action ?? '', detail: card.detail, options: card.options.filter((o): o is { id: string; kind: 'allow_once' | 'allow_always' | 'deny'; name: string } => o.kind === 'allow_once' || o.kind === 'allow_always' || o.kind === 'deny'), state: 'pending', at: 0, turn: 0 } })
+      } else if (card.kind === 'question') {
+        items.push({ kind: 'question', id: card.id, at: 0, node: { k: 'question', id: card.id, questions: card.questions, ...(card.persistent ? { persistent: true } : {}), at: 0, turn: 0 } })
+      } else {
+        items.push({ kind: 'unknown', id: card.id, at: 0 })
+      }
+    }
+    return orderPending(items)
+  }, [tr.nodes, liveOn, ls.pending])
+  const decisionHandlers: DecisionHandlers = liveOn
+    ? {
+      // Requests the web cannot answer keep the composer usable; "Check again" re-reads the hub's snapshot.
+      ui: (rid) => {
+        const base = liveUi(rid)
+        const item = pending.find((p) => p.id === rid)
+        if (item?.kind !== 'unknown') return base
+        return { ...base, busy: false, recheck: { label: t('live.answer.recheck'), busy: ls.answers.stateOf(rid).phase === 'rechecking', onClick: () => { void ls.answers.recheck(rid) } } }
+      },
+      decide: (node, d, optionId) => { void ls.answers.submit(node.id, { decision: d, ...(optionId ? { optionId } : {}) }) },
+      answer: (node, _labels, ids) => { void ls.answers.submit(node.id, { answers: ids }) },
+    }
+    : {
+      decide: (node, d) => runs.answerApproval(sid, node.id, d),
+      answer: (node, labels) => runs.answerQuestion(sid, node.id, labels),
+    }
+  // Folded state is per current request: answering it reveals the next one expanded.
+  const decisionHead = pending[0]?.id
+  const folded = decisionHead !== undefined && foldedDecision === decisionHead
   const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
     const body = text || attachments.map((a) => a.name).join(', ')
-    // The agent (or the chief) names an untitled session from its first message; mocked here as a short summary of it.
-    if (session.title === t('chat.new.untitled')) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
+    // Demo: the agent names an untitled session from its first message (mocked). Live: the hub owns titles — refresh the list
+    // after the first message so the auto/engine title shows up.
+    if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
     if (liveOn) {
+      // Paint the bubble + "working" header now; the mark lives until the created turn's real header has content, so the
+      // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
+      setSendMark({ text: body, at: Date.now(), turnBase: lastTurnNumber + 1, echoed: false })
       // attachments are not part of the hub message API yet (InputAttachment needs a blob ref): text only
-      ls.send(body).then((r) => { if (r.landed === 'queue') toast(t('chat.queued.toast')); else if (r.landed === 'rejected') toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' }) })
-        .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+      ls.send(body).then((r) => {
+        if (r.landed === 'queue') toast(t('chat.queued.toast')); else if (r.landed === 'rejected') { setSendMark(undefined); toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' }) }
+        onSessionsChanged()
+      })
+        .catch((e) => { setSendMark(undefined); toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) })
       return
     }
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
   const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
 
+  const composer = (
+    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+      // Bot: platform tools granted per device — never the CLI "read-only" line (§6.4). Model/effort still come from the catalogue.
+      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
+      catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
+      catalogNote={catalogNote} onConfigure={configureSession}
+      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
+      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact' && !liveOn) runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+      allowNew={!isBotAgent}
+      permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
+        onChange={(mode) => { void patchSession(sid, { permissionMode: mode }).then(onSessionsChanged).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) }} /> : undefined}
+      footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={ls.meta?.cwd ?? session.cwd}
+        disabled={workspaceDisabled} disabledReason={workspaceReason}
+        // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
+        onChange={(cwd) => onCwd(cwd)} /> : undefined}
+      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
+  )
   return (
-    <section className="chat-conv" aria-label={t('chat.conv.label', { name: chief ? agent.name : session.title })}>
-      <header className="chat-head">
-        {phone && <IconButton icon={Menu} label={t('chat.list.label')} onClick={onBack} />}
-        {session.cwd && <span className="chat-workspace clamp-1" title={session.cwd}><FolderGit2 size={14} aria-hidden />{session.cwd}</span>}
-        <span className="grow" />
-        {liveConn && <ConnBadge state={liveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
-        <ChatTools go={go} onNew={onNew} />
-        <div className="chat-menu-wrap" ref={menuRef}>
-          <IconButton icon={MoreHorizontal} label={t('common.more')} aria-expanded={menu} onClick={() => setMenu(!menu)} />
-          {menu && <div className="chat-menu" role="menu">
-            {session.taskId && <button role="menuitem" onClick={() => { setMenu(false); go('console', 'tasks') }}>{t('chat.menu.task')}</button>}
-            <button role="menuitem" onClick={() => { setMenu(false); go('settings', 'agents') }}>{t('chat.menu.agent')}</button>
-            <button role="menuitem" onClick={() => { setMenu(false); onArchive() }}><Archive size={14} aria-hidden />{t('chat.menu.archive')}</button>
-          </div>}
-        </div>
-      </header>
+    <>
+    <WindowBarContent slot="tools">
+      {liveConn && liveConn !== 'live' && <ConnBadge state={liveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
+    </WindowBarContent>
+    <WindowBarContent slot="panel">
+      {inspector.wide && <IconButton className="strip-action" size={18} icon={PanelRight} label={t('insp.toggle')}
+        aria-expanded={inspector.visible} aria-pressed={inspector.visible} onClick={inspector.togglePanel} />}
+    </WindowBarContent>
+    <section className="chat-conv" aria-label={t('chat.conv.label', { name: isBotAgent ? agent.name : sessionTitle(session.title, t) })}>
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
-      <Transcript nodes={tr.nodes} running={running} chiefSession={chief} canResult={todos.length > 0} onResult={onResult} go={go}
-        loading={loading ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
+      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} go={go}
+        onOpenFile={inspector.openFile}
+        hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? () => void ls.loadOlder() : undefined}
+        loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
-      {generic}
-      {dock ?? (tr.pendingApproval ? <ApprovalDock node={tr.pendingApproval} onDecide={(d, optionId) => (liveOn ? void ls.answers.submit(tr.pendingApproval!.id, { decision: d, ...(optionId ? { optionId } : {}) }) : runs.answerApproval(sid, tr.pendingApproval!.id, d))} ui={liveOn ? liveUi(tr.pendingApproval.id) : undefined} />
-        : tr.pendingQuestion ? <QuestionDock node={tr.pendingQuestion} onAnswer={(labels, ids) => (liveOn ? void ls.answers.submit(tr.pendingQuestion!.id, { answers: ids }) : runs.answerQuestion(sid, tr.pendingQuestion!.id, labels))} ui={liveOn ? liveUi(tr.pendingQuestion.id) : undefined} />
-        : roReason && !running ? <ReadOnlyDock reason={roReason} actionLabel={holder ? t('cx.ro.open') : t('cx.ro.settings')} onAction={() => (holder ? go('chat', holder.id) : go('settings', 'agents'))} />
-        : <>
+      {pending.length > 0 ? (
+        <>
           <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
             onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
-          <Composer name={chief ? agent.name : session.title} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
-            onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
-            onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
-            attachDisabled={liveOn ? t('live.att.unavailable') : undefined} />
-        </>)}
+          {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
+          <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded}
+            onToggle={(next) => setFoldedDecision(next && decisionHead ? decisionHead : null)} />
+          {folded ? composer : null}
+        </>
+      ) : roReason && !running ? (
+        <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
+      ) : (
+        <>
+          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
+            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+          {composer}
+        </>
+      )}
+      <Overlay open={renameOpen} onClose={() => setRenameOpen(false)} title={t('chat.rename.title')}>
+        <form className="stack gap-4" onSubmit={(e) => { e.preventDefault(); const v = renameText.trim(); if (!v) return; onRename(v); setRenameOpen(false) }}>
+          <div><label className="field-label" htmlFor="chat-rename">{t('chat.rename.label')}</label>
+            <input id="chat-rename" className="input" value={renameText} onChange={(e) => setRenameText(e.target.value)} placeholder={t('chat.new.namePh')} autoFocus /></div>
+          <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+            <Button variant="ghost" onClick={() => setRenameOpen(false)}>{t('common.cancel')}</Button>
+            <Button variant="primary" type="submit" disabled={!renameText.trim()}>{t('chat.rename.save')}</Button>
+          </div>
+        </form>
+      </Overlay>
     </section>
-  )
-}
-
-/* ---------------- new session ---------------- */
-function NewSession({ agent, sessions, onClose, onCreate }: { agent: Agent; sessions: Session[]; onClose: () => void; onCreate: (a: Agent, title: string, cwd: string, writes: boolean) => void }) {
-  const t = useT()
-  const [connect, setConnect] = useState(false)
-  const { devices } = useStore()
-  const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
-  const dirs = Array.from(new Set(sessions.filter((s) => s.agentId === agent.id && s.cwd).map((s) => s.cwd!)))
-  const [cwd, setCwd] = useState(dirs[0] ?? '')
-  const [writes, setWrites] = useState(true)
-  const writer = cwd ? sessions.find((s) => s.cwd === cwd && s.writes && s.state !== 'archived') : undefined
-  const dev = devices.find((d) => d.id === agent.deviceId)
-  return (
-    <Overlay open onClose={onClose} title={t('chat.new.title', { name: agent.name })}>
-      <ConnectAgent open={connect} onClose={() => setConnect(false)} />
-      <div className="stack gap-4">
-        {dev && <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('chat.new.where', { device: dev.name })}</p>}
-        {cli && (
-          <div><label className="field-label" htmlFor="chat-new-cwd">{t('chat.new.cwd')}</label>
-            <input id="chat-new-cwd" className="input chat-mono" list="chat-new-dirs" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="~/code/…" />
-            <datalist id="chat-new-dirs">{dirs.map((d) => <option key={d} value={d} />)}</datalist></div>
-        )}
-        {cli && (
-          <fieldset className="chat-new-mode">
-            <legend className="field-label">{t('chat.new.mode')}</legend>
-            <label className={cx('chat-radio', writer && 'is-disabled')}><input type="radio" name="mode" checked={writes && !writer} disabled={!!writer} onChange={() => setWrites(true)} /><span><b>{t('chat.new.write')}</b><small>{writer ? t('chat.new.writeTaken', { title: writer.title }) : t('chat.new.writeHint')}</small></span></label>
-            <label className="chat-radio"><input type="radio" name="mode" checked={!writes || !!writer} onChange={() => setWrites(false)} /><span><b>{t('chat.new.read')}</b><small>{t('chat.new.readHint')}</small></span></label>
-          </fieldset>
-        )}
-        <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-          <Button variant="ghost" onClick={() => setConnect(true)}>{t('cx.connect.open')}</Button>
-          <span className="grow" />
-          <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button variant="primary" onClick={() => onCreate(agent, '', cwd.trim(), writes && !writer)}>{t('chat.new.create')}</Button>
-        </div>
-      </div>
-    </Overlay>
+    {inspector.visible && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
+    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} engineRef={session.agentId.split(':').pop() === 'dsh' ? session.engineRef : undefined} deviceId={agent.deviceId ?? undefined} cwd={session.cwd} events={events ?? []} go={go} />}
+    </>
   )
 }

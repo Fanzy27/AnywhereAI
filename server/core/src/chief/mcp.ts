@@ -36,10 +36,10 @@ export class McpServer {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
           return { jsonrpc: '2.0', id: id ?? null, result: { protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: this.info,
-            instructions: 'Hub tools for the super agent: agent_list / agent_sessions / agent_digest (read), agent_send / session_* / task_* (act), agent_ask (never disturbs the target). Errors are {ok:false, code, retryable, hint}.' } }
+            instructions: 'Hub tools. The built-in Super Agent sees agent_*/session_*/task_*/device_* plus candidates_pending/proposal_create/notify_anywhere; it maintains documents with native file tools (vault_* read helpers are only for monitor bots). A monitor bot only sees its granted tools. Errors are {ok:false, code, retryable, hint}.' } }
         }
         case 'ping': return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
-        case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: this.router.list().map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }
+        case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: (await this.router.listFor(who)).map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }
         case 'tools/call': {
           const q = z.object({ name: z.string().min(1).max(64), arguments: z.record(z.string(), z.unknown()).optional() }).safeParse(params)
           if (!q.success) return isNotification ? undefined : err(id, -32602, 'Invalid params', { issues: q.error.issues.map((i) => i.message) })

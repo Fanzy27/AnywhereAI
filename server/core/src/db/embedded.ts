@@ -4,10 +4,12 @@
  * exercise row locks / concurrent transactions / LISTEN across connections; embedded-postgres can, and keeps migrations identical to production.
  */
 import EmbeddedPostgres from 'embedded-postgres'
-import { mkdtemp, rm, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, mkdir, readFile, stat } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { writeFileAtomic } from '../util/atomic.ts'
 
 export interface EmbeddedDb { url: string; port: number; dir: string; stop(): Promise<void> }
 
@@ -27,13 +29,28 @@ export async function startEmbedded(opts: { dir?: string; port?: number; keep?: 
   const dir = opts.dir ?? (await mkdtemp(join(tmpdir(), 'aa-pg-')))
   await mkdir(dir, { recursive: true })
   const port = opts.port ?? (await freePort())
-  const password = 'aa-dev-' + Math.random().toString(36).slice(2)
+  const persistent = opts.keep === true
+  const dataDir = join(dir, 'data')
+  const initialised = await stat(join(dataDir, 'PG_VERSION')).then(() => true, (e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return false; throw e })
+  const passwordFile = join(dir, 'password')
+  let password: string
+  if (persistent) {
+    try { password = (await readFile(passwordFile, 'utf8')).trim() }
+    catch (e) {
+      if (initialised || (e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('persistent embedded PG needs its private password file; refusing to reinitialise existing data')
+      password = randomBytes(32).toString('base64url')
+      await writeFileAtomic(passwordFile, password + '\n')
+    }
+    if (password.length < 16) throw new Error('invalid persistent embedded PG password file')
+  } else password = randomBytes(32).toString('base64url')
+  // Scratch tests trade durability for speed. Persistent deployments retain PostgreSQL's fsync/WAL guarantees.
+  const tuning = persistent ? ['-c', 'max_connections=30', '-c', 'shared_buffers=64MB'] : ['-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off', '-c', 'max_connections=100']
   const pg = new EmbeddedPostgres({
-    databaseDir: join(dir, 'data'), user: 'postgres', password, port, persistent: opts.keep === true,
-    initdbFlags: ['--encoding=UTF8', '--locale=C'], postgresFlags: ['-c', 'listen_addresses=127.0.0.1', '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off', '-c', 'max_connections=100'],
+    databaseDir: dataDir, user: 'postgres', password, port, persistent,
+    initdbFlags: ['--encoding=UTF8', '--locale=C'], postgresFlags: ['-c', 'listen_addresses=127.0.0.1', ...tuning],
     onLog: () => {}, onError: () => {},
   })
-  await pg.initialise()
+  if (!initialised) await pg.initialise()
   await pg.start()
   const url = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`
   return {
