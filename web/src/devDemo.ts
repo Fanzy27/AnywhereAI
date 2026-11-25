@@ -1,6 +1,7 @@
 // Dev only: `?aa-demo` skips first-run onboarding so a phone simulator / device can open the demo data directly.
+// `VITE_AA_DEMO=force` (simulator builds of the native shell, which cannot pass a query) skips it without the query.
 // Imported first by main.tsx (ES imports are hoisted; prefs are read at module load).
-if ((import.meta.env.DEV || import.meta.env.VITE_AA_DEMO === '1') && new URLSearchParams(location.search).has('aa-demo')) {
+if (import.meta.env.VITE_AA_DEMO === 'force' || ((import.meta.env.DEV || import.meta.env.VITE_AA_DEMO === '1') && new URLSearchParams(location.search).has('aa-demo'))) {
   try {
     const cur = JSON.parse(localStorage.getItem('aa.settings.v1') ?? '{}')
     localStorage.setItem('aa.settings.v1', JSON.stringify({ ...cur, onboardingDone: true, packApplied: true, lang: cur.lang ?? 'zh' }))

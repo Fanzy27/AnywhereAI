@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-11-25
-- **阶段**：手机端（iOS 优先）界面改版已实现（`docs/frontend/mobile-redesign-2026-11-25.md`），mobile-ux-qa 27/27、bugfix-browser-qa 25/25；iOS 模拟器复核待 iOS 26.5 运行时装好后进行。此前：主动性 / 文档权限 / DSH 侧栏 / Codex 原生接入轮已实现并部署（core `docsaccess-nov25`、chief `proactive3-nov24`）。
+- **阶段**：手机端（iOS 优先）界面改版已实现（`docs/frontend/mobile-redesign-2026-11-25.md`），mobile-ux-qa 27/27、bugfix-browser-qa 25/25；`mobile/ios` 已从 CocoaPods 换成 Swift Package Manager，iOS 26.5 模拟器编译通过；模拟器内目视复核待用户授权设备后进行。此前：主动性 / 文档权限 / DSH 侧栏 / Codex 原生接入轮已实现并部署（core `docsaccess-nov25`、chief `proactive3-nov24`）。
 - **一句话**：手机端改为 iOS 式外壳（磨砂顶栏和标签栏、大标题、分组列表、会话全屏推入和边缘右滑返回、16px 输入框、审批底部面板），桌面不变；此前：会话列表改为 DSH 式 hover 三动作（固定/归档/更多：重命名/分叉/复制 ID）、顶部工具条删减；Codex 与 DSH 设备 Agent 的原生分叉已接入（只读新会话）；模型/思考强度可按设备目录真实选择；项目目录可多设备选择/新建并原地切换；工具参数与计划/通知等事件正确渲染；提问/审批进收件箱；会话标题自动命名/可重命名；总管会话可创建、presence 不再进对话、设备工具（fs/notify/可选 exec）经 MCP 可调用；**信息源监控管线（切窗→初筛→候选→文档/待办/提案→两段审批）已实现并有真实 HTTP+PG 测试**；**右侧检查器（子智能体面板 + 文件阅读器）已落地并真机复核**；**文档界面改版（统一目录 + 看板 + 新建模板/目录）已落地并真机复核（纯前端）**；本轮改动未提交 git。
 
 ## 2. 仓库结构
@@ -20,7 +20,7 @@
 |---|---|---|
 | `web/` | 界面（Vite + React + TS），默认演示数据，可选「实时模式」连中枢 | 不在根 workspaces；自带 node_modules |
 | `desktop/` | Electron 44.7.0 壳：标题栏、托盘、IPC（`aa:device:*`、`aa:storage:*`） | 不在根 workspaces；`node scripts/smoke.mjs` 21/21 |
-| `mobile/` | Capacitor 壳（Android/iOS），复用 `web/dist` | 沿用 Capacitor，不改 Expo |
+| `mobile/` | Capacitor 壳（Android/iOS），复用 `web/dist` | 沿用 Capacitor，不改 Expo；iOS 用 Swift Package Manager（`ios/App/CapApp-SPM`），不需要 CocoaPods |
 | `packages/protocol/` | 线上协议：帧、握手、事件、错误码、游标恢复、OAR→事件映射 | `@anywhereai/protocol` |
 | `packages/docs/` | 文档逻辑：解析/校验/补丁、分片、指南链、导航、待办/日程 | `@anywhereai/docs` |
 | `server/core/` | 中枢：设备/配对/令牌、会话与时间线、WebSocket、SSE、文档写入管线、答案接口 | `@anywhereai/core` |
@@ -63,7 +63,7 @@
 | 实时模式（设置 › 服务器/设备、SSE、文档写透、冲突弹窗、重试） | ✅ | 集成测试 17 项（真实内嵌库中枢）；默认演示模式不变 |
 | 审批/提问 dock 在实时模式 | ✅ | 幂等键、结果未知须换新键、快照未知类型降级为通用卡；真实中枢目视未做 |
 | 附件 | 🟡 | 实时模式下禁用并说明原因；等对象存储接口 |
-| 手机端 iOS 改版（2026-11-25） | 🟡 | 底部标签：首页/收件箱/对话/文档/更多；大标题、磨砂栏、分组列表；会话页全屏推入（无标签栏）、左边缘右滑返回；输入框 16px + 设置面板；提问/审批为浮动提示 + 底部面板；`visualViewport` 键盘适配；mobile-ux-qa 27/27（375/390）、bugfix QA 25/25。**未在 iOS 模拟器复核**（本机 26.2 模拟器 WebKit 崩溃，26.5 运行时下载中）；Capacitor iOS 壳未构建（缺 CocoaPods） |
+| 手机端 iOS 改版（2026-11-25） | 🟡 | 底部标签：首页/收件箱/对话/文档/更多；大标题、磨砂栏、分组列表；会话页全屏推入（无标签栏）、左边缘右滑返回；输入框 16px + 设置面板；提问/审批为浮动提示 + 底部面板；`visualViewport` 键盘适配；mobile-ux-qa 27/27（375/390）、bugfix QA 25/25。iOS 工程已改用 SPM 并在 26.5 模拟器 SDK 下编译通过；**模拟器内目视复核未做**（等待设备授权） |
 | 右侧检查器（子智能体 + 文件阅读器） | ✅ | 子智能体列表/状态/mode、点开看 lane 会话、continuable 续聊（`node.subagent.*`）；文件 tab 只含 **agent `present` 的文件 + 用户自己打开的文件**（含面板内设备文件浏览器），设备真实读取 `node.file.*`；QA 13/13、真实文件 API 与 dsh 子智能体复核 |
 
 ### 3.2b 2026-11-22 缺陷修复轮 + 工作区轮（未提交）
@@ -109,7 +109,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-25 | （本次） | **手机端（iOS 优先）界面改版**：按用户确认的三张示意图实现。外壳：标签栏改为首页/收件箱/对话/文档/更多（日历、信息源、设置并入「更多」页，iOS 设置式分组）；磨砂顶栏，滚动后显示小标题；页面槽渲染 32px 大标题；`usePhoneKeyboard` 让外壳贴合 `visualViewport`。对话：`PhoneChat.tsx` 的会话列表（搜索、Agent 头像横排、两行会话行）；会话全屏推入、隐藏标签栏、左边缘右滑返回、「…」操作表；输入框改为一行设置摘要 + 胶囊输入框（16px，避免 iOS 聚焦放大）；`PendingDecisions` 的 `sheet` 模式（浮动提示 → 底部面板）。首页待办改为两行，修复文字被挤成一字一行；收件箱/文档改为分组样式；文档打开时用文档自己的顶栏。顺带修复：手机首启页缺 `settings.css`（无样式）；`Overlay` 在保活的隐藏页面不再显示。新增 dev 专用 `?aa-demo`（`devDemo.ts`）。只改 `web/src`，桌面视口结构不变。验证：`e2e/mobile-ux-qa.mjs` 重写为 27 项（375/390 + 桌面不泄漏）连续 3 次 PASS，bugfix-browser-qa 25/25，tsc/i18n/build 通过；改前改后对比图在 `docs/frontend/mobile-redesign/compare/`。未验证：iOS 模拟器（26.2 运行时 WebKit 崩溃，26.5 下载中）、真实 Capacitor iOS 壳、深色模式逐页截图。 |
+| 2026-11-25 | （本次） | **iOS 工程改用 Swift Package Manager**：本机 Homebrew 装不上 CocoaPods，`mobile/ios` 改为 Capacitor 7.6.10 的 SPM 模板重新生成（保留原图标和启动图，Bundle ID 仍为 `app.anywhereai.mobile`），删除 Podfile 和 App.xcworkspace；`npx cap sync ios` 把 Capacitor 和 App/Haptics/LocalNotifications/SplashScreen/StatusBar 写入 `ios/App/CapApp-SPM/Package.swift`。`@capacitor-mlkit/barcode-scanning` 没有 Swift 包（ML Kit 只发 CocoaPods），iOS 上改为粘贴连接码（旧 Podfile 本来也没有它）。验证：iOS 26.5 模拟器 SDK 下 `xcodebuild` BUILD SUCCEEDED。`devDemo.ts` 增加构建期 `VITE_AA_DEMO=force`（原生壳无法带 `?aa-demo`，只用于模拟器构建）。另：本机 Homebrew 从 5.1.14 更新到 7.0.16，已能识别 macOS 27。`mobile/README.md` 增加 iOS 构建说明。 |
+| 2026-11-25 | b83f48d | **手机端（iOS 优先）界面改版**：按用户确认的三张示意图实现。外壳：标签栏改为首页/收件箱/对话/文档/更多（日历、信息源、设置并入「更多」页，iOS 设置式分组）；磨砂顶栏，滚动后显示小标题；页面槽渲染 32px 大标题；`usePhoneKeyboard` 让外壳贴合 `visualViewport`。对话：`PhoneChat.tsx` 的会话列表（搜索、Agent 头像横排、两行会话行）；会话全屏推入、隐藏标签栏、左边缘右滑返回、「…」操作表；输入框改为一行设置摘要 + 胶囊输入框（16px，避免 iOS 聚焦放大）；`PendingDecisions` 的 `sheet` 模式（浮动提示 → 底部面板）。首页待办改为两行，修复文字被挤成一字一行；收件箱/文档改为分组样式；文档打开时用文档自己的顶栏。顺带修复：手机首启页缺 `settings.css`（无样式）；`Overlay` 在保活的隐藏页面不再显示。新增 dev 专用 `?aa-demo`（`devDemo.ts`）。只改 `web/src`，桌面视口结构不变。验证：`e2e/mobile-ux-qa.mjs` 重写为 27 项（375/390 + 桌面不泄漏）连续 3 次 PASS，bugfix-browser-qa 25/25，tsc/i18n/build 通过；改前改后对比图在 `docs/frontend/mobile-redesign/compare/`。未验证：iOS 模拟器（26.2 运行时 WebKit 崩溃，26.5 下载中）、真实 Capacitor iOS 壳、深色模式逐页截图。 |
 | 2026-11-25 | （本次，未提交） | **修订历史时间修正**：实时修订使用真实 `created_at` 生成 ISO 时间（`Revision.at`），不再经过演示环境固定 `NOW`（之前固定 2026-11-18，导致所有内容显示约 9 天前）；桌面 `index-BIUPtnn9.js`、Web/core `docdates-nov25`。 |
 | 2026-11-25 | （本次，未提交） | **Bot 对话 UI：圆角气泡 + 工作过程自动折叠**：Bot（`super`/`server-bot`）按回合渲染为浅灰、无边框、20px 圆角气泡（桌面+手机），可折叠的 turn header 与工作过程也放在同一气泡内；回合完成后自动折起，仍可展开；普通 Agent 保持原样。Agent 权限侧栏真实修订；Bot 回合错误提示（如 `E_DSH_VAULT_SYNC`）归入同一气泡；完成回合折叠改为渲染期派生，避免进会话时反复加载/跳动；更早历史改为显式按钮，锚点保持当前视口；用户消息保留左侧留白；代码块/工具卡适配浅灰气泡。Bot 消息右侧 hover rail 去掉时间、复制/回复图标并列且垂直居中；引用回复条移入 composer 内，退格可清除，发送时带 Markdown 引用；Bot 无分叉。彻底停用“滚到顶部自动加载更早”循环，只保留显式加载按钮，避免窗口持续跳动。引用后自动聚焦 composer、退格清除。引用条增加 composer 内边距，不再与圆角边框重叠。保留白色画布（撤销 `:has(.page.chat)` 的 main/page 透明规则，修复整个 UI 变暖黄）；composer 宽 780px、桌面高度收紧；引用条 12/10px 内缩；工作区选择条透明化去除输入框上方白块；历史新消息计数只统计尾部追加，不再把上滚加载的旧消息算成几十条新消息；初始历史块 5→2 回合；会话行左侧 18px 缩进；会话列表滚动条 4px、hover 才显示、移开 5s 隐藏；Agent 列表固定 4 行高度（182px）并可滚动。12/12 PASS；core `listui-nov25`、桌面 `index-BZusPyte.js`。 |
 | 2026-11-25 | （本次，未提交） | **文档侧栏修复：真实修订历史 + Agent 权限**：新增 `documents.agent_access`（迁移 0030，默认 `open`）及 `GET/PATCH /api/v1/doc-access`；agent 写入在 `commit` 的 C 阶段校验 `E_AGENT_ACCESS`（只读/关闭拒绝；UI 下拉默认开放）；侧栏实时拉 `GET /api/v1/docs/revisions/*` 显示真实作者/时间/变更类型，不再用演示修订；core `docsaccess-nov25`。 |
