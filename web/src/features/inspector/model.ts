@@ -14,6 +14,7 @@
  */
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { foldEvents, toolArgsView, type AgentEvent, type Transcript } from '../../lib/agentEvents'
+import { subagentCallOf, formatAgentName } from '../../../../packages/protocol/src/tool-semantics'
 
 /** `SubagentMode` from packages/protocol/src/subagent.ts (backend contract §1). */
 export type SubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
@@ -294,12 +295,24 @@ export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
       if (!id) continue
       push({
         id,
-        ...(ev.description ? { name: ev.description } : {}),
+        ...(ev.description ? { name: formatAgentName(ev.description) ?? ev.description } : {}),
         mode: 'unknown',
         activity: ev.background ? 'running' : 'inactive',
         status: ev.background ? 'running' : 'inactive',
         depth: 1,
       })
+    }
+  }
+  // `collab.*` tool calls name their children even when no lane/task event arrived (and before any token): keep them visible.
+  const toolStatus = new Map<string, string>()
+  for (const ev of events) if (ev.t === 'tool.update' && ev.status !== undefined) toolStatus.set(ev.callId, ev.status)
+  for (const ev of events) {
+    if (ev.t !== 'tool.start' || !/^(collab\.|subagent\.)/.test(ev.name)) continue
+    const call = subagentCallOf(ev.name, ev.input)
+    if (call === undefined || call.action === 'list') continue
+    const running = (toolStatus.get(ev.callId) ?? 'running') === 'running'
+    for (const id of call.receivers) {
+      push({ id, mode: 'unknown', activity: running ? 'running' : 'inactive', status: running ? 'running' : 'inactive', depth: 1, ...(call.prompt ? { name: formatAgentName(call.prompt) ?? call.prompt } : {}) })
     }
   }
   return out

@@ -101,6 +101,8 @@ rl.on('line', async (line) => {
       const w = { type: 'collabAgentToolCall', id: 'wait-1', tool: 'wait', status: 'inProgress', senderThreadId: tid, receiverThreadIds: [], prompt: null, model: null, reasoningEffort: null, agentsStates: {} }
       notify('item/started', { threadId: tid, turnId, item: w })
       notify('item/completed', { threadId: tid, turnId, item: { ...w, status: 'completed', agentsStates: { 'kid-1': { status: 'completed', message: 'ok' } } } })
+      // A finished child reports its own completion (real app-server: kind 'completed').
+      for (const m of ['item/started', 'item/completed']) notify(m, { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-2', kind: 'completed', agentThreadId: 'kid-1', agentPath: '/root/reviewer', model: 'gpt-mini', reasoningEffort: 'low' } })
     }
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 700))
     if (text.includes('CHILD')) {

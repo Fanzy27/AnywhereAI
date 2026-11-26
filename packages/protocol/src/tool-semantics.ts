@@ -360,3 +360,14 @@ export function parseAgentStates(output: unknown): Array<{ id: string; status: S
   }
   return out
 }
+
+/** Human name for an engine sub-agent label: `/root/pwd_only` -> "Pwd Only" (T3 `formatSubagentDisplayTitle`). */
+export function formatAgentName(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  const t = raw.replace(/^Subagent:\s*/i, '').trim()
+  if (t === '') return undefined
+  const m = /^\/root\/(?:[^/]+\/)*([^/]+)\/?$/u.exec(t)
+  if (m === null) return t
+  const name = m[1]!.replace(/[_-]+/gu, ' ').trim()
+  return (name.charAt(0).toUpperCase() + name.slice(1)) || t
+}

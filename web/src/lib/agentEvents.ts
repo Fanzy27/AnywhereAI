@@ -12,7 +12,7 @@
  *  - events are stored without `engineRef`/`seq` here (the hub adds them); `at` is epoch ms.
  */
 import type { ChatMsg } from '../data/types'
-import { classifyTool, deriveDiffs, deriveTodos, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics'
+import { classifyTool, deriveDiffs, deriveTodos, formatAgentName, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics'
 
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
 export type ApprovalDecision = 'allow_once' | 'allow_always' | 'deny'
@@ -170,9 +170,9 @@ export const parentCallIdOf = (path: readonly string[]): string => (path.length 
 interface TaskInfo { taskId: string; description?: string; toolCallId?: string; childSessionId?: string; status?: string; ended?: 'completed' | 'failed' | 'stopped'; summary?: string; at?:number; background?:boolean; model?: string; effort?: string; cwd?: string }
 
 function nameOfAgent(path: readonly string[], parent: ToolNode | undefined, task: TaskInfo | undefined): string {
-  if (task?.description) return task.description
+  if (task?.description) return formatAgentName(task.description) ?? task.description
   if (parent?.input && typeof parent.input === 'string') {
-    try { const j = JSON.parse(parent.input) as Record<string, unknown>; const d = j.description ?? j.subagent_type ?? j.name; if (typeof d === 'string' && d.trim()) return d.trim().slice(0, 80) } catch { /* not JSON */ }
+    try { const j = JSON.parse(parent.input) as Record<string, unknown>; const d = j.description ?? j.subagent_type ?? j.name; if (typeof d === 'string' && d.trim()) return (formatAgentName(d) ?? d).slice(0, 80) } catch { /* not JSON */ }
   }
   if (parent?.title) return parent.title.split('\n')[0].slice(0, 80)
   return path[path.length - 1] ?? 'agent'

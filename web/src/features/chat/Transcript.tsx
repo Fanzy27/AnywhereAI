@@ -59,6 +59,7 @@ function useToolLabels() {
 
 function ToolDetails({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: FileOpenRequest) => void }) {
   const t = useT(), labels = useToolLabels()
+  const subNames = useContext(SubagentNames)
   const filePaths = toolFilePaths(n.input, n.locations)
   if (isQuestionTool(n.name)) {
     return <div className="cx-question-record">{questionToolDetails(n.input).map((q, i) => <div key={i}><p>{q.text}</p>{q.options.length > 0 && <ul>{q.options.map((o, j) => <li key={j}>{o}</li>)}</ul>}</div>)}<span className="faint">{n.status === 'running' ? t('cx.question.waiting') : t('cx.question.completed')}</span></div>
@@ -71,9 +72,20 @@ function ToolDetails({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: Fil
   const subCall = subagentCallOf(n.name, n.input)
   if (subCall !== undefined) {
     const states = subCall.action === 'wait' ? parseAgentStates(n.output) : []
+    const byId = new Map(states.map(st => [st.id, st]))
+    const ids = subCall.receivers.length > 0 ? subCall.receivers : states.map(st => st.id)
+    // A wait's own text is the child's answer when the engine sent no state map: show it, never the raw "{}".
+    const plain = n.output !== undefined && !/^\s*[\[{]/.test(n.output) ? n.output.trim() : undefined
     return <div className="cx-subcall">
       {subCall.prompt && <p className="cx-subcall-prompt">{subCall.prompt}</p>}
-      {states.map(st => <div key={st.id} className="cx-subcall-state"><StateDot state={st.status === 'done' ? 'done' : st.status === 'failed' ? 'error' : st.status === 'running' ? 'ongoing' : 'idle'} /><span className="cx-mono">{st.id.slice(0, 8)}</span><span>{t(`cx.agent.${st.status}`)}</span>{st.message && <span className="faint clamp-1">{st.message}</span>}</div>)}
+      {ids.map(id => { const st = byId.get(id); return <div key={id} className="cx-subcall-state">
+        <StateDot state={st?.status === 'done' ? 'done' : st?.status === 'failed' ? 'error' : st === undefined || st.status === 'running' ? 'ongoing' : 'idle'} />
+        <span>{subagentLabel(id, subNames)}</span>
+        <span className="faint">{st ? t(`cx.agent.${st.status}`) : t('cx.agent.call.running')}</span>
+        {st?.message && <span className="faint clamp-1">{st.message}</span>}
+      </div> })}
+      {plain && <p className="cx-subcall-result">{plain}</p>}
+      {ids.length === 0 && !plain && <p className="cx-inspector-note">{t('cx.subcall.none')}</p>}
     </div>
   }
   if (sem0.category === 'shell' || (sem0.category === 'other' && n.kind === 'run')) return <TerminalBlock command={sem0.command ?? field('command', 'cmd') ?? n.title ?? n.name} cwd={field('cwd', 'workdir')} output={n.output} exitCode={n.exitCode} running={n.status === 'running'} runStateDot={false} labels={labels} />
@@ -111,6 +123,11 @@ function subagentTitle(
   // A wait with no known child ids still reads as a normal wait, never as "none linked".
   const key = `cx.agent.call.${call.action}${running ? '' : '.done'}`
   return call.action === 'wait' && running && n === 0 ? t('cx.agent.call.waitAny') : t(key, { n })
+}
+
+/** Display name of a child id: the folded agent group's name, else the id shortened (ids are UUIDs). */
+function subagentLabel(id: string, names: ReadonlyMap<string, string>): string {
+  return names.get(id) ?? `${id.slice(0, 8)}…`
 }
 
 /** "Waiting for 2 sub-agents: Review · Fix tests — 1 working · 1 done" (never "none linked" when the parent has children). */
@@ -151,7 +168,7 @@ const ToolRow = memo(function ToolRow({ n, onOpenFile }: { n: ToolNode; onOpenFi
   const subStatuses = useMemo(() => (sub?.action === 'wait' ? parseAgentStates(n.output) : []), [sub?.action, n.output])
   const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
   const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
-  const detail = sub !== undefined ? !!(sub.prompt || subStatuses.length) : !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
+  const detail = sub !== undefined ? true : !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
   const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
   const totals = useMemo(() => rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [rowDiffs])
   const summary = isQuestionTool(n.name) ? questionToolDetails(n.input).map((q) => q.text).join(' · ')

@@ -218,6 +218,8 @@ export default {
   "cx.agent.card.result": "Result",
   "cx.agent.workflow.running": "Running {n} sub-agents",
   "cx.agent.workflow.done": "Ran {n} sub-agents",
+  "cx.subcall.none": "The engine reported no child session for this call",
+  "cx.agent.call.running": "working",
   "cx.agent.title": "Sub-agent {name}",
   "cx.agent.summary": "{state} · {n} tools · {s}s",
   "cx.agent.last": "last: {tool}",

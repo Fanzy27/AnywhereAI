@@ -214,5 +214,9 @@ test('codex adapter: subAgentActivity registers the child with model/effort; emp
   assert.ok(upd, 'child task carries model'); assert.equal(upd!.effort, 'low'); assert.equal(upd!.description, '/root/reviewer')
   const wait = evs.find((e) => e.kind === 'tool_call_started' && e.callId === 'wait-1') as { input?: string } | undefined
   assert.deepEqual(JSON.parse(wait!.input!).receivers, ['kid-1'])
+  // Inspector catalog: local children only, never opening a child session.
+  const cat = await s.listSubagents!()
+  assert.equal(cat.supported, true)
+  assert.deepEqual(cat.subagents.map((x) => [x.id, x.name, x.activity]), [['kid-1', '/root/reviewer', 'inactive']])
   await a.dispose()
 })

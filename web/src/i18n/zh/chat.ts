@@ -218,6 +218,8 @@ export default {
   "cx.agent.card.result": "结果",
   "cx.agent.workflow.running": "正在运行 {n} 个子智能体",
   "cx.agent.workflow.done": "运行了 {n} 个子智能体",
+  "cx.subcall.none": "引擎没有为这次调用报告任何子会话",
+  "cx.agent.call.running": "工作中",
   "cx.agent.title": "子智能体 {name}",
   "cx.agent.summary": "{state} · {n} 个工具 · {s} 秒",
   "cx.agent.last": "最近：{tool}",

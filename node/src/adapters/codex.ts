@@ -15,7 +15,7 @@ import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts
 import { DraftEmitter } from './emitter.ts'
 import { CodexStreamProjection } from './codex-stream.ts'
 import { JsonRpcPeer, wireLines } from './jsonrpc.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome } from './types.ts'
 
 const SANDBOX = { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' } as const
 
@@ -96,6 +96,8 @@ class CodexSession implements AdapterSession {
   /** Async `request_user_input_async` prompts already surfaced as a platform question (Codex puts them on the agentMessage item). */
   readonly asyncAsked = new Set<string>()
   readonly content = new CodexStreamProjection()
+  /** Children ever seen for this thread (survives `endChild`): the read-only catalog behind `node.subagent.list`. */
+  readonly childCatalog = new Map<string, { name?: string; status: 'running' | 'done' | 'failed' | 'stopped' }>()
   model: string | undefined
   effort: string | undefined
   /** Sub-agent lane: this session shares its parent's emitter and tags every event with `agentPath = [threadId]`. */
@@ -226,6 +228,21 @@ class CodexSession implements AdapterSession {
     }, this.idleMs)
     this.idleTimer.unref()
   }
+  /** Read-only child catalog (inspector panel). Local facts only: never opens or disturbs a child session. */
+  async listSubagents(): Promise<SubagentListOutcome> {
+    const root: CodexSession = this.childOf ?? this
+    const rows = [...root.childCatalog.entries()].map(([id, r]) => ({
+      id,
+      ...(r.name !== undefined ? { name: r.name } : {}),
+      mode: 'one-shot' as const,
+      activity: (r.status === 'running' ? 'running' : 'inactive') as 'running' | 'inactive',
+      parentId: root.threadId ?? root.sessionId,
+      depth: 1,
+      hasChildren: false,
+    }))
+    return { supported: rows.length > 0, subagents: rows }
+  }
+
   close(): Promise<void> {
     clearTimeout(this.idleTimer)
     this.dead = true
@@ -315,6 +332,7 @@ class CodexHost {
     const child = new CodexSession(parent.sessionId, this, 0, { emitter: parent.emitter, path: [threadId], childOf: parent })
     child.threadId = threadId
     child.cwd = parent.cwd
+    if (!parent.childCatalog.has(threadId)) parent.childCatalog.set(threadId, { status: 'running' })
     child.spawnCallId = `spawn:${threadId}`
     this.children.set(threadId, child)
     // Codex creates the child thread without emitting a visible spawnAgent item on every build. Synthesize the same
@@ -330,6 +348,8 @@ class CodexHost {
     const child = this.children.get(threadId)
     if (child === undefined) return
     this.children.delete(threadId)
+    const rec = child.childOf?.childCatalog.get(threadId)
+    if (rec !== undefined) rec.status = status === 'completed' ? 'done' : status
     child.dead = true
     child.emit({ kind: 'task_ended', taskId: threadId, status })
     this.endSpawnTool(child, status)
@@ -463,6 +483,7 @@ class CodexHost {
             const m = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
             const e = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : undefined
             const name = typeof item.agentPath === 'string' ? item.agentPath : undefined
+            if (name !== undefined) { const owner = t.childOf ?? t; const rec = owner.childCatalog.get(child) ?? { status: 'running' as const }; rec.name = name; owner.childCatalog.set(child, rec) }
             if (m !== undefined || e !== undefined || name !== undefined) t.emit({ kind: 'task_updated', taskId: child, ...(name ? { description: name.slice(0, 200) } : {}), ...(m ? { model: m } : {}), ...(e ? { effort: e } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
             if (done && item.kind === 'completed') this.endChild(child, 'completed')
             else if (done && item.kind === 'interrupted') this.endChild(child, 'stopped')
