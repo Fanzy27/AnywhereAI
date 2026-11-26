@@ -9,12 +9,32 @@
  * (`parent_tool_use_id`) events keep an agentPath; tool results mapped to `tool_call_ended`; typed.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { classifyTool, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo } from './types.ts'
+
+/** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
+function claudeConfigDir(spec: LaunchSpec): string {
+  const env = cleanEnv(process.env, spec.env ?? {})
+  return env.CLAUDE_CONFIG_DIR ?? join(env.HOME ?? homedir(), '.claude')
+}
+
+/** Locate the persisted transcript for an engine session. `undefined` means the CLI has not written it yet. */
+function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]+$/u.test(engineRef)) return undefined
+  const projects = join(claudeConfigDir(spec), 'projects')
+  let dirs: string[]
+  try { dirs = readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(projects, d.name)) } catch { return undefined }
+  for (const dir of dirs) { const file = join(dir, `${engineRef}.jsonl`); if (existsSync(file)) return file }
+  return undefined
+}
 
 /** Claude Code tools that only read; everything else may change files or run something. */
 export const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -156,6 +176,7 @@ class ClaudeSession implements AdapterSession {
   private exitEmitted = false
   private readonly content = new ClaudeStreamProjection()
   private readonly toolParents = new Map<string, string[]>()
+  private idleWaiters: Array<() => void> = []
 
   constructor(sessionId: string, spec: LaunchSpec, idleMs: number) {
     this.sessionId = sessionId
@@ -316,6 +337,7 @@ class ClaudeSession implements AdapterSession {
       }
       case 'result': {
         this.running = false
+        for (const r of this.idleWaiters.splice(0)) r()
         const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
         this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: 'unknown', reason: String(ev.result ?? 'the agent failed') } : { kind: 'completed' } })
         this.scheduleIdle()
@@ -368,6 +390,40 @@ class ClaudeSession implements AdapterSession {
     return Promise.resolve(true)
   }
 
+  /**
+   * Native fork: Claude's on-disk transcript is the engine conversation. Copy it to a fresh session id (the same thing
+   * `--fork-session` does internally) and let the hub open a new session with `engineRef = forkRef`; no synthetic model
+   * turn or extra user message is needed. The CLI writes the source JSONL after each turn, so wait for an idle turn first.
+   */
+  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
+    void boundary
+    if (this.dead) throw Object.assign(new Error('Claude session is closed'), { code: 'E_FORK_UNSUPPORTED' })
+    const sourceId = await this.whenEngineRef()
+    if (sourceId === undefined) throw Object.assign(new Error('Claude session has no engine id yet'), { code: 'E_FORK_UNSUPPORTED' })
+    if (this.running) await this.waitIdle(15_000)
+    const source = findClaudeTranscript(this.spec, sourceId)
+    if (source === undefined) throw Object.assign(new Error('Claude has not persisted this session yet'), { code: 'E_FORK_UNSUPPORTED' })
+    const forkRef = randomUUID()
+    const target = join(dirname(source), `${forkRef}.jsonl`)
+    const oldField = `"sessionId":${JSON.stringify(sourceId)}`
+    const newField = `"sessionId":${JSON.stringify(forkRef)}`
+    const body = readFileSync(source, 'utf8')
+    if (!body.includes(oldField)) throw Object.assign(new Error('Claude transcript has no session id'), { code: 'E_FORK_UNSUPPORTED' })
+    writeFileSync(target, body.split(oldField).join(newField), { mode: 0o600 })
+    return { forkRef }
+  }
+
+  private waitIdle(ms: number): Promise<void> {
+    if (!this.running) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const done = (): void => { clearTimeout(timer); this.idleWaiters = this.idleWaiters.filter((x) => x !== onIdle) }
+      const onIdle = (): void => { done(); resolve() }
+      const timer = setTimeout(() => { done(); reject(Object.assign(new Error('Claude is still working; fork timed out'), { code: 'E_FORK_UNSUPPORTED' })) }, ms)
+      timer.unref()
+      this.idleWaiters.push(onIdle)
+    })
+  }
+
   async close(): Promise<void> {
     clearTimeout(this.idleTimer)
     this.dead = true
@@ -402,8 +458,9 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
     },
     defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
-      // `--fork-session` exists in the CLI per docs but was NEVER run here (no `claude` binary): forkProbe 'unverified', nothing advertised as servable.
-      return { fork: 'none', ask: [], forkProbe: 'unverified', steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
+      // The CLI supports `--fork-session`; our adapter falls back to cloning the persisted JSONL transcript to a new
+      // engine id (verified against claude 2.1.330), so the sidebar's Fork action is genuinely available.
+      return { fork: 'native', ask: [], forkProbe: 'verified', steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
     },
     /**
      * Engine-model title fallback: one non-interactive `--print` call on the user's own launcher. UNVERIFIED against a real

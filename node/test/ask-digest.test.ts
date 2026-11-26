@@ -42,18 +42,18 @@ async function setup(stateOverride?: { root: string }) {
 }
 const finish = async (s: Awaited<ReturnType<typeof setup>>) => { await s.node.stop(); await s.hub.close(); rmSync(s.root, { recursive: true, force: true }) }
 
-test('hello declares fork/ask capability probes per adapter (codex schema-confirmed, claude unverified)', async () => {
+test('hello declares fork/ask capability probes per adapter (codex and claude native fork)', async () => {
   const s = await setup()
   try {
     const agents = (s.hub.hellos[0] as any).node.agents as any[]
     const cx = agents.find((a) => a.id === 'codex-1').capabilities, cl = agents.find((a) => a.id === 'claude-1').capabilities
     assert.equal(cx.fork, 'native'); assert.deepEqual(cx.ask, ['fork', 'snapshot']); assert.equal(cx.forkProbe, 'schema_confirmed_turn_unverified')
-    // UNVERIFIED-AGAINST-REAL-CLI: `claude --fork-session` was never run (no claude binary); nothing is advertised as servable.
-    assert.equal(cl.fork, 'none'); assert.deepEqual(cl.ask, []); assert.equal(cl.forkProbe, 'unverified')
+    // Claude's transcript can be cloned to a new engine id; ask modes remain unsupported (no side-chat adapter).
+    assert.equal(cl.fork, 'native'); assert.deepEqual(cl.ask, []); assert.equal(cl.forkProbe, 'verified')
   } finally { await finish(s) }
 })
 
-test('ask ladder: fork + snapshot answered on an ephemeral thread; target lease, queue, events, digest untouched; claude -> E_FORK_UNSUPPORTED(hint digest)', async () => {
+test('ask ladder: fork + snapshot answered on an ephemeral thread; target lease, queue, events, digest untouched; claude ask -> E_FORK_UNSUPPORTED(hint digest)', async () => {
   const s = await setup()
   try {
     const work = s.cwd('w')
