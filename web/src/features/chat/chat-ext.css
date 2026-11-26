@@ -773,3 +773,9 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .chat-agent-list::-webkit-scrollbar { width: 4px; }
 .page.chat .chat-agent-list::-webkit-scrollbar-track { background: transparent; }
 .page.chat .chat-agent-list::-webkit-scrollbar-thumb { background: var(--text-3, #bdbdbd); border-radius: 999px; }
+
+.cx-agent-card { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s3); margin: 0 0 var(--s2); padding: var(--s2) var(--s3); border-radius: 8px; background: var(--bg-subtle, rgba(127,127,127,.08)); font-size: 12px; }
+.cx-agent-card dt { color: var(--text-faint, #888); }
+.cx-agent-card dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.cx-agent-card-result { white-space: pre-wrap; }
+.cx-agent-chip { margin-left: var(--s2); padding: 0 6px; border-radius: 999px; background: var(--bg-subtle, rgba(127,127,127,.12)); font-size: 11px; color: var(--text-faint, #888); white-space: nowrap; }

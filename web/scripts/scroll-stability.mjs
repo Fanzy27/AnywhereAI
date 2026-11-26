@@ -23,14 +23,14 @@ const out = await build({
     import { Transcript } from './src/features/chat/Transcript';
     import { foldEvents } from './src/lib/agentEvents';
     import './src/styles/tokens.css'; import './src/styles/base.css'; import './src/pages/chat/chat.css';
-    const mk=(from,to)=>{const ev=[];for(let i=from;i<to;i++){const b=i*10;ev.push({t:'user',id:'u'+i,text:'question '+i,at:b},{t:'turn.start',turn:i+1,at:b+1},
+    window.__stable=location.search.includes('stable');const mk=(from,to)=>{const ev=[];for(let i=from;i<to;i++){const b=i*10,k=i-from;ev.push({t:'user',id:'u'+i,text:'question '+i,at:b},{t:'turn.start',turn:k+1,at:b+1},
       {t:'tool.start',callId:'c'+i,name:'Bash',kind:'run',input:{command:'echo '+i},at:b+2},{t:'tool.update',callId:'c'+i,status:'done',output:'out '+i,exitCode:0,at:b+3},
-      {t:'text.delta',id:'a'+i,text:'answer '+i+'\\n\\n'+'line '.repeat(60),at:b+4},{t:'turn.end',turn:i+1,reason:'done',at:b+5})}return ev}
+      {t:'text.delta',id:(window.__stable?'m'+b:'m'+(k+1)+'_'+(k+1)),text:'answer '+i+'\\n\\n'+'line '.repeat(60),at:b+4},{t:'turn.end',turn:k+1,reason:'done',at:b+5})}return ev}
     function App(){
       const [state,set]=useState({from:20,tail:'',loadingHistory:false,loading:false});window.setS=set;
       const ev=[...mk(state.from,40)];if(state.tail)ev.push({t:'user',id:'ux',text:'live',at:9000},{t:'turn.start',turn:99,at:9001},{t:'text.delta',id:'live',text:state.tail,at:9002});
       const tr=foldEvents(ev);
-      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={false} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={()=>{}} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
+      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={location.search.includes('bot')} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={()=>{}} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
     createRoot(document.getElementById('root')).render(<App/>);
   `}, bundle:true, format:'esm', platform:'browser', write:false, outfile:'ui.js', logLevel:'silent', define:{'import.meta.env':'{}'}, jsx:'automatic', loader:{'.woff2':'dataurl','.woff':'dataurl','.ttf':'dataurl','.svg':'dataurl','.png':'dataurl'},
   plugins:[{ name:'ctx',setup(b){
@@ -47,7 +47,7 @@ const check=async(name,fn)=>{try{await fn();results.push([name,true]);console.lo
 try{
   const page=await browser.newPage({viewport:{width:900,height:700}})
   page.on('pageerror',e=>console.log('pageerror',e.message))
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.waitForSelector('.chat-scroll')
+  await page.goto(`http://127.0.0.1:${server.address().port}/?${process.env.AA_UNSTABLE?'x':'stable'}${process.env.AA_VARIANT==='bot'?'&bot':''}`);await page.waitForSelector('.chat-scroll')
   const probe=()=>page.evaluate(()=>{const s=document.querySelector('.chat-scroll');const rows=[...s.querySelectorAll('.chat-msg-you')];const vis=rows.find(r=>r.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);return {top:s.scrollTop,h:s.scrollHeight,anchorText:vis?.textContent,anchorY:vis?Math.round(vis.getBoundingClientRect().top-s.getBoundingClientRect().top):null}})
   const scrollTo=(y)=>page.evaluate((y)=>{const s=document.querySelector('.chat-scroll');s.scrollTop=y;s.dispatchEvent(new Event('scroll'))},y)
   await page.waitForTimeout(300)
@@ -73,6 +73,37 @@ try{
     await page.evaluate(()=>window.setS(s=>({...s,loading:false})));await page.waitForTimeout(250)
     const b=await probe();assert.equal(b.anchorText,a.anchorText,'reader was thrown to '+b.anchorText+' (was '+a.anchorText+')')
     assert.ok(Math.abs(b.anchorY-a.anchorY)<=1)
+  })
+  await check('load-older then keep scrolling DOWN during the load: no jump (momentum scroll simulated per frame)',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,loadingHistory:false})));await page.waitForTimeout(200)
+    await scrollTo(60);await page.waitForTimeout(100)
+    // sample the user's own scroll deltas: every frame the page scrolls down 6px; content above may change meanwhile
+    await page.evaluate(()=>{const s=document.querySelector('.chat-scroll');window.__log=[];let n=0;const tick=()=>{const before=s.scrollTop;const r=[...s.querySelectorAll('.chat-msg-you')].find(x=>x.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);window.__log.push({n,top:s.scrollTop,y:r?Math.round(r.getBoundingClientRect().top-s.getBoundingClientRect().top):null,t:r?.textContent});s.scrollTop=before+6;s.dispatchEvent(new Event('scroll'));if(++n<90)requestAnimationFrame(tick)};requestAnimationFrame(tick)})
+    await page.waitForTimeout(150)
+    await page.evaluate(()=>window.setS(s=>({...s,loadingHistory:true})));await page.waitForTimeout(250)
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false})));await page.waitForTimeout(1600)
+    const log=await page.evaluate(()=>window.__log)
+    // per-frame visual displacement of the tracked element must equal -6 (our own scroll) except when the tracked message changes
+    let worst=0,at=-1
+    for(let i=1;i<log.length;i++){if(log[i].t!==log[i-1].t||log[i].y==null||log[i-1].y==null)continue;const d=Math.abs((log[i].y-log[i-1].y)-(-6));if(d>worst){worst=d;at=i}}
+    assert.ok(worst<=3,`visual jump of ${worst}px at frame ${at}: ${JSON.stringify(log.slice(Math.max(0,at-2),at+2))}`)
+  })
+  await check('REAL wheel scrolling down while older block loads and prepends: no visual jump',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,loadingHistory:false})));await page.waitForTimeout(200)
+    await scrollTo(80);await page.waitForTimeout(150)
+    const box=await page.locator('.chat-scroll').boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2)
+    await page.evaluate(()=>{const s=document.querySelector('.chat-scroll');window.__log=[];let n=0;const tick=()=>{const r=[...s.querySelectorAll('.chat-msg-you')].find(x=>x.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);window.__log.push({top:s.scrollTop,y:r?r.getBoundingClientRect().top-s.getBoundingClientRect().top:null,t:r?.textContent});if(++n<200)requestAnimationFrame(tick)};requestAnimationFrame(tick)})
+    for(let i=0;i<30;i++){await page.mouse.wheel(0,8);await page.waitForTimeout(16);
+      if(i===8)await page.evaluate(()=>window.setS(s=>({...s,loadingHistory:true})));
+      if(i===14)await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false})));
+      if(i===20)await page.evaluate(()=>window.setS(s=>({...s,from:0})))}
+    await page.waitForTimeout(500)
+    const log=await page.evaluate(()=>window.__log)
+    // a jump = tracked element moved by more than the wheel distance could explain (<=24px per frame), or scrollTop went backwards
+    let worst=0,at=-1
+    for(let i=1;i<log.length;i++){const a=log[i-1],b=log[i];if(b.t!==a.t||a.y==null||b.y==null)continue;const d=Math.abs(b.y-a.y);if(d>24&&d>worst){worst=d;at=i}}
+    let back=0;for(let i=1;i<log.length;i++){const d=log[i-1].top-log[i].top;if(d>back)back=d}
+    assert.ok(worst===0,`element jumped ${Math.round(worst)}px at frame ${at}: ${JSON.stringify(log.slice(Math.max(0,at-1),at+2))}`)
   })
   await check('expanding a collapsed row above the viewport does not shift what the reader sees',async()=>{
     await scrollTo(1800);await page.waitForTimeout(100);const a=await probe()

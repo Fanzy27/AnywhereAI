@@ -134,14 +134,14 @@ export function createAgentEventProjector(): AgentEventProjector {
       }
       case 'text_delta': {
         if (L.text && e.messageId !== undefined && L.text.native !== undefined && L.text.native !== e.messageId) endText()
-        if (!L.text) L.text = { id: e.messageId !== undefined ? laneId(path, e.messageId) : laneId(path, `m${String(turn)}_${String(++counter)}`), ...(e.messageId !== undefined ? { native: e.messageId } : {}) }
+        if (!L.text) L.text = { id: e.messageId !== undefined ? laneId(path, e.messageId) : laneId(path, `m${String(('seq' in e && typeof e.seq === 'number') ? e.seq : `${String(turn)}_${String(++counter)}`)}`), ...(e.messageId !== undefined ? { native: e.messageId } : {}) }
         out.push({ t: 'text.delta', id: L.text.id, text: e.text, ...base })
         break
       }
       case 'text_end': out.push({ t: 'text.end', id: e.id, ...base }); break
       case 'reasoning': {
         if (L.thought && e.messageId !== undefined && L.thought.native !== undefined && L.thought.native !== e.messageId) L.thought = undefined
-        if (!L.thought) L.thought = { id: laneId(path, e.messageId ?? `th${String(turn)}_${String(++counter)}`), ...(e.messageId !== undefined ? { native: e.messageId } : {}) }
+        if (!L.thought) L.thought = { id: laneId(path, e.messageId ?? `th${String(('seq' in e && typeof e.seq === 'number') ? e.seq : `${String(turn)}_${String(++counter)}`)}`), ...(e.messageId !== undefined ? { native: e.messageId } : {}) }
         out.push({ t: 'thought.delta', id: L.thought.id, text: e.content.kind === 'text' ? e.content.text : '', ...(e.content.kind === 'text' ? {} : { redacted: true }), ...base })
         break
       }
@@ -184,8 +184,8 @@ export function createAgentEventProjector(): AgentEventProjector {
         break
       }
       case 'session_linked': out.push({ t: 'agent.link', parent: e.parent, child: e.child, via: e.via, ...base }); break
-      case 'task_started': out.push({ t: 'task.start', taskId: e.taskId, taskType: e.taskType, ...(e.description ? { description: e.description } : {}), ...(e.toolCallId ? { toolCallId: laneId(path, e.toolCallId) } : {}), ...(e.childSessionId ? { childSessionId: e.childSessionId } : {}), ...(e.background !== undefined ? { background: e.background } : {}), ...base }); break
-      case 'task_updated': out.push({ t: 'task.update', taskId: e.taskId, ...(e.status ? { status: e.status } : {}), ...(e.description ? { description: e.description } : {}), ...(e.error ? { error: e.error } : {}), ...base }); break
+      case 'task_started': out.push({ t: 'task.start', taskId: e.taskId, taskType: e.taskType, ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.description ? { description: e.description } : {}), ...(e.toolCallId ? { toolCallId: laneId(path, e.toolCallId) } : {}), ...(e.childSessionId ? { childSessionId: e.childSessionId } : {}), ...(e.background !== undefined ? { background: e.background } : {}), ...base }); break
+      case 'task_updated': out.push({ t: 'task.update', taskId: e.taskId, ...(e.model ? { model: e.model } : {}), ...(e.effort ? { effort: e.effort } : {}), ...(e.cwd ? { cwd: e.cwd } : {}), ...(e.status ? { status: e.status } : {}), ...(e.description ? { description: e.description } : {}), ...(e.error ? { error: e.error } : {}), ...base }); break
       case 'task_ended': out.push({ t: 'task.end', taskId: e.taskId, status: e.status, ...(e.summary ? { summary: e.summary } : {}), ...base }); break
       case 'compaction_started': out.push({ t: 'compaction', status: 'started', ...base }); break
       case 'compaction_ended': out.push({ t: 'compaction', status: e.outcome === 'completed' ? 'done' : e.outcome, ...base }); break
@@ -313,8 +313,8 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'session.state': return one({ kind: 'state_changed', state: a.state })
     case 'result': return one({ kind: 'result_marked', messageId: a.messageId, on: a.on })
     case 'agent.link': return one({ kind: 'session_linked', parent: a.parent, child: a.child, via: a.via })
-    case 'task.start': return one({ kind: 'task_started', taskId: a.taskId, taskType: a.taskType, ...(a.description ? { description: a.description } : {}), ...(a.toolCallId ? { toolCallId: a.toolCallId } : {}), ...(a.childSessionId ? { childSessionId: a.childSessionId } : {}), ...(a.background !== undefined ? { background: a.background } : {}) })
-    case 'task.update': return one({ kind: 'task_updated', taskId: a.taskId, ...(a.status ? { status: a.status } : {}), ...(a.description ? { description: a.description } : {}), ...(a.error ? { error: a.error } : {}) })
+    case 'task.start': return one({ kind: 'task_started', taskId: a.taskId, taskType: a.taskType, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.description ? { description: a.description } : {}), ...(a.toolCallId ? { toolCallId: a.toolCallId } : {}), ...(a.childSessionId ? { childSessionId: a.childSessionId } : {}), ...(a.background !== undefined ? { background: a.background } : {}) })
+    case 'task.update': return one({ kind: 'task_updated', taskId: a.taskId, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.cwd ? { cwd: a.cwd } : {}), ...(a.status ? { status: a.status } : {}), ...(a.description ? { description: a.description } : {}), ...(a.error ? { error: a.error } : {}) })
     case 'task.end': return one({ kind: 'task_ended', taskId: a.taskId, status: a.status, ...(a.summary ? { summary: a.summary } : {}) })
     case 'input.state': return a.state === 'queued' && a.inputId ? one({ kind: 'input_queued', inputId: a.inputId })
       : a.state === 'handled' && a.requestId ? one({ kind: 'input_handled', requestId: a.requestId, ...(a.inputId ? { inputId: a.inputId } : {}) })

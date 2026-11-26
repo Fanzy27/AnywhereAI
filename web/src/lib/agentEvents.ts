@@ -49,8 +49,8 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'session.state'; state: 'queued' | 'archived' }
   | { t: 'result'; messageId: string; on: boolean }
   | { t: 'agent.link'; parent: string; child: string; via: string }
-  | { t: 'task.start'; taskId: string; taskType?: string; description?: string; toolCallId?: string; childSessionId?: string; background?: boolean }
-  | { t: 'task.update'; taskId: string; status?: string; description?: string; error?: string }
+  | { t: 'task.start'; taskId: string; taskType?: string; description?: string; toolCallId?: string; childSessionId?: string; background?: boolean; model?: string; effort?: string; cwd?: string }
+  | { t: 'task.update'; taskId: string; status?: string; description?: string; error?: string; model?: string; effort?: string; cwd?: string }
   | { t: 'task.end'; taskId: string; status: 'completed' | 'failed' | 'stopped'; summary?: string }
   | { t: 'request.cancel'; requestId: string }
 )
@@ -94,6 +94,9 @@ export interface AgentGroupNode {
   toolCount: number
   lastTool?: string
   summary?: string
+  model?: string
+  effort?: string
+  cwd?: string
 }
 export type ApprovalNode = Extract<TNode, { k: 'approval' }>
 export type QuestionNode = Extract<TNode, { k: 'question' }>
@@ -164,7 +167,7 @@ const laneKey = (p: readonly string[]): string => p.join('/')
 /** Call id (as it appears in the parent lane) of the tool that spawned the sub-agent at `path`. Mirrors protocol `laneId`. */
 export const parentCallIdOf = (path: readonly string[]): string => (path.length <= 1 ? path[0] ?? '' : `${laneKey(path.slice(0, -1))}#${path[path.length - 1]}`)
 
-interface TaskInfo { taskId: string; description?: string; toolCallId?: string; childSessionId?: string; status?: string; ended?: 'completed' | 'failed' | 'stopped'; summary?: string; at?:number; background?:boolean }
+interface TaskInfo { taskId: string; description?: string; toolCallId?: string; childSessionId?: string; status?: string; ended?: 'completed' | 'failed' | 'stopped'; summary?: string; at?:number; background?:boolean; model?: string; effort?: string; cwd?: string }
 
 function nameOfAgent(path: readonly string[], parent: ToolNode | undefined, task: TaskInfo | undefined): string {
   if (task?.description) return task.description
@@ -187,8 +190,8 @@ function foldWithAgents(events: AgentEvent[]): Transcript {
   const tasks = new Map<string, TaskInfo>()
   for (const ev of events) {
     const path = ev.agentPath
-    if (ev.t === 'task.start') tasks.set(ev.taskId, { ...tasks.get(ev.taskId), taskId: ev.taskId, at:ev.at, background:ev.background, ...(ev.description ? { description: ev.description } : {}), ...(ev.toolCallId ? { toolCallId: ev.toolCallId } : {}), ...(ev.childSessionId ? { childSessionId: ev.childSessionId } : {}) })
-    else if (ev.t === 'task.update') { const c = tasks.get(ev.taskId); if (c) tasks.set(ev.taskId, { ...c, ...(ev.status ? { status: ev.status } : {}), ...(ev.description ? { description: ev.description } : {}) }) }
+    if (ev.t === 'task.start') tasks.set(ev.taskId, { ...tasks.get(ev.taskId), taskId: ev.taskId, at:ev.at, background:ev.background, ...(ev.model ? { model: ev.model } : {}), ...(ev.effort ? { effort: ev.effort } : {}), ...(ev.cwd ? { cwd: ev.cwd } : {}), ...(ev.description ? { description: ev.description } : {}), ...(ev.toolCallId ? { toolCallId: ev.toolCallId } : {}), ...(ev.childSessionId ? { childSessionId: ev.childSessionId } : {}) })
+    else if (ev.t === 'task.update') { const c = tasks.get(ev.taskId); if (c) tasks.set(ev.taskId, { ...c, ...(ev.model ? { model: ev.model } : {}), ...(ev.effort ? { effort: ev.effort } : {}), ...(ev.cwd ? { cwd: ev.cwd } : {}), ...(ev.status ? { status: ev.status } : {}), ...(ev.description ? { description: ev.description } : {}) }) }
     else if (ev.t === 'task.end') { const c = tasks.get(ev.taskId) ?? { taskId: ev.taskId }; tasks.set(ev.taskId, { ...c, ended: ev.status, ...(ev.summary ? { summary: ev.summary } : {}) }) }
     if (ev.t === 'agent.link') continue                                                     // `session_linked`: the child lane's group is the visible form
     if (ev.t === 'task.start' || ev.t === 'task.update' || ev.t === 'task.end') continue     // folded into `tasks` above; never a root display node
@@ -245,7 +248,7 @@ function foldWithAgents(events: AgentEvent[]): Transcript {
     }
     const last = tools[tools.length - 1]
     const at = l.events[0]?.at ?? task0?.at ?? 0
-    return { k: 'agent', id: `agent:${laneKey(l.path)}`, path: l.path, name: nameOfAgent(l.path, parent, task0), status, at, ...(status !== 'running' ? { endAt: inner.lastAt } : {}), ...(parentId ? { parentCallId: parentId } : {}), nodes, toolCount: tools.length, ...(last ? { lastTool: last.title ? `${last.name} ${last.title}`.slice(0, 120) : last.name } : {}), ...(task0?.summary ? { summary: task0.summary } : {}) }
+    return { k: 'agent', id: `agent:${laneKey(l.path)}`, path: l.path, name: nameOfAgent(l.path, parent, task0), status, at, ...(status !== 'running' ? { endAt: inner.lastAt } : {}), ...(parentId ? { parentCallId: parentId } : {}), nodes, toolCount: tools.length, ...(last ? { lastTool: last.title ? `${last.name} ${last.title}`.slice(0, 120) : last.name } : {}), ...(task0?.summary ? { summary: task0.summary } : {}), ...(task0?.model ? { model: task0.model } : {}), ...(task0?.effort ? { effort: task0.effort } : {}), ...(task0?.cwd ? { cwd: task0.cwd } : {}) }
   }
   for (const l of topLevel) insert(root.nodes, build(l, root.nodes))
   return root

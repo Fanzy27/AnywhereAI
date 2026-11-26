@@ -199,3 +199,20 @@ test('codex adapter: mcpToolCall keeps server/tool, webSearch is web, shell stay
   assert.equal(web.toolKind, 'web')
   await a.dispose()
 })
+
+test('codex adapter: subAgentActivity registers the child with model/effort; empty-receiver wait names the live child', async () => {
+  const a = createCodexAdapter(spec)
+  const s = await a.open({ sessionId: 's-sub', cwd: cwd() })
+  const evs: SessionEventDraft[] = []
+  s.onEvent((e) => evs.push(e))
+  await s.prompt('00000000-0000-4000-8000-0000000000bb', 'SUBSPAWN')
+  await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+  for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, `schema: ${e.kind}`)
+  const spawn = evs.find((e) => e.kind === 'tool_call_started' && e.tool === 'subagent.spawn')
+  assert.ok(spawn, 'a visible spawn row exists')
+  const upd = evs.find((e) => e.kind === 'task_updated' && e.taskId === 'kid-1' && e.model === 'gpt-mini') as { effort?: string; description?: string } | undefined
+  assert.ok(upd, 'child task carries model'); assert.equal(upd!.effort, 'low'); assert.equal(upd!.description, '/root/reviewer')
+  const wait = evs.find((e) => e.kind === 'tool_call_started' && e.callId === 'wait-1') as { input?: string } | undefined
+  assert.deepEqual(JSON.parse(wait!.input!).receivers, ['kid-1'])
+  await a.dispose()
+})

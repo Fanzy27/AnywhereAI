@@ -83,6 +83,8 @@ class CodexSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
   threadId: string | undefined
+  /** Working directory of this thread (children inherit it for the sub-agent card). */
+  cwd: string | undefined
   turnId: string | undefined
   notifiedTurnId: string | undefined
   lastCompletedTurnId: string | undefined
@@ -312,6 +314,7 @@ class CodexHost {
     if (parent === undefined) return undefined
     const child = new CodexSession(parent.sessionId, this, 0, { emitter: parent.emitter, path: [threadId], childOf: parent })
     child.threadId = threadId
+    child.cwd = parent.cwd
     child.spawnCallId = `spawn:${threadId}`
     this.children.set(threadId, child)
     // Codex creates the child thread without emitting a visible spawnAgent item on every build. Synthesize the same
@@ -319,7 +322,7 @@ class CodexHost {
     // lane (task_started.toolCallId) nests under it. This is observation/display only; app-server already did the spawn.
     parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: '启动子智能体', input: JSON.stringify({ child: threadId }) })
     child.emit({ kind: 'session_linked', parent: parent.sessionId, child: threadId, via: 'tool_call' })
-    child.emit({ kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, toolCallId: child.spawnCallId })
+    child.emit({ kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, toolCallId: child.spawnCallId, ...(parent.model ? { model: parent.model } : {}), ...(parent.effort ? { effort: parent.effort } : {}), ...(parent.cwd ? { cwd: parent.cwd } : {}) })
     return child
   }
 
@@ -431,7 +434,9 @@ class CodexHost {
           const liveChildren = [...this.children.entries()].filter(([, c]) => c.childOf === t).map(([id]) => id)
           const receivers = explicitReceivers.length === 0 && /wait/i.test(tool) ? liveChildren : explicitReceivers
           const prompt = typeof item.prompt === 'string' ? item.prompt : typeof item.task === 'string' ? item.task : undefined
-          const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), receivers })
+          const cModel = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
+          const cEffort = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : typeof item.reasoning_effort === 'string' ? item.reasoning_effort : undefined
+          const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), receivers })
           if (!done) {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
@@ -446,7 +451,21 @@ class CodexHost {
             t.announced.delete(callId)
             t.emit({ kind: 'tool_call_ended', callId, result: item.status === 'failed' || item.status === 'interrupted' ? 'failed' : 'ok', content: item.agents_states !== undefined || item.agentsStates !== undefined ? [{ type: 'text', text: JSON.stringify(item.agents_states ?? item.agentsStates) }] : [] })
             // The spawn item carries the task prompt; attach it to the child lane so the UI can show what was delegated.
-            if (prompt !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, description: prompt.slice(0, 500) })
+            if (prompt !== undefined || cModel !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, ...(prompt !== undefined ? { description: prompt.slice(0, 500) } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+          }
+        }
+        else if (type === 'subAgentActivity') {
+          // Newer app-servers report child activity as its own item (started | interacted | interrupted | completed) instead of
+          // a spawnAgent collab call. Register the child and carry its model/effort so the card can show them.
+          const child = typeof item.agentThreadId === 'string' ? item.agentThreadId : undefined
+          if (child !== undefined) {
+            this.ensureChild(child, t.threadId)
+            const m = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
+            const e = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : undefined
+            const name = typeof item.agentPath === 'string' ? item.agentPath : undefined
+            if (m !== undefined || e !== undefined || name !== undefined) t.emit({ kind: 'task_updated', taskId: child, ...(name ? { description: name.slice(0, 200) } : {}), ...(m ? { model: m } : {}), ...(e ? { effort: e } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+            if (done && item.kind === 'completed') this.endChild(child, 'completed')
+            else if (done && item.kind === 'interrupted') this.endChild(child, 'stopped')
           }
         }
         else if (type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall' || type === 'webSearch') {
@@ -763,6 +782,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
       s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
       s.effort = opts.effort
+      s.cwd = opts.cwd
       if (opts.engineRef !== undefined) {
         s.threadId = opts.engineRef
         try { await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 }); s.setThread(opts.engineRef); return s } catch { s.threadId = undefined }

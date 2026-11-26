@@ -123,8 +123,9 @@ export const EVENT_BODY_SCHEMAS = [
   looseObject({
     kind: k('task_started'), taskId: Id, taskType: TaskTypeSchema, nativeType: z.string().max(100).optional(), description: ShortText.optional(),
     toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), ambient: z.boolean().optional(),
+    model: z.string().max(200).optional(), effort: z.string().max(60).optional(), cwd: z.string().max(4096).optional(),
   }),
-  looseObject({ kind: k('task_updated'), taskId: Id, status: TaskStatusSchema.optional(), background: z.boolean().optional(), description: ShortText.optional(), error: ShortText.optional() }),
+  looseObject({ kind: k('task_updated'), taskId: Id, status: TaskStatusSchema.optional(), background: z.boolean().optional(), description: ShortText.optional(), error: ShortText.optional(), model: z.string().max(200).optional(), effort: z.string().max(60).optional(), cwd: z.string().max(4096).optional() }),
   looseObject({ kind: k('task_ended'), taskId: Id, status: z.enum(['completed', 'failed', 'stopped']), summary: LongText.optional(), outputFile: z.string().max(4_096).optional() }),
   // compaction / retry / meta
   looseObject({ kind: k('compaction_started'), compactionId: Id.optional(), trigger: z.string().max(100).optional() }),

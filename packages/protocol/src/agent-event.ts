@@ -61,8 +61,8 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   ev('result', { messageId: Id, on: z.boolean() }),
   // ── additions ──
   ev('agent.link', { parent: Id, child: Id, via: z.literal('tool_call') }),
-  ev('task.start', { taskId: Id, taskType: z.string(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional() }),
-  ev('task.update', { taskId: Id, status: z.string().optional(), description: z.string().optional(), error: z.string().optional() }),
+  ev('task.start', { taskId: Id, taskType: z.string(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
+  ev('task.update', { taskId: Id, status: z.string().optional(), description: z.string().optional(), error: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
   ev('task.end', { taskId: Id, status: z.enum(['completed', 'failed', 'stopped']), summary: z.string().optional() }),
   ev('input.state', { inputId: Id.optional(), requestId: Id.optional(), state: z.enum(['queued', 'handled', 'dropped', 'withdrawn']), reason: z.string().optional(), failure: FailureClassSchema.optional() }),
   ev('retry', { attempt: z.number().int(), maxAttempts: z.number().int().optional(), delayMs: z.number().optional(), reason: z.string().optional() }),

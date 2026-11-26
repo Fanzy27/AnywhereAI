@@ -4,7 +4,7 @@ import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot,
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
-import { countGroupActions, subagentCallOf, parseAgentStates, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics'
+import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics'
 import { finalAnswerIds, isProcessNode, toolArgsOf, toolField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode, type Transcript as FoldedTranscript } from '../../lib/agentEvents'
 import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { Dot, cx, platformIcon } from '../../ui'
@@ -68,6 +68,14 @@ function ToolDetails({ n, onOpenFile }: { n: ToolNode; onOpenFile?: (target: Fil
   const field = (...keys: string[]) => toolField(n, ...keys)
   const partial = n.inputPartial === true && !!view.raw
   const sem0 = toolSemantic(n)
+  const subCall = subagentCallOf(n.name, n.input)
+  if (subCall !== undefined) {
+    const states = subCall.action === 'wait' ? parseAgentStates(n.output) : []
+    return <div className="cx-subcall">
+      {subCall.prompt && <p className="cx-subcall-prompt">{subCall.prompt}</p>}
+      {states.map(st => <div key={st.id} className="cx-subcall-state"><StateDot state={st.status === 'done' ? 'done' : st.status === 'failed' ? 'error' : st.status === 'running' ? 'ongoing' : 'idle'} /><span className="cx-mono">{st.id.slice(0, 8)}</span><span>{t(`cx.agent.${st.status}`)}</span>{st.message && <span className="faint clamp-1">{st.message}</span>}</div>)}
+    </div>
+  }
   if (sem0.category === 'shell' || (sem0.category === 'other' && n.kind === 'run')) return <TerminalBlock command={sem0.command ?? field('command', 'cmd') ?? n.title ?? n.name} cwd={field('cwd', 'workdir')} output={n.output} exitCode={n.exitCode} running={n.status === 'running'} runStateDot={false} labels={labels} />
   const diffs = toolDiffs(n).map((f) => ({ ...f, oldText: f.oldText ?? null }))
   const todos = toolTodos(n)
@@ -138,14 +146,14 @@ const ToolRow = memo(function ToolRow({ n, onOpenFile }: { n: ToolNode; onOpenFi
   const filePaths = useMemo(() => toolFilePaths(n.input, n.locations), [n.input, n.locations])
   const clickablePath = path && filePaths.includes(path) ? path : filePaths[0]
   const args = toolArgsOf(n)
-  const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
-  const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
-  const detail = !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
-  const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
-  const totals = useMemo(() => rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [rowDiffs])
   const subNames = useContext(SubagentNames)
   const sub = subagentCallOf(n.name, n.input)
   const subStatuses = useMemo(() => (sub?.action === 'wait' ? parseAgentStates(n.output) : []), [sub?.action, n.output])
+  const rowDiffs = useMemo(() => toolDiffs(n), [n.diff, n.input, n.inputPartial, n.name])
+  const todoList = useMemo(() => toolTodos(n), [n.input, n.inputPartial, n.name])
+  const detail = sub !== undefined ? !!(sub.prompt || subStatuses.length) : !!(n.output || rowDiffs.length || todoList.length || toolHasArgs(n) || (n.inputPartial && !!args.raw) || command)
+  const failed = n.status === 'failed' || (n.exitCode ?? 0) !== 0
+  const totals = useMemo(() => rowDiffs.length ? diffTotals(rowDiffs.map((f) => ({ ...f, oldText: f.oldText ?? null }))) : null, [rowDiffs])
   const summary = isQuestionTool(n.name) ? questionToolDetails(n.input).map((q) => q.text).join(' · ')
     : sub?.action === 'spawn' || sub?.action === 'send' ? sub.prompt
     : sub !== undefined ? subagentWaitSummary(sub, subStatuses, subNames, t) : undefined
@@ -186,6 +194,24 @@ const HubRow = memo(function HubRow({ n, sessions, go }: { n: Extract<TNode, { k
   </DisclosureRow>
 })
 
+/** Sub-agent detail card (T3 SubagentTooltipContent): what it was asked, which model/effort/folder it runs with, how it ended. */
+function AgentCard({ n }: { n: AgentGroupNode }) {
+  const t = useT()
+  const rows: Array<[string, string]> = []
+  if (n.model) rows.push([t('cx.agent.card.model'), n.effort ? `${n.model} · ${n.effort}` : n.model])
+  else if (n.effort) rows.push([t('cx.agent.card.effort'), n.effort])
+  if (n.cwd) rows.push([t('cx.agent.card.cwd'), n.cwd])
+  rows.push([t('cx.agent.card.status'), t(`cx.agent.${n.status}`)])
+  if (n.toolCount > 0) rows.push([t('cx.agent.card.tools'), String(n.toolCount)])
+  const task = n.name
+  const result = n.summary?.trim()
+  return <dl className="cx-agent-card" data-status={n.status}>
+    <dt>{t('cx.agent.card.task')}</dt><dd className="cx-agent-card-task">{task}</dd>
+    {rows.map(([k, v]) => [<dt key={k + 't'}>{k}</dt>, <dd key={k + 'd'} className={k === t('cx.agent.card.cwd') ? 'cx-mono' : undefined}>{v}</dd>])}
+    {result ? [<dt key="rt">{t('cx.agent.card.result')}</dt>, <dd key="rd" className="cx-agent-card-result">{result.length > 400 ? result.slice(0, 400) + '…' : result}</dd>] : null}
+  </dl>
+}
+
 /** One sub-agent: a collapsible group under the tool row that spawned it. Open while running, closed once done (the user can toggle). */
 function AgentRow({ n, onOpenFile }: { n: AgentGroupNode; onOpenFile?: (target: FileOpenRequest) => void }) {
   const t = useT()
@@ -197,8 +223,8 @@ function AgentRow({ n, onOpenFile }: { n: AgentGroupNode; onOpenFile?: (target: 
   const elapsed = secs(n.at, n.endAt ?? now)
   const state = t(`cx.agent.${n.status}`)
   const tail = running && n.lastTool ? t('cx.agent.last', { tool: n.lastTool }) : ''
-  return <DisclosureRow expandOnRowClick className="cx-step cx-agent" title={t('cx.agent.title', { name: n.name })} icon={running ? <StateDot state="ongoing" /> : n.status === 'failed' ? <StateDot state="error" /> : <Bot size={14} aria-hidden />} open={isOpen} expandable onToggle={() => setOpen(!isOpen)} running={running} keepContentWhenOpen collapsedContent={<span className="cx-step-title clamp-1">{t('cx.agent.summary', { state, n: n.toolCount, s: elapsed })}{tail ? ` · ${tail}` : ''}</span>}>
-    {isOpen && <div className="cx-agent-body"><ProcessList nodes={n.nodes} onOpenFile={onOpenFile} />{n.summary && !running && <div className="cx-thought"><Rich text={n.summary} /></div>}</div>}
+  return <DisclosureRow expandOnRowClick className="cx-step cx-agent" title={t('cx.agent.title', { name: n.name })} icon={running ? <StateDot state="ongoing" /> : n.status === 'failed' ? <StateDot state="error" /> : <Bot size={14} aria-hidden />} open={isOpen} expandable onToggle={() => setOpen(!isOpen)} running={running} keepContentWhenOpen collapsedContent={<><span className="cx-step-title clamp-1">{t('cx.agent.summary', { state, n: n.toolCount, s: elapsed })}{tail ? ` · ${tail}` : ''}</span>{n.model&&<span className="cx-agent-chip">{n.model}{n.effort?` · ${n.effort}`:''}</span>}</>}>
+    {isOpen && <div className="cx-agent-body"><AgentCard n={n} /><ProcessList nodes={n.nodes} onOpenFile={onOpenFile} />{n.summary && !running && <div className="cx-thought"><Rich text={n.summary} /></div>}</div>}
   </DisclosureRow>
 }
 /** Nodes inside a sub-agent: tool/thought/plan/nested agents as rows; the sub-agent's own text as plain quiet lines. */
@@ -234,15 +260,41 @@ function PlanRow({ n }: { n: Extract<TNode, { k: 'plan' }> }) {
   </DisclosureRow>
 }
 
+/** A batch of parallel sub-agents as one group (T3 workflow group): "3 sub-agents · 1 working · 2 done", members inside. */
+function AgentWorkflow({ agents, onOpenFile }: { agents: AgentGroupNode[]; onOpenFile?: (target: FileOpenRequest) => void }) {
+  const t = useT()
+  const active = agents.some(a => a.status === 'running')
+  const [open, setOpen] = useState<boolean | null>(null)
+  const isOpen = open ?? active
+  const c = countSubagentStatuses(agents.map(a => a.status))
+  const parts = (['running', 'done', 'failed', 'stopped'] as const).filter(k => c[k] > 0).map(k => t(`cx.agent.count.${k}`, { n: c[k] }))
+  const title = t(active ? 'cx.agent.workflow.running' : 'cx.agent.workflow.done', { n: agents.length })
+  return <DisclosureRow expandOnRowClick className="cx-step cx-agent cx-workflow" icon={active ? <StateDot state="ongoing" /> : c.failed > 0 ? <StateDot state="error" /> : <Bot size={14} aria-hidden />} title={title} open={isOpen} expandable onToggle={() => setOpen(!isOpen)} running={active} keepContentWhenOpen collapsedContent={<span className="cx-step-title clamp-1">{parts.join(' · ')}</span>}>
+    {isOpen && <div className="cx-agent-body">{agents.map(a => <AgentRow key={a.id} n={a} onOpenFile={onOpenFile} />)}</div>}
+  </DisclosureRow>
+}
+
 /** Consecutive process nodes: shown inline while live or short; otherwise one summary line that expands. */
 function ProcessGroup({ nodes, onOpenFile }: { nodes: ProcNode[]; live: boolean; onOpenFile?: (target: FileOpenRequest) => void }) {
-  const groups: ProcNode[][] = []
-  for (const n of nodes) {
-    const last = groups.at(-1)
-    if (n.k === 'tool' && !isQuestionTool(n.name) && last?.every(x => x.k === 'tool' && !isQuestionTool(x.name))) last.push(n)
-    else groups.push([n])
+  // A sub-agent "span" = spawn/wait/send tool rows and agent groups back to back. Two or more agents in one span are a
+  // workflow: show them as one group (spawn rows stay out of the way, the group carries the counts).
+  const isSubTool = (n: ProcNode): boolean => n.k === 'tool' && subagentCallOf(n.name, n.input) !== undefined
+  const out: Array<ProcNode[] | { workflow: AgentGroupNode[]; calls: ToolNode[] }> = []
+  let i = 0
+  while (i < nodes.length) {
+    const n = nodes[i]!
+    if (n.k === 'agent' || isSubTool(n)) {
+      let j = i; const span: ProcNode[] = []
+      while (j < nodes.length && (nodes[j]!.k === 'agent' || isSubTool(nodes[j]!))) span.push(nodes[j++]!)
+      const agents = span.filter((x): x is AgentGroupNode => x.k === 'agent')
+      if (agents.length > 1) { out.push({ workflow: agents, calls: span.filter((x): x is ToolNode => x.k === 'tool' && subagentCallOf(x.name, x.input)?.action !== 'spawn') }); i = j; continue }
+    }
+    const last = out.at(-1)
+    if (n.k === 'tool' && !isQuestionTool(n.name) && Array.isArray(last) && last.every(x => x.k === 'tool' && !isQuestionTool(x.name))) last.push(n)
+    else out.push([n])
+    i++
   }
-  return <div className="cx-group">{groups.map(group => group.length > 1 ? <ToolGroup key={group[0]!.id} nodes={group as ToolNode[]} onOpenFile={onOpenFile} /> : group.map(n => n.k === 'tool' ? <ToolRow key={n.id} n={n} onOpenFile={onOpenFile} /> : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} /> : n.k === 'agent' ? <AgentRow key={n.id} n={n} onOpenFile={onOpenFile} /> : <PlanRow key={n.id} n={n} />))}</div>
+  return <div className="cx-group">{out.map(g => !Array.isArray(g) ? <Fragment key={g.workflow[0]!.id}><AgentWorkflow agents={g.workflow} onOpenFile={onOpenFile} />{g.calls.map(c => <ToolRow key={c.id} n={c} onOpenFile={onOpenFile} />)}</Fragment> : g.length > 1 ? <ToolGroup key={g[0]!.id} nodes={g as ToolNode[]} onOpenFile={onOpenFile} /> : g.map(n => n.k === 'tool' ? <ToolRow key={n.id} n={n} onOpenFile={onOpenFile} /> : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} /> : n.k === 'agent' ? <AgentRow key={n.id} n={n} onOpenFile={onOpenFile} /> : <PlanRow key={n.id} n={n} />))}</div>
 }
 
 function ToolGroup({nodes,onOpenFile}:{nodes:ToolNode[];onOpenFile?:(target: FileOpenRequest)=>void}) {
@@ -361,13 +413,18 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   // Only a finished turn's final answer owns the footer; an interim sentence followed by tools is commentary.
   const tails = useMemo(() => finalAnswerIds(nodes, turns), [nodes, turns])
   const processTurns=useMemo(()=>new Set(nodes.filter(isProcessNode).flatMap(n=>'turn' in n?[n.turn]:[])),[nodes])
+  // Turn numbers are re-assigned from 1 on every projection, so revealing OLDER history renumbers every turn. Collapse state
+  // is therefore keyed by the turn's native start time (stable), never by its number: otherwise a prepend silently
+  // folds/unfolds turns the reader is looking at and the page jumps.
+  const turnKey = (turn: number): number => turns[turn]?.startedAt ?? -turn
   const isTurnCollapsed = (turn: number): boolean =>
-    chiefSession && turns[turn]?.endedAt !== undefined ? !expandedTurns.has(turn) : collapsedTurns.has(turn)
+    chiefSession && turns[turn]?.endedAt !== undefined ? !expandedTurns.has(turnKey(turn)) : collapsedTurns.has(turnKey(turn))
   const toggleTurn = (turn: number): void => {
+    const k = turnKey(turn)
     if (chiefSession && turns[turn]?.endedAt !== undefined) {
-      setExpandedTurns((prev) => { const next = new Set(prev); next.has(turn) ? next.delete(turn) : next.add(turn); return next })
+      setExpandedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
     } else {
-      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(turn) ? next.delete(turn) : next.add(turn); return next })
+      setCollapsedTurns((prev) => { const next = new Set(prev); next.has(k) ? next.delete(k) : next.add(k); return next })
     }
   }
   // Turn headers are derived, not recorded during render: build a map (block key → turn) once per fold instead of mutating a
@@ -546,7 +603,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
               const turn = turnOf(group[0]!)
               const content = <>{group.map((b) => <Fragment key={b.key}>{renderBlockBody(b, blockIndex.get(b) ?? 0)}</Fragment>)}</>
               return turn !== undefined && chiefSession
-                ? <div key={`bot:${String(turn)}:${gi}`} className="cx-bot-turn">{content}</div>
+                ? <div key={`bot:${group[0]!.key}`} className="cx-bot-turn">{content}</div>
                 : <Fragment key={group[0]!.key}>{content}</Fragment>
             })}
             {pendingSend?.showBubble && <OptimisticSend text={pendingSend.text} at={pendingSend.at} showBubble showHeader={false} />}
