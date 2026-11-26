@@ -74,6 +74,59 @@ function sameProcNodes(a: readonly ProcNode[], b: readonly ProcNode[]): boolean 
   return true
 }
 
+function validAt(t: number | undefined): number | undefined {
+  return typeof t === 'number' && Number.isFinite(t) && t > 0 ? t : undefined
+}
+
+function isTimeBreak(prev: number, cur: number): boolean {
+  return cur - prev >= CHAT_BUBBLE_GAP_MS || !sameLocalDay(prev, cur)
+}
+
+function blockTimeRange(b: Block): { start: number; end: number } | undefined {
+  if (b.k === 'proc') {
+    let start: number | undefined
+    let end: number | undefined
+    for (const n of b.nodes) {
+      const a = 'at' in n ? validAt(n.at) : undefined
+      const e = ('endAt' in n ? validAt(n.endAt) : undefined) ?? a
+      if (a !== undefined && (start === undefined || a < start)) start = a
+      if (e !== undefined && (end === undefined || e > end)) end = e
+    }
+    return start !== undefined ? { start, end: end ?? start } : undefined
+  }
+  const n = b.n
+  if (!('at' in n)) return undefined
+  const a = validAt(n.at)
+  return a !== undefined ? { start: a, end: a } : undefined
+}
+
+function groupTimeRange(group: readonly Block[], turns: FoldedTranscript['turns']): { start: number; end: number } | undefined {
+  const first = group[0]
+  if (first === undefined) return undefined
+  if (first.k === 'node' && first.n.k === 'user') {
+    const a = validAt(first.n.at)
+    return a !== undefined ? { start: a, end: a } : undefined
+  }
+  const turn = turnOfBlock(first)
+  if (turn === undefined) return undefined
+  const meta = turns[turn]
+  const metaStart = validAt(meta?.startedAt)
+  const metaEnd = validAt(meta?.endedAt)
+  if (metaStart !== undefined && metaEnd !== undefined) return { start: metaStart, end: metaEnd }
+  let minStart: number | undefined
+  let maxEnd: number | undefined
+  for (const b of group) {
+    const r = blockTimeRange(b)
+    if (r === undefined) continue
+    if (minStart === undefined || r.start < minStart) minStart = r.start
+    if (maxEnd === undefined || r.end > maxEnd) maxEnd = r.end
+  }
+  const start = metaStart ?? minStart
+  if (start === undefined) return undefined
+  const end = metaEnd ?? (maxEnd !== undefined && maxEnd > start ? maxEnd : start)
+  return { start, end }
+}
+
 function turnOfBlock(b: Block): number | undefined {
   if (b.k === 'node' && b.n.k === 'user') return undefined
   const list = b.k === 'proc' ? b.nodes : [b.n]
@@ -354,8 +407,13 @@ export function OrcaTranscript({
       if (n.k === 'info' && !n.goal) continue
       if (isProcessNode(n)) {
         const last = raw[raw.length - 1]
-        if (last?.k === 'proc') last.nodes.push(n)
-        else raw.push({ k: 'proc', nodes: [n], key: 'proc:' + n.id })
+        const lastTurn = last?.k === 'proc' ? turnOfBlock(last) : undefined
+        const nTurn = 'turn' in n && typeof n.turn === 'number' ? n.turn : undefined
+        if (last?.k === 'proc' && (lastTurn === undefined || nTurn === undefined || lastTurn === nTurn)) {
+          last.nodes.push(n)
+        } else {
+          raw.push({ k: 'proc', nodes: [n], key: 'proc:' + n.id })
+        }
       } else {
         raw.push({ k: 'node', n, key: n.k + ':' + n.id })
       }
@@ -420,6 +478,7 @@ export function OrcaTranscript({
 
   const pendingTurnHasBlock = pendingTurn !== undefined && blocks.some((b) => headers.get(b) === pendingTurn)
 
+  // Super Agent: each turn stays in one bubble (process header + reply together); only turnless assistant rows split on a long pause.
   const renderGroups = useMemo(() => {
     if (!chiefSession) return blocks.map((b) => [b])
     const out: Block[][] = []
@@ -427,35 +486,46 @@ export function OrcaTranscript({
       const isUser = b.k === 'node' && b.n.k === 'user'
       const turn = turnOfBlock(b)
       const last = out[out.length - 1]
-      if (!isUser && last !== undefined && turnOfBlock(last[0]!) !== undefined && (turn === undefined || turnOfBlock(last[0]!) === turn)) {
+      const lastTurn = last !== undefined ? turnOfBlock(last[0]!) : undefined
+      let splitTurnless = false
+      if (
+        last !== undefined
+        && turn !== undefined
+        && lastTurn === turn
+        && turns[turn] === undefined
+        && b.k === 'node' && b.n.k === 'assistant'
+        && !last.some((x) => x.k === 'proc')
+      ) {
+        const prevAt = groupTimeRange(last, turns)?.end
+        const curAt = blockTimeRange(b)?.start
+        if (prevAt !== undefined && curAt !== undefined && isTimeBreak(prevAt, curAt)) splitTurnless = true
+      }
+      if (!isUser && !splitTurnless && last !== undefined && lastTurn !== undefined && (turn === undefined || lastTurn === turn)) {
         last.push(b)
       } else {
         out.push([b])
       }
     }
     return out
-  }, [blocks, chiefSession])
+  }, [blocks, chiefSession, turns])
 
   const lastBlock = blocks[blocks.length - 1]
 
-  // Super Agent only: a centered clock before a bubble when the previous bubble is more than a few minutes earlier (or another day).
+  // Super Agent only: a centered clock sits between bubbles when the gap exceeds the threshold (or crosses midnight).
   const { timeBreaks, lastBubbleAt } = useMemo(() => {
-    const map = new Map<string, number>()
+    const map = new Map<number, number>()
     if (!chiefSession) return { timeBreaks: map, lastBubbleAt: undefined as number | undefined }
     let prev: number | undefined
-    for (const group of renderGroups) {
-      for (const b of group) {
-        if (b.k !== 'node' || (b.n.k !== 'user' && b.n.k !== 'assistant')) continue
-        const at = b.n.at
-        if (!Number.isFinite(at) || at <= 0) continue
-        if (prev === undefined || at - prev >= CHAT_BUBBLE_GAP_MS || !sameLocalDay(prev, at)) map.set(b.key, at)
-        prev = at
-      }
-    }
+    renderGroups.forEach((group, gi) => {
+      const range = groupTimeRange(group, turns)
+      if (range === undefined) return
+      if (prev === undefined || isTimeBreak(prev, range.start)) map.set(gi, range.start)
+      prev = range.end
+    })
     return { timeBreaks: map, lastBubbleAt: prev }
-  }, [renderGroups, chiefSession])
-  const pendingBreak = chiefSession && pendingSend?.showBubble && Number.isFinite(pendingSend.at) && pendingSend.at > 0
-    && (lastBubbleAt === undefined || pendingSend.at - lastBubbleAt >= CHAT_BUBBLE_GAP_MS || !sameLocalDay(lastBubbleAt, pendingSend.at))
+  }, [renderGroups, chiefSession, turns])
+  const pendingBreak = chiefSession && pendingSend?.showBubble && validAt(pendingSend.at) !== undefined
+    && (lastBubbleAt === undefined || isTimeBreak(lastBubbleAt, pendingSend.at))
     ? pendingSend.at
     : undefined
 
@@ -715,11 +785,9 @@ export function OrcaTranscript({
       const hTurn = headers.get(b)
       const bTurn = b.k === 'proc' ? ('turn' in b.nodes[0]! ? b.nodes[0].turn : -1) : b.n.k === 'assistant' ? b.n.turn : -1
       const metaTurn = hTurn ?? (bTurn >= 0 ? bTurn : undefined)
-      const stamp = timeBreaks.get(b.key)
       return (
-        <Fragment key={b.key}>
-        {stamp !== undefined && <ChatTimeDivider at={stamp} />}
         <RenderBlock
+          key={b.key}
           b={b}
           groupIndex={gi}
           isLastBlock={b === lastBlock}
@@ -745,7 +813,6 @@ export function OrcaTranscript({
           sessions={sessions}
           go={go}
         />
-        </Fragment>
       )
     })
 
@@ -796,15 +863,19 @@ export function OrcaTranscript({
                     const group = renderGroups[vi.index]!
                     const turn = turnOfBlock(group[0]!)
                     const card = turn !== undefined && chiefSession
+                    const stamp = timeBreaks.get(vi.index)
                     return (
                       <div
                         key={vi.key}
                         data-index={vi.index}
                         data-orca-gidx={vi.index}
                         ref={virtualizer.measureElement}
-                        className={card ? 'cx-bot-turn cx-vrow' : 'cx-vrow'}
+                        className="cx-vrow"
                       >
-                        {renderGroupContent(group, vi.index)}
+                        {stamp !== undefined && <ChatTimeDivider at={stamp} />}
+                        {card
+                          ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
+                          : renderGroupContent(group, vi.index)}
                       </div>
                     )
                   })}
@@ -813,10 +884,12 @@ export function OrcaTranscript({
               ) : (
                 renderGroups.map((group, gi) => {
                   const turn = turnOfBlock(group[0]!)
-                  if (turn !== undefined && chiefSession) {
-                    return <div key={`bot:${group[0]!.key}`} data-orca-gidx={gi} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>
-                  }
-                  return <Fragment key={group[0]!.key}>{renderGroupContent(group, gi)}</Fragment>
+                  const stamp = timeBreaks.get(gi)
+                  const body = turn !== undefined && chiefSession
+                    ? <div key={`bot:${group[0]!.key}`} data-orca-gidx={gi} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>
+                    : <Fragment key={group[0]!.key}>{renderGroupContent(group, gi)}</Fragment>
+                  if (stamp === undefined) return body
+                  return <Fragment key={`t:${group[0]!.key}`}><ChatTimeDivider at={stamp} />{body}</Fragment>
                 })
               )}
               {pendingBreak !== undefined && <ChatTimeDivider at={pendingBreak} />}

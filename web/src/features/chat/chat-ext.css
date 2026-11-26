@@ -382,6 +382,11 @@
 .page.chat .chat-msgs > .chat-msg-you { margin-top: 16px; }
 .page.chat .chat-msgs > .chat-msg-you:first-child { margin-top: 0; }
 .page.chat .chat-msgs > .chat-msg-you + :is(.cx-process-seat,.cx-response-seat) { margin-top: 16px; }
+.page.chat .chat-msgs > .chat-time-break,
+.page.chat .cx-vrow > .chat-time-break { margin: 16px 0 12px; }
+.page.chat .chat-msgs > .chat-time-break:first-child { margin-top: 0; }
+.page.chat .chat-msgs > .chat-time-break + *,
+.page.chat .cx-vrow > .chat-time-break + * { margin-top: 0; }
 .cx-turn-header {
   box-sizing: border-box; display: flex; align-items: center; width: 100%;
   min-width: 0; height: calc(33px + var(--dsh-content-font-delta, 0px));
