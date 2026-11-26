@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, Device, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
-import type { AgentEvent } from '../../lib/agentEvents'
+import type { AgentEvent, Transcript } from '../../lib/agentEvents'
 import { useCached } from '../../lib/cache'
 import { hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
@@ -16,7 +16,7 @@ import { mapAgent, mapDevice, mapSession, visibleSession, wireAgentId, type HubA
 import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
-import { ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeView, subscribeSession } from './sessionStore'
+import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_MS = 12_000
 function useInterval(fn: () => void, ms: number, on: boolean) {
@@ -34,14 +34,24 @@ function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): Liv
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh: c.refresh }
 }
 
-/** Devices incl. revoked ones are filtered out (the hub keeps them for audit). */
+/** Devices incl. revoked ones are filtered out (the hub keeps them for audit). Refreshes immediately on SSE `device_presence`. */
 export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
   const l = useLiveList<{ devices: HubDevice[] }, HubDevice>('devices', '/api/v1/devices', (r) => r.devices)
+  const hub = useHub()
+  useEffect(() => {
+    if (!hub) return
+    return clientStream().subscribePresence(() => { void l.refresh() })
+  }, [hub, l.refresh])
   const data = useMemo(() => l.data.filter((d) => !d.revoked).map(mapDevice), [l.data])
   return { ...l, data, raw: l.data }
 }
 export function useLiveAgents(): LiveList<Agent> {
   const l = useLiveList<{ agents: HubAgent[] }, HubAgent>('agents', '/api/v1/agents', (r) => r.agents)
+  const hub = useHub()
+  useEffect(() => {
+    if (!hub) return
+    return clientStream().subscribePresence(() => { void l.refresh() })
+  }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
 }
 export function useLiveSessions(): LiveList<Session> {
@@ -63,6 +73,8 @@ export function useLiveSources(): LiveList<Source> {
 
 export interface LiveSession {
   events: AgentEvent[]
+  /** Incrementally folded, reference-stable Transcript from `sessionStore` (0ms switch, zero O(N) re-fold). */
+  transcript: Transcript | null
   meta: SessionMeta | null
   queue: SessionQueueState | null
   conn: ConnState
@@ -117,11 +129,24 @@ export function useLiveSession(id: string | undefined): LiveSession {
     const unsub = subscribeSession(hk, id, () => setVersion((v) => v + 1))
     let dead = false
     void (async () => {
-      // Paint the device copy FIRST (IndexedDB read is local): the network snapshot only merges the tail afterwards.
+      // Paint the device copy FIRST (local JSONL / IndexedDB): the network snapshot only merges the tail afterwards.
       await hydrateFromCache(hk, id).catch(() => undefined)
       if (dead) return
       setVersion((v) => v + 1)
-      const hadCache = (storeGet(hk, id)?.events.length ?? 0) > 0
+      const current = storeGet(hk, id)
+      const hadCache = (current?.events.length ?? 0) > 0
+      // Warm switch fast path: if this session is already warm in memory and the single mux is live,
+      // skip redundant snapshot RTTs until REVALIDATE_MS elapses (0ms local switch, zero UI churn),
+      // while still ensuring long single-turn sessions (e.g. Chief kickoff) have their opening block.
+      const warmFresh = current !== undefined
+        && current.fetchedAt > 0
+        && (Date.now() - current.fetchedAt) < REVALIDATE_MS
+        && clientStream().state === 'live'
+        && current.meta !== null
+      if (warmFresh) {
+        void ensureOpeningBlock(hk, id).catch(() => undefined)
+        return
+      }
       try {
         await ensureSnapshot(hk, id, { history: false })
       } catch (e) {
@@ -206,7 +231,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const viewError = error ?? view?.error ?? null
   const loading = streaming && !!id && !view?.ready && !viewError
   return {
-    events: view?.events ?? [], meta: view?.meta ?? null, queue: view?.queue ?? null,
+    events: view?.events ?? [], transcript: view?.transcript ?? null, meta: view?.meta ?? null, queue: view?.queue ?? null,
     conn, lastLiveAt, loading, error: viewError, pending: view?.pending ?? [],
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,

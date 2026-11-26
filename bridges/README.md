@@ -42,7 +42,19 @@ AA_SOURCE_CONFIG_FILE=<CONFIG_JSON> node bridges/source-feed.mjs <EXPORT_JSON> -
 }
 ```
 
-外部适配的完整契约与身份规则见 [接入协议 v1](../docs/backend/source-ingest-protocol.md)。飞书 OAuth、IMAP 拉取、录音转写、WeFlow HTTP/SSE 直连未由本桥实现；选择来源类型不代表上游已接通。WeFlow 由用户独立核实版本和许可，见 [核查记录](../docs/backend/weflow-integration-audit.md)。
+外部适配的完整契约与身份规则见 [接入协议 v1](../docs/backend/source-ingest-protocol.md)。云端 24h 内置连接器（飞书/Lark、微信 ClawBot、Gmail/IMAP、Telegram、Slack、Discord）与桌面设备内置 WeFlow 本地监控见 [信息源接入架构](../docs/backend/source-connectors.md)。
+
+## WeFlow 独立 CLI 桥（无桌面客户端场景）
+
+如果运行 WeFlow 的电脑没有启动 AnywhereAI 桌面端，可使用零依赖 CLI 桥 `bridges/weflow-bridge.mjs` 将本机回环 `http://127.0.0.1:5031` 的 WeFlow HTTP/SSE 服务同步至中枢：
+
+```sh
+# 独立 Node 24，仅允许连接回环地址（127.0.0.1 / localhost / [::1]）
+AA_SOURCE_CONFIG_FILE=<CONFIG_JSON> node bridges/weflow-bridge.mjs --weflow-url http://127.0.0.1:5031
+# 如需单次同步后退出，追加 --once；如 WeFlow 开启了鉴权，设置环境变量 WEFLOW_API_TOKEN
+```
+
+WeFlow 由用户独立下载并核实许可（CC BY-NC-SA 4.0），见 [核查记录](../docs/backend/weflow-integration-audit.md)。
 
 ## 回执和恢复
 

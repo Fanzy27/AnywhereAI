@@ -1,0 +1,817 @@
+/**
+ * Feishu / Lark official Open Platform cloud connector (zero external dependencies).
+ * Supports:
+ * - Tenant app token (`app_id` + `app_secret`) with Feishu (`open.feishu.cn`) and Lark (`open.larksuite.com`)
+ * - Chat catalog discovery (`GET /open-apis/im/v1/chats`)
+ * - Incremental message pull (`GET /open-apis/im/v1/messages`) per enabled chat
+ * - Real-time official WebSocket long-connection (`/callback/ws/endpoint`) with minimal protobuf Frame codec
+ * - Optional `userAccessToken` for reading personal chats when user OAuth is supplied
+ */
+import { ProtocolError } from '@anywhereai/protocol'
+import type { SourceSubject } from '../types.ts'
+import { refreshOAuthToken } from '../oauth.ts'
+import {
+  type CloudConnector,
+  type ConnectorRuntimeCtx,
+  type ConnectorSyncResult,
+  type ConnectorTestResult,
+  type NormalizedEvent,
+  clampText,
+  fetchSignal,
+  num,
+  safeErrMsg,
+  sleepAbortable,
+  str,
+  toIsoMs,
+} from './types.ts'
+
+// ── Minimal protobuf Frame codec for Feishu WebSocket long-connection (larksuite/oapi-sdk-go v3) ────
+export interface FeishuWsFrame {
+  seqId: bigint
+  logId: bigint
+  service: number
+  method: number // 0 = control (ping/pong), 1 = data (event/card)
+  headers: Array<[string, string]>
+  payloadEncoding?: string
+  payloadType?: string
+  payload: Uint8Array
+  logIdNew?: string
+}
+
+function writeVarint(out: number[], value: bigint): void {
+  let v = value < 0n ? BigInt.asUintN(64, value) : value
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+}
+
+function readVarint(buf: Uint8Array, pos: { i: number }): bigint | null {
+  let res = 0n
+  let shift = 0n
+  while (pos.i < buf.length && shift <= 63n) {
+    const b = buf[pos.i++]!
+    res |= BigInt(b & 0x7f) << shift
+    if ((b & 0x80) === 0) return res
+    shift += 7n
+  }
+  return null
+}
+
+function writeTag(out: number[], field: number, wire: number): void {
+  writeVarint(out, BigInt((field << 3) | wire))
+}
+
+function writeLenDelim(out: number[], bytes: Uint8Array): void {
+  writeVarint(out, BigInt(bytes.length))
+  for (let i = 0; i < bytes.length; i++) out.push(bytes[i]!)
+}
+
+function encodeHeader(key: string, value: string): Uint8Array {
+  const out: number[] = []
+  const k = Buffer.from(key, 'utf8')
+  const v = Buffer.from(value, 'utf8')
+  writeTag(out, 1, 2)
+  writeLenDelim(out, k)
+  writeTag(out, 2, 2)
+  writeLenDelim(out, v)
+  return new Uint8Array(out)
+}
+
+function decodeHeader(buf: Uint8Array): [string, string] {
+  let key = ''
+  let value = ''
+  const pos = { i: 0 }
+  while (pos.i < buf.length) {
+    const tag = readVarint(buf, pos)
+    if (tag === null) break
+    const field = Number(tag >> 3n)
+    const wire = Number(tag & 7n)
+    if (wire !== 2) break
+    const len = Number(readVarint(buf, pos) ?? 0n)
+    if (pos.i + len > buf.length) break
+    const slice = buf.subarray(pos.i, pos.i + len)
+    pos.i += len
+    if (field === 1) key = Buffer.from(slice).toString('utf8')
+    else if (field === 2) value = Buffer.from(slice).toString('utf8')
+  }
+  return [key, value]
+}
+
+export function encodeFeishuFrame(f: FeishuWsFrame): Uint8Array {
+  const out: number[] = []
+  writeTag(out, 1, 0)
+  writeVarint(out, f.seqId)
+  writeTag(out, 2, 0)
+  writeVarint(out, f.logId)
+  writeTag(out, 3, 0)
+  writeVarint(out, BigInt(f.service))
+  writeTag(out, 4, 0)
+  writeVarint(out, BigInt(f.method))
+  for (const [k, v] of f.headers) {
+    writeTag(out, 5, 2)
+    writeLenDelim(out, encodeHeader(k, v))
+  }
+  if (f.payloadEncoding) {
+    writeTag(out, 6, 2)
+    writeLenDelim(out, Buffer.from(f.payloadEncoding, 'utf8'))
+  }
+  if (f.payloadType) {
+    writeTag(out, 7, 2)
+    writeLenDelim(out, Buffer.from(f.payloadType, 'utf8'))
+  }
+  if (f.payload.length > 0) {
+    writeTag(out, 8, 2)
+    writeLenDelim(out, f.payload)
+  }
+  if (f.logIdNew) {
+    writeTag(out, 9, 2)
+    writeLenDelim(out, Buffer.from(f.logIdNew, 'utf8'))
+  }
+  return new Uint8Array(out)
+}
+
+export function decodeFeishuFrame(buf: Uint8Array): FeishuWsFrame {
+  const frame: FeishuWsFrame = {
+    seqId: 0n,
+    logId: 0n,
+    service: 0,
+    method: 0,
+    headers: [],
+    payload: new Uint8Array(0),
+  }
+  const pos = { i: 0 }
+  while (pos.i < buf.length) {
+    const tag = readVarint(buf, pos)
+    if (tag === null) break
+    const field = Number(tag >> 3n)
+    const wire = Number(tag & 7n)
+    if (wire === 0) {
+      const val = readVarint(buf, pos)
+      if (val === null) break
+      if (field === 1) frame.seqId = val
+      else if (field === 2) frame.logId = val
+      else if (field === 3) frame.service = Number(BigInt.asIntN(32, val))
+      else if (field === 4) frame.method = Number(BigInt.asIntN(32, val))
+    } else if (wire === 2) {
+      const len = Number(readVarint(buf, pos) ?? 0n)
+      if (pos.i + len > buf.length) break
+      const slice = buf.subarray(pos.i, pos.i + len)
+      pos.i += len
+      if (field === 5) frame.headers.push(decodeHeader(slice))
+      else if (field === 6) frame.payloadEncoding = Buffer.from(slice).toString('utf8')
+      else if (field === 7) frame.payloadType = Buffer.from(slice).toString('utf8')
+      else if (field === 8) frame.payload = slice
+      else if (field === 9) frame.logIdNew = Buffer.from(slice).toString('utf8')
+    } else if (wire === 1) {
+      pos.i += 8
+    } else if (wire === 5) {
+      pos.i += 4
+    } else {
+      break
+    }
+  }
+  return frame
+}
+
+function headerOf(f: FeishuWsFrame, key: string): string | undefined {
+  return f.headers.find(([k]) => k === key)?.[1]
+}
+
+// ── Feishu REST API & message formatting ────────────────────────────────────────────────────────────
+function baseUrlOf(config: Record<string, unknown>): string {
+  const custom = str(config.apiBase) || str(config.baseUrl)
+  if (custom) return custom.replace(/\/+$/, '')
+  const region = str(config.region, 'feishu')
+  return region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn'
+}
+
+interface TokenCache {
+  token: string
+  expiresAt: number
+}
+
+async function getTenantToken(
+  baseUrl: string,
+  appId: string,
+  appSecret: string,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
+): Promise<TokenCache> {
+  const res = await fetchFn(`${baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+    signal: fetchSignal(signal, 12_000),
+  })
+  if (!res.ok) {
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu auth HTTP ${res.status}`)
+  }
+  const data = (await res.json()) as {
+    code?: number
+    msg?: string
+    tenant_access_token?: string
+    expire?: number
+  }
+  if (data.code !== 0 || !data.tenant_access_token) {
+    const authErr = data.code === 10003 || data.code === 10014 || data.code === 99991663 || data.code === 20001
+    throw new ProtocolError(authErr ? 'E_CONNECTOR_AUTH' : 'E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu auth error ${data.code}`)
+  }
+  return {
+    token: data.tenant_access_token,
+    expiresAt: Date.now() + Math.max((data.expire ?? 7200) - 300, 60) * 1000,
+  }
+}
+
+interface FeishuChatItem {
+  chat_id: string
+  name?: string
+  description?: string
+  chat_mode?: string
+}
+
+async function listFeishuChats(
+  baseUrl: string,
+  token: string,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
+): Promise<SourceSubject[]> {
+  const subjects: SourceSubject[] = []
+  let pageToken = ''
+  for (let page = 0; page < 10; page++) {
+    const q = new URLSearchParams({ page_size: '100' })
+    if (pageToken) q.set('page_token', pageToken)
+    const res = await fetchFn(`${baseUrl}/open-apis/im/v1/chats?${q}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: fetchSignal(signal, 12_000),
+    })
+    if (res.status === 401 || res.status === 403) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu token lacks im:chat permission or expired')
+    }
+    if (!res.ok) throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu list chats HTTP ${res.status}`)
+    const data = (await res.json()) as {
+      code?: number
+      msg?: string
+      data?: { items?: FeishuChatItem[]; has_more?: boolean; page_token?: string }
+    }
+    if (data.code !== 0) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu chats error ${data.code}`)
+    }
+    for (const c of data.data?.items ?? []) {
+      if (!c.chat_id) continue
+      const kind: SourceSubject['kind'] = c.chat_mode === 'p2p' ? 'person' : 'group'
+      subjects.push({
+        id: `feishu:chat:${c.chat_id}`,
+        kind,
+        label: (str(c.name) || c.chat_id).slice(0, 200),
+      })
+    }
+    if (!data.data?.has_more || !data.data?.page_token) break
+    pageToken = data.data.page_token
+  }
+  return subjects
+}
+
+export function extractFeishuMessageText(msgType: string | undefined, rawContent: string | undefined): string {
+  if (!rawContent) return ''
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const v = JSON.parse(rawContent)
+    if (v && typeof v === 'object') parsed = v as Record<string, unknown>
+  } catch {
+    return clampText(rawContent)
+  }
+  if (!parsed) return clampText(rawContent)
+  switch (msgType) {
+    case 'text':
+      return clampText(str(parsed.text))
+    case 'post': {
+      const root = (parsed.zh_cn || parsed.en_us || parsed) as { title?: string; content?: unknown[][] }
+      const lines: string[] = []
+      if (typeof root.title === 'string' && root.title.trim()) lines.push(root.title.trim())
+      if (Array.isArray(root.content)) {
+        for (const para of root.content) {
+          if (!Array.isArray(para)) continue
+          const segs = para
+            .map((node) => {
+              if (!node || typeof node !== 'object') return ''
+              const n = node as { tag?: string; text?: string; user_name?: string; href?: string }
+              if (n.tag === 'at' && n.user_name) return `@${n.user_name}`
+              if (n.tag === 'a' && n.text) return n.href ? `${n.text} (${n.href})` : n.text
+              return str(n.text)
+            })
+            .filter(Boolean)
+          if (segs.length) lines.push(segs.join(''))
+        }
+      }
+      return clampText(lines.join('\n'))
+    }
+    case 'interactive': {
+      const title = str((parsed.header as { title?: { content?: string } } | undefined)?.title?.content) || str(parsed.title)
+      const elems = Array.isArray(parsed.elements) ? parsed.elements : []
+      const bits: string[] = title ? [title] : []
+      const walk = (x: unknown) => {
+        if (!x || typeof x !== 'object') return
+        if (Array.isArray(x)) { x.forEach(walk); return }
+        const o = x as Record<string, unknown>
+        if (typeof o.text === 'string' && o.text.trim()) bits.push(o.text.trim())
+        if (typeof o.content === 'string' && o.content.trim()) bits.push(o.content.trim())
+        for (const [k, v] of Object.entries(o)) {
+          if (k !== 'text' && k !== 'content' && typeof v === 'object') walk(v)
+        }
+      }
+      walk(elems)
+      return clampText(bits.join('\n') || '[卡片消息]')
+    }
+    case 'file':
+      return `[文件] ${str(parsed.file_name, 'attachment')}`
+    case 'image':
+      return '[图片]'
+    case 'audio':
+      return '[语音]'
+    case 'media':
+      return `[视频] ${str(parsed.file_name)}`.trim()
+    case 'merge_forward':
+      return '[合并转发消息]'
+    default:
+      return clampText(str(parsed.text) || rawContent)
+  }
+}
+
+interface FeishuMsgItem {
+  message_id: string
+  msg_type?: string
+  create_time?: string
+  chat_id?: string
+  deleted?: boolean
+  sender?: { id?: string; sender_type?: string }
+  body?: { content?: string }
+}
+
+function chatIdFromSubjectId(subjectId: string): string | null {
+  if (subjectId.startsWith('feishu:chat:')) return subjectId.slice('feishu:chat:'.length)
+  if (subjectId.startsWith('oc_')) return subjectId
+  return null
+}
+
+async function pullChatMessages(
+  baseUrl: string,
+  token: string,
+  subject: SourceSubject,
+  startSec: string | undefined,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
+): Promise<{ events: NormalizedEvent[]; maxSec: string | undefined }> {
+  const chatId = chatIdFromSubjectId(subject.id)
+  if (!chatId) return { events: [], maxSec: startSec }
+  const q = new URLSearchParams({
+    container_id_type: 'chat',
+    container_id: chatId,
+    page_size: '50',
+    sort_type: 'ByCreateTimeAsc',
+  })
+  if (startSec) q.set('start_time', startSec)
+  const res = await fetchFn(`${baseUrl}/open-apis/im/v1/messages?${q}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: fetchSignal(signal, 15_000),
+  })
+  if (res.status === 401 || res.status === 403) {
+    throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu message read unauthorized')
+  }
+  if (!res.ok) {
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu messages HTTP ${res.status}`)
+  }
+  const data = (await res.json()) as {
+    code?: number
+    msg?: string
+    data?: { items?: FeishuMsgItem[] }
+  }
+  if (data.code !== 0) {
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu messages error ${data.code}`)
+  }
+  const events: NormalizedEvent[] = []
+  let maxMs = startSec ? Number(startSec) * 1000 : 0
+  for (const m of data.data?.items ?? []) {
+    if (m.deleted) continue
+    const text = extractFeishuMessageText(m.msg_type, m.body?.content)
+    if (!text) continue
+    const ms = Number(m.create_time)
+    const ts = Number.isFinite(ms) && ms > 0 ? ms : Date.now()
+    if (ts > maxMs) maxMs = ts
+    events.push({
+      externalId: `feishu:${m.message_id}`,
+      occurredAt: toIsoMs(ts),
+      kind: 'message',
+      actor: str(m.sender?.id) || str(m.sender?.sender_type, 'member'),
+      conversation: subject.label,
+      title: '',
+      text,
+      subject,
+    })
+  }
+  const nextSec = maxMs > 0 ? String(Math.floor(maxMs / 1000)) : startSec
+  return { events, maxSec: nextSec }
+}
+
+interface FeishuWsEndpointResp {
+  code?: number
+  msg?: string
+  data?: {
+    URL?: string
+    ClientConfig?: {
+      PingInterval?: number
+      ReconnectInterval?: number
+    }
+  }
+}
+
+async function fetchWsEndpoint(
+  baseUrl: string,
+  appId: string,
+  appSecret: string,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
+): Promise<{ url: string; pingIntervalSec: number }> {
+  const res = await fetchFn(`${baseUrl}/callback/ws/endpoint`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', locale: 'zh' },
+    body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
+    signal: fetchSignal(signal, 12_000),
+  })
+  if (!res.ok) throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu WS endpoint HTTP ${res.status}`)
+  const body = (await res.json()) as FeishuWsEndpointResp
+  if (body.code !== 0 || !body.data?.URL) {
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', body.msg || `Feishu WS endpoint error ${body.code}`)
+  }
+  return {
+    url: body.data.URL,
+    pingIntervalSec: Math.max(body.data.ClientConfig?.PingInterval ?? 120, 15),
+  }
+}
+
+function parseFeishuWsEvent(
+  payload: Uint8Array,
+  labelLookup: Map<string, SourceSubject>,
+): { event: NormalizedEvent; subject: SourceSubject } | null {
+  let obj: {
+    header?: { event_type?: string }
+    event?: {
+      sender?: { sender_id?: { open_id?: string; user_id?: string }; sender_type?: string }
+      message?: {
+        message_id?: string
+        chat_id?: string
+        chat_type?: string
+        message_type?: string
+        create_time?: string
+        content?: string
+      }
+    }
+  }
+  try {
+    obj = JSON.parse(Buffer.from(payload).toString('utf8'))
+  } catch {
+    return null
+  }
+  if (obj.header?.event_type !== 'im.message.receive_v1') return null
+  const msg = obj.event?.message
+  if (!msg?.message_id || !msg?.chat_id) return null
+  const text = extractFeishuMessageText(msg.message_type, msg.content)
+  if (!text) return null
+  const subjectId = `feishu:chat:${msg.chat_id}`
+  const existing = labelLookup.get(subjectId)
+  const subject: SourceSubject = existing ?? {
+    id: subjectId,
+    kind: msg.chat_type === 'p2p' ? 'person' : 'group',
+    label: msg.chat_id,
+  }
+  const ts = Number(msg.create_time)
+  const actor =
+    str(obj.event?.sender?.sender_id?.open_id) ||
+    str(obj.event?.sender?.sender_id?.user_id) ||
+    str(obj.event?.sender?.sender_type, 'member')
+  return {
+    subject,
+    event: {
+      externalId: `feishu:${msg.message_id}`,
+      occurredAt: toIsoMs(Number.isFinite(ts) && ts > 0 ? ts : Date.now()),
+      kind: 'message',
+      actor,
+      conversation: subject.label,
+      title: '',
+      text,
+      subject,
+    },
+  }
+}
+
+async function resolveFeishuToken(
+  config: Record<string, unknown>,
+  secret: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+  fetchFn: typeof fetch,
+  onRefresh?: (patch: Record<string, unknown>) => Promise<void>,
+): Promise<string> {
+  const baseUrl = baseUrlOf(config)
+  const appId = str(config.appId) || str(secret.appId)
+  const appSecret = str(secret.appSecret)
+  const userToken = str(secret.userAccessToken)
+  const refreshToken = str(secret.refreshToken)
+  const expiresAt = typeof secret.expiresAt === 'number' ? secret.expiresAt : 0
+  const oauthClientId = str(secret.oauthClientId)
+  const oauthClientSecret = str(secret.oauthClientSecret)
+
+  if (userToken || refreshToken) {
+    const needsRefresh = !userToken || (expiresAt > 0 && Date.now() >= expiresAt - 120_000)
+    if (!needsRefresh && userToken) return userToken
+    if (refreshToken && oauthClientId && oauthClientSecret) {
+      const provider = str(config.region) === 'lark' || str(config.oauthProvider) === 'lark' ? 'lark' : 'feishu'
+      const refreshed = await refreshOAuthToken({
+        provider,
+        refreshToken,
+        clientId: oauthClientId,
+        clientSecret: oauthClientSecret,
+        tokenUrl: str(config.tokenUrl) || undefined,
+        fetchFn,
+        signal,
+      })
+      secret.userAccessToken = refreshed.accessToken
+      if (refreshed.refreshToken) secret.refreshToken = refreshed.refreshToken
+      if (refreshed.expiresAt) secret.expiresAt = refreshed.expiresAt
+      if (onRefresh) {
+        await onRefresh({
+          userAccessToken: refreshed.accessToken,
+          ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+          ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}),
+        })
+      }
+      return refreshed.accessToken
+    }
+    if (userToken) return userToken
+    throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu OAuth token expired')
+  }
+
+  if (!appId || !appSecret) throw new ProtocolError('E_CONNECTOR_CONFIG', 'Feishu App ID and App Secret required')
+  return (await getTenantToken(baseUrl, appId, appSecret, signal, fetchFn)).token
+}
+
+async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyncResult> {
+  const baseUrl = baseUrlOf(ctx.config)
+  const onRefresh = (patch: Record<string, unknown>) => ctx.updateSecret(patch)
+  let token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+  let subjects: SourceSubject[]
+  try {
+    subjects = await listFeishuChats(baseUrl, token, ctx.signal, ctx.fetchFn)
+  } catch (err) {
+    if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH' && str(ctx.secret.refreshToken)) {
+      ctx.secret.expiresAt = 1
+      token = await resolveFeishuToken(ctx.config, ctx.secret, ctx.signal, ctx.fetchFn, onRefresh)
+      subjects = await listFeishuChats(baseUrl, token, ctx.signal, ctx.fetchFn)
+    } else {
+      throw err
+    }
+  }
+  const fresh = await ctx.reload()
+  const enabledTargets: SourceSubject[] =
+    fresh.monitoring.mode === 'all'
+      ? subjects
+      : fresh.monitoring.targets.filter((t) => t.enabled).map(({ id, kind, label }) => ({ id, kind, label }))
+
+  const cursors: Record<string, string> = { ...(fresh.state.cursors ?? {}) }
+  const defaultStartSec = String(Math.floor((Date.now() - 24 * 3600_000) / 1000))
+  const allEvents: NormalizedEvent[] = []
+
+  for (const target of enabledTargets) {
+    if (ctx.signal.aborted) break
+    try {
+      const pulled = await pullChatMessages(baseUrl, token, target, cursors[target.id] ?? defaultStartSec, ctx.signal, ctx.fetchFn)
+      allEvents.push(...pulled.events)
+      if (pulled.maxSec) cursors[target.id] = pulled.maxSec
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') throw err
+      ctx.log.warn({ sourceId: ctx.sourceId, subjectId: target.id, err: safeErrMsg(err) }, 'feishu chat pull skipped')
+    }
+  }
+
+  return {
+    subjects,
+    events: allEvents,
+    statePatch: { cursors, lastSyncAt: Date.now() },
+  }
+}
+
+export const feishuConnector: CloudConnector = {
+  provider: 'feishu_app',
+
+  async test(config, secret, fetchFn = fetch): Promise<ConnectorTestResult> {
+    const baseUrl = baseUrlOf(config)
+    const appId = str(config.appId) || str(secret.appId)
+    const appSecret = str(secret.appSecret)
+    const userToken = str(secret.userAccessToken)
+    if (!userToken && (!appId || !appSecret)) {
+      return {
+        ok: false,
+        subjects: [],
+        errorCode: 'E_CONNECTOR_CONFIG',
+        detail: 'Enter App ID and App Secret (or User Access Token).',
+      }
+    }
+    try {
+      const token = userToken || (await getTenantToken(baseUrl, appId, appSecret, undefined, fetchFn)).token
+      const subjects = await listFeishuChats(baseUrl, token, undefined, fetchFn)
+      return {
+        ok: true,
+        accountLabel: appId ? `Feishu App (${appId.slice(0, 12)})` : 'Feishu User OAuth',
+        subjects,
+      }
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        return { ok: false, subjects: [], errorCode: err.code, detail: err.message }
+      }
+      return { ok: false, subjects: [], errorCode: 'E_CONNECTOR_UNAVAILABLE', detail: safeErrMsg(err) }
+    }
+  },
+
+  async syncOnce(ctx): Promise<ConnectorSyncResult> {
+    return runFeishuRestSync(ctx)
+  },
+
+  async run(ctx): Promise<void> {
+    const baseUrl = baseUrlOf(ctx.config)
+    const appId = str(ctx.config.appId) || str(ctx.secret.appId)
+    const appSecret = str(ctx.secret.appSecret)
+    const userToken = str(ctx.secret.userAccessToken)
+    const refreshToken = str(ctx.secret.refreshToken)
+    const preferWs = ctx.config.syncMode !== 'poll' && Boolean(appId && appSecret) && !userToken && !refreshToken
+    const pollIntervalMs = Math.max(num(ctx.config.pollIntervalMs, 60_000), 2_000)
+
+    if (!userToken && !refreshToken && (!appId || !appSecret)) {
+      await ctx.heartbeat('error', 'E_CONNECTOR_CONFIG', 'Missing Feishu credentials')
+      await ctx.setStatus('auth_required', 'Missing Feishu credentials')
+      return
+    }
+
+    await ctx.setStatus('connecting', null)
+    const labelLookup = new Map<string, SourceSubject>()
+    let backoffMs = 2_000
+
+    // Initial catalog + catch-up pull before entering live WS or poll loop.
+    const doSyncPass = async () => {
+      const res = await runFeishuRestSync(ctx)
+      for (const s of res.subjects) labelLookup.set(s.id, s)
+      if (res.subjects.length > 0) await ctx.publishCatalog(res.subjects)
+      if (res.events.length > 0) await ctx.ingest(res.events)
+      if (res.statePatch) await ctx.saveState({ ...res.statePatch, status: 'connected', message: null })
+      await ctx.heartbeat('ok')
+      await ctx.setStatus('connected', null)
+    }
+
+    while (!ctx.signal.aborted) {
+      try {
+        await doSyncPass()
+        backoffMs = 2_000
+      } catch (err) {
+        if (ctx.signal.aborted) return
+        if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') {
+          await ctx.heartbeat('error', 'E_CONNECTOR_AUTH', err.message)
+          await ctx.setStatus('auth_required', err.message)
+          return
+        }
+        const msg = safeErrMsg(err)
+        await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
+        await ctx.setStatus('error', msg)
+        await sleepAbortable(backoffMs, ctx.signal)
+        backoffMs = Math.min(backoffMs * 2, 30_000)
+        continue
+      }
+
+      if (!preferWs) {
+        await sleepAbortable(pollIntervalMs, ctx.signal)
+        continue
+      }
+
+      // Attempt Feishu official WebSocket long-connection; fallback cleanly to polling if disabled on app.
+      let endpoint: { url: string; pingIntervalSec: number }
+      try {
+        endpoint = await fetchWsEndpoint(baseUrl, appId, appSecret, ctx.signal, ctx.fetchFn)
+      } catch (err) {
+        ctx.log.info({ sourceId: ctx.sourceId, err: safeErrMsg(err) }, 'feishu WS endpoint unavailable, continuing REST polling')
+        await sleepAbortable(pollIntervalMs, ctx.signal)
+        continue
+      }
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const parsedUrl = new URL(endpoint.url)
+          const serviceId = Number(parsedUrl.searchParams.get('service_id') || 0)
+          const ws = new WebSocket(endpoint.url)
+          ws.binaryType = 'arraybuffer'
+          let seq = 1n
+          const fragments = new Map<string, { sum: number; parts: Map<number, Uint8Array>; createdAt: number }>()
+          let pingTimer: ReturnType<typeof setInterval> | undefined
+
+          const cleanup = () => {
+            if (pingTimer) clearInterval(pingTimer)
+            ctx.signal.removeEventListener('abort', onAbort)
+            try { ws.close() } catch { /* ignore */ }
+          }
+          const onAbort = () => {
+            cleanup()
+            resolve()
+          }
+          ctx.signal.addEventListener('abort', onAbort, { once: true })
+
+          ws.addEventListener('open', () => {
+            void ctx.heartbeat('ok')
+            void ctx.setStatus('connected', null)
+            pingTimer = setInterval(() => {
+              if (ws.readyState !== WebSocket.OPEN) return
+              const ping = encodeFeishuFrame({
+                seqId: seq++,
+                logId: 0n,
+                service: serviceId,
+                method: 0,
+                headers: [['type', 'ping']],
+                payload: new Uint8Array(0),
+              })
+              ws.send(ping)
+              void ctx.heartbeat('ok')
+            }, endpoint.pingIntervalSec * 1000)
+            pingTimer.unref?.()
+          })
+
+          ws.addEventListener('message', (ev) => {
+            void (async () => {
+              const start = Date.now()
+              const raw = ev.data instanceof ArrayBuffer
+                ? new Uint8Array(ev.data)
+                : ev.data instanceof Uint8Array
+                  ? ev.data
+                  : null
+              if (!raw) return
+              const frame = decodeFeishuFrame(raw)
+              if (frame.method === 0) return // control pong
+
+              const msgType = headerOf(frame, 'type')
+              if (msgType !== 'event') return
+
+              // Reassemble multi-part frames when sum > 1
+              const msgId = headerOf(frame, 'message_id') || String(frame.seqId)
+              const sum = Math.max(Number(headerOf(frame, 'sum') || 1), 1)
+              const partSeq = Math.max(Number(headerOf(frame, 'seq') || 0), 0)
+              let payload = frame.payload
+              if (sum > 1) {
+                let entry = fragments.get(msgId)
+                if (!entry) {
+                  entry = { sum, parts: new Map(), createdAt: Date.now() }
+                  fragments.set(msgId, entry)
+                }
+                entry.parts.set(partSeq, frame.payload)
+                if (entry.parts.size < sum) return
+                const chunks: Uint8Array[] = []
+                for (let i = 0; i < sum; i++) chunks.push(entry.parts.get(i) ?? new Uint8Array(0))
+                payload = Buffer.concat(chunks)
+                fragments.delete(msgId)
+              }
+
+              // Always acknowledge within 3s per Feishu protocol
+              const ack = encodeFeishuFrame({
+                seqId: frame.seqId,
+                logId: frame.logId,
+                service: frame.service,
+                method: frame.method,
+                headers: [...frame.headers, ['biz_rt', String(Date.now() - start)]],
+                payload: Buffer.from(JSON.stringify({ code: 200, headers: null, data: null }), 'utf8'),
+              })
+              if (ws.readyState === WebSocket.OPEN) ws.send(ack)
+
+              const parsed = parseFeishuWsEvent(payload, labelLookup)
+              if (parsed) {
+                labelLookup.set(parsed.subject.id, parsed.subject)
+                await ctx.publishCatalog([parsed.subject]).catch(() => {})
+                await ctx.ingest([parsed.event]).catch((e) => {
+                  ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(e) }, 'feishu ws ingest error')
+                })
+                await ctx.saveState({ lastSyncAt: Date.now(), status: 'connected', message: null }).catch(() => {})
+              }
+            })()
+          })
+
+          ws.addEventListener('close', () => {
+            cleanup()
+            resolve()
+          })
+          ws.addEventListener('error', () => {
+            cleanup()
+            reject(new Error('Feishu WebSocket error'))
+          })
+        })
+      } catch (err) {
+        if (ctx.signal.aborted) return
+        ctx.log.warn({ sourceId: ctx.sourceId, err: safeErrMsg(err) }, 'feishu WS closed, reconnecting')
+        await sleepAbortable(backoffMs, ctx.signal)
+        backoffMs = Math.min(backoffMs * 2, 30_000)
+      }
+    }
+  },
+}

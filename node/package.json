@@ -27,6 +27,7 @@
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.2.141",
     "@anywhereai/protocol": "0.1.0",
     "@botiverse/oar": "0.120.0",
     "node-pty": "1.1.0",

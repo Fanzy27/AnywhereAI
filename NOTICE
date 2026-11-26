@@ -35,9 +35,12 @@ UserMessageBubble, DisclosureRow, StateDot, TerminalBlock, ReadBlock, DiffBlock 
 JsonTree. DSH Button and StateDot are also used by the approval/question docks.
 Installed from npm; the pinned package source is not modified.
 
-DSH right workbench guide and tab layout (2026-11-23): web/src/features/inspector/{Inspector,StartTab}.tsx and
-workbench.css reference/adapt packages/client/ui-sidebar-right/tabs/guide and ui-dockkit. The existing MIT license is
-retained in web/src/features/chat/DSH-UI-LICENSE.txt. Platform device routing and tab lifecycle are independently wired.
+Orca right sidebar & chat presentation (Orca, MIT, Copyright (c) 2026 Lovecast Inc.):
+ADAPTED into web/src/features/inspector/{Inspector,FilesTab,SubagentsTab,ChangesTab,fileIcons,workbench.css}
+and web/src/features/orca-chat/*. Sources referenced: right-sidebar/{RightSidebar,activity-bar,file-explorer,
+source-control,ai-vault/session-list/AiVaultSessionSubagents} and native-chat/{transcript,subagents}.
+All platform state, device file/terminal/browser APIs, and subagent contracts are independently implemented in
+AnywhereAI.
 
 Interactive workspace terminals use Microsoft node-pty 1.1.0 (MIT), xterm.js @xterm/xterm 5.5.0 (MIT), and
 @xterm/addon-fit 0.10.0 (MIT). Package license files are retained in installed dependencies and the desktop runtime.
@@ -128,3 +131,26 @@ Design reference only; NO code copied. packages/protocol/src/tool-semantics.ts r
 the idea of classifying a tool call into a typed category and deriving a human label from a shell command ("npm test" ->
 "Run tests") that T3 Code's packages/client-runtime/src/work-log/{toolPresentation,commandLabel}.ts demonstrates.
 If code is copied from T3 Code later, keep its MIT notice here and do not reuse its name or marks (TRADEMARK.md).
+
+------------------------------------------------------------------------------------------------------------------
+5. Orca  (https://github.com/stablyai/orca)  —  MIT License
+------------------------------------------------------------------------------------------------------------------
+Copyright (c) 2026 Lovecast Inc. (MIT License).
+
+Used in:   packages/protocol/src/{provider-timeline,bounded}.ts
+           node/src/runtime/{supervisor,ownership-journal,timeline-assembler,transcript-cache}.ts
+           node/src/adapters/{claude-sdk,codex-pool,acp-peer,acp-dialects,acp-registry}.ts
+           web/src/features/chat/engine/{toolPairs,lineIdentity,editCards,taskHistory,streamedRows,autoscroll,revealScheduler}.ts
+           web/src/features/chat/{VirtualTranscript,BlockMarkdown,WorkerDockFrame}.tsx
+What:      ADAPTED from stablyai/orca (MIT):
+           - Provider timeline event vocabulary & assembler (src/main/native-chat/agent-session-timeline/)
+           - POSIX process-group supervisor & ownership journal (src/main/provider-process/)
+           - Claude Agent SDK structured transport, control request policy, and worker-thread fork (src/main/claude/)
+           - Shared refcounted Codex app-server pool & collab agent translation (src/main/codex/)
+           - Generalized ACP JSON-RPC 2.0 peer, launch registry, and multi-agent dialects (src/main/acp/)
+           - Pure frontend chat engine modules: O(1) tool-call pairing, line identity, WeakMap-cached edit cards,
+             incremental task history, structural row memoization base, autoscroll state machine, reveal scheduler,
+             Flow-Spacer virtualization pattern, block-split streaming Markdown, and anti-misclick dock freeze
+             (src/shared/native-chat/, src/shared/agent-session/view/, src/renderer/src/components/native-chat/).
+Changes:   Rewritten/adapted to AnywhereAI's Postgres durable timeline, device WS RPC protocol, multi-page design
+           tokens, and strict NodeNext ESM / TypeScript settings. No Orca branding, Electron IPC, or telemetry included.

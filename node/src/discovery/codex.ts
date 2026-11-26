@@ -9,6 +9,9 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
+import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
+
+const codexRolloutCache = new TranscriptReadCache<ReturnType<typeof parseCodexRollout>>(1024)
 
 const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
 const NOISE = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
@@ -75,7 +78,8 @@ export function scanCodexSessions(opts: ScanOptions): DiscoveredSession[] {
     let mtime: number
     try { mtime = statSync(file).mtimeMs } catch { continue }
     if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) continue
-    const p = parseCodexRollout(file, opts)
+    const useDefaultWindow = opts.headBytes === undefined && opts.tailBytes === undefined && opts.recentLimit === undefined
+    const p = (useDefaultWindow ? codexRolloutCache.getOrParse(file, () => parseCodexRollout(file, opts)) : undefined) ?? parseCodexRollout(file, opts)
     const id = p.id ?? UUID_TAIL.exec(file)?.[1]
     if (id === undefined) continue
     out.push({

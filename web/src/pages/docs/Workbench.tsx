@@ -7,6 +7,7 @@ import { useMemo } from 'react'
 import { ArrowRight, ArrowUpRight, CalendarDays, FileText, Folder, FolderPlus, LayoutGrid, Plus, Sparkles, UserRound } from 'lucide-react'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
+import { currentTime } from '../../lib/clock'
 import { relTime } from '../../lib/format'
 import { Button, cx } from '../../ui'
 import { typeIcon } from './parts'
@@ -34,7 +35,7 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
   const recent = useMemo(() => [...docs].sort((a, b) => metaOf(a).ago - metaOf(b).ago).slice(0, 8), [docs, metaOf])
   const inbox = useMemo(() => docs.filter((f) => f.node.path === 'inbox' || f.node.path.startsWith('inbox/')).sort((a, b) => metaOf(a).ago - metaOf(b).ago).slice(0, 6), [docs, metaOf])
   const agentRecent = useMemo(() => docs.filter((f) => metaOf(f).by === 'agent').sort((a, b) => metaOf(a).ago - metaOf(b).ago).slice(0, 4), [docs, metaOf])
-  const day = new Date()
+  const day = currentTime()
   const dateText = day.toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'long', day: 'numeric', weekday: 'long' })
   const documentCount = docs.length
   return (
@@ -95,7 +96,7 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
   )
 }
 
-const isoAgo = (min: number): string => new Date(Date.now() - min * 60_000).toISOString()
+const isoAgo = (min: number): string => new Date(currentTime().getTime() - min * 60_000).toISOString()
 
 function FolderCard({ folder, metaOf, onOpen }: { folder: WorkbenchFolder; metaOf: (f: Flat) => { by: 'human' | 'agent'; ago: number; agent?: string }; onOpen: () => void }) {
   const t = useT(); const lang = useLang()

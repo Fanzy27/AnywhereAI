@@ -8,8 +8,15 @@ export type BoardResult =
   | { kind: 'not-modified' }
   | { kind: 'unreachable'; reason: string }
 
+export type VaultOverviewResult =
+  | { kind: 'ok'; text: string; etag?: string }
+  | { kind: 'not-modified' }
+  | { kind: 'unavailable'; reason: string }
+
 export interface HubClient {
   fetchBoard(signal?: AbortSignal, etag?: string): Promise<BoardResult>
+  /** Bounded overview of the local Vault (directories, purposes, docs, open todos); optional for minimal stubs. */
+  fetchVaultOverview?(signal?: AbortSignal, etag?: string): Promise<VaultOverviewResult>
   /** Claim the next durable Chief wake; `wake` is null when none is due. */
   nextWake(signal?: AbortSignal): Promise<{ wake?: { id: number; kind: string; text: string; hidden?: boolean; payload?: Record<string, unknown> } }>
   /** Acknowledge a delivered wake (retry on failure, ack on success). */
@@ -96,6 +103,23 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
         return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
       } catch (error) {
         return { kind: 'unreachable', reason: error instanceof Error ? error.name : 'error' }
+      }
+    },
+    async fetchVaultOverview(signal, etag) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(base + config.vaultOverviewPath, {
+          headers: { ...authHeaders(config.token), accept: 'application/json, text/plain', ...(etag === undefined ? {} : { 'if-none-match': etag }) },
+          signal: merged,
+        })
+        if (response.status === 304) return { kind: 'not-modified' }
+        if (!response.ok) return { kind: 'unavailable', reason: `HTTP ${response.status}` }
+        const text = await readBoardText(response)
+        const tag = response.headers.get('etag')
+        return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
+      } catch (error) {
+        return { kind: 'unavailable', reason: error instanceof Error ? error.name : 'error' }
       }
     },
     openEvents(signal, lastEventId) {

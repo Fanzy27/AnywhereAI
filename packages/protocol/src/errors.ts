@@ -72,6 +72,9 @@ export const ERROR_REGISTRY = {
   E_SUBAGENT_NOT_RESUMABLE: spec(409, false, 'own', 'This subagent cannot take a continuation (one-shot/unknown mode).'),
   E_SUBAGENT_UNAVAILABLE: spec(503, false, 'own', 'The device runtime cannot list or message subagents.'),
   E_BROWSER_UNAVAILABLE: spec(503, false, 'own', 'The server-side headless browser is not available on this hub.'),
+  E_CONNECTOR_UNAVAILABLE: spec(503, true, 'own', 'The external source platform or local third-party tool is unreachable.'),
+  E_CONNECTOR_AUTH: spec(401, false, 'own', 'Source connector credentials are invalid or expired; re-authenticate.'),
+  E_CONNECTOR_CONFIG: spec(400, false, 'own', 'Source connector configuration is missing or invalid.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

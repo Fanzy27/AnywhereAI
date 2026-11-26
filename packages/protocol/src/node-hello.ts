@@ -64,6 +64,18 @@ export const AgentCapabilitiesSchema = looseObject({
   resume: z.boolean().optional(),
   /** Read-only concurrent resume was verified (gates `readonly_resume`). */
   resumeReadonlyVerified: z.boolean().optional(),
+  /** Extended runtime capability flags (Orca-aligned, add-only). */
+  transport: z.enum(['sdk', 'app-server', 'acp', 'rpc', 'cli']).optional(),
+  forkProbe: z.string().max(64).optional(),
+  compact: z.boolean().optional(),
+  rewind: z.boolean().optional(),
+  contextUsage: z.boolean().optional(),
+  mcpServers: z.boolean().optional(),
+  subagents: z.boolean().optional(),
+  terminalHandoff: z.boolean().optional(),
+  approvalEnforcement: z.boolean().optional(),
+  imagePrompts: z.boolean().optional(),
+  dialect: z.string().max(60).optional(),
 })
 export type AgentCapabilities = z.infer<typeof AgentCapabilitiesSchema>
 

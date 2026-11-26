@@ -79,7 +79,7 @@ export class SessionQueue {
     while (session.state() === 'idle') {
       const next = this.drain()
       if (next === undefined) break
-      await session.prompt(next.inputId, next.text)
+      await session.prompt(next.inputId, next.text, next.origin)
       count++
       // small yield so the session state can update from the synchronous pump
       await Promise.resolve()

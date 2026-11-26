@@ -2,7 +2,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, Briefcase, CalendarDays, ChevronDown, ChevronRight, FileQuestion, FileText, Folder, FolderOpen, Heart, History, ListChecks, Lock, ScrollText, Scale, Search, SearchX, Settings, Sparkles, UserRound, X, type LucideIcon } from 'lucide-react'
 import type { DocNode } from '../../data/types'
-import { NOW } from '../../data/mock'
+import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'

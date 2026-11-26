@@ -266,11 +266,80 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     }
     throw new Error('E_DEVICE_OFFLINE');
   }
+  function ensureServerSetupSkill(dshHome) {
+    try {
+      const skillDir = path.join(dshHome, "skills", "anywhere-server-setup");
+      fs.mkdirSync(skillDir, { recursive: true, mode: 0o700 });
+      const realHome = app.getPath("home");
+      const sshDir = path.join(realHome, ".ssh");
+      const keys = listSshKeys().map((k) => k.replace(/^~(?=\/)/, realHome));
+      const keySection = keys.length
+        ? keys.map((k) => `- \`${k}\``).join("\n")
+        : `- (No private keys detected in \`${sshDir}\` yet — help the user locate their \`.pem\` key or create one with \`ssh-keygen -t ed25519\`.)`;
+      const content = [
+        "---",
+        "name: anywhere-server-setup",
+        "description: Guide the user and remotely deploy a personal AnywhereAI Linux server over SSH using the built-in installer, then return desktop and mobile connection codes.",
+        "whenToUse: Use whenever the user asks to set up, install, migrate, or troubleshoot an AnywhereAI personal server.",
+        "---",
+        "",
+        "# AnywhereAI Personal Server Setup Skill",
+        "",
+        "You are running inside the bundled desktop DSH runtime to help the user set up their personal AnywhereAI server with minimal friction.",
+        "",
+        "## Real Local Environment (Important)",
+        `- Your process \`HOME\` is isolated inside the app runtime, NOT the user's real home directory.`,
+        `- The user's **real home directory** is \`${realHome}\`, and their real SSH directory is \`${sshDir}\`. Always reference absolute paths under \`${sshDir}\` (never \`~/.ssh\`) when checking or passing \`-i\` to \`ssh\`.`,
+        "- Local SSH private keys currently detected:",
+        keySection,
+        "",
+        "## Built-in Release Artifacts",
+        `- Installer script URL: \`${DEFAULT_SERVER_INSTALLER_URL}\``,
+        `- Core bundle URL: \`${DEFAULT_SERVER_BUNDLE_URL}\``,
+        "",
+        "## Supported Installer Flags (`install-server.sh`)",
+        "- Required: `--bundle '<BUNDLE_URL>' --print-json`",
+        "- HTTPS with custom domain (recommended): `--domain <domain> [--email <email>]` (sets up Caddy automatic Let's Encrypt)",
+        "- No domain options:",
+        "  - Tailscale Funnel: `--tunnel tailscale --public-url https://<host>.ts.net`",
+        "  - Cloudflare Tunnel: `--tunnel cloudflare --public-url https://<host>`",
+        "  - Plain IP / LAN HTTP (quick start): omit `--domain` or pass `--no-tls`",
+        "- Idempotent: re-running upgrades an existing installation safely.",
+        "",
+        "## Step-by-Step Workflow",
+        "1. **Collect minimal info** (ask one clear question at a time if missing):",
+        "   - Server public IP or hostname, SSH username (usually `root` or `ubuntu`), SSH private key path (offer the detected keys above), and whether they have a domain for HTTPS.",
+        "   - If the user does not have a Linux server yet, briefly recommend renting a 1–2 GB Ubuntu 22/24 VPS with SSH key login enabled.",
+        "2. **Probe before installing**:",
+        "   - Test SSH & passwordless sudo with: `ssh -i '<absKeyPath>' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 <user>@<host> 'uname -a && free -h && df -h / && sudo -n true'`.",
+        "   - If SSH key permissions (`chmod 600`), wrong user, firewall port 22, or sudo issues occur, diagnose clearly and help the user fix them.",
+        "3. **Confirm plan briefly**:",
+        "   - Tell the user in 2–3 lines what will be installed (`/opt/anywhereai`, Node 24 + core + embedded PostgreSQL, systemd service, HTTPS/domain choice) and get a quick confirmation before running the installer.",
+        "4. **Run the installer remotely**:",
+        "   - Execute over SSH:",
+        `     \`set -euo pipefail && curl -fsSL '${DEFAULT_SERVER_INSTALLER_URL}' -o /tmp/aa-install.sh && sudo -n bash /tmp/aa-install.sh --bundle '${DEFAULT_SERVER_BUNDLE_URL}' [optional flags] --print-json\``,
+        "   - Parse the final JSON line containing `{\"ok\":true,\"url\":...,\"deviceCode\":...,\"clientCode\":...}`.",
+        "5. **Verify & hand off connection codes**:",
+        "   - Verify `<url>/health` responds OK.",
+        "   - Present two ready-to-paste lines clearly to the user:",
+        "     - **Computer connection code**: `<url>|<deviceCode>`",
+        "     - **Mobile connection code**: `<url>|<clientCode>`",
+        "   - Tell the user they can paste the computer code directly into Settings › Server (or the onboarding connection-code box) to finish connecting this computer.",
+        "",
+        "## Security Rules",
+        "- NEVER print private key file contents or ask the user to paste private key contents into chat.",
+        "- NEVER persist plaintext SSH passwords to disk or logs.",
+        "- Keep replies concise, user-friendly, and in the same language the user writes in.",
+        "",
+      ].join("\n");
+      fs.writeFileSync(path.join(skillDir, "SKILL.md"), content, { mode: 0o600 });
+    } catch { /* Non-fatal: DSH still boots even if skill write fails. */ }
+  }
   async function makeDshAdapter() {
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
     if (!fs.existsSync(runtimeEntry())) throw new Error('E_DSH_RUNTIME_MISSING');
     const manager = await getManager(), locations = manager.storage.resolve(), m = data.model;
-    const signature = JSON.stringify([m.protocol,m.url,m.model,data.mode,locations.home.path,locations.vault.path,target]);
+    const signature = JSON.stringify([m.protocol,m.url,m.model,m.models ?? [],data.mode,locations.home.path,locations.vault.path,target]);
     if (dshAdapter && !dshAdapter.channel?.dead && dshSignature === signature) return dshAdapter;
     await dshAdapter?.dispose();
     const [mod, ipc, node] = await Promise.all([
@@ -278,9 +347,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       import(pathToFileURL(path.join(path.dirname(runtimeEntry()), 'channel.mjs')).href),
       loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged)),
     ]);
-    const root = path.join(locations.home.path, 'dsh-runtime'), isolatedHome = path.join(root, 'home');
-    for (const d of [root, isolatedHome, path.join(root, 'dsh'), locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
-    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: path.join(root, 'dsh'), AA_HOME: root, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: m.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-responses', AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
+    const root = path.join(locations.home.path, 'dsh-runtime'), isolatedHome = path.join(root, 'home'), dshHome = path.join(root, 'dsh');
+    for (const d of [root, isolatedHome, dshHome, locations.workspace.path]) fs.mkdirSync(d, {recursive:true,mode:0o700});
+    ensureServerSetupSkill(dshHome);
+    const modelList = Array.isArray(m.models) && m.models.length ? m.models : [m.model];
+    const env = { ...process.env, HOME: isolatedHome, DSH_HOME: dshHome, AA_HOME: root, AA_USER_HOME: app.getPath('home'), AA_SERVER_INSTALLER_URL: DEFAULT_SERVER_INSTALLER_URL, AA_SERVER_BUNDLE_URL: DEFAULT_SERVER_BUNDLE_URL, AA_VAULT: locations.vault.path, AA_DSH_ROLE: data.mode === 'local' ? 'chief' : 'agent', AA_DSH_INSTALL_ANCHOR: path.join(app.isPackaged ? path.join(process.resourcesPath, 'runtime') : path.join(__dirname, '..', 'runtime'), 'package.json'), ANYWHERE_HUB_URL: target, ...(data.mode === 'local' ? {ANYWHERE_AGENT_TOKEN:data.agentToken} : {}), AA_MODEL_PROVIDER: 'user-configured', AA_MODEL_PROTOCOL: m.protocol === 'anthropic' ? 'anthropic-messages' : 'openai-responses', AA_MODEL_BASE_URL: m.url, AA_MODEL_ID: m.model, AA_MODEL_LIST: modelList.join(','), AA_MODEL_KEY_ENV: 'AA_MODEL_API_KEY', AA_MODEL_API_KEY: m.key, ...(process.versions.electron ? {ELECTRON_RUN_AS_NODE:'1'} : {}) };
     delete env.AA_PAIR_CODE;
     if (data.mode !== 'local') delete env.ANYWHERE_AGENT_TOKEN;
     const child = require('node:child_process').fork(path.join(path.dirname(runtimeEntry()), 'host.mjs'), [], {cwd:locations.workspace.path,execPath:process.execPath,execArgv:['--expose-internals'],env,stdio:['ignore','pipe','pipe','ipc']});
@@ -509,6 +580,21 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     }
     throw Object.assign(new Error("E_INSTALL_NO_CARD"), { output: result.out.slice(-2000) });
   }
+  function listSshKeys() {
+    try {
+      const sshDir = path.join(require("node:os").homedir(), ".ssh");
+      if (!fs.existsSync(sshDir)) return [];
+      const ignore = /^(known_hosts.*|authorized_keys.*|config|environment|rc|agent.*|\..*)$/i;
+      const entries = fs.readdirSync(sshDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.endsWith(".pub") && !ignore.test(e.name))
+        .map((e) => e.name);
+      const rank = (n) => n === "id_ed25519" ? 0 : n === "id_rsa" ? 1 : n === "id_ecdsa" ? 2 : n.endsWith(".pem") ? 3 : 4;
+      entries.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+      return entries.slice(0, 8).map((name) => `~/.ssh/${name}`);
+    } catch {
+      return [];
+    }
+  }
   async function status() {
     if (statusTask) return statusTask;
     statusTask = (async () => {
@@ -535,12 +621,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         ...(data.target ? { serverUrl: data.target } : {}),
         ...(data.device?.deviceId ? { deviceId: data.device.deviceId } : {}),
         agents: await scanAgents(),
+        sshKeys: listSshKeys(),
         ...(data.clientToken ? { hub: hub() } : {}),
         model: data.model
           ? {
               protocol: data.model.protocol,
               url: data.model.url,
               model: data.model.model,
+              models: Array.isArray(data.model.models) && data.model.models.length ? data.model.models : [data.model.model],
               configured: true,
             }
           : undefined,
@@ -584,7 +672,25 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         };
       }),
     );
-    return [{ id: "dsh", name: "DSH", installed: dshAvailable(), version: "0.2.2-rc.1", selected:(data.agentIds??[]).includes('dsh'), readiness:data.model?'ready':'needs_login', configured:!!data.model }, ...cli];
+    const acpInstalled = typeof mod.scanInstalledAcpAgents === 'function'
+      ? await mod.scanInstalledAcpAgents({ homeDir: app.getPath('home') })
+      : [];
+    const acpCards = acpInstalled.map((a) => ({
+      id: a.id,
+      name: a.name,
+      installed: true,
+      path: a.path,
+      selected: (data.agentIds ?? []).includes(a.id),
+      readiness: 'ready',
+      configured: true,
+      transport: 'acp',
+      ...(a.version ? { version: a.version } : {}),
+    }));
+    return [
+      { id: "dsh", name: "DSH", installed: dshAvailable(), version: "0.2.2-rc.1", selected:(data.agentIds??[]).includes('dsh'), readiness:data.model?'ready':'needs_login', configured:!!data.model },
+      ...cli,
+      ...acpCards,
+    ];
   }
   /** The user's own `codex` entrypoint (a wrapper script is legitimate: it is what their terminal runs). */
   function codexUserLauncher(mod) {
@@ -670,29 +776,94 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     return mod.findExecutable(id, process.env.PATH ?? "",
       process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []);
   }
+  async function listModels(i) {
+    if (!i || !["anthropic", "openai"].includes(i.protocol)) throw new Error("E_VALIDATION");
+    const url = validateUrl(i.url);
+    load();
+    const rawKey = typeof i.key === "string" ? i.key.trim() : "";
+    const key = rawKey || (data.model && data.model.url === url && data.model.key ? data.model.key : "");
+    if (!key || key.length < 8 || key.length > 512) throw new Error("E_MODEL_AUTH");
+    const anthropic = i.protocol === "anthropic";
+    const bare = url.replace(/\/+$/, "");
+    const stripped = bare.replace(/\/(anthropic|openai|v1)$/i, "");
+    const candidates = [...new Set(
+      anthropic
+        ? [`${bare}/v1/models`, `${bare}/models`, ...(stripped !== bare ? [`${stripped}/v1/models`, `${stripped}/models`] : [])]
+        : [`${bare}/models`, `${bare}/v1/models`, ...(stripped !== bare ? [`${stripped}/v1/models`, `${stripped}/models`] : [])],
+    )];
+    let sawAuth = false;
+    let sawReachable = false;
+    for (const endpoint of candidates) {
+      let r;
+      try {
+        r = await fetch(endpoint, {
+          method: "GET",
+          headers: {
+            accept: "application/json",
+            ...(anthropic
+              ? { "x-api-key": key, "anthropic-version": "2023-06-01", authorization: "Bearer " + key }
+              : { authorization: "Bearer " + key }),
+          },
+          redirect: "error",
+          signal: AbortSignal.timeout(10000),
+        });
+      } catch { continue; }
+      sawReachable = true;
+      if (r.status === 401 || r.status === 403) { sawAuth = true; await r.body?.cancel(); continue; }
+      if (!r.ok) { await r.body?.cancel(); continue; }
+      let body;
+      try { body = await r.json(); } catch { continue; }
+      const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : null;
+      if (!rows) continue;
+      const seen = new Set();
+      const models = [];
+      for (const item of rows) {
+        const id = typeof item === "string" ? item.trim() : typeof item?.id === "string" ? item.id.trim() : "";
+        if (!id || id.length > 200 || seen.has(id)) continue;
+        seen.add(id);
+        const name = typeof item?.display_name === "string" && item.display_name.trim()
+          ? item.display_name.trim()
+          : typeof item?.name === "string" && item.name.trim()
+            ? item.name.trim()
+            : undefined;
+        models.push({ id, ...(name && name !== id ? { name } : {}) });
+        if (models.length >= 200) break;
+      }
+      if (models.length > 0) return { models, source: "gateway" };
+    }
+    if (sawAuth) throw new Error("E_MODEL_AUTH");
+    if (!sawReachable) throw new Error("E_MODEL_UNREACHABLE");
+    throw new Error("E_MODELS_UNSUPPORTED");
+  }
   async function configureModel(i) {
+    load();
+    const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
+    const url = i ? validateUrl(i.url) : "";
+    const effectiveKey = rawKey || (data.model && data.model.key ? data.model.key : "");
+    const rawModels = Array.isArray(i?.models)
+      ? [...new Set(i.models.map((m) => (typeof m === "string" ? m.trim() : "")).filter((m) => m && m.length <= 200))]
+      : [];
+    const primaryModel = (typeof i?.model === "string" && i.model.trim()) ? i.model.trim() : (rawModels[0] ?? "");
     if (
       !i ||
       !["anthropic", "openai"].includes(i.protocol) ||
-      typeof i.key !== "string" ||
-      i.key.length < 8 ||
-      i.key.length > 512 ||
-      typeof i.model !== "string" ||
-      !i.model.trim() ||
-      i.model.length > 200
+      effectiveKey.length < 8 ||
+      effectiveKey.length > 512 ||
+      !primaryModel ||
+      primaryModel.length > 200
     )
       throw new Error("E_VALIDATION");
-    const url = validateUrl(i.url);
+    const models = [primaryModel, ...rawModels.filter((m) => m !== primaryModel)].slice(0, 64);
     const started = Date.now();
     const anthropic = i.protocol === "anthropic",
       route = anthropic ? "/v1/messages" : "/responses";
     const body = anthropic
       ? {
-          model: i.model,
+          model: primaryModel,
           max_tokens: 8,
           messages: [{ role: "user", content: "Reply OK" }],
         }
-      : { model: i.model, input: "Reply OK", max_output_tokens: 16 };
+      : { model: primaryModel, input: "Reply OK", max_output_tokens: 16 };
     let r;
     try {
       r = await fetch(url + route, {
@@ -700,8 +871,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         headers: {
           "content-type": "application/json",
           ...(anthropic
-            ? { "x-api-key": i.key, "anthropic-version": "2023-06-01" }
-            : { authorization: "Bearer " + i.key }),
+            ? { "x-api-key": effectiveKey, "anthropic-version": "2023-06-01" }
+            : { authorization: "Bearer " + effectiveKey }),
         },
         body: JSON.stringify(body),
         redirect: "error",
@@ -722,7 +893,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     if (anthropic ? !Array.isArray(j.content) : j.object !== "response")
       throw new Error("E_MODEL_RESPONSE");
     load();
-    data.model = { ...i, url };
+    data.model = { protocol: i.protocol, url, key: effectiveKey, model: primaryModel, models };
     dshSignature = undefined;
     save();
     data.agentIds = [...new Set(['dsh', ...(data.agentIds ?? [])])]; save();
@@ -730,7 +901,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     else {
       const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); }
     }
-    return { latencyMs: Date.now() - started };
+    return { latencyMs: Date.now() - started, models };
   }
   async function adapters() {
     load();
@@ -744,6 +915,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       if (id === 'dsh') {
         if (!data.model) continue;
         result.push({ id: 'dsh', name: data.mode === 'local' ? 'Anywhere' : 'DSH', kind: data.mode === 'local' ? 'super' : 'cli', model: data.model.model, eagerResume: true, adapter: await makeDshAdapter() });
+        continue;
+      }
+      // Generic ACP dialect agents (OpenCode, Grok, Cursor, Kimi, Copilot, Hermes, Qwen Code, CodeBuddy, Kiro, Goose, Cline, Devin, Droid, OMP, Auggie, Kilo).
+      const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id) : undefined;
+      if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
+        const adapter = mod.createDialectAcpAdapter(id);
+        result.push({ id: acpSpec.id, name: acpSpec.name, adapter });
         continue;
       }
       const m = data.model;
@@ -825,10 +1003,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
   }
   let currentAdapters = [];
   async function enableAgents(i) {
+    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
+    const allowed = (id) => ["claude", "codex", "dsh"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id));
     if (
       !i ||
       !Array.isArray(i.ids) ||
-      i.ids.some((id) => !["claude", "codex", "dsh"].includes(id))
+      i.ids.some((id) => !allowed(id))
     )
       throw new Error("E_VALIDATION");
     load();
@@ -872,21 +1052,25 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     }
     return { status: undefined, agents: await scanAgents() };
   }
-  async function openAssistant() {
+  async function openAssistant(input) {
     load();
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
     if (!data.mode) await local();
     if (!data.device) throw new Error('E_PAIRING_REQUIRED');
+    const manager = await getManager();
+    const locations = manager.storage.resolve();
+    ensureServerSetupSkill(path.join(locations.home.path, 'dsh-runtime', 'dsh'));
     if (!(data.agentIds ?? []).includes('dsh')) await enableAgents({ ids: ['dsh', ...(data.agentIds ?? [])] });
-    await waitOnline(await getManager());
+    await waitOnline(manager);
     const list = await request(target, '/api/v1/sessions', null, data.clientToken);
-    let session = list.sessions?.find(s => s.deviceId === data.device.deviceId && s.agentId === 'dsh' && s.state !== 'archived');
+    const serverSetup = input?.purpose === 'server-setup';
+    const wantTitle = serverSetup ? 'Server setup assistant (DSH)' : 'DSH configuration assistant';
+    let session = list.sessions?.find(s => s.deviceId === data.device.deviceId && s.agentId === 'dsh' && s.state !== 'archived' && (!serverSetup || s.title === wantTitle));
     if (!session) {
-      const locations = (await getManager()).storage.resolve();
-      const r = await request(target, '/api/v1/sessions', { deviceId: data.device.deviceId, agentId: 'dsh', cwd: locations.workspace.path, mode: 'new', title: 'DSH configuration assistant', writes: true }, data.clientToken);
+      const r = await request(target, '/api/v1/sessions', { deviceId: data.device.deviceId, agentId: 'dsh', cwd: locations.workspace.path, mode: 'new', title: wantTitle, writes: true }, data.clientToken);
       session = r.session;
     }
-    return { hub: hub(), sessionId: session.id };
+    return { hub: hub(), sessionId: session.id, skill: serverSetup ? 'anywhere-server-setup' : undefined };
   }
   async function restoreAdapters() {
     try {
@@ -899,6 +1083,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     connectRemote: remote,
     scanAgents,
     configureModel,
+    listModels,
     enableAgents,
     openAssistant,
     dshWeb: () => ({ url: dshWebUrl }),

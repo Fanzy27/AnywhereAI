@@ -15,7 +15,8 @@ import type { SessionEvent, SessionEventDraft, ApprovalOption } from './events.t
 import type { AgentEvent, ToolKind } from './agent-event.ts'
 import { failureInfoOf } from './failure.ts'
 import { nativeQuestionReply } from './native-question.ts'
-import { classifyTool } from './tool-semantics.ts'
+import { canonicalizeToolStart, classifyTool } from './tool-semantics.ts'
+import { boundText } from './bounded.ts'
 
 type Src = SessionEvent | SessionEventDraft
 
@@ -149,10 +150,17 @@ export function createAgentEventProjector(): AgentEventProjector {
         endText(); L.thought = undefined
         const id = laneId(path, e.callId)
         const input = parseToolInput(e.input)
+        const displayName = e.toolName ?? e.tool
+        const canon = canonicalizeToolStart(displayName, input ?? e.input, { server: e.server, hintKind: e.toolKind }, e.locations)
+        const server = e.server ?? canon.server
+        const rawTool = server && e.tool && e.tool !== displayName ? e.tool : undefined
+        const resolvedLocations = e.locations ?? canon.locations
         out.push({
-          t: 'tool.start', callId: id, name: e.toolName ?? e.tool, kind: e.toolKind ?? toolKindOf(e.toolName ?? e.tool, e.input, e.server),
-          ...(e.title !== undefined ? { title: e.title } : toolTitleOf(e.input) ? { title: toolTitleOf(e.input) } : {}),
-          ...(input !== undefined ? { input } : {}), ...(e.locations ? { locations: e.locations } : {}), ...base,
+          t: 'tool.start', callId: id, name: displayName, kind: e.toolKind ?? toolKindOf(displayName, e.input, server),
+          ...(server ? { server } : {}),
+          ...(rawTool ? { rawTool } : {}),
+          ...(e.title !== undefined ? { title: e.title } : canon.title !== undefined ? { title: canon.title } : toolTitleOf(e.input) ? { title: toolTitleOf(e.input) } : {}),
+          ...(input !== undefined ? { input } : {}), ...(resolvedLocations ? { locations: resolvedLocations } : {}), ...base,
         })
         break
       }
@@ -174,11 +182,14 @@ export function createAgentEventProjector(): AgentEventProjector {
       }
       case 'tool_call_ended': {
         const id = laneId(path, e.callId)
-        const text = e.content?.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n')
+        const rawText = e.content?.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n')
+        const bounded = rawText !== undefined && rawText.length > 131_072 ? boundText(rawText, 131_072, { mode: 'head-tail' }) : undefined
+        const text = bounded ? bounded.text : rawText
         const failed = e.result === 'failed' || (e.exitCode !== undefined && e.exitCode !== null && e.exitCode !== 0)
         streamed.delete(id); outputs.delete(id)
         out.push({
           t: 'tool.update', callId: id, status: failed ? 'failed' : 'done', ...(text !== undefined ? { output: text } : {}),
+          ...(bounded?.truncated ? { outputTruncated: true, outputBytes: bounded.originalBytes } : {}),
           ...(e.diff ? { diff: e.diff } : {}), ...(typeof e.exitCode === 'number' ? { exitCode: e.exitCode } : {}), ...base,
         })
         break
@@ -249,7 +260,7 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'message': out.push({ t: 'message', id: e.id, role: e.role, text: e.text, ...(e.agentId ? { agentId: e.agentId } : {}), ...(e.from ? { from: e.from } : {}), ...(e.result !== undefined ? { result: e.result } : {}), ...(e.card !== undefined ? { card: e.card } : {}), ...(e.executedOn !== undefined ? { executedOn: e.executedOn } : {}), ...base }); break
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
       case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...base }); break
-      case 'doc_written': break   // hub-level document write marker: no chat projection (clients refresh the document view from it)
+      case 'doc_written': out.push({ t: 'doc.write', path: e.path, revision: e.revision, changesetId: e.changesetId, change: e.change, ...(e.session ? { session: e.session } : {}), ...base }); break
       case 'unknown_runtime_event': break
     }
     return out
@@ -273,6 +284,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
   const env = { sessionId: ctx.sessionId, agentPath: a.agentPath ? [...a.agentPath] : [], receivedAt: a.at }
   const one = (body: object): SessionEventDraft[] => [{ ...body, ...env } as SessionEventDraft]
   switch (a.t) {
+    case 'doc.write': return one({ kind: 'doc_written', path: a.path, revision: a.revision, changesetId: a.changesetId, change: a.change, ...(a.session ? { session: a.session } : {}) })
     case 'user': return one({ kind: 'user_message', input: a.text, inputId: a.id, evidence: 'conversation', ...(a.origin ? { origin: a.origin } : {}), ...(a.from === 'chief' ? { origin: { kind: 'automation', source: 'chief' } } : {}), ...(a.attachments ? { attachments: a.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.size !== undefined ? { size: x.size } : {}) })) } : {}) })
     case 'message': return one({ kind: 'message', id: a.id, role: a.role, text: a.text, ...(a.agentId ? { agentId: a.agentId } : {}), ...(a.from ? { from: a.from } : {}), ...(a.result !== undefined ? { result: a.result } : {}), ...(a.card !== undefined ? { card: a.card } : {}), ...(a.executedOn !== undefined ? { executedOn: a.executedOn } : {}) })
     case 'turn.start': return one({ kind: 'turn_started', turn: a.turn })
@@ -286,7 +298,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'thought.delta': return one({ kind: 'reasoning', messageId: a.id, content: a.redacted ? { kind: 'redacted' } : { kind: 'text', text: a.text } })
     case 'tool.start': {
       const input = a.input === undefined ? undefined : typeof a.input === 'string' ? a.input : JSON.stringify(a.input)
-      return one({ kind: 'tool_call_started', callId: a.callId, tool: a.name, toolKind: a.kind, ...(a.title !== undefined ? { title: a.title } : {}), ...(input !== undefined ? { input } : {}), ...(a.locations ? { locations: a.locations } : {}) })
+      return one({ kind: 'tool_call_started', callId: a.callId, tool: a.rawTool ?? a.name, ...(a.rawTool ? { toolName: a.name } : {}), ...(a.server ? { server: a.server } : {}), toolKind: a.kind, ...(a.title !== undefined ? { title: a.title } : {}), ...(input !== undefined ? { input } : {}), ...(a.locations ? { locations: a.locations } : {}) })
     }
     case 'tool.update': {
       const out: SessionEventDraft[] = []
@@ -308,7 +320,7 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
     case 'question.resolve': return one({ kind: 'app_resolved', requestId: a.requestId, by: a.by === 'chief' || a.by === 'timeout' ? a.by : 'user', answers: a.answers })
     case 'request.cancel': return one({ kind: 'app_request_cancelled', requestId: a.requestId })
     case 'usage': return one({ kind: 'usage', usage: { context: { tokens: a.used ?? null, contextWindow: a.window ?? null, percent: null }, ...(a.tokens ? { tokens: a.tokens } : {}) } })
-    case 'compaction': return a.status === 'started' ? one({ kind: 'compaction_started' }) : one({ kind: 'compaction_ended', outcome: a.status === 'done' ? 'completed' : a.status })
+    case 'compaction': return a.status === 'started' ? one({ kind: 'compaction_started' }) : one({ kind: 'compaction_ended', outcome: a.status === 'done' ? 'completed' : a.status === 'cancelled' ? 'aborted' : a.status })
     case 'state': return one({ kind: 'state_changed', state: a.state })
     case 'session.state': return one({ kind: 'state_changed', state: a.state })
     case 'result': return one({ kind: 'result_marked', messageId: a.messageId, on: a.on })

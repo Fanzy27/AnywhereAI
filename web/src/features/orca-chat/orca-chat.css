@@ -1,0 +1,1073 @@
+/* Orca-inspired modern minimalist chat renderer, strictly tokenized via tokens.css (light + dark)
+ * while preserving Anywhere / Server Bot personal bubble skin and all presentation geometry contracts. */
+
+/* ==========================================================================
+ * 1. Turn Header (keeps 33px / hairline / 16px contract + Orca live shimmer & status dot)
+ * ========================================================================== */
+.page.chat .cx-turn-header {
+  position: relative;
+  border-radius: 8px 8px 0 0;
+  transition: color 140ms var(--ease), background-color 140ms var(--ease);
+}
+.page.chat .cx-turn-header:not(:disabled):hover {
+  color: var(--text);
+}
+.page.chat .cx-turn-header .cx-turn-label {
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0.005em;
+}
+.orca-turn-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.orca-turn-dot.is-done {
+  background: var(--ok);
+  box-shadow: 0 0 0 2.5px var(--ok-soft);
+}
+.orca-turn-dot.is-error {
+  background: var(--danger);
+  box-shadow: 0 0 0 2.5px var(--danger-soft);
+}
+.orca-turn-dot.is-stopped {
+  background: var(--text-3);
+  box-shadow: 0 0 0 2.5px var(--surface-3);
+}
+.page.chat .cx-turn-header[data-turn-running]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--accent) 65%, transparent) 45%,
+    color-mix(in srgb, var(--agent) 75%, transparent) 55%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: orca-shimmer 2.1s linear infinite;
+  pointer-events: none;
+}
+@keyframes orca-shimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
+
+/* ==========================================================================
+ * 2. Orca Layered Work-Process Card (.cx-group) + Timeline Steps (.cx-step)
+ * ========================================================================== */
+.page.chat .cx-group {
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 88%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  box-shadow: 0 1px 2px rgba(31, 35, 40, .03);
+}
+:root[data-theme="dark"] .page.chat .cx-group {
+  background: color-mix(in srgb, var(--surface) 78%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--line) 92%, transparent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .24);
+}
+/* Nested process lists inside sub-agent bodies stay flat (no double card border) */
+.page.chat .cx-agent-body > .cx-group {
+  padding: 2px 0 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+/* Inside Bot personal bubble: sleek translucent inset card */
+.page.chat .cx-bot-turn .cx-group {
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  border-color: color-mix(in srgb, var(--line-strong) 52%, transparent);
+  box-shadow: none;
+}
+:root[data-theme="dark"] .page.chat .cx-bot-turn .cx-group {
+  background: color-mix(in srgb, var(--bg) 52%, transparent);
+  border-color: color-mix(in srgb, var(--line-strong) 55%, transparent);
+}
+
+/* Individual disclosure steps inside the process card (OrcaDisclosureRow) */
+.orca-row {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  border-radius: 8px;
+}
+.orca-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  min-width: 0;
+  transition: background-color 120ms var(--ease);
+}
+.orca-row-head.is-expandable {
+  cursor: pointer;
+}
+.orca-row-head.is-expandable:hover {
+  background: color-mix(in srgb, var(--surface-3) 76%, transparent);
+}
+.orca-row-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.orca-row-leading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.orca-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow: hidden;
+}
+.orca-row-title {
+  flex: none;
+  font-size: 13px;
+  font-weight: 530;
+  line-height: 20px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.orca-row-chev {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-3);
+  transition: transform 150ms var(--ease), color 120ms var(--ease);
+}
+.orca-row-head:hover .orca-row-chev {
+  color: var(--text-2);
+}
+.orca-row-chev.is-open {
+  transform: rotate(90deg);
+}
+
+/* Vertical timeline rail inside expanded tool groups & sub-agent lanes */
+.page.chat .cx-tool-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 4px 17px;
+  padding-left: 10px;
+  border-left: 1.5px solid color-mix(in srgb, var(--line-strong) 78%, transparent);
+}
+
+/* ==========================================================================
+ * 3. Semantic Colored Tool Icon Pills & Inline Mono / Diff / Count Badges
+ * ========================================================================== */
+.orca-icon-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  flex: none;
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+.orca-icon-pill.is-shell {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-icon-pill.is-read {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.orca-icon-pill.is-edit {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.orca-icon-pill.is-web {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.orca-icon-pill.is-mcp {
+  background: var(--agent-soft);
+  color: var(--agent);
+}
+.orca-icon-pill.is-plan {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-icon-pill.is-agent,
+.orca-icon-pill.is-thought {
+  background: var(--agent-soft);
+  color: var(--agent);
+}
+.orca-icon-pill.is-hub {
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+.orca-icon-pill.is-running {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.orca-icon-pill.is-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* Crisp inline path / command chip inside collapsed tool header */
+.page.chat .orca-code-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: min(360px, 52vw);
+  padding: 1px 7px;
+  margin-left: 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--surface-3) 82%, transparent);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 19px;
+  vertical-align: middle;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+.page.chat .orca-code-pill.cx-path-link {
+  cursor: pointer;
+}
+.page.chat .orca-code-pill.cx-path-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* Right-aligned compact diff (+N −M) & count pills */
+.orca-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--surface) 90%, var(--surface-3));
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 17px;
+  flex: none;
+}
+.orca-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  margin-left: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  flex: none;
+}
+.orca-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  margin-left: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 18px;
+  flex: none;
+}
+.orca-mcp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  margin-left: 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--agent) 28%, transparent);
+  background: var(--agent-soft);
+  color: var(--agent);
+  font-size: 11px;
+  font-family: var(--mono);
+  font-weight: 500;
+  line-height: 17px;
+  flex: none;
+}
+.orca-trunc-banner {
+  margin: 4px 0 0;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+}
+
+/* ==========================================================================
+ * 4. Orca Reasoning Trace (.cx-thought), Tool Drawer (.cx-step-body) & Diff Cards
+ * ========================================================================== */
+.page.chat .cx-thought {
+  margin: 4px 4px 6px 26px;
+  padding: 8px 12px;
+  border-left: 2.5px solid color-mix(in srgb, var(--agent) 50%, var(--line-strong));
+  border-radius: 0 10px 10px 0;
+  background: color-mix(in srgb, var(--agent-soft) 28%, var(--surface));
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.62;
+}
+:root[data-theme="dark"] .page.chat .cx-thought {
+  background: color-mix(in srgb, var(--agent-soft) 36%, var(--surface-2));
+}
+
+.page.chat .cx-step-body {
+  margin: 4px 4px 6px 28px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04);
+  gap: 8px;
+}
+.page.chat .cx-step-body.is-framed {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+:root[data-theme="dark"] .page.chat .cx-step-body:not(.is-framed) {
+  background: var(--surface-2);
+}
+.page.chat .cx-step-body .cx-out {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+:root[data-theme="dark"] .page.chat .cx-step-body .cx-out {
+  background: var(--bg);
+}
+
+/* Inline Diff Viewer & Turn Diff Rollup Strip */
+.page.chat .cx-diff {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.page.chat .cx-diff-head {
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+.page.chat .cx-dl.is-add {
+  background: color-mix(in srgb, var(--ok) 13%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--ok);
+}
+.page.chat .cx-dl.is-del {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--danger);
+}
+
+.page.chat .cx-diff-rollup {
+  margin: 6px 2px 2px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.page.chat .cx-diff-rollup-head {
+  padding: 7px 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  transition: background-color 120ms var(--ease);
+}
+.page.chat .cx-diff-rollup-head:hover {
+  background: var(--surface-2);
+}
+.page.chat .cx-diff-stat-add {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+}
+.page.chat .cx-diff-stat-del {
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-variant-numeric: tabular-nums;
+}
+.page.chat .cx-diff-rollup-list {
+  padding: 6px 10px 8px;
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+  border-top: 1px solid var(--line);
+}
+.page.chat .cx-diff-rollup-item {
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+.page.chat .cx-diff-rollup-item:hover {
+  background: var(--surface-3);
+}
+
+/* ==========================================================================
+ * 5. Orca Delegated Sub-agent & Parallel Workflow Cards
+ * ========================================================================== */
+.page.chat .orca-agent-card-row {
+  margin: 3px 0;
+  border: 1px solid color-mix(in srgb, var(--agent) 22%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--agent-soft) 18%, var(--surface));
+  padding: 2px 4px;
+}
+:root[data-theme="dark"] .page.chat .orca-agent-card-row {
+  background: color-mix(in srgb, var(--agent-soft) 24%, var(--surface-2));
+}
+.page.chat .cx-agent-body {
+  margin: 4px 6px 8px 18px;
+  padding-left: 12px;
+  border-left: 1.5px solid color-mix(in srgb, var(--agent) 38%, var(--line-strong));
+  gap: 6px;
+}
+.page.chat .cx-agent-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  padding: 8px 12px;
+  gap: 4px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+:root[data-theme="dark"] .page.chat .cx-agent-card {
+  background: var(--surface-2);
+}
+.page.chat .cx-agent-card dt {
+  color: var(--text-3);
+  font-weight: 500;
+}
+.page.chat .cx-agent-chip {
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid color-mix(in srgb, var(--agent) 26%, transparent);
+  background: var(--agent-soft);
+  color: var(--agent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 17px;
+}
+
+/* ==========================================================================
+ * 6. Cursor-Matched Crisp Typography, Markdown, Code Pills & Sidebar Link Controls
+ * ========================================================================== */
+.page.chat .chat-msgs {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Noto Sans SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+.page.chat .chat-msg-agent .chat-text {
+  font-size: 14px;
+  line-height: 24px;
+  letter-spacing: 0.008em;
+  color: #1f2328;
+}
+:root[data-theme="dark"] .page.chat .chat-msg-agent .chat-text {
+  color: #e6e8ec;
+}
+.page.chat .cx-assistant-body strong,
+.page.chat .cx-assistant-body b {
+  font-weight: 620;
+  color: #0f1216;
+}
+:root[data-theme="dark"] .page.chat .cx-assistant-body strong,
+:root[data-theme="dark"] .page.chat .cx-assistant-body b {
+  color: #ffffff;
+}
+.page.chat .cx-assistant-body p {
+  margin: 0 0 10px;
+}
+.page.chat .cx-assistant-body p:last-child {
+  margin-bottom: 0;
+}
+.page.chat .cx-assistant-body ol,
+.page.chat .cx-assistant-body ul {
+  margin: 6px 0 10px;
+  padding-left: 1.45em;
+}
+.page.chat .cx-assistant-body li {
+  margin: 5px 0;
+  line-height: 24px;
+}
+.page.chat .cx-assistant-body li > ul,
+.page.chat .cx-assistant-body li > ol {
+  margin: 5px 0 6px;
+}
+.page.chat .cx-assistant-body ol ul,
+.page.chat .cx-assistant-body ul ul {
+  list-style-type: circle;
+}
+.page.chat .cx-assistant-body a:not(.cx-doc-pill) {
+  color: #2563eb;
+  text-decoration: none;
+  font-weight: 450;
+}
+.page.chat .cx-assistant-body a:not(.cx-doc-pill):hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+:root[data-theme="dark"] .page.chat .cx-assistant-body a:not(.cx-doc-pill) {
+  color: #60a5fa;
+}
+.page.chat .cx-assistant-body .md-code-block {
+  margin: 10px 0;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(31, 35, 40, .03);
+}
+.page.chat .cx-assistant-body code:not(pre code) {
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.885em;
+  font-weight: 450;
+  padding: 1.5px 6px;
+  margin: 0 2px;
+  border-radius: 5px;
+  background: #eceef1;
+  color: #24292f;
+  border: 1px solid rgba(15, 23, 42, .055);
+  vertical-align: baseline;
+}
+:root[data-theme="dark"] .page.chat .cx-assistant-body code:not(pre code) {
+  background: #272b33;
+  color: #e6edf3;
+  border-color: rgba(255, 255, 255, .075);
+}
+.page.chat .cx-assistant-body table {
+  border-radius: 8px;
+  overflow: hidden;
+}
+.page.chat .cx-msg:not(.chat-msg-bot) .cx-actions .cx-act {
+  border-radius: 7px;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+.page.chat .cx-msg:not(.chat-msg-bot) .cx-actions .cx-act:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* Work-Run collapsed summary bar + right metadata pills + sidebar deep-link controls */
+.orca-workrun-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex: none;
+}
+.orca-workrun-meta .orca-count-pill,
+.orca-workrun-meta .orca-diff-pill {
+  margin-left: 0;
+}
+.orca-dur-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  flex: none;
+}
+.orca-diff-pill.is-clickable {
+  cursor: pointer;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+.orca-diff-pill.is-clickable:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
+}
+.orca-sidebar-jump {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-left: 4px;
+  border-radius: 6px;
+  color: var(--text-3);
+  flex: none;
+  opacity: 0;
+  transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease);
+}
+.orca-sidebar-jump.is-visible,
+.orca-row-head:hover .orca-sidebar-jump,
+.orca-row-head:focus-within .orca-sidebar-jump {
+  opacity: 1;
+}
+.orca-sidebar-jump:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-agent-card-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.orca-agent-sidebar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--agent) 28%, var(--line));
+  background: color-mix(in srgb, var(--agent-soft) 32%, var(--surface));
+  color: var(--agent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+.orca-agent-sidebar-btn:hover {
+  background: var(--agent-soft);
+  border-color: var(--agent);
+}
+.orca-sub-jump-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--accent);
+  font-weight: 500;
+  cursor: pointer;
+}
+.orca-sub-jump-link:hover {
+  background: var(--accent-soft);
+}
+.orca-url-link {
+  color: #2563eb;
+  cursor: pointer;
+}
+:root[data-theme="dark"] .orca-url-link {
+  color: #60a5fa;
+}
+.orca-url-link:hover {
+  background: var(--accent-soft);
+}
+
+/* ==========================================================================
+ * 7. Floating JumpToLatest Frosted Glass Pill
+ * ========================================================================== */
+.orca-jump-btn {
+  position: absolute;
+  left: 50%;
+  bottom: var(--s3);
+  transform: translate(-50%, 0);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(160%);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 520;
+  box-shadow: var(--shadow-float);
+  cursor: pointer;
+  transition: opacity 150ms var(--ease), transform 150ms var(--ease), background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+.orca-jump-btn:hover {
+  background: var(--surface);
+  border-color: var(--accent);
+}
+.orca-jump-btn[data-shown="false"] {
+  opacity: 0;
+  transform: translate(-50%, 8px);
+  pointer-events: none;
+}
+.orca-jump-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+ * 8. Right-Edge OrcaMessageRail Turn Navigator (Desktop >= 2 turns)
+ * ========================================================================== */
+.orca-rail {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 8px 5px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  opacity: 0.62;
+  transition: opacity 180ms var(--ease), background-color 160ms var(--ease), border-color 160ms var(--ease);
+}
+.orca-rail:hover,
+.orca-rail:focus-within,
+.orca-rail[data-awake="true"] {
+  opacity: 1;
+}
+.orca-rail:hover,
+.orca-rail:focus-within {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-card);
+}
+.orca-rail-tick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 26px;
+  height: 14px;
+  padding: 0 3px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.orca-rail-bar {
+  display: block;
+  width: 11px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: width 140ms var(--ease), background-color 140ms var(--ease), height 140ms var(--ease);
+}
+.orca-rail-tick:hover .orca-rail-bar,
+.orca-rail-tick:focus-visible .orca-rail-bar {
+  width: 19px;
+  height: 3px;
+  background: var(--text-2);
+}
+.orca-rail-tick.is-active .orca-rail-bar {
+  width: 19px;
+  height: 3px;
+  background: var(--accent);
+}
+.orca-rail-tick.is-running .orca-rail-bar {
+  background: var(--warn);
+}
+.orca-rail-tick.is-error .orca-rail-bar {
+  background: var(--danger);
+}
+.orca-rail-preview {
+  position: absolute;
+  right: calc(100% + 12px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 244px;
+  max-width: 42vw;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+  text-align: left;
+  z-index: 12;
+}
+.orca-rail-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+.orca-rail-preview-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 960px), (hover: none) {
+  .orca-rail { display: none !important; }
+}
+.app-phone .orca-rail { display: none !important; }
+
+/* ==========================================================================
+ * 9. Docked Task / Plan Checklist above Composer (with live progress hairline)
+ * ========================================================================== */
+.orca-docked-tasks {
+  position: relative;
+  width: 100%;
+  max-width: var(--dsh-chat-content-width, 748px);
+  margin: 0 auto 8px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  font-size: var(--fs-sm);
+}
+.orca-docked-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms var(--ease);
+}
+.orca-docked-tasks-head:hover {
+  background: var(--surface-2);
+}
+.orca-docked-tasks-count {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.orca-docked-tasks-count.is-done {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.orca-docked-tasks-active {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.orca-docked-tasks-chev {
+  flex: none;
+  color: var(--text-3);
+  transition: transform 150ms var(--ease);
+}
+.orca-docked-tasks-chev.is-open {
+  transform: rotate(180deg);
+}
+.orca-docked-progress {
+  height: 2px;
+  width: 100%;
+  background: var(--surface-3);
+}
+.orca-docked-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 240ms var(--ease);
+}
+.orca-docked-progress-fill.is-done {
+  background: var(--ok);
+}
+.orca-docked-tasks-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 184px;
+  overflow-y: auto;
+}
+.orca-docked-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.orca-docked-task-item.is-done {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+.orca-docked-task-item.is-running {
+  font-weight: 550;
+  color: var(--text);
+}
+
+/* ==========================================================================
+ * 10. Zero Horizontal Overflow & Mobile (390px / 375px) Orca Polish
+ * ========================================================================== */
+.chat-scroll,
+.chat-msgs,
+.cx-vrow,
+.cx-process-seat,
+.cx-response-seat,
+.cx-group,
+.cx-step,
+.cx-step-body,
+.cx-bot-turn,
+.cx-assistant-body,
+.cx-md-blocks {
+  min-width: 0;
+  max-width: 100%;
+}
+.cx-assistant-body pre,
+.cx-assistant-body table,
+.cx-step-body pre,
+.cx-step-body .cx-diff,
+.cx-step-body .cx-out {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.cx-assistant-body img {
+  max-width: 100%;
+  height: auto;
+}
+
+@media (max-width: 719px) {
+  .page.chat .cx-group {
+    padding: 5px 6px;
+    border-radius: 12px;
+  }
+  .page.chat .cx-step [data-disclosure-header] {
+    padding: 4px 5px;
+    gap: 6px;
+  }
+  .orca-icon-pill {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+  }
+  .page.chat .orca-code-pill {
+    max-width: 46vw;
+    font-size: 11.5px;
+    padding: 0 5px;
+  }
+  .orca-docked-tasks {
+    margin: 0 8px 6px;
+    width: auto;
+    border-radius: 14px;
+  }
+  .orca-docked-tasks-head {
+    min-height: 40px;
+    padding: 6px 10px;
+  }
+  .orca-jump-btn {
+    min-height: 38px;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+  .page.chat .cx-step-body {
+    margin: 4px 2px 6px 8px;
+    padding: 8px 9px;
+  }
+  .page.chat .cx-thought {
+    margin: 4px 2px 6px 8px;
+    padding: 7px 10px;
+  }
+  .page.chat .cx-agent-body {
+    margin: 4px 2px 6px 8px;
+    padding-left: 10px;
+  }
+  .page.chat .cx-tool-group-body {
+    margin: 3px 0 3px 8px;
+    padding-left: 8px;
+  }
+  .cx-out,
+  .cx-diff pre {
+    font-size: 11.5px;
+    max-height: 220px;
+  }
+  .cx-step-title {
+    max-width: 52vw;
+  }
+}
+
+.app-phone .orca-docked-tasks {
+  margin: 0 10px 6px;
+  width: auto;
+  border-radius: 14px;
+  background: var(--ph-cell);
+  border-color: var(--ph-hair);
+}
+.app-phone .orca-jump-btn {
+  bottom: 10px;
+  min-height: 38px;
+  background: var(--ph-frost);
+  border-color: var(--ph-hair);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page.chat .cx-turn-header[data-turn-running]::after {
+    animation: none;
+  }
+  .orca-jump-btn,
+  .orca-rail,
+  .orca-rail-bar,
+  .orca-docked-tasks-chev,
+  .orca-docked-progress-fill {
+    transition: none;
+  }
+}

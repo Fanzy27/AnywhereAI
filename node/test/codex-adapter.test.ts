@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
-import { createCodexAdapter } from '../src/adapters/codex.ts'
+import { createCodexAdapter, codexSubagentMetaFromThread, isCodexRootAgentPath } from '../src/adapters/codex.ts'
 const FAKE = fileURLToPath(new URL('./fake/fake-codex.mjs', import.meta.url))
 const cwd = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-cx-')))
 const spec = { command: process.execPath, args: [FAKE] }
@@ -218,5 +218,107 @@ test('codex adapter: subAgentActivity registers the child with model/effort; emp
   const cat = await s.listSubagents!()
   assert.equal(cat.supported, true)
   assert.deepEqual(cat.subagents.map((x) => [x.id, x.name, x.activity]), [['kid-1', '/root/reviewer', 'inactive']])
+  await a.dispose()
+})
+
+test('codex adapter: suggestTitle / fork / second root session on shared app-server NEVER become phantom subagents', async () => {
+  const a = createCodexAdapter(spec)
+  const d = cwd()
+  try {
+    const s1 = await a.open({ sessionId: 's-no-phantom-1', cwd: d })
+    const evs1: SessionEventDraft[] = []
+    s1.onEvent((e) => evs1.push(e))
+    await s1.prompt('00000000-0000-4000-8000-0000000000e1', '你可以打开网页吗')
+    await waitFor(() => evs1.some((e) => e.kind === 'turn_ended'))
+
+    // Trigger the exact post-turn title generation (`askSide` -> `thread/start { ephemeral: true }`) that previously
+    // raced `thread/started` ahead of the RPC response and hijacked the ephemeral thread as a phantom subagent.
+    const title = await a.suggestTitle?.('User: 你可以打开网页吗\nAssistant: 可以。')
+    assert.ok(typeof title === 'string' && title.length > 0)
+
+    // Also open a second independent root session AND run a forked side-ask (`thread/fork`) on the SAME shared app-server.
+    const s2 = await a.open({ sessionId: 's-no-phantom-2', cwd: d })
+    const evs2: SessionEventDraft[] = []
+    s2.onEvent((e) => evs2.push(e))
+    const sideFork = await a.askSide!({ mode: 'fork', engineRef: s1.engineRef()!, cwd: d, question: 'what did we talk about?' })
+    assert.ok(typeof sideFork.text === 'string' && sideFork.text.length > 0, 'forked side-ask succeeded: ' + JSON.stringify(sideFork))
+    await s2.prompt('00000000-0000-4000-8000-0000000000e2', 'hello from session 2')
+    await waitFor(() => evs2.some((e) => e.kind === 'turn_ended'))
+    await new Promise((r) => setTimeout(r, 60))
+
+    const subagentKinds = new Set(['session_linked', 'task_started', 'task_updated', 'task_ended'])
+    const leaked1 = evs1.filter((e) => subagentKinds.has(e.kind) || (e.kind === 'tool_call_started' && e.tool === 'subagent.spawn') || e.agentPath.length > 0)
+    const leaked2 = evs2.filter((e) => subagentKinds.has(e.kind) || (e.kind === 'tool_call_started' && e.tool === 'subagent.spawn') || e.agentPath.length > 0)
+    assert.deepEqual(leaked1, [], 's1 must NEVER receive phantom subagent events from suggestTitle/s2/fork')
+    assert.deepEqual(leaked2, [], 's2 must NEVER receive phantom subagent events')
+    assert.deepEqual(await s1.listSubagents!(), { supported: false, subagents: [] })
+    assert.deepEqual(await s2.listSubagents!(), { supported: false, subagents: [] })
+  } finally { await a.dispose() }
+})
+
+test('codex adapter: internal utility threads (compact/review/memory_consolidation/other), root /root subAgentActivity, and notFound collab receivers are ignored', async () => {
+  assert.equal(isCodexRootAgentPath('/root'), true)
+  assert.equal(isCodexRootAgentPath('root'), true)
+  assert.equal(isCodexRootAgentPath('/root/worker'), false)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', ephemeral: true, source: { subAgent: { thread_spawn: { parent_thread_id: 'p1' } } } }), undefined)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', forkedFromId: 'p1', source: { subAgent: { thread_spawn: { parent_thread_id: 'p1' } } } }), undefined)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', source: { subAgent: 'compact' } }), undefined)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', source: { subAgent: 'review' } }), undefined)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', source: { subAgent: 'memory_consolidation' } }), undefined)
+  assert.equal(codexSubagentMetaFromThread({ id: 'x', source: { subAgent: { other: 'title' } } }), undefined)
+  assert.deepEqual(
+    codexSubagentMetaFromThread({ id: 'c1', source: { subAgent: { thread_spawn: { parent_thread_id: 'p1', agent_path: '/root/w', agent_nickname: 'W' } } } }),
+    { parentThreadId: 'p1', name: '/root/w' },
+  )
+
+  const a = createCodexAdapter(spec)
+  const s = await a.open({ sessionId: 's-noise', cwd: cwd() })
+  const evs: SessionEventDraft[] = []
+  s.onEvent((e) => evs.push(e))
+  await s.prompt('00000000-0000-4000-8000-0000000000e3', 'INTERNAL_NOISE')
+  await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+  await new Promise((r) => setTimeout(r, 40))
+
+  const leaked = evs.filter((e) =>
+    e.kind === 'session_linked' || e.kind === 'task_started' || e.kind === 'task_ended' ||
+    (e.kind === 'tool_call_started' && e.tool === 'subagent.spawn') || e.agentPath.length > 0,
+  )
+  assert.deepEqual(leaked, [], 'internal/orphan/root/notFound frames must never produce subagent events')
+  assert.deepEqual(await s.listSubagents!(), { supported: false, subagents: [] })
+  await a.dispose()
+})
+
+test('codex adapter: nested depth-2 thread_spawn preserves full agentPath, replays early frames, and settles catalog on turn/completed', async () => {
+  const a = createCodexAdapter(spec)
+  const s = await a.open({ sessionId: 's-nested', cwd: cwd() })
+  const evs: SessionEventDraft[] = []
+  s.onEvent((e) => evs.push(e))
+  await s.prompt('00000000-0000-4000-8000-0000000000e4', 'NESTED_CHILD')
+  await waitFor(() => evs.some((e) => e.kind === 'turn_ended' && e.agentPath.length === 0))
+  for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, `schema: ${e.kind}`)
+
+  // Early out-of-order grandchild delta must be replayed on the nested depth-2 path ['nested-c1', 'nested-c2']!
+  const earlyDelta = evs.find((e) => e.kind === 'text_delta' && e.text === 'early-grandchild-text')
+  assert.ok(earlyDelta, 'early out-of-order grandchild frame was buffered and replayed')
+  assert.deepEqual(earlyDelta.agentPath, ['nested-c1', 'nested-c2'])
+
+  // task_started emitted on parent path so toolCallId aligns with parent spawn tool call at every depth
+  const c1Task = evs.find((e) => e.kind === 'task_started' && e.taskId === 'nested-c1')
+  const c2Task = evs.find((e) => e.kind === 'task_started' && e.taskId === 'nested-c2')
+  assert.deepEqual(c1Task?.agentPath, [])
+  assert.deepEqual(c2Task?.agentPath, ['nested-c1'])
+
+  const cat = await s.listSubagents!()
+  assert.equal(cat.supported, true)
+  const c1 = cat.subagents.find((x) => x.id === 'nested-c1')
+  const c2 = cat.subagents.find((x) => x.id === 'nested-c2')
+  assert.ok(c1 && c2)
+  assert.equal(c1.depth, 1)
+  assert.equal(c1.hasChildren, true)
+  assert.equal(c1.activity, 'inactive', 'turn/completed must settle child status to inactive')
+  assert.equal(c2.depth, 2)
+  assert.equal(c2.parentId, 'nested-c1')
+  assert.equal(c2.hasChildren, false)
+  assert.equal(c2.activity, 'inactive')
   await a.dispose()
 })

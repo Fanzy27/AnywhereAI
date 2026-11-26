@@ -64,7 +64,7 @@ contextBridge.exposeInMainWorld('aaSessionLog', {
   setMeta: (space, id, meta) => call('aa:sessionlog:setmeta', { space: String(space), id: String(id), meta: meta && typeof meta === 'object' ? meta : {} }),
   drop: (space, id) => call('aa:sessionlog:drop', { space: String(space), id: String(id) }),
 })
-contextBridge.exposeInMainWorld('aaSetup', Object.fromEntries(['status','startLocal','connectRemote','scanAgents','configureModel','enableAgents','openAssistant','disconnectAgent','joinRemote','provisionServer'].map(method => [method, input => call('aa:setup:' + method, input)])))
+contextBridge.exposeInMainWorld('aaSetup', Object.fromEntries(['status','startLocal','connectRemote','scanAgents','configureModel','listModels','enableAgents','openAssistant','disconnectAgent','joinRemote','provisionServer'].map(method => [method, input => call('aa:setup:' + method, input)])))
 const secretCall = (method, ...args) => { const r = ipcRenderer.sendSync('aa:secrets:' + method, ...args); if (!r?.ok) throw new Error('E_SECURE_STORAGE_UNAVAILABLE'); return r.value }
 contextBridge.exposeInMainWorld('aaSecrets', {get:key=>secretCall('get',key),set:(key,value)=>secretCall('set',key,value),remove:key=>secretCall('remove',key)})
 
@@ -85,12 +85,6 @@ contextBridge.exposeInMainWorld('aaTerminal', {
   close: (input) => call('aa:terminal:close', input),
   onData: (cb) => sub('aa:terminal:data', cb),
   onExit: (cb) => sub('aa:terminal:exit', cb),
-})
-
-contextBridge.exposeInMainWorld('aaDshSidebar', {
-  open: (input) => call('aa:dsh-sidebar:open', input),
-  layout: (input) => call('aa:dsh-sidebar:layout', input),
-  close: () => call('aa:dsh-sidebar:close'),
 })
 
 contextBridge.exposeInMainWorld('aaBrowser', {

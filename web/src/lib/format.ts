@@ -35,4 +35,26 @@ export function fullDate(iso: string, lang: Lang): string {
   return new Date(iso).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'short', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' })
 }
 
+/** Centered chat-history stamp: clock today, "昨天/Yesterday" , weekday within a week, otherwise the date. */
+export function chatBreakTime(at: number, lang: Lang, now: Date = currentTime()): string {
+  const d = new Date(at)
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const start = new Date(d); start.setHours(0, 0, 0, 0)
+  const today = new Date(now); today.setHours(0, 0, 0, 0)
+  const diff = Math.round((start.getTime() - today.getTime()) / 86400000)
+  const zh = lang === 'zh'
+  if (diff === 0) return hm
+  if (diff === -1) return zh ? `昨天 ${hm}` : `Yesterday ${hm}`
+  if (diff > -7 && diff < 0) {
+    const w = d.toLocaleDateString(zh ? 'zh-CN' : 'en-US', { weekday: 'short' })
+    return `${w} ${hm}`
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return zh ? `${d.getMonth() + 1}月${d.getDate()}日 ${hm}` : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${hm}`
+  }
+  return zh
+    ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+    : `${d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })} ${hm}`
+}
+
 export const fmtTokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n))

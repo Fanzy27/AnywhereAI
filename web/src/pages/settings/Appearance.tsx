@@ -1,15 +1,15 @@
+/** Settings > Appearance & language: only controls that genuinely take effect immediately. */
 import { Card, Segmented } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import type { Lang, ThemePref } from '../../data/types'
 import { applyFontSize, setPrefs, usePrefs, type FontSize } from './prefs'
-import { Advanced, Row } from './shared'
+import { Row } from './shared'
 
 export function Appearance() {
   const t = useT()
   const { theme, setTheme, lang, setLang } = useStore()
   const p = usePrefs()
-  const langOpts = [{ value: 'ui', label: t('settings.look.lang.ui') }, { value: 'zh', label: t('settings.look.lang.zh') }, { value: 'en', label: t('settings.look.lang.en') }]
   return (
     <div className="settings-stack">
       <Card className="settings-card">
@@ -29,18 +29,6 @@ export function Appearance() {
             onChange={(v) => { applyFontSize(v); setPrefs({ fontSize: v }, 'font') }} />
         </Row>
         <p className={`settings-fs-sample is-${p.fontSize}`}>{t('settings.look.font.sample')}</p>
-        <Advanced title={t('settings.advanced')}>
-          <Row label={t('settings.look.docLang')} hint={t('settings.look.docLang.hint')} savedId="docLang" htmlFor="settings-doclang">
-            <select id="settings-doclang" className="select" value={p.docLang} onChange={(e) => setPrefs({ docLang: e.target.value as 'zh' | 'en' | 'ui' }, 'docLang')}>
-              {langOpts.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
-          </Row>
-          <Row label={t('settings.look.agentLang')} hint={t('settings.look.agentLang.hint')} savedId="agentLang" htmlFor="settings-agentlang">
-            <select id="settings-agentlang" className="select" value={p.agentLang} onChange={(e) => setPrefs({ agentLang: e.target.value as 'zh' | 'en' | 'ui' }, 'agentLang')}>
-              {langOpts.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </select>
-          </Row>
-        </Advanced>
       </Card>
     </div>
   )

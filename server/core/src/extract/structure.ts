@@ -1,10 +1,10 @@
 /**
- * Document-structure index for the extraction pipeline (design §5.1). Own work.
- * The monitor must decide *where* a finding belongs before writing anything, so it gets:
- *   nav + core dirs, per-directory guides/modules, the document tree (path/type/title/revision),
- *   todo-bearing documents (type 'tasks' or a `## 待办` section) and keyword hits with snippets.
- * Everything is bounded: the prompt never receives whole documents.
+ * Document-structure index and rich Vault overview for both the Monitor Agent and the Super Agent. Own work.
+ * Gives every agent upfront awareness of the Vault layout (directories and what each is for), existing documents
+ * (what each project/person/knowledge/journal doc is doing and has recorded, its sections and status) and open
+ * todos — bounded and deterministic so prompt prefix caches stay intact when nothing changed.
  */
+import { createHash } from 'node:crypto'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
 import { searchDocs, type SearchHit } from '../docs/query.ts'
@@ -12,15 +12,69 @@ import { searchDocs, type SearchHit } from '../docs/query.ts'
 export const TODO_SECTIONS = ['## 待办', '## Open tasks', '## Tasks'] as const
 const CORE_DIRS = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system'] as const
 
-export interface StructureDoc { path: string; type: string; title: string; revision: number; updatedAt: number; zone: string }
-export interface TodoDoc { path: string; section: string; revision: number }
+const DIR_DEFAULTS: Record<string, { label: string; purpose: string }> = {
+  inbox: { label: '收集箱与待办', purpose: '日常待办（inbox/tasks）与尚未归类的想法' },
+  projects: { label: '项目', purpose: '正在推进的项目、进展日志、决策与项目待办' },
+  people: { label: '人物', purpose: '联系人、团队成员与合作对象的档案和往来记录' },
+  knowledge: { label: '知识文档', purpose: '沉淀的知识、方案、规范与参考笔记' },
+  research: { label: '研究与论文', purpose: '论文阅读、调研笔记与研究资料' },
+  areas: { label: '长期领域', purpose: '持续维护的个人/工作领域文档' },
+  journal: { label: '日记与复盘', purpose: '按日/周/月分片的日记与复盘（journal/YYYY/MM/YYYY-MM-DD）' },
+  calendar: { label: '日程', purpose: '按月组织的日程安排（calendar/YYYY-MM）' },
+  system: { label: '系统配置', purpose: '导航、首页与规则指南（只读/受审批保护）' },
+}
+
+export interface StructureDoc {
+  path: string
+  type: string
+  title: string
+  revision: number
+  updatedAt: number
+  zone: string
+  status?: string | undefined
+  summary?: string | undefined
+  headings?: string[] | undefined
+  openTodos?: number | undefined
+  openTodoSamples?: string[] | undefined
+}
+export interface StructureDir {
+  dir: string
+  label: string
+  purpose: string
+  docCount: number
+  hasGuide: boolean
+  mounted: boolean
+}
+export interface TodoDoc {
+  path: string
+  section: string
+  revision: number
+  openCount?: number | undefined
+  samples?: string[] | undefined
+}
 export interface DocStructure {
   coreDirs: readonly string[]
   mounted: { path: string; label: string }[]
+  dirs: StructureDir[]
   docs: StructureDoc[]
   todoDocs: TodoDoc[]
   guides: Record<string, string>
   modules: Record<string, string>
+}
+
+export interface VaultOverviewOpts {
+  maxChars?: number | undefined
+  vaultPath?: string | undefined
+  compact?: boolean | undefined
+  includeRevisions?: boolean | undefined
+}
+
+export interface VaultOverview {
+  text: string
+  chars: number
+  hash: string
+  truncated: boolean
+  counts: { dirs: number; docs: number; todoDocs: number; openTodos: number }
 }
 
 /** Zone of a path for policy purposes (design §12.2). */
@@ -35,11 +89,118 @@ export function zoneOf(path: string): 'journal' | 'knowledge' | 'inbox' | 'proje
   return 'other'
 }
 
+const isMetaDoc = (path: string): boolean =>
+  path === 'AGENTS.md' || path.endsWith('/AGENTS.md') || path === '_module.md' || path.endsWith('/_module.md')
+
+const stripFrontmatter = (body: string): string => {
+  if (!body.startsWith('---')) return body
+  const end = body.indexOf('\n---', 3)
+  if (end < 0) return body
+  const after = body.indexOf('\n', end + 4)
+  return after < 0 ? '' : body.slice(after + 1)
+}
+
+const cleanInline = (raw: string, max: number): string => {
+  const cleaned = raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length <= max ? cleaned : cleaned.slice(0, max - 1) + '…'
+}
+
 const titleOf = (body: string): string => {
   const h1 = /^#\s+(.+)$/m.exec(body)?.[1]?.trim()
-  if (h1) return h1.slice(0, 200)
-  const fm = /^title:\s*(.+)$/m.exec(body)?.[1]?.trim()
-  return fm ? fm.slice(0, 200) : ''
+  if (h1) return cleanInline(h1, 160)
+  const fm = fmValue(body, 'title')
+  return fm ? cleanInline(fm, 160) : ''
+}
+
+const extractHeadings = (body: string, max = 6): string[] => {
+  const content = stripFrontmatter(body)
+  const out: string[] = []
+  let inFence = false
+  for (const line of content.split(/\r?\n/)) {
+    const t = line.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence) continue
+    const m = /^##\s+(.+)$/.exec(t)
+    if (m?.[1]) {
+      const h = cleanInline(m[1], 40)
+      if (h !== '' && !out.includes(h)) out.push(h)
+      if (out.length >= max) break
+    }
+  }
+  return out
+}
+
+const extractOpenTodos = (body: string, sampleLimit = 5): { count: number; samples: string[] } => {
+  const content = stripFrontmatter(body)
+  let count = 0
+  const samples: string[] = []
+  let inFence = false
+  for (const line of content.split(/\r?\n/)) {
+    const t = line.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence) continue
+    const m = /^[-*]\s+\[\s\]\s+(.+)$/.exec(t)
+    if (!m?.[1]) continue
+    count++
+    if (samples.length < sampleLimit) {
+      const text = cleanInline(m[1], 72)
+      if (text !== '') samples.push(text)
+    }
+  }
+  return { count, samples }
+}
+
+const extractSummary = (head: string): string | undefined => {
+  for (const key of ['summary', 'description', 'goal', 'role', 'topic', 'focus']) {
+    const v = fmValue(head, key)
+    if (v) {
+      const c = cleanInline(v, 96)
+      if (c !== '') return c
+    }
+  }
+  const content = stripFrontmatter(head)
+  let inFence = false
+  for (const line of content.split(/\r?\n/)) {
+    const t = line.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence || t === '' || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--')) continue
+    if (/^[-*]\s+\[[ xX]\]\s+/.test(t)) continue
+    const stripped = t.replace(/^>\s*/, '').replace(/^[-*]\s+/, '')
+    const c = cleanInline(stripped, 96)
+    if (c.length >= 4) return c
+  }
+  return undefined
+}
+
+const extractGuidePurpose = (dir: string, guides: Record<string, string>, modules: Record<string, string>, mountedLabel?: string): string => {
+  const guide = guides[`${dir}/AGENTS.md`]
+  if (guide) {
+    const content = stripFrontmatter(guide)
+    let inFence = false
+    for (const line of content.split(/\r?\n/)) {
+      const t = line.trim()
+      if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+      if (inFence || t === '' || t.startsWith('#') || t.startsWith('---') || t.startsWith('|')) continue
+      const candidate = cleanInline(t.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''), 90)
+      if (candidate.length >= 6 && !/^常驻规则[。.]/.test(candidate)) return candidate
+    }
+  }
+  const mod = modules[`${dir}/_module.md`]
+  if (mod) {
+    const desc = fmValue(mod, 'description') ?? fmValue(mod, 'summary')
+    if (desc) {
+      const c = cleanInline(desc, 90)
+      if (c !== '') return c
+    }
+  }
+  return DIR_DEFAULTS[dir]?.purpose ?? (mountedLabel ? `自定义目录（${mountedLabel}）` : '自定义文档目录')
 }
 
 /** Load the bounded structure index. `limit` caps the number of documents scanned (newest first). */
@@ -51,14 +212,38 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
 
   const docs: StructureDoc[] = []
   const todoDocs: TodoDoc[] = []
+  const guides: Record<string, string> = {}
+  const modules: Record<string, string> = {}
+
   for (const r of rows) {
+    if (r.path === 'AGENTS.md' || r.path.endsWith('/AGENTS.md')) guides[r.path] = r.head.slice(0, maxGuideChars)
+    else if (r.path.endsWith('/_module.md')) modules[r.path] = r.head.slice(0, maxGuideChars)
+
     const type = fmValue(r.head, 'type') ?? 'note'
     const zone = zoneOf(r.path)
-    docs.push({ path: r.path, type, title: titleOf(r.head), revision: r.revision, updatedAt: r.updated_at, zone })
-    if (!r.path.endsWith('/AGENTS.md') && r.path !== 'AGENTS.md') {
+    const status = fmValue(r.head, 'status') ?? undefined
+    const meta = isMetaDoc(r.path)
+    const headings = meta ? undefined : extractHeadings(r.head)
+    const summary = meta ? undefined : extractSummary(r.head)
+    const todos = meta ? { count: 0, samples: [] } : extractOpenTodos(r.head)
+
+    docs.push({
+      path: r.path,
+      type,
+      title: titleOf(r.head),
+      revision: r.revision,
+      updatedAt: r.updated_at,
+      zone,
+      ...(status !== undefined ? { status } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(headings !== undefined && headings.length > 0 ? { headings } : {}),
+      ...(todos.count > 0 ? { openTodos: todos.count, openTodoSamples: todos.samples } : {}),
+    })
+
+    if (!meta && zone !== 'system') {
       const section = TODO_SECTIONS.find((s) => r.head.includes('\n' + s) || r.head.startsWith(s))
-      if (section !== undefined) todoDocs.push({ path: r.path, section, revision: r.revision })
-      else if (type === 'tasks') todoDocs.push({ path: r.path, section: TODO_SECTIONS[0], revision: r.revision })
+      if (section !== undefined) todoDocs.push({ path: r.path, section, revision: r.revision, openCount: todos.count, samples: todos.samples })
+      else if (type === 'tasks') todoDocs.push({ path: r.path, section: TODO_SECTIONS[0], revision: r.revision, openCount: todos.count, samples: todos.samples })
     }
   }
 
@@ -77,34 +262,201 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
     }
   }
 
-  const guides: Record<string, string> = {}
-  const modules: Record<string, string> = {}
-  for (const r of rows) {
-    if (r.path === 'AGENTS.md' || r.path.endsWith('/AGENTS.md')) guides[r.path] = r.head.slice(0, maxGuideChars)
-    else if (r.path.endsWith('/_module.md')) modules[r.path] = r.head.slice(0, maxGuideChars)
+  // Build deterministic directory overview (core dirs + mounted dirs + any extra top-level dirs present in docs).
+  const docCountByDir = new Map<string, number>()
+  const extraDirs = new Set<string>()
+  for (const d of docs) {
+    const slash = d.path.indexOf('/')
+    if (slash <= 0) continue
+    const top = d.path.slice(0, slash)
+    if (!isMetaDoc(d.path)) docCountByDir.set(top, (docCountByDir.get(top) ?? 0) + 1)
+    if (!(CORE_DIRS as readonly string[]).includes(top)) extraDirs.add(top)
   }
-  return { coreDirs: CORE_DIRS, mounted, docs, todoDocs, guides, modules }
+  const mountedMap = new Map(mounted.map((m) => [m.path.split('/')[0] ?? m.path, m.label]))
+  for (const m of mounted) {
+    const top = m.path.split('/')[0] ?? m.path
+    if (!(CORE_DIRS as readonly string[]).includes(top)) extraDirs.add(top)
+  }
+  const orderedDirNames: string[] = [
+    ...['projects', 'people', 'inbox', 'knowledge', 'research', 'areas', 'journal', 'calendar', 'system'].filter(
+      (d) => (CORE_DIRS as readonly string[]).includes(d) || docCountByDir.has(d) || mountedMap.has(d) || guides[`${d}/AGENTS.md`] !== undefined,
+    ),
+    ...[...extraDirs].filter((d) => !['knowledge', 'research', 'areas'].includes(d)).sort(),
+  ]
+  const dirs: StructureDir[] = orderedDirNames.map((dir) => {
+    const mountedLabel = mountedMap.get(dir)
+    const label = mountedLabel ?? DIR_DEFAULTS[dir]?.label ?? dir
+    return {
+      dir,
+      label,
+      purpose: extractGuidePurpose(dir, guides, modules, mountedLabel),
+      docCount: docCountByDir.get(dir) ?? 0,
+      hasGuide: guides[`${dir}/AGENTS.md`] !== undefined,
+      mounted: mountedMap.has(dir),
+    }
+  })
+
+  // Sort todoDocs stably (inbox/tasks first, then alphabetical by path) for deterministic hashing.
+  todoDocs.sort((a, b) => (a.path === 'inbox/tasks' ? -1 : b.path === 'inbox/tasks' ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+
+  return { coreDirs: CORE_DIRS, mounted, dirs, docs, todoDocs, guides, modules }
+}
+
+const isUserContentDoc = (d: StructureDoc): boolean => {
+  if (isMetaDoc(d.path) || d.zone === 'system') return false
+  return true
+}
+
+const statusRank = (status?: string): number => {
+  const s = (status ?? '').toLowerCase()
+  if (s === 'active' || s === 'in_progress' || s === 'doing' || s === '进行中') return 0
+  if (s === 'paused' || s === 'hold' || s === 'blocked' || s === '暂停') return 1
+  if (s === 'done' || s === 'completed' || s === 'archived' || s === '已完成') return 3
+  return 2
+}
+
+const formatDocLine = (d: StructureDoc, opts: { includeRevisions: boolean; compact: boolean }): string => {
+  const rev = opts.includeRevisions ? ` (rev ${String(d.revision)})` : ''
+  const title = d.title && d.title !== d.path ? ` · ${d.title}` : ''
+  const status = d.status ? ` [${d.status}]` : ''
+  const summary = d.summary ? ` — ${d.summary}` : ''
+  const maxHeadings = opts.compact ? 3 : 5
+  const headings = d.headings && d.headings.length > 0
+    ? ` | 章节: ${d.headings.slice(0, maxHeadings).join(' / ')}`
+    : ''
+  const todoTag = d.openTodos && d.openTodos > 0 ? ` | 待办(${String(d.openTodos)})` : ''
+  return `- ${d.path}${rev} · ${d.type}${title}${status}${summary}${todoTag}${headings}`
+}
+
+/**
+ * Rich, deterministic, bounded Vault overview shared by Monitor Bot and Super Agent.
+ * Covers: directory map & purposes, todo docs & open items, and what each existing doc is doing / has recorded.
+ */
+export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {}): string {
+  const maxChars = Math.max(400, opts.maxChars ?? 3_500)
+  const compact = opts.compact === true
+  const includeRevisions = opts.includeRevisions ?? !compact
+  const lines: string[] = ['== Vault overview ==']
+  if (opts.vaultPath) lines.push(`本地文档库路径（用原生 read / glob / grep 查阅全文）：${opts.vaultPath}`)
+
+  // 1. Directory structure & purpose
+  lines.push('目录与用途：')
+  for (const dir of s.dirs) {
+    const flags = [
+      dir.docCount > 0 ? `${String(dir.docCount)}篇` : '空',
+      ...(dir.hasGuide ? ['有AGENTS.md'] : []),
+      ...(dir.mounted ? ['已挂载'] : []),
+    ].join(', ')
+    lines.push(`- ${dir.dir}/（${dir.label}，${flags}）：${dir.purpose}`)
+  }
+
+  // 2. Todo documents & currently recorded open items
+  if (s.todoDocs.length > 0) {
+    lines.push('待办文档（可追加 `- [ ]` 行）与已记未完成事项：')
+    const maxSamples = compact ? 3 : 5
+    for (const t of s.todoDocs.slice(0, 12)) {
+      const rev = includeRevisions ? ` (rev ${String(t.revision)})` : ''
+      const count = t.openCount ?? 0
+      const preview = t.samples && t.samples.length > 0
+        ? `：${t.samples.slice(0, maxSamples).join('；')}${count > maxSamples ? ` …共${String(count)}项` : ''}`
+        : '（当前无未完成待办）'
+      lines.push(`- ${t.path}${rev} · ${t.section}${preview}`)
+    }
+  } else {
+    lines.push('待办文档：暂无（默认可落到 inbox/tasks）')
+  }
+
+  // 3. Existing user documents grouped by role so both agents know what exists & what each is doing
+  const userDocs = s.docs.filter(isUserContentDoc)
+  const todoPaths = new Set(s.todoDocs.map((t) => t.path))
+  const projects = userDocs.filter((d) => d.zone === 'project').sort((a, b) => statusRank(a.status) - statusRank(b.status) || (a.path < b.path ? -1 : 1))
+  const people = userDocs.filter((d) => d.zone === 'people').sort((a, b) => (a.path < b.path ? -1 : 1))
+  const knowledgeAndOther = userDocs
+    .filter((d) => d.zone !== 'project' && d.zone !== 'people' && d.zone !== 'journal' && !d.path.startsWith('calendar/') && !todoPaths.has(d.path))
+    .sort((a, b) => (a.path < b.path ? -1 : 1))
+  const journals = userDocs
+    .filter((d) => d.zone === 'journal')
+    .sort((a, b) => (a.path > b.path ? -1 : 1))
+    .slice(0, compact ? 3 : 5)
+  const calendars = userDocs
+    .filter((d) => d.path.startsWith('calendar/'))
+    .sort((a, b) => (a.path > b.path ? -1 : 1))
+    .slice(0, 2)
+
+  const groups: Array<{ label: string; items: StructureDoc[] }> = [
+    { label: '项目文档', items: projects },
+    { label: '人物档案', items: people },
+    { label: '知识与其它文档', items: knowledgeAndOther },
+    { label: '近期日记与日程', items: [...calendars, ...journals] },
+  ]
+
+  const reserve = 80
+  let used = lines.reduce((acc, l) => acc + l.length + 1, 0)
+  let shownDocs = 0
+  let omitted = 0
+
+  const nonEmptyGroups = groups.filter((g) => g.items.length > 0)
+  if (nonEmptyGroups.length === 0) {
+    lines.push('已有用户文档：（暂无）')
+  } else {
+    for (const group of nonEmptyGroups) {
+      const header = `${group.label}（${String(group.items.length)}）：`
+      if (used + header.length + 1 + reserve > maxChars) {
+        omitted += group.items.length
+        continue
+      }
+      lines.push(header)
+      used += header.length + 1
+      for (let i = 0; i < group.items.length; i++) {
+        const line = formatDocLine(group.items[i]!, { includeRevisions, compact })
+        if (used + line.length + 1 + reserve > maxChars) {
+          omitted += group.items.length - i
+          break
+        }
+        lines.push(line)
+        used += line.length + 1
+        shownDocs++
+      }
+    }
+  }
+
+  const totalNotShown = Math.max(0, userDocs.length - shownDocs - todoPaths.size)
+  if (omitted > 0 || (nonEmptyGroups.length > 0 && totalNotShown > 0 && used + reserve > maxChars)) {
+    const rest = Math.max(omitted, totalNotShown)
+    lines.push(`…（另有 ${String(rest)} 篇未展开；需要完整正文或更多文档请用原生 read / glob / grep 查阅本地文档库）`)
+  }
+
+  let text = lines.join('\n')
+  if (text.length > maxChars) {
+    const marker = '\n…（文档概况已截断，请用原生 read / glob / grep 查阅本地文档库）'
+    const budget = Math.max(0, maxChars - marker.length)
+    let cut = text.slice(0, budget)
+    const nl = cut.lastIndexOf('\n')
+    if (nl > budget * 0.5) cut = cut.slice(0, nl)
+    text = cut + marker
+  }
+  return text
+}
+
+/** Build the Vault overview directly from DB with a deterministic hash (safe for ETag & prompt prefix caching). */
+export async function buildVaultOverview(q: DocQ, opts: VaultOverviewOpts = {}): Promise<VaultOverview> {
+  const s = await loadStructure(q, {})
+  const maxChars = Math.max(400, opts.maxChars ?? 2_400)
+  const text = vaultOverviewText(s, { ...opts, maxChars })
+  const userDocs = s.docs.filter(isUserContentDoc)
+  const openTodos = s.todoDocs.reduce((acc, t) => acc + (t.openCount ?? 0), 0)
+  return {
+    text,
+    chars: text.length,
+    hash: createHash('sha256').update(text).digest('hex').slice(0, 16),
+    truncated: text.includes('未展开') || text.includes('已截断'),
+    counts: { dirs: s.dirs.length, docs: userDocs.length, todoDocs: s.todoDocs.length, openTodos },
+  }
 }
 
 /** Compact, prompt-friendly rendering (bounded by `maxChars`). */
 export function structureText(s: DocStructure, maxChars = 4_000): string {
-  const lines: string[] = []
-  lines.push(`导航核心目录：${s.coreDirs.join(', ')}`)
-  if (s.mounted.length > 0) lines.push(`自定义目录：${s.mounted.map((m) => `${m.path}(${m.label})`).join(', ')}`)
-  const guideDirs = Object.keys(s.guides).filter((p) => p !== 'AGENTS.md').map((p) => p.replace(/\/AGENTS\.md$/, ''))
-  if (guideDirs.length > 0) lines.push(`有 AGENTS.md 常驻规则的目录：${guideDirs.slice(0, 20).join(', ')}`)
-  const todoDocs = s.todoDocs.map((t) => t.path)
-  lines.push(todoDocs.length ? `待办文档（可追加 \`- [ ]\` 行）：${todoDocs.slice(0, 20).join(', ')}` : '待办文档：无（可新建 type: tasks 文档，或退回 inbox/tasks）')
-  lines.push('文档树（路径 · 类型 · 标题）：')
-  let used = 0
-  for (const d of s.docs) {
-    if (d.path === 'system/nav' || d.path === 'system/home' || d.path === 'system/home.mobile') continue
-    const line = `- ${d.path} · ${d.type}${d.title ? ' · ' + d.title : ''}`
-    if (used + line.length > maxChars - 400) { lines.push('- …（其余文档省略）'); break }
-    lines.push(line)
-    used += line.length
-  }
-  return lines.join('\n')
+  return vaultOverviewText(s, { maxChars, includeRevisions: true })
 }
 
 /** Keyword hits for target selection / dedupe. */

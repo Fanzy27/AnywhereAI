@@ -1,6 +1,7 @@
 // anywhere-bridge core. Talks to dsh only through the `BridgeHost` interface, so it runs under a fake host
 // in tests and under the real dsh adapter (dsh-adapter.ts) in production.
 import { BoardInjector, BOARD_SOURCE_KIND } from './board.ts'
+import { VaultOverviewInjector, VAULT_SOURCE_KIND } from './vault.ts'
 import type { BridgeConfig } from './config.ts'
 
 /** Source kind for the hidden daily-digest prompt; the Web transcript drops it (the assistant reply stays). */
@@ -58,6 +59,7 @@ export class AnywhereBridge {
   private readonly hub: HubClient
   private readonly log: Logger
   private readonly board: BoardInjector
+  private readonly vault: VaultOverviewInjector
   private readonly timeZone: TimeZoneSource
   private readonly wake: WakeQueue
   private readonly sleep: SubscribeOptions['sleep']
@@ -71,7 +73,7 @@ export class AnywhereBridge {
   private wakeBusy = false
   streamState: 'idle' | 'connecting' | 'open' | 'closed' | 'error' = 'idle'
   /** Counters for tests and diagnostics (no content). */
-  readonly stats = { boardInjected: 0, boardSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
+  readonly stats = { boardInjected: 0, boardSkipped: 0, vaultInjected: 0, vaultSkipped: 0, unreachableNotices: 0, wakesDelivered: 0, wakesDropped: 0, eventsSeen: 0, dailyDelivered: 0, dailySkipped: 0 }
 
   constructor(options: BridgeOptions) {
     this.config = options.config
@@ -81,6 +83,7 @@ export class AnywhereBridge {
     this.log = options.log ?? quiet
     this.sleep = options.sleep
     this.board = new BoardInjector(this.hub, options.config.boardMaxChars)
+    this.vault = new VaultOverviewInjector(this.hub, options.config.vaultOverviewMaxChars)
     this.timeZone = new TimeZoneSource((signal) => this.hub.userTimezone(signal), options.config.userTimezone)
     this.wake = new WakeQueue(options.config.wakeBatchMs, (text, events) => this.deliverWake(text, events))
   }
@@ -114,14 +117,30 @@ export class AnywhereBridge {
     if (this.config.mountMcp) await this.ensureMcp(agent)
     if (input.step !== 1) return []
     // The user's local time comes first on every turn, so relative dates ("today", "Friday") never need a question.
+    // Board and Vault overview are fetched in parallel (both bounded + hash/ETag gated) so neither adds extra latency.
     const out: unknown[] = []
-    if (this.config.injectTime) out.push(this.host.makeMessage(timeContextLine(new Date(), await this.timeZone.zone(input.signal)), TIME_SOURCE_KIND))
-    if (!this.config.injectBoard) return out
-    const decision = await this.board.next(agent.id, input.signal)
-    if (decision.kind === 'skip') { this.stats.boardSkipped += 1; return out }
-    this.stats.boardInjected += 1
-    if (decision.reason === 'unreachable') this.stats.unreachableNotices += 1
-    return [...out, this.host.makeMessage(decision.text, BOARD_SOURCE_KIND)]
+    const [zone, boardDecision, vaultDecision] = await Promise.all([
+      this.config.injectTime ? this.timeZone.zone(input.signal) : Promise.resolve(undefined),
+      this.config.injectBoard ? this.board.next(agent.id, input.signal) : Promise.resolve(undefined),
+      this.config.injectVault ? this.vault.next(agent.id, input.signal) : Promise.resolve(undefined),
+    ])
+    if (this.config.injectTime && zone !== undefined) out.push(this.host.makeMessage(timeContextLine(new Date(), zone), TIME_SOURCE_KIND))
+    if (boardDecision !== undefined) {
+      if (boardDecision.kind === 'skip') { this.stats.boardSkipped += 1 }
+      else {
+        this.stats.boardInjected += 1
+        if (boardDecision.reason === 'unreachable') this.stats.unreachableNotices += 1
+        out.push(this.host.makeMessage(boardDecision.text, BOARD_SOURCE_KIND))
+      }
+    }
+    if (vaultDecision !== undefined) {
+      if (vaultDecision.kind === 'skip') { this.stats.vaultSkipped += 1 }
+      else {
+        this.stats.vaultInjected += 1
+        out.push(this.host.makeMessage(vaultDecision.text, VAULT_SOURCE_KIND))
+      }
+    }
+    return out
   }
 
   private ensureMcp(agent: AgentLike): Promise<void> {

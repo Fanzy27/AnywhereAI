@@ -15,9 +15,12 @@ export interface BridgeConfig {
   /** Name the hub MCP server is mounted under; tools become mcp__<name>__<tool>. */
   mcpServerName: string
   boardPath: string
+  vaultOverviewPath: string
   eventsPath: string
   /** Max characters of the per-turn board (design: <= 2500). */
   boardMaxChars: number
+  /** Max characters of the per-turn Vault overview snapshot. */
+  vaultOverviewMaxChars: number
   /** Hard timeout of one board fetch; the turn never waits longer. */
   boardTimeoutMs: number
   /** Wake-up events arriving within this window are merged into one message (SSE transport only). */
@@ -29,6 +32,8 @@ export interface BridgeConfig {
   sseBackoffMaxMs: number
   /** Feature switches (all default on). */
   injectBoard: boolean
+  /** Inject the current Vault overview snapshot on step 1 when it changes (default on). */
+  injectVault: boolean
   /** Inject the user's local time at the first step of every Chief turn (default on). */
   injectTime: boolean
   /** Operator fallback for the user's time zone (`AA_USER_TIMEZONE`); the Core proactivity setting wins. */
@@ -49,8 +54,10 @@ export const DEFAULTS = {
   mcpPath: '/api/v1/mcp',
   mcpServerName: 'anywhere',
   boardPath: '/api/v1/chief/board',
+  vaultOverviewPath: '/api/v1/chief/vault-overview',
   eventsPath: '/api/v1/chief/events',
   boardMaxChars: 2500,
+  vaultOverviewMaxChars: 2400,
   boardTimeoutMs: 1500,
   wakeBatchMs: 400,
   wakeTransport: 'queue' as const,
@@ -90,14 +97,17 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     mcpPath: input.mcpPath ?? DEFAULTS.mcpPath,
     mcpServerName: input.mcpServerName ?? DEFAULTS.mcpServerName,
     boardPath: input.boardPath ?? DEFAULTS.boardPath,
+    vaultOverviewPath: input.vaultOverviewPath ?? DEFAULTS.vaultOverviewPath,
     eventsPath: input.eventsPath ?? DEFAULTS.eventsPath,
     boardMaxChars: positive('boardMaxChars', input.boardMaxChars, DEFAULTS.boardMaxChars),
+    vaultOverviewMaxChars: positive('vaultOverviewMaxChars', input.vaultOverviewMaxChars, DEFAULTS.vaultOverviewMaxChars),
     boardTimeoutMs: positive('boardTimeoutMs', input.boardTimeoutMs, DEFAULTS.boardTimeoutMs),
     wakeBatchMs: positive('wakeBatchMs', input.wakeBatchMs, DEFAULTS.wakeBatchMs),
     wakeTransport: input.wakeTransport ?? (env.ANYWHERE_WAKE_TRANSPORT === 'sse' ? 'sse' : DEFAULTS.wakeTransport),
     sseBackoffInitialMs: positive('sseBackoffInitialMs', input.sseBackoffInitialMs, DEFAULTS.sseBackoffInitialMs),
     sseBackoffMaxMs: positive('sseBackoffMaxMs', input.sseBackoffMaxMs, DEFAULTS.sseBackoffMaxMs),
     injectBoard: input.injectBoard ?? true,
+    injectVault: input.injectVault ?? true,
     injectTime: input.injectTime ?? true,
     userTimezone: input.userTimezone ?? (env.AA_USER_TIMEZONE?.trim() || undefined),
     wakeOnEvents: input.wakeOnEvents ?? true,

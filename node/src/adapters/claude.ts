@@ -10,30 +10,23 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { classifyTool, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
-import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
+import { join } from 'node:path'
+import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
+import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
+import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo } from './types.ts'
+import { ClaudeSdkSession, classifyClaudeTaskFrame, cloneClaudeTranscriptAsync, findClaudeTranscriptPath } from './claude-sdk.ts'
+import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
+import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome } from './types.ts'
 
 /** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
-function claudeConfigDir(spec: LaunchSpec): string {
-  const env = cleanEnv(process.env, spec.env ?? {})
-  return env.CLAUDE_CONFIG_DIR ?? join(env.HOME ?? homedir(), '.claude')
-}
-
-/** Locate the persisted transcript for an engine session. `undefined` means the CLI has not written it yet. */
 function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/u.test(engineRef)) return undefined
-  const projects = join(claudeConfigDir(spec), 'projects')
-  let dirs: string[]
-  try { dirs = readdirSync(projects, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(projects, d.name)) } catch { return undefined }
-  for (const dir of dirs) { const file = join(dir, `${engineRef}.jsonl`); if (existsSync(file)) return file }
-  return undefined
+  return findClaudeTranscriptPath(spec, engineRef)
 }
 
 /** Claude Code tools that only read; everything else may change files or run something. */
@@ -164,6 +157,9 @@ class ClaudeSession implements AdapterSession {
   private readonly emitter: DraftEmitter
   private readonly spec: LaunchSpec
   private readonly idleMs: number
+  private readonly ownership: ProviderOwnershipJournal | undefined
+  private supervised: SupervisedProcess | undefined
+  private ownershipHandle: OwnershipHandle | undefined
   private child: ChildProcess | undefined
   private cliSessionId: string | undefined
   private idWaiters: Array<(id: string | undefined) => void> = []
@@ -176,13 +172,17 @@ class ClaudeSession implements AdapterSession {
   private exitEmitted = false
   private readonly content = new ClaudeStreamProjection()
   private readonly toolParents = new Map<string, string[]>()
+  private readonly excludedTaskIds = new Set<string>()
+  private readonly subagentCatalog = new Map<string, { taskId: string; name?: string; parentId: string; depth: number; status: 'running' | 'done' | 'failed' | 'stopped' }>()
+  private readonly taskToChildId = new Map<string, string>()
   private idleWaiters: Array<() => void> = []
 
-  constructor(sessionId: string, spec: LaunchSpec, idleMs: number) {
+  constructor(sessionId: string, spec: LaunchSpec, idleMs: number, ownership?: ProviderOwnershipJournal) {
     this.sessionId = sessionId
     this.emitter = new DraftEmitter(sessionId)
     this.spec = spec
     this.idleMs = idleMs
+    this.ownership = ownership
   }
 
   engineRef(): string | undefined { return this.cliSessionId }
@@ -196,6 +196,21 @@ class ClaudeSession implements AdapterSession {
   activeTasks(): number { return this.tasks.size }
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
+
+  async listSubagents(): Promise<SubagentListOutcome> {
+    const parentsWithKids = new Set<string>()
+    for (const r of this.subagentCatalog.values()) parentsWithKids.add(r.parentId)
+    const rows = [...this.subagentCatalog.entries()].map(([id, r]) => ({
+      id,
+      ...(r.name !== undefined ? { name: r.name } : {}),
+      mode: 'one-shot' as const,
+      activity: (r.status === 'running' ? 'running' : 'inactive') as 'running' | 'inactive',
+      parentId: r.parentId,
+      depth: r.depth,
+      hasChildren: parentsWithKids.has(id),
+    }))
+    return { supported: rows.length > 0, subagents: rows }
+  }
 
   start(opts: OpenOptions): Promise<void> {
     this.started ??= this.doStart(opts)
@@ -226,25 +241,43 @@ class ClaudeSession implements AdapterSession {
     // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
     args.push('--permission-prompt-tool', 'stdio')
 
-    const child = spawn(bin, args, { cwd: opts.cwd, env: cleanEnv(process.env, this.spec.env ?? {}), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const proc = spawnSupervisedProcess({
+      command: bin,
+      args,
+      cwd: opts.cwd,
+      env: cleanEnv(process.env, this.spec.env ?? {}),
+      lifetime: 'session',
+      closeRequest: 'stdin-end-and-sigterm',
+    })
+    this.supervised = proc
+    const child = proc.child
     this.child = child
+    if (this.ownership) {
+      void proc.pgid.then((pgid) => {
+        if (pgid && !this.dead) {
+          this.ownershipHandle = this.ownership!.register({ pgid, agentId: 'claude', sessionId: this.sessionId })
+        }
+      })
+    }
     let stderr = ''
-    child.stderr.setEncoding('utf8')
-    child.stderr.on('data', (c: string) => { stderr = `${stderr}${c}`.slice(-4_000) })
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (c: string) => { stderr = `${stderr}${c}`.slice(-4_000) })
     const exited = (code: number | null, reason?: string): void => {
       if (this.exitEmitted) return
       this.exitEmitted = true
       this.dead = true
       clearTimeout(this.idleTimer)
       this.resolveIds(undefined)
+      this.ownershipHandle?.remove()
+      this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
       this.emitter.emit({ kind: 'exited', code, ...(reason || tail ? { reason: [reason, tail].filter(Boolean).join(': ') } : {}) })
     }
-    child.stdin.on('error', () => { this.dead = true })
+    child.stdin?.on('error', () => { this.dead = true })
     child.on('exit', (code, sig) => { exited(code, sig ? `signal ${sig}` : undefined) })
     let rest = ''
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
       rest += chunk
       let at: number
       while ((at = rest.indexOf('\n')) !== -1) {
@@ -275,6 +308,64 @@ class ClaudeSession implements AdapterSession {
           if (typeof ev.model === 'string') this.emitter.emit({ kind: 'model', model: ev.model })
         } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
         else if (ev.subtype === 'status' && ev.status === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
+        else if (ev.subtype === 'task_started' && typeof ev.task_id === 'string') {
+          const taskId = ev.task_id
+          const classified = classifyClaudeTaskFrame(ev)
+          if (classified.suppressed) { this.excludedTaskIds.add(taskId); break }
+          this.tasks.add(taskId)
+          const toolUseId = typeof ev.tool_use_id === 'string' && ev.tool_use_id !== '' ? ev.tool_use_id : undefined
+          const description = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
+          if (classified.isSubagent && childId !== undefined) {
+            const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
+            this.taskToChildId.set(taskId, childId)
+            this.subagentCatalog.set(childId, {
+              taskId,
+              ...(description !== undefined ? { name: description } : {}),
+              parentId: parentOwnerId,
+              depth: path.length + 1,
+              status: 'running',
+            })
+            this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: childId, via: 'tool_call' }, path)
+          }
+          this.emitter.emit({
+            kind: 'task_started',
+            taskId,
+            taskType: classified.taskType,
+            ...(classified.nativeType !== undefined ? { nativeType: classified.nativeType } : {}),
+            ...(description !== undefined ? { description } : {}),
+            ...(toolUseId !== undefined ? { toolCallId: toolUseId } : {}),
+            ...(childId !== undefined ? { childSessionId: childId } : {}),
+            background: ev.background === true || ev.is_backgrounded === true,
+          }, path)
+        } else if (ev.subtype === 'task_progress' && typeof ev.task_id === 'string') {
+          const taskId = ev.task_id
+          if (this.excludedTaskIds.has(taskId)) break
+          const description = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          this.emitter.emit({
+            kind: 'task_updated',
+            taskId,
+            status: 'running',
+            ...(description !== undefined ? { description } : {}),
+          }, path)
+        } else if (ev.subtype === 'task_notification' && typeof ev.task_id === 'string') {
+          const taskId = ev.task_id
+          if (this.excludedTaskIds.delete(taskId)) break
+          this.tasks.delete(taskId)
+          const st = ev.status
+          const finalStatus = st === 'completed' ? 'completed' : st === 'stopped' ? 'stopped' : 'failed'
+          const childId = this.taskToChildId.get(taskId)
+          if (childId !== undefined) {
+            const rec = this.subagentCatalog.get(childId)
+            if (rec !== undefined) rec.status = finalStatus === 'completed' ? 'done' : finalStatus
+          }
+          this.emitter.emit({
+            kind: 'task_ended',
+            taskId,
+            status: finalStatus,
+            ...(typeof ev.summary === 'string' ? { summary: ev.summary } : {}),
+          }, path)
+        }
         break
       case 'stream_event':
       case 'assistant': {
@@ -301,7 +392,9 @@ class ClaudeSession implements AdapterSession {
           const callId = String(b.tool_use_id ?? '')
           this.tasks.delete(callId)
           const c = b.content
-          this.emitter.emit({ kind: 'tool_call_ended', callId, content: [{ type: 'text', text: typeof c === 'string' ? c : JSON.stringify(c ?? '') }], result: b.is_error === true ? 'failed' : 'ok' }, path)
+          const rawText = typeof c === 'string' ? c : JSON.stringify(c ?? '')
+          const bounded = boundText(rawText, DEFAULT_TOOL_OUTPUT_MAX_BYTES)
+          this.emitter.emit({ kind: 'tool_call_ended', callId, content: [{ type: 'text', text: bounded.text }], result: b.is_error === true ? 'failed' : 'ok' }, path)
         }
         break
       }
@@ -341,7 +434,8 @@ class ClaudeSession implements AdapterSession {
         this.running = false
         for (const r of this.idleWaiters.splice(0)) r()
         const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
-        this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: 'unknown', reason: String(ev.result ?? 'the agent failed') } : { kind: 'completed' } })
+        const errText = String(ev.result ?? 'the agent failed')
+        this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: classifyFailure(errText), reason: errText } : { kind: 'completed' } })
         this.scheduleIdle()
         this.content.reset()
         this.toolParents.clear()
@@ -371,9 +465,9 @@ class ClaudeSession implements AdapterSession {
     return Promise.resolve()
   }
 
-  steer(inputId: string, text: string): Promise<boolean> {
+  steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
     if (!this.running) return Promise.resolve(false)
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
     this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
     return Promise.resolve(true)
   }
@@ -405,13 +499,7 @@ class ClaudeSession implements AdapterSession {
     if (this.running) await this.waitIdle(15_000)
     const source = findClaudeTranscript(this.spec, sourceId)
     if (source === undefined) throw Object.assign(new Error('Claude has not persisted this session yet'), { code: 'E_FORK_UNSUPPORTED' })
-    const forkRef = randomUUID()
-    const target = join(dirname(source), `${forkRef}.jsonl`)
-    const oldField = `"sessionId":${JSON.stringify(sourceId)}`
-    const newField = `"sessionId":${JSON.stringify(forkRef)}`
-    const body = readFileSync(source, 'utf8')
-    if (!body.includes(oldField)) throw Object.assign(new Error('Claude transcript has no session id'), { code: 'E_FORK_UNSUPPORTED' })
-    writeFileSync(target, body.split(oldField).join(newField), { mode: 0o600 })
+    const forkRef = await cloneClaudeTranscriptAsync(source, sourceId)
     return { forkRef }
   }
 
@@ -432,17 +520,27 @@ class ClaudeSession implements AdapterSession {
     this.resolveIds(undefined)
     for (const fn of this.pending.values()) fn(false, false)
     this.pending.clear()
-    const c = this.child
     this.child = undefined
-    await terminateChild(c)
+    const sup = this.supervised
+    this.supervised = undefined
+    if (sup) await sup.stop().catch(() => undefined)
+    this.ownershipHandle?.remove()
+    this.ownershipHandle = undefined
   }
 }
 
-export interface ClaudeAdapterOptions { idleReclaimMs?: number }
+export interface ClaudeAdapterOptions {
+  idleReclaimMs?: number
+  /** Transport selection: `'auto'` uses `@anthropic-ai/claude-agent-sdk` for real CLIs and supervised stream-json for scripted test shims. */
+  transport?: 'auto' | 'sdk' | 'stream-json'
+  ownership?: ProviderOwnershipJournal
+  queryImpl?: typeof ClaudeSdkModule.query
+}
 
 export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
   const idleMs = options.idleReclaimMs ?? 600_000
-  const sessions = new Map<string, ClaudeSession>()
+  const useSdk = options.transport === 'sdk' || options.queryImpl !== undefined || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0))
+  const sessions = new Map<string, ClaudeSession | ClaudeSdkSession>()
   return {
     kind: 'claude',
     async detect(): Promise<DetectResult> {
@@ -452,22 +550,42 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
     },
     async listModels(): Promise<ModelInfo[]> {
+      for (const s of sessions.values()) {
+        if (s instanceof ClaudeSdkSession && s.state() !== 'closed') {
+          const live = await s.supportedModels()
+          if (live && live.length > 0) return live
+        }
+      }
       return (await claudeModels(spec)).models
     },
     async catalog(): Promise<CatalogInfo> {
+      for (const s of sessions.values()) {
+        if (s instanceof ClaudeSdkSession && s.state() !== 'closed') {
+          const live = await s.supportedModels()
+          if (live && live.length > 0) return { models: live, canSwitch: true, source: 'runtime' }
+        }
+      }
       const { models, live } = await claudeModels(spec)
       return { models, canSwitch: true, source: live ? 'runtime' : 'static' }
     },
     defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
-      // The CLI supports `--fork-session`; our adapter falls back to cloning the persisted JSONL transcript to a new
-      // engine id (verified against claude 2.1.330), so the sidebar's Fork action is genuinely available.
-      return { fork: 'native', ask: [], forkProbe: 'verified', steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true }
+      return {
+        fork: 'native', ask: [], forkProbe: 'verified', steer: true,
+        queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
+        transport: useSdk ? 'sdk' : 'cli',
+        compact: true, contextUsage: true, mcpServers: true, subagents: true,
+        terminalHandoff: true, approvalEnforcement: true,
+      }
     },
-    /**
-     * Engine-model title fallback: one non-interactive `--print` call on the user's own launcher. UNVERIFIED against a real
-     * `claude` binary in this repo (no binary available); failures simply leave the session untitled.
-     */
+    async configure(opts: { sessionId: string; model?: string | null; effort?: string | null }): Promise<unknown> {
+      const s = sessions.get(opts.sessionId)
+      if (s instanceof ClaudeSdkSession && s.state() !== 'closed') {
+        if (opts.model !== undefined) await s.setModel(opts.model)
+        return { hotSwitched: true }
+      }
+      return { hotSwitched: false }
+    },
     suggestTitle(snapshot: string): Promise<string | undefined> {
       return new Promise((resolve) => {
         const bin = findExecutable(spec.command)
@@ -487,7 +605,14 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
     async open(opts: OpenOptions): Promise<AdapterSession> {
       let s = sessions.get(opts.sessionId)
       if (s === undefined || s.state() === 'closed') {
-        s = new ClaudeSession(opts.sessionId, spec, idleMs)
+        s = useSdk
+          ? new ClaudeSdkSession(opts.sessionId, {
+              spec,
+              idleReclaimMs: idleMs,
+              ...(options.ownership ? { ownership: options.ownership } : {}),
+              ...(options.queryImpl ? { queryImpl: options.queryImpl } : {}),
+            })
+          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership)
         sessions.set(opts.sessionId, s)
         await s.start(opts)
       }

@@ -28,6 +28,7 @@ import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAt
 import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
+import { OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
 import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
@@ -901,7 +902,12 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const liveOn = useLiveMode()
   const ls = useLiveSession(liveOn ? sid : undefined)
   const events = liveOn ? ls.events : runs.data.events[sid]
-  const tr = useMemo(() => foldEvents([...chatToEvents(base), ...(events ?? [])]), [base, events])
+  // Live sessions consume the incrementally folded, reference-stable `Transcript` straight from `sessionStore`
+  // (0ms switch, zero O(N) full re-fold per 33ms streaming delta).
+  const tr = useMemo(
+    () => (liveOn && base.length === 0 && ls.transcript ? ls.transcript : foldEvents([...chatToEvents(base), ...(events ?? [])])),
+    [liveOn, base, ls.transcript, events],
+  )
   /** Highest turn number seen (turns is a sparse Record keyed by turn number, not an array). */
   const lastTurnNumber = useMemo(() => Math.max(0, ...Object.keys(tr.turns).map((k) => Number(k))), [tr.turns])
   // Right-hand inspector (contract §2): subagent catalog + files the agent opened. Enabled in demo mode too — the
@@ -946,10 +952,24 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       }
     : undefined
   const extBusy = !running && liveState === 'running' && !isBot(agent)
-  const queue = liveOn ? [] : runs.data.queue[sid] ?? []   // live: the hub owns the queue (ls.queue / session.queued)
+  const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
+  const supportsLiveSteer = bareAgentId === 'claude' || bareAgentId === 'codex' || bareAgentId === 'dsh'
+  const queue = liveOn
+    ? (ls.queue?.items ?? []).map((item) => ({
+        id: item.inputId,
+        text: item.preview?.trim() || '…',
+        at: item.enqueuedAt ?? Date.now(),
+      }))
+    : runs.data.queue[sid] ?? []
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
-  const runtimeInfo = [...tr.nodes].reverse().find(n=>n.k==='info'&&n.model)
+  const runtimeInfo = useMemo(() => {
+    for (let i = tr.nodes.length - 1; i >= 0; i--) {
+      const n = tr.nodes[i]!
+      if (n.k === 'info' && n.model) return n
+    }
+    return undefined
+  }, [tr.nodes])
   const actualModel = runtimeInfo?.k==='info'&&runtimeInfo.model ? runtimeInfo.model : agent.model
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
   const todos = tl.todosOf(sid)
@@ -957,8 +977,11 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
   const isBotAgent = isBot(agent)
   const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
-  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
-  const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
+  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
+  const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
+  const usage = hasRealUsage
+    ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
+    : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
   const catalog = useAgentCatalog(liveOn && agent.deviceId ? agent.id : undefined, agent.deviceId)
   const liveModelValue = ls.meta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
@@ -1061,7 +1084,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
-      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes}
+      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && (!liveOn || supportsLiveSteer)} disabled={!online} notes={notes}
       onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact' && !liveOn) runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
       allowNew={!isBotAgent}
       permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
@@ -1085,26 +1108,50 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         onOpenFile={inspector.openFile}
+        onOpenSubagent={inspector.openSubagent}
+        onOpenDiff={inspector.openDiff}
+        onOpenTerminal={inspector.openTerminal}
+        onOpenUrl={inspector.openUrl}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? () => void ls.loadOlder() : undefined}
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
       {pending.length > 0 ? (
         <>
-          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
-            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+          <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
+            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
+            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
+            onSteer={(id) => {
+              if (liveOn) {
+                const item = queue.find((x) => x.id === id)
+                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
+            }} />
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
-          {folded ? composer : null}
+          {folded ? (
+            <div className="chat-bottom-dock">
+              <OrcaDockedTaskList nodes={viewNodes} running={running} />
+              {composer}
+            </div>
+          ) : null}
         </>
       ) : roReason && !running ? (
         <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (
-        <>
-          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
-            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+        <div className="chat-bottom-dock">
+          <OrcaDockedTaskList nodes={viewNodes} running={running} />
+          <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
+            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
+            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
+            onSteer={(id) => {
+              if (liveOn) {
+                const item = queue.find((x) => x.id === id)
+                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
+            }} />
           {composer}
-        </>
+        </div>
       )}
       <Overlay open={renameOpen} onClose={() => setRenameOpen(false)} title={t('chat.rename.title')}>
         <form className="stack gap-4" onSubmit={(e) => { e.preventDefault(); const v = renameText.trim(); if (!v) return; onRename(v); setRenameOpen(false) }}>
@@ -1118,7 +1165,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       </Overlay>
     </section>
     {inspector.visible && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} engineRef={session.agentId.split(':').pop() === 'dsh' ? session.engineRef : undefined} deviceId={agent.deviceId ?? undefined} cwd={session.cwd} events={events ?? []} go={go} />}
+    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} sessionEngineRef={ls.meta?.engineRef ?? session.engineRef} agentId={session.agentId} deviceId={agent.deviceId ?? undefined} cwd={ls.meta?.cwd ?? session.cwd} events={events ?? []} go={go} />}
     </>
   )
 }

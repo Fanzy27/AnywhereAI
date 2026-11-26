@@ -44,12 +44,7 @@ interface TerminalBridge {
   onExit(cb: (event: { id: string; exitCode: number; signal?: number }) => void): () => void
 }
 interface DeviceBridge { status(): Promise<{ ok: true; value: { deviceId?: string; state?: string } } | { ok: false; error: { code: string } }> }
-interface DshSidebarBridge {
-  open(input: { engineRef: string; bounds?: { x: number; y: number; width: number; height: number } }): Promise<{ engineRef: string; sessionId: string }>
-  layout(input: { visible: boolean; bounds?: { x: number; y: number; width: number; height: number } }): Promise<boolean>
-  close(): Promise<boolean>
-}
-declare global { interface Window { aaNative?: ElectronBridge; aaTerminal?: TerminalBridge; aaDevice?: DeviceBridge; aaDshSidebar?: DshSidebarBridge; Capacitor?: CapacitorGlobal } }
+declare global { interface Window { aaNative?: ElectronBridge; aaTerminal?: TerminalBridge; aaDevice?: DeviceBridge; Capacitor?: CapacitorGlobal } }
 
 export const kind = (): Kind => (window.aaNative ? 'electron' : window.Capacitor?.isNativePlatform?.() ? 'capacitor' : 'web')
 export const isNativeApp = () => kind() !== 'web'

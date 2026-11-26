@@ -632,10 +632,9 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     keepalive.unref()
     detach = hub.fanout.attachAll((sessionId, msg) => {
       if (closed) return
-      if (msg.type === 'reset') return
-      void sessionId
+      const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
       try {
-        raw.write(frameOf(msg))
+        raw.write(frameOf(wire))
         if (raw.writableLength > maxBacklog) cleanup('slow_consumer')
       } catch { cleanup('gone') }
     })
@@ -652,7 +651,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
   await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) })
 
-  await registerSourceRoutes(app, hub)
+  await registerSourceRoutes(app, hub, hub.sources)
   const taskStore = tasks ?? chief?.tasks
   // User decision on a Super-Agent acceptance card (inbox card created by the Chief's review_request tool).
   app.post('/api/v1/tasks/:id/review', async (req) => {

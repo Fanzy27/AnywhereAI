@@ -28,6 +28,8 @@ import { tildify, real, within } from './locations/paths.ts'
 import type { ResolvedLocations } from './locations/resolve.ts'
 import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { TerminalRegistry } from './terminal.ts'
+import { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
+import { LocalSourceManager } from './sources/manager.ts'
 
 export interface DiscoveryRoots { claude?: string; codex?: string }
 
@@ -121,6 +123,8 @@ export class DeviceNode {
   readonly bootId: string = randomUUID()
   private readonly tools: Map<string, DeviceTool>
   readonly terminals: TerminalRegistry
+  readonly ownership: ProviderOwnershipJournal
+  readonly localSources: LocalSourceManager
   private readonly sessionsFile: string
   private readonly workspaceFile: string
   private workspace: z.infer<typeof WorkspaceState>
@@ -134,6 +138,7 @@ export class DeviceNode {
   constructor(o: DeviceNodeOptions) {
     this.o = o
     this.terminals = new TerminalRegistry({ homeDir: o.homeDir })
+    this.ownership = new ProviderOwnershipJournal(o.stateDir, this.bootId)
     this.sessionsFile = join(o.stateDir, 'sessions.json')
     this.workspaceFile = join(o.stateDir, 'workspaces.json')
     const workspaces = WorkspaceState.safeParse(readJsonFile(this.workspaceFile))
@@ -153,6 +158,11 @@ export class DeviceNode {
       // A node's own revision restarts at 1 per process; adopt the hub's watermark so a later hello update (a new Bot,
       // a capability change) is not silently dropped as stale by the hub's monotonic `node_rev` gate.
       onHello: (res) => { if (typeof res.nodeRevision === 'number' && res.nodeRevision >= this.revision) this.revision = res.nodeRevision + 1 },
+    })
+    this.localSources = new LocalSourceManager({
+      push: (params) => this.link.request('core.source.push', params),
+      isOnline: () => this.link.state() === 'online',
+      log: o.log,
     })
     this.registerHandlers()
     this.restoreSessions()
@@ -386,6 +396,10 @@ export class DeviceNode {
 
   // ── lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
   async start(): Promise<void> {
+    // Reap any orphaned provider process groups left behind by a previous crashed boot (Orca ownership journal).
+    await this.ownership.recoverOrphans().then(({ swept }) => {
+      if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
+    }).catch(() => undefined)
     await this.refreshAgents()
     for (const r of this.recs.values()) if (r.agent.eagerResume) await this.ensureOpen(r)
     this.link.start()
@@ -397,6 +411,7 @@ export class DeviceNode {
 
   async stop(): Promise<void> {
     clearInterval(this.scanTimer); clearTimeout(this.leaseTimer)
+    this.localSources.stop()
     await this.terminals.closeAll()
     await this.link.stop()
     for (const r of this.recs.values()) { r.off?.(); await r.session?.close().catch(() => undefined) }
@@ -982,6 +997,9 @@ export class DeviceNode {
       if (t === undefined) throw new ProtocolError('E_TOOL_NOT_DECLARED' as never, 'tool is not declared by this device', { tool: p.tool } as never)
       return { result: (await t.run(p.args)) ?? null }
     }) as never)
+    L.handle('node.source.probe', (async (p: ParamsOf<'node.source.probe'>) => this.localSources.probe(p)) as never)
+    L.handle('node.source.sync', (async (p: ParamsOf<'node.source.sync'>) => this.localSources.sync(p)) as never)
+    L.handle('node.source.watch', (async (p: ParamsOf<'node.source.watch'>) => ({ watching: this.localSources.setWatches(p.sources) })) as never)
   }
 
   // ── transcript / digest / ask (read-only paths: they never touch a session's queue, lease, adapter session or event stream) ──

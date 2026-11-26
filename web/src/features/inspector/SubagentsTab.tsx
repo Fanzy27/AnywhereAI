@@ -1,19 +1,22 @@
 /**
- * Subagents tab (contract §2): runtime list with event-derived read-only fallback, status dots, mode badges, depth
- * indent; click a row to read that lane's transcript and (only when the runtime says `continuable`) continue it.
+ * Orca Subagents panel for the Right Sidebar.
  *
- * Interaction/layout adapted from deepseek-harness (MIT) ui-subagent SubagentCatalog/SubagentReadOnlyComposer; see
- * NOTICE. The data contract and visual language are this platform's own (quiet rows, no cards).
+ * Adapted from Orca (MIT, Lovecast Inc.):
+ * - Roster view: right-sidebar/ai-vault/session-list/AiVaultSessionSubagents (SubagentSessionLine cards,
+ *   AgentStateDot, outlined role/mode pill, message count, depth nesting)
+ * - Detail view: native-chat/subagents/NativeChatSubagentSheetHeader + NativeChatSubagentViewBar
+ *   (back button, interactive subagent switcher dropdown with depth indent + live status dot, compact Orca transcript,
+ *   and sleek continuable composer or read-only explanation)
  */
-import { useMemo, useState } from 'react'
-import { ChevronLeft, RefreshCw, Send } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Lock, RefreshCw, Send } from 'lucide-react'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { cx, IconButton, Skeleton } from '../../ui'
+import { cx, Skeleton } from '../../ui'
 import { errText } from '../live/errors'
 import { Transcript } from '../chat/Transcript'
 import { entryStatus, laneTranscript, shortId, type SubagentEntry } from './model'
@@ -21,14 +24,31 @@ import type { InspectorStore } from './useInspector'
 
 const noop = () => {}
 
-/** Status dot: running pulses, inactive is grey, failed is red. Always paired with an accessible label. */
+/** Orca AgentStateDot: running pulses emerald, inactive is muted slate, failed is rose. */
 export function StatusDot({ status, label }: { status: 'running' | 'inactive' | 'failed'; label: string }) {
-  return <span className={cx('cx-sub-dot', `is-${status}`)} role="img" aria-label={label} title={label} />
+  return <span className={cx('cx-sub-dot orca-agent-dot', `is-${status}`)} role="img" aria-label={label} title={label} />
 }
 
 function ModeBadge({ mode }: { mode: SubagentEntry['mode'] }) {
   const t = useT()
-  return <span className={cx('cx-sub-mode', `is-${mode}`)}>{t(`insp.sub.mode.${mode}`)}</span>
+  return <span className={cx('cx-sub-mode orca-sub-badge', `is-${mode}`)}>{t(`insp.sub.mode.${mode}`)}</span>
+}
+
+function laneSummary(events: AgentEvent[], agentId: string): { msgCount: number; preview: string } {
+  let msgCount = 0
+  let preview = ''
+  for (const ev of events) {
+    const path = ev.agentPath
+    if (!path?.length || (path[path.length - 1] !== agentId && path[0] !== agentId)) continue
+    if (ev.t === 'user' || ev.t === 'tool.start' || ev.t === 'text.end') msgCount++
+    if (ev.t === 'text.delta' && ev.text) {
+      preview = (preview + ev.text).slice(-140)
+    } else if ((ev.t === 'user' || ev.t === 'message') && ev.text.trim() && !preview) {
+      preview = ev.text.slice(0, 140)
+    }
+  }
+  const clean = preview.replace(/\s+/g, ' ').trim()
+  return { msgCount, preview: clean.length > 88 ? `${clean.slice(0, 88)}…` : clean }
 }
 
 export function SubagentsTab({ store, sessionId, events, go }: {
@@ -42,38 +62,108 @@ export function SubagentsTab({ store, sessionId, events, go }: {
   if (selected) {
     return <SubagentDetail entry={selected} store={store} sessionId={sessionId} events={events} go={go} />
   }
+
+  const runningCount = store.subagents.filter((entry) => entryStatus(entry) === 'running').length
+
   return (
-    <div className="cx-sub-list">
-      <div className="cx-inspector-listhead">
-        <span className="cx-inspector-note grow">{t('insp.sub.hint')}</span>
-        <IconButton icon={RefreshCw} size={14} label={t('insp.sub.refresh')} onClick={() => { void store.refresh() }} />
+    <div className="orca-sub-panel" data-testid="inspector-subagents">
+      {/* Orca 32px Panel Toolbar */}
+      <div className="orca-pane-toolbar">
+        <span className="orca-pane-title">
+          <Bot size={13} strokeWidth={1.8} aria-hidden />
+          <span>{t('insp.tab.subagents')}</span>
+          {store.subagents.length > 0 && <span className="orca-pane-count">{store.subagents.length}</span>}
+          {runningCount > 0 && (
+            <span className="orca-sub-live-pill">
+              <span className="orca-agent-dot is-running" aria-hidden />
+              <span>{runningCount}</span>
+            </span>
+          )}
+        </span>
+        <div className="orca-pane-actions">
+          <button
+            type="button"
+            className="orca-icon-btn"
+            title={t('insp.sub.refresh')}
+            aria-label={t('insp.sub.refresh')}
+            onClick={() => { void store.refresh() }}
+          >
+            <RefreshCw size={13} className={cx(store.loading && 'cx-spin')} aria-hidden />
+          </button>
+        </div>
       </div>
-      {store.subagents.length === 0 ? (
-        store.loading ? <div className="cx-sub-skeletons"><Skeleton w="80%" h={28} /><Skeleton w="66%" h={28} /></div>
-          : <div className="cx-inspector-empty">{t('insp.sub.empty')}</div>
-      ) : (
-        <ul className="cx-sub-rows" role="list">
-          {store.subagents.map((entry) => {
-            const status = entryStatus(entry)
-            const name = entry.name || entry.label || t('insp.sub.nameFallback', { id: shortId(entry.id) })
-            const depth = Math.max(1, entry.depth ?? 1)
-            return (
-              <li key={entry.id}>
-                <button type="button" className="cx-sub-row" aria-label={t('insp.sub.openAria', { name })} title={entry.id}
-                  style={{ paddingLeft: 10 + (depth - 1) * 14 }} onClick={() => store.selectSubagent(entry.id)}>
-                  <StatusDot status={status} label={t(`insp.sub.status.${status}`)} />
-                  <span className="cx-sub-name">{name}</span>
-                  <ModeBadge mode={entry.mode} />
-                </button>
-              </li>
-            )
-          })}
-        </ul>
-      )}
-      {store.loading && store.subagents.length > 0 && <div className="cx-inspector-note">{t('insp.loading')}</div>}
-      {store.supported === false && <div className="cx-inspector-note">{t('insp.sub.unsupported')}</div>}
-      {store.supported === null && store.error !== null && <div className="cx-inspector-note is-error">{errText(t, store.error)}</div>}
-      {store.supported === false && store.subagents.length > 0 && <div className="cx-inspector-note">{t('insp.sub.fallback')}</div>}
+
+      {/* Subagent Roster (Orca AiVaultSessionSubagents card rows) */}
+      <div className="orca-sub-scroll">
+        {store.subagents.length === 0 ? (
+          store.loading ? (
+            <div className="orca-sub-skeletons">
+              <Skeleton w="100%" h={48} />
+              <Skeleton w="100%" h={48} />
+            </div>
+          ) : (
+            <div className="orca-pane-empty">
+              <Bot size={20} strokeWidth={1.5} aria-hidden />
+              <p>{t('insp.sub.empty')}</p>
+            </div>
+          )
+        ) : (
+          <ul className="cx-sub-rows orca-sub-cards" role="list">
+            {store.subagents.map((entry) => {
+              const status = entryStatus(entry)
+              const name = entry.name || entry.label || t('insp.sub.nameFallback', { id: shortId(entry.id) })
+              const depth = Math.max(1, entry.depth ?? 1)
+              const summary = laneSummary(events, entry.id)
+              return (
+                <li key={entry.id} className={cx('orca-sub-card-item', depth > 1 && 'is-nested')}>
+                  <button
+                    type="button"
+                    className="cx-sub-row orca-sub-card"
+                    aria-label={t('insp.sub.openAria', { name })}
+                    title={entry.id}
+                    style={{ paddingLeft: 10 + (depth - 1) * 14 }}
+                    onClick={() => store.selectSubagent(entry.id)}
+                  >
+                    <div className="orca-sub-card-top">
+                      <StatusDot status={status} label={t(`insp.sub.status.${status}`)} />
+                      <span className="cx-sub-name orca-sub-card-title">{name}</span>
+                      <ChevronRight size={13} className="orca-sub-card-chev" aria-hidden />
+                    </div>
+                    <div className="orca-sub-card-meta">
+                      <ModeBadge mode={entry.mode} />
+                      <span className="orca-sub-card-stat">
+                        {t(`insp.sub.status.${status}`)}
+                      </span>
+                      {summary.msgCount > 0 && (
+                        <span className="orca-sub-card-stat">
+                          {t('wb.sub.msgs', { n: summary.msgCount })}
+                        </span>
+                      )}
+                    </div>
+                    {summary.preview && (
+                      <p className="orca-sub-card-preview">{summary.preview}</p>
+                    )}
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+
+        {(store.supported === false || (store.supported === null && store.error !== null)) && (
+          <div className="orca-sub-footnotes">
+            {store.supported === false && (
+              <p className="orca-sub-note">{t('insp.sub.unsupported')}</p>
+            )}
+            {store.supported === false && store.subagents.length > 0 && (
+              <p className="orca-sub-note">{t('insp.sub.fallback')}</p>
+            )}
+            {store.supported === null && store.error !== null && (
+              <p className="orca-sub-note is-error">{errText(t, store.error)}</p>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -90,22 +180,132 @@ function SubagentDetail({ entry, store, sessionId, events, go }: {
   const transcript = useMemo(() => laneTranscript(events, entry.id), [events, entry.id])
   const name = entry.name || entry.label || t('insp.sub.nameFallback', { id: shortId(entry.id) })
   const canContinue = store.supported === true && entry.mode === 'continuable'
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const switcherRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!switcherOpen) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (!switcherRef.current?.contains(e.target as Node)) setSwitcherOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [switcherOpen])
+
+  const parentEntry = entry.parentId ? store.subagents.find((s) => s.id === entry.parentId) : undefined
+  const parentName = parentEntry ? (parentEntry.name || parentEntry.label || shortId(parentEntry.id)) : null
+
   return (
-    <div className="cx-sub-detail">
-      <header className="cx-sub-detail-head">
-        <IconButton icon={ChevronLeft} size={16} label={t('insp.sub.back')} onClick={() => store.selectSubagent(null)} />
-        <span className="cx-sub-detail-name" title={entry.id}>{name}</span>
+    <div className="cx-sub-detail orca-sub-detail">
+      {/* Orca NativeChatSubagentSheetHeader + Switcher */}
+      <header className="cx-sub-detail-head orca-sub-sheet-head">
+        <button
+          type="button"
+          className="orca-icon-btn orca-sub-back-btn"
+          aria-label={t('insp.sub.back')}
+          title={t('insp.sub.back')}
+          onClick={() => store.selectSubagent(null)}
+        >
+          <ChevronLeft size={15} aria-hidden />
+        </button>
+
+        <div className="orca-sub-switcher" ref={switcherRef}>
+          <button
+            type="button"
+            className="orca-sub-switcher-trigger"
+            aria-haspopup="menu"
+            aria-expanded={switcherOpen}
+            title={entry.id}
+            onClick={() => setSwitcherOpen((v) => !v)}
+          >
+            <StatusDot status={status} label={t(`insp.sub.status.${status}`)} />
+            <span className="cx-sub-detail-name orca-sub-switcher-name">{name}</span>
+            {store.subagents.length > 1 && <ChevronDown size={13} className="orca-sub-switcher-chev" aria-hidden />}
+          </button>
+
+          {switcherOpen && store.subagents.length > 1 && (
+            <div className="orca-sub-switcher-menu" role="menu" aria-label={t('wb.sub.switch')}>
+              <button
+                type="button"
+                role="menuitem"
+                className="orca-sub-switcher-item is-root"
+                onClick={() => { setSwitcherOpen(false); store.selectSubagent(null) }}
+              >
+                <ChevronLeft size={12} aria-hidden />
+                <span>{t('wb.sub.allSubagents')}</span>
+              </button>
+              <div className="orca-sub-switcher-sep" role="separator" />
+              {store.subagents.map((item) => {
+                const itemStatus = entryStatus(item)
+                const itemName = item.name || item.label || t('insp.sub.nameFallback', { id: shortId(item.id) })
+                const depth = Math.max(1, item.depth ?? 1)
+                const isCurrent = item.id === entry.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isCurrent}
+                    className={cx('orca-sub-switcher-item', isCurrent && 'is-current')}
+                    style={{ paddingLeft: `${10 + (depth - 1) * 14}px` }}
+                    onClick={() => { setSwitcherOpen(false); store.selectSubagent(item.id) }}
+                  >
+                    <StatusDot status={itemStatus} label={t(`insp.sub.status.${itemStatus}`)} />
+                    <span className="orca-sub-switcher-item-name">{itemName}</span>
+                    {isCurrent && <Check size={12} className="orca-sub-switcher-check" aria-hidden />}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
         <ModeBadge mode={entry.mode} />
-        <StatusDot status={status} label={t(`insp.sub.status.${status}`)} />
       </header>
-      <div className="cx-sub-transcript">
-        <Transcript nodes={transcript.nodes} turns={transcript.turns} running={status === 'running'} chiefSession={false}
-          canResult={false} onResult={noop} go={go} onOpenFile={store.openFile}
-          empty={<div className="cx-inspector-empty">{t('insp.sub.detail.empty')}</div>} loading={null} />
+
+      {parentEntry && parentName && (
+        <div className="orca-sub-crumb">
+          <button type="button" className="orca-sub-crumb-btn" onClick={() => store.selectSubagent(parentEntry.id)}>
+            <ChevronLeft size={11} aria-hidden />
+            <span>{parentName}</span>
+          </button>
+          <span aria-hidden className="orca-sub-crumb-sep">/</span>
+          <span className="orca-sub-crumb-cur">{name}</span>
+        </div>
+      )}
+
+      <div className="cx-sub-transcript orca-sub-transcript">
+        <Transcript
+          nodes={transcript.nodes}
+          turns={transcript.turns}
+          running={status === 'running'}
+          chiefSession={false}
+          canResult={false}
+          onResult={noop}
+          go={go}
+          onOpenFile={store.openFile}
+          onOpenSubagent={store.openSubagent}
+          onOpenDiff={store.openDiff}
+          onOpenTerminal={store.openTerminal}
+          onOpenUrl={store.openUrl}
+          empty={<div className="orca-pane-empty">{t('insp.sub.detail.empty')}</div>}
+          loading={null}
+        />
       </div>
-      {canContinue
-        ? <SubagentComposer entry={entry} sessionId={sessionId} store={store} />
-        : <div className="cx-inspector-readonly" role="status">
+
+      {canContinue ? (
+        <SubagentComposer entry={entry} sessionId={sessionId} store={store} />
+      ) : (
+        <div className="cx-inspector-readonly orca-sub-readonly" role="status">
+          <Lock size={12} aria-hidden />
+          <span>
             {store.supported === false
               ? t('insp.sub.unsupported')
               : entry.mode === 'one-shot'
@@ -113,7 +313,9 @@ function SubagentDetail({ entry, store, sessionId, events, go }: {
                 : entry.mode === 'external'
                   ? t('insp.sub.readonly.external')
                   : t('insp.sub.readonly.unknown')}
-          </div>}
+          </span>
+        </div>
+      )}
     </div>
   )
 }
@@ -148,22 +350,34 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
       .finally(() => setSending(false))
   }
   return (
-    <div className="cx-sub-composer">
+    <div className="cx-sub-composer orca-sub-composer">
       {error !== null && <div className="cx-sub-composer-error" role="alert">{error}</div>}
-      <textarea className="cx-sub-input" rows={2} value={text} aria-label={t('insp.sub.composer.label')}
-        placeholder={t('insp.sub.composer.ph')} disabled={sending}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
-        }} />
-      <div className="cx-sub-composer-row">
-        <span className="cx-inspector-note grow">{t('insp.sub.composer.hint')}</span>
-        <button type="button" className="cx-sub-send" disabled={sending || !text.trim()} onClick={send}>
-          {sending ? <RefreshCw size={13} className="cx-spin" aria-hidden /> : <Send size={13} aria-hidden />}
-          {sending ? t('insp.sub.sending') : t('insp.sub.send')}
-        </button>
+      <div className="orca-sub-composer-box">
+        <textarea
+          className="cx-sub-input orca-sub-input"
+          rows={2}
+          value={text}
+          aria-label={t('insp.sub.composer.label')}
+          placeholder={t('insp.sub.composer.ph')}
+          disabled={sending}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+          }}
+        />
+        <div className="orca-sub-composer-bar">
+          <span className="orca-sub-composer-hint">{t('insp.sub.composer.hint')}</span>
+          <button
+            type="button"
+            className="cx-sub-send orca-sub-send"
+            disabled={sending || !text.trim()}
+            onClick={send}
+          >
+            {sending ? <RefreshCw size={12} className="cx-spin" aria-hidden /> : <Send size={12} aria-hidden />}
+            <span>{sending ? t('insp.sub.sending') : t('insp.sub.send')}</span>
+          </button>
+        </div>
       </div>
     </div>
   )
 }
-

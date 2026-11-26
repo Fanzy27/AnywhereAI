@@ -18,8 +18,9 @@ export interface LaunchOptions {
   sessionId?: string                       // resume / attach target
   approval?: TodoApproval
   budget?: { minutes?: number; tokensK?: number }
+  prompt?: string                          // custom first message (overrides generated template when non-empty)
   startedBy?: 'you' | 'chief'              // who pressed start (Chief proposals use 'chief')
-  onLeaseTaken?: 'fail' | 'readonly'       // default 'fail' → E_WRITE_LEASE_TAKEN
+  onLeaseTaken?: 'fail' | 'readonly'
   sendContext?: boolean                    // attach only: post the todo context as a message (default true)
 }
 
@@ -53,9 +54,9 @@ export interface LaunchPreview {
   cwd: string
   cwdSuggestions: string[]
   writes: boolean
-  lease?: Session                          // session that holds the write lease on (device, cwd)
+  lease?: Session                          // optional legacy field; write launches do not check or block on other writers
   approval: TodoApproval
-  budget: { minutes: number; tokensK: number }
+  budget?: { minutes: number; tokensK: number }
   willQueue: boolean                       // device offline → session starts `queued`
   blocker?: 'E_ALREADY_LAUNCHED' | 'E_WRITE_LEASE_TAKEN' | 'E_NO_AGENT' | 'E_AGENT_UNAVAILABLE'
 }
@@ -113,24 +114,26 @@ export function resolveLaunchPreview(ctx: PreviewCtx, todo: TodoItem, o: Partial
   const cwdSuggestions = Array.from(new Set([saved.cwd, modeSession?.cwd, ...bound.map((s) => s.cwd), ...liveSessions.map((s) => s.cwd)].filter((c): c is string => !!c)))
   const cwd = agent?.kind === 'cli' ? (o.cwd ?? modeSession?.cwd ?? saved.cwd ?? cwdSuggestions[0] ?? '') : ''
   const wantsWrite = o.writes ?? saved.writes ?? (agent ? agent.docScope.write !== '—' : false)
-  const lease = agent?.deviceId && cwd ? leaseHolder(ctx, agent.deviceId, cwd, mode === 'resume' ? modeSession?.id : undefined) : undefined
-  const writes = !!wantsWrite && !(lease && (o.onLeaseTaken === 'readonly'))
+  const writes = !!wantsWrite
   const attachable = liveSessions.filter((s) => !ctx.todos.some((x) => x.id !== todo.id && TODO_ACTIVE.includes(todoStateOf(x)) && x.activeSessionId === s.id))
   let blocker: LaunchPreview['blocker']
   if (!agent) blocker = 'E_NO_AGENT'
   else if (agent.state === 'offline' && !agent.deviceId) blocker = 'E_AGENT_UNAVAILABLE'
   else if (activeSession && mode !== 'attach') blocker = 'E_ALREADY_LAUNCHED'
-  else if (wantsWrite && lease && o.onLeaseTaken !== 'readonly') blocker = 'E_WRITE_LEASE_TAKEN'
+  const explicitBudget = o.budget ?? saved.budget
+  const budget = explicitBudget && explicitBudget.minutes !== undefined && explicitBudget.tokensK !== undefined
+    ? { minutes: explicitBudget.minutes, tokensK: explicitBudget.tokensK }
+    : undefined
   return {
-    candidates, agent, device, online, mode, boundSession, activeSession, attachable, cwd, cwdSuggestions, writes, lease,
+    candidates, agent, device, online, mode, boundSession, activeSession, attachable, cwd, cwdSuggestions, writes,
     approval: o.approval ?? saved.approval ?? (agent?.kind === 'cli' ? 'ask' : 'edits'),
-    budget: { minutes: o.budget?.minutes ?? saved.budget?.minutes ?? 30, tokensK: o.budget?.tokensK ?? saved.budget?.tokensK ?? 200 },
+    budget,
     willQueue: !!agent && !online && !!agent.deviceId,
     blocker,
   }
 }
 
-/** Todo → first prompt (docs/todo-sessions.md §5). Every section is skipped when empty. */
+/** Todo → first prompt (docs/todo-sessions.md §5). Every section is skipped when empty; budget is omitted unless explicitly provided. */
 export function buildFirstPrompt(todo: TodoItem, t: T, opts: { cwd?: string; writes?: boolean; budget?: { minutes: number; tokensK: number }; mode?: TodoLaunchMode } = {}): string {
   const out: string[] = [t('todoLaunch.prompt.todo', { text: todo.text })]
   if (todo.project) out.push(t('todoLaunch.prompt.project', { project: todo.project }))
@@ -141,7 +144,8 @@ export function buildFirstPrompt(todo: TodoItem, t: T, opts: { cwd?: string; wri
   if (todo.links?.length) out.push(t('todoLaunch.prompt.links') + '\n' + todo.links.map((a) => `- ${a}`).join('\n'))
   const rules = [opts.cwd ? t('todoLaunch.prompt.cwd', { cwd: opts.cwd }) : '', opts.writes === false ? t('todoLaunch.prompt.readonly') : '', opts.budget ? t('todoLaunch.prompt.budget', { minutes: opts.budget.minutes, tokens: opts.budget.tokensK }) : '', t('todoLaunch.prompt.report')].filter(Boolean)
   out.push(t('todoLaunch.prompt.rules') + '\n' + rules.map((r) => `- ${r}`).join('\n'))
-  return out.join('\n\n')
+  const body = out.join('\n\n')
+  return opts.mode === 'resume' ? t('todoLaunch.prompt.reopen', { text: todo.text }) + '\n\n' + body : body
 }
 
 export const todoSessionTitle = (todo: Pick<TodoItem, 'text'>) => '☑ ' + (todo.text.length > 36 ? todo.text.slice(0, 35) + '…' : todo.text)

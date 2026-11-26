@@ -7,17 +7,19 @@ import { setupDocuments, initializeSetupDocs } from './setupDocs'
 import type { Lang } from '../data/types'
 
 export interface ScanAgent { id: string; name: string; installed: boolean; path?: string; version?: string; error?: string; selected?: boolean; configured?: boolean; readiness?: 'ready' | 'needs_login' | 'unavailable' }
-export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key: string; model: string }
+export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[] }
+export interface GatewayModelEntry { id: string; name?: string }
 export interface SetupStatus { mode?: 'local' | 'remote'; hub?: HubConfig; deviceId?: string; /** Public hub URL (remote mode target); absent in browser/local mode. */
-  serverUrl?: string; agents?: ScanAgent[]; model?: { protocol: string; url: string; model: string; configured: boolean } }
+  serverUrl?: string; agents?: ScanAgent[]; sshKeys?: string[]; model?: { protocol: string; url: string; model: string; models?: string[]; configured: boolean } }
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: { message: string; code?: string } }
 export interface SetupBridge {
   status(): Promise<SetupResult<SetupStatus>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
-  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number }>>
-  openAssistant(): Promise<SetupResult<{ hub: HubConfig; sessionId: string }>>
+  configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[] }>>
+  listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
+  openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
   enableAgents(input: { ids: string[] }): Promise<SetupResult<unknown>>
   /** 取消接入本机 CLI Agent（Claude / Codex）：设备重启并刷新声明后，平台侧不再出现。 */
   disconnectAgent(input: { id: string }): Promise<SetupResult<unknown>>

@@ -18,7 +18,7 @@ const methods = JSON.parse(read('methods.json')) as { clientRequests: string[]; 
 const recorded = JSON.parse(read('recorded.json')) as Record<string, any>
 const dir = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-cxr-')))
 const waitFor = async (pred: () => boolean, ms = 4000) => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 15)) } }
-const src = readFileSync(fileURLToPath(new URL('../src/adapters/codex.ts', import.meta.url)), 'utf8')
+const src = readFileSync(fileURLToPath(new URL('../src/adapters/codex.ts', import.meta.url)), 'utf8') + '\n' + readFileSync(fileURLToPath(new URL('../src/adapters/codex-pool.ts', import.meta.url)), 'utf8')
 
 test('real schema: every client method and server request the adapter uses exists in the real protocol', () => {
   const used = new Set([...src.matchAll(/request\('([A-Za-z/]+)'/g)].map((m) => m[1]!))

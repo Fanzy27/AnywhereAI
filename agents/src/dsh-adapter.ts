@@ -36,7 +36,7 @@ export function createDshHost(ctx: DshCtx, llm: LlmModule): BridgeHost {
   }
   return {
     makeMessage(text, kind) {
-      const source = kind === 'anywhere-digest'
+      const source = kind === 'anywhere-digest' || kind === 'anywhere-vault'
         ? { kind, form: 'snapshot', sections: [{ name: kind, text }] }
         : { kind, form: 'notice', summary: text.split('\n')[0]?.slice(0, 120) ?? kind }
       return llm.createUserMessage({ content: [{ type: 'text', text }], source })

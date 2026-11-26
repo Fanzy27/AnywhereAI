@@ -5,7 +5,7 @@
 import { Fragment, useState, type ReactNode } from 'react'
 import { Check, Info, Sparkles, TriangleAlert, Undo2 } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
-import { NOW, ymd } from '../../data/mock'
+import { NOW, ymd } from '../../lib/clock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'

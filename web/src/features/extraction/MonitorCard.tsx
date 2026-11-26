@@ -8,12 +8,10 @@ import { relTime } from '../../lib/format'
 import { Card, Pill } from '../../ui'
 import { monitorTone, monitorTodayCandidates, useMonitor, type MonitorData } from '../../lib/api/monitor'
 
-export function MonitorCard(): ReactElement | null {
+export function MonitorCard(): ReactElement {
   const t = useT(), lang = useLang()
   const monitor = useMonitor()
   const m = monitor.data
-  if (monitor.loading && m === null) return null
-  if (m === null) return null
   const tone = monitorTone(m)
   const today = monitorTodayCandidates(m)
   return (
@@ -23,22 +21,23 @@ export function MonitorCard(): ReactElement | null {
         <Pill tone={tone === 'online' ? 'ok' : tone === 'offline' || tone === 'disabled' ? 'warn' : 'info'}>{t(`sources.monitor.tone.${tone}`)}</Pill>
       </div>
       <p className="sources-monitor-sub">
-        {m.mode === 'bot'
-          ? t('sources.monitor.mode.bot', { device: m.bot?.deviceName ?? '—' })
-          : t('sources.monitor.mode.worker')}
-        {' · '}
-        {t('sources.monitor.model', { model: m.model || '—' })}
+        {m === null
+          ? t('common.loading')
+          : m.mode === 'bot'
+            ? t('sources.monitor.mode.bot', { device: m.bot?.deviceName ?? '—' })
+            : t('sources.monitor.mode.worker')}
+        {m !== null && <>{' · '}{t('sources.monitor.model', { model: m.model || '—' })}</>}
       </p>
-      {!m.enabled || !m.configured ? (
+      {m !== null && (!m.enabled || !m.configured) ? (
         <p className="sources-monitor-warn">{t(m.enabled ? 'sources.monitor.notConfigured' : 'sources.monitor.disabled')}</p>
       ) : null}
       <dl className="sources-monitor-stats">
-        <div><dt>{t('sources.monitor.queue')}</dt><dd>{m.queue.pendingWindows}{m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}</dd></div>
-        <div><dt>{t('sources.monitor.today')}</dt><dd>{today}</dd></div>
-        <div><dt>{t('sources.monitor.tokens')}</dt><dd>{m.today.tokens}</dd></div>
+        <div><dt>{t('sources.monitor.queue')}</dt><dd>{m ? m.queue.pendingWindows : '—'}{m && m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}</dd></div>
+        <div><dt>{t('sources.monitor.today')}</dt><dd>{m ? today : '—'}</dd></div>
+        <div><dt>{t('sources.monitor.tokens')}</dt><dd>{m ? m.today.tokens : '—'}</dd></div>
       </dl>
-      {m.lastError !== undefined ? <p className="sources-monitor-warn">{t('sources.monitor.lastError', { code: m.lastError })}</p> : null}
-      {m.recentWindows.length > 0 ? (
+      {m?.lastError !== undefined ? <p className="sources-monitor-warn">{t('sources.monitor.lastError', { code: m.lastError })}</p> : null}
+      {m !== null && m.recentWindows.length > 0 ? (
         <ul className="sources-monitor-list">
           {m.recentWindows.slice(0, 3).map((w) => (
             <li key={w.id}>

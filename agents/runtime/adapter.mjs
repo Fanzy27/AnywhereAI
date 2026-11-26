@@ -5,6 +5,38 @@ import { pendingFromState } from './requests.mjs'
 
 export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendants, subagentErrorCode, subagentHostError } from './subagent-mapping.mjs'
 
+/**
+ * Format Core's rejected vault commit results into an actionable, model-facing correction notice so the agent never
+ * falsely believes a rejected write succeeded. Hidden from the user transcript via `anywhere-vault-feedback`.
+ */
+export function formatVaultValidationFeedback(results) {
+  const failed = Array.isArray(results) ? results.filter((r) => r && !r.ok) : []
+  if (failed.length === 0) return undefined
+  const lines = ['[Anywhere 文档校验反馈（内部，勿原样转发给用户）] 以下 Vault 文档写入未通过校验，尚未保存生效：']
+  for (const r of failed) {
+    const path = String(r.path ?? 'unknown')
+    const code = String(r.code ?? 'E_VALIDATION')
+    lines.push(`- 文档：${path}（原因：${code}）`)
+    if (code === 'E_GUIDE_UNREAD') {
+      lines.push('  处理：请先用原生 read 完整读取 Vault 根 AGENTS.md 和目标目录链上的 AGENTS.md，再重新写入该文档。')
+    } else if (code === 'E_CORE_LOCKED' || code === 'E_APPROVAL_REQUIRED' || code === 'E_AGENT_ACCESS') {
+      lines.push('  处理：该文档受保护或需要用户审批，请勿重复写入；向用户说明无法直接改写，并直接给出可复制的建议草稿或引导其在文档页修改。')
+    } else if (code === 'E_STALE_BASE' || code === 'E_CONFLICT') {
+      lines.push('  处理：文档已被外部更新，请先用原生 read 读取最新版本，合并后再写。')
+    }
+    const issues = Array.isArray(r.issues) ? r.issues : []
+    for (const issue of issues.slice(0, 6)) {
+      const loc = issue?.line ? `第 ${issue.line} 行` : '文档结构'
+      const msg = issue?.message ?? issue?.code ?? '格式不符合规范'
+      const exp = issue?.expected ? `｜期望：${issue.expected}` : ''
+      const fix = issue?.fix ? `｜建议：${issue.fix}` : ''
+      lines.push(`  · ${loc}：${msg}${exp}${fix}`)
+    }
+  }
+  lines.push('请按上述提示修正后再向用户回复最终结果；对用户只需用自然语言说明结果，不要暴露错误码或内部路径。')
+  return lines.join('\n')
+}
+
 export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false}) {
   const sessions=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
   // A server Bot's adapter speaks for exactly one Bot: every command pins that Bot id so the host never
@@ -42,7 +74,25 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     if(!s){if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}return}
     if(!s.observing&&message.id&&['session-event','assistant-stream','request-open','request-closed','vault-observation','subagent-linked','subagent-start','subagent-end'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);return}
     const projector=s.projectors.get(message.id)
-    if(message.type==='vault-observation'&&observeVault){void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{if(result?.results?.some(r=>!r.ok))s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_DOC_VALIDATION'})}).catch((error)=>{const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK');console.error('E_DSH_VAULT_SYNC',detail);const text=detail==='E_CONFLICT'?'Vault 同步失败：读取的 AGENTS.md 与 core 版本不一致，请用原生 read 重读后再写。':'Vault 同步失败（'+detail+'）：core 连接中断或校验异常；请用原生 write/edit 保存（不要用 bash 重定向），稍后重试。';s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text})});return}
+    if(message.type==='vault-observation'&&observeVault){
+      void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{
+        const failed=Array.isArray(result?.results)?result.results.filter(r=>r&&!r.ok):[]
+        if(failed.length===0){s.vaultFeedbackCount=0;return}
+        const feedback=formatVaultValidationFeedback(failed)
+        const paths=failed.map(r=>String(r.path??'')).filter(Boolean).join('、')
+        const canAutoFeedback=feedback&&(s.vaultFeedbackCount??0)<2
+        if(canAutoFeedback){
+          s.vaultFeedbackCount=(s.vaultFeedbackCount??0)+1
+          void channel.request('vault-feedback',{platformSessionId:s.sessionId,text:feedback}).catch(()=>{})
+        }
+        s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_DOC_VALIDATION',...(paths?{text:paths}:{})})
+      }).catch((error)=>{
+        const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK')
+        console.error('E_DSH_VAULT_SYNC',detail)
+        s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text:detail})
+      })
+      return
+    }
     if(message.type==='session-event'){
       const bot=botTasks.get(message.id)
       if(bot&&message.event?.type==='turn/start'){bot.turn=message.event.data?.turn??message.event.seq;s.children.add(message.id);s.emitter.emit({kind:'task_started',taskId:bot.id+':'+String(bot.turn),taskType:'agent',childSessionId:message.id,description:bot.name,background:true},bot.parentPath)}
@@ -66,7 +116,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
   return {
     kind:'dsh',
     async detect(){await channel.ready;return{found:true,version:'0.2.2-rc.1',signedIn:'yes'}},
-    async listModels(){(await readCatalog()).models},
+    async listModels(){return (await readCatalog()).models},
     async catalog(){return readCatalog()},
     defaultModel(){return applied.model||model},
     capabilities(){return{steer:false,queue:{supported:true,durable:false},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['digest'],resume:true}},
@@ -89,7 +139,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         state:()=>s.closed?'closed':[...s.projectors.values()].some(p=>p.running)?'running':'idle',
         canSteer:()=>false,activeTasks:()=>s.children.size,pendingRequests:()=>s.pending.size,
         onEvent:cb=>emitter.onEvent(cb),
-        async prompt(inputId,text,origin){s.projector.expectInput(inputId,text,origin);await channel.request('send',{platformSessionId:s.sessionId,inputId,text});emitter.emit({kind:'model',model:applied.model||model});if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})},
+        async prompt(inputId,text,origin){s.vaultFeedbackCount=0;s.projector.expectInput(inputId,text,origin);await channel.request('send',{platformSessionId:s.sessionId,inputId,text});emitter.emit({kind:'model',model:applied.model||model});if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})},
         ...(forkSupported ? { fork: async (boundary) => { const r = await channel.request('fork', { platformSessionId: s.sessionId, boundary }); if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' }); return { forkRef: r.forkRef } } } : {}),
         cancel:()=>channel.request('stop',{platformSessionId:s.sessionId}),
         async answer(requestId,input){if(!s.pending.has(requestId)||s.answering.has(requestId))return false;s.answering.add(requestId);try{const result=await channel.request('answer',{platformSessionId:s.sessionId,requestId,input});if(result!==false)s.pending.delete(requestId);return result!==false}finally{s.answering.delete(requestId)}},

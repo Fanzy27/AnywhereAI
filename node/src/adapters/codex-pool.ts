@@ -1,0 +1,299 @@
+/**
+ * Refcounted shared `codex app-server` process pool.
+ * Adapted from Orca's `src/main/codex/app-server/shared-servers/codex-shared-server-pool.ts`
+ * (stablyai/orca, MIT, Copyright (c) 2026 Lovecast Inc.).
+ *
+ * Guarantees:
+ *  - Keyed by `(resolvedBinary, args, sortedEnv)` so isolated test envs or separate profiles never collide.
+ *  - Supervised via `spawnSupervisedProcess` (independent POSIX process group + ownership journal).
+ *  - Refcounted leases: when active sessions drop to 0, a 60s idle timer gracefully stops the process
+ *    so an idle `codex app-server` never sits in RAM forever.
+ *  - Optional memory ceiling (default 1.5 GiB RSS): if a long-lived server exceeds the ceiling it is marked
+ *    `draining` so new sessions start on a fresh server and the bloated process exits once its active chats end.
+ */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { cleanEnv, findExecutable } from './env.ts'
+import { JsonRpcPeer, wireLines } from './jsonrpc.ts'
+import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
+import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
+import type { LaunchSpec } from './types.ts'
+
+const execFileAsync = promisify(execFile)
+
+export const CODEX_SHARED_IDLE_STOP_MS = 60_000
+export const CODEX_SHARED_RSS_CEILING_KB = 1_536 * 1024 // 1.5 GiB
+
+export interface CodexPoolHandlers {
+  onNotification(method: string, params: Record<string, unknown> | undefined): void
+  onRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown>
+  onExit(error: Error): void
+}
+
+export interface PooledCodexServer {
+  readonly key: string
+  readonly rpc: JsonRpcPeer
+  readonly pid: number | undefined
+  readonly draining: boolean
+  readonly exited: boolean
+  acquireLease(id: string): () => void
+  stop(immediate?: boolean): Promise<void>
+}
+
+export function codexSpecKey(spec: LaunchSpec): string {
+  const envEntries = Object.entries(spec.env ?? {}).sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify({ c: spec.command, a: spec.args ?? [], e: envEntries })
+}
+
+async function readProcessRssKb(pid: number): Promise<number | null> {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid < 2) return null
+  try {
+    const { stdout } = await execFileAsync('ps', ['-o', 'rss=', '-p', String(pid)], { timeout: 2_000 })
+    const kb = Number.parseInt(stdout.trim(), 10)
+    return Number.isFinite(kb) ? kb : null
+  } catch {
+    return null
+  }
+}
+
+export interface CodexSharedServerPoolOptions {
+  idleStopMs?: number
+  rssCeilingKb?: number
+  ownership?: ProviderOwnershipJournal
+  featureArgs?: readonly string[]
+  directSpawn?: boolean
+}
+
+interface PoolEntry {
+  key: string
+  spec: LaunchSpec
+  proc: SupervisedProcess
+  rpc: JsonRpcPeer
+  ownership?: OwnershipHandle
+  leases: Set<string>
+  handlers: Set<CodexPoolHandlers>
+  draining: boolean
+  exited: boolean
+  idleTimer?: ReturnType<typeof setTimeout>
+  lastRssCheckAt: number
+  ready: Promise<void>
+}
+
+export class CodexSharedServerPool {
+  private readonly entries = new Map<string, PoolEntry[]>()
+  private readonly idleStopMs: number
+  private readonly rssCeilingKb: number
+  private readonly ownership: ProviderOwnershipJournal | undefined
+  private readonly featureArgs: readonly string[]
+  private readonly directSpawn: boolean
+
+  constructor(opts: CodexSharedServerPoolOptions = {}) {
+    this.idleStopMs = opts.idleStopMs ?? CODEX_SHARED_IDLE_STOP_MS
+    this.rssCeilingKb = opts.rssCeilingKb ?? CODEX_SHARED_RSS_CEILING_KB
+    this.ownership = opts.ownership
+    this.featureArgs = opts.featureArgs ?? []
+    this.directSpawn = opts.directSpawn ?? false
+  }
+
+  /** Obtain a ready shared `codex app-server` for `spec`, starting one if no healthy non-draining server exists. */
+  async acquire(spec: LaunchSpec, handlers: CodexPoolHandlers): Promise<PooledCodexServer> {
+    const key = codexSpecKey(spec)
+    const group = this.entries.get(key) ?? []
+    let entry = group.find((e) => !e.draining && !e.exited)
+    if (entry) {
+      this.checkRssAsync(entry)
+    } else {
+      entry = this.spawnEntry(key, spec)
+      group.push(entry)
+      this.entries.set(key, group)
+    }
+    this.cancelIdle(entry)
+    entry.handlers.add(handlers)
+    try {
+      await entry.ready
+      if (entry.exited) throw new Error('codex shared app-server exited before becoming ready')
+    } catch (err) {
+      entry.handlers.delete(handlers)
+      this.maybeScheduleIdle(entry)
+      throw err
+    }
+
+    const activeEntry = entry
+    return {
+      key,
+      rpc: activeEntry.rpc,
+      get pid() { return activeEntry.proc.child.pid },
+      get draining() { return activeEntry.draining },
+      get exited() { return activeEntry.exited },
+      acquireLease: (id: string) => {
+        this.cancelIdle(activeEntry)
+        activeEntry.leases.add(id)
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          activeEntry.leases.delete(id)
+          if (activeEntry.leases.size === 0) {
+            if (activeEntry.draining) void this.stopEntry(activeEntry)
+            else this.maybeScheduleIdle(activeEntry)
+          }
+        }
+      },
+      stop: (immediate?: boolean) => this.stopEntry(activeEntry, immediate),
+    }
+  }
+
+  /** Stop all servers managed by this pool (called on adapter dispose / node shutdown). */
+  async disposeAll(): Promise<void> {
+    const all = [...this.entries.values()].flat()
+    this.entries.clear()
+    await Promise.all(all.map((e) => this.stopEntry(e, true)))
+  }
+
+  get activeServerCount(): number {
+    let n = 0
+    for (const g of this.entries.values()) n += g.filter((e) => !e.exited).length
+    return n
+  }
+
+  private spawnEntry(key: string, spec: LaunchSpec): PoolEntry {
+    const bin = findExecutable(spec.command)
+    if (!bin) throw Object.assign(new Error(`${spec.command}: not found`), { code: 'NOT_FOUND' })
+    const proc = spawnSupervisedProcess({
+      command: bin,
+      args: [...(spec.args ?? []), ...this.featureArgs, 'app-server', '--listen', 'stdio://'],
+      cwd: process.cwd(),
+      env: cleanEnv(process.env, spec.env ?? {}),
+      lifetime: 'session',
+      closeRequest: 'stdin-end-and-sigterm',
+      direct: this.directSpawn,
+    })
+
+    const rpc = new JsonRpcPeer((m) => {
+      try { proc.child.stdin?.write(`${JSON.stringify(m)}\n`) } catch { /* stream closed */ }
+    })
+    wireLines(proc.child, (line) => { rpc.handleLine(line) })
+
+    const entry: PoolEntry = {
+      key,
+      spec,
+      proc,
+      rpc,
+      leases: new Set(),
+      handlers: new Set(),
+      draining: false,
+      exited: false,
+      lastRssCheckAt: Date.now(),
+      ready: Promise.resolve(),
+    }
+
+    if (this.ownership) {
+      void proc.pgid.then((pgid) => {
+        if (pgid && !entry.exited) {
+          entry.ownership = this.ownership!.register({ pgid, agentId: 'codex' })
+        }
+      })
+    }
+
+    const onGone = (err: Error): void => {
+      if (entry.exited) return
+      entry.exited = true
+      this.cancelIdle(entry)
+      rpc.close(err)
+      entry.ownership?.remove()
+      entry.ownership = undefined
+      this.removeEntry(entry)
+      for (const h of [...entry.handlers]) {
+        try { h.onExit(err) } catch { /* ignore */ }
+      }
+      entry.handlers.clear()
+    }
+
+    proc.child.on('exit', (code) => {
+      onGone(new Error(`codex exited${code === null ? '' : ` (${String(code)})`}`))
+    })
+    proc.child.on('error', (err) => {
+      onGone(new Error(`codex could not start: ${err.message}`))
+    })
+
+    rpc.notificationHandler = (method, params) => {
+      for (const h of [...entry.handlers]) {
+        try { h.onNotification(method, params as Record<string, unknown> | undefined) } catch { /* ignore */ }
+      }
+    }
+    rpc.requestHandler = async (method, params) => {
+      // Dispatch to the first handler that accepts the request (all leases on one adapter share the host router)
+      const first = entry.handlers.values().next().value as CodexPoolHandlers | undefined
+      if (!first) return {}
+      return first.onRequest(method, params as Record<string, unknown> | undefined)
+    }
+
+    entry.ready = (async () => {
+      try {
+        await rpc.request('initialize', { clientInfo: { name: 'anywhereai-node', title: null, version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } }, { timeout: 30_000 })
+        rpc.notify('initialized', {})
+      } catch (err) {
+        onGone(err instanceof Error ? err : new Error(String(err)))
+        await proc.stop({ immediate: true }).catch(() => undefined)
+        throw err
+      }
+    })()
+
+    return entry
+  }
+
+  private checkRssAsync(entry: PoolEntry): void {
+    if (entry.draining || entry.exited || this.rssCeilingKb <= 0) return
+    const now = Date.now()
+    if (now - entry.lastRssCheckAt < 30_000) return
+    entry.lastRssCheckAt = now
+    const pid = entry.proc.child.pid
+    if (!pid) return
+    void readProcessRssKb(pid).then((kb) => {
+      if (kb !== null && kb > this.rssCeilingKb && !entry.exited) {
+        entry.draining = true
+        if (entry.leases.size === 0) void this.stopEntry(entry)
+      }
+    })
+  }
+
+  private cancelIdle(entry: PoolEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer)
+      entry.idleTimer = undefined
+    }
+  }
+
+  private maybeScheduleIdle(entry: PoolEntry): void {
+    if (entry.exited || entry.leases.size > 0 || this.idleStopMs <= 0) return
+    if (entry.idleTimer) return
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined
+      if (entry.leases.size === 0 && !entry.exited) {
+        void this.stopEntry(entry)
+      }
+    }, this.idleStopMs)
+    entry.idleTimer.unref?.()
+  }
+
+  private removeEntry(entry: PoolEntry): void {
+    const group = this.entries.get(entry.key)
+    if (!group) return
+    const next = group.filter((e) => e !== entry)
+    if (next.length === 0) this.entries.delete(entry.key)
+    else this.entries.set(entry.key, next)
+  }
+
+  private async stopEntry(entry: PoolEntry, immediate = false): Promise<void> {
+    entry.draining = true
+    this.cancelIdle(entry)
+    this.removeEntry(entry)
+    if (!entry.exited) {
+      entry.exited = true
+      entry.rpc.close(new Error('codex shared server stopped'))
+      await entry.proc.stop({ immediate }).catch(() => undefined)
+    }
+    entry.ownership?.remove()
+    entry.ownership = undefined
+  }
+}

@@ -15,6 +15,7 @@ import { DigestPullParamsSchema, DigestPullResultSchema, DigestPushParamsSchema 
 import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParamsSchema, SubagentPromptResultSchema } from './subagent.ts'
 import { FileListParamsSchema, FileListResultSchema, FileReadParamsSchema, FileReadResultSchema } from './files.ts'
 import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
+import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
 import { PresenceSchema, AskModeSchema, AgentDeclSchema } from './node-hello.ts'
 import { AgentCatalogSchema } from './agent-model.ts'
@@ -171,6 +172,7 @@ export const METHODS = {
   'core.sessions.sync': m('device_to_hub', SessionsSyncParamsSchema, SessionsSyncResultSchema, 'device', false),
   'core.digest.push': m('device_to_hub', DigestPushParamsSchema, DigestPushResultSchema, 'device', false),
   'core.vault.observe': m('device_to_hub', z.object({sessionId:Id,reads:z.array(z.object({path:z.string().min(1).max(512),body:LongText})).max(100).default([]),writes:z.array(z.object({path:z.string().min(1).max(512),body:LongText,base_revision:z.number().int().min(0).optional()})).max(100).default([])}),z.object({accepted:z.number().int(),results:z.array(Json)}),'device',true),
+  'core.source.push': m('device_to_hub', CoreSourcePushParamsSchema, CoreSourcePushResultSchema, 'device', false),
   // hub → device
   'node.workspace.list': m('hub_to_device', z.object({}), z.object({
     defaultCwd: z.string().max(4_096),
@@ -217,6 +219,10 @@ export const METHODS = {
   'node.lease.acquire': m('hub_to_device', LeaseAcquireParamsSchema, LeaseAcquireResultSchema, 'device', true),
   'node.lease.release': m('hub_to_device', LeaseReleaseParamsSchema, LeaseReleaseResultSchema, 'device', true),
   'node.tool.call': m('hub_to_device', ToolCallParamsSchema, ToolCallResultSchema, 'device', true),
+  // ── local-device information sources (e.g. WeFlow local API / local files) ────────────────────────────────────
+  'node.source.probe': m('hub_to_device', NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, 'device', false),
+  'node.source.sync': m('hub_to_device', NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, 'device', false),
+  'node.source.watch': m('hub_to_device', NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, 'device', false),
 } as const satisfies Record<string, MethodSpec>
 export type MethodName = keyof typeof METHODS
 export const METHOD_NAMES = Object.keys(METHODS) as MethodName[]

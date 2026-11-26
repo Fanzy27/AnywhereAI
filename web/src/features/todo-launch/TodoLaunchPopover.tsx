@@ -1,44 +1,105 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, WifiOff, Info } from 'lucide-react'
+import { FolderOpen, Info, RotateCcw, WifiOff } from 'lucide-react'
 import type { TodoApproval, TodoItem, TodoLaunchMode } from '../../data/types'
 import { useT } from '../../lib/i18n'
+import { useLiveMode } from '../../lib/api'
 import { useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'
+import { DirectoryBrowser, type WorkspaceListing } from '../chat/DirectoryBrowser'
+
+/** One level of the directories this launch already knows, so a demo without a device can still be walked. */
+function demoWorkspaceListing(requested: string | undefined, known: string[]): WorkspaceListing {
+  const paths = [...new Set(known.map((p) => p.trim()).filter(Boolean))]
+  const current = requested?.trim() || paths[0] || '~'
+  const root = current.startsWith('~/') || current === '~' ? '~' : '/'
+  const crumbs: WorkspaceListing['crumbs'] = [{ name: root === '~' ? '~' : '/', path: root }]
+  const rel = current === root ? '' : current.startsWith('~/') ? current.slice(2) : current.replace(/^\//, '')
+  let acc = root
+  for (const part of rel.split('/').filter(Boolean)) {
+    acc = acc === '/' ? `/${part}` : acc === '~' ? `~/${part}` : `${acc}/${part}`
+    crumbs.push({ name: part, path: acc })
+  }
+  const prefix = current.endsWith('/') ? current : `${current}/`
+  const names = new Set<string>()
+  for (const p of paths) {
+    if (!p.startsWith(prefix)) continue
+    const name = p.slice(prefix.length).split('/')[0]
+    if (name) names.add(name)
+  }
+  return {
+    path: current,
+    home: root === '~' ? '~' : undefined,
+    parent: crumbs.length > 1 ? crumbs[crumbs.length - 2].path : undefined,
+    crumbs,
+    entries: [...names].sort().map((name) => ({ name, path: `${prefix}${name}` })),
+  }
+}
 import { AgentTile, Button, Overlay, Segmented, cx } from '../../ui'
 import './todo-launch.css'
 
 /**
  * Launch dialog (modal on desktop, bottom sheet on phone): recommended agent + override, device/dir/write access,
- * session mode (new / resume / attach), approval level, budget, and the exact first prompt. Calls `useTodoLaunch().launch`.
+ * session mode (new / resume / attach), approval level, and an editable first message. Calls `useTodoLaunch().launch`.
  * Controlled by the page: `<TodoLaunchPopover todo={t} open={open} onClose={…} onLaunched={(r) => go('chat', r.sessionId)} />`.
  */
 export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy = 'you' }: { todo: TodoItem; open: boolean; onClose: () => void; onLaunched?: (r: Extract<LaunchResult, { ok: true }>) => void; startedBy?: 'you' | 'chief' }) {
   const t = useT()
+  const live = useLiveMode()
   const tl = useTodoLaunch()
   const [agentId, setAgentId] = useState<string>()
   const [cwd, setCwd] = useState<string>()
   const [mode, setMode] = useState<TodoLaunchMode>()
   const [sessionId, setSessionId] = useState<string>()
   const [approval, setApproval] = useState<TodoApproval>()
-  const [readonly, setReadonly] = useState(false)
-  const [showPrompt, setShowPrompt] = useState(false)
+  const [writesOverride, setWritesOverride] = useState<boolean>()
+  const [customPrompt, setCustomPrompt] = useState<string | null>(null)
+  const [browsing, setBrowsing] = useState(false)
   const [error, setError] = useState<string>()
-  useEffect(() => { if (open) { setAgentId(undefined); setCwd(undefined); setMode(undefined); setSessionId(undefined); setApproval(undefined); setReadonly(false); setShowPrompt(false); setError(undefined) } }, [open, todo.id])
 
-  const pv = tl.preview(todo, { agentId, cwd, mode, sessionId, approval, onLeaseTaken: readonly ? 'readonly' : 'fail', writes: readonly ? false : undefined })
+  useEffect(() => {
+    if (open) {
+      setAgentId(undefined)
+      setCwd(undefined)
+      setMode(undefined)
+      setSessionId(undefined)
+      setApproval(undefined)
+      setWritesOverride(undefined)
+      setCustomPrompt(null)
+      setBrowsing(false)
+      setError(undefined)
+    }
+  }, [open, todo.id])
+
+  const pv = tl.preview(todo, { agentId, cwd, mode, sessionId, approval, writes: writesOverride })
   const isCli = pv.agent?.kind === 'cli'
   const best = pv.candidates.find((c) => !c.excluded)?.agent.id
+  const defaultPrompt = tl.previewPrompt(todo, pv)
+  const promptText = customPrompt ?? defaultPrompt
+
   const go = () => {
-    const r = tl.launch(todo, { agentId: pv.agent?.id, cwd: pv.cwd || undefined, mode: pv.mode, sessionId: pv.mode === 'new' ? undefined : (sessionId ?? (pv.mode === 'resume' ? pv.boundSession?.id : undefined)), approval: pv.approval, writes: pv.writes, onLeaseTaken: readonly ? 'readonly' : 'fail', startedBy })
+    const r = tl.launch(todo, {
+      agentId: pv.agent?.id,
+      cwd: pv.cwd || undefined,
+      mode: pv.mode,
+      sessionId: pv.mode === 'new' ? undefined : (sessionId ?? (pv.mode === 'resume' ? pv.boundSession?.id : undefined)),
+      approval: pv.approval,
+      writes: pv.writes,
+      prompt: promptText.trim(),
+      startedBy,
+    })
     if (!r.ok) { setError(tl.errorText(r.code)); return }
     onClose(); onLaunched?.(r)
   }
+
   const modeOptions: { value: TodoLaunchMode; label: string }[] = [{ value: 'new', label: t('todoLaunch.mode.new') }]
   if (pv.boundSession) modeOptions.push({ value: 'resume', label: t('todoLaunch.mode.resume') })
   if (pv.attachable.length) modeOptions.push({ value: 'attach', label: t('todoLaunch.mode.attach') })
-  const blocked = !!pv.blocker && pv.blocker !== 'E_WRITE_LEASE_TAKEN' || (pv.mode === 'attach' && !sessionId)
+  const blocked = !!pv.blocker || (pv.mode === 'attach' && !sessionId) || !promptText.trim()
+
+  const deviceId = pv.agent?.deviceId ?? pv.device?.id
 
   return (
-    <Overlay open={open} onClose={onClose} title={t('todoLaunch.title')}>
+    <>
+    <Overlay open={open && !browsing} onClose={onClose} title={t('todoLaunch.title')}>
       <div className="tl">
         <p className="tl-todo">{todo.text}</p>
 
@@ -69,7 +130,10 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
         {isCli && pv.mode === 'new' && (
           <div className="tl-row">
             <label className="tl-label" htmlFor="tl-cwd">{t('todoLaunch.dir')}</label>
-            <input id="tl-cwd" className="tl-input" value={pv.cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} />
+            <div className="tl-dir-row">
+              <input id="tl-cwd" className="tl-input" value={pv.cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} />
+              <Button type="button" icon={FolderOpen} disabled={!deviceId} onClick={() => setBrowsing(true)}>{t('todoLaunch.dir.browse')}</Button>
+            </div>
             {pv.cwdSuggestions.length > 0 && <div className="tl-dirs">{pv.cwdSuggestions.map((d) => <button key={d} type="button" className="tl-dir" onClick={() => setCwd(d)}>{d}</button>)}</div>}
           </div>
         )}
@@ -77,11 +141,13 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
         {isCli && (
           <div className="tl-row">
             <span className="tl-label">{t('todoLaunch.perm')}</span>
-            <Segmented label={t('todoLaunch.perm')} value={pv.writes ? 'w' : 'r'} options={[{ value: 'w', label: t('todoLaunch.perm.write') }, { value: 'r', label: t('todoLaunch.perm.read') }]} onChange={(v) => setReadonly(v === 'r')} />
+            <Segmented
+              label={t('todoLaunch.perm')}
+              value={pv.writes ? 'w' : 'r'}
+              options={[{ value: 'w', label: t('todoLaunch.perm.write') }, { value: 'r', label: t('todoLaunch.perm.read') }]}
+              onChange={(v) => setWritesOverride(v === 'w')}
+            />
           </div>
-        )}
-        {pv.lease && pv.blocker === 'E_WRITE_LEASE_TAKEN' && (
-          <div className="tl-note"><AlertTriangle size={14} aria-hidden />{t('todoLaunch.lease', { title: pv.lease.title })}<Button size="sm" onClick={() => setReadonly(true)}>{t('todoLaunch.lease.readonly')}</Button></div>
         )}
         {pv.willQueue && <div className="tl-note tl-note-info"><WifiOff size={14} aria-hidden />{t('todoLaunch.offlineNote')}</div>}
 
@@ -89,19 +155,41 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           <span className="tl-label">{t('todoLaunch.approval')}</span>
           <Segmented label={t('todoLaunch.approval')} value={pv.approval} options={(['ask', 'edits', 'auto'] as TodoApproval[]).map((v) => ({ value: v, label: t(`todoLaunch.approval.${v}`) }))} onChange={setApproval} />
         </div>
-        <div className="tl-row"><span className="tl-label">{t('todoLaunch.budget')}</span><span>{t('todoLaunch.budget.value', { minutes: pv.budget.minutes, tokens: pv.budget.tokensK })}</span></div>
 
         <div className="tl-row">
-          <button type="button" className="tl-dir" style={{ alignSelf: 'flex-start', fontFamily: 'inherit' }} onClick={() => setShowPrompt((v) => !v)} aria-expanded={showPrompt}>{t('todoLaunch.promptPreview')}</button>
-          {showPrompt && <pre className="tl-prompt">{tl.previewPrompt(todo, pv)}</pre>}
+          <div className="tl-prompt-head">
+            <label className="tl-label" htmlFor="tl-prompt">{t('todoLaunch.promptPreview')}</label>
+            {customPrompt !== null && (
+              <button type="button" className="tl-reset" onClick={() => setCustomPrompt(null)}>
+                <RotateCcw size={12} aria-hidden />{t('todoLaunch.promptReset')}
+              </button>
+            )}
+          </div>
+          <textarea
+            id="tl-prompt"
+            className="tl-prompt-input"
+            rows={4}
+            value={promptText}
+            placeholder={t('todoLaunch.promptPlaceholder')}
+            onChange={(e) => setCustomPrompt(e.target.value)}
+          />
         </div>
 
         <div className="tl-foot">
           {error && <span className="tl-err" role="alert">{error}</span>}
           <Button variant="ghost" onClick={onClose}>{t('todoLaunch.cancel')}</Button>
-          <Button variant="primary" disabled={blocked || (pv.blocker === 'E_WRITE_LEASE_TAKEN' && !readonly)} onClick={go}>{pv.mode === 'attach' ? t('todoLaunch.goAttach') : pv.willQueue ? t('todoLaunch.goQueued') : t('todoLaunch.go')}</Button>
+          <Button variant="primary" disabled={blocked} onClick={go}>{pv.mode === 'attach' ? t('todoLaunch.goAttach') : pv.willQueue ? t('todoLaunch.goQueued') : t('todoLaunch.go')}</Button>
         </div>
       </div>
     </Overlay>
+    <DirectoryBrowser
+      open={open && browsing}
+      deviceId={deviceId}
+      startPath={pv.cwd || undefined}
+      source={live ? undefined : (path) => Promise.resolve(demoWorkspaceListing(path, [pv.cwd, ...pv.cwdSuggestions]))}
+      onClose={() => setBrowsing(false)}
+      onOpen={(path) => { setCwd(path); setBrowsing(false) }}
+    />
+    </>
   )
 }

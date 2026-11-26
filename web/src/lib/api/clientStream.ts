@@ -25,10 +25,18 @@ export type ClientStreamState = 'idle' | 'connecting' | 'live' | 'reconnecting' 
 export interface ClientFrame { sessionId: string; msg: StreamMsg }
 export interface ClientStreamInfo { attempt: number; error?: ApiError; liveAt?: number }
 
+export type DevicePresenceFrame = {
+  type: 'device_presence'
+  deviceId: string
+  online: boolean
+  reason?: string
+}
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
+type PresenceListener = (frame: DevicePresenceFrame) => void
 
-const FRAME_TYPES = ['event', 'meta', 'queue', 'closing'] as const
+const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'device_presence', 'closing'] as const
 const OFFLINE_AFTER = 3
 
 /** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
@@ -37,6 +45,7 @@ export function sessionIdOf(m: StreamMsg): string | undefined {
     case 'event': return m.event.sessionId
     case 'meta': return m.session.id
     case 'queue': return m.queue.sessionId
+    case 'reset': return m.sessionId
     default: return undefined
   }
 }
@@ -50,6 +59,7 @@ export class ClientEventStream {
 
   private readonly frames = new Set<FrameListener>()
   private readonly states = new Set<StateListener>()
+  private readonly presenceListeners = new Set<PresenceListener>()
   private readonly waiters: (() => void)[] = []
   private proto: Protocol | null = null
   private protoPromise: Promise<Protocol> | null = null
@@ -126,6 +136,7 @@ export class ClientEventStream {
   }
 
   subscribe(fn: FrameListener): () => void { this.frames.add(fn); return () => { this.frames.delete(fn) } }
+  subscribePresence(fn: PresenceListener): () => void { this.presenceListeners.add(fn); return () => { this.presenceListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
 
   /* ---------------- connection ---------------- */
@@ -200,7 +211,17 @@ export class ClientEventStream {
       this.fail(undefined, 0, msg.reason === 'slow_consumer')
       return
     }
-    if (msg.type === 'reset' || msg.type === 'subscribed' || msg.type === 'snapshot_required') return
+    if (msg.type === 'device_presence') {
+      const pf: DevicePresenceFrame = {
+        type: 'device_presence',
+        deviceId: msg.deviceId,
+        online: msg.online,
+        ...(typeof msg.reason === 'string' ? { reason: msg.reason } : {}),
+      }
+      for (const fn of this.presenceListeners) { try { fn(pf) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'subscribed' || msg.type === 'snapshot_required') return
     const sessionId = sessionIdOf(msg)
     if (!sessionId) { void type; return }
     const frame: ClientFrame = { sessionId, msg }

@@ -99,6 +99,10 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   const t = useT()
   const latch = useAnswerLatch(ui)
   const composing = useRef(false), compositionEnded = useRef(false)
+  // Anti-misclick guard (Orca WorkerDockFrame pattern): ignore Enter/Escape during the first 250ms after a new
+  // approval prompt appears so a user finishing a message in the composer cannot accidentally approve a tool call.
+  const mountedAt = useRef(Date.now())
+  useEffect(() => { mountedAt.current = Date.now() }, [node.id])
   const off = !!disabledReason || !!ui?.busy || latch.sent
   // One option per decision kind; the wire may repeat a kind for engine-specific names.
   const options = approvalOrder
@@ -111,9 +115,10 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   }
   // Enter allows (first real allow option), Esc denies — DSH's approval keys, fail closed on anything else.
   const keyboard = (event: KeyboardEvent<HTMLElement>) => {
+    const target = event.target as Element | null
+    if (Date.now() - mountedAt.current < 250 && (!target || !event.currentTarget.contains(target))) return
     if (event.defaultPrevented || event.repeat || off || composing.current || compositionEnded.current) return
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-    const target = event.target as Element | null
     if (target?.closest('input,textarea,select,[contenteditable="true"]') || (event.key === 'Enter' && target?.closest('button,a[href]'))) return
     if (event.key !== 'Enter' && event.key !== 'Escape') return
     const option = event.key === 'Enter' ? byKind('allow_once') ?? byKind('allow_always') : byKind('deny')

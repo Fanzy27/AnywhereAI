@@ -1,33 +1,31 @@
 /**
- * Inspector state for the right-hand panel (contract §2).
+ * Orca Right Sidebar state (pure Orca 5-panel model: files / changes / subagents / terminal / browser).
  *
- * Semantics the owner asked for: the Files tab shows (a) files the AGENT explicitly presents (`present` tool / DSH
- * deliverables) and (b) files the OWNER opens (clicked a path in a tool row, or picked one in the panel's file browser).
- * A file is NOT shown just because an agent read it while working.
- *
- * Subagents: the hub list with an event-derived read-only fallback (debounced refresh), and continuation state.
- * File bodies come from the device (`GET /sessions/:id/files`), which also covers presented files that were never read
- * through a tool (the old tool-output source stays as a fallback for engines that cannot read files).
+ * Semantics preserved across every agent engine:
+ * - Files tab opens cleanly to the Orca File Explorer tree; reading a file during agent work NEVER auto-opens or
+ *   pollutes open files. Only (a) files the AGENT explicitly presents (`present` / deliverables) and (b) files the
+ *   OWNER opens (clicking a path in chat or picking a file in Explorer) open in preview.
+ * - Subagents: hub list with event-derived read-only fallback (debounced refresh) and continuable lane messaging.
+ * - Deep-links from chat tool cards (`openFile`, `openDiff`, `openSubagent`, `openTerminal`, `openUrl`) route directly
+ *   to the corresponding Orca sidebar panel.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { hubClient, useHub } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { AgentEvent } from '../../lib/agentEvents'
 import {
-  cleanReadOutput, deriveSubagents, fileTargets, mergeSubagents, presentedFiles,
-  type FileOpenRequest, type PresentedFile, type SubagentEntry, type SubagentListResult,
+  cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles,
+  type FileOpenRequest, type PresentedFile, type SessionFileChange, type SubagentEntry, type SubagentListResult,
 } from './model'
 
-export type InspectorTab = 'start' | 'subagents' | 'files' | 'workspace' | 'terminal' | 'browser' | 'deliveries'
-/** Why a file is in the tab: the owner opened it, or the agent presented it. */
+export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser'
+/** Why a file is open in preview: the owner opened it, or the agent presented it. */
 export type FileSource = 'user' | 'agent'
 
-/** A file open in the Files tab. `text` may still be loading (the device read is one round trip). */
 export interface OpenFile {
   path: string
   text: string
   eof: boolean
-  /** Timestamp the entry was opened/updated. */
   at: number
   source: FileSource
   description?: string
@@ -35,14 +33,14 @@ export interface OpenFile {
   error?: string
 }
 
-/** The owner's file browser (one directory at a time; the device enforces its workspace/home scopes). */
-export interface BrowserState {
-  open: boolean
-  path: string
-  entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other' }[]
-  loading: boolean
-  error: string | null
+export interface DirEntry {
+  name: string
+  kind: 'file' | 'dir' | 'symlink' | 'other'
 }
+
+export type DirListResult =
+  | { ok: true; path: string; entries: DirEntry[]; truncated: boolean }
+  | { ok: false; error: string }
 
 export interface InspectorStore {
   /** Panel is mounted (wide viewport, not closed by the user). */
@@ -52,52 +50,45 @@ export interface InspectorStore {
   hidden: boolean
   tab: InspectorTab
   selectedId: string | null
+  activeDiffPath: string | null
+  pendingUrl: { id: number; url: string } | null
+  terminalReq: number
   files: OpenFile[]
   activePath: string | null
   /** Files the agent explicitly presented in this conversation (not the ones it merely read). */
   presented: PresentedFile[]
+  /** Aggregated file diffs across this session (for the Orca Source Control / Changes panel). */
+  changes: SessionFileChange[]
   subagents: SubagentEntry[]
   /** Hub list support: true (API), false (engine without subagent API), null (unknown / not fetched). */
   supported: boolean | null
   loading: boolean
   error: string | null
-  browser: BrowserState
   openPanel: (tab?: InspectorTab) => void
   closePanel: () => void
   togglePanel: () => void
   setTab: (tab: InspectorTab) => void
   selectSubagent: (id: string | null) => void
-  /** The owner clicked a file path inside a tool row. */
+  openSubagent: (id: string) => void
+  openDiff: (path?: string) => void
+  openTerminal: () => void
+  openUrl: (url: string) => void
   openFile: (target: FileOpenRequest) => void
-  /** The owner clicked a file the agent presented. */
   openPresented: (path: string) => void
-  setActiveFile: (path: string) => void
+  setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
-  openBrowser: (startPath?: string) => void
-  browse: (path: string) => void
-  browseUp: () => void
-  closeBrowser: () => void
+  listDirectory: (path: string) => Promise<DirListResult>
   refresh: () => Promise<void>
 }
 
-/** localStorage key fixed by the web contract. */
 export const INSPECTOR_STORAGE_KEY = 'aa.inspector.v1'
-/** The panel is never rendered below this width (contract: hidden below 1100px). */
 export const INSPECTOR_MIN_WIDTH = 1100
-/** New events refresh the subagent list after this debounce. */
 export const SUBAGENT_REFRESH_MS = 800
-
-const dirOf = (path: string): string => {
-  const slash = path.lastIndexOf('/')
-  return slash > 0 ? path.slice(0, slash) : '/'
-}
-const joinPath = (dir: string, name: string): string => (dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`)
 
 interface StoredState {
   workbenchVersion?: number
   hidden?: boolean
-  tab?: InspectorTab
-  /** The user closed the panel: history/automatic reveals stay quiet. A NEW agent presentation still opens it. */
+  tab?: InspectorTab | string
   manual?: boolean
 }
 
@@ -110,7 +101,12 @@ function readStored(): StoredState {
   }
 }
 
-const isTab = (value: unknown): value is InspectorTab => value === 'start' || value === 'subagents' || value === 'files'
+const normalizeTab = (value: unknown): InspectorTab => {
+  if (value === 'files' || value === 'changes' || value === 'subagents' || value === 'terminal' || value === 'browser') {
+    return value
+  }
+  return 'files'
+}
 
 function useWide(): boolean {
   const query = `(min-width: ${INSPECTOR_MIN_WIDTH}px)`
@@ -126,7 +122,6 @@ function useWide(): boolean {
   return wide
 }
 
-/** Cheap identity for "the event stream changed" without hashing every event on every delta. */
 const eventSignature = (events: readonly AgentEvent[]): string => {
   const last = events[events.length - 1]
   return `${events.length}:${last?.at ?? 0}:${last?.t ?? ''}`
@@ -140,41 +135,43 @@ const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
 interface FileReadResult { text: string; bytes: number; truncated: boolean }
 
 export function useInspector(options: { sessionId?: string; events: AgentEvent[]; enabled?: boolean; cwd?: string }): InspectorStore {
-  const { sessionId, events, cwd } = options
+  const { sessionId, events } = options
   const enabled = options.enabled !== false
   const hub = useHub()
   const wide = useWide()
   const [stored] = useState<StoredState>(readStored)
   const [hidden, setHidden] = useState(stored.hidden ?? true)
-  // Old two-category inspector preferences have no resource tabs to restore: enter the new Start doorway.
-  const [tab, setTabState] = useState<InspectorTab>(stored.workbenchVersion === 1 && isTab(stored.tab) ? stored.tab : 'start')
+  const [tab, setTabState] = useState<InspectorTab>(stored.workbenchVersion === 2 ? normalizeTab(stored.tab) : 'files')
   const [manual, setManual] = useState(stored.manual === true)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null)
+  const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
+  const [terminalReq, setTerminalReq] = useState(0)
   const [files, setFiles] = useState<OpenFile[]>([])
   const [activePath, setActivePath] = useState<string | null>(null)
   const [apiEntries, setApiEntries] = useState<SubagentEntry[]>([])
   const [supported, setSupported] = useState<boolean | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [browser, setBrowser] = useState<BrowserState>({ open: false, path: '', entries: [], loading: false, error: null })
   const requestSeq = useRef(0)
   const fileSeq = useRef(new Map<string, number>())
   const fileGeneration = useRef(0)
-  const directorySeq = useRef(0)
   const hydratedFor = useRef<string | undefined>(undefined)
   const subSeeded = useRef<Set<string> | null>(null)
   const presentedSeeded = useRef<boolean>(false)
   const seenPresented = useRef<Set<string>>(new Set())
-  /** When this conversation was opened; older presentations are history (windowed loading may reveal them later). */
   const openedAt = useRef(Date.now())
 
   useEffect(() => {
-    try { localStorage.setItem(INSPECTOR_STORAGE_KEY, JSON.stringify({ hidden, tab, manual, workbenchVersion: 1 } satisfies StoredState)) } catch { /* storage full/blocked: the panel still works this tab */ }
+    try {
+      localStorage.setItem(INSPECTOR_STORAGE_KEY, JSON.stringify({ hidden, tab, manual, workbenchVersion: 2 } satisfies StoredState))
+    } catch { /* storage full/blocked: the panel still works this tab */ }
   }, [hidden, tab, manual])
 
   const derived = useMemo(() => deriveSubagents(events), [events])
   const subagents = useMemo(() => mergeSubagents(apiEntries, derived), [apiEntries, derived])
   const presented = useMemo(() => presentedFiles(events), [events])
+  const changes = useMemo(() => deriveSessionChanges(events), [events])
   const clickable = useMemo(() => fileTargets(events), [events])
 
   const refresh = useCallback(async () => {
@@ -198,7 +195,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     }
   }, [enabled, sessionId, hub])
 
-  // Session switch: reset everything (files are per conversation).
+  // Session switch: reset per-conversation state.
   useEffect(() => {
     hydratedFor.current = undefined
     subSeeded.current = null
@@ -207,15 +204,15 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     openedAt.current = Date.now()
     fileSeq.current = new Map()
     fileGeneration.current++
-    directorySeq.current++
     requestSeq.current++
     setSelectedId(null)
+    setActiveDiffPath(null)
+    setPendingUrl(null)
     setFiles([])
     setActivePath(null)
     setApiEntries([])
     setSupported(null)
     setError(null)
-    setBrowser({ open: false, path: '', entries: [], loading: false, error: null })
     if (!enabled || !sessionId || !hub) return
     void refresh()
   }, [enabled, sessionId, hub, refresh])
@@ -228,7 +225,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     return () => window.clearTimeout(timer)
   }, [signature, enabled, sessionId, hub, refresh])
 
-  // A subagent that appears after this session loaded switches the panel to the subagents tab.
+  // A subagent appearing live after load switches the right sidebar to Subagents.
   useEffect(() => {
     if (!enabled) return
     const ids = subagents.map((entry) => entry.id)
@@ -241,7 +238,6 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     setTabState('subagents')
   }, [subagents, enabled])
 
-  /** Read a file body from the session's device (workspace/home scopes apply there). */
   const fetchFile = useCallback(async (path: string): Promise<FileReadResult | undefined> => {
     if (!sessionId || !hub) return undefined
     try {
@@ -251,7 +247,6 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     }
   }, [sessionId, hub])
 
-  /** Show one file (source decides the badge/note), loading its body from the device, with an optional local fallback. */
   const showFile = useCallback((path: string, source: FileSource, fallback?: string, description?: string) => {
     const at = Date.now()
     const generation = fileGeneration.current
@@ -282,8 +277,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     })()
   }, [fetchFile])
 
-  // A presented file appearing after this session loaded opens the panel: the agent deliberately handed it to the user.
-  // History only seeds the set, so opening an old conversation never pops files by itself.
+  // Fresh agent `present` delivery opens the sidebar and previews the delivered file; history stays quiet.
   useEffect(() => {
     if (!enabled) return
     if (!presentedSeeded.current) {
@@ -295,8 +289,6 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     const unseen = presented.filter((item) => !seenPresented.current.has(`${item.toolId}\u0000${item.path}`))
     if (unseen.length === 0) return
     for (const item of presented) seenPresented.current.add(`${item.toolId}\u0000${item.path}`)
-    // Only a presentation that happened while this conversation was open is a live delivery; anything older is history
-    // that the windowed loader revealed later.
     const fresh = unseen.filter((item) => item.at >= openedAt.current - 5_000)
     if (fresh.length === 0) return
     const last = fresh[fresh.length - 1]!
@@ -310,11 +302,41 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     if (nextTab !== undefined) setTabState(nextTab)
   }, [])
   const closePanel = useCallback(() => { setHidden(true); setManual(true) }, [])
-  const togglePanel = useCallback(() => { if (hidden) { setHidden(false); setManual(false) } else { setHidden(true); setManual(true) } }, [hidden])
+  const togglePanel = useCallback(() => {
+    if (hidden) { setHidden(false); setManual(false) } else { setHidden(true); setManual(true) }
+  }, [hidden])
   const setTab = useCallback((next: InspectorTab) => setTabState(next), [])
   const selectSubagent = useCallback((id: string | null) => setSelectedId(id), [])
 
-  // The owner clicked a path in a tool row: remember the agent's read as a fallback body, then fetch the real file.
+  const openSubagent = useCallback((id: string) => {
+    setSelectedId(id)
+    setTabState('subagents')
+    setHidden(false)
+    setManual(false)
+    void refresh()
+  }, [refresh])
+
+  const openDiff = useCallback((path?: string) => {
+    setActiveDiffPath(path ?? null)
+    setTabState('changes')
+    setHidden(false)
+    setManual(false)
+  }, [])
+
+  const openTerminal = useCallback(() => {
+    setTerminalReq((n) => n + 1)
+    setTabState('terminal')
+    setHidden(false)
+    setManual(false)
+  }, [])
+
+  const openUrl = useCallback((url: string) => {
+    setPendingUrl((prev) => ({ id: (prev?.id ?? 0) + 1, url }))
+    setTabState('browser')
+    setHidden(false)
+    setManual(false)
+  }, [])
+
   const openFile = useCallback((target: FileOpenRequest) => {
     const known = clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
     showFile(target.path, 'user', target.text || known?.text)
@@ -325,49 +347,36 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     showFile(path, 'agent', undefined, item?.description)
   }, [presented, showFile])
 
-  const setActiveFile = useCallback((path: string) => { setActivePath(path); setTabState('files') }, [])
+  const setActiveFile = useCallback((path: string | null) => {
+    setActivePath(path)
+    if (path !== null) setTabState('files')
+  }, [])
+
   const closeFile = useCallback((path: string) => {
-    const next = files.filter((file) => file.path !== path)
-    setFiles(next)
-    if (activePath === path) setActivePath(next[next.length - 1]?.path ?? null)
-  }, [files, activePath])
+    setFiles((current) => {
+      const next = current.filter((file) => file.path !== path)
+      setActivePath((active) => (active === path ? (next[next.length - 1]?.path ?? null) : active))
+      return next
+    })
+  }, [])
 
-  const browse = useCallback((path: string) => {
-    const seq = ++directorySeq.current
-    setBrowser((current) => ({ ...current, open: true, path, loading: true, error: null }))
-    if (!sessionId || !hub || path === '') {
-      setBrowser((current) => ({ ...current, loading: false, entries: [], error: 'E_DEVICE_OFFLINE' }))
-      return
-    }
-    void (async () => {
-      try {
-        const result = await hubClient.get<{ path: string; entries: BrowserState['entries']; truncated: boolean }>(
-          `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/list`, { query: { path } })
-        if (seq !== directorySeq.current) return
-        setBrowser((current) => ({ ...current, path: result.path, entries: Array.isArray(result.entries) ? result.entries : [], loading: false, error: null }))
-      } catch (e) {
-        if (seq !== directorySeq.current) return
-        setBrowser((current) => ({ ...current, loading: false, entries: [], error: isApiError(e) ? e.code : 'E_NETWORK' }))
+  const listDirectory = useCallback(async (path: string): Promise<DirListResult> => {
+    if (!sessionId || !hub || !path.trim()) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    try {
+      const result = await hubClient.get<{ path: string; entries: DirEntry[]; truncated: boolean }>(
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/list`,
+        { query: { path: path.trim() } },
+      )
+      return {
+        ok: true,
+        path: result.path,
+        entries: Array.isArray(result.entries) ? result.entries : [],
+        truncated: result.truncated === true,
       }
-    })()
+    } catch (e) {
+      return { ok: false, error: isApiError(e) ? e.code : 'E_NETWORK' }
+    }
   }, [sessionId, hub])
-
-  const openBrowser = useCallback((startPath?: string) => {
-    const current = activePath ?? presented[presented.length - 1]?.path ?? clickable[clickable.length - 1]?.path
-    const start = startPath ?? cwd ?? (current ? dirOf(current) : '.')
-    setTabState('files')
-    setHidden(false)
-    setManual(false)
-    setBrowser((state) => ({ ...state, open: true }))
-    if (start !== '') browse(start)
-  }, [activePath, presented, clickable, browse, cwd])
-
-  const browseUp = useCallback(() => {
-    if (browser.path === '' || browser.path === '/') return
-    browse(dirOf(browser.path))
-  }, [browser.path, browse])
-
-  const closeBrowser = useCallback(() => setBrowser((current) => ({ ...current, open: false })), [])
 
   return {
     visible: enabled && wide && !hidden,
@@ -375,27 +384,31 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     hidden,
     tab,
     selectedId,
+    activeDiffPath,
+    pendingUrl,
+    terminalReq,
     files,
     activePath,
     presented,
+    changes,
     subagents,
     supported,
     loading,
     error,
-    browser,
     openPanel,
     closePanel,
     togglePanel,
     setTab,
     selectSubagent,
+    openSubagent,
+    openDiff,
+    openTerminal,
+    openUrl,
     openFile,
     openPresented,
     setActiveFile,
     closeFile,
-    openBrowser,
-    browse,
-    browseUp,
-    closeBrowser,
+    listDirectory,
     refresh,
   }
 }

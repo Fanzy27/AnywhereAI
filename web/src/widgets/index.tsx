@@ -112,14 +112,15 @@ export function WidgetSchedule({ go, settings }: { go: PageProps['go']; settings
 // ---- WidgetTodos -----------------------------------------------------------
 
 export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
-  const { todos, toggleTodo } = useStore()
+  const { todos, toggleTodo, addTodo, toast } = useStore()
   const t = useT()
   const today = ymd(0)
   const limit = numSetting('todos', settings, 'limit')
   // single call site for the ▶ Start affordance: chip -> controlled launch dialog
   const [launching, setLaunching] = useState<TodoItem | null>(null)
+  const [draft, setDraft] = useState('')
 
-  const visible = useMemo(() => {
+  const allOpen = useMemo(() => {
     const prio = { high: 0, medium: 1, low: 2 } as const
     return todos
       .filter((x) => !x.done)
@@ -129,24 +130,48 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
         if (ad !== bd) return ad < bd ? -1 : 1
         return prio[a.priority ?? 'low'] - prio[b.priority ?? 'low']
       })
-      .slice(0, limit)
-  }, [todos, today, limit])
+  }, [todos, today])
 
-  if (!visible.length) return (
-    <WidgetShell id="todos" title={t('home.widget.todos')}>
-      <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
-    </WidgetShell>
-  )
+  const visible = useMemo(() => allOpen.slice(0, limit), [allOpen, limit])
+  const remaining = Math.max(0, allOpen.length - visible.length)
+
+  const submitQuickTodo = () => {
+    const text = draft.trim()
+    if (!text) return
+    addTodo({ text, due: today, by: 'human' })
+    setDraft('')
+    toast(t('home.todos.added'), { tone: 'ok' })
+  }
 
   return (
     <WidgetShell
       id="todos"
       title={t('home.widget.todos')}
-      action={<button className="wb-link" onClick={() => go('inbox')} aria-label={t('home.widget.todos')}><ChevronRightIc size={16} aria-hidden /></button>}
+      action={<button className="wb-link" onClick={() => go('docs', 'inbox/tasks')} aria-label={t('home.todos.openDoc')}><ChevronRightIc size={16} aria-hidden /></button>}
     >
-      <ul className="wb-todo-list">
-        {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
-      </ul>
+      <form className="wb-todo-add" onSubmit={(e) => { e.preventDefault(); submitQuickTodo() }}>
+        <input
+          className="wb-todo-add-in"
+          type="text"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder={t('home.todos.addPh')}
+          aria-label={t('home.todos.addPh')}
+        />
+        {draft.trim() && <Button variant="primary" size="sm" type="submit">{t('home.todos.addBtn')}</Button>}
+      </form>
+      {visible.length === 0 ? (
+        <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
+      ) : (
+        <ul className="wb-todo-list">
+          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
+        </ul>
+      )}
+      {remaining > 0 && (
+        <button type="button" className="wb-todo-more" onClick={() => go('docs', 'inbox/tasks')}>
+          {t('home.todos.more', { n: remaining })} <ChevronRightIc size={14} aria-hidden />
+        </button>
+      )}
       {launching && (
         <TodoLaunchPopover todo={launching} open onClose={() => setLaunching(null)} onLaunched={(r) => go('chat', r.sessionId)} />
       )}
@@ -344,8 +369,8 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
   const recent = useMemo(
     () =>
       [...files]
-        // the layout document itself is rewritten on every home edit; keep it out of "recent"
-        .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH)
+        // keep home layout, system config docs and AGENTS.md rule guides out of "recent"
+        .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH && n.zone !== 'system' && !n.path.startsWith('system/') && n.path !== 'AGENTS.md' && !n.path.endsWith('/AGENTS.md'))
         .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
         .slice(0, limit),
     [files, limit],
@@ -387,7 +412,7 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
 
 // ---- WidgetCapture ---------------------------------------------------------
 
-export function WidgetCapture() {
+export function WidgetCapture({ go }: { go: PageProps['go'] }) {
   const { addCapture, settled } = useStore()
   const t = useT()
   const [text, setText] = useState('')
@@ -433,7 +458,12 @@ export function WidgetCapture() {
       {recent.length > 0 && (
         <ul className="wb-capture-recent">
           {recent.map((s) => (
-            <li key={s.id} className="faint wb-capture-recent-row">{s.text}</li>
+            <li key={s.id} className="wb-capture-recent-row">
+              <button type="button" className="wb-capture-recent-btn faint" onClick={() => go('docs', s.docPath)}>
+                <span className="clamp-1">{s.text}</span>
+                <span className="wb-capture-dest">{s.docTitle}</span>
+              </button>
+            </li>
           ))}
         </ul>
       )}

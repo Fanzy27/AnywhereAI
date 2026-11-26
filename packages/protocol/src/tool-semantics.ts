@@ -123,22 +123,22 @@ function gitLabel(command: string): string {
   return (sub !== undefined && map[sub]) || 'Git'
 }
 
-// ── name tables ───────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── name tables (unified across Claude SDK, Codex, DSH, and all 17 Orca ACP agents) ──────────────────────────────────
 const NAME: Array<[RegExp, ToolCategory]> = [
-  [/^(?:bash|shell|exec|exec_command|run_command|local_shell|shell_command|terminal|powershell)$/i, 'shell'],
-  [/^(?:read|read_file|view|view_file|cat|open_file)$/i, 'read'],
-  [/^(?:write|write_file|create_file|create)$/i, 'write'],
-  [/^(?:edit|multiedit|multi_edit|str_replace_editor|str_replace_based_edit_tool|apply_patch|patch|replace|edit_file|fileChange|file_change)$/i, 'edit'],
-  [/^(?:notebookedit|notebook_edit|notebookread)$/i, 'notebook'],
-  [/^(?:grep|search|search_files|ripgrep|find_in_files|code_search)$/i, 'search'],
-  [/^(?:glob|find_files|file_search)$/i, 'glob'],
-  [/^(?:ls|list|list_dir|list_directory|list_files)$/i, 'list'],
-  [/^(?:webfetch|web_fetch|fetch|fetch_url|browse|open_url)$/i, 'web_fetch'],
-  [/^(?:websearch|web_search|webSearch)$/i, 'web_search'],
-  [/^(?:todowrite|todo_write|update_plan|todo_list|todolist)$/i, 'todo'],
-  [/^(?:exitplanmode|exit_plan_mode|enterplanmode|proposed_plan)$/i, 'plan'],
-  [/^(?:task|agent|subagent\.spawn|spawn_agent|spawnAgent|collab\.\w+|delegate_task)$/i, 'subagent'],
-  [/^(?:askuserquestion|ask_user_question|request_user_input|user_input)$/i, 'question'],
+  [/^(?:bash|shell|exec|exec_command|run_command|local_shell|shell_command|terminal|powershell|bash_local|local_bash|shell_exec|run_shell|run_shell_command|execute_command|run_terminal_cmd|cmd)$/i, 'shell'],
+  [/^(?:read|read_file|readFile|view|view_file|view_file_outline|cat|open_file|fs_read|vault_read|present_file|present_files)$/i, 'read'],
+  [/^(?:write|write_file|writeFile|create_file|create|fs_write|vault_write|write_to_file)$/i, 'write'],
+  [/^(?:edit|multiedit|multi_edit|edit_file|editFile|str_replace_editor|str_replace_based_edit_tool|apply_patch|patch|patch_file|replace|replace_in_file|replace_file_content|multi_replace_file_content|fileChange|file_change|fs_edit|fs_patch|vault_edit)$/i, 'edit'],
+  [/^(?:notebookedit|notebook_edit|notebookread|notebook_read)$/i, 'notebook'],
+  [/^(?:grep|grep_search|search|search_files|search_code|codebase_search|ripgrep|rg|find_in_files|code_search|fs_grep|fs_search|vault_search)$/i, 'search'],
+  [/^(?:glob|find_files|file_search|fs_glob|find_by_name)$/i, 'glob'],
+  [/^(?:ls|list|list_dir|list_directory|list_files|fs_list|dir)$/i, 'list'],
+  [/^(?:webfetch|web_fetch|fetch|fetch_url|fetch_webpage|browse|open_url|web_browse|read_url_content)$/i, 'web_fetch'],
+  [/^(?:websearch|web_search|webSearch|search_web)$/i, 'web_search'],
+  [/^(?:todowrite|todo_write|update_plan|todo_list|todolist|task_update|taskcreate|taskupdate|tasklist|write_todos)$/i, 'todo'],
+  [/^(?:exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode|proposed_plan)$/i, 'plan'],
+  [/^(?:task|agent|subagent\.spawn|subagent_spawn|subagent_wait|subagent_prompt|spawn|spawn_agent|spawnAgent|collab\.\w+|delegate|delegate_task|agent_ask|agent_dispatch)$/i, 'subagent'],
+  [/^(?:askuserquestion|ask_user_question|request_user_input|user_input|user_questions)$/i, 'question'],
 ]
 
 const CATEGORY_KIND: Record<ToolCategory, CoarseToolKind> = {
@@ -166,10 +166,16 @@ export function toolPaths(args: Record<string, unknown> | undefined, locations?:
   const push = (v: unknown): void => { const s = str(v); if (s !== undefined && !out.includes(s)) out.push(s) }
   for (const l of locations ?? []) push(l.path)
   if (args) {
-    for (const k of ['file_path', 'path', 'filePath', 'notebook_path', 'target_file', 'filename', 'fileName']) push(args[k])
-    for (const k of ['paths', 'files']) { const v = args[k]; if (Array.isArray(v)) for (const x of v) push(isObj(x) ? (x.path ?? x.file_path) : x) }
-    const edits = args.edits ?? args.changes
+    for (const k of ['file_path', 'path', 'filePath', 'filepath', 'file', 'target_file', 'target_path', 'notebook_path', 'filename', 'fileName']) push(args[k])
+    for (const k of ['paths', 'files']) { const v = args[k]; if (Array.isArray(v)) for (const x of v) push(isObj(x) ? (x.path ?? x.file_path ?? x.file) : x) }
+    const edits = args.edits ?? args.changes ?? args.replacementChunks
     if (Array.isArray(edits)) for (const e of edits) if (isObj(e)) push(e.path ?? e.file_path ?? e.file)
+    // Extract file paths from Codex `*** Begin Patch` or standard unified diff headers
+    const rawPatch = str(args.patch) ?? str(args.diff) ?? str(args.input)
+    if (rawPatch !== undefined && (rawPatch.includes('*** Update File:') || rawPatch.includes('*** Add File:') || rawPatch.includes('+++ '))) {
+      for (const m of rawPatch.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm)) push(m[1])
+      for (const m of rawPatch.matchAll(/^\+\+\+\s+(?:b\/)?(.+)$/gm)) if (m[1] !== '/dev/null') push(m[1])
+    }
   }
   return out.slice(0, 50)
 }
@@ -242,30 +248,140 @@ const MAX_DIFF_TEXT = 200_000
 const clip = (s: string): string => (s.length > MAX_DIFF_TEXT ? s.slice(0, MAX_DIFF_TEXT) : s)
 
 /**
+ * Parse a standard unified diff (`--- a/foo` / `+++ b/foo` / `@@`) OR a Codex `*** Begin Patch`
+ * (`*** Update File:` / `*** Add File:` / `*** Delete File:`) into `DerivedDiff[]` so every agent's
+ * patch tool renders real inline diffs and `+N -M` counts identically.
+ */
+export function parsePatchToDiffs(patchText: string, fallbackPath?: string): DerivedDiff[] {
+  if (!patchText || patchText.length > 500_000) return []
+  const out: DerivedDiff[] = []
+  // 1) Codex `*** Begin Patch` format
+  if (patchText.includes('*** Update File:') || patchText.includes('*** Add File:') || patchText.includes('*** Delete File:')) {
+    const sections = patchText.split(/^(?=\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+)/m)
+    for (const sec of sections) {
+      const hdr = /^\*\*\*\s+(Update|Add|Delete)\s+File:\s+(.+?)\r?\n([\s\S]*)$/.exec(sec)
+      if (!hdr) continue
+      const action = hdr[1]!
+      const filePath = hdr[2]!.trim()
+      const body = hdr[3]!
+      const oldLines: string[] = []
+      const newLines: string[] = []
+      for (const line of body.split('\n')) {
+        if (line.startsWith('*** End Patch') || line.startsWith('*** Move to:')) break
+        if (line.startsWith('@@')) continue
+        if (line.startsWith('-')) oldLines.push(line.slice(1))
+        else if (line.startsWith('+')) newLines.push(line.slice(1))
+        else if (line.startsWith(' ')) { oldLines.push(line.slice(1)); newLines.push(line.slice(1)) }
+      }
+      if (action === 'Add') out.push({ path: filePath, oldText: null, newText: clip(newLines.join('\n')) })
+      else if (action === 'Delete') out.push({ path: filePath, oldText: clip(oldLines.join('\n')), newText: '' })
+      else if (oldLines.length > 0 || newLines.length > 0) out.push({ path: filePath, oldText: clip(oldLines.join('\n')), newText: clip(newLines.join('\n')) })
+    }
+    return out
+  }
+  // 2) Standard unified diff (`--- a/...` / `+++ b/...`)
+  const lines = patchText.split('\n')
+  let curPath: string | undefined = fallbackPath
+  let oldLines: string[] = []
+  let newLines: string[] = []
+  let inHunk = false
+  const flush = (): void => {
+    if (curPath && (oldLines.length > 0 || newLines.length > 0)) {
+      out.push({ path: curPath, oldText: oldLines.length > 0 ? clip(oldLines.join('\n')) : null, newText: clip(newLines.join('\n')) })
+    }
+    oldLines = []; newLines = []; inHunk = false
+  }
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) { flush(); const m = / b\/(.+)$/.exec(line); curPath = m?.[1]?.trim() ?? curPath; continue }
+    if (line.startsWith('--- ')) { continue }
+    if (line.startsWith('+++ ')) {
+      const p = line.slice(4).trim().replace(/^b\//, '')
+      if (p !== '/dev/null' && p !== curPath) { flush(); curPath = p }
+      continue
+    }
+    if (line.startsWith('@@')) { inHunk = true; continue }
+    if (!inHunk) continue
+    if (line.startsWith('-')) oldLines.push(line.slice(1))
+    else if (line.startsWith('+')) newLines.push(line.slice(1))
+    else if (line.startsWith(' ')) { oldLines.push(line.slice(1)); newLines.push(line.slice(1)) }
+  }
+  flush()
+  return out
+}
+
+/**
  * File changes a call makes, read from its ARGUMENTS (so it works while the call is still running and for runtimes that
  * return no diff): Claude `Edit` (old_string/new_string), `MultiEdit` (edits[]), `Write` (content -> whole-file add),
- * Codex-style `changes[]` with a unified `diff` are left to the adapter (no `oldText/newText` pair to derive).
- * An `Edit` yields only the replaced fragment (we never read the file), which the diff view shows as the change.
+ * Codex `apply_patch` / `changes[]`, DSH `fs_edit`/`fs_patch`, and ACP `replace_in_file` / unified diff patches.
  */
 export function deriveDiffs(name: string, input: unknown): DerivedDiff[] {
   const sem = classifyTool(name, input)
   const args = toolArgs(input)
   if (!args || (sem.category !== 'edit' && sem.category !== 'write')) return []
   const path = sem.paths[0] ?? ''
-  if (path === '') return []
   const out: DerivedDiff[] = []
   const pair = (o: Record<string, unknown>, p: string): void => {
-    const oldText = typeof o.old_string === 'string' ? o.old_string : typeof o.old_str === 'string' ? o.old_str : typeof o.oldText === 'string' ? o.oldText : undefined
-    const newText = typeof o.new_string === 'string' ? o.new_string : typeof o.new_str === 'string' ? o.new_str : typeof o.newText === 'string' ? o.newText : undefined
+    if (!p) return
+    const oldText = typeof o.old_string === 'string' ? o.old_string : typeof o.old_str === 'string' ? o.old_str : typeof o.oldText === 'string' ? o.oldText : typeof o.targetContent === 'string' ? o.targetContent : typeof o.search === 'string' ? o.search : undefined
+    const newText = typeof o.new_string === 'string' ? o.new_string : typeof o.new_str === 'string' ? o.new_str : typeof o.newText === 'string' ? o.newText : typeof o.replacementContent === 'string' ? o.replacementContent : typeof o.replace === 'string' ? o.replace : undefined
     if (newText !== undefined) out.push({ path: p, oldText: oldText === undefined ? null : clip(oldText), newText: clip(newText) })
   }
-  if (Array.isArray(args.edits)) { for (const e of args.edits) if (isObj(e)) pair(e, path) }
-  else pair(args, path)
-  if (out.length === 0 && sem.category === 'write') {
-    const content = typeof args.content === 'string' ? args.content : typeof args.file_text === 'string' ? args.file_text : undefined
+  const editList = args.edits ?? args.replacementChunks
+  if (Array.isArray(editList)) {
+    for (const e of editList) if (isObj(e)) pair(e, str(e.path) ?? str(e.file_path) ?? path)
+  } else if (Array.isArray(args.changes)) {
+    for (const c of args.changes) {
+      if (!isObj(c)) continue
+      const cp = str(c.path) ?? str(c.file_path) ?? path
+      if (typeof c.diff === 'string') out.push(...parsePatchToDiffs(c.diff, cp))
+      else pair(c, cp)
+    }
+  } else if (path) {
+    pair(args, path)
+  }
+  if (out.length === 0) {
+    const rawPatch = str(args.patch) ?? str(args.diff) ?? (typeof args.input === 'string' ? args.input : undefined)
+    if (rawPatch) out.push(...parsePatchToDiffs(rawPatch, path || undefined))
+  }
+  if (out.length === 0 && sem.category === 'write' && path) {
+    const content = typeof args.content === 'string' ? args.content : typeof args.file_text === 'string' ? args.file_text : typeof args.text === 'string' ? args.text : typeof args.codeContent === 'string' ? args.codeContent : undefined
     if (content !== undefined) out.push({ path, oldText: null, newText: clip(content) })
   }
   return out
+}
+
+/**
+ * Single canonical producer normalizer shared by DSH `projector.mjs`, Node adapters, and `web-bridge.ts`:
+ * resolves toolKind, human title, file locations, and MCP server/tool once at the boundary.
+ */
+export interface CanonicalToolStart {
+  toolKind: CoarseToolKind
+  title?: string
+  locations?: Array<{ path: string }>
+  server?: string
+  toolName?: string
+  semantic: ToolSemantic
+}
+
+export function canonicalizeToolStart(
+  tool: string,
+  input?: unknown,
+  opts: ClassifyOptions = {},
+  locations?: ReadonlyArray<{ path: string }>,
+): CanonicalToolStart {
+  const semantic = classifyTool(tool, input, opts, locations)
+  const paths = semantic.paths
+  const locs = locations && locations.length > 0
+    ? locations.map((l) => ({ path: l.path }))
+    : paths.length > 0 ? paths.slice(0, 12).map((path) => ({ path })) : undefined
+  const title = semantic.target ? semantic.target.slice(0, 120) : undefined
+  return {
+    toolKind: semantic.kind,
+    ...(title !== undefined ? { title } : {}),
+    ...(locs !== undefined ? { locations: locs } : {}),
+    ...(semantic.mcp ? { server: semantic.mcp.server, toolName: semantic.mcp.tool } : {}),
+    semantic,
+  }
 }
 
 /** Todo / plan entries of a `TodoWrite`-style call (`todos:[{content,status}]`, Codex `plan:[{step,status}]`). */
