@@ -108,6 +108,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-11-26 | （本次，未提交） | **Claude fork 超时修复**：真实 hub 调用 `POST /sessions/:id/fork` 返回 502 `E_OUTCOME_UNKNOWN`，根因是恢复的 Claude 进程在首个用户消息前不发 `system/init`，`whenEngineRef()` 一直等待，adapter fork 20s 超时。`doStart` 现在在 `--resume <engineRef>` 时立即把 `cliSessionId` 设为平台传入的 engineRef，并补 resume 回归测试。node 116（115 pass + 1 skipped）。 |
 | 2026-11-26 | （本次，未提交） | **Claude Code 原生 fork 修复**：此前适配器把 `fork` 固定为 `none`/`unverified`，聊天侧栏把 Claude 的 Fork 置灰。现在 `ClaudeSession.fork()` 在源回合空闲后定位 Claude 的持久 JSONL transcript（`CLAUDE_CONFIG_DIR`/`~/.claude/projects/*/<id>.jsonl`），复制到新的 UUID 文件并把 `sessionId` 字段改写为新 id，返回 `forkRef`；hub 用该 id 打开新会话，等价于 CLI `--fork-session` 的新身份，不需要合成模型回合。capability 改为 `fork:'native'`、`forkProbe:'verified'`；`ask` 仍为空（没有 side-chat）。验证：node 115（114 pass + 1 skipped），新增 transcript 克隆单测；真实本机 claude 2.1.330 的会话文件复制后用 `--resume` 成功。 |
 | 2026-11-26 | （本次，未提交） | **子智能体目录/等待行修复 + 完整运行时装包**：提交 `9d1beec`（Codex `listSubagents` 本地目录、侧栏从 collab receivers 派生、wait 行始终可展开并显示子智能体纯文本回答、`/root/x` 名称格式化）。确认用户侧“打包完成”只 rsync 了 `Resources/web`，App 内 `Resources/runtime` 仍是 14:48 的旧副本（无 `listSubagents`/`formatAgentName`）；本次用 electron-builder 完整重打包，包内 runtime 两个标记均为 1，web `index-D4cH9Z56.js`。core 部署 `subcat-nov26`，App 进程重启；Anywhere/DSH/Claude Code/Codex 均 online。之前启动的 62125 不是完整包；当前 84508 才是。 |
 | 2026-11-26 | （本次，未提交） | **滚动到顶自动加载部署**：提交 `fa4408a`；顶部自动触发 + in-flight 转圈，桌面/Bot 滚动验收各 8/8。部署 core `autohistory-nov26`、桌面 `index-qNoh0sRJ.js`，重启 core/App；Anywhere/DSH/Claude Code/Codex 均 online。Android 2.4 APK 仍是旧 Web，需要重打 2.5 才能包含此改动。 |

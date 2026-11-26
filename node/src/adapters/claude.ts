@@ -216,7 +216,9 @@ class ClaudeSession implements AdapterSession {
     if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
     // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
     const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
-    if (opts.engineRef !== undefined) args.push('--resume', opts.engineRef)
+    // A resumed CLI does not emit system/init until its first user message. The platform's engineRef is already the
+    // authoritative id, so publish it immediately; waiting for init made `fork` (and any whenEngineRef caller) time out.
+    if (opts.engineRef !== undefined) { this.cliSessionId = opts.engineRef; args.push('--resume', opts.engineRef) }
     if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
     if (opts.mode !== undefined) args.push('--permission-mode', MODE_FLAG[opts.mode])
     if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)

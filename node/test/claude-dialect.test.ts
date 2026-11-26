@@ -103,3 +103,13 @@ test('claude native fork clones the persisted transcript to a fresh engine id', 
     assert.ok(!target.includes('"sessionId":"sess-1"'))
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })
+
+
+test('claude resumed sessions expose their engineRef before system/init (fork must not wait for a prompt)', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-resume-')))
+  const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: join(d, 'log') } })
+  try {
+    const s = await a.open({ sessionId: 's-resume', cwd: d, engineRef: 'resume-1' })
+    assert.equal(s.engineRef(), 'resume-1')
+  } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
+})
