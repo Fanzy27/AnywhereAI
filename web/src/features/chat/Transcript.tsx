@@ -482,18 +482,21 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
   }, [blocks, chiefSession])
   const blockIndex = useMemo(() => new Map(blocks.map((b, i) => [b, i])), [blocks])
   const toBottom = (smooth = false) => { const el = scroller.current; if (!el) return; el.scrollTo({ top: el.scrollHeight, behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto' }); stick.current = true; setAway(false); setFresh(0) }
-  const onScroll = () => {
-    const el = scroller.current; if (!el) return
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    stick.current = near; setAway(!near); if (near) setFresh(0)
-    remember()
-  }
-  // No manual control: reaching the top (or a first block shorter than the viewport) loads the next block automatically.
   const loadOlderNow = () => {
     lastOlderLoad.current = Date.now()
     const el = scroller.current
     if (el) anchor.current = { h: el.scrollHeight, top: el.scrollTop }
     onLoadOlder?.()
+  }
+  const onScroll = () => {
+    const el = scroller.current; if (!el) return
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    stick.current = near; setAway(!near); if (near) setFresh(0)
+    remember()
+    // Reaching the top starts the next page automatically. The spinner is rendered while `loadingHistory` is true;
+    // keep a small cooldown so one gesture cannot request two blocks before React has applied the loading state.
+    if (el.scrollTop <= 32 && !near && hasMoreHistory && !loadingHistory && onLoadOlder !== undefined
+      && Date.now() - lastOlderLoad.current > 450) loadOlderNow()
   }
 
   // Land at the tail ONCE per mounted conversation (first content paint). A later `loading` flip (cache paint -> revalidation,
@@ -593,9 +596,6 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
           pendingSend ? <div className="chat-msgs" ref={inner} data-lang={lang}><OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} /></div> : empty
         ) : (
           <div className="chat-msgs" ref={inner} data-lang={lang}>
-            {hasMoreHistory && !loadingHistory && <div className="cx-history">
-              <button type="button" className="cx-history-more" onClick={loadOlderNow}>{t('cx.history.loadMore')}</button>
-            </div>}
             {loadingHistory && <div className="cx-history" role="status">
               <span className="cx-history-loading"><Loader2 size={14} className="cx-spin" aria-hidden />{t('cx.history.loading')}</span>
             </div>}

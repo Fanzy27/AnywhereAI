@@ -188,10 +188,8 @@
 .cx-model-note { font-size: var(--fs-xs); color: var(--text-2); max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cx-args-live { opacity: .85; border-left: 2px solid var(--line); }
 .cx-unknown { margin: 2px 0; }
-/* Chunked history: the top row is either a quiet "load earlier" trigger or the in-flight spinner. */
+/* Chunked history: reaching the top auto-loads an older block; the top row is the in-flight spinner. */
 .cx-history { display:flex; justify-content:center; padding: 6px 0 10px; }
-.cx-history-more { border:0; background:none; cursor:pointer; font:inherit; font-size: var(--dsh-content-font-size-secondary,13px); color: var(--dsw-alias-label-tertiary); }
-.cx-history-more:hover { color: var(--dsw-alias-label-secondary); text-decoration: underline; }
 .cx-history-loading { display:inline-flex; align-items:center; gap:6px; font-size: var(--dsh-content-font-size-secondary,13px); color: var(--dsw-alias-label-tertiary); }
 .cx-spin { animation: cx-spin 900ms linear infinite; }
 @keyframes cx-spin { to { transform: rotate(360deg); } }
@@ -705,11 +703,9 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   .page.chat .chat-msg-you { padding-left: 14px; }
 }
 
-/* Older history now loads only on an explicit click; the viewport stays anchored (no auto-fill loop or scroll jumps). */
+/* Older history auto-loads at the top; the viewport stays anchored while the spinner/prepend rows change. */
 .page.chat .chat-scroll { overflow-anchor: none; }
 .page.chat .cx-history { display: flex; justify-content: center; padding: 4px 0 8px; }
-.cx-history-more { border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 22px; padding: 3px 12px; cursor: pointer; }
-.cx-history-more:hover { background: var(--dsw-alias-interactive-bg-hover); }
 
 /* Bot message metadata/actions sit on the right side of the bubble and appear only on hover. */
 @media (min-width: 720px) {
