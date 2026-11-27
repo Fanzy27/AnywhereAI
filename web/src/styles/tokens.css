@@ -1,5 +1,7 @@
 /* Design tokens. Pages must only use these variables (DESIGN.md §5). */
 :root {
+  /* AnywhereAI brand tile (app icon): ink blue with an ivory ribbon mark */
+  --brand-ink: #283654; --brand-ivory: #f1e9db;
   color-scheme: light;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;

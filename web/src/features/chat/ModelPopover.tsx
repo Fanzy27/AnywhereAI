@@ -14,7 +14,7 @@
  *    cleanly to the left when near the right viewport edge, and clamping vertically).
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 

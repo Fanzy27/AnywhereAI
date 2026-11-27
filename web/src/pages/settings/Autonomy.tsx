@@ -1,4 +1,4 @@
-import { Lock } from 'lucide-react'
+import { Lock } from '../../ui/icons'
 import { Button, Card, Pill, Progress, SectionHeader } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { setPrefs, usePrefs, type Autonomy as A } from './prefs'

@@ -24,7 +24,8 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { AlertCircle, Check, CircleHelp, Loader2, ShieldQuestion, X } from 'lucide-react'
+import { AlertCircle, CircleHelp, Loader2, ShieldQuestion } from 'lucide-react'
+import { Check, X } from '../../ui/icons'
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { useStore } from '../../lib/store'

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { FolderOpen, Info, RotateCcw, WifiOff } from 'lucide-react'
+import { FolderOpen, RotateCcw, WifiOff } from 'lucide-react'
+import { Info } from '../../ui/icons'
 import type { TodoApproval, TodoItem, TodoLaunchMode } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'

@@ -4,17 +4,8 @@
  * Single-method sources: 1. Sign in / Connect -> 2. Pick what to watch.
  */
 import { useEffect, useRef, useState } from 'react'
-import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  FileUp,
-  Lock,
-  MessageCircle,
-  PlugZap,
-  ShieldAlert,
-} from 'lucide-react'
+import { ArrowLeft, ArrowRight, CheckCircle2, FileUp, PlugZap, ShieldAlert } from 'lucide-react'
+import { Check, Lock, MessageCircle } from '../../ui/icons'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { isApiError } from '../../lib/api/client'
 import { getHub, useHub } from '../../lib/api/hub'

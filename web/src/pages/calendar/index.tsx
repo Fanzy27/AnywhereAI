@@ -4,7 +4,8 @@
  * The one question this screen answers: "What's on my plate in this period, and where does it clash?"
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { CalendarPlus, CalendarX2, ChevronLeft, ChevronRight, X } from 'lucide-react'
+import { CalendarPlus, CalendarX2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { NOW } from '../../lib/clock'
 import { localIso } from '../../data/mock'

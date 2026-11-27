@@ -1,15 +1,18 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, Check, Cloud, Laptop, Monitor, Smartphone, Tablet, X, Cpu, Terminal, Server, Sparkles, type LucideIcon } from 'lucide-react'
+import { Cloud, Monitor, Tablet, Cpu, type LucideIcon } from 'lucide-react'
+import { Bot, Check, Laptop, Smartphone, X, Terminal, Server, AiMark } from './icons'
 import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
+import { BrandIcon, brandOfAgent, PLATFORM_BRAND, type Brand } from './brands'
+export { BrandIcon, brandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }
 
 /* ---------- Button ---------- */
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; block?: boolean; icon?: LucideIcon }
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; block?: boolean; icon?: IconComponent }
 export function Button({ variant = 'secondary', size = 'md', block, icon: Icon, className, children, ...rest }: BtnProps) {
   return (
     <button className={cx('btn', `btn-${variant}`, size !== 'md' && `btn-${size}`, block && 'btn-block', className)} {...rest}>
@@ -48,12 +51,23 @@ export function StatusLabel({ state, kind = 'agent' }: { state: AgentState | Dev
 }
 
 /* ---------- Icons for platform / agent ---------- */
-export const platformIcon: Record<Platform, LucideIcon> = { macos: Laptop, windows: Monitor, linux: Monitor, android: Smartphone, ios: Tablet, web: Cloud }
+/** Icon component shape shared by lucide icons and brand marks (platform marks use the vendor logo, see ui/brands.tsx). */
+export type IconComponent = (props: { size?: number | string; className?: string; strokeWidth?: number | string; 'aria-hidden'?: boolean | 'true' | 'false' }) => ReactNode
+const brandMark = (brand: Brand): IconComponent => function PlatformMark({ size = 16, className }) {
+  return <BrandIcon brand={brand} variant="mono" size={size} className={className} />
+}
+const PLATFORM_GENERIC: Record<Platform, LucideIcon> = { macos: Laptop, windows: Monitor, linux: Monitor, android: Smartphone, ios: Tablet, web: Cloud }
+export const platformIcon: Record<Platform, IconComponent> = Object.fromEntries(
+  (Object.keys(PLATFORM_GENERIC) as Platform[]).map((p) => [p, PLATFORM_BRAND[p] ? brandMark(PLATFORM_BRAND[p]!) : PLATFORM_GENERIC[p]]),
+) as Record<Platform, IconComponent>
 export function DeviceTile({ platform, size = 'md' }: { platform: Platform; size?: 'sm' | 'md' | 'lg' }) {
   const I = platformIcon[platform]; return <span className={cx('tile', `tile-${size}`)} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
-export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'>; size?: 'sm' | 'md' | 'lg' }) {
-  const I = agent.kind === 'super' ? Sparkles : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
+export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'> & Partial<Pick<Agent, 'id' | 'name' | 'model'>>; size?: 'sm' | 'md' | 'lg' }) {
+  // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
+  const brand = brandOfAgent(agent)
+  if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={size === 'sm' ? 15 : 19} /></span>
+  const I = agent.kind === 'super' ? AiMark : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
   return <span className={cx('tile', `tile-${size}`, 'tile-agent')} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
 

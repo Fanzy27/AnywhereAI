@@ -3,7 +3,8 @@
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
 import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { Activity, Check, ChevronDown, Copy, FileText, GitFork, Reply, Sparkles } from 'lucide-react'
+import { Activity, Reply } from 'lucide-react'
+import { Check, ChevronDown, Copy, FileText, GitFork, AiMark } from '../../ui/icons'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
@@ -101,7 +102,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
     return (
       <div className="chat-msg chat-msg-chief" data-orca-gidx={groupIndex}>
         <div className="chat-who">
-          <Sparkles size={13} aria-hidden />
+          <AiMark size={13} aria-hidden />
           <b>{t('chat.from.chief')}</b>
         </div>
         <div className="chat-text">{n.text}</div>

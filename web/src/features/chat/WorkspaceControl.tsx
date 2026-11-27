@@ -4,7 +4,8 @@
  *  Every request carries the session agent's deviceId — a workspace belongs to one device only. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
-import { Check, ChevronDown, Folder, FolderOpen, House } from 'lucide-react'
+import { FolderOpen } from 'lucide-react'
+import { Check, ChevronDown, Folder, House } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'

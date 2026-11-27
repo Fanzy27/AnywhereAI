@@ -2,7 +2,7 @@
  * Mobile first-run: server connection only, with inline language toggle and clear 2-step guidance.
  */
 import { useState } from 'react'
-import { Sparkles } from 'lucide-react'
+import { AiMark } from '../../ui/icons'
 import { Button, ScanCodeButton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -59,7 +59,7 @@ export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
     <div className="mobile-setup">
       <div className="mobile-setup-card">
         <div className="row between" style={{ alignItems: 'center' }}>
-          <span className="mobile-setup-badge"><Sparkles size={13} aria-hidden />AnywhereAI</span>
+          <span className="mobile-setup-badge"><AiMark size={13} aria-hidden />AnywhereAI</span>
           <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
             <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
             <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>

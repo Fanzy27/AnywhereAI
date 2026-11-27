@@ -4,7 +4,8 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Bell, Bot, CalendarClock, CalendarDays, Cloud, ChevronRight, Database, Info, LayoutDashboard, Palette, Radio, Smartphone, Sparkles, type LucideIcon } from 'lucide-react'
+import { CalendarClock, Cloud, Database, LayoutDashboard, Palette, type LucideIcon } from 'lucide-react'
+import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Smartphone, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -96,7 +97,7 @@ export default function Page({ param, go }: PageProps) {
   const open = (s: SectionId) => go('settings', s)
   const onboardCard = (
     <button className="settings-onboard" onClick={() => go('settings', 'onboarding')}>
-      <span className="tile tile-accent" aria-hidden><Sparkles size={18} strokeWidth={1.75} /></span>
+      <span className="tile tile-accent" aria-hidden><AiMark size={18} strokeWidth={1.75} /></span>
       <span className="grow stack"><strong>{t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first')}</strong><span className="settings-hint">{t('settings.onboard.sub')}</span></span>
       <ChevronRight size={18} strokeWidth={1.8} aria-hidden />
     </button>
@@ -118,7 +119,7 @@ export default function Page({ param, go }: PageProps) {
         <div className="page settings ph-more">
           <ul className="ph-group">
             <li><button type="button" className="ph-row ph-hero" onClick={() => open('server')}>
-              <span className="ph-hero-mark" aria-hidden><Sparkles size={24} strokeWidth={1.9} /></span>
+              <span className="ph-hero-mark" aria-hidden><AiMark size={38} strokeWidth={1.5} /></span>
               <span className="ph-row-copy"><span className="ph-row-title">AnywhereAI</span><span className="ph-row-sub"><span className={cx('ph-status-dot', hubOn && 'is-on')} />{sums.server}</span></span>
               <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
             </button></li>
@@ -132,7 +133,7 @@ export default function Page({ param, go }: PageProps) {
               <h3 className="ph-sec" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
               <ul className="ph-group has-tiles">
                 {g.items.map((i) => row(i.id, i.icon, TILE[i.id], t(`settings.sec.${i.id}`), () => open(i.id)))}
-                {g.id === 'app' && row('onboarding', Sparkles, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
+                {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
               </ul>
             </section>
           ))}

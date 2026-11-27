@@ -1,6 +1,7 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Plus, ArrowUp, Square, X, FileText, Mic, SlidersHorizontal } from 'lucide-react'
+import { Square } from 'lucide-react'
+import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'

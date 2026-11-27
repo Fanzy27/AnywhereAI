@@ -15,7 +15,7 @@ import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
-import { Button, Overlay, Segmented } from '../../ui'
+import { BrandIcon, Button, Overlay, Segmented, brandOfAgent } from '../../ui'
 import type { PageProps } from '../../App'
 import { useLiveAgents } from '../live/useLive'
 import { errText } from '../live/errors'
@@ -171,6 +171,7 @@ export function BotCreate({ open, onClose, go, onCreated }: {
                       <input type="checkbox" checked={connected || chosen.includes(a.id)} disabled={connected || !canConnect || connecting}
                         onChange={(e) => setChosen((current) => e.target.checked ? [...current, a.id] : current.filter((x) => x !== a.id))}
                         aria-label={a.name} />
+                      {(() => { const b = brandOfAgent({ id: a.id, name: a.name, kind: 'cli' }); return b ? <BrandIcon brand={b} size={18} /> : null })()}
                       <span className="grow clamp-1">{a.name}{a.version ? <span className="muted"> · {a.version}</span> : null}</span>
                       <span className={connected ? 'chat-bot-kind' : 'muted'}>{status}</span>
                     </li>

@@ -3,7 +3,8 @@
  * Uses WeakMap-cached diff stats (`engine/toolEngine.ts`) so unchanged ToolNodes incur zero recomputation.
  */
 import { memo, useMemo, useState } from 'react'
-import { ChevronDown, FileDiff, FilePlus2 } from 'lucide-react'
+import { FileDiff, FilePlus2 } from 'lucide-react'
+import { ChevronDown } from '../../ui/icons'
 import { toolDiffs, type TNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { buildTurnDiffRollup } from './engine/toolEngine'

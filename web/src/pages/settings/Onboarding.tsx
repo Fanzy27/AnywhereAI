@@ -5,7 +5,8 @@
  * Secrets stay in transient inputs or the desktop main process.
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, Cloud, FolderOpen, Laptop, Link2, Plug, RefreshCw, Sparkles } from 'lucide-react'
+import { ArrowLeft, Cloud, FolderOpen, Link2 } from 'lucide-react'
+import { Check, Laptop, Plug, RefreshCw, AiMark } from '../../ui/icons'
 import { Button, Pill, ScanCodeButton, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
@@ -274,7 +275,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     <div className="onb" ref={root} role="dialog" aria-modal="true" aria-label={t('onboarding.title')}>
       <header className="onb-top">
         <div className="row gap-2" style={{ alignItems: 'center' }}>
-          <span className="onb-brand-mark" aria-hidden><Sparkles size={15} strokeWidth={2} /></span>
+          <span className="onb-brand-mark" aria-hidden><AiMark size={15} strokeWidth={2} /></span>
           <strong className="onb-brand">AnywhereAI</strong>
         </div>
         {!done && !paused && (
@@ -340,7 +341,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                       <>
                         <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
                           <div className="row gap-2" style={{ alignItems: 'center' }}>
-                            <Sparkles size={16} aria-hidden />
+                            <AiMark size={16} aria-hidden />
                             <strong>{t('live.server.agent.title')}</strong>
                           </div>
                           <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => setAgentSetupOpen(false)}>
@@ -398,7 +399,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                         <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
                           <div className="row gap-2 wrap">
                             <ScanCodeButton disabled={busy} onResult={(value) => { setJoinInput(value); setConnection(null) }} />
-                            <Button variant="ghost" size="sm" icon={Sparkles} onClick={() => setAgentSetupOpen(true)}>
+                            <Button variant="ghost" size="sm" icon={AiMark} onClick={() => setAgentSetupOpen(true)}>
                               {t('first.join.agent')}
                             </Button>
                           </div>

@@ -5,7 +5,8 @@
  * ONE clean top activity bar integrated into the frameless window titlebar slot (Explorer / Changes / Subagents /
  * Terminal / Browser), zero duplicate tab bars, zero legacy DSH Start/WindowBar dock.
  */
-import { Bot, Files, GitBranch, Globe, Maximize2, Minimize2, TerminalSquare, type LucideIcon } from 'lucide-react'
+import { Files, GitBranch, Maximize2, Minimize2, TerminalSquare, type LucideIcon } from 'lucide-react'
+import { Bot, Globe } from '../../ui/icons'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'

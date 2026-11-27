@@ -3,7 +3,8 @@
 // inline code, code fences, bold/italic, [[wikilinks]], [links](url), tables, ```query blocks (live tasks from the store),
 // and agent provenance markers  <!-- agent:名字@35m -->  which are hidden and shown as a purple bar + "written by … · undo".
 import { Fragment, useState, type ReactNode } from 'react'
-import { Check, Info, Sparkles, TriangleAlert, Undo2 } from 'lucide-react'
+import { Undo2 } from 'lucide-react'
+import { Check, Info, AiMark, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
 import { useStore } from '../../lib/store'
@@ -163,7 +164,7 @@ function AgentWrap({ as: Tag = 'div', mark, from, to, ctx, className, data, chil
       <span className="sr-only"> ({t('docs.ab.by', { agent: mark.name, when })})</span>
       {open && (
         <span className="docs-abpop" role="group" aria-label={t('docs.ab.by', { agent: mark.name, when })}>
-          <span className="agent-mark"><Sparkles size={12} aria-hidden /> {t('docs.ab.by', { agent: mark.name, when })}</span>
+          <span className="agent-mark"><AiMark size={12} aria-hidden /> {t('docs.ab.by', { agent: mark.name, when })}</span>
           {ctx.onUndoAgent && <Button size="sm" variant="secondary" icon={Undo2} onClick={() => ctx.onUndoAgent!(from, to, mark.name)}>{t('docs.ab.undo')}</Button>}
         </span>
       )}
@@ -201,7 +202,7 @@ export function QueryBlock({ text }: { text: string }) {
             <Check_ checked={x.done} onChange={() => toggleTodo(x.id)} label={x.text} />
             <span className={cx('grow', x.done && 'docs-struck')}>{x.text}</span>
             {x.due && <span className={cx('docs-due', x.due < today && !x.done && 'is-late')}>{x.due.slice(5)}</span>}
-            {x.by === 'agent' && <Sparkles size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
+            {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
           </li>
         ))}
       </ul>
@@ -260,7 +261,7 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
         return b.ordered ? <ol className={cls} start={b.items[0]?.num}>{items}</ol> : <ul className={cls}>{items}</ul>
       }
       case 'quote': {
-        const Ic = b.callout === 'agent' ? Sparkles : b.callout === 'warn' ? TriangleAlert : Info
+        const Ic = b.callout === 'agent' ? AiMark : b.callout === 'warn' ? TriangleAlert : Info
         const content = (
           <>
             {b.callout && <div className="docs-callout-t"><Ic size={14} aria-hidden /> <span>{b.title ?? t(`docs.callout.${b.callout}`)}</span></div>}

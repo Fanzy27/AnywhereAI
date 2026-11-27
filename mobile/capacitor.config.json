@@ -17,7 +17,7 @@
     },
     "LocalNotifications": {
       "smallIcon": "ic_stat_icon",
-      "iconColor": "#4A56E2"
+      "iconColor": "#283654"
     },
     "Keyboard": {
       "resize": "none",

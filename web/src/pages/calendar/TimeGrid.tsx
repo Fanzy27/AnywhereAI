@@ -1,7 +1,7 @@
 // 24-hour time grid used by the week / day / three-day views. Events are placed with percentages of the 24h body
 // (top = minutes/1440), overlapping events are split into side-by-side columns, and desktop mouse users can drag to reschedule.
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type PointerEvent as RPointerEvent } from 'react'
-import { AlertTriangle } from 'lucide-react'
+import { AlertTriangle } from '../../ui/icons'
 import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
 import { cx } from '../../ui'

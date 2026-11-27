@@ -1,19 +1,8 @@
 /**
  * Semantic file-type & folder icons for the Orca-style File Explorer and Source Control panels.
  */
-import {
-  File,
-  FileCode2,
-  FileJson,
-  FileSpreadsheet,
-  FileTerminal,
-  FileText,
-  Folder,
-  FolderOpen,
-  Image,
-  Settings2,
-  type LucideIcon,
-} from 'lucide-react'
+import { File, FileCode2, FileJson, FileSpreadsheet, FileTerminal, FolderOpen, Image, Settings2, type LucideIcon } from 'lucide-react'
+import { FileText, Folder } from '../../ui/icons'
 import { cx } from '../../ui'
 
 interface FileIconSpec {

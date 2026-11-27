@@ -1,6 +1,6 @@
 /** Shared monitoring target selector & per-target note editor. */
 import { useState } from 'react'
-import { Plus } from 'lucide-react'
+import { Plus } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
 import { Button, cx } from '../../ui'

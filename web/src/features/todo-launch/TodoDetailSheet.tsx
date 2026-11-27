@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { FileText, Play, X } from 'lucide-react'
+import { Play } from 'lucide-react'
+import { FileText, X } from '../../ui/icons'
 import type { DocNode, TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'

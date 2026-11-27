@@ -13,23 +13,8 @@
  *  - Every row and group is `React.memo`-isolated on Copy-on-Write `TNode` references from `TranscriptFolder`.
  */
 import { Fragment, createContext, memo, useContext, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import {
-  AlertCircle,
-  Bot,
-  Brain,
-  CircleHelp,
-  ExternalLink,
-  FilePen,
-  FileText,
-  Globe,
-  Layers,
-  ListChecks,
-  PanelRightOpen,
-  Search,
-  Terminal,
-  TerminalSquare,
-  Wrench,
-} from 'lucide-react'
+import { AlertCircle, Brain, CircleHelp, ExternalLink, FilePen, Layers, ListChecks, PanelRightOpen, TerminalSquare, Wrench } from 'lucide-react'
+import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
 import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree, diffTotals } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics.ts'

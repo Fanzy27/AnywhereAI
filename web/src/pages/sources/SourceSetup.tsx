@@ -4,20 +4,8 @@
  * opens `SourceSetupModal` to guide the user step by step.
  */
 import { useEffect, useRef, useState } from 'react'
-import {
-  ArrowRight,
-  CheckCircle2,
-  Cloud,
-  Hash,
-  Laptop,
-  Mail,
-  MessageCircle,
-  MessageSquare,
-  Mic,
-  Send,
-  Webhook,
-  X,
-} from 'lucide-react'
+import { ArrowRight, CheckCircle2, Cloud, Webhook } from 'lucide-react'
+import { Laptop, MessageCircle, Mic, X } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import {
   sourcesApi,
@@ -31,24 +19,25 @@ import {
   type SourceKind,
   type SourceProvider,
 } from '../../lib/api/sources'
-import { Button, cx } from '../../ui'
+import { Button, brandIcon, cx } from '../../ui'
 import { SourceSetupModal } from './SourceSetupModal'
 
+/** Each connected service shows its own mark (ui/brands.tsx); generic kinds (meeting, webhook) keep line icons. */
 export const KIND_ICONS: Record<string, typeof MessageCircle> = {
-  wechat: MessageCircle,
-  feishu: MessageSquare,
-  email: Mail,
-  outlook: Mail,
-  telegram: Send,
-  slack: Hash,
-  discord: MessageCircle,
+  wechat: brandIcon('wechat'),
+  feishu: brandIcon('feishu'),
+  email: brandIcon('gmail'),
+  outlook: brandIcon('microsoft'),
+  telegram: brandIcon('telegram'),
+  slack: brandIcon('slack'),
+  discord: brandIcon('discord'),
   meeting: Mic,
   webhook: Webhook,
-  dingtalk: MessageCircle,
-  wecom: MessageCircle,
-  qq: MessageCircle,
-  whatsapp: MessageCircle,
-  imessage: MessageCircle,
+  dingtalk: brandIcon('dingtalk'),
+  wecom: brandIcon('wecom'),
+  qq: brandIcon('qq'),
+  whatsapp: brandIcon('whatsapp'),
+  imessage: brandIcon('imessage'),
 }
 
 const CLOUD_KINDS: SourceKind[] = ['email', 'outlook', 'feishu', 'wechat', 'slack', 'discord', 'telegram']

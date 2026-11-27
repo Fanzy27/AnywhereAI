@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Check, ChevronDown, ExternalLink, FileDiff, PenLine, ShieldAlert, Undo2, Cpu, Quote } from 'lucide-react'
+import { ExternalLink, FileDiff, ShieldAlert, Undo2, Cpu, Quote } from 'lucide-react'
+import { Check, ChevronDown, PenLine } from '../ui/icons'
 import type { InboxItem } from '../data/types'
 import { useStore } from '../lib/store'
 import { useLang, useT } from '../lib/i18n'

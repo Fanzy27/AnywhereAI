@@ -6,7 +6,8 @@
  * tabular +N −M counts, inline syntax-colored DiffBlock expansion, and 1-click open full file in Explorer.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, ExternalLink, GitBranch, ListCollapse } from 'lucide-react'
+import { ExternalLink, GitBranch, ListCollapse } from 'lucide-react'
+import { ChevronDown, ChevronRight } from '../../ui/icons'
 import { DiffBlock } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'

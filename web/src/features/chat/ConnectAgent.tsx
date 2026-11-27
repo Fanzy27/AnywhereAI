@@ -1,10 +1,11 @@
 /** "Connect an agent": engines detected per device (Claude Code, Codex, DSH, generic ACP) with ready / sign-in state. Mock detection; swap for AgentAdapter.detect(). */
 import { useState } from 'react'
-import { Check, Copy, KeyRound, Plug } from 'lucide-react'
+import { KeyRound } from 'lucide-react'
+import { Check, Copy, Plug } from '../../ui/icons'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { ENGINES, mockDetect, type DetectState } from '../../lib/agentAdapter'
-import { Button, Dot, Overlay, cx } from '../../ui'
+import { Button, Dot, Overlay, cx, BrandIcon, brandOfAgent } from '../../ui'
 import './chat-ext.css'
 
 const DOT: Record<DetectState, 'ok' | 'waiting_user' | 'offline' | 'idle'> = { ready: 'ok', needs_login: 'waiting_user', missing: 'offline', unknown: 'idle' }
@@ -29,6 +30,7 @@ export function ConnectAgent({ open, onClose, onUse }: { open: boolean; onClose:
                 const offline = d.state === 'offline'
                 return <li key={e.engineId} className={cx('cx-engine', rescanning && 'is-scan')}>
                   <Dot state={offline ? 'offline' : DOT[e.state]} />
+                  {(() => { const b = brandOfAgent({ id: spec.id, name: spec.name, kind: 'cli' }); return b ? <BrandIcon brand={b} size={20} /> : null })()}
                   <span className="grow"><b>{spec.name}</b>{e.version && <span className="muted"> {e.version}</span>}<br /><small className="muted">{t(`cx.engine.${e.state}`)}{e.path && !offline ? ` · ${e.path}` : ''}</small></span>
                   {!offline && e.state === 'ready' && <Button size="sm" variant="ghost" onClick={() => { onUse?.(d.id, spec.id); onClose() }}><Plug size={14} aria-hidden /> {t('cx.connect.use')}</Button>}
                   {!offline && e.state === 'needs_login' && <Button size="sm" variant="ghost" onClick={() => copy(spec.loginHint)}><KeyRound size={14} aria-hidden /> {t('cx.connect.login')}</Button>}

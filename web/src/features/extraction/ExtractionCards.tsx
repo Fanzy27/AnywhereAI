@@ -6,7 +6,8 @@
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
 import { useEffect, useState, type ReactNode } from 'react'
-import { ChevronDown, Quote } from 'lucide-react'
+import { Quote } from 'lucide-react'
+import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'

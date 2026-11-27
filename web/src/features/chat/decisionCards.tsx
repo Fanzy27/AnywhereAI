@@ -17,7 +17,8 @@
  * request resolved locally — the panel disappears when `question.resolve` / `app_resolved` folds.
  */
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp } from 'lucide-react'
+import { ChevronUp, CircleHelp } from 'lucide-react'
+import { Check, ChevronDown, ChevronLeft, ChevronRight } from '../../ui/icons'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { Button, Overlay, cx } from '../../ui'

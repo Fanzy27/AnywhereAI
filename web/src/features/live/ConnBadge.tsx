@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { Dot } from '../../ui'
 import type { ConnState } from '../../lib/api/stream'

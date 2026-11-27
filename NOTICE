@@ -154,3 +154,27 @@ What:      ADAPTED from stablyai/orca (MIT):
              (src/shared/native-chat/, src/shared/agent-session/view/, src/renderer/src/components/native-chat/).
 Changes:   Rewritten/adapted to AnywhereAI's Postgres durable timeline, device WS RPC protocol, multi-page design
            tokens, and strict NodeNext ESM / TypeScript settings. No Orca branding, Electron IPC, or telemetry included.
+
+------------------------------------------------------------------------------------------------------------------
+Brand marks for connected agents, model providers, device platforms and sources  (web/src/ui/brands/*.svg)
+------------------------------------------------------------------------------------------------------------------
+@lobehub/icons-static-svg 1.106.0  —  MIT License, Copyright (c) LobeHub  (https://github.com/lobehub/lobe-icons)
+  Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic, microsoft
+simple-icons 16.38.1  —  CC0-1.0  (https://github.com/simple-icons/simple-icons)
+  Used:  apple, android, linux, wechat, obsidian, gmail, google, discord, telegram, qq, whatsapp, imessage
+gilbarbara/logos (via @iconify-json/logos 1.2.21)  —  CC0-1.0  (https://github.com/gilbarbara/logos)
+  Used:  slack-icon  →  slack-color.svg (original colours) and slack.svg (same paths in currentColor)
+Ant Design Icons (via @iconify-json/ant-design 1.2.5)  —  MIT License, Copyright (c) Ant Design team
+  (https://github.com/ant-design/ant-design-icons)
+  Used:  dingtalk-outlined  →  dingtalk.svg;  wechat-work-outlined  →  wecom.svg
+ByteDance IconPark (via @iconify-json/icon-park 1.2.4)  —  Apache License 2.0, Copyright (c) ByteDance Inc.
+  (https://github.com/bytedance/IconPark)
+  Used:  new-lark  →  web/src/ui/brands/feishu.svg  (the current Feishu / Lark bird mark, line style)
+         windows   →  web/src/ui/brands/windows.svg  (line style; the original fill colour was removed)
+  Licence text: packages/protocol/LICENSES/Apache-2.0.txt
+What:      COPIED single SVG files; only the outer <svg> attributes were normalised (title/width/height/style removed,
+           aria-hidden added, `fill="currentColor"` or `stroke="currentColor"` for the single-colour marks). Paths are unchanged.
+Note:      The marks are trademarks of their owners (Anthropic, OpenAI, DeepSeek, Apple, Google, the Linux Foundation /
+           Larry Ewing, Tencent, ByteDance, Microsoft, Dynalist Inc. / Obsidian, Salesforce / Slack, Discord, Telegram,
+           Meta / WhatsApp, Alibaba / DingTalk). They are shown only to identify the integration they stand for
+           (nominative use), are not modified, and do not imply endorsement.

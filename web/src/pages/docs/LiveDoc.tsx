@@ -6,7 +6,8 @@
 // store's putDocumentBody — in live mode that is docSync's write-through to the hub. A body that changes underneath us (another
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { AlertTriangle, Check, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
+import { AlertTriangle, Check } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'

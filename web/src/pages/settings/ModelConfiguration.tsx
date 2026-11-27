@@ -5,7 +5,8 @@
  *   manual custom model entry. Users select one or more models to enable and pick a default model.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { Check, CloudDownload, Plus, Search, Star } from 'lucide-react'
+import { CloudDownload, Star } from 'lucide-react'
+import { Check, Plus, Search } from '../../ui/icons'
 import { Button, Card, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'

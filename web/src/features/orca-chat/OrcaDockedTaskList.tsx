@@ -4,7 +4,8 @@
  * Reflects the latest `plan` or `TodoWrite`/`TaskCreate` list across DSH, Claude, Codex, and ACP sessions.
  */
 import { memo, useMemo, useState } from 'react'
-import { ChevronDown, ListChecks } from 'lucide-react'
+import { ListChecks } from 'lucide-react'
+import { ChevronDown } from '../../ui/icons'
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { latestDockedTodos, type TNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'

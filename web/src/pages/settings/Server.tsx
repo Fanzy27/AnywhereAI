@@ -1,6 +1,7 @@
 /** Settings > Server: status-first hub connection, Agent-driven server setup, quick join via connection code, and folded advanced controls. */
 import { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, Globe, Link2, Plug, RefreshCw, Sparkles, Unplug, Wrench } from 'lucide-react'
+import { Link2, Unplug, Wrench } from 'lucide-react'
+import { Check, ChevronDown, Globe, Plug, RefreshCw, AiMark } from '../../ui/icons'
 import { useStore } from '../../lib/store'
 import { Button, Card, Pill, ScanCodeButton, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
@@ -164,7 +165,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           aria-expanded={deployOpen}
           onClick={() => setDeployOpen((v) => !v)}
         >
-          <span className="settings-panel-icon" aria-hidden><Sparkles size={17} /></span>
+          <span className="settings-panel-icon" aria-hidden><AiMark size={17} /></span>
           <span className="grow stack gap-1">
             <b>{t('live.server.agent.title')}</b>
             <span className="settings-hint">{t('live.server.agent.hint')}</span>

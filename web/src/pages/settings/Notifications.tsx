@@ -1,6 +1,7 @@
 /** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, notification center, and folded wake logs. */
 import { useEffect, useState } from 'react'
-import { BellRing, Cloud, Smartphone, Trash2 } from 'lucide-react'
+import { BellRing, Cloud } from 'lucide-react'
+import { Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Pill, SectionHeader, Switch } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'

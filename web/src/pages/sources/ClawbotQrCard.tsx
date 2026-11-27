@@ -1,7 +1,8 @@
 /** Interactive WeChat ClawBot QR login widget (creation + re-authentication). */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
-import { CheckCircle2, QrCode, RefreshCw } from 'lucide-react'
+import { CheckCircle2, QrCode } from 'lucide-react'
+import { RefreshCw } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { isApiError } from '../../lib/api/client'
 import { sourcesApi, type ClawbotQrPoll, type SourceSubject } from '../../lib/api/sources'

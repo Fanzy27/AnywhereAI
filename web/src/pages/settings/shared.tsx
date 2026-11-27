@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown } from '../../ui/icons'
 import { Button, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useSaved } from './prefs'

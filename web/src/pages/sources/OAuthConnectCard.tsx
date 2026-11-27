@@ -7,7 +7,8 @@
  *   with one-click copyable Redirect URI and developer console link.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Copy, ExternalLink, LogIn, RefreshCw, Settings2 } from 'lucide-react'
+import { CheckCircle2, ExternalLink, LogIn, Settings2 } from 'lucide-react'
+import { Copy, RefreshCw } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -17,7 +18,13 @@ import {
   type OAuthProviderId,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { Button } from '../../ui'
+import { Button, brandIcon } from '../../ui'
+
+/** The sign-in button carries the identity provider's own mark. */
+const PROVIDER_MARK: Record<OAuthProviderId, ReturnType<typeof brandIcon>> = {
+  google: brandIcon('google'), microsoft: brandIcon('microsoft'), feishu: brandIcon('feishu'), lark: brandIcon('feishu'),
+  slack: brandIcon('slack'), discord: brandIcon('discord'),
+}
 
 const PROVIDER_FALLBACK_LABELS: Record<OAuthProviderId, { zh: string; en: string }> = {
   google: { zh: 'Google / Gmail', en: 'Google / Gmail' },
@@ -336,7 +343,7 @@ export function OAuthConnectCard({
 
           {(phase === 'idle' || phase === 'expired' || phase === 'error') && (
             <div className="sources-oauth-cta">
-              <Button variant="primary" icon={LogIn} onClick={() => void startPopup()}>
+              <Button variant="primary" icon={sourceId ? LogIn : PROVIDER_MARK[provider] ?? LogIn} onClick={() => void startPopup()}>
                 {sourceId
                   ? t('sources.oauth.reauth')
                   : t('sources.oauth.signIn', { provider: providerLabel })}

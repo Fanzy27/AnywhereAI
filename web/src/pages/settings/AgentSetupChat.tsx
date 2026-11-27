@@ -6,7 +6,8 @@
  *    with auto-detected `~/.ssh` keys, clear 4-step progress, and one-click handoff to the chat Agent on errors.
  */
 import { useEffect, useState } from 'react'
-import { Bot, Check, Copy, Globe, KeyRound, Loader2, MessageSquare, Network, Server, Sparkles, Wrench } from 'lucide-react'
+import { KeyRound, Loader2, MessageSquare, Network, Wrench } from 'lucide-react'
+import { Bot, Check, Copy, Globe, Server, AiMark } from '../../ui/icons'
 import { Button, Pill, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
@@ -197,7 +198,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       {/* 1. Primary hero: Interactive AI Agent setup */}
       <div className="agent-setup-hero">
         <div className="agent-setup-hero-head">
-          <span className="agent-setup-hero-mark" aria-hidden><Sparkles size={18} strokeWidth={1.9} /></span>
+          <span className="agent-setup-hero-mark" aria-hidden><AiMark size={18} strokeWidth={1.9} /></span>
           <div className="grow stack gap-1">
             <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
               <strong>{t('serverSetup.agentHero.title')}</strong>

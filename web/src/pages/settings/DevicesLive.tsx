@@ -1,6 +1,7 @@
 /** Settings > Devices in live mode: connected devices, clean presence/tools disclosure, one-time pairing codes (with QR & copy feedback) and revoke. */
 import { useEffect, useState } from 'react'
-import { Copy, Laptop, Plus, ShieldOff, Smartphone } from 'lucide-react'
+import { ShieldOff } from 'lucide-react'
+import { Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, QrCode, StatusLabel } from '../../ui'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

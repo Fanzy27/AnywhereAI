@@ -4,7 +4,8 @@
  * (folders, recent notes, inbox, my folders). No tasks, no dashboards beyond navigation.
  */
 import { useMemo } from 'react'
-import { ArrowRight, ArrowUpRight, CalendarDays, FileText, Folder, FolderPlus, LayoutGrid, Plus, Sparkles, UserRound } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, FolderPlus, LayoutGrid, UserRound } from 'lucide-react'
+import { CalendarDays, FileText, Folder, Plus, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { currentTime } from '../../lib/clock'
@@ -81,13 +82,13 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
         </section>
 
         <section className="dwb-panel dwb-panel-inbox">
-          <div className="dwb-panel-head"><h2><Sparkles size={14} aria-hidden />{t('docs.wb.inbox')}</h2><button type="button" className="dwb-head-link" onClick={() => onOpen('inbox')}>{t('docs.wb.seeAll')}<ArrowRight size={12} aria-hidden /></button></div>
+          <div className="dwb-panel-head"><h2><AiMark size={14} aria-hidden />{t('docs.wb.inbox')}</h2><button type="button" className="dwb-head-link" onClick={() => onOpen('inbox')}>{t('docs.wb.seeAll')}<ArrowRight size={12} aria-hidden /></button></div>
           {inbox.length > 0 ? <ul className="dwb-list">{inbox.map((f) => <DocLine key={f.node.path} f={f} metaOf={metaOf} onOpen={() => onOpen(f.node.path)} />)}</ul> : <p className="dwb-empty">{t('docs.wb.inboxEmpty')}</p>}
         </section>
 
         {agentRecent.length > 0 && (
           <section className="dwb-panel dwb-panel-agent">
-            <div className="dwb-panel-head"><h2><Sparkles size={14} aria-hidden />{t('docs.wb.agentRecent')}</h2></div>
+            <div className="dwb-panel-head"><h2><AiMark size={14} aria-hidden />{t('docs.wb.agentRecent')}</h2></div>
             <ul className="dwb-list">{agentRecent.map((f) => <DocLine key={f.node.path} f={f} metaOf={metaOf} onOpen={() => onOpen(f.node.path)} />)}</ul>
           </section>
         )}
@@ -121,7 +122,7 @@ function DocLine({ f, metaOf, onOpen }: { f: Flat; metaOf: (f: Flat) => { by: 'h
       <button type="button" className="dwb-row" onClick={onOpen} title={f.node.path}>
         <Ic size={14} aria-hidden />
         <span className="dwb-row-main"><span className="clamp-1">{f.node.title}</span><span className="dwb-row-sub clamp-1">{f.trail.map((x) => x.title).join(' / ') || t('docs.wb.rootLevel')}</span></span>
-        <span className={cx('dwb-row-meta', meta.by === 'agent' && 'is-agent')}>{meta.by === 'agent' ? <><Sparkles size={10} aria-hidden />{meta.agent ?? t('common.agent')}</> : <><UserRound size={10} aria-hidden />{t('common.you')}</>}<span className="faint">{relTime(isoAgo(meta.ago), lang)}</span></span>
+        <span className={cx('dwb-row-meta', meta.by === 'agent' && 'is-agent')}>{meta.by === 'agent' ? <><AiMark size={10} aria-hidden />{meta.agent ?? t('common.agent')}</> : <><UserRound size={10} aria-hidden />{t('common.you')}</>}<span className="faint">{relTime(isoAgo(meta.ago), lang)}</span></span>
       </button>
     </li>
   )

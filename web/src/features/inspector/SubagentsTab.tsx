@@ -9,7 +9,8 @@
  *   and sleek continuable composer or read-only explanation)
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Lock, RefreshCw, Send } from 'lucide-react'
+import { Send } from 'lucide-react'
+import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Lock, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'

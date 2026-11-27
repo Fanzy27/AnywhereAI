@@ -5,7 +5,7 @@
  * Preserves `[data-disclosure-header]` and keyboard accessibility for all automated QA suites.
  */
 import { memo, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { ChevronRight } from '../../ui/icons'
 import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
 import { cx } from '../../ui'
 

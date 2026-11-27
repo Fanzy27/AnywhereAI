@@ -1,6 +1,7 @@
 /** Settings > Agents: real model API config (desktop), connected live agents & bot management, and local CLI scan (desktop). No fake local-only model/budget cards. */
 import { useEffect, useState } from 'react'
-import { Cloud, PlugZap, RefreshCw, Trash2 } from 'lucide-react'
+import { Cloud, PlugZap } from 'lucide-react'
+import { RefreshCw, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { AgentTile, Button, Card, ConfirmDialog, StatusLabel } from '../../ui'
 import { useT } from '../../lib/i18n'

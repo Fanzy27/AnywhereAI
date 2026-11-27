@@ -151,3 +151,9 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 /* ---------- Divider ---------- */
 .hr { height: 1px; background: var(--line); border: 0; margin: var(--s4) 0; }
 .scroll-y { overflow-y: auto; overscroll-behavior: contain; }
+
+/* ---------- third-party brand marks (ui/brands.tsx) ---------- */
+.brand-ic { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; }
+.brand-ic > svg { width: 100%; height: 100%; display: block; }
+.chat-agent-icon.is-brand { color: var(--text); }
+.tile-brand { color: var(--text); }

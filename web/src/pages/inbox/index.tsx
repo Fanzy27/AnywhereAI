@@ -9,7 +9,8 @@
  */
 import './inbox.css'
 import { useEffect, useId, useMemo, useState } from 'react'
-import { ChevronDown, Inbox as InboxIcon, Keyboard, RefreshCw, X } from 'lucide-react'
+import { Keyboard } from 'lucide-react'
+import { ChevronDown, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT, type TFn } from '../../lib/i18n'

@@ -1,17 +1,7 @@
 /** Sources: configured connections on the left, monitoring & dual-placement connector settings on the right. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  AlertTriangle,
-  Cloud,
-  Copy,
-  Download,
-  FileUp,
-  Laptop,
-  MessageCircle,
-  Plus,
-  Radio,
-  RefreshCw,
-} from 'lucide-react'
+import { Cloud, Download, FileUp } from 'lucide-react'
+import { AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

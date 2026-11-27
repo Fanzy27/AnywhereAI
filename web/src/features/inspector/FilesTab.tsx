@@ -12,23 +12,8 @@
  * and owner clicks open files in preview.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  ArrowUp,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  Eye,
-  EyeOff,
-  FolderSearch,
-  ListCollapse,
-  ListFilter,
-  Loader2,
-  PackageCheck,
-  RefreshCw,
-  X,
-} from 'lucide-react'
+import { Eye, EyeOff, FolderSearch, ListCollapse, ListFilter, Loader2, PackageCheck } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
 import { CodeBlock, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { useT } from '../../lib/i18n'

@@ -2,7 +2,8 @@
  *  A directory is a fact of ONE device: every request carries the session agent's deviceId and nothing falls
  *  back to another device. Adopting a folder (Open) is the owner's job — this dialog only reports the path. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowUp, ChevronRight, Folder, FolderPlus, Loader2 } from 'lucide-react'
+import { FolderPlus, Loader2 } from 'lucide-react'
+import { ArrowUp, ChevronRight, Folder } from '../../ui/icons'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
 import { Overlay, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
