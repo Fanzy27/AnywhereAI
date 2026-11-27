@@ -679,7 +679,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
               <AgentIcon agent={agent} />
               <span className="chat-agent-copy"><span>{agent.name}</span>
                 <span className={cx('chat-agent-status', multiSession && deviceName && 'chat-agent-device', multiSession && deviceName && offline && 'is-offline')}>
-                  {multiSession && deviceName ? <><Dot state={presence} /><span className="chat-agent-presence-label">{presenceLabel}</span>{DevIcon && <DevIcon size={12} aria-hidden />}{deviceName}</> : <><Dot state={agent.state} />{stateLabel}</>}
+                  {multiSession && deviceName ? <><Dot state={presence} /><span className="chat-agent-presence-label">{presenceLabel}</span>{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-agent-device-name">{deviceName}</span></> : <><Dot state={agent.state} />{stateLabel}</>}
                   {isBot(agent) && <BotBadge />}
                 </span>
               </span>

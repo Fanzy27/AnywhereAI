@@ -99,6 +99,11 @@
 .cx-todos { display: flex; flex-direction: column; gap: 2px; padding: var(--s1) var(--s4); border-bottom: 1px solid var(--border); font-size: var(--fs-sm); }
 .cx-todo { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
 .cx-todo-text { flex: 1; min-width: 0; background: none; border: 0; text-align: left; color: var(--text); cursor: pointer; padding: 0; }
+/* Narrow conversation column: action buttons never wrap per character; the status chip gives way before the title does. */
+.cx-todo .cx-queue-btn { flex: none; white-space: nowrap; }
+.cx-todo-text { min-width: 5em; }
+.cx-todo > .tl-chip { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.cx-todo > .tl-chip .tl-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .cx-actions { transition: none; } }
 .cx-engines { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
 .cx-engine { display: flex; align-items: center; gap: var(--s3); padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r2, 8px); min-height: 44px; }
@@ -698,6 +703,12 @@
 /* Resizable panes: the session list and the right inspector both drag (persisted in aa.chat-layout.v1). */
 .page.chat .chat-list { width: var(--chat-list-w, 260px); }
 .page.chat .cx-inspector { width: var(--cx-inspector-w, clamp(360px, 30vw, 400px)); border-left-color: var(--line); }
+/* Narrow desktop windows: the conversation keeps a readable width (it used to shrink to ~180px and wrap buttons one
+   character per line). The list and the inspector give way first, down to their own minimums. */
+.page.chat:not(.chat-phone):not(.chat-tablet) .chat-list { flex-shrink: 1; min-width: 200px; }
+.page.chat .cx-inspector:not(.orca-sidebar-expanded) { flex-shrink: 1; min-width: 300px; }
+.page.chat:not(.chat-phone):not(.chat-tablet) .chat-conv { min-width: 420px; }
+.page.chat:not(.chat-phone):not(.chat-tablet):has(.orca-sidebar-expanded) .chat-conv { min-width: 360px; }
 .chat-resizer { flex: none; width: 7px; margin: 0 -3px; position: relative; z-index: 5; cursor: col-resize; touch-action: none; background: transparent; }
 .chat-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; transition: background .12s ease; }
 .chat-resizer:hover::after, .chat-resizer.is-dragging::after { background: var(--accent, var(--dsw-alias-brand-primary)); }

@@ -700,6 +700,7 @@
   gap: 6px;
   min-height: 34px;
   padding: 5px 14px;
+  white-space: nowrap; /* left: 50% halves the shrink-to-fit width, so narrow columns used to wrap the label */
   border-radius: var(--r-pill);
   border: 1px solid var(--line-strong);
   background: color-mix(in srgb, var(--surface) 88%, transparent);

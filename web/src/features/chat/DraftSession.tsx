@@ -67,7 +67,7 @@ export function DraftSession({ agent, initialText, onStart }: {
           <h1>{t('chat.draft.title')}</h1>
           <p>{t('chat.draft.body', { name: agent.name })}</p>
           {(device || agent.deviceName) && <span className={cx('chat-draft-device', agent.state === 'offline' && 'is-offline')} title={`${device?.name ?? agent.deviceName ?? ''} · ${presenceLabel} · ${t(`status.agent.${agent.state}`)}`}>
-            <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}{device?.name ?? agent.deviceName}
+            <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span>
           </span>}
         </div>
         <Composer

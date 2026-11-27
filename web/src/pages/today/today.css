@@ -170,6 +170,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-proj-list li:last-child .wb-proj-row { border-bottom: none; }
 .wb-proj-title { font-weight: 600; font-size: var(--fs-md); }
 .wb-proj-next  { font-size: var(--fs-sm); color: var(--text-2); display: flex; gap: var(--s2); }
+.wb-proj-next > .faint { flex: none; white-space: nowrap; }
 
 /* Docs / Pinned widget */
 .wb-doc-list { list-style: none; margin: 0; padding: 0; }
