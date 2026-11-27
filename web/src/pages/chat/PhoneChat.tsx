@@ -35,7 +35,9 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
   // Vendor mark in white on the vendor-coloured avatar (Claude, Codex, DeepSeek); our own agents keep their glyphs.
   const brand = brandOfAgent(agent)
   if (brand) return <BrandIcon brand={brand} variant="mono" size={Math.round(size * 1.05)} />
-  const Icon = agent?.kind === 'super' ? AiMark : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
+  // The Ai mark fills less of its 24 grid than the line glyphs, so it is drawn larger to sit well in the round avatar.
+  if (agent?.kind === 'super') return <AiMark size={Math.round(size * 1.5)} strokeWidth={1.55} aria-hidden />
+  const Icon = agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <Icon size={size} strokeWidth={1.9} aria-hidden />
 }
 

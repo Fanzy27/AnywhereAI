@@ -117,7 +117,7 @@ export default function Page({ param, go }: PageProps) {
         <div className="page settings ph-more">
           <ul className="ph-group">
             <li><button type="button" className="ph-row ph-hero" onClick={() => open('server')}>
-              <span className="ph-hero-mark" aria-hidden><AiMark size={24} strokeWidth={1.9} /></span>
+              <span className="ph-hero-mark" aria-hidden><AiMark size={38} strokeWidth={1.5} /></span>
               <span className="ph-row-copy"><span className="ph-row-title">AnywhereAI</span><span className="ph-row-sub"><span className={cx('ph-status-dot', hubOn && 'is-on')} />{sums.server}</span></span>
               <ChevronRight size={18} strokeWidth={2} aria-hidden className="ph-chev" />
             </button></li>
