@@ -1,24 +1,27 @@
-/* Proposal card — de-noised (DESIGN.md §5.1): one bordered surface, no shadow, no side bars; everything inside is text + space. */
+/* Proposal card — Alabaster Atelier: pure white surface, monochrome meta, whisper functional diff tints. */
 .pc { transition: border-color var(--t-panel); }
-.pc-focused { border-color: var(--text-3); }   /* selection = one cue only */
+.pc-focused { border-color: var(--line-strong); }
 .pc-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
-.pc-flag { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-weight: 560; }
-.pc-time { margin-left: auto; }
-.pc-impact { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); color: var(--text-2); }
+.pc-flag { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); font-weight: 400; }
+.pc-ext-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: var(--r-pill); border: 1px solid var(--line-strong); background: var(--bg); color: var(--text-2); font-size: 11px; font-weight: 400; }
+.pc-ext-flag svg { color: var(--terra-ink); }
+.pc-time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.pc-impact { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.55; }
 .pc-impact li { position: relative; padding-left: 14px; }
 .pc-impact li::before { content: ""; position: absolute; left: 3px; top: .62em; width: 4px; height: 4px; border-radius: 50%; background: var(--text-3); }
-/* diff: a grey rule on the left, no box; removed text struck through, added text in body colour */
-.pc-diff { border-left: 2px solid var(--line-strong); padding: 2px 0 2px var(--s3); font-family: var(--mono); font-size: var(--fs-xs); line-height: 1.6; overflow-x: auto; color: var(--text-2); }
-.pc-diff-h { display: flex; align-items: center; gap: 6px; color: var(--text-3); margin-bottom: 2px; font-family: var(--font); }
-.pc-del { color: var(--text-3); text-decoration: line-through; text-decoration-color: var(--text-3); }
-.pc-add { color: var(--text); margin-top: 2px; }
+
+/* diff: calm warm-paper monospace card with whisper pale-sage + / pale-rose − */
+.pc-diff { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-family: var(--mono); font-size: 12px; line-height: 1.6; overflow-x: auto; color: var(--text-2); }
+.pc-diff-h { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--line); color: var(--text-3); font-family: var(--font); font-size: 11.5px; font-weight: 400; }
+.pc-del { padding: 3px 12px; background: var(--diff-del-bg); color: var(--diff-del-text); }
+.pc-add { padding: 3px 12px; background: var(--diff-add-bg); color: var(--diff-add-text); }
+
 .pc-more { padding-top: var(--s3); border-top: 1px solid var(--line); animation: fade-in var(--t-panel) var(--ease); }
-.pc-plan { margin: var(--s1) 0 0; padding-left: 20px; font-size: var(--fs-sm); display: flex; flex-direction: column; gap: 2px; }
-.pc-quote { display: flex; gap: 6px; align-items: flex-start; margin-top: var(--s1); padding: 2px 0 2px var(--s3); border-left: 2px solid var(--line-strong); color: var(--text-2); font-size: var(--fs-sm); }
-.pc-quote svg { margin-top: 3px; flex: none; }
-.pc-actions { margin-top: var(--s1); }
-.pc-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-size: var(--fs-sm); min-height: 32px; padding: 0 var(--s2); border-radius: var(--r-control); }
+.pc-plan { margin: var(--s1) 0 0; padding-left: 20px; font-size: var(--fs-sm); display: flex; flex-direction: column; gap: 3px; color: var(--text-2); }
+.pc-quote { display: flex; gap: 8px; align-items: flex-start; margin-top: var(--s1); padding: 9px 12px; border-radius: 8px; background: var(--bg); border-left: 2px solid var(--line-strong); color: var(--text-2); font-size: var(--fs-sm); line-height: 1.55; }
+.pc-quote svg { margin-top: 3px; flex: none; color: var(--text-3); }
+.pc-actions { margin-top: var(--s2); }
+.pc-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: var(--fs-xs); min-height: 26px; padding: 0 7px; border-radius: 7px; }
 .pc-toggle:hover { background: var(--surface-3); color: var(--text); }
-@media (pointer: coarse) { .pc-toggle { min-height: var(--tap); } }
-/* phone: card action buttons meet the 44px touch target (btn-sm is 40px on coarse pointers) */
-@media (max-width: 719px) { .pc .btn-sm { min-height: var(--tap); min-width: var(--tap); } }
+@media (pointer: coarse) { .pc-toggle { min-height: 34px; } }
+@media (max-width: 719px) { .pc .btn-sm { min-height: 34px; min-width: 34px; } }

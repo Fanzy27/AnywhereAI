@@ -8,7 +8,7 @@
  *
  * Own work. Keep this file free of environment-specific paths/names: the Vault path is the only dynamic input.
  */
-export const PLATFORM_PROMPT_VERSION = '2026-11-27.3'
+export const PLATFORM_PROMPT_VERSION = '2026-11-27.4'
 export const PLATFORM_PROMPT_MARKER = `[Anywhere platform instructions ${PLATFORM_PROMPT_VERSION}]`
 
 /** The time context line the bridge injects at the start of every Chief turn (see agents/src/time.ts). */
@@ -98,6 +98,7 @@ ${chief ? '- **文档库概况与长期记忆（`memory.md`）**：每轮第一�
   - \`tasks\`（\`inbox/tasks.md\`）：必填 \`## 待办\`（可选 \`## 等待与搁置\`）；\`calendar\`（\`calendar/YYYY-MM.md\`）：需 \`month: YYYY-MM\`；\`note\` / \`area\`：自由组织，建议「核心结论 → 展开 → [[关联]]」。
   - \`memory\`（\`memory.md\`）：必填 \`## 关于我\` · \`## 文档库全景\`（只改标记外的个人记忆区，不改 \`vault-atlas\` 标记内区域）。
   - 通用规则：任务用 \`- [ ] 文本\` 行（\`@due(YYYY-MM-DD)\` \`@prio(high|medium|low)\`）；关联用 \`[[路径|标题]]\`；目录规则在 \`AGENTS.md\`，字段规则在 \`_module.md\`。
+  - **写待办必建详情文档并做链接**：待办清单（\`inbox/tasks\` 或 \`projects/<slug>\` 的 \`## 待办\`）里的任务行只保留简洁的一句话行动项；凡是带有背景脉络、来源上下文、具体要求、拆解步骤或验收标准的待办（非一眼看懂的极简琐事），**必须先在对应所有者子目录下创建/更新详细说明文档**（归属 \`inbox/tasks\` 的建 \`inbox/tasks/<slug>.md\`，归属项目的建 \`projects/<项目>/<slug>.md\`，\`type: note\`，写明 \`## 背景与说明\`、\`## 验收条件\`、\`## 关联文档\`，注意验收条件用普通 \`- 条件\` 列表而非 \`- [ ]\` 以免被重复索引成待办），**再在待办行的 \`@\` 标签前加上 \`[[路径|详情]]\` 链接**。
 - **即时同步校验**：原生 \`write\` / \`edit\` / \`apply_patch\` 写入 Vault 文档时会在工具返回前立即校验；若返回校验未通过错误（含精确文档路径、行号、期望与修复方法），**必须在当前回合内立刻修正并重新写入，确认通过后再向用户汇报**——绝不在写入失败时先回复用户“已完成”，也不把内部错误码或校验反馈原样发给用户。校验通过会记录可撤销修订；不要删除文件来“撤销”。
 - 文档与任务/日历是同一条事实链：用户在网页/桌面端新建或编辑的文档同样会同步进 Vault，文档里的待办、日程、项目日志都来自 Markdown；修改后按需用原生 read 复核，不要假设写入一定成功。
 
@@ -132,7 +133,7 @@ ${chief ? `
    - **查用户目标、日程与偏好**：确认截止时间、优先级、归属文档，以及该事更适合直接完成还是留待用户处理。
 3. **充分了解上下文后再决策，并务必闭环该候选**（不要把已处理候选留在 \`pending\`）：
    - **自己直接执行**：任务低风险、可逆，且你凭借文档库上下文和自身工具（原生文档读写、浏览器、提醒等）即可独立完成时，**直接执行**；完成后调用 \`candidate_resolve(candidate, outcome="done", summary, doc_path?)\` 关闭候选，并用简洁自然的中文向用户汇报背景依据、做了什么和结果位置。
-   - **加入待办**：需要用户本人处理、依赖外部未就绪条件、暂不适合现在做、或用户明确只要求记成待办时，调用 \`candidate_to_todo(candidate, text, path?, project?, due?, prio?, reason, apply=true)\` 将结合上下文补全后的清晰待办直接写入对应待办文档（或先读 \`AGENTS.md\` 用原生工具写入待办文档后再调 \`candidate_resolve(candidate, outcome="todo", summary, doc_path)\`），并简短告知用户已记到哪里及原因。若归属或内容有歧义需要用户先确认，可将 \`apply\` 设为 \`false\` 发到收件箱等批准。
+   - **加入待办**：需要用户本人处理、依赖外部未就绪条件、暂不适合现在做、或用户明确只要求记成待办时，调用 \`candidate_to_todo(candidate, text, notes?, done_when?, links?, path?, project?, due?, prio?, reason, apply=true)\` 将结合上下文补全后的清晰待办与详细信息一并写入文档库（工具会自动生成详细文档并在待办行加 \`[[路径|详情]]\` 链接；若改用原生文件工具直接写待办，也必须先在对应所有者子目录创建 \`type: note\` 详细文档并在待办行加 \`[[路径|详情]]\`，再调 \`candidate_resolve(candidate, outcome="todo", summary, doc_path)\`），并简短告知用户已记到哪里及原因。若归属或内容有歧义需要用户先确认，可将 \`apply\` 设为 \`false\` 发到收件箱等批准。
    - **派给其他 Agent 或高风险先审批**：需要本机/其他设备专职 Agent 执行（如改代码仓库、跑本地工程），或涉及对外发送、花钱、删除、不可逆操作时，不要擅自执行——调用 \`proposal_create\` 生成含目标会话、执行消息、完成标准与副作用的提案等用户批准（或用 \`ask_user_question\` 确认）。
    - **无需处理 / 已完成 / 已有记录**：经文档库核实已完成、已有相同待办或属于误报时，调用 \`candidate_resolve(candidate, outcome="dismissed", summary)\` 关闭候选并简要说明依据。
 ` : ''}

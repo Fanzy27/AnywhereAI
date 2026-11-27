@@ -13,6 +13,8 @@
  */
 import type { CSSProperties } from 'react'
 import type { LucideIcon } from 'lucide-react'
+import anywhereColor from './brands/anywhere-color.svg?raw'
+import anywhere from './brands/anywhere.svg?raw'
 import claudeColor from './brands/claude-color.svg?raw'
 import claude from './brands/claude.svg?raw'
 import codexColor from './brands/codex-color.svg?raw'
@@ -43,11 +45,12 @@ import wecom from './brands/wecom.svg?raw'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
-export type Brand = 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu' | 'windows' | 'obsidian'
+export type Brand = 'anywhere' | 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu' | 'windows' | 'obsidian'
   | 'gmail' | 'google' | 'microsoft' | 'slack' | 'discord' | 'telegram' | 'qq' | 'whatsapp' | 'imessage' | 'dingtalk' | 'wecom'
 
 /** `mono` follows `currentColor` (avatars, dark mode); `color` is the vendor's own colour mark where one exists. */
 const SVG: Record<Brand, { mono: string; color?: string }> = {
+  anywhere: { mono: anywhere, color: anywhereColor },
   claude: { mono: claude, color: claudeColor },
   codex: { mono: codex, color: codexColor },
   deepseek: { mono: deepseek, color: deepseekColor },
@@ -75,6 +78,7 @@ const SVG: Record<Brand, { mono: string; color?: string }> = {
 
 /** Display names for accessible labels and titles. */
 export const BRAND_NAME: Record<Brand, string> = {
+  anywhere: 'AnywhereAI',
   claude: 'Claude', codex: 'Codex', deepseek: 'DeepSeek', openai: 'OpenAI', anthropic: 'Anthropic',
   apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat', feishu: 'Feishu', windows: 'Windows', obsidian: 'Obsidian',
   gmail: 'Gmail', google: 'Google', microsoft: 'Microsoft', slack: 'Slack', discord: 'Discord', telegram: 'Telegram', qq: 'QQ',
@@ -97,7 +101,9 @@ export function BrandIcon({ brand, size = 16, variant = 'color', className, styl
 
 /** Which vendor an agent runs on: device CLIs and their engines. Platform agents (super, server Bots) return null. */
 export function brandOfAgent(agent: { id?: string; name?: string; kind?: string; model?: string } | undefined): Brand | null {
-  if (!agent || agent.kind === 'super' || agent.kind === 'server-bot') return null
+  if (!agent) return null
+  if (agent.kind === 'super' || /^anywhere$/i.test((agent.name ?? '').trim())) return 'anywhere'
+  if (agent.kind === 'server-bot') return null
   const s = `${agent.id ?? ''} ${agent.name ?? ''} ${agent.model ?? ''}`.toLowerCase()
   if (/claude/.test(s)) return 'claude'
   if (/codex/.test(s)) return 'codex'

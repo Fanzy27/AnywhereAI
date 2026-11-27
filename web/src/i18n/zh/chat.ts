@@ -1,6 +1,7 @@
 export default {
   "chat.archived.toast": "会话已归档，可在「更早」里找回",
   "chat.agents": "Agent",
+  "chat.agents.otherDevice": "其他设备",
   "chat.attach": "添加附件",
   "chat.back": "返回会话列表",
   "chat.by.chief": "总管发起",

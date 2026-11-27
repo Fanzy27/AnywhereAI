@@ -195,4 +195,10 @@ export default {
   "inbox.review.accepted": "Accepted",
   "inbox.review.rejected": "Returned for rework",
   "inbox.review.failed": "Action failed",
+  "inbox.live.filter.all": "All",
+  "inbox.live.filter.decisions": "Approvals",
+  "inbox.live.filter.candidates": "Docs",
+  "inbox.live.filter.proposals": "Proposals",
+  "inbox.live.filter.acceptances": "Reviews",
+  "inbox.live.emptyFilter": "Nothing pending in this category",
 }

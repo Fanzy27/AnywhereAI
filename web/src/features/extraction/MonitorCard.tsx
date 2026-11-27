@@ -5,7 +5,7 @@
 import type { ReactElement } from 'react'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Card, Pill } from '../../ui'
+import { Card } from '../../ui'
 import { monitorTone, monitorTodayCandidates, useMonitor, type MonitorData } from '../../lib/api/monitor'
 
 export function MonitorCard(): ReactElement {
@@ -18,7 +18,10 @@ export function MonitorCard(): ReactElement {
     <Card as="section" className={cxMonitor('sources-monitor', tone)} aria-label={t('sources.monitor.title')}>
       <div className="sources-monitor-head">
         <span className="sources-monitor-name">{t('sources.monitor.title')}</span>
-        <Pill tone={tone === 'online' ? 'ok' : tone === 'offline' || tone === 'disabled' ? 'warn' : 'info'}>{t(`sources.monitor.tone.${tone}`)}</Pill>
+        <span className={cxMonitor('sources-monitor-status', tone)}>
+          <span className="sources-monitor-dot" aria-hidden />
+          {t(`sources.monitor.tone.${tone}`)}
+        </span>
       </div>
       <p className="sources-monitor-sub">
         {m === null

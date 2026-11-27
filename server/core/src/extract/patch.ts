@@ -68,7 +68,17 @@ export function applyPatch(current: string, target: Pick<DocTarget, 'section'>, 
   return { ok: true, body: current.slice(0, first) + patch.text + current.slice(first + find.length) }
 }
 
-export interface TodoLineInput { text: string; due?: string | undefined; prio?: 'high' | 'medium' | 'low' | undefined; project?: string | undefined; source?: string | undefined }
+export interface TodoLineInput {
+  text: string
+  due?: string | undefined
+  prio?: 'high' | 'medium' | 'low' | undefined
+  project?: string | undefined
+  source?: string | undefined
+  detailDoc?: string | undefined
+  notes?: string | undefined
+  acceptance?: string[] | undefined
+  links?: string[] | undefined
+}
 
 /** Append a canonical `- [ ]` todo line under the target document's section. */
 export function appendTodoLine(current: string, section: string, line: TodoLineInput, path: string): PatchResult {
@@ -78,6 +88,10 @@ export function appendTodoLine(current: string, section: string, line: TodoLineI
     ...(line.due !== undefined ? { due: line.due } : {}),
     ...(line.prio !== undefined ? { priority: line.prio } : {}),
     ...(line.project !== undefined ? { project: line.project } : {}),
+    ...(line.detailDoc !== undefined ? { detailDoc: line.detailDoc } : {}),
+    ...(line.notes !== undefined ? { notes: line.notes } : {}),
+    ...(line.acceptance?.length ? { acceptance: line.acceptance } : {}),
+    ...(line.links?.length ? { links: line.links } : {}),
     state: 'open',
   }
   const body = appendTodo(current, todo, { section: headingVariants(section) })

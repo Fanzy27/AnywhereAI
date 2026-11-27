@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Play } from 'lucide-react'
+import { ExternalLink, Play } from 'lucide-react'
 import { FileText, X } from '../../ui/icons'
 import type { DocNode, TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
@@ -26,7 +26,7 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
   onOpenDoc?: (path: string) => void
 }) {
   const t = useT()
-  const { updateTodo, agents, docs, toast } = useStore()
+  const { updateTodo, ensureTodoDetailDoc, agents, docs, toast } = useStore()
   const [text, setText] = useState(todo.text)
   const [notes, setNotes] = useState(todo.notes ?? '')
   const [accept, setAccept] = useState((todo.acceptance ?? []).join('\n'))
@@ -56,9 +56,9 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
     setLinkDraft('')
   }
 
-  const save = (): boolean => {
+  const draftPatch = () => {
     const pending = linkDraft.trim() ? [...links, linkDraft.trim()] : links
-    const ok = updateTodo(todo.id, {
+    return {
       ...(text.trim() && text.trim() !== todo.text ? { text: text.trim() } : {}),
       notes: notes.trim() || undefined,
       acceptance: lines(accept).length ? lines(accept) : undefined,
@@ -66,9 +66,19 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
       priority: prio === 'none' ? undefined : prio,
       due: due || undefined,
       launch: { ...todo.launch, agentId: agentId || undefined },
-    })
+    }
+  }
+
+  const save = (): boolean => {
+    const ok = updateTodo(todo.id, draftPatch())
     if (ok) toast(t('todoDetail.saved'), { tone: 'ok' })
     return true
+  }
+
+  const openOrCreateDetailDoc = () => {
+    if (!onOpenDoc) return
+    const path = ensureTodoDetailDoc(todo.id, draftPatch())
+    if (path) onOpenDoc(path)
   }
 
   const state = todoStateOf(todo)
@@ -80,6 +90,31 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
           <input id="td-text" className="td-input" value={text} onChange={(e) => setText(e.target.value)} />
           <span className="td-meta">{t('todoDetail.state', { state: t(`todoLaunch.state.${state}`) })}{todo.source ? ' · ' + t('todoDetail.source', { source: todo.source.source }) : ''}</span>
         </div>
+
+        {(todo.detailDoc || onOpenDoc) && (
+          <div className="tl-row">
+            <span className="tl-label">{t('todoDetail.detailDoc')}</span>
+            {todo.detailDoc ? (
+              <div className="td-detail-doc">
+                <FileText size={13} aria-hidden />
+                <span className="td-detail-path">{titleOf(todo.detailDoc) ?? todo.detailDoc}</span>
+                <code>{todo.detailDoc}</code>
+                {onOpenDoc && (
+                  <Button type="button" size="sm" variant="secondary" icon={ExternalLink} onClick={openOrCreateDetailDoc}>
+                    {t('todoDetail.detailDocOpen')}
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div className="td-detail-doc is-empty">
+                <span className="td-meta">{t('todoDetail.detailDocHint')}</span>
+                <Button type="button" size="sm" variant="secondary" icon={ExternalLink} onClick={openOrCreateDetailDoc}>
+                  {t('todoDetail.detailDocCreate')}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="td-grid">
           <div className="tl-row">

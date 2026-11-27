@@ -88,7 +88,17 @@ export const TodoDraft = z
     ...CandidateBase,
     target: z.object({ path: z.string().min(1).max(400), section: z.string().max(200).default('## 待办'), base_revision: z.number().int().min(0) }).strict(),
     line: z
-      .object({ text: z.string().trim().min(1).max(500), due: z.string().max(40).optional(), prio: z.enum(['high', 'medium', 'low']).optional(), project: z.string().max(200).optional(), source: z.string().max(300).optional() })
+      .object({
+        text: z.string().trim().min(1).max(500),
+        due: z.string().max(40).optional(),
+        prio: z.enum(['high', 'medium', 'low']).optional(),
+        project: z.string().max(200).optional(),
+        source: z.string().max(300).optional(),
+        detailDoc: z.string().max(400).optional(),
+        notes: z.string().max(10000).optional(),
+        acceptance: z.array(z.string().trim().min(1).max(1000)).max(30).optional(),
+        links: z.array(z.string().trim().min(1).max(400)).max(20).optional(),
+      })
       .strict(),
     why: z.string().max(2000).default(''),
   })

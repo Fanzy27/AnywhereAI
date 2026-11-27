@@ -29,7 +29,11 @@
     },
     "files": [
       "src/**/*",
+      "build/*.png",
       "package.json"
+    ],
+    "asarUnpack": [
+      "build/*.png"
     ],
     "extraResources": [
       {

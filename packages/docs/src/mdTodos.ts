@@ -6,15 +6,16 @@
 // Human-visible part is plain GFM + @due/@prio/@project tags. The trailing HTML comment carries the stable id and machine fields
 // (state, sessions, active, task, by, launch, notes, accept, links, src, sensitive, blocked, result, parent, recur).
 // Lines without a comment are still todos (a human typed them): their id is derived from doc path + text and is frozen into a comment the first time the line is patched.
-import type { TodoItem, TodoState } from './types.ts'
+import type { Lang, TodoItem, TodoState } from './types.ts'
 import { clean, compact, findTags, flag, formatComment, hash36, isRealDate, listOf, scanLines, appendLineAtEnd, editTags, insertLine, removeLine, replaceLine, splitTail, stripTags, strOf, type MdIssue } from './mdCore.ts'
+import { extractTodoWikilinks, injectDetailWikilink, normDocRef } from './todoDetail.ts'
 
 export const TODO_STATES: TodoState[] = ['open', 'ready', 'launching', 'running', 'waiting_user', 'review', 'done', 'blocked', 'failed', 'cancelled']
 const PRIOS = ['high', 'medium', 'low']
 export const TODO_SECTION = ['待办', 'Open tasks', 'Tasks']      // heading variants todos are appended under
 const LINE_RE = /^(\s*[-*+]\s+)\[( |x|X)\](\s+)(\S.*)$/
 
-export interface TodoOpts { defaultProject?: string }
+export interface TodoOpts { defaultProject?: string; lang?: Lang }
 
 interface Parsed { item: TodoItem; prefix: string; check: string; gap: string; content: string; marker: string; hasComment: boolean; extra: [string, unknown][] }
 
@@ -52,8 +53,9 @@ const tagsOf = (t: TodoItem, o: TodoOpts): Record<string, string | null> => ({
 /** One todo → one canonical Markdown line (no trailing newline). */
 export function serializeTodo(todo: TodoItem, opts: TodoOpts = {}): string {
   const text = clean(todo.text) || '…'
-  const tags = editTags(text, Object.fromEntries(Object.entries(tagsOf(todo, opts)).filter(([, v]) => v !== null)) as Record<string, string>)
-  return `- [${todo.done ? 'x' : ' '}] ${tags} ${formatComment('todo', todo.id, metaEntries(todo, todo.done))}`
+  const tagged = editTags(text, Object.fromEntries(Object.entries(tagsOf(todo, opts)).filter(([, v]) => v !== null)) as Record<string, string>)
+  const withDetail = todo.detailDoc ? injectDetailWikilink(tagged, todo.detailDoc, opts.lang ?? 'zh') : tagged
+  return `- [${todo.done ? 'x' : ' '}] ${withDetail} ${formatComment('todo', todo.id, metaEntries(todo, todo.done))}`
 }
 
 function parseLine(raw: string, docPath: string, line: number, seen: Map<string, number>, opts: TodoOpts): Parsed | null {
@@ -63,7 +65,9 @@ function parseLine(raw: string, docPath: string, line: number, seen: Map<string,
   const { content, comment, marker } = splitTail(rest, 'todo')
   const tags = findTags(content, ['due', 'prio', 'project'])
   const tag = (n: string) => tags.find((x) => x.name === n)?.value
-  const text = stripTags(content, ['due', 'prio', 'project'])
+  const rawText = stripTags(content, ['due', 'prio', 'project'])
+  if (!rawText) return null
+  const { displayText: text, detailDoc: inlineDetail, inlineLinks } = extractTodoWikilinks(rawText)
   if (!text) return null
   const done = check !== ' '
   const f = comment?.fields ?? {}
@@ -77,13 +81,16 @@ function parseLine(raw: string, docPath: string, line: number, seen: Map<string,
   let state: TodoState | undefined = TODO_STATES.includes(f.state as TodoState) ? (f.state as TodoState) : undefined
   if (done) state = 'done'
   else if (state === 'done') state = listOf(f.sessions)?.length ? 'ready' : undefined
+  const detailDoc = inlineDetail ?? (strOf(f.detail) ? normDocRef(strOf(f.detail)!) : undefined)
+  const mergedLinks = Array.from(new Set([...(listOf(f.links) ?? []), ...inlineLinks])).filter((p) => p !== detailDoc)
   const item: TodoItem = compact({
     id, text, done, by: by as TodoItem['by'],
     due: due && isRealDate(due) ? due : undefined,
     priority: prio && PRIOS.includes(prio) ? (prio as TodoItem['priority']) : undefined,
     project: tag('project') ?? opts.defaultProject,
     state,
-    notes: strOf(f.notes), acceptance: listOf(f.accept), links: listOf(f.links),
+    detailDoc,
+    notes: strOf(f.notes), acceptance: listOf(f.accept), links: mergedLinks.length ? mergedLinks : undefined,
     source: typeof f.src === 'object' && f.src ? (f.src as TodoItem['source']) : undefined,
     sensitive: flag(f.sensitive) || undefined,
     launch: typeof f.launch === 'object' && f.launch ? (f.launch as TodoItem['launch']) : undefined,
@@ -129,15 +136,19 @@ export function applyTodoPatch(md: string, id: string, patch: Partial<TodoItem>,
   const same = JSON.stringify(compact({ ...merged, doc: undefined })) === JSON.stringify(compact({ ...p.item, doc: undefined }))
   if (same) return md
   const textChanged = merged.text !== p.item.text
+  const detailChanged = merged.detailDoc !== p.item.detailDoc
   const check = merged.done === p.item.done ? p.check : merged.done ? 'x' : ' '
   let content = p.content
   const tagWant = tagsOf(merged, opts)
-  if (textChanged) content = editTags(clean(merged.text) || '…', Object.fromEntries(Object.entries(tagWant).filter(([, v]) => v !== null)) as Record<string, string>)
-  else {
+  if (textChanged) {
+    content = editTags(clean(merged.text) || '…', Object.fromEntries(Object.entries(tagWant).filter(([, v]) => v !== null)) as Record<string, string>)
+    if (merged.detailDoc) content = injectDetailWikilink(content, merged.detailDoc, opts.lang ?? 'zh')
+  } else {
     // only touch tags whose value actually changed, so e.g. "@prio( high )" spelling survives when prio is untouched
     const cur = tagsOf(p.item, opts), want: Record<string, string | null> = {}
     for (const k of Object.keys(tagWant)) if (tagWant[k] !== cur[k]) want[k] = tagWant[k]
     content = editTags(content, want)
+    if (detailChanged || merged.detailDoc) content = injectDetailWikilink(content, merged.detailDoc, opts.lang ?? 'zh')
   }
   let entries = metaEntries(merged, merged.done)
   if (!p.hasComment && p.marker) entries = entries.filter(([k, v]) => !(k === 'by' && v === 'agent'))   // the agent marker already says it

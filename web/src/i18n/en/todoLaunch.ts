@@ -119,4 +119,9 @@ export default {
   "todoDetail.saved": "Todo details saved",
   "todoDetail.state": "Status: {state}",
   "todoDetail.source": "From: {source}",
+  "todoDetail.detailDoc": "Detail document",
+  "todoDetail.detailDocOpen": "Open detail doc",
+  "todoDetail.detailDocCreate": "Create & open detail doc",
+  "todoDetail.detailDocHint": "Saving notes or acceptance criteria automatically creates and links a detail Markdown doc",
+  "todoDetail.detailLinkLabel": "Details",
 }

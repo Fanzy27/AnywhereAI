@@ -1,19 +1,97 @@
+/* ==========================================================================
+   Inbox — Alabaster Atelier
+   Desktop: 2-column Rapid Triage Split-Pane (warm paper left queue + pure white review canvas).
+   Zero rainbow category pills; only genuinely blocking items display a single 5.5px terracotta dot.
+   ========================================================================== */
+.inbox-split { display: flex; flex-direction: row; height: 100%; min-height: 0; overflow: hidden; background: var(--surface); }
+
+/* Left warm alabaster triage rail (sleek 256px width matching Alabaster Atelier preview) */
+.inbox-rail {
+  width: 256px; flex: none; display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg); border-right: 1px solid var(--line);
+}
+.inbox-rail-head {
+  flex: none; padding: 12px 12px 9px; display: flex; flex-direction: column; gap: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.inbox-rail-title { font-size: 13px; font-weight: 400; letter-spacing: -.01em; color: var(--text); }
+.inbox-rail-tabs { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-3); overflow-x: auto; scrollbar-width: none; }
+.inbox-rail-tabs::-webkit-scrollbar { display: none; }
+.inbox-tab {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; height: 23px; padding: 0 7px;
+  border-radius: 6px; font-size: 11px; font-weight: 400; color: var(--text-2);
+  white-space: nowrap; flex: 1 0 auto; transition: background var(--t-micro), color var(--t-micro);
+}
+.inbox-tab:hover { color: var(--text); }
+.inbox-tab.is-active { background: var(--surface); color: var(--text); font-weight: 400; box-shadow: 0 1px 2px rgba(28, 28, 26, .06); }
+:root[data-theme="dark"] .inbox-tab.is-active { background: var(--surface-2); box-shadow: none; }
+.inbox-tab-n { font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+.inbox-rail-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 6px 12px; display: flex; flex-direction: column; gap: 2px; }
+.inbox-rail-empty { padding: 24px 12px; text-align: center; font-size: 12px; color: var(--text-3); }
+.inbox-qgroup { display: flex; flex-direction: column; gap: 1px; margin-bottom: 8px; }
+.inbox-qgroup-h {
+  display: flex; align-items: baseline; justify-content: space-between;
+  padding: 5px 8px 3px; font-size: 10.5px; font-weight: 400; color: var(--text-3); letter-spacing: .02em;
+}
+.inbox-qrow {
+  display: flex; flex-direction: column; gap: 3px; width: 100%;
+  padding: 8px 9px; border-radius: 8px; text-align: left;
+  background: transparent; border: 0;
+  transition: background var(--t-micro);
+}
+.inbox-qrow:hover { background: var(--surface-3); }
+.inbox-qrow.is-sel {
+  background: var(--surface-3);
+}
+:root[data-theme="dark"] .inbox-qrow.is-sel { background: var(--surface-3); }
+.inbox-qrow-top { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 10.5px; color: var(--text-3); }
+.inbox-qrow-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--terra); flex: none; }
+.inbox-qrow-kind { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--text-2); }
+.inbox-qrow-time { flex: none; font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.inbox-qrow-title { font-size: 12.5px; font-weight: 400; line-height: 1.4; color: var(--text-2); }
+.inbox-qrow:hover .inbox-qrow-title,
+.inbox-qrow.is-sel .inbox-qrow-title { color: var(--text); font-weight: 400; }
+
+.inbox-rail-foot {
+  flex: none; padding: 8px 12px 10px; border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.inbox-rail-foot-h { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 400; color: var(--text-2); }
+.inbox-rail-foot-sub { font-size: 10.5px; line-height: 1.45; color: var(--text-3); }
+
+/* Right open pure-white review canvas (frameless editorial view — NO boxed card inside a white void) */
+.inbox-stage {
+  flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--surface); padding: 28px 36px 56px;
+}
+.inbox-stage-inner { max-width: 660px; margin: 0 auto; }
+.inbox-stage-inner > .card,
+.inbox-stage-inner > .cx-decision-panel {
+  border: 0; border-radius: 0; background: transparent; box-shadow: none; padding: 0;
+}
+.inbox-stage-inner .pc-title,
+.inbox-stage-inner .ext-title { font-size: 17px; font-weight: 400; letter-spacing: -.018em; line-height: 1.38; }
+.inbox-stage-inner .pc-actions,
+.inbox-stage-inner .ext-actions { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+
+/* Shared & mobile stacked layout */
 .inbox-head { display: flex; flex-direction: column; gap: var(--s3); }
-.inbox-progress-text { font-size: var(--fs-md); font-variant-numeric: tabular-nums; }
+.inbox-progress-text { font-size: var(--fs-sm); font-weight: 400; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .inbox-filter { overflow-x: auto; margin: 0 calc(var(--s1) * -1); padding: var(--s1); scrollbar-width: none; }
 .inbox-filter::-webkit-scrollbar { display: none; }
 .inbox-filter .seg { min-width: max-content; }
-@media (max-width: 719px) { .inbox-filter .seg button { min-height: var(--tap); } }
+@media (max-width: 719px) { .inbox-filter .seg button { min-height: var(--tap); min-width: var(--tap); } }
 
-.inbox-group { display: flex; align-items: baseline; gap: var(--s2); font-size: var(--fs-md); font-weight: 650; }
-.inbox-count { font-size: var(--fs-sm); font-weight: 560; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.inbox-group { display: flex; align-items: baseline; gap: var(--s2); font-size: var(--fs-md); font-weight: 400; }
+.inbox-count { font-size: var(--fs-xs); font-weight: 400; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .inbox-item { scroll-margin: var(--s6); border-radius: var(--r-card); outline: none; animation: fade-in var(--t-panel) var(--ease); }
 
 .inbox-kbd { display: flex; flex-direction: column; gap: var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
-.inbox-kbd-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 var(--s2); margin-left: calc(var(--s2) * -1); border-radius: var(--r-control); font-size: var(--fs-xs); color: var(--text-3); }
+.inbox-kbd-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 var(--s2); margin-left: calc(var(--s2) * -1); border-radius: var(--r-control); font-size: var(--fs-xs); color: var(--text-3); }
 .inbox-kbd-toggle:hover { color: var(--text-2); background: var(--surface-3); }
 @media (pointer: coarse) { .inbox-kbd-toggle { min-height: var(--tap); } }
-.inbox-kbd-list { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4); animation: fade-in var(--t-panel) var(--ease); }
+.inbox-kbd-list { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); animation: fade-in var(--t-panel) var(--ease); font-size: 11.5px; color: var(--text-3); }
 .inbox-kbd-list span { display: inline-flex; align-items: center; gap: var(--s1); }
 
 /* edit form */
@@ -31,7 +109,7 @@
 .inbox-done { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s3); padding: var(--s12) var(--s4); }
 .inbox-done h2 { font-size: var(--fs-xl); }
 .inbox-done-note { max-width: 36ch; font-size: var(--fs-sm); margin-bottom: var(--s3); }
-.inbox-done-mark { fill: none; stroke: var(--ok); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; animation: fade-in var(--t-page) var(--ease) both; }
+.inbox-done-mark { fill: none; stroke: var(--ok); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; animation: fade-in var(--t-page) var(--ease) both; }
 .inbox-done-ring { opacity: .35; }
 .inbox-done-tick { stroke-dasharray: 48; stroke-dashoffset: 48; animation: inbox-draw 420ms var(--ease) 120ms forwards; }
 @keyframes inbox-draw { to { stroke-dashoffset: 0; } }
@@ -39,4 +117,3 @@
   .inbox-done-tick { stroke-dashoffset: 0; animation: none; }
   .inbox-item { animation: none; }
 }
-@media (max-width: 719px) { .inbox-filter .seg button { min-width: var(--tap); } }

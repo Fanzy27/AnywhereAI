@@ -212,7 +212,7 @@ function TodoRow({ todo, toggle, onStart, onOpen, onOpenSession, t, today }: {
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
       <span className="wb-todo-text">
         <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
-        {(todo.notes || todo.acceptance?.length || todo.links?.length) && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
+        {(todo.notes || todo.acceptance?.length || todo.links?.length || todo.detailDoc) && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
         {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
       </span>
       <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>

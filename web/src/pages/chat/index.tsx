@@ -11,7 +11,7 @@
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Circle, CornerDownRight, Cpu, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, Send, Square, Undo2 } from 'lucide-react'
-import { AlertTriangle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, AiMark, Terminal } from '../../ui/icons'
+import { AlertTriangle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -570,9 +570,12 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   const [filterMode, setFilterMode] = useState<'all' | 'active' | 'archived'>(() => viewPref().filter)
   const [viewMenu, setViewMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  // Non-bot agents are grouped by device and collapsed by default; store only expanded device keys.
+  const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-agent-devices-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => { try { localStorage.setItem('aa.chat-list-view.v1', JSON.stringify({ group: groupMode, filter: filterMode })) } catch { /* storage blocked */ } }, [groupMode, filterMode])
   useEffect(() => { try { localStorage.setItem('aa.chat-list-collapsed.v1', JSON.stringify(collapsedGroups)) } catch { /* storage blocked */ } }, [collapsedGroups])
+  useEffect(() => { try { localStorage.setItem('aa.chat-agent-devices-expanded.v1', JSON.stringify(expandedDevices)) } catch { /* storage blocked */ } }, [expandedDevices])
   useEffect(() => {
     if (!viewMenu) return
     const outside = (e: PointerEvent) => { if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) setViewMenu(false) }
@@ -654,36 +657,82 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
     void write.then(() => toast(t('chat.copyId.done'))).catch(() => toast(id))
   }
   const totalShown = groups.reduce((n, group) => n + group.items.length, 0)
+  // Top-level Bots stay immediately visible; non-bot agents are grouped under their device and collapsed by default.
+  const botAgents = agents.filter((agent) => isBot(agent))
+  const deviceAgents = agents.filter((agent) => !isBot(agent))
+  const deviceGroupMap = new Map<string, { key: string; name: string; device: (typeof devices)[number] | undefined; agents: Agent[] }>()
+  for (const agent of deviceAgents) {
+    const device = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
+    const key = device?.id ?? agent.deviceId ?? '__other__'
+    const name = device?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : t('chat.agents.otherDevice'))
+    const existing = deviceGroupMap.get(key)
+    if (existing) existing.agents.push(agent)
+    else deviceGroupMap.set(key, { key, name, device, agents: [agent] })
+  }
+  const deviceGroups = [...deviceGroupMap.values()]
+  const nestedAgentLabel = (agent: Agent) => {
+    if (!agent.name.includes('·')) return agent.name
+    const tail = agent.name.split('·').slice(1).join('·').trim()
+    return tail || agent.name
+  }
+  const renderAgentRow = (agent: Agent, nested: boolean) => {
+    const latest = visibleSessions.find((session) => session.agentId === agent.id)
+    const stateLabel = t(`status.agent.${agent.state}`)
+    const offline = agent.state === 'offline'
+    const label = nested ? nestedAgentLabel(agent) : agent.name
+    return <button key={agent.id} className={cx('chat-agent-row', nested && 'is-nested', selectedAgentId === agent.id && 'is-sel', offline && 'is-offline')} aria-label={`${agent.name} · ${stateLabel}`} aria-current={selectedAgentId === agent.id ? 'true' : undefined} onClick={() => onPickAgent(agent)} title={[agent.role, stateLabel].filter(Boolean).join(' · ')}>
+      <AgentIcon agent={agent} />
+      <span className="chat-agent-copy">
+        <span>{label}</span>
+        <span className="chat-agent-status">
+          <Dot state={agent.state} />{stateLabel}
+          {isBot(agent) && <BotBadge />}
+        </span>
+      </span>
+      {latest && <span className="chat-agent-session-dot"><StateDot s={latest} /></span>}
+    </button>
+  }
   return (
     <nav className="chat-list" aria-label={t('chat.list.label')}>
       <section className="chat-agent-section" aria-label={t('chat.agents')}>
         <div className="chat-list-heading"><h3>{t('chat.agents')}</h3><IconButton icon={Plus} size={16} label={t('chat.bot.add')} onClick={onAddBot} /></div>
         <div className="chat-agent-list">
-          {agents.map((agent) => {
-            const latest = visibleSessions.find((session) => session.agentId === agent.id)
-            // Device agents are natively multi-session: a transient "Idle/Working" flag says nothing useful. What the user
-            // needs is WHICH computer this agent runs on, so the subtitle is the device identity instead of the state.
-            const device = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
-            const deviceName = device?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : undefined)
-            // Only genuinely multi-session device runtimes (installed CLIs / device bots) get the computer as their subtitle;
-            // platform agents (Super Agent, server Bots) keep their conversation state next to the BOT badge.
-            const multiSession = agent.kind === 'cli' || agent.kind === 'device-bot'
-            const stateLabel = t(`status.agent.${agent.state}`)
-            const offline = agent.state === 'offline'
-            const presence = offline ? 'offline' : device?.state === 'intermittent' ? 'intermittent' : 'online'
-            const presenceLabel = t(`status.device.${presence}`)
-            const DevIcon = device ? platformIcon[device.platform] : undefined
-            return <button key={agent.id} className={cx('chat-agent-row', selectedAgentId === agent.id && 'is-sel')} aria-label={`${agent.name} · ${multiSession && deviceName ? `${deviceName} · ${presenceLabel}` : stateLabel}`} aria-current={selectedAgentId === agent.id ? 'true' : undefined} onClick={() => onPickAgent(agent)} title={[agent.role, multiSession ? deviceName : undefined, ...(multiSession && deviceName ? [presenceLabel, stateLabel] : [])].filter(Boolean).join(' · ')}>
-              <AgentIcon agent={agent} />
-              <span className="chat-agent-copy"><span>{agent.name}</span>
-                <span className={cx('chat-agent-status', multiSession && deviceName && 'chat-agent-device', multiSession && deviceName && offline && 'is-offline')}>
-                  {multiSession && deviceName ? <><Dot state={presence} /><span className="chat-agent-presence-label">{presenceLabel}</span>{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-agent-device-name">{deviceName}</span></> : <><Dot state={agent.state} />{stateLabel}</>}
-                  {isBot(agent) && <BotBadge />}
-                </span>
-              </span>
-              {latest && <span className="chat-agent-session-dot"><StateDot s={latest} /></span>}
-            </button>
-          })}
+          {botAgents.map((agent) => renderAgentRow(agent, false))}
+          {deviceGroups.length > 0 && (
+            <div className="chat-device-groups">
+              {deviceGroups.map((group) => {
+                const open = Boolean(expandedDevices[group.key])
+                const DevIcon = group.device ? platformIcon[group.device.platform] : Laptop
+                const hasSelected = group.agents.some((a) => a.id === selectedAgentId)
+                const anyWaiting = group.agents.some((a) => a.state === 'waiting_user' || visibleSessions.some((s) => s.agentId === a.id && s.state === 'waiting_user'))
+                const anyWorking = group.agents.some((a) => a.state === 'working' || visibleSessions.some((s) => s.agentId === a.id && s.state === 'running'))
+                const allOffline = group.agents.every((a) => a.state === 'offline')
+                const groupPresence = anyWaiting ? 'waiting_user' : anyWorking ? 'working' : allOffline ? 'offline' : group.device?.state === 'intermittent' ? 'intermittent' : 'online'
+                return (
+                  <div key={group.key} className={cx('chat-device-group', open && 'is-open', allOffline && 'is-offline')}>
+                    <button
+                      type="button"
+                      className={cx('chat-device-head', !open && hasSelected && 'has-sel')}
+                      aria-expanded={open}
+                      onClick={() => setExpandedDevices((prev) => ({ ...prev, [group.key]: !open }))}
+                      title={group.name}
+                    >
+                      <ChevronRight size={12} className={cx('chat-device-chev', open && 'is-open')} aria-hidden />
+                      <DevIcon size={13} className="chat-device-ic" aria-hidden />
+                      <span className="chat-device-name">{group.name}</span>
+                      <span className="chat-device-count">{group.agents.length}</span>
+                      {!open && <Dot state={groupPresence} />}
+                    </button>
+                    {open && (
+                      <div className="chat-device-agents">
+                        {group.agents.map((agent) => renderAgentRow(agent, true))}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       </section>
       <section className="chat-session-section" aria-label={t('chat.sessions.all')}>
@@ -741,7 +790,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
             const runningNow = session.state === 'running'
             const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
             const statusKind: 'running' | 'interrupted' | 'unread' | 'time' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'time'
-            return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned')} data-session={session.id} data-pinned={isPinned || undefined}
+            return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', group.label !== '' && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
               onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
               {editingId === session.id ? (
                 <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); const v = editText.trim(); if (!v) return; onRename(session.id, v); setEditingId(null) }}>
@@ -754,7 +803,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
                 <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
                   title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
                   {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
-                  <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled')} style={statusKind === 'unread' ? { fontWeight: 600 } : undefined}>{isPinned && <Pin size={11} className="chat-session-pinmark" aria-hidden />}<span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+                  <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}>{isPinned && <Pin size={11} className="chat-session-pinmark" aria-hidden />}<span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
                   <span className={cx('chat-session-status', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : fullDate(session.lastAt, lang)}>
                     {statusKind === 'running'
                       ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
@@ -793,11 +842,11 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
 }
 
 function AgentIcon({ agent }: { agent?: Agent }) {
-  // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
+  // Chief ("Anywhere") keeps a whisper-light monochrome emblem; vendor CLIs keep their brand marks; others use quiet glyphs.
   const brand = brandOfAgent(agent)
-  if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} size={18} /></span>
-  const Icon = agent?.kind === 'super' ? AiMark : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
-  return <span className="chat-agent-icon" aria-hidden><Icon size={18} strokeWidth={1.75} /></span>
+  if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} variant={brand === 'anywhere' ? 'mono' : 'color'} size={brand === 'anywhere' ? 16 : 16} /></span>
+  const Icon = agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
+  return <span className="chat-agent-icon" aria-hidden><Icon size={16} strokeWidth={1.65} /></span>
 }
 
 /** `BOT` marker: an agent that keeps exactly one permanent conversation (super | server-bot). */
@@ -824,7 +873,7 @@ const defaultInspectorWidth = (): number => (typeof window === 'undefined' ? 380
 /** Session list + right inspector widths: drag with pointer capture, paint through CSS vars (one rAF), persist on release. */
 function usePaneWidths() {
   const [listW, setListW] = useState<number>(() => {
-    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 260 } catch { return 260 }
+    try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.listW === 'number' ? clampWidth(v.listW, 200, 420) : 224 } catch { return 224 }
   })
   const [inspectorW, setInspectorW] = useState<number>(() => {
     try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); return typeof v.inspectorW === 'number' ? clampWidth(v.inspectorW, 300, 640) : defaultInspectorWidth() } catch { return defaultInspectorWidth() }

@@ -6,6 +6,7 @@ import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTit
 import { I18nProvider, translate } from './i18n'
 import { BODIES } from '../pages/docs/data'
 import { appendTodo, applyTodoPatch, removeTodo } from './mdTodos'
+import { serializeTodoDetailDoc, todoDetailPath } from './todoDetail'
 import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendarDoc, removeEvent } from './mdEvents'
 import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
@@ -61,7 +62,7 @@ const fullPatch = <T extends object>(a: T, b: T): Partial<T> => { const out: Rec
 /** One file reported by the scanner. `path` may carry `.md`; hidden / temp / non-Markdown files are ignored. */
 export interface ExternalFile { path: string; body?: string }
 /** The todo fields the detail sheet edits. `undefined` clears a field. */
-export type TodoDetailsPatch = Partial<Pick<TodoItem, 'text' | 'notes' | 'acceptance' | 'links' | 'priority' | 'due' | 'launch'>>
+export type TodoDetailsPatch = Partial<Pick<TodoItem, 'text' | 'detailDoc' | 'notes' | 'acceptance' | 'links' | 'priority' | 'due' | 'launch'>>
 
 interface Store extends Mock {
   lang: Lang; setLang: (l: Lang) => void
@@ -81,8 +82,10 @@ interface Store extends Mock {
   launchTodo: (todoId: string, opts?: LaunchOptions) => LaunchResult
   /** Live mode: open a real session on the agent's device, send the first prompt (todo details included), bind the todo. */
   launchTodoLive: (todoId: string, opts?: LaunchOptions) => Promise<LaunchResult>
-  /** Edit a todo's details (text, notes, acceptance, links, priority, due, assigned agent). One patch of its Markdown line. */
+  /** Edit a todo's details (text, notes, acceptance, links, priority, due, assigned agent) and sync its companion detail Markdown doc. */
   updateTodo: (todoId: string, patch: TodoDetailsPatch) => boolean
+  /** Ensure the todo has a companion Markdown detail document (`inbox/tasks/<slug>` or `projects/<id>/<slug>`) and link it via `[[path|详情]]`. */
+  ensureTodoDetailDoc: (todoId: string, patch?: TodoDetailsPatch) => string | null
   bindSession: (todoId: string, sessionId: string) => boolean
   unbindSession: (todoId: string, sessionId?: string) => void
   /** Re-derive bound todos from a session's state. Pass `state` when the session state lives outside the store (e.g. chat archive). */
@@ -205,7 +208,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [bodyOf, putDocumentBody])
   const todoEdit = useCallback((todo: TodoItem, patch: Partial<TodoItem>): DocEdit => {
     const path = todo.doc?.path ?? INBOX_TASKS, defaultProject = defaultProjectOf(docInfos().find((d) => d.path === path))
-    return { path, update: (md) => applyTodoPatch(md, todo.id, patch, { docPath: path, defaultProject }) }
+    return { path, update: (md) => applyTodoPatch(md, todo.id, patch, { docPath: path, defaultProject, lang: langRef.current }) }
   }, [docInfos])
   /** Edits that make `next` true in the calendar docs (create / patch in place / move to another month's doc). */
   const eventEdits = useCallback((prev: CalEvent | undefined, next: CalEvent): DocEdit[] => {
@@ -443,8 +446,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const next: TodoDetailsPatch = { ...patch }
     if ('text' in next && !next.text?.trim()) delete next.text
     if (next.launch && !Object.values(next.launch).some((v) => v !== undefined)) next.launch = undefined
-    return editDocs([todoEdit(todo, next)]) !== null
-  }, [liveIndex, editDocs, todoEdit])
+
+    const mergedText = (next.text?.trim() || todo.text).trim()
+    const mergedNotes = 'notes' in next ? next.notes : todo.notes
+    const mergedAccept = 'acceptance' in next ? next.acceptance : todo.acceptance
+    const mergedLinks = 'links' in next ? next.links : todo.links
+    const mergedPrio = 'priority' in next ? next.priority : todo.priority
+    const mergedDue = 'due' in next ? next.due : todo.due
+    const wantDetailDoc = Boolean(todo.detailDoc || next.detailDoc || mergedNotes?.trim() || mergedAccept?.length)
+
+    const edits: DocEdit[] = []
+    if (wantDetailDoc) {
+      const todoDocPath = todo.doc?.path ?? INBOX_TASKS
+      const existingPaths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]
+      const detailPath = next.detailDoc ?? todo.detailDoc ?? todoDetailPath(todoDocPath, mergedText, todo.id, existingPaths)
+      next.detailDoc = detailPath
+      const detailBody = serializeTodoDetailDoc({
+        title: mergedText,
+        todoDocPath,
+        due: mergedDue,
+        priority: mergedPrio,
+        project: todo.project,
+        notes: mergedNotes,
+        acceptance: mergedAccept,
+        links: mergedLinks,
+        source: todo.source,
+        created: localIso(clockNow()).slice(0, 10),
+        lang: langRef.current,
+        existingBody: bodyOf(detailPath),
+      })
+      edits.push({ path: detailPath, create: () => '', update: () => detailBody })
+    }
+    edits.push(todoEdit(todo, next))
+    return editDocs(edits) !== null
+  }, [liveIndex, bodyOf, editDocs, todoEdit])
+
+  const ensureTodoDetailDoc = useCallback((todoId: string, patch: TodoDetailsPatch = {}): string | null => {
+    const todo = liveIndex().todos.find((x) => x.id === todoId)
+    if (!todo) return null
+    const todoDocPath = todo.doc?.path ?? INBOX_TASKS
+    const mergedText = (patch.text?.trim() || todo.text).trim()
+    const existingPaths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]
+    const detailPath = todo.detailDoc ?? patch.detailDoc ?? todoDetailPath(todoDocPath, mergedText, todo.id, existingPaths)
+    updateTodo(todoId, { ...patch, detailDoc: detailPath })
+    return detailPath
+  }, [liveIndex, updateTodo])
 
   const launchTodoLive = useCallback(async (todoId: string, o: LaunchOptions = {}): Promise<LaunchResult> => {
     const todos = liveIndex().todos
@@ -516,14 +562,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
   }, [liveIndex, editDocs, todoEdit])
 
-  const visibleDocs = live ? withBodyNodes([], Object.keys(documentBodies), p => documentBodies[p], lang) : data.docs
+  const visibleDocs = useMemo(() => live
+    ? withBodyNodes([], Object.keys(documentBodies), (p) => documentBodies[p], lang)
+    : withBodyNodes(data.docs, Object.keys(documentBodies), (p) => documentBodies[p] ?? BODIES[lang][p], lang), [live, data.docs, documentBodies, lang])
   const value: Store = useMemo(() => ({
-    ...data, ...(live ? {docs:visibleDocs, devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
-    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
+    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
+    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, putDocumentBody, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

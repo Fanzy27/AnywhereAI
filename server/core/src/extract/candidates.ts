@@ -4,6 +4,7 @@
  * → candidate row → user approval (or policy auto-apply for appends) → docs.commit().
  */
 import { createHash } from 'node:crypto'
+import { serializeTodoDetailDoc, todoDetailPath } from '@anywhereai/docs'
 import {
   CandidateDraft, DocPatchDraft, TodoDraft, type Candidate, type CandidateKind, type DedupeInfo, type EvidenceRef,
 } from '@anywhereai/protocol'
@@ -251,6 +252,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
   const now = deps.now ?? Date.now
   const docDeps = { db: deps.db, ...(deps.log ? { log: deps.log } : {}), ...(deps.tokenize ? { tokenize: deps.tokenize } : {}), ...(deps.emit ? { emit: deps.emit } : {}), now }
   let path: string, body: string, before: string
+  const extraWrites: { path: string; body: string; base_revision: number }[] = []
   if (row.kind === 'doc_patch') {
     const d = DocPatchDraft.safeParse(payload)
     if (!d.success) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '候选内容不完整', hint: '重新生成候选' }
@@ -278,14 +280,42 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
     const current = await getDoc(deps.db, path)
     if (current === null) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标待办文档不存在', hint: '重新分析这一窗' }
     before = current.body
-    const res = appendTodoLine(current.body, d.data.target.section, d.data.line, path)
+    const quotes = row.evidence.map((e) => e.quote?.trim()).filter((q): q is string => Boolean(q))
+    const noteParts = [
+      d.data.line.notes?.trim() ?? '',
+      d.data.why?.trim() && d.data.why.trim() !== d.data.line.notes?.trim() ? d.data.why.trim() : '',
+      quotes.length ? `原始消息摘录：\n${quotes.map((q) => `> ${q.replace(/\n/g, '\n> ')}`).join('\n')}` : '',
+    ].filter(Boolean)
+    const mergedNotes = noteParts.join('\n\n').trim() || undefined
+    const hasDetail = Boolean(mergedNotes || d.data.line.acceptance?.length || d.data.line.links?.length)
+    let detailDoc = d.data.line.detailDoc
+    if (hasDetail && !detailDoc) {
+      detailDoc = todoDetailPath(path, d.data.line.text, row.id)
+    }
+    if (detailDoc && forbiddenTarget(detailDoc) === undefined) {
+      const existingDetail = await getDoc(deps.db, detailDoc)
+      const detailBody = serializeTodoDetailDoc({
+        title: d.data.line.text,
+        todoDocPath: path,
+        due: d.data.line.due,
+        priority: d.data.line.prio,
+        project: d.data.line.project,
+        notes: mergedNotes,
+        acceptance: d.data.line.acceptance,
+        links: d.data.line.links,
+        created: new Date(now()).toISOString().slice(0, 10),
+        existingBody: existingDetail?.body,
+      })
+      extraWrites.push({ path: detailDoc, body: detailBody, base_revision: existingDetail?.revision ?? 0 })
+    }
+    const res = appendTodoLine(current.body, d.data.target.section, { ...d.data.line, ...(detailDoc ? { detailDoc } : {}), ...(mergedNotes ? { notes: mergedNotes } : {}) }, path)
     if (!res.ok) return { ok: false, code: res.issue.code, message: res.issue.message, hint: res.issue.hint }
     body = res.body
   } else {
     return { ok: false, code: 'E_CANDIDATE_TARGET', message: 'task 候选不走文档写入', hint: 'task 候选应当生成提案' }
   }
   const base = (payload.target as { base_revision?: number } | undefined)?.base_revision ?? 0
-  const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [{ path, body, base_revision: base }], description: `监控员：${row.title.slice(0, 300)}` }, docDeps)
+  const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [...extraWrites, { path, body, base_revision: base }], description: `监控员：${row.title.slice(0, 300)}` }, docDeps)
   if (!committed.ok) {
     const first = committed.issues[0]?.issues[0]
     return { ok: false, code: committed.code, message: first?.expected ?? '文档写入被拒绝', hint: first?.fix ?? '重新读取文档后再试' }

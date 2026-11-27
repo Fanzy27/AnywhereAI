@@ -3,7 +3,7 @@
 .console-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
 .console-sum-stats { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: baseline; min-width: 0; flex: 1 1 280px; margin: 0; font-size: var(--fs-md); color: var(--text-2); }
 .console-stat { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.console-stat b { color: var(--text); font-weight: 650; }
+.console-stat b { color: var(--text); font-weight: 400; }
 @media (max-width: 719px) { .console-sum .btn { width: 100%; } }
 
 /* list rows (agents, devices, tasks) */
@@ -45,7 +45,7 @@
 /* devices */
 .console-row-dev { flex-direction: column; align-items: stretch; gap: 0; }
 .console-row-dev .console-row-main { width: 100%; }
-.console-inuse { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-weight: 560; }
+.console-inuse { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-weight: 400; }
 .console-inuse svg { color: var(--ok); }
 .console-chev { flex: none; color: var(--text-3); transition: transform var(--t-micro); margin-top: 2px; }
 .console-chev-open { transform: rotate(180deg); }
@@ -62,7 +62,7 @@
 
 /* tasks */
 .console-task { padding: var(--s3) var(--s2); border-bottom: 1px solid var(--line); }
-.console-task-title { font-size: var(--fs-md); font-weight: 600; min-width: 0; }
+.console-task-title { font-size: var(--fs-md); font-weight: 400; min-width: 0; }
 .console-state { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; }
 /* a failed task needs your decision → the only boxed item in this view (border only, no fill) */
 .console-task-failed { border: 1px solid var(--line-strong); border-radius: var(--r-card); padding: var(--s4); margin: var(--s2) 0; }

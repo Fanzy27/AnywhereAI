@@ -126,7 +126,7 @@ function ChoiceBtn({ value, current, disabled, label, hint, onSelect }: { value:
       disabled={disabled}
       aria-pressed={active}
       onClick={() => onSelect(value)}
-      style={{ minHeight: 44, padding: '6px 12px', borderRadius: 'var(--radius)', border: `1px solid ${active ? 'var(--color-accent, #4f80f0)' : 'var(--border)'}`, background: active ? 'var(--color-accent-muted, #eef2ff)' : 'transparent', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1, fontSize: 'var(--fs-sm)', fontWeight: active ? 600 : 400 }}
+      style={{ minHeight: 44, padding: '6px 12px', borderRadius: 'var(--radius)', border: `1px solid ${active ? 'var(--color-accent, #4f80f0)' : 'var(--border)'}`, background: active ? 'var(--color-accent-muted, #eef2ff)' : 'transparent', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1, fontSize: 'var(--fs-sm)', fontWeight: 400 }}
     >
       {label}
     </button>

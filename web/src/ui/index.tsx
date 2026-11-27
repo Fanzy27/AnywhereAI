@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { Cloud, Monitor, Tablet, Cpu, type LucideIcon } from 'lucide-react'
-import { Bot, Check, Laptop, Smartphone, X, Terminal, Server, AiMark } from './icons'
+import { Bot, Check, Laptop, Smartphone, X, Terminal, Server } from './icons'
 import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
@@ -64,10 +64,10 @@ export function DeviceTile({ platform, size = 'md' }: { platform: Platform; size
   const I = platformIcon[platform]; return <span className={cx('tile', `tile-${size}`)} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
 export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'> & Partial<Pick<Agent, 'id' | 'name' | 'model'>>; size?: 'sm' | 'md' | 'lg' }) {
-  // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
+  // Chief ("Anywhere") and vendor CLIs (Claude, Codex, DeepSeek) show their coloured brand mark; others keep quiet glyphs.
   const brand = brandOfAgent(agent)
-  if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={size === 'sm' ? 15 : 19} /></span>
-  const I = agent.kind === 'super' ? AiMark : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
+  if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={brand === 'anywhere' ? (size === 'sm' ? 16 : 20) : (size === 'sm' ? 15 : 19)} /></span>
+  const I = agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
   return <span className={cx('tile', `tile-${size}`, 'tile-agent')} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
 

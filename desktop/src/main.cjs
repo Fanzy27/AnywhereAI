@@ -55,9 +55,11 @@ const isAppUrl = (url) => { try { const u = new URL(url); return u.origin === ui
 function createWindow() {
   const st = readState()
   const placeable = Number.isFinite(st.x) && Number.isFinite(st.y) && onScreen(st)
+  const winIcon = !MAC ? path.join(BUILD, 'icon.png') : undefined
   win = new BrowserWindow({
     width: st.width || 1280, height: st.height || 820, x: placeable ? st.x : undefined, y: placeable ? st.y : undefined,
     minWidth: 380, minHeight: 560, show: false, title: 'AnywhereAI', backgroundColor: overlayTheme.color,
+    ...(winIcon ? { icon: winIcon } : {}),
     // Frameless chrome: the UI draws the top strip; the OS keeps its window buttons.
     titleBarStyle: MAC ? 'hiddenInset' : 'hidden',
     ...(MAC ? { trafficLightPosition: { x: 16, y: 16 } }
@@ -100,10 +102,26 @@ const capture = () => { showWindow(); win.webContents.send('aa:capture') }
 
 function openExternal(url) { try { const u = new URL(url); if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') shell.openExternal(url) } catch { /* ignore malformed */ } }
 
+function loadBuildImage(file, file2x) {
+  const unpacked = path.join(BUILD.replace(/app\.asar([/\\]|$)/, 'app.asar.unpacked$1'), file)
+  let img = nativeImage.createFromPath(fs.existsSync(unpacked) ? unpacked : path.join(BUILD, file))
+  if (img.isEmpty()) {
+    try { img = nativeImage.createFromBuffer(fs.readFileSync(path.join(BUILD, file))) } catch { /* ignore */ }
+  }
+  if (!img.isEmpty() && file2x) {
+    try {
+      const buf2x = fs.readFileSync(path.join(BUILD, file2x))
+      img.addRepresentation({ scaleFactor: 2.0, buffer: buf2x })
+    } catch { /* optional @2x */ }
+  }
+  return img
+}
+
 // ---------- tray ----------
 function createTray() {
-  const file = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png'
-  let img = nativeImage.createFromPath(path.join(BUILD, file))
+  let img = process.platform === 'darwin'
+    ? loadBuildImage('trayTemplate.png', 'trayTemplate@2x.png')
+    : loadBuildImage('tray.png')
   if (img.isEmpty()) img = nativeImage.createEmpty()
   if (process.platform === 'darwin') img.setTemplateImage(true)
   tray = new Tray(img)
@@ -182,6 +200,10 @@ function buildMenu() {
 
 // ---------- lifecycle ----------
 app.whenReady().then(async () => {
+  if (MAC && app.dock) {
+    const dockIcon = loadBuildImage('icon.png')
+    if (!dockIcon.isEmpty()) app.dock.setIcon(dockIcon)
+  }
   // A package without the device runtime cannot load @anywhereai/node: say so instead of silently showing the
   // local computer as offline in the UI.
   const deviceRuntime = path.join(process.resourcesPath, 'runtime', 'node_modules', '@anywhereai', 'node', 'dist', 'index.js')

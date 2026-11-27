@@ -26,6 +26,8 @@ import { orderFromBody, shapeTree } from '../../lib/docTree'
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
 import { type MdCtx } from './markdown'
 import { LiveDoc } from './LiveDoc'
+import { TodoDetailSheet } from '../../features/todo-launch/TodoDetailSheet'
+import { TodoLaunchPopover } from '../../features/todo-launch/TodoLaunchPopover'
 import { Eye, FileCode2 } from 'lucide-react'
 import { useActivePage } from '../../lib/active'
 import { applyNav, navView, NAV_PATH } from '../../lib/navDoc'
@@ -49,7 +51,11 @@ const plain = (s: string) => s.replace(/<!--[\s\S]*?-->/g, '').replace(/\[\[([^\
 export default function Page({ param, go }: PageProps) {
   const live = useLiveMode()
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
-  const { docs: baseDocs, toast, documentBodies: edits, putDocumentBody } = useStore()
+  const { docs: baseDocs, todos, toast, documentBodies: edits, putDocumentBody } = useStore()
+  const [detailTodoId, setDetailTodoId] = useState<string | null>(null)
+  const [launchingTodoId, setLaunchingTodoId] = useState<string | null>(null)
+  const detailTodo = useMemo(() => (detailTodoId ? todos.find((x) => x.id === detailTodoId) ?? null : null), [detailTodoId, todos])
+  const launchingTodo = useMemo(() => (launchingTodoId ? todos.find((x) => x.id === launchingTodoId) ?? null : null), [launchingTodoId, todos])
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
 
@@ -366,7 +372,7 @@ export default function Page({ param, go }: PageProps) {
   const draft = cur ? drafts[cur.node.path] ?? curBody : ''
   const issues = useMemo(() => (isEditing ? validate(draft) : []), [isEditing, draft])
 
-  const ctx: MdCtx = { resolve, open: openDoc, onUndoAgent: undoAgent }
+  const ctx: MdCtx = { resolve, open: openDoc, docPath: cur?.node.path, onOpenTodoDetail: (td) => setDetailTodoId(td.id), onUndoAgent: undoAgent }
   const previewCtx: MdCtx = { resolve, open: () => {} }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const home = () => go('docs')
@@ -644,6 +650,23 @@ export default function Page({ param, go }: PageProps) {
             if (param === target.path) go('docs')
             toast(t('docs.delete.done', { name: target.title }))
           }} />
+        {detailTodo && (
+          <TodoDetailSheet
+            todo={detailTodo}
+            open
+            onClose={() => setDetailTodoId(null)}
+            onStart={() => setLaunchingTodoId(detailTodo.id)}
+            onOpenDoc={(path) => { setDetailTodoId(null); openDoc(path) }}
+          />
+        )}
+        {launchingTodo && (
+          <TodoLaunchPopover
+            todo={launchingTodo}
+            open
+            onClose={() => setLaunchingTodoId(null)}
+            onLaunched={(r) => go('chat', r.sessionId)}
+          />
+        )}
       </>
     )
   }

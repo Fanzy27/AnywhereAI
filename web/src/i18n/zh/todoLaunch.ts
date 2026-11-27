@@ -119,4 +119,9 @@ export default {
   "todoDetail.saved": "已保存待办详情",
   "todoDetail.state": "状态：{state}",
   "todoDetail.source": "来自：{source}",
+  "todoDetail.detailDoc": "详细文档",
+  "todoDetail.detailDocOpen": "打开详细文档",
+  "todoDetail.detailDocCreate": "建立并打开详细文档",
+  "todoDetail.detailDocHint": "保存说明或验收条件时将自动生成并链接详细 Markdown 文档",
+  "todoDetail.detailLinkLabel": "详情",
 }

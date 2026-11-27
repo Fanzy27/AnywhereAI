@@ -372,16 +372,19 @@ export class ToolRouter {
           await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
           return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
         }),
-      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Pass apply=true to commit the todo directly into the target Vault todo doc (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
+      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
         z.object({
           candidate: Id,
           reason: z.string().max(2_000).default(''),
           project: z.string().max(200).optional(),
-          text: z.string().min(1).max(500).optional().describe('Context-enriched todo line text after checking Vault docs'),
-          path: z.string().min(1).max(400).optional().describe('Target todo doc path without .md, e.g. inbox/tasks or projects/foo/tasks'),
+          text: z.string().min(1).max(500).optional().describe('Concise one-line todo title after checking Vault docs'),
+          notes: z.string().max(10_000).optional().describe('Detailed background, source context, and execution notes written into the companion detail Markdown doc'),
+          done_when: z.array(z.string().min(1).max(1_000)).max(30).optional().describe('Acceptance criteria bullets written into the companion detail Markdown doc'),
+          links: z.array(z.string().min(1).max(400)).max(20).optional().describe('Related Vault doc paths (without .md) linked from the todo and detail doc'),
+          path: z.string().min(1).max(400).optional().describe('Target todo doc path without .md, e.g. inbox/tasks or projects/foo'),
           due: z.string().max(40).optional().describe('Optional due date YYYY-MM-DD'),
           prio: z.enum(['high', 'medium', 'low']).optional(),
-          apply: z.boolean().default(false).describe('If true, commit directly into the target todo doc now instead of waiting for Inbox approval'),
+          apply: z.boolean().default(false).describe('If true, commit the todo + companion detail doc directly into Vault now instead of waiting for Inbox approval'),
         }), async (_c, a) => {
           const row = await getCandidate(this.hub.db, String(a['candidate']))
           if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
@@ -393,9 +396,17 @@ export class ToolRouter {
             ...(a['path'] !== undefined ? { path: String(a['path']) } : {}),
           })
           if (chosen === undefined) throw new ProtocolError('E_NOT_FOUND', 'no todo document available')
-          const payload = row.payload as { goal?: string }
-          const goalText = typeof payload.goal === 'string' && payload.goal !== '' && payload.goal !== row.title ? `：${payload.goal.slice(0, 120)}` : ''
-          const lineText = typeof a['text'] === 'string' && a['text'].trim() !== '' ? a['text'].trim() : (row.title + goalText).slice(0, 500)
+          const payload = row.payload as { goal?: string; doneWhen?: string[] }
+          const goalText = typeof payload.goal === 'string' && payload.goal.trim() !== '' && payload.goal.trim() !== row.title ? payload.goal.trim() : ''
+          const lineText = typeof a['text'] === 'string' && a['text'].trim() !== '' ? a['text'].trim() : row.title.slice(0, 500)
+          const explicitNotes = typeof a['notes'] === 'string' ? a['notes'].trim() : ''
+          const mergedNotes = [explicitNotes, !explicitNotes && goalText ? goalText : ''].filter(Boolean).join('\n\n').slice(0, 10_000) || undefined
+          const mergedAccept = Array.isArray(a['done_when']) && a['done_when'].length > 0
+            ? (a['done_when'] as string[])
+            : Array.isArray(payload.doneWhen) && payload.doneWhen.length > 0
+              ? payload.doneWhen.slice(0, 30)
+              : undefined
+          const mergedLinks = Array.isArray(a['links']) && a['links'].length > 0 ? (a['links'] as string[]) : undefined
           const draft = {
             kind: 'todo' as const, title: row.title, confidence: row.confidence, evidence: row.evidence,
             target: { path: chosen.path, section: chosen.section, base_revision: 0 },
@@ -404,6 +415,9 @@ export class ToolRouter {
               ...(typeof a['due'] === 'string' && a['due'].trim() !== '' ? { due: a['due'].trim() } : {}),
               ...(a['prio'] !== undefined ? { prio: a['prio'] as 'high' | 'medium' | 'low' } : {}),
               ...(a['project'] !== undefined ? { project: String(a['project']) } : {}),
+              ...(mergedNotes !== undefined ? { notes: mergedNotes } : {}),
+              ...(mergedAccept !== undefined ? { acceptance: mergedAccept } : {}),
+              ...(mergedLinks !== undefined ? { links: mergedLinks } : {}),
             },
             why: String(a['reason'] ?? '').slice(0, 200),
           }

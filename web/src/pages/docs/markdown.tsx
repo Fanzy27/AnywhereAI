@@ -4,7 +4,7 @@
 // and agent provenance markers  <!-- agent:名字@35m -->  which are hidden and shown as a purple bar + "written by … · undo".
 import { Fragment, useState, type ReactNode } from 'react'
 import { Undo2 } from 'lucide-react'
-import { Check, Info, AiMark, TriangleAlert } from '../../ui/icons'
+import { Check, FileText, Info, AiMark, TriangleAlert } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { NOW, ymd } from '../../lib/clock'
 import { useStore } from '../../lib/store'
@@ -17,6 +17,10 @@ import { fenceClose, fenceOpen } from '../../lib/mdCore'
 export interface MdCtx {
   resolve: (target: string) => { path: string; title: string } | null
   open: (path: string) => void
+  /** Document path currently rendered in Docs page, used to bind task lines to their indexed TodoItem. */
+  docPath?: string
+  /** Open the TodoDetailSheet for a task item directly from the Docs page / QueryBlock. */
+  onOpenTodoDetail?: (todo: TodoItem) => void
   /** Provided only in reading mode: removes the lines an agent wrote. */
   onUndoAgent?: (from: number, to: number, agent: string) => void
 }
@@ -175,7 +179,7 @@ const Maybe = ({ mark, from, to, ctx, as, className, children }: { mark?: Mark; 
   mark ? <AgentWrap mark={mark} from={from} to={to} ctx={ctx} as={as} className={className}>{children}</AgentWrap> : <>{children}</>
 
 /* ============================== query block ============================== */
-export function QueryBlock({ text }: { text: string }) {
+export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
   const { todos, toggleTodo } = useStore(); const t = useT()
   const [verb, ...args] = text.trim().split(/\s+/)
   const kv: Record<string, string> = {}
@@ -197,14 +201,31 @@ export function QueryBlock({ text }: { text: string }) {
       <div className="docs-query-h"><span className="eyebrow">{t('docs.query.label')}</span><code className="docs-code">{text.trim()}</code><span className="faint">{t('docs.query.count', { n: list.length })}</span></div>
       {list.length === 0 && <p className="muted docs-query-empty">{t('docs.query.empty')}</p>}
       <ul className="docs-query-list">
-        {list.map((x) => (
-          <li key={x.id}>
-            <Check_ checked={x.done} onChange={() => toggleTodo(x.id)} label={x.text} />
-            <span className={cx('grow', x.done && 'docs-struck')}>{x.text}</span>
-            {x.due && <span className={cx('docs-due', x.due < today && !x.done && 'is-late')}>{x.due.slice(5)}</span>}
-            {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
-          </li>
-        ))}
+        {list.map((x) => {
+          const hasDetail = !!(x.notes || x.acceptance?.length || x.links?.length || x.detailDoc)
+          return (
+            <li key={x.id}>
+              <Check_ checked={x.done} onChange={() => toggleTodo(x.id)} label={x.text} />
+              <span className={cx('grow', x.done && 'docs-struck')}>
+                {ctx ? <Inline text={x.text} ctx={ctx} /> : x.text}
+                {ctx && x.detailDoc && (
+                  <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(x.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
+                )}
+                {ctx && (x.links ?? []).filter((p) => !/^https?:/.test(p)).map((p) => {
+                  const hit = ctx.resolve(p)
+                  return <Fragment key={p}> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>{hit?.title ?? p}</button></Fragment>
+                })}
+              </span>
+              {ctx?.onOpenTodoDetail && (
+                <button type="button" className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')} onClick={() => ctx.onOpenTodoDetail!(x)} aria-label={t('todoDetail.open', { text: x.text })} title={t('todoDetail.title')}>
+                  <FileText size={13} aria-hidden />
+                </button>
+              )}
+              {x.due && <span className={cx('docs-due', x.due < today && !x.done && 'is-late')}>{x.due.slice(5)}</span>}
+              {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
+            </li>
+          )
+        })}
       </ul>
     </div>
   )
@@ -221,6 +242,7 @@ export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
 }
 
 export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {
+  const { todos } = useStore()
   const t = useT()
   return (
     <>
@@ -238,10 +260,14 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
       case 'p': return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
       case 'hr': return <hr className="hr" />
       case 'code': return <pre className="docs-pre scroll-x" tabIndex={live ? undefined : 0}><code>{b.text}</code></pre>
-      case 'query': return <QueryBlock text={b.text} />
+      case 'query': return <QueryBlock text={b.text} ctx={ctx} />
       case 'list': {
         const cls = cx('docs-list', b.items.some((x) => x.task) && 'docs-tasks')
         const items = b.items.map((it) => {
+              const matchedTodo = it.task && ctx.docPath ? todos.find((x) => x.doc?.path === ctx.docPath && x.doc?.line === it.line + 1) : undefined
+              const hasInlineDetail = matchedTodo?.detailDoc ? it.text.includes(`[[${matchedTodo.detailDoc}`) : false
+              const extraLinks = (matchedTodo?.links ?? []).filter((p) => !/^https?:/.test(p) && !it.text.includes(`[[${p}`))
+              const hasDetail = !!(matchedTodo && (matchedTodo.notes || matchedTodo.acceptance?.length || matchedTodo.links?.length || matchedTodo.detailDoc))
               const box = it.task && (live
                 ? <button type="button" className={cx('docs-cb', 'is-live', it.done && 'is-done')} role="checkbox" aria-checked={!!it.done} aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open') + ' · ' + it.text.replace(/\s*@\w+\([^)\n]*\)/g, '').trim()}
                     onClick={() => live.onToggleTask(it.line)}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</button>
@@ -249,7 +275,21 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
               const inner = (
                 <>
                   {box}
-                  <span className={cx('docs-li-t', it.done && 'docs-struck')}><Inline text={it.text} ctx={ctx} /></span>
+                  <span className={cx('docs-li-t', it.task && 'grow', it.done && 'docs-struck')}>
+                    <Inline text={it.text} ctx={ctx} />
+                    {matchedTodo?.detailDoc && !hasInlineDetail && (
+                      <> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(matchedTodo.detailDoc!)}>{t('todoDetail.detailLinkLabel')}</button></>
+                    )}
+                    {extraLinks.map((p) => {
+                      const hit = ctx.resolve(p)
+                      return <Fragment key={p}> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>{hit?.title ?? p}</button></Fragment>
+                    })}
+                  </span>
+                  {matchedTodo && ctx.onOpenTodoDetail && (
+                    <button type="button" className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')} onClick={() => ctx.onOpenTodoDetail!(matchedTodo)} aria-label={t('todoDetail.open', { text: matchedTodo.text })} title={t('todoDetail.title')}>
+                      <FileText size={13} aria-hidden />
+                    </button>
+                  )}
                 </>
               )
               const liCls = cx('docs-li', `docs-d${it.depth}`, it.task && 'is-task')

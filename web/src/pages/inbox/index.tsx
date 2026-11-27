@@ -1,11 +1,9 @@
 /**
- * INBOX — the single question this screen answers: "Which things need my decision? Let me clear them one by one, fast."
- * Two modes share the page:
- *  - demo (no hub): the mock proposals/confirmations, progress bar, filter, J/K/A/X/E/Enter and the edit panel.
- *  - live (hub configured): `GET /api/v1/inbox` — approvals/questions raised by *any* session, answerable right here
- *    (same docks + answer API as the chat), disappearing as soon as the hub acks. Empty = a calm "nothing waiting".
- * De-noise (DESIGN.md §5.1): cards are separated by space only; with a keyboard only the focused card's primary action
- * is accent-filled (Von Restorff), the shortcut legend is folded behind one quiet toggle instead of a resident Kbd row.
+ * INBOX — "Which things need my decision? Let me clear them one by one, fast."
+ * Alabaster Atelier UX:
+ *  - Desktop: 2-column Rapid Triage Split-Pane (warm paper left queue + spacious pure-white review canvas).
+ *    Zero rainbow pills; a single 5px terracotta dot marks genuinely blocking items. J/K keyboard nav works in both modes.
+ *  - Mobile / Tablet: clean single-column stacked flow with thumb-friendly actions and bottom-sheet editing.
  */
 import './inbox.css'
 import { useEffect, useId, useMemo, useState } from 'react'
@@ -19,8 +17,11 @@ import { clock, dayLabel, relTime } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
-import { extractionPendingCount, useExtractionInbox } from '../../lib/api/extraction'
-import { ExtractionSection } from '../../features/extraction/ExtractionCards'
+import {
+  candidateCardsOf, extractionPendingCount, shortId, taskCandidatesOf, useExtractionInbox,
+  type Acceptance, type Candidate, type Proposal,
+} from '../../lib/api/extraction'
+import { AcceptanceCard, CandidateCard, ExtractionSection, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { useLiveAgents } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
@@ -33,6 +34,8 @@ import { ProposalCard } from '../../features/ProposalCard'
 import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
 
 type Filter = 'all' | 'need' | 'proposal' | 'suggestion'
+type LiveFilter = 'all' | 'decisions' | 'candidates' | 'proposals' | 'acceptances'
+
 const matches = (f: Filter, i: InboxItem) =>
   f === 'all' ? true
   : f === 'need' ? i.urgency === 'blocking'
@@ -40,19 +43,34 @@ const matches = (f: Filter, i: InboxItem) =>
   : i.kind === 'suggestion' || i.kind === 'question'
 
 export default function Page({ param, go }: PageProps) {
-  // The inbox is a different screen in live mode: the hub is the only source of pending requests (no mock merge).
   return useLiveMode() ? <LiveInbox go={go} /> : <DemoPage param={param} go={go} />
 }
 
-/** Live mode: everything waiting on you across all sessions, answerable here. */
+type ReviewNotif = { id: number; title: string; body: string; ref: string | null }
+type LiveEntry =
+  | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; item: InboxPending }
+  | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; review: ReviewNotif }
+  | { key: string; group: 'candidates'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; candidate: Candidate }
+  | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; proposal: Proposal }
+  | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; dispatchNotice: { id: string; title: string; code: string } }
+  | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
+
+/** Live mode: everything waiting on you across all sessions + sources, answerable here. */
 function LiveInbox({ go }: { go: PageProps['go'] }) {
+  const onActive = useActivePage()
   const t = useT(), lang = useLang()
+  const bp = useBreakpoint()
+  const desktop = bp === 'desktop'
   const { toast } = useStore()
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
   const agents = useLiveAgents()
   const [done, setDone] = useState<Set<string>>(() => new Set())
-  const [reviews, setReviews] = useState<{ id: number; title: string; body: string; ref: string | null }[]>([])
+  const [reviews, setReviews] = useState<ReviewNotif[]>([])
+  const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
+  const [filter, setFilter] = useState<LiveFilter>('all')
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+
   const answers = useInboxAnswers((item) => {
     setDone((p) => { const n = new Set(p); n.add(inboxItemKey(item)); return n })
     toast(t('inbox.live.synced'))
@@ -64,7 +82,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
       .then((r) => setReviews(r.notifications.filter((n) => n.kind === 'task_review'))).catch(() => undefined)
   }
   useEffect(loadReviews, [])
-  const decideReview = async (n: typeof reviews[number], decision: 'accept' | 'reject') => {
+  const decideReview = async (n: ReviewNotif, decision: 'accept' | 'reject') => {
     if (!n.ref) return
     try {
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/tasks/${encodeURIComponent(n.ref)}/review`, { body: { decision, notification_id: n.id } })
@@ -73,17 +91,130 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
     } catch { toast(t('inbox.review.failed'), { tone: 'danger' }) }
   }
   const items = useMemo(() => inbox.data.filter((i) => !done.has(inboxItemKey(i))), [inbox.data, done])
+  const candidates = useMemo(() => candidateCardsOf(ext.data), [ext.data])
+  const taskCandidates = useMemo(() => taskCandidatesOf(ext.data), [ext.data])
+  const lingering = useMemo(() => dispatchNotices.filter((n) => !ext.data.proposals.some((p) => p.id === n.id)), [dispatchNotices, ext.data.proposals])
   const extCount = extractionPendingCount(ext.data)
   const total = items.length + extCount + reviews.length
   const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh()]) }
-  // Friendly agent name when the registry knows it; the wire id is the fallback (never invented).
+
   const agentLabel = (i: InboxPending): string => {
     const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
     return agents.data.find((a) => a.id === ui || a.id === i.agentId)?.name ?? i.agentId ?? i.deviceId ?? '—'
   }
+  const noteDispatchFailure = (p: Proposal, code: string): void => {
+    setDispatchNotices((list) => (list.some((n) => n.id === p.id) ? list : [...list, { id: p.id, title: p.title, code }]))
+  }
+  const ackNotice = (id: string): void => {
+    setDispatchNotices((list) => list.filter((n) => n.id !== id))
+    void ext.refresh()
+  }
 
-  // Same panel as the chat composer takeover (surface 'inbox'): only the chrome differs — session title,
-  // kind/time, agent and "open session"; answering state and errors share `dockUi`.
+  // Unified triage queue for desktop rapid split-pane
+  const allEntries = useMemo<LiveEntry[]>(() => {
+    const out: LiveEntry[] = []
+    for (const item of items) {
+      out.push({
+        key: `dec:${inboxItemKey(item)}`,
+        group: 'decisions',
+        blocking: true,
+        kindLabel: t(`inbox.live.kind.${item.kind}`),
+        meta: agentLabel(item),
+        title: item.title?.trim() || t('inbox.live.untitled'),
+        time: relTime(new Date(item.askedAt).toISOString(), lang),
+        item,
+      })
+    }
+    for (const r of reviews) {
+      out.push({
+        key: `rev:${r.id}`,
+        group: 'acceptances',
+        blocking: false,
+        kindLabel: t('inbox.review.section'),
+        meta: '',
+        title: r.title,
+        review: r,
+      })
+    }
+    for (const c of candidates) {
+      out.push({
+        key: `cand:${c.id}`,
+        group: 'candidates',
+        blocking: false,
+        kindLabel: t(`inbox.extract.kind.${c.kind}`),
+        meta: shortId(c.sourceId),
+        title: c.title,
+        time: relTime(new Date(c.createdAt).toISOString(), lang),
+        candidate: c,
+      })
+    }
+    for (const p of ext.data.proposals) {
+      out.push({
+        key: `prop:${p.id}`,
+        group: 'proposals',
+        blocking: p.risk === 'high',
+        kindLabel: t('inbox.extract.group.proposals'),
+        meta: t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${p.risk}`) }),
+        title: p.title,
+        time: relTime(new Date(p.createdAt).toISOString(), lang),
+        proposal: p,
+      })
+    }
+    for (const n of lingering) {
+      out.push({
+        key: `dn:${n.id}`,
+        group: 'proposals',
+        blocking: false,
+        kindLabel: t('inbox.extract.group.proposals'),
+        meta: n.code,
+        title: n.title,
+        dispatchNotice: n,
+      })
+    }
+    for (const a of ext.data.acceptances) {
+      out.push({
+        key: `acc:${a.id}`,
+        group: 'acceptances',
+        blocking: false,
+        kindLabel: t('inbox.extract.group.acceptances'),
+        meta: shortId(a.proposalId),
+        title: a.summary?.trim() || t('inbox.extract.acceptance.proposal', { id: shortId(a.proposalId) }),
+        time: relTime(new Date(a.createdAt).toISOString(), lang),
+        acceptance: a,
+      })
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, reviews, candidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
+
+  const filteredEntries = useMemo(
+    () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
+    [allEntries, filter],
+  )
+  const activeEntry = useMemo(
+    () => filteredEntries.find((e) => e.key === selectedKey) ?? filteredEntries[0] ?? null,
+    [filteredEntries, selectedKey],
+  )
+
+  // J / K rapid keyboard navigation on desktop live triage
+  useEffect(() => {
+    if (!desktop || !onActive || filteredEntries.length === 0) return
+    const on = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      const el = e.target as HTMLElement | null
+      if (el?.closest('input, textarea, select, [contenteditable="true"]')) return
+      if (document.querySelector('[role="dialog"]')) return
+      const k = e.key.toLowerCase()
+      if (k !== 'j' && k !== 'k') return
+      e.preventDefault()
+      const idx = activeEntry ? filteredEntries.findIndex((x) => x.key === activeEntry.key) : 0
+      const next = k === 'j' ? Math.min(idx + 1, filteredEntries.length - 1) : Math.max(idx - 1, 0)
+      setSelectedKey(filteredEntries[next].key)
+    }
+    document.addEventListener('keydown', on)
+    return () => document.removeEventListener('keydown', on)
+  }, [desktop, onActive, filteredEntries, activeEntry])
+
   const card = (item: InboxPending) => {
     const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
     const ui = item.kind === 'unknown' ? { ...base, busy: false } : base
@@ -102,8 +233,126 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
   }
 
   const loadingNow = (inbox.loading || ext.loading) && items.length === 0 && extCount === 0
-  const emptyNow = items.length === 0 && extCount === 0 && reviews.length === 0
+  const emptyNow = allEntries.length === 0 && taskCandidates.length === 0
   const loadFailed = (inbox.error !== null || ext.error !== null) && emptyNow
+
+  /* Desktop 2-column Rapid Triage Split-Pane */
+  if (desktop && !loadingNow && !emptyNow) {
+    const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
+      { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
+      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length },
+      { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length },
+      { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
+      { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: ext.data.acceptances.length + reviews.length },
+    ]
+    return (
+      <div className="page-full inbox-split">
+        <aside className="inbox-rail" aria-label={t('inbox.live.title')}>
+          <div className="inbox-rail-head">
+            <div className="row between gap-2">
+              <div className="row gap-2" style={{ alignItems: 'baseline' }}>
+                <h2 className="inbox-rail-title">{t('inbox.live.title')}</h2>
+                <span className="inbox-count">{total}</span>
+              </div>
+              <IconButton icon={RefreshCw} label={t('inbox.live.refresh')} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading} />
+            </div>
+            <div className="inbox-rail-tabs" role="tablist" aria-label={t('inbox.filter.label')}>
+              {filterTabs.map((tab) => (
+                <button key={tab.id} type="button" role="tab" aria-selected={filter === tab.id}
+                  className={cx('inbox-tab', filter === tab.id && 'is-active')}
+                  onClick={() => setFilter(tab.id)}>
+                  <span>{tab.label}</span>
+                  {tab.count > 0 && <span className="inbox-tab-n">{tab.count}</span>}
+                </button>
+              ))}
+            </div>
+            {inbox.error && (
+              <p className="inbox-error" role="alert">
+                {t('inbox.live.loadError', { error: errText(t, inbox.error.code) })}{' '}
+                <button type="button" className="cx-queue-btn" onClick={() => void inbox.refresh()}>{t('inbox.live.retry')}</button>
+              </p>
+            )}
+            {ext.error && (
+              <p className="inbox-error" role="alert">
+                {t('inbox.extract.loadError', { error: errText(t, ext.error.code) })}{' '}
+                <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
+              </p>
+            )}
+          </div>
+
+          <div className="inbox-rail-list" role="listbox" aria-label={t('inbox.listLabel')}>
+            {filteredEntries.length === 0 ? (
+              <p className="inbox-rail-empty">{t('inbox.live.emptyFilter')}</p>
+            ) : filteredEntries.map((entry) => {
+              const selected = activeEntry?.key === entry.key
+              return (
+                <button key={entry.key} type="button" role="option" aria-selected={selected}
+                  className={cx('inbox-qrow', selected && 'is-sel')}
+                  onClick={() => setSelectedKey(entry.key)}>
+                  <div className="inbox-qrow-top">
+                    {entry.blocking && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
+                    <span className="inbox-qrow-kind">{entry.kindLabel}{entry.meta ? ` · ${entry.meta}` : ''}</span>
+                    {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
+                  </div>
+                  <div className="inbox-qrow-title clamp-2">{entry.title}</div>
+                </button>
+              )
+            })}
+          </div>
+
+          {taskCandidates.length > 0 && (
+            <div className="inbox-rail-foot">
+              <div className="inbox-rail-foot-h">
+                <span>{t('inbox.extract.group.taskCandidates')}</span>
+                <span className="inbox-count">{taskCandidates.length}</span>
+              </div>
+              <p className="inbox-rail-foot-sub">{t('inbox.extract.taskPending')}</p>
+            </div>
+          )}
+        </aside>
+
+        <section className="inbox-stage" aria-label={activeEntry?.title ?? t('inbox.live.title')}>
+          <div className="inbox-stage-inner">
+            {!activeEntry ? (
+              <EmptyState icon={InboxIcon} title={t('inbox.live.emptyFilter')} body={t('inbox.filterEmptyBody')}
+                action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
+            ) : 'item' in activeEntry ? (
+              card(activeEntry.item)
+            ) : 'review' in activeEntry ? (
+              <Card>
+                <div className="stack gap-3">
+                  <div className="ext-meta"><span className="ext-kind">{t('inbox.review.section')}</span></div>
+                  <h3 className="ext-title">{activeEntry.review.title}</h3>
+                  <p className="muted" style={{ lineHeight: 1.65 }}>{activeEntry.review.body}</p>
+                  <div className="row gap-2">
+                    <Button variant="primary" size="sm" onClick={() => void decideReview(activeEntry.review, 'accept')}>{t('inbox.review.accept')}</Button>
+                    <Button variant="ghost" size="sm" onClick={() => void decideReview(activeEntry.review, 'reject')}>{t('inbox.review.reject')}</Button>
+                  </div>
+                </div>
+              </Card>
+            ) : 'candidate' in activeEntry ? (
+              <CandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
+            ) : 'proposal' in activeEntry ? (
+              <TaskProposalCard key={activeEntry.proposal.id} proposal={activeEntry.proposal} onChanged={ext.refresh} onDispatchFailed={noteDispatchFailure} emphasized />
+            ) : 'dispatchNotice' in activeEntry ? (
+              <Card as="article" className="ext-card" aria-label={activeEntry.dispatchNotice.title}>
+                <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
+                <h3 className="ext-title">{activeEntry.dispatchNotice.title}</h3>
+                <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: activeEntry.dispatchNotice.code })}</p>
+                <div className="ext-actions">
+                  <Button size="sm" variant="ghost" onClick={() => ackNotice(activeEntry.dispatchNotice.id)}>{t('inbox.extract.proposal.dispatchAck')}</Button>
+                </div>
+              </Card>
+            ) : (
+              <AcceptanceCard key={activeEntry.acceptance.id} acceptance={activeEntry.acceptance} onChanged={ext.refresh} emphasized />
+            )}
+          </div>
+        </section>
+      </div>
+    )
+  }
+
+  /* Mobile / Tablet / Loading / Empty stacked view */
   return (
     <div className="page page-narrow">
       <div className="inbox-head">
@@ -145,8 +394,8 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
                       <strong>{n.title}</strong>
                       <p className="muted">{n.body}</p>
                       <div className="row gap-2">
-                        <Button onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>
-                        <Button variant="ghost" onClick={() => void decideReview(n, 'reject')}>{t('inbox.review.reject')}</Button>
+                        <Button variant="primary" size="sm" onClick={() => void decideReview(n, 'accept')}>{t('inbox.review.accept')}</Button>
+                        <Button variant="ghost" size="sm" onClick={() => void decideReview(n, 'reject')}>{t('inbox.review.reject')}</Button>
                       </div>
                     </div>
                   </Card>)}
@@ -176,11 +425,11 @@ function questionNode(i: InboxPending): QuestionNode {
   return { k: 'question', id: i.requestId, questions: i.questions ?? [], ...(i.persistent ? { persistent: true } : {}), at: i.askedAt, turn: 0 }
 }
 
-/** The demo inbox (mock store): behaviour unchanged. */
+/** Demo inbox (mock store): Alabaster Atelier split-pane on desktop + crisp single-column on mobile. */
 function DemoPage({ param, go }: PageProps) {
-  const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
-  const { inbox, handledIds, inboxTotal, approve, reject } = useStore()
-  const t = useT()
+  const onActive = useActivePage()
+  const { inbox, handledIds, inboxTotal, approve, reject, agents } = useStore()
+  const t = useT(), lang = useLang()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
   const kbd = bp !== 'phone'
@@ -196,11 +445,11 @@ function DemoPage({ param, go }: PageProps) {
   ]), [visible])
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups])
   const fi = flat.length ? Math.min(focusIdx, flat.length - 1) : -1
-  const focusedId = fi >= 0 ? flat[fi].id : null
+  const focusedItem = fi >= 0 ? flat[fi] : null
+  const focusedId = focusedItem?.id ?? null
   const editItem = inbox.find((i) => i.id === editId) ?? null
   useEffect(() => { if (editId && !editItem) setEditId(null) }, [editId, editItem])
 
-  // Deep link: #/inbox/<id> scrolls to and focuses that card.
   useEffect(() => {
     if (!param) return
     const i = flat.findIndex((x) => x.id === param)
@@ -214,13 +463,11 @@ function DemoPage({ param, go }: PageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [param])
 
-  // Keep the keyboard-focused card in view.
   useEffect(() => {
     if (!kbd || !focusedId) return
     document.getElementById(`inbox-item-${focusedId}`)?.scrollIntoView({ block: 'nearest' })
   }, [focusedId, kbd])
 
-  // Keyboard: only when no text field has focus and no dialog is open.
   useEffect(() => {
     if (!kbd || !onActive) return
     const on = (e: KeyboardEvent) => {
@@ -251,13 +498,108 @@ function DemoPage({ param, go }: PageProps) {
   if (inbox.length === 0) return <Done count={handledIds.length} go={go} />
 
   const done = handledIds.length
+  const totalCount = Math.max(inboxTotal, done + inbox.length)
+  const title = editItem?.kind === 'conflict' ? t('inbox.conflict.title') : t('inbox.edit.title')
+
+  /* Desktop Rapid Triage Split-Pane */
+  if (desktop) {
+    return (
+      <div className="page-full inbox-split">
+        <aside className="inbox-rail" aria-label={t('inbox.listLabel')}>
+          <div className="inbox-rail-head">
+            <div className="row between gap-2">
+              <strong className="inbox-progress-text">{t('inbox.progress', { done, total: totalCount })}</strong>
+              <span className="inbox-count">{inbox.length}</span>
+            </div>
+            <div aria-label={t('inbox.progressLabel')}><Progress value={done / Math.max(1, totalCount)} /></div>
+            <div className="inbox-rail-tabs" role="tablist" aria-label={t('inbox.filter.label')}>
+              {(['all', 'need', 'proposal', 'suggestion'] as Filter[]).map((f) => (
+                <button key={f} type="button" role="tab" aria-selected={filter === f}
+                  className={cx('inbox-tab', filter === f && 'is-active')}
+                  onClick={() => { setFilter(f); setFocusIdx(0); setEditId(null) }}>
+                  {t(`inbox.filter.${f}`)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="inbox-rail-list" role="listbox" aria-label={t('inbox.listLabel')}>
+            {flat.length === 0 ? (
+              <p className="inbox-rail-empty">{t('inbox.filterEmpty')}</p>
+            ) : groups.filter((g) => g.items.length).map((g) => (
+              <div key={g.key} className="inbox-qgroup">
+                <div className="inbox-qgroup-h">
+                  <span>{t(`inbox.group.${g.key}`)}</span>
+                  <span className="inbox-count">{g.items.length}</span>
+                </div>
+                {g.items.map((it) => {
+                  const selected = it.id === focusedId
+                  const agentName = agents.find((a) => a.id === it.agentId)?.name ?? t('common.agent')
+                  return (
+                    <button key={it.id} id={`inbox-item-${it.id}`} type="button" role="option" aria-selected={selected}
+                      className={cx('inbox-qrow', selected && 'is-sel')}
+                      onClick={() => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }}>
+                      <div className="inbox-qrow-top">
+                        {it.urgency === 'blocking' && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
+                        <span className="inbox-qrow-kind">{t(`inbox.kind.${it.kind}`)} · {agentName}</span>
+                        <span className="inbox-qrow-time">{relTime(it.createdAt, lang)}</span>
+                      </div>
+                      <div className="inbox-qrow-title clamp-2">{it.title}</div>
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+
+          <div className="inbox-rail-foot">
+            <button className="inbox-kbd-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+              <Keyboard size={14} aria-hidden />{t('inbox.kbd.label')}<ChevronDown size={14} style={{ transform: showKeys ? 'rotate(180deg)' : undefined }} aria-hidden />
+            </button>
+            {showKeys && (
+              <div className="inbox-kbd-list kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
+                <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
+                <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
+                <span><Kbd>X</Kbd> {t('inbox.kbd.reject')}</span>
+                <span><Kbd>E</Kbd> {t('inbox.kbd.edit')}</span>
+                <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <section className="inbox-stage" aria-label={focusedItem?.title ?? t('inbox.listLabel')}>
+          <div className="inbox-stage-inner">
+            {editItem ? (
+              <Card>
+                <div className="stack gap-4">
+                  <div className="row between gap-2">
+                    <h3>{title}</h3>
+                    <IconButton icon={X} label={t('common.close')} onClick={() => setEditId(null)} />
+                  </div>
+                  <EditForm key={editItem.id} item={editItem} onClose={() => setEditId(null)} />
+                </div>
+              </Card>
+            ) : !focusedItem ? (
+              <EmptyState icon={InboxIcon} title={t('inbox.filterEmpty')} body={t('inbox.filterEmptyBody')}
+                action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
+            ) : (
+              <ProposalCard key={focusedItem.id} item={focusedItem} focused emphasis onOpen={() => setEditId(focusedItem.id)} />
+            )}
+          </div>
+        </section>
+      </div>
+    )
+  }
+
+  /* Mobile / Tablet stacked list */
   const list = (
     <>
       <div className="inbox-head">
         <div className="row gap-3" style={{ justifyContent: 'space-between' }}>
-          <strong className="inbox-progress-text">{t('inbox.progress', { done, total: Math.max(inboxTotal, done + inbox.length) })}</strong>
+          <strong className="inbox-progress-text">{t('inbox.progress', { done, total: totalCount })}</strong>
         </div>
-        <div aria-label={t('inbox.progressLabel')}><Progress value={done / Math.max(1, Math.max(inboxTotal, done + inbox.length))} /></div>
+        <div aria-label={t('inbox.progressLabel')}><Progress value={done / Math.max(1, totalCount)} /></div>
         <div className="inbox-filter">
           <Segmented<Filter> label={t('inbox.filter.label')} value={filter} onChange={(f) => { setFilter(f); setFocusIdx(0) }}
             options={(['all', 'need', 'proposal', 'suggestion'] as Filter[]).map((f) => ({ value: f, label: t(`inbox.filter.${f}`) }))} />
@@ -282,40 +624,9 @@ function DemoPage({ param, go }: PageProps) {
           ))}
         </div>
       )}
-
-      {kbd && (
-        <div className="inbox-kbd">
-          <button className="inbox-kbd-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
-            <Keyboard size={14} aria-hidden />{t('inbox.kbd.label')}<ChevronDown size={14} style={{ transform: showKeys ? 'rotate(180deg)' : undefined }} aria-hidden />
-          </button>
-          {showKeys && (
-            <div className="inbox-kbd-list kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
-              <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
-              <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
-              <span><Kbd>X</Kbd> {t('inbox.kbd.reject')}</span>
-              <span><Kbd>E</Kbd> {t('inbox.kbd.edit')}</span>
-              <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
-            </div>
-          )}
-        </div>
-      )}
     </>
   )
 
-  const title = editItem?.kind === 'conflict' ? t('inbox.conflict.title') : t('inbox.edit.title')
-  if (desktop) return (
-    <div className="page-full">
-      <div className="split">
-        <div className="split-list"><div className="page page-narrow">{list}</div></div>
-        {editItem && (
-          <aside className="split-detail panel" aria-label={title}>
-            <div className="panel-head"><h3>{title}</h3><IconButton icon={X} label={t('common.close')} onClick={() => setEditId(null)} /></div>
-            <div className="panel-body"><EditForm key={editItem.id} item={editItem} onClose={() => setEditId(null)} /></div>
-          </aside>
-        )}
-      </div>
-    </div>
-  )
   return (
     <div className="page page-narrow">
       {list}
@@ -328,7 +639,7 @@ function DemoPage({ param, go }: PageProps) {
   )
 }
 
-/* ---------- edit / conflict form (panel on desktop, sheet elsewhere) ---------- */
+/* ---------- edit / conflict form ---------- */
 const CONFLICT_IDS = ['ev_5', 'ev_p1'] as const
 const toLocalInput = (s: string) => s.slice(0, 16)
 
@@ -426,7 +737,7 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
   )
 }
 
-/* ---------- the "done" moment (peak-end) ---------- */
+/* ---------- the "done" moment ---------- */
 function Done({ count, go }: { count: number; go: PageProps['go'] }) {
   const t = useT()
   return (

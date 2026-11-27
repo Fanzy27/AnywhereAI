@@ -11,7 +11,7 @@ import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { Button, Card, Pill, Skeleton, cx } from '../../ui'
+import { Button, Card, Skeleton, cx } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal,
   diffRows, docPatchPayloadOf, errorCodeOf, getCandidate, proposalTargetView, sideEffectTone, shortId, taskCandidatesOf, todoPayloadOf,
@@ -96,7 +96,7 @@ function ExtGroup({ title, count, children }: { title: string; count: number; ch
 }
 
 /* ---------------- document patch / todo candidate ---------------- */
-function CandidateCard({ candidate, onChanged }: { candidate: Candidate; onChanged: () => Promise<void> }) {
+export function CandidateCard({ candidate, onChanged, emphasized }: { candidate: Candidate; onChanged: () => Promise<void>; emphasized?: boolean }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const [detail, setDetail] = useState<CandidateDetail | null>(null)
@@ -229,8 +229,7 @@ function CandidateCard({ candidate, onChanged }: { candidate: Candidate; onChang
         </div>
       ) : (
         <div className="ext-actions">
-          {/* Filled neutral, not accent: the screen may show several cards and DESIGN.md allows one accent fill per screen. */}
-          <Button size="sm" disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
             {busy === 'approve' ? t('common.loading') : t('inbox.extract.candidate.approve')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setIgnoring(true)}>{t('inbox.extract.candidate.ignore')}</Button>
@@ -255,7 +254,7 @@ function DiffView({ diff }: { diff: CandidateDiff }) {
 }
 
 /* ---------------- task proposal (gate 1) ---------------- */
-function TaskProposalCard({ proposal, onChanged, onDispatchFailed }: { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void }) {
+export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphasized }: { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void; emphasized?: boolean }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const [message, setMessage] = useState(proposal.message)
@@ -365,11 +364,15 @@ function TaskProposalCard({ proposal, onChanged, onDispatchFailed }: { proposal:
         <div className="eyebrow">{t('inbox.extract.proposal.sideEffects')}</div>
         {proposal.sideEffects.length > 0 ? (
           <div className="ext-chips">
-            {proposal.sideEffects.map((s, i) => (
-              <Pill key={i} tone={sideEffectTone(s.kind)}>
-                {t(`inbox.extract.proposal.sideEffect.${s.kind}`)}{s.detail ? ` · ${s.detail}` : ''}
-              </Pill>
-            ))}
+            {proposal.sideEffects.map((s, i) => {
+              const tone = sideEffectTone(s.kind)
+              return (
+                <span key={i} className={cx('ext-se-chip', tone === 'danger' && 'is-high')}>
+                  {tone === 'danger' && <span className="ext-se-dot" aria-hidden />}
+                  {t(`inbox.extract.proposal.sideEffect.${s.kind}`)}{s.detail ? ` · ${s.detail}` : ''}
+                </span>
+              )
+            })}
           </div>
         ) : <p className="ext-faint">{t('inbox.extract.proposal.noSideEffects')}</p>}
       </div>
@@ -411,7 +414,7 @@ function TaskProposalCard({ proposal, onChanged, onDispatchFailed }: { proposal:
         </div>
       ) : (
         <div className="ext-actions">
-          <Button size="sm" disabled={busy !== null || messageEmpty} onClick={() => void approve()}>
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null || messageEmpty} onClick={() => void approve()}>
             {busy === 'approve' ? t('common.loading') : t('inbox.extract.proposal.approve')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.proposal.reject')}</Button>
@@ -426,7 +429,7 @@ function TaskProposalCard({ proposal, onChanged, onDispatchFailed }: { proposal:
 
 /* ---------------- delivery acceptance (gate 2) ---------------- */
 const SUMMARY_CLAMP = 220
-function AcceptanceCard({ acceptance, onChanged }: { acceptance: Acceptance; onChanged: () => Promise<void> }) {
+export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptance: Acceptance; onChanged: () => Promise<void>; emphasized?: boolean }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const [expanded, setExpanded] = useState(false)
@@ -479,7 +482,7 @@ function AcceptanceCard({ acceptance, onChanged }: { acceptance: Acceptance; onC
         </div>
       ) : (
         <div className="ext-actions">
-          <Button size="sm" disabled={busy !== null} onClick={() => void decide('accept')}>
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('accept')}>
             {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.acceptance.reject')}</Button>

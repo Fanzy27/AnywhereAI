@@ -66,7 +66,7 @@ function Embed({ block, go, ctx }: { block: Extract<CardBlock, { kind: 'embed' }
 function Block({ block, go, ctx }: { block: CardBlock; go: PageProps['go']; ctx: MdCtx }) {
   switch (block.kind) {
     case 'widget': { const C = WIDGET_COMPONENTS[block.id]; return C ? <C go={go} settings={block.settings} /> : null }
-    case 'query': return <QueryBlock text={block.text} />
+    case 'query': return <QueryBlock text={block.text} ctx={ctx} />
     case 'md': return <Markdown body={block.text} ctx={ctx} />
     case 'embed': return <Embed block={block} go={go} ctx={ctx} />
     case 'error': return <ErrorCard block={block} go={go} />

@@ -4,7 +4,7 @@
  */
 import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Activity, Reply } from 'lucide-react'
-import { Check, ChevronDown, Copy, FileText, GitFork, AiMark } from '../../ui/icons'
+import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
@@ -13,7 +13,7 @@ import type { TNode, Transcript as FoldedTranscript } from '../../lib/agentEvent
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { chatBreakTime, fullDate } from '../../lib/format'
-import { Dot, cx, platformIcon } from '../../ui'
+import { BrandIcon, Dot, cx, platformIcon } from '../../ui'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
@@ -102,7 +102,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
     return (
       <div className="chat-msg chat-msg-chief" data-orca-gidx={groupIndex}>
         <div className="chat-who">
-          <AiMark size={13} aria-hidden />
+          <BrandIcon brand="anywhere" size={14} />
           <b>{t('chat.from.chief')}</b>
         </div>
         <div className="chat-text">{n.text}</div>

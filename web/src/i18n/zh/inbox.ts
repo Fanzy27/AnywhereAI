@@ -195,4 +195,10 @@ export default {
   "inbox.review.accepted": "已验收通过",
   "inbox.review.rejected": "已退回重做",
   "inbox.review.failed": "操作失败",
+  "inbox.live.filter.all": "全部",
+  "inbox.live.filter.decisions": "审批",
+  "inbox.live.filter.candidates": "文档",
+  "inbox.live.filter.proposals": "提案",
+  "inbox.live.filter.acceptances": "验收",
+  "inbox.live.emptyFilter": "这个分类下没有待处理事项",
 }

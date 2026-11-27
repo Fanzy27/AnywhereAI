@@ -1,6 +1,7 @@
 export default {
   "chat.archived.toast": "Session archived — find it under “older”",
   "chat.agents": "Agents",
+  "chat.agents.otherDevice": "Other devices",
   "chat.attach": "Attach a file",
   "chat.back": "Back to conversations",
   "chat.by.chief": "Started by Chief",

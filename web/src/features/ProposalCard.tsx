@@ -6,7 +6,7 @@ import { useStore } from '../lib/store'
 import { useLang, useT } from '../lib/i18n'
 import { relTime } from '../lib/format'
 import { useBreakpoint } from '../lib/router'
-import { AgentTile, Button, Card, Dot, Kbd, Pill, cx } from '../ui'
+import { AgentTile, Button, Card, Dot, Kbd, cx } from '../ui'
 
 /**
  * The one component for "an agent wants something from you".
@@ -38,7 +38,7 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
             <span className="agent-mark">{agent?.name ?? t('common.agent')}</span>
             <span>· {t(`inbox.kind.${item.kind}`)}</span>
             {blocking && <span className="pc-flag"><Dot state="warn" />{t('inbox.blocking')}</span>}
-            {item.external && <Pill tone="danger" icon={ShieldAlert}>{t('inbox.external')}</Pill>}
+            {item.external && <span className="pc-ext-flag"><ShieldAlert size={12} aria-hidden />{t('inbox.external')}</span>}
             <span className="pc-time">{relTime(item.createdAt, lang)}</span>
           </div>
           <h3 style={{ fontSize: 'var(--fs-lg)', lineHeight: 1.35 }}>{item.title}</h3>

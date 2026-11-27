@@ -12,7 +12,7 @@
  */
 import './today.css'
 import { useEffect, useMemo, useState } from 'react'
-import { CircleAlert, CircleCheck } from 'lucide-react'
+import { CircleCheck } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { getHub } from '../../lib/api/hub'
@@ -21,7 +21,7 @@ import { useBreakpoint } from '../../lib/router'
 import { NOW } from '../../lib/clock'
 import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
-import { Pill, cx } from '../../ui'
+import { cx } from '../../ui'
 import { HomeCardView, useHomeCtx } from './Cards'
 
 // ---- main page --------------------------------------------------------------
@@ -100,12 +100,11 @@ export default function Page({ go }: PageProps) {
         </div>
 
         <div className="wb-head-right">
-          {/* inbox status pill */}
+          {/* inbox status pill (Alabaster Atelier: calm neutral pill + single terracotta dot when blocking) */}
           {blocking.length > 0 ? (
-            <button className="wb-pill-btn" onClick={() => go('inbox')}>
-              <Pill tone="warn" icon={CircleAlert}>
-                {t('today.pill.blocking', { n: blocking.length })}
-              </Pill>
+            <button className="wb-pill-btn wb-pill-blocking" onClick={() => go('inbox')}>
+              <span className="terra-dot" aria-hidden />
+              <span>{t('today.pill.blocking', { n: blocking.length })}</span>
             </button>
           ) : pending > 0 ? (
             <button className="wb-pill-btn wb-pill-plain" onClick={() => go('inbox')}>

@@ -35,6 +35,7 @@ export interface TodoItem {
   by: 'human' | 'agent'
   // --- todo ⇄ session binding (docs/todo-sessions.md). All optional: a plain todo has none of these. ---
   state?: TodoState                  // lifecycle; absent = derived from `done` ('open' | 'done')
+  detailDoc?: string                 // companion Markdown detail doc path (without .md), linked via [[path|详情]]
   notes?: string                     // free-form context packed into the first prompt
   acceptance?: string[]              // done-criteria packed into the first prompt (-> Task.doneWhen)
   links?: string[]                   // linked document paths

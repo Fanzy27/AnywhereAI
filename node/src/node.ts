@@ -509,7 +509,7 @@ export class DeviceNode {
       ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
       ...(r.meta.effort !== undefined ? { effort: r.meta.effort } : {}),
       ...(r.meta.title !== undefined && r.meta.title !== '' ? { title: r.meta.title } : {}),
-      system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
+      system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
     })
     r.session = s
     r.off?.()

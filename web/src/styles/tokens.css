@@ -1,55 +1,71 @@
-/* Design tokens. Pages must only use these variables (DESIGN.md §5). */
+/* Design tokens — Alabaster Atelier (素纸极简).
+ * Warm paper chrome (#F7F7F5) + open pure white canvas (#FFFFFF) + crisp charcoal ink (#1C1C1A).
+ * Color restraint law: 95% neutral paper & ink; terracotta (#D97757) is reserved for true urgency
+ * (blocking approvals, live NOW line, active attention dots); muted violet (#6D5CA8) is a thin mark
+ * for AI-authored edits only — never a decorative rainbow pill wall. */
 :root {
-  /* AnywhereAI brand tile (app icon): ink blue with an ivory ribbon mark */
-  --brand-ink: #283654; --brand-ivory: #f1e9db;
+  /* AnywhereAI brand tile (app icon): deep ink with warm ivory ribbon mark */
+  --brand-ink: #1c1c1a; --brand-ivory: #f5efe6;
   color-scheme: light;
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
 
-  /* neutrals (warm gray) */
-  --bg: #f5f4f1;
+  /* neutrals (Alabaster Atelier warm paper + pure white canvas) */
+  --bg: #f7f7f5;
   --surface: #ffffff;
-  --surface-2: #faf9f7;
-  --surface-3: #f1f0ed;
-  --line: #e7e4df;
-  --line-strong: #d6d2cb;
-  --text: #1f2328;
-  --text-2: #5d646d;
-  --text-3: #646a73;
+  --surface-2: #f4f4f1;
+  --surface-3: #ecebe6;
+  --line: rgba(28, 28, 26, 0.085);
+  --line-strong: rgba(28, 28, 26, 0.15);
+  --text: #242422;
+  --text-2: #5e5d59;
+  --text-3: #8c8b85;
 
-  /* accent (indigo) = the single primary action per screen */
-  --accent: #2f3e5c;
-  --accent-hover: #243049;
-  --accent-soft: #e9edf3;
+  /* primary action = crisp charcoal ink (single high-contrast CTA per screen) */
+  --accent: #1c1c1a;
+  --accent-hover: #333330;
+  --accent-soft: #ecebe6;
   --on-accent: #ffffff;
 
-  /* semantic */
-  --ok: #3f6b52;      --ok-soft: #e7efe9;
-  --warn: #8a6a2f;    --warn-soft: #f5eddb;
-  --danger: #a8453f;  --danger-soft: #f6e6e4;  --on-danger: #ffffff;
-  --agent: #6b5b95;   --agent-soft: #eeeaf5;   /* AI mark: written/proposed by an agent */
-  --info: #3d6b7d;    --info-soft: #e4edf1;
+  /* warm terracotta signal (reserved for blocking alerts, NOW line, active status pulse) */
+  --terra: #d97757;
+  --terra-soft: #f7ebe6;
+  --terra-ink: #b35739;
+
+  /* semantic (restrained, whisper-soft tints — never neon or loud) */
+  --ok: #2c6e49;      --ok-soft: #eef5f0;
+  --warn: #94631f;    --warn-soft: #f6f0e4;
+  --danger: #b43c35;  --danger-soft: #f8eceb;  --on-danger: #ffffff;
+  --agent: #6d5ca8;   --agent-soft: #f2effa;   /* AI mark: written/proposed by an agent */
+  --info: #3a647a;    --info-soft: #ebf1f4;
+
+  /* functional paper diff tints */
+  --diff-add-bg: #f0f6f1;
+  --diff-add-text: #245439;
+  --diff-del-bg: #faf0ef;
+  --diff-del-text: #8f342f;
 
   /* spacing (4px grid) */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
 
   /* shape */
-  --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 12px; --shadow-1: var(--shadow-card);
-  --r-control: 8px; --r-card: 14px; --r-sheet: 20px; --r-pill: 999px;
+  --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 11px; --shadow-1: var(--shadow-card);
+  --r-control: 8px; --r-card: 12px; --r-sheet: 18px; --r-pill: 999px;
 
-  /* type scale */
-  --fs-xs: 12px; --fs-sm: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 20px; --fs-2xl: 28px;
+  /* type scale (Alabaster Atelier editorial studio density — crisp, light, never bloated) */
+  --fs-xs: 11px; --fs-sm: 12.5px; --fs-md: 13.5px; --fs-lg: 15px; --fs-xl: 18px; --fs-2xl: 22px;
 
-  /* elevation (only two) */
-  --shadow-card: 0 1px 2px rgba(31, 35, 40, .06), 0 2px 8px rgba(31, 35, 40, .04);
-  --shadow-float: 0 8px 30px rgba(31, 35, 40, .16), 0 2px 8px rgba(31, 35, 40, .08);
+  /* elevation (whisper-quiet paper shadows) */
+  --shadow-card: 0 1px 2px rgba(28, 28, 26, 0.035), 0 2px 6px rgba(28, 28, 26, 0.02);
+  --shadow-float: 0 10px 28px rgba(28, 28, 26, 0.10), 0 2px 6px rgba(28, 28, 26, 0.04);
 
   /* motion */
   --ease: cubic-bezier(.2, .7, .2, 1);
-  --t-micro: 120ms; --t-panel: 200ms; --t-page: 280ms;
+  --t-micro: 120ms; --t-panel: 200ms; --t-page: 260ms;
 
   /* layout */
-  --sidebar-w: 248px; --sidebar-w-compact: 68px; --tabbar-h: 56px; --topbar-h: 52px; --detail-w: 400px;
+  --sidebar-w: 228px; --sidebar-w-compact: 50px; --tabbar-h: 50px; --topbar-h: 44px; --detail-w: 380px;
+  --strip-h: 36px;
   --tap: 44px;
   /* env() on iOS/modern WebViews; Capacitor injects --safe-area-inset-* for older Android WebViews. Take the larger. */
   --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
@@ -58,29 +74,39 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #121315;
-  --surface: #1b1c1f;
-  --surface-2: #17181a;
-  --surface-3: #25272b;
-  --line: #2c2e33;
-  --line-strong: #3a3d43;
-  --text: #ecedee;
-  --text-2: #a7adb5;
-  --text-3: #9097a1;
+  --brand-ink: #f0efe9; --brand-ivory: #181816;
+  --bg: #141413;
+  --surface: #1b1b19;
+  --surface-2: #21211e;
+  --surface-3: #2a2a26;
+  --line: rgba(255, 255, 250, 0.085);
+  --line-strong: rgba(255, 255, 250, 0.15);
+  --text: #eae9e4;
+  --text-2: #a6a59e;
+  --text-3: #7f7e78;
 
-  --accent: #9fb3d6;
-  --accent-hover: #b8c7e3;
-  --accent-soft: #232b3a;
-  --on-accent: #101827;
+  --accent: #eeede8;
+  --accent-hover: #ffffff;
+  --accent-soft: #2c2c28;
+  --on-accent: #161614;
 
-  --ok: #8fbf9f;      --ok-soft: #1a2a21;
-  --warn: #d4b36a;    --warn-soft: #2e2615;
-  --danger: #d98880;  --danger-soft: #331d1b;  --on-danger: #1a0808;
-  --agent: #b4a7d6;   --agent-soft: #262033;
-  --info: #86b3c4;    --info-soft: #17272d;
+  --terra: #e08364;
+  --terra-soft: rgba(224, 131, 100, 0.16);
+  --terra-ink: #eb9d83;
 
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, .4);
-  --shadow-float: 0 10px 36px rgba(0, 0, 0, .55);
+  --ok: #7fc498;      --ok-soft: rgba(127, 196, 152, 0.13);
+  --warn: #d8b26a;    --warn-soft: rgba(216, 178, 106, 0.13);
+  --danger: #e2857e;  --danger-soft: rgba(226, 133, 126, 0.14);  --on-danger: #1a0909;
+  --agent: #b5a7df;   --agent-soft: rgba(181, 167, 223, 0.14);
+  --info: #89b5c9;    --info-soft: rgba(137, 181, 201, 0.13);
+
+  --diff-add-bg: rgba(127, 196, 152, 0.12);
+  --diff-add-text: #8fd1a6;
+  --diff-del-bg: rgba(226, 133, 126, 0.13);
+  --diff-del-text: #eba09a;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, .38);
+  --shadow-float: 0 12px 36px rgba(0, 0, 0, .55);
 }
 
 @media (prefers-reduced-motion: reduce) {
