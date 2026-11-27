@@ -207,6 +207,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               placeholder={t('first.join.placeholder')}
               onChange={(e) => setJoinCode(e.target.value)}
               aria-label={t('first.join.label')}
+              autoCapitalize="off" autoCorrect="off" spellCheck={false}
             />
           </label>
           <label className="agent-setup-field">

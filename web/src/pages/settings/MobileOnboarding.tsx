@@ -85,7 +85,7 @@ export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
         {!connected && <>
           <label className="agent-setup-field">
             <span className="field-label">{t('mobileSetup.code')}</span>
-            <textarea className="textarea" rows={2} value={code} disabled={busy} placeholder={t('first.join.placeholder')} onChange={(e) => setCode(e.target.value)} aria-label={t('mobileSetup.code')} />
+            <textarea className="textarea" rows={2} value={code} disabled={busy} placeholder={t('first.join.placeholder')} onChange={(e) => setCode(e.target.value)} aria-label={t('mobileSetup.code')} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
             <div className="row gap-2" style={{ alignItems: 'center' }}>
               <ScanCodeButton disabled={busy} onResult={(value) => setCode(value)} />
               <span className="settings-hint grow">{t('mobileSetup.codeHint')}</span>
