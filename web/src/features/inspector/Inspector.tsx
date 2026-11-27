@@ -3,7 +3,8 @@
  * Layout reference: deepseek-harness ui-sidebar-right/tabs/guide + ui-dockkit (MIT, Copyright 2026 DeepSeek).
  * Platform retains device routing and ownership. See DSH-UI-LICENSE.txt and NOTICE.
  */
-import { Compass, FileText, FolderOpen, Globe, Maximize, Minimize, Plus, TerminalSquare, Users, X, type LucideIcon } from 'lucide-react'
+import { Compass, FolderOpen, Maximize, Minimize, TerminalSquare, Users, type LucideIcon } from 'lucide-react'
+import { FileText, Globe, Plus, X } from '../../ui/icons'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWindowBarPanel, WindowBarContent } from '../../shell/WindowBar'
 import { useActivePage } from '../../lib/active'

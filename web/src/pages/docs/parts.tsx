@@ -1,6 +1,7 @@
 // Building blocks for the docs page: tree, search, home, about panel, editor.
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, CalendarDays, ChevronDown, ChevronRight, FileQuestion, FileText, Folder, FolderOpen, Heart, History, ListChecks, Lock, ScrollText, Scale, Search, SearchX, Settings, Sparkles, UserRound, X, type LucideIcon } from 'lucide-react'
+import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, ScrollText, Scale, SearchX, UserRound, type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../data/mock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
@@ -94,7 +95,7 @@ export function DocRow({ flat, by, ago, agent, onOpen }: { flat: Flat; by: 'huma
       <span className={cx('tile tile-md', by === 'agent' && 'tile-agent')}><Ic size={18} strokeWidth={1.75} aria-hidden /></span>
       <span className="grow"><span className="clamp-1 docs-row-t">{n.title}<ZoneMark zone={n.zone} /></span><span className="sub clamp-1">{crumb}</span></span>
       <span className="docs-row-meta">
-        {by === 'agent' ? <span className="agent-mark"><Sparkles size={12} aria-hidden />{agent ?? t('common.agent')}</span> : <span className="muted"><UserRound size={12} aria-hidden /> {t('common.you')}</span>}
+        {by === 'agent' ? <span className="agent-mark"><AiMark size={12} aria-hidden />{agent ?? t('common.agent')}</span> : <span className="muted"><UserRound size={12} aria-hidden /> {t('common.you')}</span>}
         <span className="faint">{relTime(isoAgo(ago), lang)}</span>
       </span>
     </button>
@@ -172,7 +173,7 @@ export function AboutPanel({ node, zone, backlinks, revs, access, onAccessChange
       <section aria-label={t('docs.about.authors')}>
         <div className="eyebrow">{t('docs.about.authors')}</div>
         <div className="row gap-2 wrap docs-about-b">
-          {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <Sparkles size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
+          {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <AiMark size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
         </div>
       </section>
       <section aria-label={t('docs.about.backlinks')}>

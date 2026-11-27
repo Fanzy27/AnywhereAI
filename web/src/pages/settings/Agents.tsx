@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Bot, PlugZap, Trash2 } from 'lucide-react'
+import { PlugZap } from 'lucide-react'
+import { Bot, Trash2 } from '../../ui/icons'
 import { AgentTile, Button, Card, ConfirmDialog, Progress, StatusLabel } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

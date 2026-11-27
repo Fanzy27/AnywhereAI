@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, WifiOff, Info } from 'lucide-react'
+import { WifiOff } from 'lucide-react'
+import { AlertTriangle, Info } from '../../ui/icons'
 import type { TodoApproval, TodoItem, TodoLaunchMode } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import { useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'

@@ -1,4 +1,5 @@
-import { BookOpen, Briefcase, CalendarDays, ChevronRight, FileText, Heart, Inbox, type LucideIcon } from 'lucide-react'
+import { BookOpen, Briefcase, Heart, type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronRight, FileText, Inbox } from '../ui/icons'
 import type { DocNode } from '../data/types'
 import type { PageProps } from '../App'
 import { useStore } from '../lib/store'

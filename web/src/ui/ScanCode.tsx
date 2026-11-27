@@ -4,7 +4,8 @@
  * No third-party scanner binary and no uploaded frames: decoding happens in the page.
  */
 import { useEffect, useRef, useState } from 'react'
-import { Camera, X } from 'lucide-react'
+import { Camera } from 'lucide-react'
+import { X } from './icons'
 import { Button } from './index'
 import { Overlay } from './index'
 import { useT } from '../lib/i18n'

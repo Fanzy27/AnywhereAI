@@ -6,7 +6,8 @@
  * Layout adapted from deepseek-harness (MIT) ui-sidebar-documentpreview CodeBody; see NOTICE.
  */
 import { useMemo, useState } from 'react'
-import { ArrowUp, Check, Copy, FileText, Folder, FolderOpen, X } from 'lucide-react'
+import { FolderOpen } from 'lucide-react'
+import { ArrowUp, Check, Copy, FileText, Folder, X } from '../../ui/icons'
 import { CodeBlock, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { useT } from '../../lib/i18n'

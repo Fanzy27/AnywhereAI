@@ -129,14 +129,14 @@ Brand marks for connected agents, model providers, device platforms and sources 
 @lobehub/icons-static-svg 1.106.0  —  MIT License, Copyright (c) LobeHub  (https://github.com/lobehub/lobe-icons)
   Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic
 simple-icons 16.38.1  —  CC0-1.0  (https://github.com/simple-icons/simple-icons)
-  Used:  apple, android, linux, wechat
+  Used:  apple, android, linux, wechat, obsidian
 ByteDance IconPark (via @iconify-json/icon-park 1.2.4)  —  Apache License 2.0, Copyright (c) ByteDance Inc.
   (https://github.com/bytedance/IconPark)
   Used:  new-lark  →  web/src/ui/brands/feishu.svg  (the current Feishu / Lark bird mark, line style)
+         windows   →  web/src/ui/brands/windows.svg  (line style; the original fill colour was removed)
   Licence text: packages/protocol/LICENSES/Apache-2.0.txt
 What:      COPIED single SVG files; only the outer <svg> attributes were normalised (title/width/height/style removed,
            aria-hidden added, `fill="currentColor"` for the simple-icons marks, `stroke="currentColor"` for IconPark). Paths are unchanged.
 Note:      The marks are trademarks of their owners (Anthropic, OpenAI, DeepSeek, Apple, Google, the Linux Foundation /
-           Larry Ewing, Tencent, ByteDance). They are shown only to identify the integration they stand for (nominative use), are
-           not modified, and do not imply endorsement. Windows has no openly licensed mark in these sets and keeps a
-           generic icon.
+           Larry Ewing, Tencent, ByteDance, Microsoft, Dynalist Inc. / Obsidian). They are shown only to identify the integration they stand for (nominative use), are
+           not modified, and do not imply endorsement.

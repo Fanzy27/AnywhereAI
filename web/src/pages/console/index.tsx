@@ -9,7 +9,8 @@
  * the one boxed item is a failed task (it needs your decision).
  */
 import { useEffect, useMemo, useState } from 'react'
-import { Battery, Check, ChevronDown, Circle, MessageCircle, OctagonX, Square, Info, ListChecks, Server, X } from 'lucide-react'
+import { Battery, Circle, OctagonX, Square, ListChecks } from 'lucide-react'
+import { Check, ChevronDown, MessageCircle, Info, Server, X } from '../../ui/icons'
 import './console.css'
 import type { PageProps } from '../../App'
 import type { Agent, Device, Task, TaskState, Tier } from '../../data/types'

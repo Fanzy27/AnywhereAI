@@ -8,7 +8,8 @@ import type { AgentAccess } from '../../lib/api/docBackend'
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, BookOpen, FilePlus2, Folder, FolderPlus, FolderTree, Info, LayoutGrid, PanelLeft, PanelRightClose, PanelRightOpen, Pencil, Plus, Settings, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowLeft, BookOpen, FilePlus2, FolderPlus, FolderTree, LayoutGrid, PanelLeft, PanelRightClose, PanelRightOpen } from 'lucide-react'
+import { Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { DocNode } from '../../data/types'
 import { ymd } from '../../data/mock'
@@ -398,7 +399,7 @@ export default function Page({ param, go }: PageProps) {
                 <button key={c.path} type="button" className={cx('docs-folder-card', isDir && 'is-dir')} onClick={() => openDoc(c.path)} title={c.path}>
                   <span className="docs-folder-card-ic"><Ic size={17} aria-hidden /></span>
                   <span className="docs-folder-card-main"><span className="clamp-1 docs-folder-card-title">{titleOf(c)}</span><span className="faint clamp-1">{isDir ? t('docs.folder.dirHint') : typeLabel(t, c.type)}</span></span>
-                  <span className="docs-folder-card-meta">{m.by === 'agent' ? <><Sparkles size={11} aria-hidden />{m.agent ?? t('common.agent')}</> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
+                  <span className="docs-folder-card-meta">{m.by === 'agent' ? <><AiMark size={11} aria-hidden />{m.agent ?? t('common.agent')}</> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
                 </button>
               )
             })}</div>}
@@ -415,7 +416,7 @@ export default function Page({ param, go }: PageProps) {
         {fields.created && <Pill>{t('docs.prop.created', { d: fields.created })}</Pill>}
         {fields.status && <Pill>{fields.status}</Pill>}
         {f.node.zone !== 'open' && <Pill><ZoneMark zone={f.node.zone} />{t(`docs.zone.${f.node.zone}`)}</Pill>}
-        <span className="docs-upd faint">{m.by === 'agent' ? <span className="agent-mark"><Sparkles size={12} aria-hidden />{m.agent ?? t('common.agent')}</span> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
+        <span className="docs-upd faint">{m.by === 'agent' ? <span className="agent-mark"><AiMark size={12} aria-hidden />{m.agent ?? t('common.agent')}</span> : t('common.you')} · {relTime(isoAgo(m.ago), lang)}</span>
       </div>
     )
   }

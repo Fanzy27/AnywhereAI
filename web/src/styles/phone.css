@@ -112,7 +112,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .ph-tile.t-violet { background: #6b5b95; } .ph-tile.t-green { background: #3f6b52; } .ph-tile.t-teal { background: #3d6b7d; }
 .ph-tile.t-gray { background: #8d929a; } .ph-tile.t-slate { background: #5d646d; } .ph-tile.t-blue { background: #3c6fd1; }
 .ph-hero { display: flex; align-items: center; gap: 14px; padding: 14px 16px; }
-.ph-hero-mark { flex: none; width: 54px; height: 54px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: #fff; background: linear-gradient(135deg, #3b4a6b, #6b5b95); }
+.ph-hero-mark { flex: none; width: 54px; height: 54px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--brand-ivory); background: var(--brand-ink); }
 .ph-hero .ph-row-title { font-size: 18px; font-weight: 600; }
 .ph-status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; background: var(--ph-gray); }
 .ph-status-dot.is-on { background: #3f9b62; }

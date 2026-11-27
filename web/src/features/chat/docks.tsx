@@ -5,7 +5,8 @@
  * there is no second visual/interaction path here anymore.
  */
 import { useState } from 'react'
-import { Check, CornerDownRight, Lock, Pencil, Trash2 } from 'lucide-react'
+import { CornerDownRight } from 'lucide-react'
+import { Check, Lock, Pencil, Trash2 } from '../../ui/icons'
 import type { TodoItem } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'

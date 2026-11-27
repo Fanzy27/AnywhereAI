@@ -6,7 +6,8 @@
  * NOTICE. The data contract and visual language are this platform's own (quiet rows, no cards).
  */
 import { useMemo, useState } from 'react'
-import { ChevronLeft, RefreshCw, Send } from 'lucide-react'
+import { Send } from 'lucide-react'
+import { ChevronLeft, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'

@@ -1,6 +1,7 @@
 /** Transcript: renders folded AgentEvent nodes. Quiet by default — one grey line per process step, detail on demand. */
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import { Activity, AlertCircle, ArrowDown, Brain, Check, ChevronDown, Copy, Bot, FilePen, FileText, Flag, GitFork, Globe, ListChecks, Loader2, Search, ShieldQuestion, Sparkles, Terminal, Wrench, X, CircleHelp, Reply } from 'lucide-react'
+import { Activity, AlertCircle, ArrowDown, Brain, FilePen, Flag, ListChecks, Loader2, ShieldQuestion, Wrench, CircleHelp, Reply } from 'lucide-react'
+import { Check, ChevronDown, Copy, Bot, FileText, GitFork, Globe, Search, AiMark, Terminal, X } from '../../ui/icons'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { fullDate, relTime } from '../../lib/format'
@@ -425,7 +426,7 @@ export function Transcript({ nodes, running, pendingSend, pendingTurn, chiefSess
         case 'doc': return <DocumentReceipt key={n.id} n={n} go={go} />
         case 'hub': return <HubRow key={n.id} n={n} sessions={sessions} go={go} />
         case 'user': return n.from === 'chief'
-          ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><Sparkles size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
+          ? <div key={n.id} className="chat-msg chat-msg-chief"><div className="chat-who"><AiMark size={13} aria-hidden /><b>{t('chat.from.chief')}</b></div><div className="chat-text">{n.text}</div></div>
           : <div key={n.id} className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{n.attachments?.length ? <div className="cx-att-row">{n.attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}{a.name}</span>)}</div> : null}{n.text}</UserMessageBubble></div>
         case 'assistant': return <div className="cx-response-seat">{headerFor(b)}{(!isTurnCollapsed(n.turn)||tails.get(n.turn)===n.id)&&<AssistantMsg n={n} tail={tails.get(n.turn)===n.id} turnMeta={turns[n.turn]} chiefSession={chiefSession} canResult={canResult} onResult={stableResult} onForkMessage={onForkMessage} onReply={onReplyMessage} go={go} />}</div>
         case 'approval': {

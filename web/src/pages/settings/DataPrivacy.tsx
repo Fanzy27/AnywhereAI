@@ -1,10 +1,13 @@
 import { useState } from 'react'
-import { Download, FolderOpen, Trash2, Upload } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Overlay, Pill, SectionHeader } from '../../ui'
+import { Download, FolderOpen } from 'lucide-react'
+import { Trash2 } from '../../ui/icons'
+import { BrandIcon, Button, Card, ConfirmDialog, Overlay, Pill, SectionHeader, type IconComponent } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { IMPORT_DIRS, IMPORT_TOTAL, ZONES } from './data'
 import { setPrefs, usePrefs, type DocType } from './prefs'
+
+const ObsidianMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="obsidian" variant="mono" size={size} className={className} />
 
 const TYPES: DocType[] = ['project', 'daily', 'person', 'paper', 'note', 'skip']
 
@@ -37,7 +40,7 @@ export function DataPrivacy() {
         </div>
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.data.import')}</span><span className="settings-hint">{t('settings.data.import.hint')}</span></div>
-          <Button icon={Upload} onClick={() => setWiz(true)}>{t('settings.data.import.btn')}</Button>
+          <Button icon={ObsidianMark} onClick={() => setWiz(true)}>{t('settings.data.import.btn')}</Button>
         </div>
       </Card>
 

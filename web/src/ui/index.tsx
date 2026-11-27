@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, Check, Cloud, Laptop, Monitor, Smartphone, Tablet, X, Cpu, Terminal, Server, Sparkles, type LucideIcon } from 'lucide-react'
+import { Cloud, Monitor, Tablet, Cpu, type LucideIcon } from 'lucide-react'
+import { Bot, Check, Laptop, Smartphone, X, Terminal, Server, AiMark } from './icons'
 import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
@@ -11,7 +12,7 @@ const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).jo
 export { cx }
 
 /* ---------- Button ---------- */
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; block?: boolean; icon?: LucideIcon }
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'secondary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; block?: boolean; icon?: IconComponent }
 export function Button({ variant = 'secondary', size = 'md', block, icon: Icon, className, children, ...rest }: BtnProps) {
   return (
     <button className={cx('btn', `btn-${variant}`, size !== 'md' && `btn-${size}`, block && 'btn-block', className)} {...rest}>
@@ -66,7 +67,7 @@ export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'> &
   // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
   const brand = brandOfAgent(agent)
   if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={size === 'sm' ? 15 : 19} /></span>
-  const I = agent.kind === 'super' ? Sparkles : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
+  const I = agent.kind === 'super' ? AiMark : agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
   return <span className={cx('tile', `tile-${size}`, 'tile-agent')} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
 

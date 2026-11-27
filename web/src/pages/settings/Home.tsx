@@ -1,6 +1,7 @@
 /** Settings → Home: the home page is read-only; customizing it is a settings matter (ask the agent, or edit the source document). */
 import { useMemo, useState } from 'react'
-import { BookOpen, FileText, Package, RotateCcw, Shuffle, Sparkles } from 'lucide-react'
+import { BookOpen, Package, RotateCcw, Shuffle } from 'lucide-react'
+import { FileText, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Button, Card, Check_, Overlay, Pill, SectionHeader } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
@@ -98,7 +99,7 @@ export function Home({ go }: { go: PageProps['go'] }) {
         </div>
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.pack.agent')}</span><span className="settings-hint">{t('settings.pack.agent.hint')}</span></div>
-          <Button icon={Sparkles} onClick={askRestore}>{t('settings.pack.agent')}</Button>
+          <Button icon={AiMark} onClick={askRestore}>{t('settings.pack.agent')}</Button>
         </div>
       </Card>
 
@@ -106,7 +107,7 @@ export function Home({ go }: { go: PageProps['go'] }) {
         <SectionHeader title={t('settings.home.actions')} />
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.home.ask')}</span><span className="settings-hint">{t('settings.home.ask.hint')}</span></div>
-          <Button variant="primary" icon={Sparkles} onClick={ask}>{t('settings.home.ask')}</Button>
+          <Button variant="primary" icon={AiMark} onClick={ask}>{t('settings.home.ask')}</Button>
         </div>
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.home.view')}</span><span className="settings-hint">{t('settings.home.view.hint')}</span></div>

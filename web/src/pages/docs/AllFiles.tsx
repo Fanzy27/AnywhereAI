@@ -2,7 +2,8 @@
 // Shows every directory and document, marks top-level directories as in / not in the navigation (system/nav) and, for the latter,
 // offers "Ask the agent to mount it" (the chief chat opens with the request typed in; nothing is changed from here).
 import { useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderTree, Sparkles } from 'lucide-react'
+import { FolderOpen, FolderTree } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, AiMark } from '../../ui/icons'
 import type { FileRow } from '../../lib/allFiles'
 import { unmountedTopDirs } from '../../lib/allFiles'
 import { useT } from '../../lib/i18n'
@@ -41,7 +42,7 @@ export function AllFiles({ rows, onOpen, onAsk, onBack }: { rows: FileRow[]; onO
                   </button>
                 : <button className="docs-all-name" onClick={() => onOpen(r.path)}><span className="docs-all-gap" aria-hidden /><Ic size={16} aria-hidden /><span className="clamp-1">{r.title ?? r.name}</span><span className="faint clamp-1 docs-all-path">{r.path}</span></button>}
               {top && <Pill tone={r.mounted ? 'ok' : 'warn'}>{t(r.mounted ? 'docs.all.mounted' : 'docs.all.unmounted')}</Pill>}
-              {top && !r.mounted && <Button icon={Sparkles} onClick={() => onAsk(r.path)} title={t('docs.all.askHint')}>{t('docs.all.ask')}</Button>}
+              {top && !r.mounted && <Button icon={AiMark} onClick={() => onAsk(r.path)} title={t('docs.all.askHint')}>{t('docs.all.ask')}</Button>}
             </li>
           )
         })}

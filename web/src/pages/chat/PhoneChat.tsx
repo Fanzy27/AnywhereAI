@@ -7,7 +7,8 @@
  * Desktop/tablet never render these.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, ChevronLeft, Cpu, Ellipsis, Plus, Search, Server, Sparkles, Terminal, X } from 'lucide-react'
+import { Cpu } from 'lucide-react'
+import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, AiMark, Terminal, X } from '../../ui/icons'
 import type { Agent, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -34,7 +35,7 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
   // Vendor mark in white on the vendor-coloured avatar (Claude, Codex, DeepSeek); our own agents keep their glyphs.
   const brand = brandOfAgent(agent)
   if (brand) return <BrandIcon brand={brand} variant="mono" size={Math.round(size * 1.05)} />
-  const Icon = agent?.kind === 'super' ? Sparkles : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
+  const Icon = agent?.kind === 'super' ? AiMark : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <Icon size={size} strokeWidth={1.9} aria-hidden />
 }
 

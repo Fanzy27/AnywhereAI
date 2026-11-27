@@ -10,7 +10,8 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, SquarePen, Terminal, Undo2 } from 'lucide-react'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, Send, Square, Undo2 } from 'lucide-react'
+import { AlertTriangle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, AiMark, SquarePen, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -747,7 +748,7 @@ function AgentIcon({ agent }: { agent?: Agent }) {
   // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
   const brand = brandOfAgent(agent)
   if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} size={18} /></span>
-  const Icon = agent?.kind === 'super' ? Sparkles : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
+  const Icon = agent?.kind === 'super' ? AiMark : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <span className="chat-agent-icon" aria-hidden><Icon size={18} strokeWidth={1.75} /></span>
 }
 

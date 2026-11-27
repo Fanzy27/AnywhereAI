@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Settings, Radio, Sparkles, type LucideIcon } from 'lucide-react'
+import { type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Settings, Radio, AiMark } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
@@ -105,7 +106,7 @@ export function Shell({ page, param, go, children, detail }: {
     <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
-        <div className="brand" title="AnywhereAI" aria-hidden><Sparkles size={20} strokeWidth={2} /></div>
+        <div className="brand" title="AnywhereAI" aria-hidden><AiMark size={22} strokeWidth={1.8} /></div>
         <nav className="side-nav">
           {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
         </nav>

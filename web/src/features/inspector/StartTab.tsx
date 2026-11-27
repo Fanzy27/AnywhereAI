@@ -1,7 +1,8 @@
 // DSH guide layout adapted from ui-sidebar-right/tabs/guide (MIT, Copyright (c) 2026 DeepSeek).
 // Platform actions call the current device's filesystem/terminal and the desktop's isolated browser.
 import { useState } from 'react'
-import { Compass, FolderOpen, Globe, Grid2X2Plus, TerminalSquare, Users } from 'lucide-react'
+import { Compass, FolderOpen, Grid2X2Plus, TerminalSquare, Users } from 'lucide-react'
+import { Globe } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 
 export type WorkbenchKind = 'workspace' | 'terminal' | 'browser' | 'subagents' | 'files'

@@ -1,6 +1,7 @@
 // Detail + create/reschedule form for the calendar page. Same content in the desktop side panel and the phone/tablet Overlay.
 import { useId, useState } from 'react'
-import { AlertTriangle, CalendarClock, Check, Cloud, FileText, MapPin, Sparkles, UserRound, Users } from 'lucide-react'
+import { CalendarClock, Cloud, MapPin, UserRound, Users } from 'lucide-react'
+import { AlertTriangle, Check, FileText, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
@@ -33,7 +34,7 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
     <div className="stack gap-4 calendar-detail">
       <div className="row gap-2 wrap">
         <span className="calendar-status"><Dot state={pending ? 'warn' : 'ok'} />{t(pending ? 'calendar.status.pending' : 'calendar.status.confirmed')}</span>
-        {item.by === 'agent' && <span className="calendar-status calendar-ic-agent"><Sparkles size={14} aria-hidden />{t('calendar.byAgent')}</span>}
+        {item.by === 'agent' && <span className="calendar-status calendar-ic-agent"><AiMark size={14} aria-hidden />{t('calendar.byAgent')}</span>}
       </div>
 
       <ul className="calendar-facts" aria-label={t('calendar.detail')}>
@@ -46,7 +47,7 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
           </li>
         )}
         <li>
-          {item.by === 'agent' ? <Sparkles size={16} aria-hidden className="calendar-ic-agent" /> : <UserRound size={16} aria-hidden />}
+          {item.by === 'agent' ? <AiMark size={16} aria-hidden className="calendar-ic-agent" /> : <UserRound size={16} aria-hidden />}
           <span>
             {item.by === 'agent' ? t('calendar.src.agent', { agent: prov.agent ?? '', when: prov.when ?? '' }) : item.by === 'sync' ? t('calendar.src.sync') : t('calendar.src.human')}
             {prov.viaSource && <span className="faint"> · {t('calendar.src.via', { source: prov.viaSource })}</span>}
@@ -126,7 +127,7 @@ export function EventForm({ mode, initial, onSubmit, onBack }: {
           <label className="field-label" htmlFor={`${id}-t`}>{t('calendar.form.title')}</label>
           <input id={`${id}-t`} className="input" data-autofocus value={title} onChange={(e) => onTitle(e.target.value)} placeholder={t('calendar.form.titlePh')} autoComplete="off" />
           <div className="field-hint calendar-echo" aria-live="polite">
-            {nl?.found ? <><Sparkles size={12} aria-hidden /> {t('calendar.form.echo', { when: echo })}{nl.title ? ` · ${t('calendar.form.echoTitle', { title: nl.title })}` : ''}</> : t('calendar.form.nlHint')}
+            {nl?.found ? <><AiMark size={12} aria-hidden /> {t('calendar.form.echo', { when: echo })}{nl.title ? ` · ${t('calendar.form.echoTitle', { title: nl.title })}` : ''}</> : t('calendar.form.nlHint')}
           </div>
         </div>
       )}

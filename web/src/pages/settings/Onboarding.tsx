@@ -1,6 +1,7 @@
 /** Real first-run setup. Secrets stay in transient inputs or the desktop main process. Own work. */
 import { Suspense, lazy, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Check, RefreshCw } from 'lucide-react'
+import { ArrowLeft } from 'lucide-react'
+import { Check, RefreshCw } from '../../ui/icons'
 import { Button, Pill, Progress, ScanCodeButton, Segmented, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'

@@ -3,7 +3,8 @@
  * This is the "many notes" view — the reading view stays a single article.
  */
 import { useEffect, useMemo, useState } from 'react'
-import { FileText, FolderTree, Plus, RotateCcw, Search, Sparkles, UserRound } from 'lucide-react'
+import { FolderTree, RotateCcw, UserRound } from 'lucide-react'
+import { FileText, Plus, Search, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
@@ -105,7 +106,7 @@ function BoardCardView({ card, lang, onOpen }: { card: BoardCard; lang: ReturnTy
         {card.status !== undefined && <span className="docs-board-status">{card.status}</span>}
         <span className="grow" />
         {card.by === 'agent'
-          ? <span className="agent-mark"><Sparkles size={11} aria-hidden />{card.agent ?? t('common.agent')}</span>
+          ? <span className="agent-mark"><AiMark size={11} aria-hidden />{card.agent ?? t('common.agent')}</span>
           : <span className="muted"><UserRound size={11} aria-hidden />{t('common.you')}</span>}
         <span className="faint">{relTime(new Date(Date.now() - card.ago * 60_000).toISOString(), lang)}</span>
       </span>

@@ -4,7 +4,8 @@
  * `GET /sources/:id/analysis` / `GET /windows`; an unconfigured model says so instead of pretending to work.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Play, RefreshCw } from 'lucide-react'
+import { Play } from 'lucide-react'
+import { RefreshCw } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'

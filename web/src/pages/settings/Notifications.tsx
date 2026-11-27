@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { BellRing, Smartphone } from 'lucide-react'
+import { BellRing } from 'lucide-react'
+import { Smartphone } from '../../ui/icons'
 import { Button, Card, Pill, Segmented, SectionHeader, Switch } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

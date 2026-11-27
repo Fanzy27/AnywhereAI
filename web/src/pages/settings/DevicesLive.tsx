@@ -1,7 +1,8 @@
 /** Settings > Devices in live mode: the hub's devices (online / presence / declared tools / agents), pairing codes
  *  (shown once, with countdown) and revoke. Read-only except pairing and revoke — no new dangerous actions. */
 import { useEffect, useState } from 'react'
-import { Laptop, Plus, ShieldOff, Smartphone } from 'lucide-react'
+import { ShieldOff } from 'lucide-react'
+import { Laptop, Plus, Smartphone } from '../../ui/icons'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, QrCode, Segmented, StatusLabel } from '../../ui'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

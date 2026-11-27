@@ -1,6 +1,7 @@
 /** "Connect an agent": engines detected per device (Claude Code, Codex, DSH, generic ACP) with ready / sign-in state. Mock detection; swap for AgentAdapter.detect(). */
 import { useState } from 'react'
-import { Check, Copy, KeyRound, Plug } from 'lucide-react'
+import { KeyRound } from 'lucide-react'
+import { Check, Copy, Plug } from '../../ui/icons'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { ENGINES, mockDetect, type DetectState } from '../../lib/agentAdapter'

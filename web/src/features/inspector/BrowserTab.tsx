@@ -1,7 +1,8 @@
 // Native web-page presentation, own implementation following DSH ui-sidebar-browser's
 // navigation/presentation separation. The Electron guest is independent of React DOM mounting.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, Globe, Loader2, RotateCw, Square } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Loader2, RotateCw, Square } from 'lucide-react'
+import { Globe } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
 import { browserAvailable, type BrowserFrameState } from '../../lib/browserNative'

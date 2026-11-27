@@ -4,7 +4,8 @@
  * 执行仍通过桌面 bridge（SSH 安装 + 自动 join）；密钥只用于本次连接。
  */
 import { useState } from 'react'
-import { Bot, Check, Copy, Globe, KeyRound, Loader2, Network, PackageCheck, Server } from 'lucide-react'
+import { KeyRound, Loader2, Network, PackageCheck } from 'lucide-react'
+import { Bot, Check, Copy, Globe, Server } from '../../ui/icons'
 import { Button } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

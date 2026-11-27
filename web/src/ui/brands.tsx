@@ -3,9 +3,10 @@
  * They identify an integration (nominative use); they are never recoloured or redrawn beyond the vendor's own
  * single-colour variant. Sources (see NOTICE):
  *   - AI brands (Claude, Codex, DeepSeek, OpenAI, Anthropic): @lobehub/icons-static-svg 1.106.0 (MIT)
- *   - platforms and WeChat (Apple, Android, Linux, WeChat): simple-icons 16.38.1 (CC0-1.0)
- *   - Feishu / Lark (the current bird mark, line style): ByteDance IconPark `new-lark` via @iconify-json/icon-park 1.2.4 (Apache-2.0)
- * Trademarks belong to their owners. Windows has no openly licensed mark in these sets, so it keeps a generic icon. Our own agents (Chief, platform Bots) use the AnywhereAI mark, not a vendor's.
+ *   - platforms, WeChat and Obsidian (Apple, Android, Linux, WeChat, Obsidian): simple-icons 16.38.1 (CC0-1.0)
+ *   - Feishu / Lark (the current bird mark, line style) and Windows (line style): ByteDance IconPark `new-lark`, `windows`
+ *     via @iconify-json/icon-park 1.2.4 (Apache-2.0)
+ * Trademarks belong to their owners. The web platform keeps a generic icon. Our own agents (Chief, platform Bots) use the AnywhereAI mark, not a vendor's.
  */
 import type { CSSProperties } from 'react'
 import claudeColor from './brands/claude-color.svg?raw'
@@ -21,10 +22,12 @@ import android from './brands/android.svg?raw'
 import linux from './brands/linux.svg?raw'
 import wechat from './brands/wechat.svg?raw'
 import feishu from './brands/feishu.svg?raw'
+import windows from './brands/windows.svg?raw'
+import obsidian from './brands/obsidian.svg?raw'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
-export type Brand = 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu'
+export type Brand = 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu' | 'windows' | 'obsidian'
 
 /** `mono` follows `currentColor` (avatars, dark mode); `color` is the vendor's own colour mark where one exists. */
 const SVG: Record<Brand, { mono: string; color?: string }> = {
@@ -38,12 +41,14 @@ const SVG: Record<Brand, { mono: string; color?: string }> = {
   linux: { mono: linux },
   wechat: { mono: wechat },
   feishu: { mono: feishu },
+  windows: { mono: windows },
+  obsidian: { mono: obsidian },
 }
 
 /** Display names for accessible labels and titles. */
 export const BRAND_NAME: Record<Brand, string> = {
   claude: 'Claude', codex: 'Codex', deepseek: 'DeepSeek', openai: 'OpenAI', anthropic: 'Anthropic',
-  apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat', feishu: 'Feishu',
+  apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat', feishu: 'Feishu', windows: 'Windows', obsidian: 'Obsidian',
 }
 
 export function BrandIcon({ brand, size = 16, variant = 'color', className, style, title }: {
@@ -70,7 +75,7 @@ export function brandOfAgent(agent: { id?: string; name?: string; kind?: string;
   return null
 }
 
-/** Device platform marks (Windows and the web keep generic icons). */
+/** Device platform marks (the web keeps a generic icon). */
 export const PLATFORM_BRAND: Partial<Record<'macos' | 'ios' | 'android' | 'linux' | 'windows' | 'web', Brand>> = {
-  macos: 'apple', ios: 'apple', android: 'android', linux: 'linux',
+  macos: 'apple', ios: 'apple', android: 'android', linux: 'linux', windows: 'windows',
 }

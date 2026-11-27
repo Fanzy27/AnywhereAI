@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { ChevronDown, Lock, Plus, ShieldOff, Smartphone } from 'lucide-react'
+import { ShieldOff } from 'lucide-react'
+import { ChevronDown, Lock, Plus, Smartphone } from '../../ui/icons'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, StatusLabel, cx } from '../../ui'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

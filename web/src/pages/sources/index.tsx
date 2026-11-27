@@ -1,17 +1,7 @@
 /** Sources: configured connections on the left, monitoring and connection settings on the right. Own work. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Copy,
-  Download,
-  FileUp,
-  Mail,
-  Mic,
-  Plus,
-  Radio,
-  RefreshCw,
-  Webhook,
-  X,
-} from 'lucide-react'
+import { Download, FileUp, Mail, Webhook } from 'lucide-react'
+import { Copy, Mic, Plus, Radio, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'

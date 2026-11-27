@@ -4,11 +4,8 @@
  */
 import { useBreakpoint } from '../lib/router'
 import { useCallback, useMemo, useRef, useState, useEffect, type KeyboardEvent } from 'react'
-import {
-  ArrowRight, ChevronLeft, ChevronRight as ChevronRightIc, Circle, Play,
-  Sparkles, Square, StopCircle, FileText, CalendarDays, Inbox, LayoutGrid,
-  TrendingUp, Bookmark, Loader2, type LucideIcon,
-} from 'lucide-react'
+import { ArrowRight, Circle, Play, Square, StopCircle, LayoutGrid, TrendingUp, Bookmark, Loader2, type LucideIcon } from 'lucide-react'
+import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays, Inbox } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
 import { WORKBENCH_PATH } from '../lib/workbenchDoc'
@@ -98,7 +95,7 @@ export function WidgetSchedule({ go, settings }: { go: PageProps['go']; settings
                   {e.title}
                   {ongoing && <span className="wb-badge-on">{t('today.tl.ongoing')}</span>}
                   {e.status === 'pending' && <span className="wb-badge-warn">{t('today.tl.pending')}</span>}
-                  {e.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+                  {e.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
                 </span>
               </button>
             </li>
@@ -182,7 +179,7 @@ function TodoRow({ todo, toggle, onStart, onOpenSession, t, today }: {
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
       <span className="wb-todo-text">
         {todo.text}
-        {todo.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+        {todo.by === 'agent' && <AiMark size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
       </span>
       <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>
         <CalendarDays size={12} aria-hidden />
@@ -373,7 +370,7 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
             <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
               <FileText size={15} className="wb-doc-ic" aria-hidden />
               <span className="wb-doc-title">{node.title}</span>
-              {node.by === 'agent' && <Sparkles size={11} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+              {node.by === 'agent' && <AiMark size={11} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
               {node.updatedAt && (
                 <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>
               )}
