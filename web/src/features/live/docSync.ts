@@ -56,7 +56,42 @@ export function safeCopyPath(path: string): string {
   return `${path.slice(0, slash)}/${path.slice(slash + 1)}-local-copy`
 }
 
-// Persist actual unsent drafts, never accepted cache, by credential fingerprint.
+// Accepted-library cache: the last bodies the hub accepted, keyed by hub + credential. The store paints from it at startup so a
+// cold start (phone relaunch, slow link) shows the real Home and documents at once; hydrate() then replaces whatever changed.
+// It is never treated as a draft: a cached body that differs from the hub is simply overwritten.
+const LIBRARY_PREFIX = 'aa.docSync.library.'
+const LIBRARY_MAX_CHARS = 4_000_000
+function fnv(text: string): string { let h = 0x811c9dc5; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0 } return h.toString(36) }
+const libraryKey = (): string | undefined => { const hub = getHub(); return hub ? LIBRARY_PREFIX + fnv(hub.url + '\0' + hub.token) : undefined }
+interface CachedLibrary { v: 1; docs: Record<string, { body: string; revision: number }> }
+function readLibrary(): CachedLibrary | null {
+  const key = libraryKey(); if (!key) return null
+  try { const v = JSON.parse(localStorage.getItem(key) ?? 'null') as CachedLibrary | null; return v && v.v === 1 && v.docs && typeof v.docs === 'object' ? v : null } catch { return null }
+}
+/** Bodies of the last accepted library for the configured hub, or null. Read synchronously by the store's initial state. */
+export function cachedLibraryBodies(): Record<string, string> | null {
+  const lib = readLibrary(); if (!lib) return null
+  const out: Record<string, string> = {}
+  for (const [path, d] of Object.entries(lib.docs)) if (typeof d?.body === 'string') out[path] = d.body
+  return out
+}
+const accepted = new Map<string, { body: string; revision: number }>()
+let libraryTimer: ReturnType<typeof setTimeout> | undefined
+function persistLibrary(): void {
+  libraryTimer = undefined
+  const key = libraryKey(); if (!key) return
+  try {
+    const text = JSON.stringify({ v: 1, docs: Object.fromEntries(accepted) } satisfies CachedLibrary)
+    if (text.length > LIBRARY_MAX_CHARS) localStorage.removeItem(key); else localStorage.setItem(key, text)
+  } catch { /* storage full or unavailable: the next start just hydrates from the hub */ }
+}
+function remember(path: string, body: string | undefined | null, revision: number): void {
+  if (body === undefined || body === null) accepted.delete(path); else accepted.set(path, { body, revision })
+  if (!libraryTimer) libraryTimer = setTimeout(persistLibrary, 400)
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', () => { if (libraryTimer) { clearTimeout(libraryTimer); persistLibrary() } })
+
+// Persist actual unsent drafts by credential fingerprint.
 let draftKey: string | undefined
 let drafts: Record<string, string | null> = {}
 function persistUnsynced(list: string[]): void {
@@ -109,11 +144,11 @@ export const docSync = {
   get state(): DocSyncState { return state },
   attach(h: DocSyncHost): void { host = h },
   /** Forget everything (hub disconnected / switched). */
-  reset(): void { libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
+  reset(): void { if (libraryTimer) { clearTimeout(libraryTimer); libraryTimer = undefined } accepted.clear(); libraryEpoch++; library?.stop(); library = undefined; draftKey = undefined; drafts = {}; libraryCursor = 0; revisions.clear(); latest.clear(); changesets.clear(); chains.clear(); pendingApproval = null; state = empty(); for (const s of subs) s() },
   revisionOf: (path: string): number | undefined => revisions.get(path),
   /** First-run writes have already passed commit/approval; mirror them without a second HTTP write or conflict. */
   acceptCommitted(docs: RemoteDoc[]): void {
-    for (const d of docs) { latest.set(d.path, d.revision); revisions.set(d.path, d.revision); host?.putLocal(d.path, d.body) }
+    for (const d of docs) { latest.set(d.path, d.revision); revisions.set(d.path, d.revision); remember(d.path, d.body, d.revision); host?.putLocal(d.path, d.body) }
     const accepted = new Set(docs.map(d => d.path))
     set({ unsynced: state.unsynced.filter(p => !accepted.has(p)), unsyncedConflicts: state.unsyncedConflicts.filter(p => !accepted.has(p)),
       conflicts: state.conflicts?.filter(d => !accepted.has(d.path)) ?? null })
@@ -153,6 +188,8 @@ export const docSync = {
         if (!hub) return
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(hub.url + '\0' + hub.token))
         if (stopped || epoch !== libraryEpoch) return
+        // base revisions for edits made before hydrate() answers (the body was painted from the cache)
+        for (const [path, d] of Object.entries(readLibrary()?.docs ?? {})) { accepted.set(path, d); if (!revisions.has(path)) revisions.set(path, d.revision) }
         draftKey = 'aa.docSync.drafts.' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
         try {
           const value: unknown = JSON.parse(localStorage.getItem(draftKey) ?? '{}')
@@ -187,7 +224,7 @@ export const docSync = {
       if (op.action === 'overwriteLocal') {
         // take hub version
         const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
+        if (d) { revisions.set(d.path, d.revision); remember(d.path, d.body, d.revision); h.putLocal(d.path, d.body) } else { remember(op.path, undefined, 0); h.putLocal(op.path, undefined) }
         // remove from unsynced
         set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
       } else if (op.action === 'writeCopy') {
@@ -195,7 +232,7 @@ export const docSync = {
         const localBody = h.bodyOf(op.path)
         if (localBody !== undefined && op.copyPath) h.putLocal(op.copyPath, localBody)
         const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
+        if (d) { revisions.set(d.path, d.revision); remember(d.path, d.body, d.revision); h.putLocal(d.path, d.body) } else { remember(op.path, undefined, 0); h.putLocal(op.path, undefined) }
         set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
       } else if (op.action === 'upload') {
         // upload local version; on E_STALE_BASE re-prompt with current hub revision
@@ -204,7 +241,7 @@ export const docSync = {
         try {
           const r = await b.commit({ path: op.path, body: localBody, baseRevision: conflict?.hubRevision, lang })
           if (r.ok) {
-            for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
+            for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision); if (x.path === op.path) remember(x.path, localBody, x.revision) }
             set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
           } else if (r.code === 'E_CONFLICT' && r.issues.flatMap((i) => i.issues).some((i) => i.code === 'E_STALE_BASE')) {
             // hub advanced again: re-fetch and re-add to conflicts
@@ -271,7 +308,7 @@ export const docSync = {
     if (b.kind !== 'http' || !h) return
     try {
       const d = await b.get(path)
-      if (d) { revisions.set(path, d.revision); h.putLocal(path, d.body) } else { revisions.delete(path); h.putLocal(path, undefined) }
+      if (d) { revisions.set(path, d.revision); remember(path, d.body, d.revision); h.putLocal(path, d.body) } else { revisions.delete(path); remember(path, undefined, 0); h.putLocal(path, undefined) }
     } catch (e) { fail(path, e) }
   },
   dismiss(): void { set({ stale: null, issues: null }) },
@@ -299,7 +336,7 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
   const h = host
   if (!h) return
   if (r.ok) {
-    for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
+    for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision); if (x.path === path) remember(path, body, x.revision) }
     if (r.changesetId) changesets.set(path, r.changesetId)
     if ((h.bodyOf(path) ?? null) === body) set({ unsynced: state.unsynced.filter((x) => x !== path), unsyncedConflicts: state.unsyncedConflicts.filter(x => x !== path), conflicts: state.conflicts?.filter(x => x.path !== path) ?? null })
     if (approved && r.changesetId) h.toast(h.t('live.doc.approved', { path }), { tone: 'ok', undo: () => { void docSync.revert(r.changesetId, path) } })
@@ -335,6 +372,7 @@ function applyAccepted(path: string, body: string | undefined, revision: number,
     return
   }
   latest.set(path, revision)
+  remember(path, body, revision)
   if (body === undefined) revisions.delete(path); else revisions.set(path, revision)
   if (changesetId) changesets.set(path, changesetId)
   if (local !== body) h.putLocal(path, body)

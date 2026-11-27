@@ -10,7 +10,7 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, SquarePen, Terminal, Undo2 } from 'lucide-react'
+import { AlertTriangle, Archive, ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Circle, Copy, CornerDownRight, Cpu, FileText, Folder, FolderGit2, GitFork, Inbox, Laptop, Layers, List, Loader2, Lock, Menu, MoreHorizontal, PanelRight, Pin, PinOff, Plus, Send, Server, Sparkles, Square, Terminal, Undo2 } from 'lucide-react'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -485,12 +485,9 @@ export default function Page({ param, go }: PageProps) {
     const pushed = inView && (isDraft ? draftEl : convEl)
     return (
       <div className={cx('page page-full chat chat-phone', inView && 'chat-in-view')}>
-        {!inView && windowAgent && <WindowBarContent slot="primary">
-          <IconButton className="strip-action" size={22} icon={SquarePen} label={t('chat.new.button')}
-            disabled={creating} onClick={() => quickNew(windowAgent)} />
-        </WindowBarContent>}
         <PhoneChatList agents={ordered} sessions={sessions} unread={unreadMap} previews={previews}
           onAddBot={() => setBotOpen(true)}
+          onNew={windowAgent ? () => quickNew(windowAgent) : undefined} newDisabled={creating}
           onPick={(id) => go('chat', id)}
           onPickAgent={(agent) => { if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
         {pushed && (
@@ -1043,11 +1040,11 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         if (item?.kind !== 'unknown') return base
         return { ...base, busy: false, recheck: { label: t('live.answer.recheck'), busy: ls.answers.stateOf(rid).phase === 'rechecking', onClick: () => { void ls.answers.recheck(rid) } } }
       },
-      decide: (node, d, optionId) => { void ls.answers.submit(node.id, { decision: d, ...(optionId ? { optionId } : {}) }) },
+      decide: (node, d, optionId, message) => { void ls.answers.submit(node.id, { decision: d, ...(optionId ? { optionId } : {}), ...(message ? { message } : {}) }) },
       answer: (node, _labels, ids) => { void ls.answers.submit(node.id, { answers: ids }) },
     }
     : {
-      decide: (node, d) => runs.answerApproval(sid, node.id, d),
+      decide: (node, d, _optionId, message) => { runs.answerApproval(sid, node.id, d); if (message) runs.send(sid, message) },
       answer: (node, labels) => runs.answerQuestion(sid, node.id, labels),
     }
   // Folded state is per current request: answering it reveals the next one expanded.

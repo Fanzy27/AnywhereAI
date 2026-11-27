@@ -171,6 +171,8 @@ export const EVENT_BODY_SCHEMAS = [
   looseObject({
     kind: k('app_resolved'), requestId: Id, by: z.enum(['user', 'chief', 'timeout']),
     decision: ApprovalDecisionSchema.optional(), optionId: Id.optional(), answers: z.record(z.string(), z.string()).optional(),
+    /** The user's reply that went to the engine with the decision (only when the engine took it natively). */
+    message: z.string().max(8_000).optional(),
   }),
   /**
    * hub: a document was written (commit / revert). Appended to the timeline of the writer's session through the normal append path, so it has a durable

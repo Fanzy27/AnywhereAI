@@ -245,6 +245,8 @@ export async function cloneClaudeTranscriptAsync(sourcePath: string, sourceId: s
 
 export class ClaudeSdkSession implements AdapterSession {
   readonly sessionId: string
+  /** Claude's permission response takes a reason on deny: the user's reply goes to the model with the decision. */
+  takesAnswerMessage(requestId: string, denied: boolean): boolean { return denied && this.pending.has(requestId) }
   private readonly emitter: DraftEmitter
   private readonly stream = new ClaudeStreamProjection()
   private readonly deps: ClaudeSdkSessionDeps
@@ -707,9 +709,10 @@ export class ClaudeSdkSession implements AdapterSession {
         decisionClassification: always ? 'user_permanent' : 'user_temporary',
       })
     } else {
+      const reason = input.message?.trim()
       entry.resolve({
         behavior: 'deny',
-        message: 'User denied tool call',
+        message: reason ? `User denied tool call: ${reason}` : 'User denied tool call',
         decisionClassification: 'user_reject',
       })
     }

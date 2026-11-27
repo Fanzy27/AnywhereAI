@@ -15,7 +15,7 @@ import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
 import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
-import { TodoSessionChip, TodoLaunchPopover } from '../features/todo-launch'
+import { TodoSessionChip, TodoLaunchPopover, TodoDetailSheet } from '../features/todo-launch'
 import { BODIES } from '../pages/docs/data'
 import { documentArea, documentFiles } from '../features/DocumentHub'
 import { relTime, clock, dayLabel } from '../lib/format'
@@ -117,7 +117,11 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
   const today = ymd(0)
   const limit = numSetting('todos', settings, 'limit')
   // single call site for the ▶ Start affordance: chip -> controlled launch dialog
-  const [launching, setLaunching] = useState<TodoItem | null>(null)
+  // keep ids, not objects: after the detail sheet saves, the launch dialog must see the re-parsed todo (new notes/agent)
+  const [launchingId, setLaunching] = useState<string | null>(null)
+  const [detailId, setDetail] = useState<string | null>(null)
+  const launching = launchingId ? todos.find((x) => x.id === launchingId) ?? null : null
+  const detail = detailId ? todos.find((x) => x.id === detailId) ?? null : null
   const [draft, setDraft] = useState('')
 
   const allOpen = useMemo(() => {
@@ -164,7 +168,7 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
         <p className="faint wb-empty">{t('today.tl.empty.title')}</p>
       ) : (
         <ul className="wb-todo-list">
-          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
+          {visible.map((todo) => <TodoRow key={todo.id} todo={todo} toggle={() => toggleTodo(todo.id)} onStart={() => setLaunching(todo.id)} onOpen={() => setDetail(todo.id)} onOpenSession={(id) => go('chat', id)} t={t} today={today} />)}
         </ul>
       )}
       {remaining > 0 && (
@@ -175,14 +179,18 @@ export function WidgetTodos({ go, settings }: { go: PageProps['go']; settings?: 
       {launching && (
         <TodoLaunchPopover todo={launching} open onClose={() => setLaunching(null)} onLaunched={(r) => go('chat', r.sessionId)} />
       )}
+      {detail && (
+        <TodoDetailSheet todo={detail} open onClose={() => setDetail(null)} onStart={() => setLaunching(detail.id)} onOpenDoc={(path) => { setDetail(null); go('docs', path) }} />
+      )}
     </WidgetShell>
   )
 }
 
-function TodoRow({ todo, toggle, onStart, onOpenSession, t, today }: {
+function TodoRow({ todo, toggle, onStart, onOpen, onOpenSession, t, today }: {
   todo: TodoItem
   toggle: () => void
   onStart: () => void
+  onOpen: () => void
   onOpenSession: (id: string) => void
   t: ReturnType<typeof useT>
   today: string
@@ -206,7 +214,8 @@ function TodoRow({ todo, toggle, onStart, onOpenSession, t, today }: {
     <li className="wb-todo-row">
       <Check_ checked={todo.done} onChange={toggle} label={t('today.tl.check', { text: todo.text })} />
       <span className="wb-todo-text">
-        {todo.text}
+        <button type="button" className="wb-todo-open" onClick={onOpen} aria-label={t('todoDetail.open', { text: todo.text })}>{todo.text}</button>
+        {(todo.notes || todo.acceptance?.length || todo.links?.length) && <FileText size={12} className="wb-todo-detail-ic" aria-hidden />}
         {todo.by === 'agent' && <Sparkles size={12} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
       </span>
       <span className={cx('wb-todo-due', overdue && 'is-overdue')} title={todo.due ?? undefined}>

@@ -18,6 +18,8 @@ export interface AnswerPayload {
   decision?: 'allow_once' | 'allow_always' | 'deny'
   optionId?: string
   answers?: Record<string, string>
+  /** Written reply to an approval: the hub hands it to the engine with the decision, or sends it as the next message. */
+  message?: string
 }
 export interface AnswerBody extends AnswerPayload { requestId: string; by: 'user'; idempotencyKey: string }
 
@@ -33,7 +35,7 @@ export const isValidAnswerKey = (k: string): boolean => KEY_RE.test(k)
 /** Stable fingerprint of what the user chose (the same click => the same fingerprint). */
 export function fingerprintOf(requestId: string, p: AnswerPayload): string {
   const a = p.answers ? Object.keys(p.answers).sort().map((k) => [k, p.answers![k]]) : null
-  return JSON.stringify([requestId, p.decision ?? null, p.optionId ?? null, a])
+  return JSON.stringify([requestId, p.decision ?? null, p.optionId ?? null, a, p.message ?? null])
 }
 
 export interface AnswerResult { accepted: boolean; key: string }
@@ -43,7 +45,7 @@ export async function submitAnswer(
   client: Pick<HubClient, 'post'>, sessionId: string, requestId: string, payload: AnswerPayload, key: string,
   o: { sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<AnswerResult> {
-  const body: AnswerBody = { requestId, by: 'user', ...(payload.decision ? { decision: payload.decision } : {}), ...(payload.optionId ? { optionId: payload.optionId } : {}), ...(payload.answers ? { answers: payload.answers } : {}), idempotencyKey: key }
+  const body: AnswerBody = { requestId, by: 'user', ...(payload.decision ? { decision: payload.decision } : {}), ...(payload.optionId ? { optionId: payload.optionId } : {}), ...(payload.answers ? { answers: payload.answers } : {}), ...(payload.message?.trim() ? { message: payload.message.trim() } : {}), idempotencyKey: key }
   const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/answers`
   const sleep = o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)))
   for (let attempt = 0; ; attempt++) {

@@ -44,7 +44,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   const tick=async()=>{if(closed||busy)return;busy=true;try{if(ticket.principal.kind==='token'){const valid=await hub.db.query('SELECT 1 FROM device_tokens t JOIN devices d ON d.id=t.device_id WHERE t.id=$1 AND t.revoked_at IS NULL AND d.revoked_at IS NULL',[ticket.principal.tokenId]);if(!valid.rowCount){reply.raw.end();closed=true;return}}
    const result=await changes(cursor,200);for(const change of result.changes){if(closed)break;reply.raw.write(`id: ${change.seq}\nevent: change\ndata: ${JSON.stringify(change)}\n\n`);cursor=change.seq;if(reply.raw.writableLength>hub.cfg.AA_STREAM_MAX_BACKLOG){reply.raw.end();closed=true;break}}
   }catch{reply.raw.end();closed=true}finally{busy=false}}
-  const timer=setInterval(()=>void tick(),200),heartbeat=setInterval(()=>{if(!closed)reply.raw.write(': heartbeat\n\n')},15000)
+  const timer=setInterval(()=>void tick(),200),heartbeat=setInterval(()=>{if(!closed)reply.raw.write('event: ping\ndata: {}\n\n')},15000)  // a named event (not an SSE comment) so clients can detect a silently dead stream
   const close=()=>{closed=true;clearInterval(timer);clearInterval(heartbeat);reply.raw.end();streams.delete(close)}
   streams.add(close)
   reply.raw.on('close',close)

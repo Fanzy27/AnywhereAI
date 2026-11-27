@@ -2,7 +2,7 @@ import { Play, MessageSquare } from 'lucide-react'
 import type { TodoItem } from '../../data/types'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
-import { todoDot, todoStateOf, TODO_LAUNCHABLE } from '../../lib/todoSessions'
+import { deriveTodoState, todoDot, todoStateOf, TODO_LAUNCHABLE } from '../../lib/todoSessions'
 import { Dot, cx } from '../../ui'
 import './todo-launch.css'
 
@@ -14,8 +14,11 @@ import './todo-launch.css'
 export function TodoSessionChip({ todo, onOpenSession, onStart, className }: { todo: TodoItem; onOpenSession?: (sessionId: string) => void; onStart?: () => void; className?: string }) {
   const { sessions, agents } = useStore()
   const t = useT()
-  const state = todoStateOf(todo)
   const session = todo.activeSessionId ? sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
+  // live sessions move on without a doc write per turn: show the state the bound session implies
+  const base = todoStateOf(todo)
+  // a freshly opened live session is idle before its first turn: that is still "launching", not "review"
+  const state = !session ? base : session.state === 'idle' && base === 'launching' && !session.lastTurnReason ? base : deriveTodoState(session.state, base)
   if (!session) {
     if (!onStart || !TODO_LAUNCHABLE.includes(state) || state === 'cancelled') return null
     const label = todo.sessionIds?.length ? t('todoLaunch.reopen') : t('todoLaunch.start')

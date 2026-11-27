@@ -86,6 +86,8 @@ export interface AnswerInput {
   decision?: ApprovalDecision | undefined
   optionId?: string | undefined
   answers?: Record<string, string> | undefined
+  /** The user's written reply to an approval; only used by sessions that declare `answerMessage`. */
+  message?: string | undefined
 }
 
 export type AdapterSessionState = 'idle' | 'running' | 'closed'
@@ -98,6 +100,9 @@ export interface SubagentPromptInput { childId: string; text: string; delivery: 
 
 export interface AdapterSession {
   readonly sessionId: string
+  /** True when this pending request can carry the user's written reply to the engine together with the decision
+   *  (Claude's deny reason, Codex's legacy `denied{rejection}`). Otherwise the hub sends the reply as the next user message. */
+  takesAnswerMessage?(requestId: string, denied: boolean): boolean
   /** Engine session id, once known (Claude: after `system/init`; Codex: after `thread/start`). */
   engineRef(): string | undefined
   /** Resolves when the engine ref is known (or `undefined` if the engine died first). */

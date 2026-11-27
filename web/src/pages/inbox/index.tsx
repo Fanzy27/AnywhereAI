@@ -84,11 +84,11 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
   // Same panel as the chat composer takeover (surface 'inbox'): only the chrome differs — session title,
   // kind/time, agent and "open session"; answering state and errors share `dockUi`.
   const card = (item: InboxPending) => {
-    const base = dockUi(t, answers.stateOf(item.requestId), () => { void answers.recheck(item) })
+    const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
     const ui = item.kind === 'unknown' ? { ...base, busy: false } : base
     const handlers: DecisionHandlers = {
       ui: () => ui,
-      decide: (_node, decision, optionId) => void answers.submit(item, { decision, ...(optionId ? { optionId } : {}) }),
+      decide: (_node, decision, optionId, message) => void answers.submit(item, { decision, ...(optionId ? { optionId } : {}), ...(message ? { message } : {}) }),
       answer: (_node, _labels, ids) => void answers.submit(item, { answers: ids }),
     }
     return (

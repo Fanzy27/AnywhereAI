@@ -195,7 +195,8 @@ export function useLiveInbox(): LiveInbox {
 /* ---------------- answering from the inbox ---------------- */
 
 export interface InboxAnswers {
-  stateOf(requestId: string): AnswerState
+  /** Answer state of one pending item (request ids are only unique within a session, so the key is session + request). */
+  stateOf(item: Pick<InboxPending, 'sessionId' | 'requestId'>): AnswerState
   submit(item: InboxPending, p: AnswerPayload): Promise<void>
   /** Refetch the list and report whether the request is still pending (hub truth, not the local ack). */
   recheck(item: InboxPending): Promise<boolean>
@@ -207,24 +208,27 @@ export interface InboxAnswers {
  */
 export function useInboxAnswers(onAnswered: (item: InboxPending) => void): InboxAnswers {
   const tracker = useRef(new AnswerTracker())
+  const keyOf = (item: Pick<InboxPending, 'sessionId' | 'requestId'>) => `${item.sessionId}\u0000${item.requestId}`
   const [, bump] = useState(0)
   const answeredRef = useRef(onAnswered); answeredRef.current = onAnswered
 
   const submit = useCallback(async (item: InboxPending, p: AnswerPayload) => {
     const tr = tracker.current
-    const b = tr.begin(item.requestId, p)
+    const k = keyOf(item)
+    const b = tr.begin(k, p)
     if (b.duplicate) return
     bump((n) => n + 1)
     try {
       const r = await submitAnswer(hubClient, item.sessionId, item.requestId, p, b.key)
-      if (r.accepted) { tr.ack(item.requestId); answeredRef.current(item) } else tr.fail(item.requestId, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
-    } catch (e) { tr.fail(item.requestId, e) }
+      if (r.accepted) { tr.ack(k); answeredRef.current(item) } else tr.fail(k, new ApiError('E_CONFLICT', 'the device no longer has this request', 409))
+    } catch (e) { tr.fail(k, e) }
     bump((n) => n + 1)
   }, [])
 
   const recheck = useCallback(async (item: InboxPending): Promise<boolean> => {
     const tr = tracker.current
-    tr.recheck(item.requestId); bump((n) => n + 1)
+    const k = keyOf(item)
+    tr.recheck(k); bump((n) => n + 1)
     let still = true
     try {
       const r = await hubClient.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
@@ -232,9 +236,9 @@ export function useInboxAnswers(onAnswered: (item: InboxPending) => void): Inbox
       still = list.some((i) => i.requestId === item.requestId && i.sessionId === item.sessionId)
       if (!still) answeredRef.current(item)
     } catch { still = true }
-    tr.rechecked(item.requestId, still); bump((n) => n + 1)
+    tr.rechecked(k, still); bump((n) => n + 1)
     return still
   }, [])
 
-  return { stateOf: (rid: string) => tracker.current.get(rid) ?? IDLE, submit, recheck }
+  return { stateOf: (item) => tracker.current.get(keyOf(item)) ?? IDLE, submit, recheck }
 }

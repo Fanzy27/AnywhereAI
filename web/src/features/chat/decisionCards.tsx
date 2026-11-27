@@ -44,7 +44,8 @@ export type DecisionItem =
 /** Callbacks supplied by the owner of the protocol (chat page or inbox page). */
 export interface DecisionHandlers {
   ui?: (requestId: string) => DockUi | undefined
-  decide?: (node: ApprovalNode, decision: ApprovalDecision, optionId?: string) => void
+  /** `message`: the user's optional written reply (reason for a deny, extra instructions with an allow). */
+  decide?: (node: ApprovalNode, decision: ApprovalDecision, optionId?: string, message?: string) => void
   answer?: (node: QuestionNode, labels: Record<string, string>, ids: Record<string, string>) => void
 }
 
@@ -92,7 +93,7 @@ function AnswerNote({ ui }: { ui?: DockUi }) {
 /** A pending approval as choice rows built from the request's own options (no invented allow/deny). */
 function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   node: ApprovalNode
-  onDecide: (decision: ApprovalDecision, optionId?: string) => void
+  onDecide: (decision: ApprovalDecision, optionId?: string, message?: string) => void
   disabledReason?: string
   ui?: DockUi
 }) {
@@ -104,6 +105,7 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   const mountedAt = useRef(Date.now())
   useEffect(() => { mountedAt.current = Date.now() }, [node.id])
   const off = !!disabledReason || !!ui?.busy || latch.sent
+  const [reply, setReply] = useState('')
   // One option per decision kind; the wire may repeat a kind for engine-specific names.
   const options = approvalOrder
     .flatMap((kind) => node.options.filter((o) => o.kind === kind))
@@ -111,7 +113,8 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
   const byKind = (kind: ApprovalDecision) => options.find((o) => o.kind === kind)
   const choose = (option: ApprovalNode['options'][number]) => {
     if (off) return
-    latch.send(() => onDecide(option.kind, option.id))
+    const message = reply.trim()
+    latch.send(() => onDecide(option.kind, option.id, message || undefined))
   }
   // Enter allows (first real allow option), Esc denies — DSH's approval keys, fail closed on anything else.
   const keyboard = (event: KeyboardEvent<HTMLElement>) => {
@@ -139,6 +142,12 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
       {node.detail ? <p className="cx-decision-detail">{node.detail}</p> : null}
       {disabledReason ? <p className="cx-decision-note">{disabledReason}</p> : null}
       </div>
+      <label className="cx-decision-reply">
+        <span className="cx-decision-reply-label">{t('cx.approval.reply')}</span>
+        <textarea className="cx-decision-reply-input" rows={2} value={reply} disabled={off} maxLength={8000}
+          placeholder={t('cx.approval.replyPh')} aria-label={t('cx.approval.reply')}
+          onChange={(e) => setReply(e.target.value)} />
+      </label>
       <div className="cx-decision-choices" role="group" aria-label={t('cx.approval.options')}>
         {options.map((option) => {
           const name = approvalName(t, option.kind, option.name)
@@ -378,7 +387,7 @@ export function DecisionPanel({ item, surface = 'chat', handlers, disabledReason
   if (item.kind === 'question') {
     body = <QuestionPrompt key={item.id} node={item.node} onAnswer={(labels, ids) => handlers.answer?.(item.node, labels, ids)} disabledReason={disabledReason} ui={ui} />
   } else if (item.kind === 'approval') {
-    body = <ApprovalPrompt key={item.id} node={item.node} onDecide={(decision, optionId) => handlers.decide?.(item.node, decision, optionId)} disabledReason={disabledReason} ui={ui} />
+    body = <ApprovalPrompt key={item.id} node={item.node} onDecide={(decision, optionId, message) => handlers.decide?.(item.node, decision, optionId, message)} disabledReason={disabledReason} ui={ui} />
   } else {
     body = <UnknownPrompt key={item.id} id={item.id} hint={item.hint} title={item.title} ui={ui} />
   }

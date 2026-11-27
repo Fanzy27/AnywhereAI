@@ -364,3 +364,39 @@ test('optionId outside a question options is E_VALIDATION, not a device call', a
   const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', optionId: 'Nope' } })
   assert.equal(r.status, 400)
 })
+
+// ── written reply with the decision (2026-11-26) ───────────────────────────────────────────────────────
+
+test('approval reply: engine takes it natively → no follow-up message; reply=native', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  const answers: Record<string, unknown>[] = [], sends: Record<string, unknown>[] = []
+  dev.handlers.set('node.session.answer', (p: Record<string, unknown>) => { answers.push(p); return { accepted: true, messageDelivered: true } })
+  dev.handlers.set('node.session.send', (p: Record<string, unknown>) => { sends.push(p); return { sessionId, inputId: p['inputId'], landed: 'prompt', queued: false } })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', message: '  use the test DB  ', idempotencyKey: 'ans_reply_native_1' } })
+  assert.equal(r.status, 202); assert.equal(r.body.accepted, true); assert.equal(r.body.reply, 'native')
+  assert.equal(answers[0]?.['message'], 'use the test DB', 'trimmed reply reaches the device with the decision')
+  assert.equal(sends.length, 0)
+})
+
+test('approval reply: engine cannot take it → hub sends it as the next user message (idempotent per answer key)', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  const sends: Record<string, unknown>[] = []
+  dev.handlers.set('node.session.answer', () => ({ accepted: true }))   // an older device: no messageDelivered at all
+  dev.handlers.set('node.session.send', (p: Record<string, unknown>) => { sends.push(p); return { sessionId, inputId: p['inputId'], landed: 'prompt', queued: false } })
+  const body = { requestId, by: 'user', decision: 'allow_once', message: 'go ahead, but skip the GPU test', idempotencyKey: 'ans_reply_follow_1' }
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
+  assert.equal(r.status, 202); assert.equal(r.body.reply, 'message')
+  assert.equal(sends.length, 1); assert.equal(sends[0]?.['text'], 'go ahead, but skip the GPU test'); assert.deepEqual(sends[0]?.['origin'], { kind: 'user' })
+  const again = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body })
+  assert.equal(again.body.reply, 'message'); assert.equal(sends.length, 1, 'a replay of the same answer key does not send the reply twice')
+})
+
+test('approval reply: a failed follow-up keeps the decision (reply=failed) and the same key with a different reply is a conflict', async () => {
+  const { sessionId, requestId } = await makeSessionWithRequest()
+  dev.handlers.set('node.session.answer', () => ({ accepted: true, messageDelivered: false }))
+  dev.handlers.set('node.session.send', () => { throw Object.assign(new Error('boom'), { code: 'E_INTERNAL' }) })
+  const r = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', message: 'not now', idempotencyKey: 'ans_reply_fail_1' } })
+  assert.equal(r.status, 202); assert.equal(r.body.accepted, true); assert.equal(r.body.reply, 'failed')
+  const other = await env.http('POST', `/api/v1/sessions/${sessionId}/answers`, { token: clientToken, body: { requestId, by: 'user', decision: 'deny', message: 'different', idempotencyKey: 'ans_reply_fail_1' } })
+  assert.equal(other.status, 409)
+})

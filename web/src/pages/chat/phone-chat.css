@@ -8,6 +8,11 @@
 .app-phone .ph-chat-list::-webkit-scrollbar { display: none; }
 .app-phone.is-immersive .ph-chat-list { padding-top: var(--ph-top); }
 .app-phone .chat-in-view .ph-chat-list { transform: translate3d(calc(-28% * (1 - var(--ph-push-progress, 0))), 0, 0); }
+/* large-title row with the "new" button (no separate bar above it); stays pinned under the status bar */
+.ph-list-head { position: sticky; top: 0; z-index: 3; display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; padding: var(--safe-top) 8px 0 0; background: var(--bg); }
+.ph-list-head .phone-large-title { flex: 1; min-width: 0; padding-top: 10px; }
+.ph-list-head .ph-list-new { margin-bottom: 6px; }
+.ph-list-new:disabled { opacity: .4; }
 .ph-search { display: flex; align-items: center; gap: 7px; height: 38px; margin: 4px 16px 4px; padding: 0 10px; border-radius: 11px; background: var(--ph-fill); color: var(--ph-gray); }
 .ph-search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none; font-size: 16px; color: var(--text); -webkit-appearance: none; appearance: none; }
 .ph-search input::placeholder { color: var(--ph-gray); }
@@ -102,7 +107,10 @@
 .app-phone .ph-push .pc { border-radius: 18px; border: 0; background: var(--ph-cell); box-shadow: 0 1px 2px rgba(20, 22, 26, .04); }
 
 /* ---------- composer ---------- */
-.app-phone .ph-push .ph-composer.chat-composer { flex: none; padding: 6px 10px calc(8px + var(--safe-bottom)) !important; background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-top: .5px solid var(--ph-hair); max-width: none !important; margin: 0 !important; }
+.app-phone .ph-push .ph-composer.chat-composer { flex: none; padding: 4px 10px calc(8px + var(--safe-bottom)) !important; background: transparent !important; -webkit-backdrop-filter: none; backdrop-filter: none; border-top: 0 !important; box-shadow: none !important; max-width: none !important; margin: 0 !important; }
+/* the field sits straight on the conversation background: no band, no gradient fade behind it */
+.app-phone .ph-push .chat-bottom-dock { background: transparent !important; background-image: none !important; border: 0 !important; box-shadow: none !important; }
+.app-phone .ph-push .chat-bottom-dock::before, .app-phone .ph-push .chat-bottom-dock::after { display: none !important; }
 .app-phone.kb-open .ph-push .ph-composer.chat-composer { padding-bottom: 8px !important; }
 .ph-ctx { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 36px; padding: 0 6px 4px 8px; font-size: 13px; font-weight: 500; color: var(--ph-gray); text-align: left; }
 .ph-ctx > span { flex: 0 1 auto; min-width: 0; }
@@ -170,3 +178,43 @@
 .app-phone .ph-push .cx-turn-header { min-height: 36px; }
 .app-phone .ph-push .cx-bot-turn { max-width: 100%; overflow-wrap: anywhere; }
 .app-phone .ph-push .cx-turn-diffs { margin-top: 6px; padding: 6px 8px; border-radius: 12px; }
+/* Bot turns on phone: one bubble per turn in the same cell colour as every other agent's bubble (no grey block with a
+   white bubble nested inside it); cards inside the turn sit on the page colour so they still read as cards. */
+.app-phone .ph-push .cx-bot-turn { max-width: 92%; padding: 10px 14px; border-radius: 20px 20px 20px 6px; background: var(--ph-cell) !important; box-shadow: 0 0 0 .5px var(--ph-hair); }
+.app-phone .page.chat .cx-bot-turn .chat-msg-agent .chat-text, .app-phone .page.chat .cx-bot-turn .chat-text { max-width: none; padding: 0; border-radius: 0; background: none; }
+.app-phone .ph-push .cx-bot-turn .pc, .app-phone .ph-push .cx-bot-turn .cx-group, .app-phone .ph-push .cx-bot-turn .cx-step-body { background: var(--bg); box-shadow: none; }
+.app-phone .ph-push .cx-bot-turn:has(.pc) { width: 100%; max-width: 100%; }
+.app-phone .ph-push .cx-bot-turn .chat-proposal, .app-phone .ph-push .cx-bot-turn .pc { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-left: 0; margin-right: 0; }
+.app-phone .ph-push .cx-bot-turn .pc-actions { flex-wrap: wrap; }
+
+/* ---------- vertical rhythm (phone) ----------
+   One spacing scale for the transcript: 12px between messages / turns, 6–8px between parts of one message, time
+   breaks 14px above / 8px below. Before this, a user bubble and the next agent turn touched (4px) while time breaks,
+   step rows, write receipts and the action row each added 30–60px of empty space. */
+.app-phone .ph-push .chat-msgs > * + * { margin-top: 12px; }
+.app-phone .ph-push .chat-msgs > .chat-time-break { margin: 14px 0 8px !important; }
+.app-phone .ph-push .chat-msgs > .chat-time-break + * { margin-top: 0 !important; }
+.app-phone .ph-push .chat-msgs > .chat-time-break:first-child { margin-top: 0 !important; }
+.app-phone .ph-push .chat-msg-agent > * + * { margin-top: 6px; }
+.app-phone .ph-push .chat-msg-agent > .chat-proposal { margin-top: 8px; }
+.app-phone .ph-push .chat-steps { min-height: 0 !important; padding-top: 2px; padding-bottom: 0; }
+.app-phone .ph-push .chat-steps > * { min-height: 32px; }
+.app-phone .ph-push .chat-line.chat-write { align-items: flex-start; line-height: 1.45; }
+.app-phone .ph-push .chat-line.chat-write .grow { line-height: 1.45; }
+.app-phone .ph-push .chat-line.chat-write .grow * { line-height: inherit; }
+.app-phone .ph-push .cx-actions { margin-top: 2px !important; margin-bottom: -6px; }
+.app-phone .ph-push .cx-bot-turn .cx-actions { margin-bottom: -8px; }
+.app-phone .ph-push .chat-scroll { padding-bottom: 10px !important; }
+.app-phone .ph-push .ph-composer.chat-composer { padding-top: 0 !important; }
+/* inline links inside a line of text keep the text's line height (a 44pt min-height here stretched the first line);
+   the tap area comes from padding that does not change the line box */
+.app-phone .ph-push .chat-write .chat-doc-link { display: inline; min-height: 0 !important; padding: 10px 0; margin: -10px 0; }
+.app-phone .ph-push .chat-write .chat-write-ic { margin-top: 3px; }
+.app-phone .ph-push .chat-write .chat-undo { min-height: 32px !important; margin-top: -6px; }
+/* the approval card's actions fit on one row inside a bubble (no orphaned chevron row) */
+.app-phone .ph-push .pc-actions { flex-wrap: nowrap !important; gap: 2px !important; }
+.app-phone .ph-push .pc-actions .btn-ghost { padding: 0 8px; }
+.app-phone .ph-push .pc-actions .pc-toggle { margin-left: auto; }
+/* typing: the keyboard covers the home indicator, so the safe-area padding under the field would be an empty band.
+   :focus-within also covers WKWebView builds where the visual-viewport check (kb-open) never fires. */
+.app-phone .ph-push .ph-composer.chat-composer:focus-within { padding-bottom: 8px !important; }

@@ -31,7 +31,7 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'tool.update'; callId: string; status?: 'running' | 'done' | 'failed'; output?: string; outputTruncated?: boolean; outputBytes?: number; diff?: DiffFile[]; exitCode?: number; input?:unknown; inputPartial?:boolean }
   | { t: 'plan'; entries: PlanEntry[] }
   | { t: 'approval.request'; requestId: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; /** protocol request kind; 'unknown' = a request type the web cannot answer */ requestKind?: string }
-  | { t: 'approval.resolve'; requestId: string; decision: ApprovalDecision }
+  | { t: 'approval.resolve'; requestId: string; decision: ApprovalDecision; message?: string }
   | { t: 'question.request'; requestId: string; questions: AgentQuestion[]; persistent?: boolean }
   | { t: 'question.resolve'; requestId: string; answers: Record<string, string> }
   | { t: 'usage'; used?: number; window?: number; tokens?: { input: number; output: number } }
@@ -60,7 +60,7 @@ export type TNode =
   | { k: 'thought'; id: string; text: string; streaming: boolean; at: number; endAt?: number; turn: number }
   | { k: 'tool'; id: string; name: string; kind: ToolKind; title?: string; server?: string; rawTool?: string; input?: unknown; status: 'running' | 'done' | 'failed' | 'stopped'; output?: string; outputTruncated?: boolean; outputBytes?: number; diff?: DiffFile[]; exitCode?: number; locations?: { path: string; line?: number }[]; at: number; endAt?: number; turn: number; /** args are still streaming (string, may be invalid JSON) */ inputPartial?: boolean }
   | { k: 'plan'; id: string; entries: PlanEntry[]; turn: number }
-  | { k: 'approval'; id: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; requestKind?: string; state: 'pending' | ApprovalDecision | 'expired'; at: number; turn: number }
+  | { k: 'approval'; id: string; callId?: string; action: string; detail?: string; options: ApprovalOption[]; requestKind?: string; state: 'pending' | ApprovalDecision | 'expired'; at: number; turn: number; reply?: string }
   | { k: 'question'; id: string; questions: AgentQuestion[]; answers?: Record<string, string>; expired?: boolean; persistent?: boolean; at: number; turn: number }
   | { k: 'compaction'; id: string; status: 'started' | 'done' | 'failed' | 'cancelled'; at: number }
   | { k: 'notice'; id: string; tone: 'info' | 'warn' | 'stopped' | 'error' | 'overflow'; code?: string; text?: string; at: number }
@@ -402,7 +402,7 @@ class FlatFolder {
         const idx = this.getIdx('approval', ev.requestId)
         if (idx !== undefined) {
           const cur = this.nodes[idx] as ApprovalNode
-          this.nodes[idx] = { ...cur, state: ev.decision }
+          this.nodes[idx] = { ...cur, state: ev.decision, ...(ev.message ? { reply: ev.message } : {}) }
           this.pendingApprovals.delete(idx)
         }
         break

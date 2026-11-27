@@ -11,11 +11,13 @@ import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { setStatusBarDark } from './native'
-import { docSync } from '../features/live/docSync'
+import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
 import { withBodyNodes } from './allFiles'
-import { useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources } from '../features/live/useLive'
+import { openLiveSession, useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources } from '../features/live/useLive'
+import { hubClient } from './api'
+import { isApiError } from './api/client'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
 interface ApproveOptions { edited?: boolean; title?: string; agentId?: string; events?: CalEvent[] }
@@ -58,6 +60,8 @@ const fullPatch = <T extends object>(a: T, b: T): Partial<T> => { const out: Rec
 
 /** One file reported by the scanner. `path` may carry `.md`; hidden / temp / non-Markdown files are ignored. */
 export interface ExternalFile { path: string; body?: string }
+/** The todo fields the detail sheet edits. `undefined` clears a field. */
+export type TodoDetailsPatch = Partial<Pick<TodoItem, 'text' | 'notes' | 'acceptance' | 'links' | 'priority' | 'due' | 'launch'>>
 
 interface Store extends Mock {
   lang: Lang; setLang: (l: Lang) => void
@@ -75,6 +79,10 @@ interface Store extends Mock {
   addTodo: (todo: Omit<TodoItem, 'id' | 'done' | 'by' | 'doc'> & { id?: string; by?: TodoItem['by'] }) => string
   // todo ⇄ session binding (docs/todo-sessions.md). Prefer the `useTodoLaunch()` hook in lib/todoSessions.ts over calling these directly.
   launchTodo: (todoId: string, opts?: LaunchOptions) => LaunchResult
+  /** Live mode: open a real session on the agent's device, send the first prompt (todo details included), bind the todo. */
+  launchTodoLive: (todoId: string, opts?: LaunchOptions) => Promise<LaunchResult>
+  /** Edit a todo's details (text, notes, acceptance, links, priority, due, assigned agent). One patch of its Markdown line. */
+  updateTodo: (todoId: string, patch: TodoDetailsPatch) => boolean
   bindSession: (todoId: string, sessionId: string) => boolean
   unbindSession: (todoId: string, sessionId?: string) => void
   /** Re-derive bound todos from a session's state. Pass `state` when the session state lives outside the store (e.g. chat archive). */
@@ -141,7 +149,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
   const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
-    try { if (live) return {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
+    try { if (live) return cachedLibraryBodies() ?? {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
   })
   const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = live ? emptyData() : buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
   // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang].
@@ -256,7 +264,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const tr = useCallback((k: string, p?: Record<string, string | number>) => translate(lang, k, p), [lang])
   // live mode: wire the doc write-through to this store and pull the hub's documents when a hub is configured
   const namespace = useRef(hub)
-  useEffect(() => { if (namespace.current === hub) return; namespace.current = hub; overridesRef.current = {}; setDocumentBodies({}); setDocumentMeta({}); setData(live ? emptyData() : buildMock(langRef.current)); docSync.reset() }, [hub])
+  useEffect(() => {
+    if (namespace.current === hub) return
+    namespace.current = hub; docSync.reset()
+    // a hub we have seen before paints its last accepted library at once; hydrate() then brings it up to date
+    const cached = live ? cachedLibraryBodies() ?? {} : {}
+    overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({})
+    setData(() => { const mock = live ? emptyData() : buildMock(langRef.current); return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) } })
+  }, [hub])
   useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
   useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
 
@@ -422,6 +437,52 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return { ok: true, sessionId, queued, mode }
   }, [data, tr, toast, settleSession, settleTodos, liveIndex, editDocs, todoEdit])
 
+  const updateTodo = useCallback((todoId: string, patch: TodoDetailsPatch): boolean => {
+    const todo = liveIndex().todos.find((x) => x.id === todoId)
+    if (!todo) return false
+    const next: TodoDetailsPatch = { ...patch }
+    if ('text' in next && !next.text?.trim()) delete next.text
+    if (next.launch && !Object.values(next.launch).some((v) => v !== undefined)) next.launch = undefined
+    return editDocs([todoEdit(todo, next)]) !== null
+  }, [liveIndex, editDocs, todoEdit])
+
+  const launchTodoLive = useCallback(async (todoId: string, o: LaunchOptions = {}): Promise<LaunchResult> => {
+    const todos = liveIndex().todos
+    const todo = todos.find((x) => x.id === todoId)
+    if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
+    if (launching.current.has(todoId)) return { ok: false, code: 'E_ALREADY_LAUNCHED', sessionId: todo.activeSessionId }
+    const sessions = liveSessions.data, agents = liveAgents.data
+    const pv = resolveLaunchPreview({ agents, devices: liveDevices.data, sessions, todos }, todo, o)
+    if (pv.blocker) return { ok: false, code: pv.blocker, sessionId: pv.activeSession?.id }
+    const agent = pv.agent!
+    if (!agent.deviceId) return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
+    const mode = pv.mode
+    const target = mode === 'attach' ? sessions.find((x) => x.id === o.sessionId) : mode === 'resume' ? sessions.find((x) => x.id === (o.sessionId ?? pv.boundSession?.id)) : undefined
+    if (mode !== 'new' && (!target || target.state === 'archived')) return { ok: false, code: 'E_SESSION_NOT_FOUND' }
+    const text = o.prompt?.trim() || buildFirstPrompt(todo, tr, { cwd: pv.cwd, writes: pv.writes, ...(pv.budget ? { budget: pv.budget } : {}), mode })
+    launching.current.add(todoId)
+    try {
+      const sessionId = target?.id ?? (await openLiveSession({
+        deviceId: agent.deviceId, agentId: agent.id, title: todoSessionTitle(todo),
+        ...(pv.cwd ? { cwd: pv.cwd } : {}), permissionMode: pv.writes ? 'write' : 'read', writes: pv.writes,
+      })).id
+      if (!(mode === 'attach' && o.sendContext === false)) {
+        const inputId = crypto.randomUUID()
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { text, when: target ? 'after_turn' : 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
+      }
+      // the binding lives in the todo's machine comment; the session state is read live from the hub (no doc write per turn)
+      editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: agent.deviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval } })])
+      void liveSessions.refresh()
+      toast(tr(mode === 'attach' ? 'todoLaunch.toast.attached' : 'todoLaunch.toast.started', { agent: agent.name }), { tone: 'ok' })
+      return { ok: true, sessionId, queued: false, mode }
+    } catch (e) {
+      const code = isApiError(e) ? e.code : 'E_NETWORK'
+      if (code === 'E_WRITE_LEASE_TAKEN') return { ok: false, code }
+      if (code === 'E_DEVICE_OFFLINE' || code === 'E_AGENT_NOT_FOUND') return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
+      return { ok: false, code: 'E_LAUNCH_FAILED', detail: code }
+    } finally { launching.current.delete(todoId) }
+  }, [liveIndex, liveSessions, liveAgents.data, liveDevices.data, tr, editDocs, todoEdit, toast])
+
   const bindSession = useCallback((todoId: string, sessionId: string) => {
     const s = data.sessions.find((x) => x.id === sessionId), todo = liveIndex().todos.find((x) => x.id === todoId)
     if (!s || !todo || s.state === 'archived') return false
@@ -458,11 +519,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const visibleDocs = live ? withBodyNodes([], Object.keys(documentBodies), p => documentBodies[p], lang) : data.docs
   const value: Store = useMemo(() => ({
     ...data, ...(live ? {docs:visibleDocs, devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
-    toggleTodo, addTodo, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
+    toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, putDocumentBody, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

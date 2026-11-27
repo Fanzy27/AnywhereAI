@@ -249,7 +249,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     }
     case 'approval':
       if (n.state !== 'pending') {
-        return <div className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div></div>
+        return <div className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div>{n.reply && <p className="cx-approval-reply"><span className="faint">{t('cx.approval.yourReply')}</span>{n.reply}</p>}</div>
       }
       return <div className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
     case 'question':
@@ -755,6 +755,25 @@ export function OrcaTranscript({
     ro.observe(el)
     return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame) }
   }, [loading, progMarks])
+
+  // Viewport shrink (phone keyboard opening, the composer growing a line): move the messages up with it, like a
+  // messenger — the bottom edge of what you were reading stays just above the composer. At the end: stay at the end.
+  useEffect(() => {
+    const sc = scroller.current
+    if (!sc || typeof ResizeObserver === 'undefined') return
+    let last = sc.clientHeight
+    const ro = new ResizeObserver(() => {
+      const h = sc.clientHeight, shrink = last - h
+      last = h
+      if (shrink <= 0.5) return
+      const nextTop = stick.current ? Math.max(0, sc.scrollHeight - h) : sc.scrollTop + shrink
+      progMarks.mark(nextTop)
+      sc.scrollTop = nextTop
+      remember()
+    })
+    ro.observe(sc)
+    return () => ro.disconnect()
+  }, [loading, progMarks, remember])
 
   // Track unread tail appends (never count prepended history as unread!)
   useEffect(() => {

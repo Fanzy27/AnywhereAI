@@ -988,3 +988,12 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .cx-terminal-handoff-cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #94a3b8; }
 .cx-terminal-handoff-btn { flex: none; padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.08); color: #f8fafc; font-size: 11px; font-weight: 500; cursor: pointer; }
 .cx-terminal-handoff-btn:hover { background: rgba(255,255,255,.16); }
+
+/* Approval reply box (decisionCards ApprovalPrompt) and the reply shown under a resolved approval */
+.cx-decision-reply { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 6px; }
+.cx-decision-reply-label { font-size: var(--fs-xs); color: var(--text-3); }
+.cx-decision-reply-input { width: 100%; min-height: 56px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: var(--r-control); background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm); line-height: 1.45; resize: vertical; }
+.cx-decision-reply-input:focus { outline: none; border-color: var(--accent); }
+.cx-decision-reply-input:disabled { opacity: .6; }
+.cx-approval-reply { margin: 2px 0 0 22px; font-size: var(--fs-sm); color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 719px) { .cx-decision-reply-input { font-size: 16px; min-height: 64px; } }

@@ -61,6 +61,14 @@ try {
       }))
       if (m.title !== '对话' || !m.search || m.avatars < 2 || !m.rows.length || Math.min(...m.rows) < 66 || Math.abs(m.listW - w) > 1) throw new Error(JSON.stringify(m))
     })
+    await check(`${tag} chat list: "new" button sits on the large-title row (no empty bar above the title)`, async () => {
+      const m = await page.evaluate(() => {
+        const title = document.querySelector('.ph-chat-list .phone-large-title').getBoundingClientRect()
+        const btn = document.querySelector('.ph-list-new')?.getBoundingClientRect()
+        return { bar: !!document.querySelector('.app-phone > .phone-bar'), titleTop: Math.round(title.top), btn: btn ? { top: Math.round(btn.top), bottom: Math.round(btn.bottom), h: Math.round(btn.height) } : null, tb: Math.round(title.bottom) }
+      })
+      if (m.bar || !m.btn || m.btn.h < 44 || m.btn.bottom < m.titleTop || m.btn.top > m.tb || m.titleTop > 20) throw new Error(JSON.stringify(m))
+    })
     await check(`${tag} no desktop row-action strip on phones`, async () => {
       if (await page.locator('.chat-session-actions:visible').count()) throw new Error('row actions visible')
     })
@@ -77,6 +85,23 @@ try {
     await check(`${tag} composer: 16px input (no iOS zoom), 44pt +/send, one-line settings summary`, async () => {
       const m = await page.evaluate(() => ({ font: getComputedStyle(document.querySelector('.ph-composer .chat-input')).fontSize, round: document.querySelector('.ph-round').getBoundingClientRect().height, send: document.querySelector('.ph-send').getBoundingClientRect().width, ctx: document.querySelector('.ph-ctx').getBoundingClientRect().height, composer: document.querySelector('.ph-composer').getBoundingClientRect().height }))
       if (m.font !== '16px' || m.round < 44 || m.send < 44 || m.ctx < 44 || m.composer > 150) throw new Error(JSON.stringify(m))
+    })
+    await check(`${tag} composer sits on the conversation background: no band, no top rule`, async () => {
+      const m = await page.evaluate(() => { const c = getComputedStyle(document.querySelector('.ph-composer')); return { bg: c.backgroundColor, img: c.backgroundImage, border: c.borderTopWidth, blur: c.backdropFilter } })
+      if (m.bg !== 'rgba(0, 0, 0, 0)' || m.img !== 'none' || parseFloat(m.border) > 0 || (m.blur && m.blur !== 'none')) throw new Error(JSON.stringify(m))
+    })
+    await check(`${tag} keyboard-sized viewport shrink moves the messages up (last message stays above the composer)`, async () => {
+      await page.evaluate(() => { const s = document.querySelector('.ph-push .chat-scroll'); s.scrollTop = s.scrollHeight })
+      await page.waitForTimeout(200)
+      const before = await page.evaluate(() => { const s = document.querySelector('.ph-push .chat-scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight })
+      await page.setViewportSize({ width: w, height: h - 300 }); await page.waitForTimeout(400)
+      const after = await page.evaluate(() => { const s = document.querySelector('.ph-push .chat-scroll'); const last = [...s.querySelectorAll('.chat-msgs > *')].at(-1).getBoundingClientRect(); const comp = document.querySelector('.ph-composer').getBoundingClientRect(); return { dist: s.scrollHeight - s.scrollTop - s.clientHeight, lastBottom: Math.round(last.bottom), composerTop: Math.round(comp.top) } })
+      await page.setViewportSize({ width: w, height: h }); await page.waitForTimeout(300)
+      if (after.dist > before + 2 || after.lastBottom > after.composerTop + 1) throw new Error(JSON.stringify({ before, after }))
+    })
+    await check(`${tag} transcript spacing: 10–14px between messages, never touching, no 40px+ holes`, async () => {
+      const gaps = await page.evaluate(() => { const kids = [...document.querySelectorAll('.ph-push .chat-msgs > *')].filter((e) => !e.classList.contains('chat-time-break') && e.getBoundingClientRect().height > 0); const out = []; for (let i = 1; i < kids.length; i++) { const prev = kids[i - 1].getBoundingClientRect(), cur = kids[i].getBoundingClientRect(); if (kids[i].previousElementSibling === kids[i - 1]) out.push(Math.round(cur.top - prev.bottom)) } return out })
+      if (!gaps.length || gaps.some((g) => g < 8 || g > 16)) throw new Error(JSON.stringify(gaps))
     })
     await check(`${tag} conversation settings open as a bottom sheet`, async () => {
       await page.locator('.ph-ctx').click(); await page.waitForTimeout(450)

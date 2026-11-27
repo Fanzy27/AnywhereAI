@@ -53,6 +53,8 @@ const AnswerBody = z.object({
   decision: z.enum(['allow_once', 'allow_always', 'deny']).optional(),
   optionId: Id.optional(),
   answers: z.record(z.string(), z.string().max(100_000)).optional(),
+  /** Optional written reply to an approval (sent with the decision, or as the next user message). */
+  message: z.string().trim().min(1).max(8_000).optional(),
   idempotencyKey: z.string().min(8).max(128).regex(/^[A-Za-z0-9._:\-]+$/).optional(),
 })
 const OpenBody = z.object({
@@ -539,13 +541,14 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       ...(b.decision ? { decision: b.decision } : {}),
       ...(b.optionId ? { optionId: b.optionId } : {}),
       ...(b.answers ? { answers: b.answers } : {}),
+      ...(b.message ? { message: b.message } : {}),
       ...(b.idempotencyKey ? { idempotencyKey: b.idempotencyKey } : {}),
     }
     const r = await hub.answerRequest(id, input)
     // Audit: who answered what; never log the free-text answer content beyond the option id (privacy §3)
-    await hub.auth.audit(p, 'session.answer', 'session', id, { requestId: b.requestId, by: b.by, ...(b.decision ? { decision: b.decision } : {}), ...(b.optionId ? { optionId: b.optionId } : {}), accepted: r.accepted })
+    await hub.auth.audit(p, 'session.answer', 'session', id, { requestId: b.requestId, by: b.by, ...(b.decision ? { decision: b.decision } : {}), ...(b.optionId ? { optionId: b.optionId } : {}), accepted: r.accepted, ...(r.reply ? { reply: r.reply, replyChars: b.message?.length ?? 0 } : {}) })
     void reply.status(202)
-    return { accepted: r.accepted }
+    return { accepted: r.accepted, ...(r.reply ? { reply: r.reply } : {}) }
   })
 
   // ── live stream (SSE) ─────────────────────────────────────────────────────────────────────────────────

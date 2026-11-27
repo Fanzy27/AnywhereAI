@@ -75,8 +75,12 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
   const defaultPrompt = tl.previewPrompt(todo, pv)
   const promptText = customPrompt ?? defaultPrompt
 
-  const go = () => {
-    const r = tl.launch(todo, {
+  const [busy, setBusy] = useState(false)
+  const go = async () => {
+    if (busy) return
+    const launch = live ? tl.launchLive : (x: TodoItem, o: Parameters<typeof tl.launch>[1]) => Promise.resolve(tl.launch(x, o))
+    setBusy(true)
+    const r = await launch(todo, {
       agentId: pv.agent?.id,
       cwd: pv.cwd || undefined,
       mode: pv.mode,
@@ -85,8 +89,8 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
       writes: pv.writes,
       prompt: promptText.trim(),
       startedBy,
-    })
-    if (!r.ok) { setError(tl.errorText(r.code)); return }
+    }).finally(() => setBusy(false))
+    if (!r.ok) { setError(tl.errorText(r.code) + (r.detail ? ` (${r.detail})` : '')); return }
     onClose(); onLaunched?.(r)
   }
 
@@ -178,7 +182,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
         <div className="tl-foot">
           {error && <span className="tl-err" role="alert">{error}</span>}
           <Button variant="ghost" onClick={onClose}>{t('todoLaunch.cancel')}</Button>
-          <Button variant="primary" disabled={blocked} onClick={go}>{pv.mode === 'attach' ? t('todoLaunch.goAttach') : pv.willQueue ? t('todoLaunch.goQueued') : t('todoLaunch.go')}</Button>
+          <Button variant="primary" disabled={blocked || busy} onClick={() => void go()}>{pv.mode === 'attach' ? t('todoLaunch.goAttach') : pv.willQueue ? t('todoLaunch.goQueued') : t('todoLaunch.go')}</Button>
         </div>
       </div>
     </Overlay>

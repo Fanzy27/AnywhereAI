@@ -4,10 +4,10 @@ import type { Agent, Device, Session, SessionState, TodoApproval, TodoItem, Todo
 
 type T = (key: string, params?: Record<string, string | number>) => string
 
-export type LaunchErrorCode = 'E_TODO_NOT_FOUND' | 'E_ALREADY_LAUNCHED' | 'E_WRITE_LEASE_TAKEN' | 'E_NO_AGENT' | 'E_AGENT_UNAVAILABLE' | 'E_SESSION_NOT_FOUND' | 'E_SESSION_BOUND_ELSEWHERE' | 'E_NO_ENGINE_REF'
+export type LaunchErrorCode = 'E_LAUNCH_FAILED' | 'E_TODO_NOT_FOUND' | 'E_ALREADY_LAUNCHED' | 'E_WRITE_LEASE_TAKEN' | 'E_NO_AGENT' | 'E_AGENT_UNAVAILABLE' | 'E_SESSION_NOT_FOUND' | 'E_SESSION_BOUND_ELSEWHERE' | 'E_NO_ENGINE_REF'
 export type LaunchResult =
   | { ok: true; sessionId: string; queued: boolean; mode: TodoLaunchMode }
-  | { ok: false; code: LaunchErrorCode; sessionId?: string }   // sessionId = the conflicting / holding session when relevant
+  | { ok: false; code: LaunchErrorCode; sessionId?: string; detail?: string }   // sessionId = the conflicting / holding session when relevant; detail = hub error code
 
 export interface LaunchOptions {
   agentId?: string
@@ -138,10 +138,11 @@ export function buildFirstPrompt(todo: TodoItem, t: T, opts: { cwd?: string; wri
   const out: string[] = [t('todoLaunch.prompt.todo', { text: todo.text })]
   if (todo.project) out.push(t('todoLaunch.prompt.project', { project: todo.project }))
   if (todo.due) out.push(t('todoLaunch.prompt.due', { due: todo.due }))
+  if (todo.priority) out.push(t('todoLaunch.prompt.priority', { priority: t(`todoLaunch.prio.${todo.priority}`) }))
   if (todo.source) out.push(t('todoLaunch.prompt.source', { source: todo.source.source, quote: todo.source.quote }))
   if (todo.notes) out.push(t('todoLaunch.prompt.notes', { notes: todo.notes }))
   if (todo.acceptance?.length) out.push(t('todoLaunch.prompt.acceptance') + '\n' + todo.acceptance.map((a) => `- ${a}`).join('\n'))
-  if (todo.links?.length) out.push(t('todoLaunch.prompt.links') + '\n' + todo.links.map((a) => `- ${a}`).join('\n'))
+  if (todo.links?.length) out.push(t('todoLaunch.prompt.links') + '\n' + todo.links.map((a) => /^https?:\/\//.test(a) ? `- ${a}` : `- [[${a.replace(/^\[\[|\]\]$/g, '')}]]`).join('\n'))
   const rules = [opts.cwd ? t('todoLaunch.prompt.cwd', { cwd: opts.cwd }) : '', opts.writes === false ? t('todoLaunch.prompt.readonly') : '', opts.budget ? t('todoLaunch.prompt.budget', { minutes: opts.budget.minutes, tokens: opts.budget.tokensK }) : '', t('todoLaunch.prompt.report')].filter(Boolean)
   out.push(t('todoLaunch.prompt.rules') + '\n' + rules.map((r) => `- ${r}`).join('\n'))
   const body = out.join('\n\n')

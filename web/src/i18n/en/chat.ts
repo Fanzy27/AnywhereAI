@@ -585,4 +585,7 @@ export default {
   "cx.ph.waitApproval": "Needs your approval",
   "cx.ph.waitQuestion": "Waiting for your answer",
   "cx.ph.waitOther": "Needs your attention",
+  "cx.approval.reply": "Reply (optional)",
+  "cx.approval.replyPh": "A note for the agent, sent with your decision. E.g. deny — use the test database instead",
+  "cx.approval.yourReply": "Your reply: ",
 } as Record<string, string>
