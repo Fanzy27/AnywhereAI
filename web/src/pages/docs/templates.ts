@@ -62,7 +62,11 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
     type: 'memory',
     labelKey: 'docs.tpl.memory',
     descKey: 'docs.tpl.memory.desc',
-    body: (_title, date) => renderMemorySeedDoc('zh', date),
+    body: (title, date) => {
+      const seed = renderMemorySeedDoc('zh', date)
+      const trimmed = title.trim()
+      return trimmed ? seed.replace(/^# .+$/m, `# ${trimmed}`) : seed
+    },
   },
   {
     id: 'guide',
