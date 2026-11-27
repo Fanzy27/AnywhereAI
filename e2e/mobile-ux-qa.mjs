@@ -141,6 +141,14 @@ try {
     })
 
     await page.goto(base + '/index.html#/settings', { waitUntil: 'networkidle' }); await page.waitForTimeout(500)
+    await check(`${tag} Inbox / Docs / More roots: no empty bar above the large title (it sits at the top)`, async () => {
+      const out = {}
+      for (const hash of ['#/inbox', '#/docs', '#/settings']) {
+        await page.goto(base + '/index.html' + hash, { waitUntil: 'networkidle' }); await page.waitForTimeout(400)
+        out[hash] = await page.evaluate(() => ({ bar: !!document.querySelector('.app-phone > .phone-bar'), top: Math.round(document.querySelector('.page-slot[data-active="on"] > .phone-large-title')?.getBoundingClientRect().top ?? 999) }))
+      }
+      if (Object.values(out).some((m) => m.bar || m.top > 24)) throw new Error(JSON.stringify(out))
+    })
     await check(`${tag} More page: grouped rows ≥44pt incl. Calendar and Sources; sub-page has "‹ 更多"`, async () => {
       const m = await page.evaluate(() => ({ title: document.querySelector('.page-slot[data-active="on"] .phone-large-title')?.textContent, rows: [...document.querySelectorAll('.ph-more .ph-row')].map((e) => ({ k: e.dataset.row, h: e.getBoundingClientRect().height })) }))
       if (m.title !== '更多' || !m.rows.some((r) => r.k === 'calendar') || !m.rows.some((r) => r.k === 'sources') || m.rows.some((r) => r.h < 44)) throw new Error(JSON.stringify(m))

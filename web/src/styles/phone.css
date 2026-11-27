@@ -253,3 +253,7 @@ html.kb-native .app-phone { transition: height .25s cubic-bezier(.17, .59, .4, .
    the top edge); empty-card text sits right under it */
 .app-phone .wb-widget > .section-h { align-items: center; }
 .app-phone .wb-empty { padding: 0 0 8px; margin: 0; }
+/* tab roots whose large title the page slot draws (Inbox, Docs, More): no empty bar above it — a sticky status-bar
+   cover instead, as on Home */
+.app-phone.has-own-bar .page-slot:has(> .phone-large-title)::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--bg); }
+.app-phone.has-own-bar .page-slot > .phone-large-title { padding-top: 12px; }
