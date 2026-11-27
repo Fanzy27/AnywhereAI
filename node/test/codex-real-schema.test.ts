@@ -55,7 +55,7 @@ test('thread/list: the REAL recorded thread (seconds timestamps, preview, name n
   try { assert.equal((await b.listSessions!()).length, 3, 'follows nextCursor') } finally { await b.dispose() }
 })
 
-async function runApproval(tag: string, answer: (req: any) => { decision?: 'allow_once' | 'allow_always' | 'deny'; optionId?: string; answers?: Record<string, string> }) {
+async function runApproval(tag: string, answer: (req: any) => { decision?: 'allow_once' | 'allow_always' | 'deny'; optionId?: string; answers?: Record<string, string>; message?: string }, reasoned?: (s: any, req: any) => void) {
   const d = dir(); const log = join(d, 'calls.jsonl'); writeFileSync(log, '')
   const a = createCodexAdapter({ command: process.execPath, args: [FAKE], env: { FAKE_CODEX_LOG: log } })
   try {
@@ -65,6 +65,7 @@ async function runApproval(tag: string, answer: (req: any) => { decision?: 'allo
     await waitFor(() => evs.some((e) => e.kind === 'app_request'))
     const req = evs.find((e) => e.kind === 'app_request') as any
     assert.ok(SessionEventDraftSchema.safeParse(req).success, 'valid protocol event')
+    reasoned?.(s, req)
     assert.equal(await s.answer(req.requestId, answer(req)), true)
     await p; await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
     const resp = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((c) => c.method.startsWith('response:'))
@@ -83,6 +84,10 @@ test('approval answers use the real decision enums (new methods, legacy ReviewDe
   assert.match(lg.req.action, /rm -rf x/, 'legacy command is an argv array')
   const lgDeny = await runApproval('LEGACYAPPROVAL', () => ({ decision: 'deny' }))
   assert.deepEqual(lgDeny.response, { decision: { denied: { rejection: 'Denied by the user from AnywhereAI' } } })
+  // legacy ReviewDecision carries a rejection text: the user's reply goes there; the new methods have none (hub follows up)
+  const lgWhy = await runApproval('LEGACYAPPROVAL', () => ({ decision: 'deny', message: 'only touch ./build' }), (s, req) => assert.equal(s.takesAnswerMessage(req.requestId, true), true))
+  assert.deepEqual(lgWhy.response, { decision: { denied: { rejection: 'Denied by the user: only touch ./build' } } })
+  await runApproval('NEEDAPPROVAL', () => ({ decision: 'deny' }), (s, req) => assert.equal(s.takesAnswerMessage(req.requestId, true), false))
   const pm = await runApproval('PERMSAPPROVAL', () => ({ decision: 'allow_always' }))
   assert.deepEqual(pm.response, { permissions: { network: { enabled: true } }, scope: 'session' })
   const pmNo = await runApproval('PERMSAPPROVAL', () => ({ decision: 'deny' }))

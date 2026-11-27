@@ -903,12 +903,14 @@ export class DeviceNode {
     L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => { const r = this.rec(p.sessionId); const ok = r.queue.withdraw(p.inputId); this.pushQueue(r); return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }) } }) as never)
     L.handle('node.session.answer', (async (p: ParamsOf<'node.session.answer'>) => {
       const r = this.rec(p.sessionId)
-      const ok = (await r.session?.answer(p.requestId, { decision: p.decision, optionId: p.optionId, answers: p.answers })) ?? false
+      const denied = p.decision === 'deny' || p.optionId === 'deny'
+      const native = !!p.message && denied && (r.session?.takesAnswerMessage?.(p.requestId, denied) ?? false)
+      const ok = (await r.session?.answer(p.requestId, { decision: p.decision, optionId: p.optionId, answers: p.answers, ...(native ? { message: p.message } : {}) })) ?? false
       if (ok) {
-        this.nodeEvent(r, { kind: 'app_resolved', requestId: p.requestId, by: p.by, ...(p.decision ? { decision: p.decision } : {}), ...(p.optionId ? { optionId: p.optionId } : {}), ...(p.answers ? { answers: p.answers } : {}) })
+        this.nodeEvent(r, { kind: 'app_resolved', requestId: p.requestId, by: p.by, ...(p.decision ? { decision: p.decision } : {}), ...(p.optionId ? { optionId: p.optionId } : {}), ...(p.answers ? { answers: p.answers } : {}), ...(native ? { message: p.message } : {}) })
         if (r.session!.pendingRequests() === 0) this.setState(r, r.session!.state() === 'running' ? 'running' : 'idle')
       }
-      return { accepted: ok }
+      return { accepted: ok, ...(p.message ? { messageDelivered: ok && native } : {}) }
     }) as never)
     L.handle('node.session.stop', (async (p: ParamsOf<'node.session.stop'>) => {
       const r = this.rec(p.sessionId)

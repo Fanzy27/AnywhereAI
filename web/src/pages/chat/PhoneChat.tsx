@@ -7,7 +7,7 @@
  * Desktop/tablet never render these.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, ChevronLeft, Cpu, Ellipsis, Plus, Search, Server, Sparkles, Terminal, X } from 'lucide-react'
+import { Bot, ChevronLeft, Cpu, Ellipsis, Plus, Search, Server, Sparkles, SquarePen, Terminal, X } from 'lucide-react'
 import type { Agent, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -36,9 +36,11 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
 }
 
 /* ---------- list ---------- */
-export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPickAgent, onAddBot }: {
+export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPickAgent, onAddBot, onNew, newDisabled }: {
   agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; previews: Record<string, string>
   onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void
+  /** "New conversation" on the large-title row (iOS Messages): there is no separate bar above the title. */
+  onNew?: () => void; newDisabled?: boolean
 }) {
   const t = useT(); const lang = useLang(); const { devices } = useStore()
   const [q, setQ] = useState('')
@@ -55,7 +57,10 @@ export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPi
 
   return (
     <nav className="ph-chat-list" aria-label={t('chat.list.label')}>
-      <h1 className="phone-large-title">{t('nav.chat')}</h1>
+      <div className="ph-list-head">
+        <h1 className="phone-large-title">{t('nav.chat')}</h1>
+        {onNew && <button type="button" className="ph-icon-btn ph-list-new" onClick={onNew} disabled={newDisabled} aria-label={t('chat.new.button')}><SquarePen size={23} strokeWidth={2} aria-hidden /></button>}
+      </div>
       <label className="ph-search">
         <Search size={17} strokeWidth={2} aria-hidden />
         <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t('chat.ph.search')} aria-label={t('chat.ph.search')} enterKeyHint="search" />

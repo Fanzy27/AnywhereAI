@@ -66,7 +66,7 @@ function kindOfDecision(d: string): 'allow_once' | 'allow_always' | 'deny' {
 }
 
 /** The wire value of a ReviewDecision/CommandExecutionApprovalDecision id (`denied` needs its `{rejection}` payload). */
-function nativeDecision(id: string): unknown { return id === 'denied' ? { denied: { rejection: 'Denied by the user from AnywhereAI' } } : id }
+function nativeDecision(id: string, reason?: string): unknown { return id === 'denied' ? { denied: { rejection: reason?.trim() ? `Denied by the user: ${reason.trim()}` : 'Denied by the user from AnywhereAI' } } : id }
 
 /** Deny/empty answer for a server request nobody can answer (side thread, closed session): never leaves Codex waiting. */
 function refusalFor(method: string): unknown {
@@ -140,6 +140,9 @@ interface ChildCatalogEntry {
 }
 
 class CodexSession implements AdapterSession {
+  /** Pending legacy approvals whose `denied` answer carries a `rejection` text (the user's reply goes there). */
+  readonly rejectWithReason = new Set<string>()
+  takesAnswerMessage(requestId: string, denied: boolean): boolean { return denied && this.rejectWithReason.has(requestId) }
   readonly sessionId: string
   readonly emitter: DraftEmitter
   threadId: string | undefined
@@ -874,8 +877,10 @@ class CodexHost {
       t.pending.set(requestId, (input) => {
         const d = pick(input)
         if (method === PERMISSIONS) resolve(kindOfDecision(d) === 'deny' ? { permissions: {}, scope: 'turn' } : { permissions: granted, scope: kindOfDecision(d) === 'allow_always' ? 'session' : 'turn' })
-        else resolve({ decision: nativeDecision(d) })
+        else resolve({ decision: nativeDecision(d, input?.message) })
+        t.rejectWithReason.delete(requestId)
       })
+      if (natives.includes('denied')) t.rejectWithReason.add(requestId)
       t.emit({
         kind: 'app_request', requestId, type: method, requestKind: 'approval',
         action: String(p?.reason ?? command ?? p?.grantRoot ?? `The agent asks for approval${kind}`).slice(0, 2_000),

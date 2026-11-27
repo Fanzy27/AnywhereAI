@@ -61,7 +61,7 @@ export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'>; 
 export function Segmented<T extends string>({ value, options, onChange, label }: { value: T; options: { value: T; label: ReactNode }[]; onChange: (v: T) => void; label: string }) {
   return (
     <div className="seg" role="tablist" aria-label={label}>
-      {options.map((o) => <button key={o.value} role="tab" aria-selected={o.value === value} onClick={() => onChange(o.value)}>{o.label}</button>)}
+      {options.map((o) => <button key={o.value} type="button" role="tab" aria-selected={o.value === value} onClick={() => onChange(o.value)}>{o.label}</button>)}
     </div>
   )
 }

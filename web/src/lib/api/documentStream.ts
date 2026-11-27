@@ -1,4 +1,7 @@
-/** Whole-library SSE client; transport reused from the session SSE client. */
+/** Whole-library SSE client; transport reused from the session SSE client.
+ *  Liveness: the hub sends `event: ping` every 15s. A stream that stays silent for STALL_MS
+ *  is treated as dead (mobile sleep / network switch leave sockets open but mute) and reopened from the cursor.
+ *  Coming back online or to the foreground reconnects at once instead of waiting out the backoff. */
 import type { HubClient } from './client'
 import { fetchSseSource, type SseSource } from './stream'
 export interface LibraryChange { seq: number; path: string; revision: number; body: string | null; lang: 'zh' | 'en'; updatedAt: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
@@ -14,6 +17,11 @@ export interface LibraryStreamOptions {
   staleTimeoutMs?: number
   connectTimeoutMs?: number
 }
+/** Silence after which a stream is reopened (hub pings every 15s). */
+export const STALL_MS = 40_000
+/** Foreground return after this long without traffic reopens the stream right away. */
+const RESUME_MS = 20_000
+const MAX_BACKOFF_MS = 5_000
 function parseChange(value: unknown): LibraryChange {
   if (!value || typeof value !== 'object') throw Error('E_DOCUMENT_EVENT')
   const c = value as LibraryChange
@@ -34,8 +42,19 @@ export class DocumentStream {
   private attempt = 0
   private generation = 0
   private lane = Promise.resolve()
+  private readonly onOnline = (): void => { this.kick(true) }
+  private readonly onVisible = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - this.lastActivityAt > RESUME_MS) this.kick(true)
+  }
   constructor(private o: LibraryStreamOptions) { this.cursor = o.after }
-  start(): void { if (!this.stopped) return; this.stopped = false; void this.connect() }
+  start(): void {
+    if (!this.stopped) return
+    this.stopped = false
+    this.lastActivityAt = Date.now()
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('online', this.onOnline)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisible)
+    void this.connect()
+  }
   setCursor(seq: number, allowReset = false): void {
     if (allowReset || seq > this.cursor) this.cursor = seq
   }
@@ -43,7 +62,7 @@ export class DocumentStream {
   get lastActivity(): number { return this.lastActivityAt }
   kick(force = false): void {
     if (this.stopped) return
-    const fresh = this.live && Date.now() - this.lastActivityAt < 20_000
+    const fresh = this.live && Date.now() - this.lastActivityAt < RESUME_MS
     if (!force && fresh) return
     this.attempt = 0
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
@@ -57,7 +76,7 @@ export class DocumentStream {
   }
   private armWatchdog(gen: number): void {
     this.clearWatchdog()
-    const ms = this.o.staleTimeoutMs ?? 35_000
+    const ms = this.o.staleTimeoutMs ?? STALL_MS
     if (this.stopped || gen !== this.generation || ms <= 0) return
     this.watchdog = setTimeout(() => {
       this.watchdog = undefined
@@ -80,6 +99,7 @@ export class DocumentStream {
   private async connect(): Promise<void> {
     const gen = ++this.generation
     this.live = false
+    this.lastActivityAt = Date.now()
     this.clearWatchdog()
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
     try {
@@ -134,7 +154,7 @@ export class DocumentStream {
     this.generation++; this.live = false; this.clearWatchdog(); this.source?.close(); this.source = undefined; this.o.onError?.()
     if (this.stopped || this.timer) return
     if (immediate) this.attempt = 0
-    const delay = immediate ? 0 : Math.min(10000, 250 * 2 ** this.attempt++)
+    const delay = immediate ? 0 : Math.min(MAX_BACKOFF_MS, 250 * 2 ** this.attempt++)
     this.timer = setTimeout(() => { this.timer = undefined; if (!this.stopped) void this.connect() }, delay)
     ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
@@ -142,6 +162,8 @@ export class DocumentStream {
     this.stopped = true; this.live = false; this.generation++; this.clearWatchdog(); this.source?.close(); this.source = undefined
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('online', this.onOnline)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisible)
   }
   get after(): number { return this.cursor }
 }

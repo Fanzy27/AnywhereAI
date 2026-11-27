@@ -241,7 +241,7 @@ export function createAgentEventProjector(): AgentEventProjector {
         const kind = pending.get(e.requestId); pending.delete(e.requestId)
         out.push(e.answers !== undefined || kind === 'question'
           ? { t: 'question.resolve', requestId: e.requestId, answers: e.answers ?? {}, by: e.by, ...base }
-          : { t: 'approval.resolve', requestId: e.requestId, decision: e.decision ?? 'unknown', by: e.by, ...(e.optionId ? { optionId: e.optionId } : {}), ...base })
+          : { t: 'approval.resolve', requestId: e.requestId, decision: e.decision ?? 'unknown', by: e.by, ...(e.optionId ? { optionId: e.optionId } : {}), ...(e.message ? { message: e.message } : {}), ...base })
         settle(); break
       }
       case 'app_request_cancelled': pending.delete(e.requestId); persistent.delete(e.requestId); out.push({ t: 'request.cancel', requestId: e.requestId, ...base }); settle(); break

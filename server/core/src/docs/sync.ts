@@ -87,6 +87,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    }catch{close()}finally{busy=false}
   }
   const wake=()=>{void tick()}
+  // Named `event: ping` (not an SSE comment) so clients can detect a silently dead stream.
   const timer=setInterval(wake,500),heartbeat=setInterval(()=>{send(`event: ping\ndata: ${JSON.stringify({cursor})}\n\n`)},15000)
   timer.unref?.();heartbeat.unref?.()
   streams.add(close);wakers.add(wake)

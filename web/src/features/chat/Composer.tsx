@@ -1,6 +1,6 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Plus, ArrowUp, Square, X, FileText, Mic, SlidersHorizontal, ChevronDown } from 'lucide-react'
+import { Plus, ArrowUp, Square, X, FileText, Mic, SlidersHorizontal } from 'lucide-react'
 import { useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
@@ -247,7 +247,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       </Overlay>
   )
 
-  /* Phone (iOS): one 44pt summary line opens the settings sheet; below it a pill input with + and send/voice. */
+  /* Phone (iOS): a pill input with +, a settings button (opens the settings sheet) and send/voice. */
   if (phone) {
     const modelName = runtime
       ? (catalog?.models.find((m) => m.id === liveModel)?.name ?? liveModel ?? '')
@@ -261,9 +261,6 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
     return (
       <div className="chat-composer cx-composer ph-composer">
         {lists}
-        <button type="button" className="ph-ctx" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} disabled={disabled && !runtime}>
-          <SlidersHorizontal size={15} strokeWidth={2} aria-hidden /><span className="clamp-1">{summary || t('cx.ph.optionsHint')}</span><ChevronDown size={14} strokeWidth={2.2} aria-hidden />
-        </button>
         <div className="ph-input-row">
           <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
           <button type="button" className="ph-round" aria-label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.ph.attach')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled}><Plus size={22} strokeWidth={2} aria-hidden /></button>
@@ -271,6 +268,10 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
             {quoteAndFiles}
             <div className="ph-field-row">
               {input}
+              {/* session settings (model · effort · permission) live in the field, next to the mic: no extra 44pt row */}
+              <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
+                <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
+              </button>
               {busy && !canSend ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
                 : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} onClick={submit}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
                 : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>

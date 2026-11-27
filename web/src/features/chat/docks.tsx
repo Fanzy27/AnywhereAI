@@ -21,11 +21,11 @@ export type { DockUi } from './decisionCards'
 /** Takes over the composer slot while the agent waits for a decision. Alias → `DecisionPanel` (surface `dock`). */
 export function ApprovalDock({ node, onDecide, disabledReason, ui }: {
   node: ApprovalNode
-  onDecide: (decision: ApprovalDecision, optionId?: string) => void
+  onDecide: (decision: ApprovalDecision, optionId?: string, message?: string) => void
   disabledReason?: string
   ui?: DockUi
 }) {
-  const handlers: DecisionHandlers = { decide: (_node, decision, optionId) => onDecide(decision, optionId), ui: () => ui }
+  const handlers: DecisionHandlers = { decide: (_node, decision, optionId, message) => onDecide(decision, optionId, message), ui: () => ui }
   return <DecisionPanel item={{ kind: 'approval', id: node.id, at: node.at, node }} surface="dock" handlers={handlers} disabledReason={disabledReason} />
 }
 

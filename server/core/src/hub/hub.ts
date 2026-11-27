@@ -34,8 +34,13 @@ export interface AnswerInput {
   decision?: 'allow_once' | 'allow_always' | 'deny' | undefined
   optionId?: string | undefined
   answers?: Record<string, string> | undefined
+  /** Written reply to an approval: native with the decision when the engine supports it, else the next user message. */
+  message?: string | undefined
   idempotencyKey?: string | undefined
 }
+const replyOf = (r: { reply?: unknown }): { reply?: AnswerReply } => r.reply === 'native' || r.reply === 'message' || r.reply === 'failed' ? { reply: r.reply } : {}
+/** How an approval reply reached the agent: with the decision, as a follow-up user message, or not (the decision still landed). */
+export type AnswerReply = 'native' | 'message' | 'failed'
 
 export interface OpenSessionInput {
   deviceId: string; agentId: string; mode: 'new' | 'resume' | 'attach'; cwd?: string | undefined; title?: string | undefined; writes?: boolean | undefined
@@ -745,7 +750,7 @@ export class Hub {
    * (side-effecting, no auto-retry; the client must wait for the app_resolved timeline event).
    * The requestId must be a currently pending request for the session (unknown/already-resolved => E_CONFLICT).
    */
-  async answerRequest(sessionId: string, input: AnswerInput): Promise<{ accepted: boolean }> {
+  async answerRequest(sessionId: string, input: AnswerInput): Promise<{ accepted: boolean; reply?: AnswerReply }> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
 
@@ -777,17 +782,18 @@ export class Hub {
       ...(input.decision ? { decision: input.decision } : {}),
       ...(input.optionId ? { optionId: input.optionId } : {}),
       ...(answers ? { answers } : {}),
+      ...(input.message ? { message: input.message } : {}),
     }
-    const ph = createHash('sha256').update(JSON.stringify({ r: input.requestId, by: input.by, d: input.decision ?? null, o: input.optionId ?? null, a: answers ?? null })).digest('hex')
+    const ph = createHash('sha256').update(JSON.stringify({ r: input.requestId, by: input.by, d: input.decision ?? null, o: input.optionId ?? null, a: answers ?? null, ...(input.message ? { m: input.message } : {}) })).digest('hex')
     const now = Date.now()
 
     // Replay precedes mutable pending/online checks: the successful result is durable.
     if (input.idempotencyKey) {
-      const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean } | null }>(
+      const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean; reply?: unknown } | null }>(
         'SELECT params_hash, status, result FROM answer_ledger WHERE session_id=$1 AND idempotency_key=$2', [sessionId, input.idempotencyKey])).rows[0]
       if (ex) {
         if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
-        if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
+        if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted, ...replyOf(ex.result) }
         if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier answer has an unknown outcome; verify app_resolved before using a new key')
         if (ex.status === 'sending') throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
         // status === 'failed': allow clean retry with the same idempotencyKey + identical params below
@@ -806,11 +812,11 @@ export class Hub {
           `UPDATE answer_ledger SET status='sending', updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2 AND params_hash=$3 AND status='failed'`,
           [sessionId, input.idempotencyKey, ph, now])
         if ((reclaimed.rowCount ?? 0) === 0) {
-          const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean } | null }>(
+          const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean; reply?: unknown } | null }>(
             `SELECT params_hash, status, result FROM answer_ledger WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey])).rows[0]
           if (!ex) throw new ProtocolError('E_INTERNAL', 'answer ledger race')
           if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
-          if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
+          if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted, ...replyOf(ex.result) }
           if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier attempt with this idempotency key has an unknown outcome; verify the app_resolved event, then retry with a new key')
           // status 'sending' => still in flight
           throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
@@ -821,8 +827,24 @@ export class Hub {
     try {
       const res = await this.callDevice(s.device_id, 'node.session.answer', params)
       if (!res.accepted) throw new ProtocolError('E_CONFLICT','the request is no longer pending on the device')
-      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status='acked', result=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, JSON.stringify(res), Date.now()])
-      return { accepted: res.accepted }
+      // The reply did not travel with the decision (engine has no reason field, or an older device): send it as the next
+      // user message of the session. Idempotent per answer key; a failed follow-up never undoes the decision.
+      let reply: AnswerReply | undefined
+      if (input.message) {
+        if (res.messageDelivered === true) reply = 'native'
+        else {
+          try {
+            await this.deliver(sessionId, { text: input.message, when: 'now', origin: { kind: 'user' }, clientMessageId: `cm_reply_${input.idempotencyKey ?? input.requestId}` })
+            reply = 'message'
+          } catch (e) {
+            this.log.warn({ sessionId, requestId: input.requestId, code: (e as { code?: string }).code }, 'approval reply follow-up failed')
+            reply = 'failed'
+          }
+        }
+      }
+      const result = { accepted: res.accepted, ...(reply ? { reply } : {}) }
+      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status='acked', result=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, JSON.stringify(result), Date.now()])
+      return result
     } catch (e) {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
       if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, unknown ? 'unknown' : 'failed', Date.now()])

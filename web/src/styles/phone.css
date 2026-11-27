@@ -216,9 +216,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .dwb-list > li + li .dwb-row { padding-left: 0; }
 
 /* ---------- small controls: keep the look, grow the hit area to 44pt ---------- */
-.app-phone .wb-pill-btn, .app-phone .tl-chip, .app-phone .tl-start, .app-phone .cx-todos .cx-queue-btn, .app-phone .ph-ctx, .app-phone .dwb-brief-link { position: relative; }
+.app-phone .wb-pill-btn, .app-phone .tl-chip, .app-phone .tl-start, .app-phone .cx-todos .cx-queue-btn, .app-phone .dwb-brief-link { position: relative; }
 .app-phone .wb-pill-btn::after, .app-phone .tl-chip::after, .app-phone .tl-start::after, .app-phone .cx-todos .cx-queue-btn::after, .app-phone .dwb-brief-link::after { content: ""; position: absolute; inset: -8px -4px; }
-.app-phone .ph-ctx { min-height: 44px; padding-bottom: 0; }
 /* docs on phones: warm grouped background; the workbench scrolls with the page so the large title scrolls away */
 .app-phone .docs-phone { background: var(--bg); }
 .app-phone .docs-phone:has(.docs-workbench) { height: auto; min-height: 100%; }
@@ -232,3 +231,29 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .docs-toolbar { position: sticky; top: 0; z-index: 6; min-height: var(--ph-top); padding: var(--safe-top) 6px 0 4px !important; background: var(--ph-frost) !important; -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom: .5px solid var(--ph-hair) !important; }
 .app-phone .docs-toolbar .icon-btn { width: var(--tap); height: var(--tap); color: var(--accent); }
 .app-phone .docs-toolbar .icon-btn:first-child svg { width: 24px; height: 24px; }
+
+/* ---------- Home (today) without the empty top bar; one vertical scale (2026-11-26) ----------
+   The status-bar inset is a sticky cover inside the scrolling slot, so content never runs under the clock. */
+.app-phone .page-slot[data-page="today"]::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--bg); }
+.app-phone .page-slot[data-page="today"] .page { gap: 14px; }
+.app-phone .page-slot[data-page="today"] .wb-head { margin: 12px 4px 0; gap: 8px; }
+.app-phone .wb-grid, .app-phone .wb-col, .app-phone .wb-main-col, .app-phone .wb-side-col { gap: 14px; }
+.app-phone .wb-widget { padding: 2px 16px 8px; }
+.app-phone .wb-sch-row { min-height: 44px; }
+.app-phone .wb-todo-row { padding: 8px 0; row-gap: 4px; min-height: 48px; }
+.app-phone .wb-todo-add { margin-bottom: 4px; }
+/* list rows inside a Home card: square ends (a rounded row with a bottom rule drew a curved, card-like edge) and the
+   same hairline as the other lists */
+.app-phone .wb-proj-row, .app-phone .wb-doc-row, .app-phone .wb-inbox-row { border-radius: 0; border-bottom-color: var(--ph-sep); padding-left: 0; padding-right: 0; }
+.app-phone .wb-proj-row { padding-top: 10px; padding-bottom: 10px; }
+/* mobile app keyboard (lib/native.ts onNativeKeyboard): the shell's height follows the keyboard with the keyboard's own
+   timing (iOS ≈ .25s ease-out), so the conversation rises with it instead of jumping after it */
+html.kb-native .app-phone { transition: height .25s cubic-bezier(.17, .59, .4, .97); }
+/* Home card header is always one 44pt row with the title centred (cards with no action button used to pin the title to
+   the top edge); empty-card text sits right under it */
+.app-phone .wb-widget > .section-h { align-items: center; }
+.app-phone .wb-empty { padding: 0 0 8px; margin: 0; }
+/* tab roots whose large title the page slot draws (Inbox, Docs, More): no empty bar above it — a sticky status-bar
+   cover instead, as on Home */
+.app-phone.has-own-bar .page-slot:has(> .phone-large-title)::before { content: ""; position: sticky; top: 0; z-index: 5; display: block; height: var(--safe-top); background: var(--bg); }
+.app-phone.has-own-bar .page-slot > .phone-large-title { padding-top: 12px; }

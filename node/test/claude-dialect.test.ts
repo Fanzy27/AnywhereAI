@@ -18,7 +18,7 @@ import { createClaudeAdapter } from '../src/adapters/claude.ts'
 const REC = fileURLToPath(new URL('./fake/claude-recorder.mjs', import.meta.url))
 const waitFor = async (pred: () => boolean, ms = 4000) => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 15)) } }
 
-async function drive(decision: 'allow_once' | 'deny', openExtra: Record<string, unknown> = {}) {
+async function drive(decision: 'allow_once' | 'deny', openExtra: Record<string, unknown> = {}, message?: string) {
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-'))); const log = join(d, 'log.jsonl')
   const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: log } })
   try {
@@ -27,7 +27,8 @@ async function drive(decision: 'allow_once' | 'deny', openExtra: Record<string, 
     await s.prompt('00000000-0000-4000-8000-000000000001', 'hello')
     await waitFor(() => evs.some((e) => e.kind === 'app_request'))
     const req = evs.find((e) => e.kind === 'app_request') as any
-    await s.answer(req.requestId, { decision })
+    if (message) assert.equal(s.takesAnswerMessage?.(req.requestId, decision === 'deny'), decision === 'deny')
+    await s.answer(req.requestId, { decision, ...(message ? { message } : {}) })
     await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
     const lines = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { kind: string; v: any })
     return { evs, req, argv: lines.find((l) => l.kind === 'argv')!.v as string[], stdin: lines.filter((l) => l.kind === 'stdin').map((l) => l.v) }
@@ -57,6 +58,9 @@ test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: stdin user message, control_
   assert.deepEqual(allow.stdin[1], { type: 'control_response', response: { subtype: 'success', request_id: 'rq1', response: { behavior: 'allow', updatedInput: { command: 'ls' } } } })
   const deny = await drive('deny')
   assert.deepEqual(deny.stdin[1], { type: 'control_response', response: { subtype: 'success', request_id: 'rq1', response: { behavior: 'deny', message: 'The user denied this action.' } } })
+  // the user's written reply travels as Claude's native deny reason
+  const reasoned = await drive('deny', {}, 'use the staging database instead')
+  assert.deepEqual(reasoned.stdin[1], { type: 'control_response', response: { subtype: 'success', request_id: 'rq1', response: { behavior: 'deny', message: 'The user denied this action: use the staging database instead' } } })
 })
 
 test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: stdout events map to protocol events; result ends the turn', async () => {

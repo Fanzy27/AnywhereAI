@@ -585,4 +585,7 @@ export default {
   "cx.ph.waitApproval": "需要你确认",
   "cx.ph.waitQuestion": "Agent 在等你回答",
   "cx.ph.waitOther": "需要你处理",
+  "cx.approval.reply": "回复（可选）",
+  "cx.approval.replyPh": "写给 Agent 的话，随批准或拒绝一起发出。例如：拒绝，改用测试数据库",
+  "cx.approval.yourReply": "你的回复：",
 } as Record<string, string>

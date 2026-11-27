@@ -154,6 +154,8 @@ type AnswerFn = (allow: boolean, always: boolean, input?: AnswerInput) => void
 
 class ClaudeSession implements AdapterSession {
   readonly sessionId: string
+  /** Claude's permission response takes a reason on deny: the user's reply goes to the model with the decision. */
+  takesAnswerMessage(requestId: string, denied: boolean): boolean { return denied && this.pending.has(requestId) }
   private readonly emitter: DraftEmitter
   private readonly spec: LaunchSpec
   private readonly idleMs: number
@@ -413,10 +415,11 @@ class ClaudeSession implements AdapterSession {
           this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:questions[0]!.text,questions,...(typeof req.tool_use_id==='string'?{callId:req.tool_use_id}:{})},path)
           break
         }
-        this.pending.set(requestId, (allow) => {
+        this.pending.set(requestId, (allow, _always, input) => {
+          const reason = input?.message?.trim()
           this.send({
             type: 'control_response',
-            response: { subtype: 'success', request_id: requestId, response: allow ? { behavior: 'allow', updatedInput: req.input ?? {} } : { behavior: 'deny', message: 'The user denied this action.' } },
+            response: { subtype: 'success', request_id: requestId, response: allow ? { behavior: 'allow', updatedInput: req.input ?? {} } : { behavior: 'deny', message: reason ? `The user denied this action: ${reason}` : 'The user denied this action.' } },
           })
         })
         this.emitter.emit({

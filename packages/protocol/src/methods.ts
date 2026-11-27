@@ -70,8 +70,12 @@ export const SessionArchiveResultSchema = looseObject({ archived: z.boolean() })
 export const SessionAnswerParamsSchema = looseObject({
   sessionId: Id, requestId: Id, by: z.enum(['user', 'chief']),
   decision: z.enum(['allow_once', 'allow_always', 'deny']).optional(), optionId: Id.optional(), answers: z.record(z.string(), z.string()).optional(),
+  /** The user's written reply to an approval ("deny: use the staging DB instead"). Engines that take a reason with the
+   *  decision get it natively; otherwise the hub sends it as the next user message of the session. */
+  message: z.string().min(1).max(8_000).optional(),
 })
-export const SessionAnswerResultSchema = looseObject({ accepted: z.boolean() })
+/** `messageDelivered`: the adapter handed `message` to the engine with the decision itself (no follow-up message needed). */
+export const SessionAnswerResultSchema = looseObject({ accepted: z.boolean(), messageDelivered: z.boolean().optional() })
 
 export const SessionForkParamsSchema = looseObject({ sessionId: Id, boundary: z.enum(['last_turn_end', 'now']).default('last_turn_end'), writes: z.literal(false).default(false) })
 export const SessionForkResultSchema = looseObject({ forkRef: Id })
