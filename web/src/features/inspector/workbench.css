@@ -18,7 +18,8 @@
   border-left: 1px solid var(--line-soft, var(--line));
 }
 .page.chat .orca-sidebar.orca-sidebar-expanded {
-  width: min(980px, calc(100vw - var(--sidebar-w-compact) - var(--chat-list-w, 260px) - 80px));
+  /* Leave the conversation 360px (it used to get 80px and wrap every word one character per line). */
+  width: min(980px, calc(100vw - var(--sidebar-w-compact) - var(--chat-list-w, 260px) - 360px));
 }
 
 .orca-sidebar-body {

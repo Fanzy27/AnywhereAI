@@ -17,7 +17,9 @@
 .chat-agent-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 26px; height: 30px; color: var(--text-2); }
 .chat-agent-copy { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 2px; font-size: var(--fs-sm); font-weight: 600; }
 .chat-agent-copy > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-agent-status { display: inline-flex; align-items: center; gap: var(--s1); color: var(--text-2); font-size: var(--fs-xs); font-weight: 400; }
+.chat-agent-status { display: flex; align-items: center; gap: var(--s1); min-width: 0; overflow: hidden; white-space: nowrap; color: var(--text-2); font-size: var(--fs-xs); font-weight: 400; }
+.chat-agent-status > * { flex: none; }
+.chat-agent-status > .chat-agent-device-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-agent-session-dot { flex: none; }
 
 /* ---- Bot marker: a small outlined label, not a colour block (DESIGN §5.1) ---- */

@@ -11,6 +11,9 @@
 
 /* The draft hero identifies its device; window navigation belongs to the shared top strip. */
 .chat-draft-device { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border: 0.5px solid var(--line); border-radius: 999px; font-size: var(--fs-xs); color: var(--text-2); }
+.chat-draft-device { max-width: 100%; min-width: 0; white-space: nowrap; }
+.chat-draft-device > * { flex: none; }
+.chat-draft-device > .chat-draft-device-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-draft-device svg { color: var(--text-faint); }
 .chat-draft-device .dot { width: 7px; height: 7px; }
 .chat-draft-device.is-offline { opacity: .55; }
