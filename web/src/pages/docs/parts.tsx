@@ -3,7 +3,7 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, 
 import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, ScrollText, Scale, SearchX, UserRound, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
-import { NOW } from '../../data/mock'
+import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'

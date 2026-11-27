@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { FolderOpen } from 'lucide-react'
-import { Check, Folder, House } from '../../ui/icons'
+import { Check, ChevronDown, Folder, House } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -62,10 +62,12 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onCh
   const status = loading && !defaults ? <p className="aa-project-empty" role="status">{t('chat.workspace.loading')}</p>
     : !rows.length && error ? <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p> : null
   return <div className="aa-workspace-bar" ref={root}>
-    <Button ref={trigger} className="aa-project-trigger" size="sm" variant="toolbar" icon={<Folder size={18}/>} disabled={disabled} title={triggerTitle || undefined}
+    <button ref={trigger} type="button" className="aa-project-trigger" disabled={disabled} title={triggerTitle || undefined}
       aria-expanded={open} aria-controls="aa-project-picker" aria-haspopup="dialog" aria-label={disabled && disabledReason ? `${t('chat.workspace.menu')} — ${disabledReason}` : t('chat.workspace.menu')} onClick={toggle}>
-      {cwd ? basenameOf(cwd) : t('chat.workspace.default')}
-    </Button>
+      <Folder size={14} strokeWidth={1.75} className="aa-project-trigger-icon" aria-hidden />
+      <span className="aa-project-trigger-name">{cwd ? basenameOf(cwd) : t('chat.workspace.default')}</span>
+      {!disabled && <ChevronDown size={12} strokeWidth={1.85} className={cx('aa-project-trigger-chev', open && 'is-open')} aria-hidden />}
+    </button>
     {open && <MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
       if(e.key==='Escape'){e.preventDefault();close(true)}
       if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...root.current!.querySelectorAll<HTMLButtonElement>('[data-project-row]:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[(at+(e.key==='ArrowDown'?1:items.length-1)+items.length)%items.length]?.focus()}
@@ -73,14 +75,14 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onCh
       {status}
       {rows.length > 0 && <div className="aa-project-list">{rows.map(row=><button type="button" data-project-row key={row.path}
         className={cx('aa-project-row', row.current && 'is-current')} title={row.path} aria-pressed={row.current} onClick={()=>choose(row.path)}>
-          <Folder size={19}/>
+          <Folder size={16}/>
           <span className="aa-project-row-copy"><span className="aa-project-row-name">{row.name}</span>{row.suffix && <span className="aa-project-row-path">{row.suffix}</span>}</span>
-          {row.current && <Check size={20} className="aa-project-row-check"/>}
+          {row.current && <Check size={16} className="aa-project-row-check"/>}
         </button>)}</div>}
       {error && rows.length > 0 && <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p>}
       <div className="aa-project-actions">
-        <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={19}/>{t('chat.workspace.open')}</button>
-        <button type="button" data-project-row disabled={!defaults?.defaultCwd || defaults.defaultCwd===current} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={18}/>{t('chat.workspace.defaultAction')}</button>
+        <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={16}/>{t('chat.workspace.open')}</button>
+        <button type="button" data-project-row disabled={!defaults?.defaultCwd || defaults.defaultCwd===current} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={15}/>{t('chat.workspace.defaultAction')}</button>
       </div>
     </MenuSurface>}
     <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? defaults?.defaultCwd}

@@ -12,7 +12,9 @@ import { ArrowLeft, BookOpen, FilePlus2, FolderPlus, FolderTree, LayoutGrid, Pan
 import { Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { DocNode } from '../../data/types'
-import { ymd } from '../../data/mock'
+import { localIso } from '../../data/mock'
+import { currentTime, ymd } from '../../lib/clock'
+import { openDailyDoc } from '../../lib/dailyDoc'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -161,44 +163,74 @@ export default function Page({ param, go }: PageProps) {
   }, [byPath, files])
   const openDoc = useCallback((p: string) => { setQ(''); setDrawer(false); go('docs', p) }, [go])
 
-  /** Journal entry for a calendar day (created on first visit, with the daily template). */
-  const dailyPathFor = (d: Date): string => `${'journal/' + d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/'}${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  const openDaily = useCallback((d: Date = new Date()) => {
-    const path = dailyPathFor(d)
-    const existing = byPath.get(path)
-    if (existing) { openDoc(path); return }
-    const iso = dailyPathFor(d).slice(-10)
-    const body = `---\ntype: daily\ncreated: ${iso}\n---\n\n# ${iso} ${d.toLocaleDateString('zh-CN', { weekday: 'long' })}\n\n## 今日重点\n\n- [ ] 今天最重要的一件事\n\n## 记录\n\n`
-    putDocumentBody(path, body)
+  /** Journal entry for a calendar day (created on first visit, with the shared bilingual daily template). */
+  const openDaily = useCallback((d: Date = currentTime()) => {
     setOpen((o) => new Set(o).add('journal'))
-    go('docs', path)
-  }, [byPath, openDoc, putDocumentBody, go])
+    openDailyDoc(d, { docs, putDocumentBody, go, lang })
+  }, [docs, putDocumentBody, go, lang])
 
-  /* ---------- create / rename / delete (frontend-only local documents) ---------- */
+  /* ---------- create / rename / delete (Vault-synced in live mode; localStorage in demo mode) ---------- */
   const localPaths = useMemo(() => new Set(localDocs.map((d) => d.path)), [localDocs])
   const localByPath = useMemo(() => new Map(localDocs.map((d) => [d.path, d])), [localDocs])
   const takenPaths = useMemo(() => new Set(flat.map((f) => f.node.path)), [flat])
   const userFolderPaths = useMemo(() => new Set(localDocs.filter((d) => d.type === 'folder').map((d) => d.path)), [localDocs])
-  const folderOptions = useMemo(() => [{ path: '', title: t('docs.tree.mine') }, ...flat.filter((f) => f.node.type === 'folder' && userFolderPaths.has(f.node.path)).map((f) => ({ path: f.node.path, title: f.node.title }))], [flat, t, userFolderPaths])
+  const writableSystemFolder = useCallback((f: Flat): boolean => {
+    if (f.node.type !== 'folder' || f.node.zone === 'system' || f.node.zone === 'sealed') return false
+    const root = f.node.path.split('/')[0] ?? ''
+    return root !== 'system' && root !== 'journal' && root !== 'calendar'
+  }, [])
+  const folderOptions = useMemo(() => {
+    const base = [{ path: '', title: t('docs.tree.mine') }]
+    const seen = new Set<string>([''])
+    const extra = flat
+      .filter((f) => f.node.type === 'folder' && (userFolderPaths.has(f.node.path) || (live && writableSystemFolder(f))))
+      .filter((f) => { if (seen.has(f.node.path)) return false; seen.add(f.node.path); return true })
+      .map((f) => ({ path: f.node.path, title: f.node.title }))
+    return [...base, ...extra]
+  }, [flat, t, userFolderPaths, live, writableSystemFolder])
   const parentOf = useCallback((n: DocNode): string => n.type === 'folder' ? n.path : n.path.includes('/') ? n.path.slice(0, n.path.lastIndexOf('/')) : '', [])
   const startCreate = useCallback((kind: 'doc' | 'folder', parent = '') => {
-    setCreate({ kind, parent }); setCreateTitle(''); setCreateTpl('note'); setCtxMenu(null); setNewOpen(false)
-  }, [])
+    let initialParent = parent
+    if (live && kind === 'doc' && initialParent === '') {
+      if (byPath.has('notes')) initialParent = 'notes'
+    }
+    setCreate({ kind, parent: initialParent }); setCreateTitle(''); setCreateTpl('note'); setCtxMenu(null); setNewOpen(false)
+  }, [live, byPath])
   const submitCreate = useCallback(() => {
     if (!create || createTitle.trim() === '') return
     const title = createTitle.trim()
-    const path = newDocPath(create.parent, title, takenPaths)
-    const now = new Date().toISOString()
+    const nowDate = currentTime()
+    const nowIso = nowDate.toISOString()
     const tpl = templateById(createTpl)
+    if (live && create.kind === 'doc') {
+      // Live mode: persist directly to Core + Vault so all devices and the Super Agent see it immediately.
+      if (createTpl === 'daily') {
+        setCreate(null)
+        openDaily(nowDate)
+        return
+      }
+      const defaultParent = create.parent || (createTpl === 'project' && byPath.has('projects') ? 'projects'
+        : createTpl === 'person' && byPath.has('people') ? 'people'
+        : createTpl === 'paper' && byPath.has('papers') ? 'papers'
+        : byPath.has('notes') ? 'notes' : '')
+      const path = newDocPath(defaultParent, title, takenPaths)
+      const body = tpl.body(title, ymd(0))
+      putDocumentBody(path, body, { updatedAt: localIso(nowDate), by: 'human' })
+      setCreate(null)
+      if (defaultParent !== '') setOpen((o) => new Set(o).add(defaultParent))
+      go('docs', path)
+      return
+    }
+    const path = newDocPath(create.parent, title, takenPaths)
     const entry: LocalDoc = create.kind === 'folder'
-      ? { path, title, type: 'folder', body: '', createdAt: now, ...(create.parent ? { parent: create.parent } : {}) }
-      : { path, title, type: tpl.type, body: tpl.body(title, ymd(0)), createdAt: now, ...(create.parent ? { parent: create.parent } : {}) }
+      ? { path, title, type: 'folder', body: '', createdAt: nowIso, ...(create.parent ? { parent: create.parent } : {}) }
+      : { path, title, type: tpl.type, body: tpl.body(title, ymd(0)), createdAt: nowIso, ...(create.parent ? { parent: create.parent } : {}) }
     setLocalDocs((current) => [...current, entry])
     setCreate(null)
     if (create.parent !== '') setOpen((o) => new Set(o).add(create.parent))
     if (create.kind === 'doc') { go('docs', path) }
     else toast(t('docs.create.folderDone', { name: title }))
-  }, [create, createTitle, createTpl, takenPaths, go, toast, t])
+  }, [create, createTitle, createTpl, takenPaths, live, openDaily, byPath, putDocumentBody, go, toast, t])
   const submitRename = useCallback(() => {
     if (!renameTarget || renameTitle.trim() === '') return
     const title = renameTitle.trim()
@@ -213,8 +245,10 @@ export default function Page({ param, go }: PageProps) {
     toast(t('docs.delete.done', { name: target.title }))
   }, [param, go, toast, t])
   const openCtx = useCallback((e: React.MouseEvent, n: DocNode) => {
-    setCtxMenu({ x: Math.min(e.clientX + 4, window.innerWidth - 220), y: Math.min(e.clientY + 4, window.innerHeight - 200), node: n, parent: localPaths.has(n.path) ? (n.type === 'folder' ? n.path : parentOf(n)) : '' })
-  }, [parentOf, localPaths])
+    const f = byPath.get(n.path)
+    const canParent = localPaths.has(n.path) || (live && f !== undefined && writableSystemFolder(f))
+    setCtxMenu({ x: Math.min(e.clientX + 4, window.innerWidth - 220), y: Math.min(e.clientY + 4, window.innerHeight - 200), node: n, parent: canParent ? (n.type === 'folder' ? n.path : parentOf(n)) : '' })
+  }, [parentOf, localPaths, live, byPath, writableSystemFolder])
   useEffect(() => {
     if (!ctxMenu) return
     const close = () => setCtxMenu(null)

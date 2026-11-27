@@ -9,6 +9,9 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
+import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
+
+const claudeTranscriptCache = new TranscriptReadCache<FileInfo>(1024)
 
 const SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted']
 
@@ -71,7 +74,8 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
     let mtime: number
     try { mtime = statSync(file).mtimeMs } catch { return }
     if (opts.modifiedSince !== undefined && mtime < opts.modifiedSince) return
-    const info = parseClaudeTranscript(file, opts)
+    const useDefaultWindow = opts.headBytes === undefined && opts.tailBytes === undefined && opts.recentLimit === undefined
+    const info = (useDefaultWindow ? claudeTranscriptCache.getOrParse(file, () => parseClaudeTranscript(file, opts)) : undefined) ?? parseClaudeTranscript(file, opts)
     const id = info.sessionId ?? basename(file, '.jsonl')
     const isSub = parentRef !== undefined || info.sidechain
     const engineRef = isSub ? (info.agentId !== undefined ? `${info.sessionId ?? parentRef ?? id}:${info.agentId}` : `${id}:${basename(file, '.jsonl')}`) : id

@@ -20,6 +20,7 @@ import { SessionStateSchema } from './session.ts'
 export const ToolKindSchema = z.enum(['read', 'edit', 'run', 'search', 'web', 'other'])
 export type ToolKind = z.infer<typeof ToolKindSchema>
 export const DiffFileSchema = looseObject({ path: z.string(), oldText: z.string().nullable(), newText: z.string() })
+export type DiffFile = z.infer<typeof DiffFileSchema>
 export const UserAttachmentSchema = looseObject({ id: Id, name: z.string(), kind: z.enum(['image', 'file', 'paste']), size: z.number().optional(), preview: z.string().optional(), content: z.string().optional() })
 const Locations = z.array(looseObject({ path: z.string(), line: z.number().int().optional() })).optional()
 
@@ -27,6 +28,10 @@ const base = { at: EpochMs, seq: Seq.optional(), agentPath: AgentPath.optional()
 const ev = <T extends string, S extends z.ZodRawShape>(t: T, shape: S) => looseObject({ t: z.literal(t), ...base, ...shape })
 
 export const AgentEventSchema = z.discriminatedUnion('t', [
+  ev('doc.write', {
+    path: z.string(), revision: z.number().int().min(1), changesetId: Id, change: z.enum(['create', 'update', 'delete', 'revert']),
+    session: z.string().optional(),
+  }),
   ev('user', {
     id: Id, text: LongText, from: z.enum(['you', 'chief']).optional(), attachments: z.array(UserAttachmentSchema).optional(), inputId: Id.optional(),
     /** `automation` = a hub/runtime injection (wake batch, agent message, sub-agent settlement), not the human's own words. */
@@ -41,10 +46,14 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   ev('text.delta', { id: Id, text: LongText }),
   ev('text.end', { id: Id }),
   ev('thought.delta', { id: Id, text: LongText, redacted: z.boolean().optional() }),
-  ev('tool.start', { callId: Id, name: z.string(), kind: ToolKindSchema, title: z.string().optional(), input: z.unknown().optional(), inputPartial: z.boolean().optional(), locations: Locations }),
+  ev('tool.start', {
+    callId: Id, name: z.string(), kind: ToolKindSchema, server: z.string().optional(), rawTool: z.string().optional(),
+    title: z.string().optional(), input: z.unknown().optional(), inputPartial: z.boolean().optional(), locations: Locations,
+  }),
   ev('tool.update', {
     callId: Id, status: z.enum(['running', 'done', 'failed']).optional(), output: LongText.optional(), diff: z.array(DiffFileSchema).optional(),
     exitCode: z.number().int().optional(), input: z.unknown().optional(), inputPartial: z.boolean().optional(),
+    outputTruncated: z.boolean().optional(), outputBytes: z.number().int().min(0).optional(),
   }),
   ev('plan', { entries: z.array(PlanEntrySchema) }),
   ev('approval.request', {
@@ -56,13 +65,13 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   ev('question.resolve', { requestId: Id, answers: z.record(z.string(), z.string()), by: z.enum(['user', 'chief', 'auto', 'timeout']).optional() }),
   ev('request.cancel', { requestId: Id }),
   ev('usage', { used: z.number().optional(), window: z.number().optional(), tokens: looseObject({ input: z.number(), output: z.number() }).optional() }),
-  ev('compaction', { status: z.enum(['started', 'done', 'aborted', 'failed']) }),
+  ev('compaction', { status: z.enum(['started', 'done', 'aborted', 'cancelled', 'failed']) }),
   ev('state', { state: z.enum(['running', 'waiting_user', 'idle']) }),
   ev('result', { messageId: Id, on: z.boolean() }),
   // ── additions ──
   ev('agent.link', { parent: Id, child: Id, via: z.literal('tool_call') }),
-  ev('task.start', { taskId: Id, taskType: z.string(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional() }),
-  ev('task.update', { taskId: Id, status: z.string().optional(), description: z.string().optional(), error: z.string().optional() }),
+  ev('task.start', { taskId: Id, taskType: z.string(), description: z.string().optional(), toolCallId: Id.optional(), childSessionId: Id.optional(), background: z.boolean().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
+  ev('task.update', { taskId: Id, status: z.string().optional(), description: z.string().optional(), error: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), cwd: z.string().optional() }),
   ev('task.end', { taskId: Id, status: z.enum(['completed', 'failed', 'stopped']), summary: z.string().optional() }),
   ev('input.state', { inputId: Id.optional(), requestId: Id.optional(), state: z.enum(['queued', 'handled', 'dropped', 'withdrawn']), reason: z.string().optional(), failure: FailureClassSchema.optional() }),
   ev('retry', { attempt: z.number().int(), maxAttempts: z.number().int().optional(), delayMs: z.number().optional(), reason: z.string().optional() }),

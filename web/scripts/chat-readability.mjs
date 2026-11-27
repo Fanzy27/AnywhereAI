@@ -1,0 +1,39 @@
+// Unit tests for chat readability helpers (wikilink conversion, notice mapping, hub event labels).
+import assert from 'node:assert/strict'
+import { docPathFromHref, friendlyNoticeKey, hubEventLabelKey, linkifyDocRefs } from '../src/features/chat/wikilinks.ts'
+
+// 1. [[path|title]] and [[path]] become clickable #/docs/ links
+assert.equal(
+  linkifyDocRefs('已把这件事记进 [[inbox/tasks|待办清单]]，详情看 [[projects/alpha]]。'),
+  '已把这件事记进 [待办清单](#/docs/inbox/tasks)，详情看 [alpha](#/docs/projects/alpha)。',
+)
+
+// 2. Strips trailing .md except AGENTS.md
+assert.equal(linkifyDocRefs('见 [[notes/idea.md|灵感]] 和 [[projects/AGENTS.md|项目规范]]'), '见 [灵感](#/docs/notes/idea) 和 [项目规范](#/docs/projects/AGENTS.md)')
+
+// 3. Never touches fenced code blocks or inline code spans
+const withCode = '请看 [[inbox/tasks|待办]]，但 `[[inbox/tasks|不替换]]` 以及：\n```md\n[[projects/alpha|代码块里不动]]\n```\n结束。'
+assert.equal(
+  linkifyDocRefs(withCode),
+  '请看 [待办](#/docs/inbox/tasks)，但 `[[inbox/tasks|不替换]]` 以及：\n```md\n[[projects/alpha|代码块里不动]]\n```\n结束。',
+)
+
+// 4. Rejects unsafe traversal or protocol targets
+assert.equal(linkifyDocRefs('[[../etc/passwd|bad]] [[https://evil.com|x]]'), '[[../etc/passwd|bad]] [[https://evil.com|x]]')
+
+// 5. Round-trip href parsing including Chinese paths
+const linked = linkifyDocRefs('打开 [[notes/会议纪要|会议纪要]]')
+const href = linked.match(/\(([^)]+)\)/)?.[1] ?? null
+assert.equal(docPathFromHref(href), 'notes/会议纪要')
+assert.equal(docPathFromHref('https://example.com'), undefined)
+
+// 6. Friendly notice codes & hub event labels
+assert.equal(friendlyNoticeKey('E_DSH_DOC_VALIDATION'), 'cx.notice.docValidation')
+assert.equal(friendlyNoticeKey('E_DSH_VAULT_SYNC'), 'cx.notice.vaultSync')
+assert.equal(friendlyNoticeKey(undefined, 'Vault 同步失败（E_NETWORK）'), 'cx.notice.vaultSync')
+assert.equal(friendlyNoticeKey('E_UNKNOWN'), undefined)
+assert.equal(hubEventLabelKey('morning_brief'), 'cx.hub.type.morning_brief')
+assert.equal(hubEventLabelKey('todo_due'), 'cx.hub.type.todo_due')
+assert.equal(hubEventLabelKey('custom_unknown'), undefined)
+
+console.log('PASS chat-readability helpers (all assertions passed)')

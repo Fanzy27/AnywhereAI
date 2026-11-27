@@ -27,15 +27,19 @@ rl.on('line', async (line) => {
   if (m.method === 'initialize') { respond({ userAgent: 'fake-codex/0.1', codexHome: '/tmp/fake', platformFamily: 'unix', platformOs: 'macos' }); return }
   if (m.method === 'initialized') return
   if (m.method === 'thread/start') {
-    const id = `thread-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd, turn: null, ephemeral: m.params?.ephemeral === true, preview: '', createdAt: 1795109035 })
-    respond({ thread: { id, ephemeral: m.params?.ephemeral === true } });
-    if (m.params?.ephemeral !== true) notify('thread/name/updated', { threadId: id, threadName: 'Fake Thread Name' }); return
+    const id = `thread-${++threadSeq}`; const ephemeral = m.params?.ephemeral === true
+    threads.set(id, { cwd: m.params?.cwd, turn: null, ephemeral, preview: '', createdAt: 1795109035 })
+    // Real codex app-server pushes `thread/started` BEFORE the `thread/start` RPC response resolves!
+    notify('thread/started', { thread: { id, ephemeral, cwd: m.params?.cwd ?? '/w', source: 'appServer', status: { type: 'idle' } } })
+    respond({ thread: { id, ephemeral } });
+    if (!ephemeral) notify('thread/name/updated', { threadId: id, threadName: 'Fake Thread Name' }); return
   }
   if (m.method === 'thread/fork') {
     const src = threads.get(m.params?.threadId)
     if (!src) { refuse(-32600, `no rollout found for thread id ${String(m.params?.threadId)}`); return }
     if (m.params?.ephemeral && m.params?.excludeTurns !== true) { refuse(-32600, 'ephemeral paginated thread/fork requires `excludeTurns: true`'); return }
     const id = `fork-${++threadSeq}`; threads.set(id, { cwd: m.params?.cwd ?? src.cwd, turn: null, ephemeral: true, forkedFrom: m.params.threadId, preview: '' })
+    notify('thread/started', { thread: { id, forkedFromId: m.params.threadId, ephemeral: true, cwd: m.params?.cwd ?? src.cwd, source: 'appServer', status: { type: 'idle' } } })
     respond({ thread: { id, forkedFromId: m.params.threadId, ephemeral: true, path: null, turns: [] } }); return
   }
   if (m.method === 'thread/unsubscribe') { respond({}); return }
@@ -86,10 +90,28 @@ rl.on('line', async (line) => {
       notify('item/completed', { threadId: tid, turnId, item: { ...item, completedAtMs: Date.now() } })
       notify('item/completed', { threadId: tid, turnId, item: { type: 'agentMessage', id: 'am-async-2', text: '已发出一个测试问题，你可以选择“中文”或“English”，也可以直接输入文字。' } })
     }
+    if (text.includes('MCPTOOL')) {
+      const mcp = { type: 'mcpToolCall', id: 'mcp-1', server: 'github', tool: 'create_issue', arguments: { title: 'bug' }, status: 'inProgress' }
+      notify('item/started', { threadId: tid, turnId, item: mcp })
+      notify('item/completed', { threadId: tid, turnId, item: { ...mcp, status: 'completed' } })
+      const web = { type: 'webSearch', id: 'web-1', query: 'node test runner' }
+      notify('item/started', { threadId: tid, turnId, item: web })
+      notify('item/completed', { threadId: tid, turnId, item: web })
+    }
+    if (text.includes('SUBSPAWN')) {
+      // real app-server shape (generated TS): subAgentActivity + collabAgentToolCall with senderThreadId/receiverThreadIds/agentsStates
+      notify('item/started', { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'kid-1', agentPath: '/root/reviewer', model: 'gpt-mini', reasoningEffort: 'low' } })
+      notify('item/completed', { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'kid-1', agentPath: '/root/reviewer', model: 'gpt-mini', reasoningEffort: 'low' } })
+      const w = { type: 'collabAgentToolCall', id: 'wait-1', tool: 'wait', status: 'inProgress', senderThreadId: tid, receiverThreadIds: [], prompt: null, model: null, reasoningEffort: null, agentsStates: {} }
+      notify('item/started', { threadId: tid, turnId, item: w })
+      notify('item/completed', { threadId: tid, turnId, item: { ...w, status: 'completed', agentsStates: { 'kid-1': { status: 'completed', message: 'ok' } } } })
+      // A finished child reports its own completion (real app-server: kind 'completed').
+      for (const m of ['item/started', 'item/completed']) notify(m, { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-2', kind: 'completed', agentThreadId: 'kid-1', agentPath: '/root/reviewer', model: 'gpt-mini', reasoningEffort: 'low' } })
+    }
     if (text.includes('SLOW')) await new Promise((r) => setTimeout(r, 700))
     if (text.includes('CHILD')) {
       const child = 'child-thread-1'
-      notify('thread/started', { thread: { id: child, parentThreadId: tid, preview: 'child work', cwd: '/w' } })
+      notify('thread/started', { thread: { id: child, parentThreadId: tid, preview: 'child work', cwd: '/w', source: { subAgent: { thread_spawn: { parent_thread_id: tid, depth: 1, agent_path: '/root/worker', agent_nickname: 'Worker', agent_role: 'explorer' } } } } })
       notify('turn/started', { threadId: child, turn: { id: `child-turn-${threadSeq}` } })
       notify('item/started', { threadId: child, item: { type: 'agentMessage', id: 'child-am1' } })
       notify('item/completed', { threadId: child, item: { type: 'agentMessage', id: 'child-am1', text: 'child says hi' } })
@@ -97,6 +119,30 @@ rl.on('line', async (line) => {
       notify('item/completed', { threadId: child, item: { type: 'commandExecution', id: 'child-cx1', command: 'echo child', aggregatedOutput: 'child', exitCode: 0 } })
       notify('turn/completed', { threadId: child, turn: { id: `child-turn-${threadSeq}`, status: 'completed' } })
       notify('thread/closed', { threadId: child })
+    }
+    if (text.includes('INTERNAL_NOISE')) {
+      // Internal Codex utility threads & root-self activity & notFound collab receiver — NONE of these may become subagents.
+      notify('thread/started', { thread: { id: 'thr-compact', ephemeral: true, source: { subAgent: 'compact' }, cwd: '/w' } })
+      notify('thread/started', { thread: { id: 'thr-review', source: { subAgent: 'review' }, cwd: '/w' } })
+      notify('thread/started', { thread: { id: 'thr-mem', source: { subAgent: 'memory_consolidation' }, cwd: '/w' } })
+      notify('thread/started', { thread: { id: 'thr-other', source: { subAgent: { other: 'title_gen' } }, cwd: '/w' } })
+      notify('thread/started', { thread: { id: 'thr-orphan', source: 'appServer', cwd: '/w' } })
+      notify('item/completed', { threadId: 'thr-orphan', item: { type: 'agentMessage', id: 'am-orphan', text: 'unrelated session' } })
+      notify('item/started', { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-root', kind: 'started', agentThreadId: tid, agentPath: '/root' } })
+      notify('item/completed', { threadId: tid, turnId, item: { type: 'subAgentActivity', id: 'sa-root-path', kind: 'started', agentThreadId: 'thr-root-alias', agentPath: '/root' } })
+      notify('item/completed', { threadId: tid, turnId, item: { type: 'collabAgentToolCall', id: 'collab-nf', tool: 'wait', status: 'completed', senderThreadId: tid, receiverThreadIds: ['thr-missing'], agentsStates: { 'thr-missing': { status: 'notFound', message: null } } } })
+    }
+    if (text.includes('NESTED_CHILD')) {
+      // Depth-1 child spawned via thread_spawn, then depth-2 grandchild whose frames race before subAgentActivity announces it.
+      const c1 = 'nested-c1'
+      const c2 = 'nested-c2'
+      notify('thread/started', { thread: { id: c1, cwd: '/w', source: { subAgent: { thread_spawn: { parent_thread_id: tid, depth: 1, agent_path: '/root/lead', agent_nickname: 'Lead', agent_role: null } } } } })
+      notify('turn/started', { threadId: c1, turn: { id: `c1-turn-${threadSeq}` } })
+      // Early out-of-order grandchild delta arrives BEFORE grandchild is announced under c1.
+      notify('item/agentMessage/delta', { threadId: c2, itemId: 'c2-am1', delta: 'early-grandchild-text' })
+      notify('thread/started', { thread: { id: c2, cwd: '/w', source: { subAgent: { thread_spawn: { parent_thread_id: c1, depth: 2, agent_path: '/root/lead/leaf', agent_nickname: 'Leaf', agent_role: null } } } } })
+      notify('turn/completed', { threadId: c2, turn: { id: `c2-turn-${threadSeq}`, status: 'completed' } })
+      notify('turn/completed', { threadId: c1, turn: { id: `c1-turn-${threadSeq}`, status: 'completed' } })
     }
     if (text.includes('TOOLTHEN')) {
       notify('item/started', { threadId: tid, item: { type: 'agentMessage', id: 'am0' } })

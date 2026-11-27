@@ -1,0 +1,382 @@
+/**
+ * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
+ * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
+ */
+import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { Activity, Reply } from 'lucide-react'
+import { Check, ChevronDown, Copy, FileText, GitFork, AiMark } from '../../ui/icons'
+import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
+import { OrcaDisclosureRow } from './OrcaDisclosureRow'
+import type { Session } from '../../data/types'
+import type { PageProps } from '../../App'
+import type { TNode, Transcript as FoldedTranscript } from '../../lib/agentEvents'
+import { useStore } from '../../lib/store'
+import { useT } from '../../lib/i18n'
+import { chatBreakTime, fullDate } from '../../lib/format'
+import { Dot, cx, platformIcon } from '../../ui'
+import { ProposalCard } from '../ProposalCard'
+import { docSync } from '../live/docSync'
+import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
+import { docPathFromHref, hubEventLabelKey } from '../chat/wikilinks'
+import { useSmoothText } from '../chat/useSmoothText'
+import { Rich } from './OrcaRichText'
+
+export const TurnHeader = memo(function TurnHeader({
+  meta,
+  foldable,
+  open,
+  onToggle,
+  turn,
+}: {
+  meta: FoldedTranscript['turns'][number]
+  foldable: boolean
+  open: boolean
+  onToggle: () => void
+  turn?: number
+}) {
+  const t = useT()
+  const running = meta.endedAt === undefined
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!running) return
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [running])
+  const elapsed = Math.max(1, Math.round(((meta.endedAt ?? now) - meta.startedAt) / 1000))
+  const duration = elapsed >= 60
+    ? t('cx.turn.duration.minutes', { m: Math.floor(elapsed / 60), s: elapsed % 60 })
+    : t('cx.turn.duration.seconds', { s: elapsed })
+  const label = running
+    ? t('cx.turn.workingWithDuration', { duration })
+    : meta.reason === 'cancelled'
+      ? t('chat.stoppedMark')
+      : meta.reason === 'error'
+        ? t('cx.turn.failed')
+        : t('cx.turn.completed', { duration })
+
+  return (
+    <button
+      type="button"
+      className={cx('cx-turn-header', running && 'is-running')}
+      data-turn={turn}
+      data-turn-process=""
+      data-turn-running={running || undefined}
+      disabled={!foldable}
+      aria-expanded={foldable ? open : undefined}
+      aria-busy={running || undefined}
+      onClick={onToggle}
+    >
+      <span className="cx-turn-label">
+        {running ? (
+          <StateDot state="ongoing" />
+        ) : (
+          <span
+            className={cx(
+              'orca-turn-dot',
+              meta.reason === 'error' ? 'is-error' : meta.reason === 'cancelled' ? 'is-stopped' : 'is-done',
+            )}
+            aria-hidden
+          />
+        )}
+        {label}
+      </span>
+      {foldable && <ChevronDown size={14} className={open ? 'is-open' : ''} />}
+    </button>
+  )
+}, (a, b) => a.turn === b.turn && a.foldable === b.foldable && a.open === b.open && a.meta.startedAt === b.meta.startedAt && a.meta.endedAt === b.meta.endedAt && a.meta.reason === b.meta.reason)
+
+/** Centered stamp between bubbles, the way a chat history splits a long pause. */
+export const ChatTimeDivider = memo(function ChatTimeDivider({ at }: { at: number }) {
+  const { lang } = useStore()
+  const iso = new Date(at).toISOString()
+  return (
+    <div className="chat-time-break" role="separator">
+      <time dateTime={iso} title={fullDate(iso, lang)}>{chatBreakTime(at, lang)}</time>
+    </div>
+  )
+})
+
+export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number }) {
+  const t = useT()
+  if (n.from === 'chief') {
+    return (
+      <div className="chat-msg chat-msg-chief" data-orca-gidx={groupIndex}>
+        <div className="chat-who">
+          <AiMark size={13} aria-hidden />
+          <b>{t('chat.from.chief')}</b>
+        </div>
+        <div className="chat-text">{n.text}</div>
+      </div>
+    )
+  }
+  return (
+    <div className="chat-msg chat-msg-you" data-orca-gidx={groupIndex}>
+      <UserMessageBubble className="cx-user-bubble">
+        {n.attachments?.length ? (
+          <div className="cx-att-row">
+            {n.attachments.map((a) => (
+              <span key={a.id} className="cx-att-chip">
+                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
+                {a.name}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {n.text}
+      </UserMessageBubble>
+    </div>
+  )
+}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex)
+
+export const HubRow = memo(function HubRow({
+  n,
+  sessions,
+  go,
+}: {
+  n: Extract<TNode, { k: 'hub' }>
+  sessions?: Session[]
+  go: PageProps['go']
+}) {
+  const t = useT()
+  const [open, setOpen] = useState(false)
+  const parsed = useMemo(() => parseHubEvent(n.text), [n.text])
+  if (parsed === undefined) {
+    return (
+      <OrcaDisclosureRow className="cx-step cx-hub" icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>} title={t('cx.hub.automation')} open={open} expandable onToggle={() => setOpen((v) => !v)}>
+        {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw">{n.text}</pre></div>}
+      </OrcaDisclosureRow>
+    )
+  }
+  const sessionId = hubSessionId(parsed)
+  const session = sessionId !== undefined ? sessions?.find((s) => s.id === sessionId) : undefined
+  const sessionLabel = sessionId === undefined
+    ? ''
+    : session !== undefined
+      ? t('cx.hub.session', { name: session.title || t('chat.new.untitled') })
+      : t('cx.hub.sessionUnknown', { id: sessionId.slice(0, 12) })
+  const labelFor = (type: string): string => { const k = hubEventLabelKey(type); return k ? t(k) : type }
+  const types = [...new Set(parsed.items.map((item) => labelFor(item.type)))].join(' · ')
+  const title = parsed.count > 1 ? t('cx.hub.batch', { n: parsed.count }) : t('cx.hub.title')
+  return (
+    <OrcaDisclosureRow
+      className="cx-step cx-hub"
+      icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>}
+      title={title}
+      open={open}
+      expandable
+      onToggle={() => setOpen((v) => !v)}
+      keepContentWhenOpen
+      collapsedContent={
+        <>
+          <span className="cx-step-title clamp-1">{types}</span>
+          {sessionLabel !== '' && <span className="cx-hub-session clamp-1">{sessionLabel}</span>}
+        </>
+      }
+    >
+      {open && (
+        <div className="cx-step-body cx-hub-body">
+          <ul className="cx-hub-list">
+            {parsed.items.map((item, index) => (
+              <li key={index}><code>{labelFor(item.type)}</code><span>{item.text === '' ? '—' : item.text}</span></li>
+            ))}
+          </ul>
+          {sessionId !== undefined && (
+            <button type="button" className="cx-hub-open" onClick={() => go('chat', sessionId)}>{t('cx.hub.open')}</button>
+          )}
+          {parsed.hint !== undefined && (
+            <div className="cx-hub-hint"><span>{t('cx.hub.hint')}</span><pre>{parsed.hint}</pre></div>
+          )}
+        </div>
+      )}
+    </OrcaDisclosureRow>
+  )
+}, (a, b) => a.n === b.n && a.sessions === b.sessions && a.go === b.go)
+
+function StepsCard({ steps }: { steps: { label: string; state: 'done' | 'running' | 'pending' }[] }) {
+  const t = useT()
+  const [open, setOpen] = useState(false)
+  const done = steps.filter((s) => s.state === 'done').length
+  const run = steps.find((s) => s.state === 'running')
+  return (
+    <div className="chat-steps">
+      <button className="chat-line chat-line-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {run ? <Dot state="working" /> : <Check size={14} aria-hidden />}
+        <span>{run ? t('chat.steps.summary', { done, total: steps.length, now: run.label }) : t('chat.steps.summaryDone', { done, total: steps.length })}</span>
+        <ChevronDown size={14} className={cx('chat-chev', open && 'chat-chev-open')} aria-hidden />
+      </button>
+      {open && (
+        <ol className="chat-steps-list">
+          {steps.map((s, i) => (
+            <li key={i} className={cx('chat-step', `chat-step-${s.state}`)}>
+              <span className="chat-step-ic">
+                {s.state === 'done'
+                  ? <Check size={14} strokeWidth={2.5} aria-label={t('chat.steps.done')} />
+                  : s.state === 'running'
+                    ? <Dot state="working" />
+                    : <span className="cx-hollow" aria-label={t('chat.steps.pending')} />}
+              </span>
+              <span>{s.label}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  )
+}
+
+function ProposalSlot({ id, go }: { id: string; go: PageProps['go'] }) {
+  const { inbox } = useStore()
+  const t = useT()
+  const item = inbox.find((i) => i.id === id)
+  if (!item) return <div className="chat-line"><Check size={14} aria-hidden />{t('chat.proposal.handled')}</div>
+  return <div className="chat-proposal"><ProposalCard item={item} compact onOpen={() => go('inbox', item.id)} /></div>
+}
+
+function WriteLine({ card, go }: { card: { docTitle: string; docPath: string; summary: string }; go: PageProps['go'] }) {
+  const { toast } = useStore()
+  const t = useT()
+  const [undone, setUndone] = useState(false)
+  return (
+    <div className={cx('chat-line chat-write', undone && 'chat-write-undone')}>
+      <FileText size={14} aria-hidden className="chat-write-ic" />
+      <span className="grow">
+        {t('chat.write.wrote')}{' '}
+        <button className="chat-doc-link" onClick={() => go('docs', card.docPath)}>{card.docTitle}</button>
+        <span className="faint"> — {card.summary}</span>
+      </span>
+      {undone
+        ? <span className="faint">{t('chat.write.undone')}</span>
+        : <button className="chat-undo" onClick={() => { setUndone(true); toast(t('toast.undone')) }}>{t('common.undo')}</button>}
+    </div>
+  )
+}
+
+export const DocumentReceipt = memo(function DocumentReceipt({
+  n,
+  go,
+}: {
+  n: Extract<TNode, { k: 'doc' }>
+  go: PageProps['go']
+}) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const [undone, setUndone] = useState(false)
+  return (
+    <div className="chat-line chat-write">
+      <FileText size={14} aria-hidden />
+      <button className="chat-doc-link" onClick={() => go('docs', n.path)}>{n.path}</button>
+      <span className="faint">{t('cx.doc.revision', { n: n.revision })}</span>
+      {undone ? (
+        <span className="faint">{t('chat.write.undone')}</span>
+      ) : (
+        <button
+          className="chat-undo"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            void docSync.revert(n.changesetId, n.path).then((ok) => setUndone(ok)).finally(() => setBusy(false))
+          }}
+        >
+          {t('common.undo')}
+        </button>
+      )}
+    </div>
+  )
+}, (a, b) => a.n === b.n && a.go === b.go)
+
+export const AssistantMsg = memo(function AssistantMsg({
+  n,
+  chiefSession,
+  onForkMessage,
+  onReply,
+  go,
+  tail = true,
+  turnMeta,
+}: {
+  n: Extract<TNode, { k: 'assistant' }>
+  chiefSession: boolean
+  canResult: boolean
+  onResult: (id: string, text: string, on: boolean) => void
+  onForkMessage?: (at: number) => void
+  onReply?: (m: { id: string; text: string }) => void
+  go: PageProps['go']
+  tail?: boolean
+  turnMeta?: FoldedTranscript['turns'][number]
+}) {
+  const { devices, lang, toast } = useStore()
+  const t = useT()
+  const device = n.executedOn ? devices.find((d) => d.id === n.executedOn!.deviceId) : undefined
+  const DevIcon = device ? platformIcon[device.platform] : null
+  const display = useSmoothText(n.text, n.streaming)
+  const onBodyClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
+    const docPath = target ? docPathFromHref(target.getAttribute('href')) : undefined
+    if (docPath !== undefined) { e.preventDefault(); go('docs', docPath) }
+  }, [go])
+
+  return (
+    <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
+      <div className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble')} onClick={onBodyClick}>
+        {display ? <Rich text={display} streaming={n.streaming} /> : <span className="faint">{t('chat.thinking')}</span>}
+        {n.streaming && n.text && <span className="chat-caret" aria-hidden />}
+        {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
+      </div>
+      {n.executedOn && device && DevIcon && (
+        <div className="chat-line" role="note" aria-label={t('chat.receipt')}>
+          <DevIcon size={14} aria-hidden />
+          {t('chat.receipt.on', { device: device.name, summary: n.executedOn.summary })}
+        </div>
+      )}
+      {n.card?.type === 'steps' && <StepsCard steps={n.card.steps} />}
+      {n.card?.type === 'write' && <WriteLine card={n.card} go={go} />}
+      {n.card?.type === 'proposal' && <ProposalSlot id={n.card.inboxId} go={go} />}
+      {tail && !n.streaming && n.text && (
+        <div className="cx-actions">
+          {onReply && (
+            <button type="button" className="cx-act" onClick={() => onReply({ id: n.id, text: n.text })} aria-label={t('cx.reply')} title={t('cx.reply')}>
+              <Reply size={16} aria-hidden />
+            </button>
+          )}
+          <button
+            type="button"
+            className="cx-act"
+            onClick={() => { void navigator.clipboard?.writeText(n.text); toast(t('cx.copied')) }}
+            aria-label={t('cx.copy')}
+            title={t('cx.copy')}
+          >
+            <Copy size={16} aria-hidden />
+          </button>
+          {!chiefSession && onForkMessage && (
+            <button type="button" className="cx-act" onClick={() => onForkMessage(n.at)} aria-label={t('chat.fork.action')} title={t('chat.fork.action')}>
+              <GitFork size={16} aria-hidden />
+            </button>
+          )}
+          {!chiefSession && (turnMeta?.endedAt ?? n.at) > 0 && (
+            <time className="cx-turn-time" title={fullDate(new Date(turnMeta?.endedAt ?? n.at).toISOString(), lang)}>
+              {new Date(turnMeta?.endedAt ?? n.at).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+            </time>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}, (a, b) =>
+  a.n === b.n
+  && a.chiefSession === b.chiefSession
+  && a.canResult === b.canResult
+  && a.onResult === b.onResult
+  && a.onForkMessage === b.onForkMessage
+  && a.onReply === b.onReply
+  && a.go === b.go
+  && a.tail === b.tail
+  && a.turnMeta?.endedAt === b.turnMeta?.endedAt
+  && a.turnMeta?.tokens === b.turnMeta?.tokens)
+
+export function goalText(goal: Record<string, unknown> | null | undefined): string {
+  if (!goal) return ''
+  for (const k of ['title', 'text', 'objective', 'description', 'name', 'goal']) {
+    const v = goal[k]
+    if (typeof v === 'string' && v.trim()) return v.trim().slice(0, 200)
+  }
+  try { return JSON.stringify(goal).slice(0, 200) } catch { return '' }
+}

@@ -6,7 +6,7 @@ import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
 import { BrandIcon, brandOfAgent, PLATFORM_BRAND, type Brand } from './brands'
-export { BrandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
+export { BrandIcon, brandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }

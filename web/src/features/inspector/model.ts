@@ -13,7 +13,10 @@
  * see NOTICE ("Portions adapted from deepseek-harness (MIT) ..."). The data shapes are this platform's own contract.
  */
 import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
-import { foldEvents, toolArgsView, type AgentEvent, type Transcript } from '../../lib/agentEvents'
+import { foldEvents, toolArgsView, toolDiffs, type AgentEvent, type Transcript } from '../../lib/agentEvents'
+import { subagentCallOf, formatAgentName } from '../../../../packages/protocol/src/tool-semantics'
+
+type ToolDiff = ReturnType<typeof toolDiffs>[number]
 
 /** `SubagentMode` from packages/protocol/src/subagent.ts (backend contract §1). */
 export type SubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown'
@@ -285,21 +288,50 @@ export function deriveSubagents(events: AgentEvent[]): SubagentEntry[] {
     }
   }
   walk(tree.nodes)
+  // Track completed/failed tasks and non-agent tasks (shell/workflow/tool/other) so background shells never appear as subagents.
+  const endedTasks = new Map<string, 'completed' | 'failed' | 'stopped'>()
+  const nonAgentIds = new Set<string>()
+  for (const ev of events) {
+    if (ev.t === 'task.end') endedTasks.set(ev.taskId, ev.status)
+    else if (ev.t === 'task.start' && ev.taskType !== undefined && ev.taskType !== 'agent') {
+      nonAgentIds.add(ev.taskId)
+      if (ev.childSessionId) nonAgentIds.add(ev.childSessionId)
+      if (ev.toolCallId) nonAgentIds.add(ev.toolCallId)
+    }
+  }
   // `session_linked` without any lane activity (or `task_started` before its first token): still a row.
   for (const ev of events) {
     if (ev.t === 'agent.link') {
+      if (nonAgentIds.has(ev.child)) continue
       push({ id: ev.child, mode: 'unknown', status: 'inactive', ...(ev.parent ? { parentId: ev.parent } : {}) })
     } else if (ev.t === 'task.start') {
+      if (ev.taskType !== undefined && ev.taskType !== 'agent') continue
       const id = ev.childSessionId ?? ev.taskId
       if (!id) continue
+      const ended = endedTasks.get(ev.taskId)
+      const status: SubagentStatus = ended !== undefined
+        ? (ended === 'failed' ? 'failed' : 'inactive')
+        : (ev.background ? 'running' : 'inactive')
       push({
         id,
-        ...(ev.description ? { name: ev.description } : {}),
+        ...(ev.description ? { name: formatAgentName(ev.description) ?? ev.description } : {}),
         mode: 'unknown',
-        activity: ev.background ? 'running' : 'inactive',
-        status: ev.background ? 'running' : 'inactive',
+        activity: status === 'running' ? 'running' : 'inactive',
+        status,
         depth: 1,
       })
+    }
+  }
+  // `collab.*` tool calls name their children even when no lane/task event arrived (and before any token): keep them visible.
+  const toolStatus = new Map<string, string>()
+  for (const ev of events) if (ev.t === 'tool.update' && ev.status !== undefined) toolStatus.set(ev.callId, ev.status)
+  for (const ev of events) {
+    if (ev.t !== 'tool.start' || !/^(collab\.|subagent\.)/.test(ev.name)) continue
+    const call = subagentCallOf(ev.name, ev.input)
+    if (call === undefined || call.action === 'list') continue
+    const running = (toolStatus.get(ev.callId) ?? 'running') === 'running'
+    for (const id of call.receivers) {
+      push({ id, mode: 'unknown', activity: running ? 'running' : 'inactive', status: running ? 'running' : 'inactive', depth: 1, ...(call.prompt ? { name: formatAgentName(call.prompt) ?? call.prompt } : {}) })
     }
   }
   return out
@@ -380,4 +412,81 @@ export function isBinaryText(text: string): boolean {
 export function shortId(id: string): string {
   const compact = id.replace(/[^A-Za-z0-9]/g, '')
   return compact.length > 4 ? compact.slice(-4) : compact || id
+}
+
+export interface SessionFileChange {
+  path: string
+  isNew: boolean
+  added: number
+  removed: number
+  diffs: ToolDiff[]
+  at: number
+}
+
+function lineCount(text: string | null | undefined): number {
+  if (!text) return 0
+  return text.split('\n').length
+}
+
+function diffLineStats(d: ToolDiff): { added: number; removed: number } {
+  const oldLines = d.oldText ? d.oldText.split('\n') : []
+  const newLines = d.newText ? d.newText.split('\n') : []
+  if (oldLines.length === 0) return { added: newLines.length, removed: 0 }
+  if (newLines.length === 0) return { added: 0, removed: oldLines.length }
+  let prefix = 0
+  const minLen = Math.min(oldLines.length, newLines.length)
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++
+  let suffix = 0
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++
+  }
+  return {
+    added: Math.max(0, newLines.length - prefix - suffix),
+    removed: Math.max(0, oldLines.length - prefix - suffix),
+  }
+}
+
+/**
+ * Aggregate every Edit / Write / Patch diff emitted in the current session (including subagent lanes)
+ * into a deduplicated, most-recently-edited-first list for the Changes tab.
+ */
+export function deriveSessionChanges(events: readonly AgentEvent[]): SessionFileChange[] {
+  const tr = foldEvents(events)
+  const byPath = new Map<string, SessionFileChange>()
+  const visit = (nodes: Transcript['nodes']) => {
+    for (const n of nodes) {
+      if (n.k === 'agent') {
+        visit(n.nodes)
+        continue
+      }
+      if (n.k !== 'tool') continue
+      const diffs = toolDiffs(n)
+      for (const d of diffs) {
+        const p = d.path?.trim()
+        if (!p) continue
+        const stats = diffLineStats(d)
+        const existing = byPath.get(p)
+        if (existing) {
+          existing.diffs.push(d)
+          existing.added += stats.added
+          existing.removed += stats.removed
+          existing.at = Math.max(existing.at, n.at)
+        } else {
+          byPath.set(p, {
+            path: p,
+            isNew: lineCount(d.oldText) === 0 && lineCount(d.newText) > 0,
+            added: stats.added,
+            removed: stats.removed,
+            diffs: [d],
+            at: n.at,
+          })
+        }
+      }
+    }
+  }
+  visit(tr.nodes)
+  return [...byPath.values()].sort((a, b) => b.at - a.at)
 }

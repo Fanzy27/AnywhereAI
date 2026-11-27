@@ -43,6 +43,21 @@ export function failureInfoOf(failure: string): FailureInfo {
   return (FAILURE_INFO as Record<string, FailureInfo | undefined>)[failure] ?? FAILURE_INFO.unknown
 }
 
+/** Classify a free-text provider error into a structured `FailureClass` so the UI can guide the user accurately. */
+export function classifyFailure(text: string): FailureClass {
+  const s = text.toLowerCase()
+  if (/invalid api key|unauthorized|not logged in|authentication|auth required|401|credential|login required/.test(s)) return 'auth'
+  if (/billing|insufficient_quota|credit balance|payment required|402/.test(s)) return 'billing'
+  if (/usage limit|quota exceeded|weekly limit|daily limit|reset at|resets at/.test(s)) return 'quota'
+  if (/rate.?limit|too many requests|429/.test(s)) return 'rate_limited'
+  if (/context.?length|prompt is too long|too many tokens|maximum context|input.?too.?large|token limit/.test(s)) return 'input_too_large'
+  if (/model.?not.?found|model.?unavailable|unsupported model|does not exist/.test(s)) return 'model_unavailable'
+  if (/overloaded|529|service unavailable|503|capacity/.test(s)) return 'overloaded'
+  if (/invalid.?request|400 bad request/.test(s)) return 'invalid_request'
+  if (/exit|crashed|terminated|eof|broken pipe|epipe/.test(s)) return 'runtime_exited'
+  return 'unknown'
+}
+
 /** TurnOutcome (OAR `TurnOutcome`): completed | aborted | failed{failure,reason,...}. */
 export const TurnOutcomeSchema = z.discriminatedUnion('kind', [
   looseObject({ kind: z.literal('completed'), structuredOutput: z.json().optional() }),

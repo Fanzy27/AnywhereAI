@@ -10,7 +10,7 @@ WorkingDirectory=/opt/anywhereai/current
 Environment=AA_VAULT=/var/lib/anywhereai/vault
 Environment=HOME=/var/lib/anywhereai/home
 EnvironmentFile=/etc/anywhereai/core.env
-ExecStart=/opt/anywhereai/runtime/node-v24.22.3-linux-x64/bin/node packages/core/dist/main.js
+ExecStart=/opt/anywhereai/runtime/current-bin/node packages/core/dist/main.js
 Restart=on-failure
 RestartSec=3
 KillMode=control-group

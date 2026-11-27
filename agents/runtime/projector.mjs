@@ -1,6 +1,6 @@
 // Own protocol projection from DSH 0.2.2 AssistantStreamFrame/session/event contracts.
 // Live deltas are append-only; durable snapshots reconcile only a matching suffix.
-import { nativeQuestionReply } from '@anywhereai/protocol'
+import { nativeQuestionReply, canonicalizeToolStart, deriveDiffs, boundText } from '@anywhereai/protocol'
 /** session/event types this projector maps; everything else becomes a visible `notice`, never a silent drop. */
 const KNOWN_EVENT_TYPES = new Set([
   'user/message', 'turn/start', 'assistant/message', 'assistant/attempt', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
@@ -25,18 +25,21 @@ const QUIET_EVENT_TYPES = new Set([
   'goal/change', 'plan/mode', 'schedule/change', 'session-log-deepseek/delivery-accepted', 'workspace/changes',
   'usage', 'model/settings', 'turn/step', 'stream/start', 'stream/end',
 ])
+const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
 export class DshProjector {
   constructor(emit) {
     this.emit = emit; this.attempt = undefined; this.text = ''; this.reasoning = ''
     this.messageId = ''; this.running = false; this.lastSeq = -1; this.lastChunk = -1
     this.tools = new Set()
+    /** Track started DSH tool calls so tool/result can attach derived diffs & exitCode consistently with Claude/Codex/ACP. */
+    this.toolMeta = new Map()
     /** Current DSH turn (from `turn/start`); used to keep native attempt ids unique across turns. */
     this.turn = 0
     /** Unknown event types already reported for this session: one row per kind, never one per occurrence. */
     this.unknown = new Set()
   }
   expectInput(inputId,text,origin) { this.expectedInput = {inputId,text,...(origin?{origin}:{})} }
-  notice(code) { this.emit({ kind: 'notice', tone: 'error', code }) }
+  notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
     if (frame?.type === 'start') {
       if (frame.attemptId === this.attempt) return
@@ -62,7 +65,14 @@ export class DshProjector {
     if (c?.type === 'reasoning-delta' && typeof c.text === 'string') { this.reasoning += c.text; this.emit({ kind: 'reasoning', messageId: this.messageId, content: { kind: 'text', text: c.text } }) }
   }
   reconcile(full, previous, kind, messageId) {
-    if (!full.startsWith(previous)) { this.notice('E_DSH_STREAM_MISMATCH'); return }
+    if (!full.startsWith(previous)) {
+      // Reasoning is folded process text, and providers (OpenAI Responses reasoning summaries) persist it with different
+      // separators than they stream: never a user-facing error. Answer text only fails when something is really missing;
+      // a stream that carries extra trailing whitespace over the persisted message loses nothing.
+      if (kind === 'reasoning') return
+      if (previous.startsWith(full) && previous.slice(full.length).trim() === '') return
+      this.notice('E_DSH_STREAM_MISMATCH', { part: kind, streamed: previous.length, persisted: full.length, common: commonPrefix(full, previous) }); return
+    }
     const suffix = full.slice(previous.length)
     if (!suffix) return
     this.emit(kind === 'text_delta' ? { kind, messageId, text: suffix } : { kind, messageId, content: { kind: 'text', text: suffix } })
@@ -107,19 +117,52 @@ export class DshProjector {
       }
     }
     if (event.type === 'assistant/attempt' && this.attempt !== undefined) { this.notice('E_DSH_ATTEMPT_FAILED'); this.attempt = undefined; this.text = ''; this.reasoning = '' }
-    if(event.type==='tool/ptc-dispatch-start'&&d.subCallId){this.tools.add(String(d.subCallId));this.emit({kind:'tool_call_started',callId:String(d.subCallId),tool:String(d.name),...(d.arguments===undefined||d.arguments===null?{}:{input:typeof d.arguments==='string'?d.arguments:JSON.stringify(d.arguments)})})}
-    if(event.type==='tool/ptc-dispatch'&&d.subCallId){this.tools.delete(String(d.subCallId));this.emit({kind:'tool_call_ended',callId:String(d.subCallId),result:d.isError?'failed':'ok',content:[{type:'text',text:textOf(d.content)}]})}
-    if(event.type==='compaction/start')this.emit({kind:'compaction_started'})
-    if(event.type==='compaction/end')this.emit({kind:'compaction_ended',outcome:d.error?'failed':'completed'})
-    if (event.type === 'tool/call' && d.callId !== undefined) {
-      this.tools.add(String(d.callId))
-      this.emit({ kind: 'tool_call_started', callId: String(d.callId), tool: String(d.name ?? 'tool'), ...(d.arguments===undefined||d.arguments===null?{}:{input:typeof d.arguments==='string'?d.arguments:JSON.stringify(d.arguments)}) })
+    const emitToolStart = (rawId, rawName, rawArgs) => {
+      const callId = String(rawId)
+      const tool = String(rawName ?? 'tool')
+      const hasArgs = rawArgs !== undefined && rawArgs !== null
+      const inputStr = !hasArgs ? undefined : typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs)
+      const canon = canonicalizeToolStart(tool, hasArgs ? rawArgs : undefined)
+      this.tools.add(callId)
+      this.toolMeta.set(callId, { tool, args: hasArgs ? rawArgs : undefined })
+      this.emit({
+        kind: 'tool_call_started',
+        callId,
+        tool,
+        toolKind: canon.toolKind,
+        ...(canon.server ? { server: canon.server, toolName: canon.toolName } : {}),
+        ...(canon.title ? { title: canon.title } : {}),
+        ...(canon.locations ? { locations: canon.locations } : {}),
+        ...(inputStr !== undefined ? { input: inputStr } : {}),
+      })
     }
+    const emitToolEnd = (rawId, isError, rawContent, rawExitCode) => {
+      const callId = String(rawId)
+      this.tools.delete(callId)
+      const meta = this.toolMeta.get(callId)
+      this.toolMeta.delete(callId)
+      const rawText = textOf(rawContent)
+      const bounded = boundText(rawText, 131_072, { mode: 'head-tail' })
+      const diffs = meta ? deriveDiffs(meta.tool, meta.args) : []
+      this.emit({
+        kind: 'tool_call_ended',
+        callId,
+        result: isError ? 'failed' : 'ok',
+        content: [{ type: 'text', text: bounded.text }],
+        ...(diffs.length > 0 ? { diff: diffs } : {}),
+        ...(typeof rawExitCode === 'number' ? { exitCode: rawExitCode } : {}),
+      })
+    }
+    if (event.type === 'tool/ptc-dispatch-start' && d.subCallId) { emitToolStart(d.subCallId, d.name, d.arguments) }
+    if (event.type === 'tool/ptc-dispatch' && d.subCallId) { emitToolEnd(d.subCallId, Boolean(d.isError), d.content, d.exitCode) }
+    if (event.type === 'compaction/start') this.emit({ kind: 'compaction_started' })
+    if (event.type === 'compaction/end') this.emit({ kind: 'compaction_ended', outcome: d.error ? 'failed' : 'completed' })
+    if (event.type === 'tool/call' && d.callId !== undefined) { emitToolStart(d.callId, d.name, d.arguments) }
     if (event.type === 'tool/result') {
       const id = d.callId ?? d.message?.toolCallId
-      if (id !== undefined) { this.tools.delete(String(id)); this.emit({ kind: 'tool_call_ended', callId: String(id), result: d.error || d.message?.isError === true ? 'failed' : 'ok', content: [{ type: 'text', text: textOf(d.message?.content) }] }) }
+      if (id !== undefined) emitToolEnd(id, Boolean(d.error || d.message?.isError === true), d.message?.content, d.exitCode ?? d.message?.exitCode)
     }
-    if (event.type === 'turn/end') { this.running = false; this.tools.clear(); this.attempt = undefined; this.emit({ kind: 'turn_ended', outcome: outcomeOf(d.reason) }); return }
+    if (event.type === 'turn/end') { this.running = false; this.tools.clear(); this.toolMeta.clear(); this.attempt = undefined; this.emit({ kind: 'turn_ended', outcome: outcomeOf(d.reason) }); return }
     // Runtime bookkeeping stays out of the transcript entirely (its user-visible effects are mapped above).
     // DSH's session-title service names the conversation (auto LLM title or an explicit rename in its UI): forward it as a
     // title event so the node can adopt the ENGINE's name instead of the platform inventing one.

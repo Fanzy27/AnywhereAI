@@ -9,9 +9,10 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('event'), event: SessionEventSchema }),
   looseObject({ type: z.literal('meta'), session: SessionMetaSchema }),
   looseObject({ type: z.literal('queue'), queue: SessionQueueStateSchema }),
-  looseObject({ type: z.literal('reset'), resetSeq: Seq }),
+  looseObject({ type: z.literal('reset'), resetSeq: Seq, sessionId: Id.optional() }),
   looseObject({ type: z.literal('subscribed'), sessionId: Id, asOfSeq: Seq }),
   looseObject({ type: z.literal('snapshot_required'), reason: z.string().max(200), asOfSeq: Seq }),
   looseObject({ type: z.literal('closing'), reason: z.string().max(200) }),
+  looseObject({ type: z.literal('device_presence'), deviceId: Id, online: z.boolean(), revision: Seq.optional(), at: z.number().int().optional() }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

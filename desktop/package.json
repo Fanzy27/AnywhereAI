@@ -9,10 +9,10 @@
     "web": "npm --prefix ../web run build",
     "start": "npm run web && electron .",
     "dev": "electron . --dev",
-    "dist": "npm run web && electron-builder",
-    "dist:mac": "npm run web && electron-builder --mac",
-    "dist:win": "npm run web && electron-builder --win",
-    "dist:linux": "npm run web && electron-builder --linux",
+    "dist": "node scripts/runtime.mjs && npm run web && electron-builder",
+    "dist:mac": "node scripts/runtime.mjs && npm run web && electron-builder --mac",
+    "dist:win": "node scripts/runtime.mjs && npm run web && electron-builder --win",
+    "dist:linux": "node scripts/runtime.mjs && npm run web && electron-builder --linux",
     "icons": "node scripts/make-icons.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
@@ -23,12 +23,66 @@
   "build": {
     "appId": "app.anywhereai.desktop",
     "productName": "AnywhereAI",
-    "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["src/**/*", "package.json"],
-    "extraResources": [{ "from": "../web/dist", "to": "web" }, { "from": "runtime", "to": "runtime" }, { "from": "../node/dist", "to": "node/dist" }],
-    "mac": { "category": "public.app-category.productivity", "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }], "hardenedRuntime": true, "gatekeeperAssess": false, "entitlements": "build/entitlements.mac.plist", "entitlementsInherit": "build/entitlements.mac.plist" },
-    "win": { "target": [{ "target": "nsis", "arch": ["x64", "arm64"] }] },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true },
-    "linux": { "target": ["AppImage", "deb"], "category": "Office" }
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "runtime",
+        "to": "runtime"
+      },
+      {
+        "from": "../node/dist",
+        "to": "node/dist"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office"
+    },
+    "beforePack": "scripts/check-runtime.cjs"
   }
 }

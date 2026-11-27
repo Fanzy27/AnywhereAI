@@ -42,15 +42,51 @@ export function mapProviderModel(entry) {
   }
 }
 
-/** The configured model, as a one-entry catalogue: the honest fallback when the provider cannot be asked. */
+/**
+ * Effort levels the operator declares for the configured model (`AA_MODEL_EFFORTS=low,medium,high`, default
+ * `AA_MODEL_EFFORT=medium`). Only for providers whose `/models` does not advertise them (e.g. OpenAI); a provider's own
+ * levels always win.
+ */
+export function configuredEfforts(env = process.env) {
+  const levels = String(env.AA_MODEL_EFFORTS || '').split(',').map((s) => s.trim()).filter(Boolean)
+  if (levels.length === 0) return undefined
+  const wanted = String(env.AA_MODEL_EFFORT || '').trim()
+  return { efforts: levels.map((id) => ({ id, name: titleCase(id) })), defaultEffort: levels.includes(wanted) ? wanted : levels[0] }
+}
+
+function withConfiguredEfforts(models, env) {
+  const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
+  const extra = configuredEfforts(env)
+  if (!id || !extra) return models
+  return models.map((m) => (m.id === id && !(Array.isArray(m.efforts) && m.efforts.length) ? { ...m, ...extra } : m))
+}
+
+/** Parse an explicit user-selected model list (`AA_MODEL_LIST=a,b,c`) when present. */
+export function configuredModelList(env = process.env) {
+  const raw = String(env.AA_MODEL_LIST || '').split(',').map((s) => s.trim()).filter(Boolean)
+  if (raw.length === 0) return undefined
+  const seen = new Set()
+  const out = []
+  for (const id of raw) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out.length ? out : undefined
+}
+
+/** The configured model(s), as a catalogue: the honest fallback when the provider cannot be asked. */
 export function fallbackCatalogue(env = process.env) {
   const id = env.AA_MODEL_ID || env.AA_CHIEF_MODEL || 'deepseek-flash'
-  return { models: [{ id, name: id }], model: id, source: 'static' }
+  const selected = configuredModelList(env)
+  const ids = selected ? [id, ...selected.filter((x) => x !== id)] : [id]
+  return { models: withConfiguredEfforts(ids.map((m) => ({ id: m, name: m })), env), model: id, source: 'static' }
 }
 
 /**
  * Discover the provider's real models. Returns `{ models, model, source }`; `models` entries carry `efforts`/`defaultEffort`
- * when the provider advertises them. Never throws.
+ * when the provider advertises them. When `AA_MODEL_LIST` is set, the returned catalogue respects the user's explicit
+ * selection while preserving rich metadata from the gateway for matching entries. Never throws.
  */
 export async function discoverProviderModels(env = process.env, fetchImpl = globalThis.fetch) {
   const baseUrl = env.AA_MODEL_BASE_URL || env.DEEPSEEK_BASE_URL
@@ -58,7 +94,8 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
   const keyEnv = env.AA_MODEL_KEY_ENV || 'AA_MODEL_API_KEY'
   const apiKey = env[keyEnv] || env.DEEPSEEK_API_KEY
   const configured = env.AA_MODEL_ID || env.AA_CHIEF_MODEL
-  const cacheKey = `${baseUrl}\u0000${configured ?? ''}`
+  const selected = configuredModelList(env)
+  const cacheKey = `${baseUrl}\u0000${configured ?? ''}\u0000${selected?.join(',') ?? ''}`
   const hit = cache.get(cacheKey)
   if (hit !== undefined && Date.now() - hit.at < CACHE_TTL_MS) return hit.value
   for (const url of modelListCandidates(baseUrl)) {
@@ -73,8 +110,14 @@ export async function discoverProviderModels(env = process.env, fetchImpl = glob
       const body = await res.json()
       const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : undefined
       if (!rows) continue
-      const models = rows.map(mapProviderModel).filter(Boolean)
-      if (models.length === 0) continue
+      const discovered = withConfiguredEfforts(rows.map(mapProviderModel).filter(Boolean), env)
+      if (discovered.length === 0) continue
+      let models = discovered
+      if (selected) {
+        const byId = new Map(discovered.map((m) => [m.id, m]))
+        const ordered = configured ? [configured, ...selected.filter((x) => x !== configured)] : selected
+        models = withConfiguredEfforts(ordered.map((id) => byId.get(id) ?? { id, name: id }), env)
+      }
       const value = {
         models,
         ...(configured && models.some((m) => m.id === configured) ? { model: configured } : {}),

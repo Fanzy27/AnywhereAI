@@ -1,0 +1,884 @@
+/**
+ * Claude Agent SDK structured session engine.
+ * Adapted from Orca's `src/main/claude/` (`claude-stream-json-connection.ts`, `claude-agent-sdk-control-requests.ts`,
+ * `claude-structured-inbound-control.ts`, `claude-subagent-task-frames.ts`) — stablyai/orca, MIT, Copyright (c) 2026 Lovecast Inc.
+ *
+ * Key upgrades over raw `--print` CLI spawning:
+ *  - Official `@anthropic-ai/claude-agent-sdk` `query()` streaming transport with `spawnClaudeCodeProcess` routed
+ *    through AnywhereAI's POSIX process-group supervisor (`spawnSupervisedProcess`) & optional ownership journal.
+ *  - First-class `canUseTool` policy: NEVER auto-approves `AskUserQuestion` or `ExitPlanMode` even in `full` mode;
+ *    honors AbortSignal so interrupted turns cleanly cancel pending UI requests.
+ *  - Live `supportedModels()`, `setModel()`, `setPermissionMode()`, `interrupt()`, and `getContextUsage()`.
+ *  - Full sub-agent task lifecycle (`task_started`, `task_progress`, `task_notification`) + `parent_tool_use_id` lineage.
+ *  - Non-blocking async transcript fork (`fs/promises`) and deterministic 128 KiB UTF-8 tool output bounding.
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
+import type {
+  CanUseTool,
+  Options as ClaudeSdkOptions,
+  PermissionMode as ClaudePermissionMode,
+  PermissionResult,
+  PermissionUpdate,
+  Query as ClaudeSdkQuery,
+  SDKUserMessage,
+  SpawnOptions,
+  SpawnedProcess,
+} from '@anthropic-ai/claude-agent-sdk'
+import {
+  boundText,
+  classifyFailure,
+  classifyTool,
+  DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+  type InputOrigin,
+  type SessionEventDraft,
+} from '@anywhereai/protocol'
+import { cleanEnv, findExecutable } from './env.ts'
+import { DraftEmitter } from './emitter.ts'
+import { ClaudeStreamProjection } from './claude-stream.ts'
+import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
+import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
+import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
+import type { AdapterSession, AdapterSessionState, AnswerInput, LaunchSpec, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
+
+export type NormalizedClaudeTaskType = 'agent' | 'shell' | 'workflow' | 'tool' | 'other'
+
+export interface ClaudeTaskClassification {
+  taskType: NormalizedClaudeTaskType
+  nativeType?: string
+  isSubagent: boolean
+  suppressed: boolean
+}
+
+/**
+ * Classify a Claude Code `system` `task_started` frame into a valid protocol `TaskTypeSchema` value
+ * and decide whether it represents a genuine subagent (adapted from Orca's `claude-subagent-task-frames.ts`).
+ * Background shells (`local_bash`), workflows, monitors, and ambient/skip-transcript housekeeping tasks
+ * are NEVER treated as subagents.
+ */
+export function classifyClaudeTaskFrame(msg: Record<string, unknown>): ClaudeTaskClassification {
+  const rawTaskType = typeof msg['task_type'] === 'string' && msg['task_type'].trim() !== '' ? msg['task_type'].trim() : undefined
+  const subagentType = typeof msg['subagent_type'] === 'string' && msg['subagent_type'].trim() !== '' ? msg['subagent_type'].trim() : undefined
+  const desc = typeof msg['description'] === 'string' ? msg['description'] : undefined
+  const isForkedCommand =
+    msg['subtype'] === 'task_started' &&
+    rawTaskType === 'local_agent' &&
+    msg['is_backgrounded'] === false &&
+    msg['spawn_depth'] === 1 &&
+    typeof msg['tool_use_id'] !== 'string' &&
+    desc?.startsWith('/') === true
+  const suppressed = !isForkedCommand && (msg['ambient'] === true || msg['skip_transcript'] === true)
+
+  let taskType: NormalizedClaudeTaskType
+  switch (rawTaskType) {
+    case 'agent':
+    case 'local_agent':
+    case 'remote_agent':
+    case 'local_subagent':
+    case 'subagent':
+    case 'teammate':
+    case 'in_process_teammate':
+      taskType = 'agent'
+      break
+    case 'local_bash':
+    case 'bash':
+    case 'shell':
+    case 'background_shell':
+      taskType = 'shell'
+      break
+    case 'workflow':
+    case 'local_workflow':
+      taskType = 'workflow'
+      break
+    case 'monitor':
+    case 'tool':
+      taskType = 'tool'
+      break
+    case undefined:
+      taskType = subagentType !== undefined ? 'agent' : 'other'
+      break
+    default:
+      taskType = 'other'
+      break
+  }
+
+  return {
+    taskType,
+    ...(rawTaskType !== undefined ? { nativeType: rawTaskType } : {}),
+    isSubagent: !suppressed && taskType === 'agent',
+    suppressed,
+  }
+}
+
+/** Tools that MUST always reach the user even when permission mode is `full` (Orca safety invariant). */
+export const NEVER_AUTO_APPROVE_TOOLS: ReadonlySet<string> = new Set(['AskUserQuestion', 'ExitPlanMode'])
+
+/** Read-only Claude tools that do not mutate files or execute commands. */
+export const CLAUDE_SDK_READ_TOOLS: ReadonlySet<string> = new Set([
+  'Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead',
+])
+
+let cachedSdkModule: Promise<typeof ClaudeSdkModule> | null = null
+export function loadClaudeAgentSdk(): Promise<typeof ClaudeSdkModule> {
+  cachedSdkModule ??= import('@anthropic-ai/claude-agent-sdk')
+  return cachedSdkModule
+}
+
+export function mapPermissionTierToClaudeMode(tier: PermissionTier | undefined): ClaudePermissionMode {
+  if (tier === 'full') return 'bypassPermissions'
+  if (tier === 'read') return 'plan'
+  return 'acceptEdits'
+}
+
+interface PendingPermission {
+  resolve(res: PermissionResult): void
+  toolName: string
+  input: Record<string, unknown>
+  suggestions?: PermissionUpdate[]
+}
+
+/** Async push-pull queue feeding `SDKUserMessage` into `query({ prompt })`. */
+class UserMessageQueue {
+  private readonly items: SDKUserMessage[] = []
+  private waiter: ((result: IteratorResult<SDKUserMessage>) => void) | undefined
+  private closed = false
+
+  push(text: string, opts: { priority?: 'now' | 'next' | 'later'; sessionId?: string } = {}): void {
+    if (this.closed) return
+    const msg: SDKUserMessage = {
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text }] },
+      parent_tool_use_id: null,
+      ...(opts.priority ? { priority: opts.priority } : {}),
+      ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
+    }
+    if (this.waiter) {
+      const w = this.waiter
+      this.waiter = undefined
+      w({ value: msg, done: false })
+    } else {
+      this.items.push(msg)
+    }
+  }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+    if (this.waiter) {
+      const w = this.waiter
+      this.waiter = undefined
+      w({ value: undefined as unknown as SDKUserMessage, done: true })
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage, void> {
+    while (true) {
+      if (this.items.length > 0) {
+        yield this.items.shift()!
+        continue
+      }
+      if (this.closed) return
+      const next = await new Promise<IteratorResult<SDKUserMessage>>((resolve) => {
+        this.waiter = resolve
+      })
+      if (next.done) return
+      yield next.value
+    }
+  }
+}
+
+export interface ClaudeSdkSessionDeps {
+  spec: LaunchSpec
+  idleReclaimMs: number
+  ownership?: ProviderOwnershipJournal
+  queryImpl?: typeof ClaudeSdkModule.query
+}
+
+function claudeConfigDirFor(spec: LaunchSpec): string {
+  const env = cleanEnv(process.env, spec.env ?? {})
+  return env['CLAUDE_CONFIG_DIR'] ?? join(env['HOME'] ?? homedir(), '.claude')
+}
+
+export function findClaudeTranscriptPath(spec: LaunchSpec, engineRef: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]+$/u.test(engineRef)) return undefined
+  const projects = join(claudeConfigDirFor(spec), 'projects')
+  let dirs: string[]
+  try {
+    dirs = readdirSync(projects, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => join(projects, d.name))
+  } catch {
+    return undefined
+  }
+  for (const dir of dirs) {
+    const file = join(dir, `${engineRef}.jsonl`)
+    if (existsSync(file)) return file
+  }
+  return undefined
+}
+
+/** Non-blocking atomic clone of a Claude JSONL transcript to a new session UUID. */
+export async function cloneClaudeTranscriptAsync(sourcePath: string, sourceId: string): Promise<string> {
+  const forkRef = randomUUID()
+  const target = join(dirname(sourcePath), `${forkRef}.jsonl`)
+  const pending = `${target}.pending`
+  const oldField = `"sessionId":${JSON.stringify(sourceId)}`
+  const newField = `"sessionId":${JSON.stringify(forkRef)}`
+  const body = await readFile(sourcePath, 'utf8')
+  if (!body.includes(oldField)) {
+    throw Object.assign(new Error('Claude transcript has no session id'), { code: 'E_FORK_UNSUPPORTED' })
+  }
+  const rewritten = body.split(oldField).join(newField)
+  try {
+    await writeFile(pending, rewritten, { mode: 0o600 })
+    await rename(pending, target)
+  } catch (err) {
+    await unlink(pending).catch(() => undefined)
+    throw err
+  }
+  return forkRef
+}
+
+export class ClaudeSdkSession implements AdapterSession {
+  readonly sessionId: string
+  private readonly emitter: DraftEmitter
+  private readonly stream = new ClaudeStreamProjection()
+  private readonly deps: ClaudeSdkSessionDeps
+  private readonly inbox = new UserMessageQueue()
+  private readonly pending = new Map<string, PendingPermission>()
+  private readonly activeTaskIds = new Set<string>()
+  private readonly excludedTaskIds = new Set<string>()
+  private readonly toolParents = new Map<string, string[]>()
+  private readonly subagentCatalog = new Map<string, { taskId: string; name?: string; parentId: string; depth: number; status: 'running' | 'done' | 'failed' | 'stopped' }>()
+  private readonly taskToChildId = new Map<string, string>()
+  private readonly idWaiters: Array<(id: string | undefined) => void> = []
+  private idleWaiters: Array<() => void> = []
+  private queryHandle: ClaudeSdkQuery | undefined
+  private supervised: SupervisedProcess | undefined
+  private ownershipHandle: OwnershipHandle | undefined
+  private engineId: string | undefined
+  private mode: PermissionTier = 'write'
+  private running = false
+  private dead = false
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private contextWindow: number | undefined
+
+  constructor(sessionId: string, deps: ClaudeSdkSessionDeps) {
+    this.sessionId = sessionId
+    this.deps = deps
+    this.emitter = new DraftEmitter(sessionId)
+  }
+
+  engineRef(): string | undefined { return this.engineId }
+  whenEngineRef(): Promise<string | undefined> {
+    if (this.engineId !== undefined || this.dead) return Promise.resolve(this.engineId)
+    return new Promise((resolve) => this.idWaiters.push(resolve))
+  }
+  state(): AdapterSessionState { return this.dead ? 'closed' : this.running ? 'running' : 'idle' }
+  canSteer(): boolean { return this.running && !this.dead }
+  activeTasks(): number { return this.activeTaskIds.size }
+  pendingRequests(): number { return this.pending.size }
+  onEvent(cb: (draft: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
+
+  async start(opts: OpenOptions): Promise<void> {
+    this.mode = opts.mode ?? 'write'
+    const bin = findExecutable(this.deps.spec.command)
+    if (!bin && !this.deps.queryImpl) {
+      throw Object.assign(new Error(`${this.deps.spec.command}: not found`), { code: 'NOT_FOUND' })
+    }
+    if (opts.engineRef) this.resolveEngineId(opts.engineRef)
+
+    const queryFn = this.deps.queryImpl ?? (await loadClaudeAgentSdk()).query
+    const env = cleanEnv(process.env, this.deps.spec.env ?? {})
+    const permMode = mapPermissionTierToClaudeMode(this.mode)
+
+    const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
+
+    const spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {
+      const mergedEnv: NodeJS.ProcessEnv = { ...env, ...spawnOpts.env }
+      const cmd = bin ?? spawnOpts.command
+      const args = [...(this.deps.spec.args ?? []), ...spawnOpts.args]
+      const proc = spawnSupervisedProcess({
+        command: cmd,
+        args,
+        cwd: spawnOpts.cwd ?? opts.cwd,
+        env: mergedEnv,
+        lifetime: 'session',
+        closeRequest: 'stdin-end-and-sigterm',
+      })
+      this.supervised = proc
+      if (this.deps.ownership) {
+        void proc.pgid.then((pgid) => {
+          if (pgid && !this.dead) {
+            this.ownershipHandle = this.deps.ownership!.register({
+              pgid,
+              agentId: 'claude',
+              sessionId: this.sessionId,
+            })
+          }
+        })
+      }
+      if (spawnOpts.signal) {
+        if (spawnOpts.signal.aborted) {
+          void proc.stop({ immediate: true })
+        } else {
+          spawnOpts.signal.addEventListener('abort', () => { void proc.stop() }, { once: true })
+        }
+      }
+      return proc.child as unknown as SpawnedProcess
+    }
+
+    const sdkOptions: ClaudeSdkOptions = {
+      cwd: opts.cwd,
+      env,
+      includePartialMessages: true,
+      permissionMode: permMode,
+      ...(permMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
+      ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
+      ...(opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
+      ...(opts.engineRef ? { resume: opts.engineRef } : {}),
+      ...(opts.system ? { systemPrompt: { type: 'preset', preset: 'claude_code', append: opts.system } } : {}),
+      ...(bin ? { pathToClaudeCodeExecutable: bin } : {}),
+      canUseTool,
+      spawnClaudeCodeProcess,
+    }
+
+    this.queryHandle = queryFn({
+      prompt: this.inbox,
+      options: sdkOptions,
+    })
+
+    void this.pumpStream(this.queryHandle)
+    this.bumpIdle()
+  }
+
+  private async handleCanUseTool(
+    toolName: string,
+    input: Record<string, unknown>,
+    ctx: {
+      signal: AbortSignal
+      suggestions?: PermissionUpdate[]
+      decisionReason?: string
+      toolUseID: string
+      agentID?: string
+    },
+  ): Promise<PermissionResult> {
+    const path = ctx.agentID ? [ctx.agentID] : []
+    const mustAsk = NEVER_AUTO_APPROVE_TOOLS.has(toolName)
+
+    if (!mustAsk && (this.mode === 'full' || (this.mode === 'read' && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
+      return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
+    }
+
+    const requestId = randomUUID()
+    const isQuestion = toolName === 'AskUserQuestion'
+    let parsedQuestions: ReturnType<typeof claudeQuestions>['questions'] | undefined
+    if (isQuestion) {
+      try {
+        parsedQuestions = claudeQuestions(input).questions
+      } catch {
+        this.emitter.emit({ kind: 'notice', tone: 'error', code: 'E_CLAUDE_QUESTION_SCHEMA' }, path)
+        return { behavior: 'deny', message: 'Invalid question schema', toolUseID: ctx.toolUseID }
+      }
+    }
+
+    if (isQuestion && parsedQuestions) {
+      this.emitter.emit({
+        kind: 'app_request',
+        requestId,
+        type: 'claude/AskUserQuestion',
+        requestKind: 'question',
+        callId: ctx.toolUseID,
+        action: parsedQuestions[0]?.text ?? 'AskUserQuestion',
+        questions: parsedQuestions,
+      }, path)
+    } else {
+      const hasSuggestions = Array.isArray(ctx.suggestions) && ctx.suggestions.length > 0
+      const sem = classifyTool(toolName, input)
+      const detail = ctx.decisionReason ?? sem.target ?? (Object.keys(input).length > 0 ? boundText(JSON.stringify(input), 2_000, { mode: 'head' }).text : undefined)
+      this.emitter.emit({
+        kind: 'app_request',
+        requestId,
+        type: 'claude.can_use_tool',
+        requestKind: 'approval',
+        callId: ctx.toolUseID,
+        action: toolName,
+        ...(detail ? { detail } : {}),
+        optionsSource: 'synthesized',
+        options: [
+          { id: 'allow', kind: 'allow_once', name: 'Allow once' },
+          ...(hasSuggestions ? [{ id: 'always', kind: 'allow_always', name: 'Always allow' }] : []),
+          { id: 'deny', kind: 'deny', name: 'Deny' },
+        ],
+      }, path)
+    }
+
+    return new Promise<PermissionResult>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.pending.delete(requestId)) return
+        this.emitter.emit({ kind: 'app_request_cancelled', requestId }, path)
+        resolve({ behavior: 'deny', message: 'Turn cancelled', interrupt: false, toolUseID: ctx.toolUseID })
+      }
+      if (ctx.signal.aborted) {
+        onAbort()
+        return
+      }
+      ctx.signal.addEventListener('abort', onAbort, { once: true })
+      this.pending.set(requestId, {
+        toolName,
+        input,
+        ...(ctx.suggestions ? { suggestions: ctx.suggestions } : {}),
+        resolve: (res) => {
+          ctx.signal.removeEventListener('abort', onAbort)
+          resolve({ ...res, toolUseID: ctx.toolUseID })
+        },
+      })
+    })
+  }
+
+  private async pumpStream(q: ClaudeSdkQuery): Promise<void> {
+    try {
+      for await (const rawMsg of q) {
+        if (this.dead) break
+        this.onSdkMessage(rawMsg as unknown as Record<string, unknown>)
+      }
+      if (!this.dead) {
+        this.finishDead(0, 'stream ended')
+      }
+    } catch (err) {
+      if (!this.dead) {
+        const message = err instanceof Error ? err.message : String(err)
+        this.finishDead(1, message)
+      }
+    }
+  }
+
+  private pathOfParent(parentId: string | undefined): string[] {
+    if (!parentId) return []
+    return [...(this.toolParents.get(parentId) ?? []), parentId]
+  }
+
+  /** Read-only subagent catalog for the inspector sidebar (agent tasks only; never includes background shells). */
+  async listSubagents(): Promise<SubagentListOutcome> {
+    const parentsWithKids = new Set<string>()
+    for (const r of this.subagentCatalog.values()) parentsWithKids.add(r.parentId)
+    const rows = [...this.subagentCatalog.entries()].map(([id, r]) => ({
+      id,
+      ...(r.name !== undefined ? { name: r.name } : {}),
+      mode: 'one-shot' as const,
+      activity: (r.status === 'running' ? 'running' : 'inactive') as 'running' | 'inactive',
+      parentId: r.parentId,
+      depth: r.depth,
+      hasChildren: parentsWithKids.has(id),
+    }))
+    return { supported: rows.length > 0, subagents: rows }
+  }
+
+  private onSdkMessage(msg: Record<string, unknown>): void {
+    const type = typeof msg['type'] === 'string' ? msg['type'] : ''
+    const parentId = typeof msg['parent_tool_use_id'] === 'string' && msg['parent_tool_use_id'] ? msg['parent_tool_use_id'] : undefined
+    const path = this.pathOfParent(parentId)
+
+    if (typeof msg['session_id'] === 'string' && msg['session_id'] && !this.engineId) {
+      this.resolveEngineId(msg['session_id'])
+    }
+
+    if (type === 'stream_event' || type === 'assistant') {
+      for (const body of this.stream.project(msg, path)) {
+        if (body.kind === 'tool_call_started' && typeof body.callId === 'string') {
+          this.toolParents.set(body.callId, path)
+        }
+        this.emitter.emit(body, path)
+      }
+      return
+    }
+
+    if (type === 'user') {
+      const message = msg['message'] as { content?: unknown } | undefined
+      const content = Array.isArray(message?.content) ? message.content : []
+      for (const rawBlock of content) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue
+        const block = rawBlock as Record<string, unknown>
+        if (block['type'] !== 'tool_result' || typeof block['tool_use_id'] !== 'string') continue
+        const rawOut = extractToolResultText(block['content'])
+        const bounded = rawOut !== undefined ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES) : undefined
+        this.emitter.emit({
+          kind: 'tool_call_ended',
+          callId: block['tool_use_id'],
+          result: block['is_error'] === true ? 'failed' : 'ok',
+          ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded.text }] } : {}),
+        }, path)
+      }
+      return
+    }
+
+    if (type === 'system') {
+      const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
+      if (sub === 'init') {
+        if (typeof msg['session_id'] === 'string' && msg['session_id']) this.resolveEngineId(msg['session_id'])
+        if (typeof msg['model'] === 'string' && msg['model']) this.emitter.emit({ kind: 'model', model: msg['model'] })
+      } else if (sub === 'status') {
+        if (msg['status'] === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
+      } else if (sub === 'compact_boundary') {
+        this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
+      } else if (sub === 'task_started' && typeof msg['task_id'] === 'string') {
+        const taskId = msg['task_id']
+        const classified = classifyClaudeTaskFrame(msg)
+        if (classified.suppressed) {
+          this.excludedTaskIds.add(taskId)
+          return
+        }
+        this.activeTaskIds.add(taskId)
+        const toolUseId = typeof msg['tool_use_id'] === 'string' && msg['tool_use_id'] !== '' ? msg['tool_use_id'] : undefined
+        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? msg['description'].trim() : undefined
+        const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
+        if (classified.isSubagent && childId !== undefined) {
+          const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
+          this.taskToChildId.set(taskId, childId)
+          this.subagentCatalog.set(childId, {
+            taskId,
+            ...(description !== undefined ? { name: description } : {}),
+            parentId: parentOwnerId,
+            depth: path.length + 1,
+            status: 'running',
+          })
+          this.emitter.emit({ kind: 'session_linked', parent: parentOwnerId, child: childId, via: 'tool_call' }, path)
+        }
+        this.emitter.emit({
+          kind: 'task_started',
+          taskId,
+          taskType: classified.taskType,
+          ...(classified.nativeType !== undefined ? { nativeType: classified.nativeType } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(toolUseId !== undefined ? { toolCallId: toolUseId } : {}),
+          ...(childId !== undefined ? { childSessionId: childId } : {}),
+          background: msg['background'] === true || msg['is_backgrounded'] === true,
+        }, path)
+      } else if (sub === 'task_progress' && typeof msg['task_id'] === 'string') {
+        const taskId = msg['task_id']
+        if (this.excludedTaskIds.has(taskId)) return
+        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? msg['description'].trim() : undefined
+        this.emitter.emit({
+          kind: 'task_updated',
+          taskId,
+          status: 'running',
+          ...(description !== undefined ? { description } : {}),
+        }, path)
+      } else if (sub === 'task_notification' && typeof msg['task_id'] === 'string') {
+        const taskId = msg['task_id']
+        if (this.excludedTaskIds.delete(taskId)) return
+        this.activeTaskIds.delete(taskId)
+        const st = msg['status']
+        const finalStatus = st === 'completed' ? 'completed' : st === 'stopped' ? 'stopped' : 'failed'
+        const childId = this.taskToChildId.get(taskId)
+        if (childId !== undefined) {
+          const rec = this.subagentCatalog.get(childId)
+          if (rec !== undefined) rec.status = finalStatus === 'completed' ? 'done' : finalStatus
+        }
+        this.emitter.emit({
+          kind: 'task_ended',
+          taskId,
+          status: finalStatus,
+          ...(typeof msg['summary'] === 'string' ? { summary: msg['summary'] } : {}),
+        }, path)
+      }
+      return
+    }
+
+    if (type === 'result') {
+      this.stream.reset()
+      this.toolParents.clear()
+      this.emitResultUsage(msg)
+      const isErr = msg['is_error'] === true
+      const sub = typeof msg['subtype'] === 'string' ? msg['subtype'] : ''
+      const errText = extractResultError(msg)
+      const aborted = sub === 'error_during_execution' && /interrupt|abort|cancel/i.test(errText)
+      const outcome = !isErr && sub === 'success'
+        ? { kind: 'completed' as const }
+        : aborted
+          ? { kind: 'aborted' as const }
+          : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText || sub || 'Claude turn failed' }
+      this.running = false
+      this.emitter.emit({ kind: 'turn_ended', outcome })
+      this.notifyIdle()
+      this.bumpIdle()
+      // Best-effort refresh of real context usage window after turn settles
+      void this.refreshContextUsage()
+    }
+  }
+
+  private emitResultUsage(msg: Record<string, unknown>): void {
+    const usage = msg['usage'] as Record<string, unknown> | undefined
+    const modelUsage = msg['modelUsage'] as Record<string, Record<string, unknown>> | undefined
+    if (modelUsage) {
+      for (const entry of Object.values(modelUsage)) {
+        if (typeof entry?.['contextWindow'] === 'number' && entry['contextWindow'] > 0) {
+          this.contextWindow = entry['contextWindow']
+          break
+        }
+      }
+    }
+    if (!usage) return
+    const input = num(usage['input_tokens']) ?? 0
+    const output = num(usage['output_tokens']) ?? 0
+    const cacheRead = num(usage['cache_read_input_tokens']) ?? 0
+    const cacheCreate = num(usage['cache_creation_input_tokens']) ?? 0
+    const totalContext = input + cacheRead + cacheCreate
+    const win = this.contextWindow ?? null
+    const pct = win && win > 0 ? Math.round((totalContext / win) * 1000) / 10 : null
+    this.emitter.emit({
+      kind: 'usage',
+      usage: {
+        context: { tokens: totalContext > 0 ? totalContext : null, contextWindow: win, percent: pct },
+        tokens: { input, output, ...(cacheRead > 0 ? { cached: cacheRead } : {}) },
+      },
+    })
+  }
+
+  private async refreshContextUsage(): Promise<void> {
+    if (!this.queryHandle || this.dead) return
+    try {
+      const fn = (this.queryHandle as unknown as { getContextUsage?: () => Promise<Record<string, unknown>> }).getContextUsage
+      if (typeof fn !== 'function') return
+      const res = await fn.call(this.queryHandle)
+      const total = num(res?.['totalTokens'])
+      const max = num(res?.['maxTokens'])
+      const pct = num(res?.['percentage'])
+      if (max && max > 0) this.contextWindow = max
+      if (total !== undefined && max !== undefined && max > 0) {
+        this.emitter.emit({
+          kind: 'usage',
+          usage: {
+            context: { tokens: total, contextWindow: max, percent: pct ?? Math.round((total / max) * 1000) / 10 },
+          },
+        })
+      }
+    } catch { /* older CLI may not implement get_context_usage */ }
+  }
+
+  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+    if (this.dead) throw new Error('Claude SDK session is closed')
+    clearTimeout(this.idleTimer)
+    this.running = true
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    this.emitter.emit({ kind: 'turn_started' })
+    this.inbox.push(text, { ...(this.engineId ? { sessionId: this.engineId } : {}) })
+  }
+
+  async steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
+    if (!this.running || this.dead) return false
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    this.inbox.push(text, { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    return true
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.queryHandle || this.dead) return
+    try { await this.queryHandle.interrupt() } catch { /* ignore */ }
+  }
+
+  async answer(requestId: string, input: AnswerInput): Promise<boolean> {
+    const entry = this.pending.get(requestId)
+    if (!entry) return false
+    this.pending.delete(requestId)
+    const allow = input.answers !== undefined ||
+      (input.optionId !== undefined
+        ? input.optionId === 'allow' || input.optionId === 'always'
+        : input.decision === 'allow_once' || input.decision === 'allow_always')
+    if (allow) {
+      let updatedInput: Record<string, unknown> = entry.input
+      if (entry.toolName === 'AskUserQuestion') {
+        try {
+          updatedInput = claudeQuestionInput(entry.input, input.answers)
+        } catch {
+          entry.resolve({ behavior: 'deny', message: 'Invalid question answer', decisionClassification: 'user_reject' })
+          return true
+        }
+      }
+      const always = input.decision === 'allow_always' || input.optionId === 'always'
+      entry.resolve({
+        behavior: 'allow',
+        updatedInput,
+        ...(always && entry.suggestions ? { updatedPermissions: entry.suggestions } : {}),
+        decisionClassification: always ? 'user_permanent' : 'user_temporary',
+      })
+    } else {
+      entry.resolve({
+        behavior: 'deny',
+        message: 'User denied tool call',
+        decisionClassification: 'user_reject',
+      })
+    }
+    return true
+  }
+
+  /** Live model switching without restarting the underlying Claude CLI process. */
+  async setModel(model: string | null | undefined): Promise<void> {
+    if (!this.queryHandle || this.dead) return
+    await this.queryHandle.setModel(model && model !== 'default' ? model : undefined)
+    if (model) this.emitter.emit({ kind: 'model', model })
+  }
+
+  /** Live permission tier switching without restarting the process. */
+  async setPermissionTier(tier: PermissionTier): Promise<void> {
+    this.mode = tier
+    if (!this.queryHandle || this.dead) return
+    await this.queryHandle.setPermissionMode(mapPermissionTierToClaudeMode(tier))
+  }
+
+  /** Query live model catalogue from the active SDK session (`supportedModels()`). */
+  async supportedModels(): Promise<ModelInfo[] | undefined> {
+    if (!this.queryHandle || this.dead) return undefined
+    try {
+      const list = await this.queryHandle.supportedModels()
+      return mapSdkModels(list)
+    } catch {
+      return undefined
+    }
+  }
+
+  async fork(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }> {
+    void boundary
+    if (this.dead) throw Object.assign(new Error('Claude session is closed'), { code: 'E_FORK_UNSUPPORTED' })
+    const sourceId = await this.whenEngineRef()
+    if (!sourceId) throw Object.assign(new Error('Claude session has no engine id yet'), { code: 'E_FORK_UNSUPPORTED' })
+    if (this.running) await this.waitIdle(15_000)
+    const sourcePath = findClaudeTranscriptPath(this.deps.spec, sourceId)
+    if (!sourcePath) throw Object.assign(new Error('Claude has not persisted this session yet'), { code: 'E_FORK_UNSUPPORTED' })
+    const forkRef = await cloneClaudeTranscriptAsync(sourcePath, sourceId)
+    return { forkRef }
+  }
+
+  async close(): Promise<void> {
+    if (this.dead) return
+    clearTimeout(this.idleTimer)
+    this.dead = true
+    this.running = false
+    this.resolveEngineId(undefined)
+    for (const [reqId, p] of this.pending) {
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      p.resolve({ behavior: 'deny', message: 'Session closed' })
+    }
+    this.pending.clear()
+    this.activeTaskIds.clear()
+    this.inbox.close()
+    try { this.queryHandle?.close() } catch { /* ignore */ }
+    this.queryHandle = undefined
+    const sup = this.supervised
+    this.supervised = undefined
+    if (sup) await sup.stop().catch(() => undefined)
+    this.ownershipHandle?.remove()
+    this.ownershipHandle = undefined
+    this.notifyIdle()
+  }
+
+  private finishDead(code: number | null, reason?: string): void {
+    if (this.dead) return
+    clearTimeout(this.idleTimer)
+    this.dead = true
+    this.resolveEngineId(undefined)
+    for (const [reqId, p] of this.pending) {
+      this.emitter.emit({ kind: 'app_request_cancelled', requestId: reqId })
+      p.resolve({ behavior: 'deny', message: 'Runtime exited' })
+    }
+    this.pending.clear()
+    this.activeTaskIds.clear()
+    if (this.running) {
+      this.running = false
+      this.emitter.emit({
+        kind: 'turn_ended',
+        outcome: code === 0
+          ? { kind: 'completed' }
+          : { kind: 'failed', failure: 'runtime_exited', reason: reason ?? 'Claude exited' },
+      })
+    }
+    this.emitter.emit({ kind: 'exited', code, ...(reason ? { reason } : {}) })
+    this.ownershipHandle?.remove()
+    this.ownershipHandle = undefined
+    this.notifyIdle()
+  }
+
+  private resolveEngineId(id: string | undefined): void {
+    if (id !== undefined && this.engineId === undefined) this.engineId = id
+    while (this.idWaiters.length > 0) this.idWaiters.shift()!(this.engineId)
+  }
+
+  private waitIdle(ms: number): Promise<void> {
+    if (!this.running) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const done = (): void => { clearTimeout(timer); this.idleWaiters = this.idleWaiters.filter((x) => x !== onIdle) }
+      const onIdle = (): void => { done(); resolve() }
+      const timer = setTimeout(() => { done(); reject(Object.assign(new Error('Claude is still working; fork timed out'), { code: 'E_FORK_UNSUPPORTED' })) }, ms)
+      timer.unref()
+      this.idleWaiters.push(onIdle)
+    })
+  }
+
+  private notifyIdle(): void {
+    const ws = this.idleWaiters
+    this.idleWaiters = []
+    for (const w of ws) w()
+  }
+
+  private bumpIdle(): void {
+    clearTimeout(this.idleTimer)
+    if (this.deps.idleReclaimMs <= 0 || this.dead) return
+    this.idleTimer = setTimeout(() => {
+      if (!this.running && this.activeTaskIds.size === 0 && this.pending.size === 0) void this.close()
+      else this.bumpIdle()
+    }, this.deps.idleReclaimMs)
+    this.idleTimer.unref()
+  }
+}
+
+export function mapSdkModels(raw: ReadonlyArray<{ value?: unknown; displayName?: unknown; description?: unknown; supportedEffortLevels?: unknown; supportsEffort?: unknown }>): ModelInfo[] {
+  const out: ModelInfo[] = []
+  const seen = new Set<string>()
+  for (const m of raw) {
+    const id = typeof m.value === 'string' ? m.value : undefined
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const name = typeof m.displayName === 'string' && m.displayName ? m.displayName : id
+    const efforts = m.supportsEffort === false
+      ? undefined
+      : Array.isArray(m.supportedEffortLevels)
+        ? m.supportedEffortLevels.filter((x): x is string => typeof x === 'string')
+        : undefined
+    out.push({
+      id,
+      name,
+      ...(efforts && efforts.length > 0 ? { efforts } : {}),
+      ...(id === 'default' ? { default: true } : {}),
+    })
+  }
+  return out
+}
+
+function extractToolResultText(content: unknown): string | undefined {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return undefined
+  const parts: string[] = []
+  for (const c of content) {
+    if (typeof c === 'string') parts.push(c)
+    else if (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string') {
+      parts.push((c as { text: string }).text)
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
+function extractResultError(msg: Record<string, unknown>): string {
+  if (typeof msg['result'] === 'string' && msg['result']) return msg['result']
+  if (Array.isArray(msg['errors']) && msg['errors'].length > 0) {
+    return msg['errors'].map((e) => String(e)).join('; ')
+  }
+  return ''
+}
+
+function num(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}

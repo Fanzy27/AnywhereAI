@@ -5,8 +5,8 @@
  */
 import type { Frame } from './frames.ts'
 
-const SECRET_KEY = /^(device_?token|pairing_?code|token|access_?token|refresh_?token|id_?token|authorization|cookie|set-cookie|password|passwd|secret|api_?key|x-api-key|private_?key|ticket)$/i
-const SECRET_VALUE: readonly RegExp[] = [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, /\bsk-[A-Za-z0-9._-]{8,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g]
+const SECRET_KEY = /^(device_?token|pairing_?code|token|access_?token|user_?access_?token|refresh_?token|id_?token|bot_?token|app_?token|user_?token|api_?token|weflow_?token|oauth_?claim_?token|clawbot_?claim_?token|claim_?token|authorization|cookie|set-cookie|password|passwd|imap_?password|app_?password|secret|app_?secret|client_?secret|connector_?secret|api_?key|x-api-key|private_?key|ticket)$/i
+const SECRET_VALUE: readonly RegExp[] = [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, /\bsk-[A-Za-z0-9._-]{8,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g, /\bxox[bpa]-[A-Za-z0-9-]{10,}/g, /\bxapp-[A-Za-z0-9-]{10,}/g, /\bya29\.[A-Za-z0-9._-]{15,}/g]
 export const REDACTED = '[redacted]'
 
 function scrubString(s: string): string {

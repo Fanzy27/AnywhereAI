@@ -181,9 +181,9 @@ try {
   const toggle = page.getByRole('button', { name: 'Inspector', exact: true })
   const panelText = () => panel.innerText()
   const stored = () => page.evaluate(() => JSON.parse(localStorage.getItem('aa.inspector.v1') || '{}'))
-  const chip = (name) => page.locator('.wb-tabbar').getByRole('tab', { name, exact: false })
+  const actTab = (name) => page.locator('.orca-actbar').getByRole('tab', { name, exact: true })
 
-  await check('panel starts hidden; header toggle opens it at 360–400px on the right', async () => {
+  await check('panel starts hidden; header toggle opens Orca sidebar at 360–400px with single activity bar', async () => {
     await page.goto(base + '/#/chat/ses_insp')
     await page.locator('.chat-scroll').waitFor({ timeout: 15000 })
     await page.getByText('Root answer', { exact: true }).waitFor({ timeout: 15000 })
@@ -194,13 +194,15 @@ try {
     const box = await panel.boundingBox()
     assert.ok(box && box.width >= 360 && box.width <= 400, 'panel width ' + box?.width)
     assert.ok(box && box.x > 800, 'panel sits on the right side (' + box?.x + ')')
-    assert.equal(await panel.getAttribute('data-tab'), 'start')
-    assert.deepEqual(await stored(), { hidden: false, tab: 'start', manual: false, workbenchVersion: 1 })
-    assert.equal(await panel.locator('[data-testid=workbench-start] .wb-start-entry').count(), 4, 'DSH Start has real tool entry points')
-    assert.equal(await page.locator('.wb-tabbar').getByRole('tab', {name:'Start',exact:true}).count(), 1, 'Start is in the shared top strip')
-    await panel.getByRole('button', { name: 'More tools' }).click()
-    await panel.getByRole('menuitem', {name:'Subagents',exact:true}).click()
-    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'More tools opens Subagents tab')
+    assert.equal(await panel.getAttribute('data-tab'), 'files')
+    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 2 })
+    // Pure Orca right sidebar: single top activity bar (no legacy DSH wb-tabbar or duplicate rail).
+    assert.equal(await page.locator('.wb-tabbar').count(), 0, 'legacy DSH wb-tabbar is removed')
+    assert.equal(await page.locator('.orca-wb-rail').count(), 0, 'no duplicate second rail')
+    assert.equal(await page.locator('.orca-actbar [role="tab"]').count(), 5, '5 Orca activity bar icons')
+    assert.equal(await panel.locator('[data-testid="inspector-explorer"]').count(), 1, 'Explorer mounts by default')
+    await actTab('Subagents').click()
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'subagents', 'Activity bar opens Subagents')
   })
 
   await check('reading a file does NOT open the Files tab; clicking its path is the owner opening it (device body)', async () => {
@@ -233,33 +235,35 @@ try {
       { kind: 'tool_call_ended', callId: 'present_1', result: 'ok', content: [{ type: 'text', text: 'presented 2 files' }] },
     ])
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'presentation opens the Files tab')
-    await page.getByRole('button', {name:'Open Start tab',exact:true}).click()
-    await panel.getByRole('button', {name:'More tools'}).click()
-    await panel.getByRole('menuitem', {name:'Delivered files'}).click()
+    // Return from file preview to Orca Explorer to see the Delivered section.
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
     const presented = panel.locator('[data-testid="inspector-presented"]')
-    await waitFor(async () => (await presented.locator('button').count()) === 2, 'one row per presented path')
-    await presented.getByRole('button', { name: /report\.md/ }).click()
+    await waitFor(async () => (await presented.locator('.orca-fe-delivered-row').count()) === 2, 'one row per presented path')
+    await presented.locator('.orca-fe-delivered-row', { hasText: 'report.md' }).click()
     await waitFor(async () => (await panelText()).includes('from the device'), 'presented body from the device')
     assert.ok((await panelText()).includes('Presented by the agent'), 'delivery label')
     assert.equal(await panel.locator('.cx-file-view:visible').getAttribute('data-source'), 'agent')
   })
 
-  await check('the owner can browse the device and open any file from the panel (files/list + files read)', async () => {
-    await page.getByRole('button', {name:'Open Start tab',exact:true}).click()
-    await panel.getByRole('button', {name:/Workspace files/}).click()
-    const browser = panel.locator('[data-testid="inspector-browser"]:visible')
-    await browser.waitFor({ timeout: 8000 })
-    const input = browser.locator('.cx-browser-input')
-    await input.fill('/repo')
-    await input.press('Enter')
-    await waitFor(async () => (await browser.innerText()).includes('src'), 'directory listing')
-    await browser.getByRole('button', { name: 'src', exact: false }).click()
-    await waitFor(async () => (await browser.innerText()).includes('app.ts'), 'nested directory listing')
-    await browser.getByRole('button', { name: 'app.ts', exact: false }).click()
+  await check('the owner can browse the Orca expandable file tree and open any file (files/list + files read)', async () => {
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    const explorer = panel.locator('[data-testid="inspector-explorer"]:visible')
+    await explorer.waitFor({ timeout: 8000 })
+    const filterInput = explorer.locator('[data-explorer-query-input="files"]')
+    await filterInput.fill('/repo')
+    await filterInput.press('Enter')
+    const tree = explorer.locator('[data-testid="inspector-file-tree"]')
+    await waitFor(async () => (await tree.innerText()).includes('src'), 'root directory listing')
+    assert.ok((await tree.innerText()).includes('notes.md'), 'sibling file rendered in tree')
+    // Click folder row to expand IN PLACE inside the tree (Orca multi-level tree behavior).
+    await tree.getByRole('treeitem', { name: 'src', exact: true }).click()
+    await waitFor(async () => (await tree.innerText()).includes('app.ts'), 'nested directory expands inline')
+    assert.ok((await tree.innerText()).includes('notes.md'), 'parent sibling stays visible while folder is expanded')
+    await tree.getByRole('treeitem', { name: 'app.ts', exact: true }).click()
     await waitFor(async () => (await panelText()).includes('export const app = 1'), 'browsed file body')
     assert.ok((await panelText()).includes('/repo/src/app.ts'), 'browsed path is the active file')
     assert.ok((await panelText()).includes('Opened by you'))
-    assert.equal(await panel.locator('[data-testid="inspector-browser"]:visible').count(), 0, 'workspace listing is hidden when file tab opens')
+    assert.equal(await panel.locator('[data-testid="inspector-explorer"]:visible').count(), 0, 'explorer hides cleanly when file preview opens')
   })
 
   await check('a subagent appearing later switches the panel to the Subagents tab and lists it (merged with the API)', async () => {
@@ -293,7 +297,7 @@ try {
     if (process.env.AA_INSPECTOR_SCREENSHOT) await page.screenshot({ path: process.env.AA_INSPECTOR_SCREENSHOT })
   })
 
-  await check('clicking a row opens its lane transcript (quiet style) with name + mode in the header', async () => {
+  await check('clicking a row opens its lane transcript (Orca sheet header + switcher) with name + mode', async () => {
     await panel.locator('.cx-sub-row', { hasText: 'Reviewer' }).click()
     await waitFor(async () => (await panelText()).includes('child-A answer'), 'child lane transcript')
     const head = await panel.locator('.cx-sub-detail-head').innerText()
@@ -301,6 +305,11 @@ try {
     assert.ok(head.includes('Continuable'), 'header mode: ' + head)
     assert.equal(await panel.locator('.cx-sub-input').count(), 1, 'continuable subagent gets a composer')
     assert.equal(await panel.getByRole('button', { name: 'Back to subagent list' }).count(), 1)
+    // Orca NativeChatSubagentSheetHeader switcher lets users jump directly between subagents
+    await panel.locator('.orca-sub-switcher-trigger').click()
+    await panel.locator('.orca-sub-switcher-menu').waitFor({ timeout: 5000 })
+    assert.ok((await panel.locator('.orca-sub-switcher-menu [role="menuitemradio"]').count()) >= 3, 'switcher lists all subagents')
+    await panel.locator('.orca-sub-switcher-trigger').click()
   })
 
   await check('sending to a continuable subagent POSTs {text} and clears the composer with a toast', async () => {
@@ -346,7 +355,7 @@ try {
     const tabBefore = (await stored()).tab
     await toggle.click()
     assert.equal(await panel.count(), 0)
-    assert.deepEqual(await stored(), { hidden: true, tab: tabBefore, manual: true, workbenchVersion: 1 })
+    assert.deepEqual(await stored(), { hidden: true, tab: tabBefore, manual: true, workbenchVersion: 2 })
     await append('ses_unsup', [
       { kind: 'tool_call_started', callId: 'read_closed', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: 'src/closed.ts' }) },
       { kind: 'tool_call_ended', callId: 'read_closed', result: 'ok', content: [{ type: 'text', text: 'tool-output: closed content' }] },
@@ -360,7 +369,7 @@ try {
     await panel.waitFor()
     await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'click-path opens the Files tab')
     await waitFor(async () => (await panelText()).includes('device read: closed'), 'clicked file body from the device')
-    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 1 }, 'an explicit open clears the manual-close latch')
+    assert.deepEqual(await stored(), { hidden: false, tab: 'files', manual: false, workbenchVersion: 2 }, 'an explicit open clears the manual-close latch')
     // A manual close stays closed across a reload (no automatic file/tab steal on open).
     await toggle.click()
     await waitFor(async () => (await stored()).hidden === true, 'hidden state persisted before reload')

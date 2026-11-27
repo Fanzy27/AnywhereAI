@@ -16,6 +16,18 @@ module.exports = async (context) => {
   const dsBot = path.join(__dirname, '..', 'runtime', 'node_modules', 'ds-bot', 'package.json');
   if (!fs.existsSync(dsBot) || JSON.parse(fs.readFileSync(dsBot, 'utf8')).version !== '0.3.8') throw new Error('Desktop installer requires ds-bot@0.3.8');
   if (!fs.existsSync(path.join(__dirname, '..', 'runtime', 'node_modules', '@anywhereai', 'agents', 'runtime', 'host.mjs'))) throw new Error('Desktop installer is missing the AnywhereAI DSH host');
+  // The packaged app loads @anywhereai/node from resources/runtime, NOT from resources/node/dist. A stale runtime copy
+  // silently keeps old adapters alive even after `npm run build` (this exact regression hid the Codex/Claude fixes).
+  const crypto = require('node:crypto')
+  const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  for (const [label, repoPath, runtimePath] of [
+    ['node', path.join(__dirname, '..', '..', 'node', 'dist', 'index.js'), path.join(__dirname, '..', 'runtime', 'packages', 'node', 'dist', 'index.js')],
+    ['protocol', path.join(__dirname, '..', '..', 'packages', 'protocol', 'dist', 'index.js'), path.join(__dirname, '..', 'runtime', 'packages', 'protocol', 'dist', 'index.js')],
+  ]) {
+    if (fs.existsSync(repoPath) && fs.existsSync(runtimePath) && digest(repoPath) !== digest(runtimePath)) {
+      throw new Error('Desktop runtime is stale (' + label + '). Run `node desktop/scripts/runtime.mjs` before packaging.')
+    }
+  }
   const expected = context.electronPlatformName + "-" + Arch[context.arch];
   if (
     !fs.existsSync(

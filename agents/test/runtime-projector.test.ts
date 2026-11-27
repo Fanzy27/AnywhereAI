@@ -28,8 +28,9 @@ test('native user message data and automation origin survive; board/time context
   const message = (seq: number, kind: string, text: string) => ({ type: 'user/message', seq, data: { id: `m${seq}`, source: { kind }, content: [{ type: 'text', text }] } })
   p.event(message(1, 'user', 'read my project'))
   p.event(message(2, 'anywhere-digest', 'board context'))
-  p.event(message(3, 'ds-bot-time-context', 'time context'))
-  p.event(message(4, 'anywhere-event', 'worker finished'))
+  p.event(message(3, 'anywhere-vault', 'vault overview context'))
+  p.event(message(4, 'ds-bot-time-context', 'time context'))
+  p.event(message(5, 'anywhere-event', 'worker finished'))
   assert.equal(events.length, 2)
   assert.equal(events[0]?.input, 'read my project')
   assert.deepEqual(events[1]?.origin, { kind: 'automation', source: 'chief-events' })
@@ -144,4 +145,23 @@ test('DSH session-title service names the conversation: session/title becomes a 
   const p2 = new DshProjector((e: Record<string, unknown>) => quiet.push(e))
   p2.event({ type: 'session/title', data: {} })
   assert.deepEqual(quiet, [], 'a title event without a title stays quiet')
+})
+
+test('reasoning summaries persisted with other separators, or trailing whitespace, are not stream errors', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+  p.event({ type: 'turn/start', data: { turn: 1 } })
+  p.stream({ type: 'start', attemptId: 'a' })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'reasoning-delta', text: '**Plan**\n\nfirst part' } })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'reasoning-delta', text: '**Next**second' } })
+  p.stream({ type: 'chunk', attemptId: 'a', chunk: { type: 'text-delta', text: '已记下。\n\n' } })
+  p.event({ type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: '**Plan**\n\nfirst part\n\n**Next**second' }, { type: 'text', text: '已记下。' }] } } })
+  assert.ok(!events.some(e => e.kind === 'notice'), 'no user-facing error for reasoning or trailing whitespace')
+  assert.equal(events.filter(e => e.kind === 'text_delta').map(e => e.text).join(''), '已记下。\n\n')
+  // A real answer-text divergence is still reported, with which part diverged.
+  p.stream({ type: 'start', attemptId: 'b' })
+  p.stream({ type: 'chunk', attemptId: 'b', chunk: { type: 'text-delta', text: 'draft' } })
+  p.event({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final' }] } } })
+  const n = events.find(e => e.code === 'E_DSH_STREAM_MISMATCH') as { details?: { part?: string } } | undefined
+  assert.equal(n?.details?.part, 'text_delta')
 })

@@ -8,14 +8,23 @@ export type BoardResult =
   | { kind: 'not-modified' }
   | { kind: 'unreachable'; reason: string }
 
+export type VaultOverviewResult =
+  | { kind: 'ok'; text: string; etag?: string }
+  | { kind: 'not-modified' }
+  | { kind: 'unavailable'; reason: string }
+
 export interface HubClient {
   fetchBoard(signal?: AbortSignal, etag?: string): Promise<BoardResult>
+  /** Bounded overview of the local Vault (directories, purposes, docs, open todos); optional for minimal stubs. */
+  fetchVaultOverview?(signal?: AbortSignal, etag?: string): Promise<VaultOverviewResult>
   /** Claim the next durable Chief wake; `wake` is null when none is due. */
   nextWake(signal?: AbortSignal): Promise<{ wake?: { id: number; kind: string; text: string; hidden?: boolean; payload?: Record<string, unknown> } }>
   /** Acknowledge a delivered wake (retry on failure, ack on success). */
   ackWake(id: number, ok: boolean, error?: string, signal?: AbortSignal): Promise<void>
   /** Poll the Core-owned daily journal schedule; returns a hidden prompt only for the run that is due. */
   dailyRun(signal?: AbortSignal): Promise<{ prompt?: string; date?: string }>
+  /** The user's time zone from the Core proactivity settings; undefined when unreachable. */
+  userTimezone(signal?: AbortSignal): Promise<string | undefined>
   /** Open the events stream (caller owns the response body). */
   openEvents(signal: AbortSignal, lastEventId?: string): Promise<Response>
 }
@@ -59,6 +68,16 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
         })
       } catch { /* Core will redeliver after lease/attempts */ }
     },
+    async userTimezone(signal) {
+      // Same bound as the board: a slow Core must never hold up the turn.
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      try {
+        const response = await fetchImpl(base + '/api/v1/proactivity', { headers: authHeaders(config.token), signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
+        if (!response.ok) return undefined
+        const out = await response.json() as { settings?: { timezone?: unknown } | null }
+        return typeof out.settings?.timezone === 'string' ? out.settings.timezone : undefined
+      } catch { return undefined }
+    },
     async dailyRun(signal) {
       const timeout = AbortSignal.timeout(15_000)
       const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
@@ -84,6 +103,23 @@ export function createHubClient(config: BridgeConfig, fetchImpl: FetchLike = (in
         return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
       } catch (error) {
         return { kind: 'unreachable', reason: error instanceof Error ? error.name : 'error' }
+      }
+    },
+    async fetchVaultOverview(signal, etag) {
+      const timeout = AbortSignal.timeout(config.boardTimeoutMs)
+      const merged = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetchImpl(base + config.vaultOverviewPath, {
+          headers: { ...authHeaders(config.token), accept: 'application/json, text/plain', ...(etag === undefined ? {} : { 'if-none-match': etag }) },
+          signal: merged,
+        })
+        if (response.status === 304) return { kind: 'not-modified' }
+        if (!response.ok) return { kind: 'unavailable', reason: `HTTP ${response.status}` }
+        const text = await readBoardText(response)
+        const tag = response.headers.get('etag')
+        return tag === null ? { kind: 'ok', text } : { kind: 'ok', text, etag: tag }
+      } catch (error) {
+        return { kind: 'unavailable', reason: error instanceof Error ? error.name : 'error' }
       }
     },
     openEvents(signal, lastEventId) {

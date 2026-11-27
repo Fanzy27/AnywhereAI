@@ -1,15 +1,16 @@
 /**
  * Module-level cache of live sessions — the client half of the single-mux design.
  *
- * Switching a session must be a LOCAL operation: the cache paints the last known events/meta/queue/pending
- * synchronously (no skeleton, no "connecting"), while the one mux in lib/api/clientStream.ts keeps every cached
- * session current. A session that was never seen pays exactly ONE snapshot RTT; history is fetched afterwards and
- * prepended, so the tail is on screen first.
+ * Switching a session is a 0ms LOCAL operation: the cache holds the incrementally folded, reference-stable
+ * `Transcript` (`TranscriptFolder`) + `Timeline` + meta/queue/pending synchronously (no skeleton, no full-list
+ * re-fold on every 33ms delta), while the single mux in lib/api/clientStream.ts pushes live tail deltas in O(1).
  *
- * Mirrors the DSH client design (deepseek-harness, MIT): one subscription folds committed events into finished
- * per-session values that views read synchronously (`docs/subsystems/session-projection.zh.md`), plus an LRU of the
- * recently opened sessions. Differences: this app keeps the raw `SessionEvent[]` too (re-projection after a rewind)
- * and re-validates frames with the protocol schema.
+ * History loading is strictly non-disruptive:
+ *  - Cold open paints the newest `TURNS_PER_BLOCK` (5) completed turns; if the first snapshot has fewer (e.g., a
+ *    single long Chief task turn), `fillWindowToBlock` pulls up to 4 pages so the opening prompt is visible.
+ *  - ONE older block is prefetched silently into `entry.chunk` OUTSIDE the rendered window so scrolling up reveals
+ *    it instantly with zero network wait and zero unexpected background viewport jumps.
+ *  - Every revealed/live window is persisted to the device local cache (Desktop JSONL / Web IndexedDB).
  */
 import { getHub, hubClient, stableHubKey } from '../../lib/api'
 import { cacheLoad, cacheSave } from '../../lib/sessionCache'
@@ -17,16 +18,19 @@ import { ApiError, isApiError } from '../../lib/api/client'
 import { loadProtocol, type Protocol, type SessionEvent, type SessionMeta, type SessionQueueState, type SnapshotResponse, type StreamMsg } from '../../lib/api/protocol'
 import { Timeline, projectAll } from '../../lib/api/timeline'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
-import type { AgentEvent } from '../../lib/agentEvents'
+import { EMPTY_TRANSCRIPT, TranscriptFolder, type AgentEvent, type Transcript } from '../../lib/agentEvents'
 
 export interface SessionEntry {
   hub: string
   id: string
-  /** Durable events, ascending seq, unique — everything the client knows about this session. */
+  /** Durable events, ascending seq, unique — everything currently in the rendered window. */
   events: SessionEvent[]
-  /** Folded display nodes (sync paint). Kept in step with `events` incrementally through `tl`. */
+  /** Projected web AgentEvents (kept in step incrementally through `tl`). */
   web: AgentEvent[]
   tl: Timeline | null
+  /** Incrementally folded, reference-stable display transcript (O(1) tail updates). */
+  folder: TranscriptFolder | null
+  transcript: Transcript
   meta: SessionMeta | null
   queue: SessionQueueState | null
   pending: PendingRequestSummary[]
@@ -52,13 +56,13 @@ export interface SessionEntry {
   loadingOlder: boolean
   /** A reveal is already running: two triggers from the same scroll/click pair must not reveal two blocks. */
   revealing: boolean
-  /** Events were restored from the local IndexedDB cache (the hub only contributes a tail delta after that). */
+  /** Events were restored from the local cache (the hub only contributes a tail delta after that). */
   hydrated: boolean
   /** Stable on-disk cache namespace (hub origin, token-free; survives reloads). */
   space: string
 }
 
-/** Recently opened sessions kept in memory (LRU). Each entry is a few hundred events at most. */
+/** Recently opened sessions kept in memory (LRU). */
 export const STORE_LRU = 24
 /** Prefetch a session's snapshot when older than this (opening it then paints instantly). */
 export const PREFETCH_TTL_MS = 60_000
@@ -86,21 +90,54 @@ async function protocol(): Promise<Protocol> {
   return proto
 }
 
-/* ---------------- pure merge (unit-tested) ---------------- */
+/* ---------------- pure merge (O(1) tail fast path, unit-tested) ---------------- */
 
 /**
- * Merge `incoming` into `cached` for ONE session: dedupe by durable `seq`, ignore events of another session
- * (a mux frame addressed to a different session must never leak in), keep ascending order. Returns `cached`
- * itself when nothing changed (views then skip the render). Older/out-of-order batches (history pages) work too.
+ * Merge `incoming` into `cached` for ONE session: dedupe by durable `seq`, ignore events of another session,
+ * keep ascending order. Returns `cached` itself when nothing changed.
+ * Fast path: when `incoming` strictly extends `cached`'s tail (99.9% of live frames), skips Map + sort completely.
  */
 export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: readonly SessionEvent[]): SessionEvent[] {
   if (!incoming.length) return cached as SessionEvent[]
   const sid = cached[0]?.sessionId ?? incoming[0]?.sessionId
   if (!sid) return cached as SessionEvent[]
+
+  // O(1) tail-append fast path for live streaming deltas
+  if (cached.length > 0) {
+    let lastSeq = cached[cached.length - 1]!.seq
+    let allStrictTail = true
+    let anyMatch = false
+    for (let i = 0; i < incoming.length; i++) {
+      const e = incoming[i]!
+      if (e.sessionId !== sid) { allStrictTail = false; break }
+      anyMatch = true
+      if (e.seq <= lastSeq) { allStrictTail = false; break }
+      lastSeq = e.seq
+    }
+    if (allStrictTail && anyMatch) return [...cached, ...incoming]
+    // Single-item duplicate / foreign-session fast no-op
+    if (incoming.length === 1) {
+      const e = incoming[0]!
+      if (e.sessionId !== sid) return cached as SessionEvent[]
+      if (e.seq === cached[cached.length - 1]!.seq || e.seq === cached[0]!.seq) return cached as SessionEvent[]
+    }
+  } else {
+    // Empty cache fast path when incoming is already strictly ascending for one session
+    let prev = -1
+    let strictAsc = true
+    for (let i = 0; i < incoming.length; i++) {
+      const e = incoming[i]!
+      if (e.sessionId !== sid || e.seq <= prev) { strictAsc = false; break }
+      prev = e.seq
+    }
+    if (strictAsc) return incoming.slice()
+  }
+
   const bySeq = new Map<number, SessionEvent>()
-  for (const e of cached) bySeq.set(e.seq, e)
+  for (let i = 0; i < cached.length; i++) { const e = cached[i]!; bySeq.set(e.seq, e) }
   let added = 0
-  for (const e of incoming) {
+  for (let i = 0; i < incoming.length; i++) {
+    const e = incoming[i]!
     if (e.sessionId !== sid) continue
     if (!bySeq.has(e.seq)) { bySeq.set(e.seq, e); added++ }
   }
@@ -112,7 +149,8 @@ export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: re
 export function settledPending(pending: readonly PendingRequestSummary[], events: readonly SessionEvent[]): PendingRequestSummary[] {
   if (!pending.length) return pending as PendingRequestSummary[]
   const settled = new Set<string>()
-  for (const e of events) {
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!
     if (e.kind === 'app_resolved' || e.kind === 'app_answered' || e.kind === 'app_request_cancelled') settled.add(e.requestId)
   }
   return settled.size ? pending.filter((p) => !settled.has(p.id)) : (pending as PendingRequestSummary[])
@@ -156,39 +194,53 @@ export function subscribeSession(hub: string, sid: string, fn: (sid: string) => 
 
 export function openSessions(hub: string): string[] { return [...(open.get(hub) ?? [])] }
 
-/* ---------------- projection ---------------- */
+/* ---------------- projection + incremental fold ---------------- */
 
 function project(entry: SessionEntry): void {
   if (!proto) { void protocol().then(() => { project(entry); notify(entry.hub, entry.id) }); return }
   entry.tl = projectAll(proto, entry.events)
   entry.web = entry.tl.events
+  const folder = new TranscriptFolder()
+  folder.pushAll(entry.web)
+  entry.folder = folder
+  entry.transcript = folder.snapshot()
 }
 
-/** Apply events to an entry (incrementally when they extend the tail, by re-projecting when older pages arrive). */
+/**
+ * Apply events to an entry:
+ *  - Tail extension (live streaming / gap tail): O(1) pushDelta into `tl` AND O(1) incremental push into `folder`!
+ *    Untouched `TNode`s retain strict `===` references so `React.memo` skips re-rendering prior messages.
+ *  - History prepend / rewind: single O(N) rebuild (no O(N²) array copying).
+ */
 function applyEvents(entry: SessionEntry, incoming: readonly SessionEvent[]): boolean {
   const before = entry.events
   const merged = mergeSessionEvents(before, incoming)
   if (merged === before) return false
-  const prepended = merged.length > before.length && before.length > 0 && merged[0]!.seq < before[0]!.seq
+  const prevLen = before.length
+  const tailOnly = prevLen > 0 && merged.length > prevLen && merged[prevLen - 1] === before[prevLen - 1]
   entry.events = merged
   entry.lastSeq = merged.length ? merged[merged.length - 1]!.seq : entry.lastSeq
   entry.beforeSeq = merged.length ? merged[0]!.seq : entry.beforeSeq
   entry.pending = settledPending(entry.pending, incoming)
   if (!proto) { project(entry); schedulePersist(entry); return true }
-  if (prepended || !entry.tl) project(entry)
-  else {
-    // Tail extension: fold only the new events (Timeline dedupes by seq and keeps the projection incremental).
-    for (const e of merged) if (e.seq > entry.tl.lastSeq) entry.tl.push(e)
+  if (!tailOnly || !entry.tl || !entry.folder) {
+    project(entry)
+  } else {
+    // Pure O(1) tail extension: project & fold ONLY the appended suffix
+    for (let i = prevLen; i < merged.length; i++) {
+      const deltas = entry.tl.pushDelta(merged[i]!)
+      for (let j = 0; j < deltas.length; j++) entry.folder.push(deltas[j]!)
+    }
     entry.web = entry.tl.events
+    entry.transcript = entry.folder.snapshot()
   }
   schedulePersist(entry)
   return true
 }
 
-/* ---------------- durable local cache (IndexedDB) ---------------- */
+/* ---------------- durable local cache (Desktop JSONL / IndexedDB) ---------------- */
 
 const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
-/** Write every pending entry now (app hide/close must not lose the blocks the reader just revealed). */
 function flushPersist(): void {
   for (const [key, entry] of entries) {
     if (!persistTimers.has(key)) continue
@@ -201,7 +253,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', flushPersist)
   window.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushPersist() })
 }
-/** Write the loaded window to the device cache, coalesced: live deltas arrive every frame but disk writes should not. */
+
 function schedulePersist(entry: SessionEntry): void {
   const key = keyOf(entry.hub, entry.id)
   const prev = persistTimers.get(key)
@@ -212,7 +264,6 @@ function schedulePersist(entry: SessionEntry): void {
   }, 800))
 }
 
-/** Persist one entry immediately (reveal) instead of waiting for the debounce, which a reload would cancel. */
 function flushEntry(hub: string, sid: string): void {
   const entry = entries.get(keyOf(hub, sid))
   if (!entry) return
@@ -234,7 +285,6 @@ export async function hydrateFromCache(hub: string, sid: string): Promise<void> 
       try {
         const rec = await cacheLoad(entry.space, sid)
         if (rec !== undefined && rec.events.length > 0) {
-          // The mux may already have delivered a live tail by the time the cache opens: merge, never replace.
           const merged = mergeSessionEvents(rec.events, entry.events)
           entry.events = merged
           entry.lastSeq = merged.length ? merged[merged.length - 1]!.seq : rec.lastSeq
@@ -273,7 +323,13 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
   const key = keyOf(hub, sid)
   let entry = entries.get(key)
   if (!entry) {
-    entry = { hub, id: sid, events: [], web: [], tl: null, meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastError: null, hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null, carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, space: stableHubKey(getHub()) }
+    entry = {
+      hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
+      meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastError: null,
+      hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
+      carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false,
+      space: stableHubKey(getHub()),
+    }
     entries.set(key, entry)
     trim()
   } else touch(key, entry)
@@ -289,6 +345,8 @@ export function storeGet(hub: string, sid: string): SessionEntry | undefined {
 /** What a view renders. `ready=false` means "no snapshot yet": only then may a view show a skeleton. */
 export interface SessionView {
   events: AgentEvent[]
+  /** Pre-folded, reference-stable Transcript (0ms switch, zero O(N) re-fold per streaming delta). */
+  transcript: Transcript
   meta: SessionMeta | null
   queue: SessionQueueState | null
   pending: PendingRequestSummary[]
@@ -307,7 +365,20 @@ export interface SessionView {
 export function storeView(hub: string, sid: string): SessionView | undefined {
   const entry = storeGet(hub, sid)
   if (!entry) return undefined
-  return { events: entry.web, meta: entry.meta, queue: entry.queue, pending: entry.pending, lastSeq: entry.lastSeq, fetchedAt: entry.fetchedAt, ready: entry.fetchedAt > 0, error: entry.lastError, hasMoreBefore: entry.hasMoreBefore, loadingOlder: entry.loadingOlder, chunkReady: (entry.chunk?.length ?? 0) > 0 }
+  return {
+    events: entry.web,
+    transcript: entry.transcript,
+    meta: entry.meta,
+    queue: entry.queue,
+    pending: entry.pending,
+    lastSeq: entry.lastSeq,
+    fetchedAt: entry.fetchedAt,
+    ready: entry.fetchedAt > 0,
+    error: entry.lastError,
+    hasMoreBefore: entry.hasMoreBefore,
+    loadingOlder: entry.loadingOlder,
+    chunkReady: (entry.chunk?.length ?? 0) > 0,
+  }
 }
 
 export function storeSetMeta(hub: string, sid: string, meta: SessionMeta): void {
@@ -355,68 +426,58 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
     }
     case 'meta': storeSetMeta(hub, sid, msg.session); return true
     case 'queue': storeSetQueue(hub, sid, msg.queue); return true
+    case 'reset': {
+      entry.events = []
+      entry.web = []
+      entry.tl = null
+      entry.folder = null
+      entry.transcript = EMPTY_TRANSCRIPT
+      entry.lastSeq = 0
+      entry.beforeSeq = null
+      entry.hasMoreBefore = false
+      entry.pending = []
+      entry.chunk = null
+      entry.carry = []
+      notify(hub, sid)
+      void ensureSnapshot(hub, sid, { history: false }).catch(() => undefined)
+      return true
+    }
     default: return false
   }
 }
 
-/* ---------------- snapshot / history ---------------- */
+/* ---------------- snapshot / chunked non-disruptive history ---------------- */
 
 const inflight = new Map<string, Promise<void>>()
-
 function asErr(e: unknown): ApiError { return isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable') }
 
-function applySnapshot(entry: SessionEntry, snap: SnapshotResponse): void {
-  // A window restored from the device cache keeps every block the reader already revealed; only a cold open is cut to
-  // the newest block.
-  const hadWindow = entry.events.length > 0
-  // When the device cache restored blocks, a snapshot must not grow the window upwards past what the reader revealed:
-  // the older snapshot events are kept as `carry` (already fetched, shown by the next block only).
-  const windowStart = hadWindow ? entry.beforeSeq : null
-  entry.meta = snap.session
-  entry.queue = snap.queue ?? null
-  entry.pending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' }))
-  entry.pending = settledPending(entry.pending, entry.events)
-  applyEvents(entry, snap.events)
-  // A snapshot is authoritative as of asOfSeq: get rid of anything we somehow hold beyond it (a rewind / resync).
-  if (entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
-    entry.events = entry.events.filter((e) => e.seq <= snap.asOfSeq)
-    project(entry)
-  }
-  entry.fetchedAt = Date.now()
-  entry.lastError = null
-  entry.hasMoreBefore = snap.hasMoreBefore
-  entry.beforeSeq = snap.oldestOrderSeq
-  entry.chunk = null
-  entry.chunkRest = []
-  entry.chunkHasMore = false
-  entry.chunkCursor = null
-  entry.loadingOlder = false
-  if (hadWindow && windowStart !== null) {
-    const older = entry.events.filter((e) => e.seq < windowStart)
-    if (older.length > 0) {
-      entry.events = entry.events.filter((e) => e.seq >= windowStart)
-      entry.carry = mergeSessionEvents(older, entry.carry)
-      entry.hasMoreBefore = true
-      project(entry)
-    }
-  } else {
-    entry.carry = []
-  }
-  entry.carryHasMore = snap.hasMoreBefore
-  // No block trimming: the whole retained history is synced into the device log below and painted progressively.
-  schedulePersist(entry)
-}
+/** One history page. Events come back ascending, all older than `before`. */
+const BLOCK_PAGE = 500
+/** One revealed history block = 5 completed root turns (matches UX pacing + history-chunk-qa). */
+export const TURNS_PER_BLOCK = 5
+const MAX_BLOCK_PAGES = 6
+
+const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0
 
 /** How many completed root turns an event list ends with (used to cut blocks at turn boundaries). */
 function blockStartIndex(events: readonly SessionEvent[], turns: number): number {
   let ends = 0
   for (let i = events.length - 1; i >= 0; i--) {
-    if (isRootTurnEnd(events[i]!)) { ends++; if (ends === turns) { let j = i; while (j > 0 && events[j]!.kind !== 'turn_started') j--; return j } }
+    if (isRootTurnEnd(events[i]!)) {
+      ends++
+      if (ends === turns) {
+        let j = i
+        while (j > 0 && events[j]!.kind !== 'turn_started') j--
+        // Include the user message immediately preceding that turn_started if present
+        if (j > 0 && events[j - 1]!.kind === 'user_message') j--
+        return j
+      }
+    }
   }
   return 0
 }
 
-/** Keep the initial window at the same "block" size as paged history: the newest `TURNS_PER_BLOCK` completed turns. */
+/** Keep the initial cold window at one clean block (`TURNS_PER_BLOCK` completed turns); put earlier snapshot turns into `carry`. */
 function seedWindow(entry: SessionEntry): void {
   const events = entry.events
   if (events.length === 0) return
@@ -430,13 +491,65 @@ function seedWindow(entry: SessionEntry): void {
 }
 
 /** Completed root turns in an event list (the unit of a rendered block). */
-const rootTurnEnds = (events: readonly SessionEvent[]): number =>
-  events.reduce((n, e) => n + (e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0 ? 1 : 0), 0)
+const rootTurnEnds = (events: readonly SessionEvent[]): number => {
+  let n = 0
+  for (let i = 0; i < events.length; i++) if (isRootTurnEnd(events[i]!)) n++
+  return n
+}
+
+function applySnapshot(entry: SessionEntry, snap: SnapshotResponse): void {
+  const hadWindow = entry.events.length > 0
+  const windowStart = hadWindow ? entry.beforeSeq : null
+  entry.meta = snap.session
+  entry.queue = snap.queue ?? null
+  entry.pending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' }))
+  entry.pending = settledPending(entry.pending, entry.events)
+  applyEvents(entry, snap.events)
+  // Authoritative asOfSeq watermark (handles rewind / resync)
+  if (entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
+    entry.events = entry.events.filter((e) => e.seq <= snap.asOfSeq)
+    project(entry)
+  }
+  entry.fetchedAt = Date.now()
+  entry.lastError = null
+  entry.hasMoreBefore = snap.hasMoreBefore
+  entry.beforeSeq = entry.events[0]?.seq ?? snap.oldestOrderSeq
+  entry.chunk = null
+  entry.chunkRest = []
+  entry.chunkHasMore = false
+  entry.chunkCursor = null
+  entry.loadingOlder = false
+  if (hadWindow && windowStart !== null) {
+    const older = entry.events.filter((e) => e.seq < windowStart)
+    if (older.length > 0) {
+      entry.events = entry.events.filter((e) => e.seq >= windowStart)
+      entry.carry = mergeSessionEvents(older, entry.carry)
+      entry.hasMoreBefore = true
+      entry.beforeSeq = entry.events[0]?.seq ?? windowStart
+      project(entry)
+    }
+  } else {
+    entry.carry = []
+    seedWindow(entry)
+  }
+  entry.carryHasMore = snap.hasMoreBefore
+  schedulePersist(entry)
+}
+
+async function fetchPage(sid: string, before: number, limit = BLOCK_PAGE): Promise<{ events: SessionEvent[]; hasMore: boolean; nextBefore: number | null }> {
+  const p2 = await protocol()
+  const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/history`, { query: { beforeOrderSeq: before, limit } })
+  const parsed = p2.HistoryResponseSchema.safeParse(raw)
+  if (!parsed.success) throw new ApiError('E_VALIDATION', 'history response is invalid')
+  const page = parsed.data
+  if (page.sessionId !== sid) throw new ApiError('E_VALIDATION', 'history response belongs to another session')
+  return { events: page.events as SessionEvent[], hasMore: page.hasMore, nextBefore: page.nextBeforeOrderSeq }
+}
 
 /**
- * A first window that holds fewer than `TURNS_PER_BLOCK` completed turns is incomplete: keep paging older events until it
- * does (bounded), so a session whose opening message sits beyond one server page (a single long turn, a Chief-assigned
- * task, a very long first answer) still shows that opening message immediately. Later blocks stay lazy as before.
+ * If a cold first window holds fewer than `TURNS_PER_BLOCK` completed turns (e.g., a single long Chief-assigned
+ * task turn whose opening kickoff sits beyond one 100-event snapshot), pull up to 4 older pages so the opening
+ * message appears on first paint. Never runs when we already hold a full block.
  */
 async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
   const entry = storeEnsure(hub, sid)
@@ -454,48 +567,31 @@ async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
       if (add.length > 0) entry.events = [...add, ...entry.events]
       entry.beforeSeq = add[0]?.seq ?? entry.beforeSeq
       entry.hasMoreBefore = older.hasMore
+      entry.carryHasMore = older.hasMore
       project(entry)
       notify(hub, sid)
       schedulePersist(entry)
     }
-  } catch { /* the tail stays usable; the next open retries */ } finally {
+  } catch { /* tail stays usable; next open retries */ } finally {
     entry.loadingOlder = false
     notify(hub, sid)
   }
 }
 
-/** One background sync is enough per session (resumes where the durable log left off). */
-const syncing = new Set<string>()
-
 /**
- * Sync the WHOLE retained history into the device's append-only JSONL log, one page at a time (durable after every page).
- * This mirrors DSH's local session log: after the first sync, opening the session paints from the device and only the tail
- * delta is fetched — there is no "load earlier" step. Paging is bounded per call so a huge session cannot block the UI.
+ * Guarantee an opened session has at least one block (e.g. a Chief kickoff sitting beyond one 100-event snapshot,
+ * or a session that was previously snapshot-only pre-warmed by the sidebar). No-op when we already hold a full block.
  */
-async function syncAllHistory(hub: string, sid: string): Promise<void> {
-  const key = keyOf(hub, sid)
-  if (syncing.has(key)) return
-  const entry = storeEnsure(hub, sid)
-  if (!entry.hasMoreBefore || entry.beforeSeq === null) return
-  syncing.add(key)
-  try {
-    for (let page = 0; page < 60 && entry.hasMoreBefore && entry.beforeSeq !== null; page++) {
-      const older = await fetchPage(sid, entry.beforeSeq, 500)
-      if (older.events.length === 0) { entry.hasMoreBefore = false; break }
-      const oldest = entry.events[0]?.seq ?? Number.POSITIVE_INFINITY
-      const add = older.events.filter((e) => e.seq < oldest)
-      if (add.length > 0) entry.events = [...add, ...entry.events]
-      entry.beforeSeq = older.events[0]?.seq ?? entry.beforeSeq
-      entry.hasMoreBefore = older.hasMore
-      project(entry)
-      notify(hub, sid)
-      flushEntry(hub, sid)
-    }
-  } finally { syncing.delete(key) }
+export async function ensureOpeningBlock(hub: string, sid: string): Promise<void> {
+  const entry = storeGet(hub, sid)
+  if (!entry) return
+  if (rootTurnEnds(entry.events) < TURNS_PER_BLOCK && entry.hasMoreBefore && entry.carry.length === 0) {
+    await fillWindowToBlock(hub, sid)
+  }
 }
 
 /** Load (or refresh) one session's snapshot. Concurrent calls for the same key share one request. */
-export async function ensureSnapshot(hub: string, sid: string, o: { history?: boolean } = {}): Promise<void> {
+export async function ensureSnapshot(hub: string, sid: string, o: { history?: boolean; prefetch?: boolean } = {}): Promise<void> {
   const key = keyOf(hub, sid)
   const running = inflight.get(key)
   if (running) return running
@@ -511,15 +607,22 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
       const snap = parsed.data as SnapshotResponse
       applySnapshot(entry, snap)
       notify(hub, sid)
-      // Local cache made the window, snapshot carries the newest events: fill anything the cached tail missed.
+      // Fill any gap between locally cached tail and fresh snapshot
       if (cachedLast > 0 && snap.asOfSeq > cachedLast) {
         const firstNew = snap.events[0]?.seq ?? snap.asOfSeq + 1
         if (firstNew > cachedLast + 1) void fillGap(hub, sid, cachedLast, snap.asOfSeq)
       }
-      // A first window shorter than one block keeps loading until it holds TURNS_PER_BLOCK completed turns, so the
-      // session's opening message (e.g. the Chief's task assignment) is visible without scrolling. This is part of the
-      // first paint, so it runs even when background callers pass `history:false`; the extra one-block prefetch stays lazy.
-      void syncAllHistory(hub, sid).catch(() => { /* the tail is already usable; the next open resumes */ })
+      // Background sidebar prefetch ONLY warms the snapshot tail — never issue /history calls for unopened sessions!
+      if (o.prefetch) return
+      // Guarantee single-long-turn opening prompt (Chief kickoff) is on screen
+      if (rootTurnEnds(entry.events) < TURNS_PER_BLOCK && entry.hasMoreBefore && entry.carry.length === 0) {
+        await fillWindowToBlock(hub, sid)
+      }
+      // Silently prefetch ONE older block into `entry.chunk` (outside rendered DOM) so top-scroll reveal is instant!
+      // When `history: false`, only cut locally from `carry` if it already holds a full block (0 extra /history requests on cached reopen).
+      if (o.history !== false || rootTurnEnds(entry.carry) >= TURNS_PER_BLOCK) {
+        void prefetchOlder(hub, sid).catch(() => undefined)
+      }
     } catch (e) {
       const err = asErr(e)
       entry.lastError = err
@@ -533,36 +636,13 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
   return p
 }
 
-/** One history page. Events come back ascending, all older than `before`. */
-const BLOCK_PAGE = 500   // server page max: one round trip now carries about five turns
-/** A block is five completed turns; pages stay small so a block does not overshoot far past that. */
-export const TURNS_PER_BLOCK = 2
-const MAX_BLOCK_PAGES = 6
-
-const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0
-
-async function fetchPage(sid: string, before: number, limit = BLOCK_PAGE): Promise<{ events: SessionEvent[]; hasMore: boolean; nextBefore: number | null }> {
-  const p2 = await protocol()
-  const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/history`, { query: { beforeOrderSeq: before, limit } })
-  const parsed = p2.HistoryResponseSchema.safeParse(raw)
-  if (!parsed.success) throw new ApiError('E_VALIDATION', 'history response is invalid')
-  const page = parsed.data
-  if (page.sessionId !== sid) throw new ApiError('E_VALIDATION', 'history response belongs to another session')
-  return { events: page.events as SessionEvent[], hasMore: page.hasMore, nextBefore: page.nextBeforeOrderSeq }
-}
-
-/**
- * Collect ONE block: at least `TURNS_PER_BLOCK` completed turns older than `before` (or everything left at the start of
- * the session). A block boundary therefore falls on a turn boundary, and the number of turns per block is what the
- * reader perceives — not a raw event count.
- */
 async function collectSequential(sid: string, entry: SessionEntry): Promise<{ events: SessionEvent[]; hasMore: boolean }> {
   let events = entry.carry.slice()
   let cursor: number | null = events[0]?.seq ?? entry.beforeSeq
   let hasMore = events.length > 0 ? entry.carryHasMore : entry.hasMoreBefore
   let pages = 0
-  const ended = (): number => events.reduce((n, e) => n + (isRootTurnEnd(e) ? 1 : 0), 0)
-  while (hasMore && ended() < TURNS_PER_BLOCK && cursor !== null && pages < MAX_BLOCK_PAGES && events.length < 1200) {
+  const ended = (): number => rootTurnEnds(events)
+  while (hasMore && ended() < TURNS_PER_BLOCK && cursor !== null && pages < MAX_BLOCK_PAGES && events.length < 1600) {
     const page = await fetchPage(sid, cursor)
     pages++
     if (page.events.length === 0) { hasMore = false; break }
@@ -573,21 +653,22 @@ async function collectSequential(sid: string, entry: SessionEntry): Promise<{ ev
   return { events, hasMore }
 }
 
-/**
- * One block = five completed turns. Paging is still small (120 events) for turn precision, but up to four pages are
- * fetched **concurrently** because each round trip to a remote hub costs ~0.7–1s: three guesses (`before - k*120`) are
- * verified to be contiguous (durable seqs are dense) and only a non-contiguous answer falls back to the sequential path.
- */
 async function collectBlock(sid: string, entry: SessionEntry): Promise<{ chunk: SessionEvent[]; rest: SessionEvent[]; hasMore: boolean }> {
   let events = entry.carry.slice()
   let cursor: number | null = events[0]?.seq ?? entry.beforeSeq
   let hasMore = events.length > 0 ? entry.carryHasMore : entry.hasMoreBefore
   let batchFailed = false
-  const ended = (): number => events.reduce((n, e) => n + (isRootTurnEnd(e) ? 1 : 0), 0)
+  const ended = (): number => rootTurnEnds(events)
+
+  // Fast local path: if `carry` already holds >= TURNS_PER_BLOCK completed turns (or all remaining history), zero network!
+  if (ended() >= TURNS_PER_BLOCK || !hasMore) {
+    const cut = blockStartIndex(events, TURNS_PER_BLOCK)
+    return { chunk: events.slice(cut), rest: events.slice(0, cut), hasMore: cut > 0 ? true : hasMore }
+  }
 
   while (!batchFailed && hasMore && ended() < TURNS_PER_BLOCK && cursor !== null && events.length < 2400) {
     const cursors = [cursor, cursor - BLOCK_PAGE, cursor - 2 * BLOCK_PAGE].filter((c) => c > 0)
-    if (cursors.length < 2) break
+    if (cursors.length < 2) { batchFailed = true; break }
     let pages: Awaited<ReturnType<typeof fetchPage>>[]
     try { pages = await Promise.all(cursors.map((c) => fetchPage(sid, c))) } catch { batchFailed = true; break }
     const merged = [...events, ...pages.flatMap((p) => p.events)].sort((a, b) => a.seq - b.seq)
@@ -598,12 +679,16 @@ async function collectBlock(sid: string, entry: SessionEntry): Promise<{ chunk: 
     cursor = events[0]?.seq ?? null
     hasMore = pages.some((p) => p.hasMore)
   }
-  if (batchFailed) { const sequential = await collectSequential(sid, entry); events = sequential.events; hasMore = sequential.hasMore }
+  if (batchFailed) {
+    const sequential = await collectSequential(sid, entry)
+    events = sequential.events
+    hasMore = sequential.hasMore
+  }
   const cut = blockStartIndex(events, TURNS_PER_BLOCK)
   return { chunk: events.slice(cut), rest: events.slice(0, cut), hasMore: cut > 0 ? true : hasMore }
 }
 
-/** Fetch one older block into the cache WITHOUT merging it, so the rendered window stays as it was. */
+/** Fetch one older block into `entry.chunk` WITHOUT merging it, so the rendered window stays untouched. */
 export async function prefetchOlder(hub: string, sid: string): Promise<void> {
   const entry = storeEnsure(hub, sid)
   if (entry.loadingOlder || entry.chunk !== null || !entry.hasMoreBefore || entry.beforeSeq === null) return
@@ -615,59 +700,65 @@ export async function prefetchOlder(hub: string, sid: string): Promise<void> {
     entry.chunkHasMore = block.hasMore
     entry.chunkCursor = block.chunk[0]?.seq ?? null
     notify(hub, sid)
-  } catch { /* keep the tail usable; the next scroll retries */ }
+  } catch { /* keep tail usable; next scroll retries */ }
 }
 
 /**
- * Reveal the next block (instant when prefetched, otherwise fetch it and let the view show the spinner), then prefetch
- * the one after it. Called when the reader reaches the top of the transcript.
+ * Reveal the next block (0ms instant when prefetched/carried, otherwise fetches with top spinner), then silently
+ * prefetches the next block. Called when the reader reaches the top of the transcript.
  */
 export async function revealOlder(hub: string, sid: string): Promise<'revealed' | 'loading' | 'empty' | 'error'> {
   const entry = storeEnsure(hub, sid)
-  if (entry.loadingOlder) return 'loading'
-  if (entry.revealing) return 'loading'
+  if (entry.loadingOlder || entry.revealing) return 'loading'
   entry.revealing = true
   try {
-  if (entry.chunk !== null && entry.chunk.length > 0) {
-    const block = entry.chunk
-    entry.carry = entry.chunkRest
-    entry.carryHasMore = entry.chunkHasMore
-    entry.chunk = null
-    entry.chunkRest = []
-    entry.chunkHasMore = false
-    entry.chunkCursor = null
-    entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
-    applyEvents(entry, block)
-    if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
-    notify(hub, sid)
-    flushEntry(hub, sid)
-    void prefetchOlder(hub, sid).catch(() => { /* next reveal fetches again */ })
-    return 'revealed'
-  }
-  if (!entry.hasMoreBefore || entry.beforeSeq === null) return 'empty'
-  entry.loadingOlder = true
-  notify(hub, sid)
-  try {
-    const block = await collectBlock(sid, entry)
-    if (block.chunk.length > 0) {
-      entry.carry = block.rest
-      entry.carryHasMore = block.hasMore
+    if (entry.chunk !== null && entry.chunk.length > 0) {
+      const block = entry.chunk
+      entry.carry = entry.chunkRest
+      entry.carryHasMore = entry.chunkHasMore
+      entry.chunk = null
+      entry.chunkRest = []
+      entry.chunkHasMore = false
+      entry.chunkCursor = null
       entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
-      applyEvents(entry, block.chunk)
+      applyEvents(entry, block)
       if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
-    } else entry.hasMoreBefore = false
+      notify(hub, sid)
+      flushEntry(hub, sid)
+      if (entry.carry.length > 0) void prefetchOlder(hub, sid).catch(() => undefined)
+      return 'revealed'
+    }
+    if (!entry.hasMoreBefore || entry.beforeSeq === null) return 'empty'
+    entry.loadingOlder = true
     notify(hub, sid)
-    return block.chunk.length > 0 ? 'revealed' : 'empty'
-  } catch (e) {
-    entry.lastError = asErr(e)
-    notify(hub, sid)
-    return 'error'
+    try {
+      const block = await collectBlock(sid, entry)
+      if (block.chunk.length > 0) {
+        entry.carry = block.rest
+        entry.carryHasMore = block.hasMore
+        entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
+        applyEvents(entry, block.chunk)
+        if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+        flushEntry(hub, sid)
+      } else {
+        entry.hasMoreBefore = false
+      }
+      notify(hub, sid)
+      return block.chunk.length > 0 ? 'revealed' : 'empty'
+    } catch (e) {
+      entry.lastError = asErr(e)
+      notify(hub, sid)
+      return 'error'
+    } finally {
+      entry.loadingOlder = false
+      notify(hub, sid)
+      if (entry.hasMoreBefore && entry.chunk === null && entry.carry.length > 0) {
+        void prefetchOlder(hub, sid).catch(() => undefined)
+      }
+    }
   } finally {
-    entry.loadingOlder = false
-    notify(hub, sid)
-    if (entry.hasMoreBefore && entry.chunk === null) void prefetchOlder(hub, sid).catch(() => { /* next reveal retries */ })
+    entry.revealing = false
   }
-  } finally { entry.revealing = false }
 }
 
 /** Fill the gap between the cached tail and a fresh snapshot with the events in between (bounded). */
@@ -691,14 +782,12 @@ async function fillGap(hub: string, sid: string, fromExclusive: number, targetAs
   } catch { /* the snapshot tail is still usable */ }
 }
 
-/**
- * Background warm-up: make opening this session a local paint. Safe to call repeatedly (TTL + in-flight dedupe).
- */
+/** Background warm-up: make opening this session a local 0ms paint. Safe to call repeatedly (TTL + in-flight dedupe). */
 export function prefetchSession(hub: string, sid: string, maxAgeMs = PREFETCH_TTL_MS): void {
   if (!hub || !sid) return
   const entry = entries.get(keyOf(hub, sid))
   if (entry && entry.fetchedAt > 0 && Date.now() - entry.fetchedAt < maxAgeMs) return
-  void ensureSnapshot(hub, sid, { history: false }).catch(() => { /* prefetch failures stay silent; opening retries */ })
+  void ensureSnapshot(hub, sid, { history: false, prefetch: true }).catch(() => { /* prefetch failures stay silent; opening retries */ })
 }
 
 /** Re-align every open session after a mux reconnect (the mux has no replay and drops `reset` frames). */

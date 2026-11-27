@@ -186,6 +186,11 @@ export class DeviceLink {
         return { count }
       }
       case 'core.vault.observe': { requireScope({kind:'token',role:'device',deviceId:this.dev(),tokenId:this.tokenId,scope:this.scope},'write','vault writes'); if(!hub.vault)throw new ProtocolError('E_UNSUPPORTED_METHOD','Markdown workspace is not configured');return hub.vault.observe(this.dev(),params) }
+      case 'core.source.push': {
+        requireScope({ kind: 'token', role: 'device', deviceId: this.dev(), tokenId: this.tokenId, scope: this.scope }, 'write', 'source push')
+        if (!hub.sources) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'source connector manager is not configured')
+        return hub.sources.handleDevicePush(this.dev(), params as ParamsOf<'core.source.push'>)
+      }
       case 'core.digest.push': return { accepted: hub.digest ? await hub.digest.push(this.dev(), params as ParamsOf<'core.digest.push'>) : 0 }
       default: throw new ProtocolError('E_UNSUPPORTED_METHOD', 'method not handled by the hub', { method })
     }

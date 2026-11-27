@@ -54,9 +54,10 @@ export class ProactiveScheduler {
     if (!this.reminders) return
     for (const r of await this.reminders.due(50)) {
       await this.wakes.enqueue({
-        kind: 'reminder_due', priority: 80, dedupeKey: `reminder:${r.id}`, hidden: true,
-        text: `提醒到期：${r.title}${r.body ? `｜${r.body}` : ''}（reminder ${r.id}）`,
-        payload: { reminderId: r.id, dueAt: r.dueAt },
+        kind: 'reminder_due', priority: 85, dedupeKey: `reminder:${r.id}`, hidden: true,
+        expiresAt: Math.max(this.now(), r.dueAt) + 2 * 3_600_000,
+        text: `提醒到期：${r.title}${r.body ? `｜${r.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
+        payload: { reminderId: r.id, title: r.title, body: r.body ?? null, dueAt: r.dueAt },
       })
     }
   }
@@ -75,35 +76,45 @@ export class ProactiveScheduler {
     }
     const morning = briefs.morning
     if (morning?.enabled !== false && due(morning?.time ?? '08:30')) {
-      await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 6 * 3_600_000,
-        text: `早间简报：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后直接给用户一份简短的今日安排/提醒。**不要修改任何文档，尤其不要写 journal/日记**；这是只读简报，最后只回复“已完成早间简报：${today}”。` })
+      await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 4 * 3_600_000,
+        text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后给用户写一份今天（${today}）的简报。先用一句话加粗概括今天最重要的事，再按紧急程度分点列出今天到期或需要处理的待办和日程（最多 5 条）；有逾期的单独标出。如果今天确实没有需要提醒的事项，用一句话轻松问候即可。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接阅读，不要加“已完成早间简报”这类过程汇报，也不要在正文写内部路径或编号。`,
+        payload: { date: today, timezone: tz } })
     }
     const evening = briefs.evening
-    if (evening?.enabled !== false && due(evening?.time ?? '21:30')) {
-      await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 6 * 3_600_000,
-        text: `晚间收尾：请用原生 read 读取 journal/AGENTS.md 和今天的日记，总结今天完成/未完成/需要跟进的内容并合并更新到当天日记；最后只回复“已完成晚间收尾：${today}”。` })
+    if (evening?.enabled === true && due(evening?.time ?? '21:30')) {
+      await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
+        text: `晚间收尾（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记。完成后用两三句简洁自然的话告诉用户今天的主线和明天要跟进的事；不要只回复“已完成”，也不要在正文写内部路径或编号。`,
+        payload: { date: today, timezone: tz } })
     }
     const weekly = briefs.weekly
     const weekday = weekly?.weekday ?? 0
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay()
     if (weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
-      await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 8 * 3_600_000,
-        text: `周复盘：请用原生 read 读取 journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（写周日记/周复盘文档，保留用户原文）；最后只回复“已完成周复盘：${today}”。` })
+      await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 6 * 3_600_000,
+        text: `周复盘（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（写周日记/周复盘文档，保留用户原文）。完成后用三到五句结构清晰的话总结本周主线、关键进展和下周重点，引用复盘文档时可用 [[路径|文档标题]] 方便用户直达，不要写裸文件路径。`,
+        payload: { date: today, timezone: tz } })
     }
   }
 
   /** P1-4: a session waiting for an answer for > 10 minutes gets one (cooldown-bounded) wake. */
   private async approvalTick(settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
-    const cutoff = this.now() - 10 * 60_000
+    const now = this.now()
+    const cutoff = now - 10 * 60_000
+    const staleLimit = now - 7 * 86_400_000
     const rows = (await this.db.query<{ id: string; title: string | null; privacy: string; last_at: number }>(
-      `SELECT id,title,privacy,last_at FROM sessions WHERE state='waiting_user' AND kind='normal' AND last_at < $1 LIMIT 20`, [cutoff])).rows
+      `SELECT id,title,privacy,last_at FROM sessions
+        WHERE state='waiting_user' AND kind='normal' AND agent_id <> 'chief'
+          AND last_at < $1 AND last_at > $2
+        LIMIT 20`, [cutoff, staleLimit])).rows
     for (const r of rows) {
+      const label = r.privacy === 'normal' && r.title ? `「${r.title}」` : '一个会话'
       await this.wakes.enqueue({
-        kind: 'approval_waiting', priority: 60, hidden: false,
+        kind: 'approval_waiting', priority: 60, hidden: true,
         dedupeKey: `approval-timeout:${r.id}:${Number(r.last_at)}`,
-        text: `会话${r.privacy === 'normal' && r.title ? `「${r.title}」` : ''}已等待你回答超过 10 分钟，请决定是否提醒用户/取消。`,
-        payload: { sessionId: r.id, timeout: true, waitingSince: Number(r.last_at) },
+        expiresAt: now + 4 * 3_600_000,
+        text: `会话${label}已等待用户回复超过 10 分钟，请简明扼要地提醒用户需要确认的事项，或询问是否取消；不要在回复中暴露内部会话编号。`,
+        payload: { sessionId: r.id, title: r.privacy === 'normal' ? (r.title ?? null) : null, timeout: true, waitingSince: Number(r.last_at) },
       })
     }
   }
@@ -111,7 +122,8 @@ export class ProactiveScheduler {
   /** P1-3: running tasks with no update for > 4h get a follow-up wake (one per hour bucket). */
   private async taskStallTick(settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
-    const cutoff = this.now() - 4 * 3_600_000
+    const now = this.now()
+    const cutoff = now - 4 * 3_600_000
     const rows = (await this.db.query<{ id: string; title: string; state: string; updated_at: number }>(
       `SELECT id,title,state,updated_at FROM tasks WHERE origin='chief' AND state IN ('running','waiting_user','waiting_device') AND updated_at < $1 LIMIT 20`, [cutoff])).rows
     for (const t of rows) {
@@ -119,8 +131,9 @@ export class ProactiveScheduler {
       await this.wakes.enqueue({
         kind: 'task_stall', priority: 55, hidden: true,
         dedupeKey: `task-stall:${t.id}:${bucket}`,
-        text: `任务「${t.title}」（${t.id}）已超过 4 小时没有进展（状态 ${t.state}），请追问 Agent 或决定改期/关闭。`,
-        payload: { taskId: t.id, state: t.state, updatedAt: Number(t.updated_at) },
+        expiresAt: now + 6 * 3_600_000,
+        text: `任务「${t.title}」（内部编号 ${t.id}，仅供工具查询，回复用户时勿提及）已超过 4 小时没有进展，请检查对应会话进展并决定是否追问执行 Agent 或提醒用户调整安排。`,
+        payload: { taskId: t.id, title: t.title, state: t.state, updatedAt: Number(t.updated_at) },
       })
     }
   }
@@ -128,7 +141,7 @@ export class ProactiveScheduler {
   private async calendarTick(tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     const now = this.now()
     const rows = (await this.db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE body LIKE '%@event%' OR path LIKE 'calendar/%' ORDER BY updated_at DESC LIMIT 300`)).rows
+      `SELECT path, body FROM documents WHERE body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%' ORDER BY updated_at DESC LIMIT 300`)).rows
     for (const d of rows) {
       for (const ev of parseEvents(d.path, d.body)) {
         if (ev.status === 'cancelled') continue
@@ -140,34 +153,66 @@ export class ProactiveScheduler {
         const lead = Math.max(1, settings?.kinds['calendar_soon']?.leadMin ?? 15)
         if (minutes < 0 || minutes > lead) continue
         await this.wakes.enqueue({
-          kind: 'calendar_soon', priority: 70, hidden: true,
+          kind: 'calendar_soon', priority: 82, hidden: true,
           dedupeKey: `calendar:${d.path}:${ev.id}:${ev.start}`,
-          text: `日程即将开始：${ev.title}｜${ev.start.slice(11, 16)}${ev.location ? `｜${ev.location}` : ''}${ev.project ? `｜项目 ${ev.project}` : ''}（还有 ${minutes} 分钟）`,
-          payload: { path: d.path, eventId: ev.id, start: ev.start, minutes, timezone: tz },
+          expiresAt: start + 5 * 60_000,
+          text: `日程即将开始：${ev.title}｜时间 ${ev.start.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project ? `｜相关项目 ${ev.project}` : ''}（还有约 ${minutes} 分钟）。请用简洁友好的一句话提醒用户做好准备，不要在回复中暴露内部路径或编号。`,
+          payload: { path: d.path, eventId: ev.id, title: ev.title, start: ev.start, location: ev.location ?? null, minutes, timezone: tz },
         })
       }
     }
   }
 
   private async todosTick(today: string, tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
+    if (settings?.enabled === false) return
+    const now = this.now()
+    const p = localParts(now, tz)
+    const mins = Number(p.time.slice(0, 2)) * 60 + Number(p.time.slice(3, 5))
+    // Avoid midnight bursts and double-notifying right before morning brief:
+    // if morning brief is enabled, defer the consolidated todo check until after morning brief (+90m, or 10:00);
+    // otherwise trigger from 09:00 local time.
+    const morningEnabled = settings?.briefs?.morning?.enabled !== false
+    const morningTime = settings?.briefs?.morning?.time ?? '08:30'
+    const [mh, mm] = morningTime.split(':').map(Number)
+    const morningAt = (mh ?? 8) * 60 + (mm ?? 30)
+    const earliestMins = morningEnabled ? Math.max(morningAt + 90, 10 * 60) : 9 * 60
+    if (mins < earliestMins) return
+
     // Markdown is the source of truth; bound the scan to docs that carry a due tag and have changed recently.
     const rows = (await this.db.query<{ path: string; body: string }>(
       `SELECT path, body FROM documents WHERE body LIKE '%@due(%' ORDER BY updated_at DESC LIMIT 500`)).rows
+    const leadDays = Math.max(0, Math.ceil((settings?.kinds['todo_due']?.leadMin ?? 1440) / 1440))
+    const tomorrow = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
+    const overdue: Array<{ text: string; due: string; path: string; project?: string }> = []
+    const dueToday: Array<{ text: string; due: string; path: string; project?: string }> = []
+    const upcoming: Array<{ text: string; due: string; path: string; project?: string }> = []
     for (const d of rows) {
       for (const todo of parseTodos(d.path, d.body)) {
         if (todo.done || !todo.due) continue
-        const leadDays = Math.max(0, Math.ceil((settings?.kinds['todo_due']?.leadMin ?? 1440) / 1440))
-        const tomorrow = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
-        if (todo.due > today && !(leadDays > 0 && todo.due === tomorrow)) continue
-        const late = todo.due < today
-        const stage = late ? 'overdue' : todo.due === today ? 'today' : 'lead'
-        const key = `todo:${d.path}:${todo.id}:${todo.due}:${stage}`
-        await this.wakes.enqueue({
-          kind: 'todo_due', priority: 75, dedupeKey: key, hidden: true,
-          text: `${late ? '待办已逾期' : todo.due === today ? '待办今天到期' : '待办即将到期'}：${todo.text}${todo.project ? `（项目：${todo.project}）` : ''}｜截止 ${todo.due}｜文档 ${d.path}`,
-          payload: { path: d.path, todoId: todo.id, due: todo.due, late, stage, timezone: tz, today },
-        })
+        if (todo.due < today) overdue.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
+        else if (todo.due === today) dueToday.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
+        else if (leadDays > 0 && todo.due === tomorrow) upcoming.push({ text: todo.text, due: todo.due, path: d.path, ...(todo.project ? { project: todo.project } : {}) })
       }
     }
+    const total = overdue.length + dueToday.length + upcoming.length
+    if (total === 0) return
+
+    const fmt = (items: typeof overdue, limit = 6): string => items.slice(0, limit).map((t) => `- ${t.text}${t.project ? `（${t.project}）` : ''}（截止 ${t.due}）`).join('\n') + (items.length > limit ? `\n- ……另有 ${items.length - limit} 条` : '')
+    const parts: string[] = []
+    if (overdue.length > 0) parts.push(`已逾期（${overdue.length} 项）：\n${fmt(overdue)}`)
+    if (dueToday.length > 0) parts.push(`今天到期（${dueToday.length} 项）：\n${fmt(dueToday)}`)
+    if (upcoming.length > 0) parts.push(`即将到期（${upcoming.length} 项）：\n${fmt(upcoming)}`)
+
+    const dayEnd = localDayStart(today, tz) + 24 * 3_600_000
+    await this.wakes.enqueue({
+      kind: 'todo_due', priority: 75, dedupeKey: `todo:digest:${today}`, hidden: true,
+      expiresAt: Math.max(now + 3_600_000, dayEnd),
+      text: `待办跟进提醒（今日 ${today} 汇总，共 ${total} 项未完成）：\n${parts.join('\n')}\n请用清晰简短的结构提醒用户优先处理最紧急的项（可用 [[inbox/tasks|待办清单]] 引导查看全部），避免逐条啰嗦，也不要输出内部编号或裸文件路径。`,
+      payload: {
+        today, timezone: tz, total,
+        overdueCount: overdue.length, dueTodayCount: dueToday.length, upcomingCount: upcoming.length,
+        topItems: [...overdue, ...dueToday, ...upcoming].slice(0, 3).map((i) => i.text),
+      },
+    })
   }
 }

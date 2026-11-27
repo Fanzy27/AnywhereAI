@@ -288,3 +288,27 @@ test('MCP device tools: device_list / device_tools / device_call enforce the dec
   assert.equal(toolCalls.length, 2)
   await sleep(10)
 })
+
+test('session open: client-minted ids are validated, idempotent for the same owner, and reject collisions', async () => {
+  const id = 'ses_clientfix_12345678'
+  const before = opens.length
+  const first = await env.http('POST', '/api/v1/sessions', { body: { deviceId, agentId: 'agent-1', mode: 'new', sessionId: id, permissionMode: 'read' } })
+  assert.equal(first.status, 201, JSON.stringify(first.body))
+  assert.equal(first.body.session.id, id)
+  assert.equal(opens.length, before + 1)
+  // A retry after a lost open response returns the same row and does not open a second engine session.
+  const again = await env.http('POST', '/api/v1/sessions', { body: { deviceId, agentId: 'agent-1', mode: 'new', sessionId: id, permissionMode: 'read' } })
+  assert.equal(again.status, 201, JSON.stringify(again.body))
+  assert.equal(again.body.session.id, id)
+  assert.equal(opens.length, before + 1, 'idempotent retry must not touch the device')
+  // Malformed ids never reach the device.
+  const malformed = await env.http('POST', '/api/v1/sessions', { body: { deviceId, agentId: 'agent-1', mode: 'new', sessionId: 'not-a-session', permissionMode: 'read' } })
+  assert.equal(malformed.status, 400); assert.equal(malformed.body.error.code, 'E_VALIDATION')
+  assert.equal(opens.length, before + 1)
+  // An id owned by a different agent/session cannot be adopted.
+  const taken = 'ses_clientfix_taken_99'
+  await dev.upsertSession(taken, { agentId: 'agent-2', title: 'other' })
+  const collision = await env.http('POST', '/api/v1/sessions', { body: { deviceId, agentId: 'agent-1', mode: 'new', sessionId: taken, permissionMode: 'read' } })
+  assert.equal(collision.status, 409, JSON.stringify(collision.body)); assert.equal(collision.body.error.code, 'E_CONFLICT')
+  assert.equal(opens.length, before + 1)
+})

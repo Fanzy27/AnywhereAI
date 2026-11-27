@@ -8,8 +8,10 @@ import { initProfile, loadLayeredEnv, loadProfileDirectory, resolveProfileDir } 
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import * as bridge from '@anywhereai/agents'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
+import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
 import { ANYWHERE_MCP_TOOL, bareModel as bareModelOf, ensureBotTools as mountBotTools, makeCreateBot, resolveOpenBot, selectBot } from './bot-host.mjs'
+import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
@@ -80,13 +82,30 @@ if (role === 'agent') {
   // Chief and every Bot created later, so a runtime Bot receives exactly the Chief's platform tools.
   const mcpConfig={transport:'streamable-http',serverName:'anywhere',url:process.env.ANYWHERE_HUB_URL+'/api/v1/mcp',headers:{authorization:'Bearer '+process.env.ANYWHERE_AGENT_TOKEN},failOnStartupError:true,toolCallTimeoutMs:120000}
   // The monitor bot (监控员) has its own agent token and therefore its own tool policy: mount it with that token so
-  // the hub's tools/list only exposes doc_* / source_* / candidate_write / window_skip / notify_anywhere.
+  // the hub's tools/list only exposes source_* / candidate_write / window_skip / notify_anywhere, and lock its DSH
+  // scope to native read-only file tools (read/glob/grep) + read-only sandbox + monitor platform contract.
   const monitorAgentId=process.env.ANYWHERE_BOT_AGENT_ID, monitorToken=process.env.ANYWHERE_BOT_TOKEN
   const monitorMcpConfig=monitorToken?{...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}:undefined
+  const monitorInstructions=roleInstructions('monitor',vault)
+  const monitorContractText=platformContract(vault,'monitor')
   const isMonitorBot=bot=>monitorAgentId!==undefined&&monitorAgentId!==''&&bot!==undefined&&(bot.id===monitorAgentId||bot.sessionId===monitorAgentId)
-  const pinBotTools=bot=>mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,
-    config:isMonitorBot(bot)&&monitorMcpConfig!==undefined?monitorMcpConfig:mcpConfig,
-    requiredTool:isMonitorBot(bot)?'mcp__anywhere__vault_map':ANYWHERE_MCP_TOOL})
+  const pinBotTools=async bot=>{
+    const monitor=isMonitorBot(bot)
+    if(monitor){
+      // Lock the monitor bot to native read-only + monitor contract BEFORE MCP mount so it can never run writable
+      // even if the hub is unreachable or its MCP token is absent; never fall back to the Chief's full MCP token.
+      const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
+      if(typeof sid==='string'&&sid!==''){
+        const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
+        if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+      }
+      if(monitorMcpConfig===undefined)return {agent:undefined,toolNames:[]}
+      const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:monitorMcpConfig,requiredTool:MONITOR_MCP_TOOL})
+      enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+      return mounted
+    }
+    return mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
+  }
   const chiefTools=await pinBotTools(chief)
   const toolNames=()=>chiefTools.toolNames
   let stopping=false
@@ -98,7 +117,17 @@ if (role === 'agent') {
   const isUuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
   const refresh=async()=>{
     const state=await api('state',{locale:'zh'})
-    for(const bot of Object.values(state.bots??{})){if(!vaultConfigured.has(bot.id)){if(!String(bot.instructions??'').includes(vault))await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+instructions});vaultConfigured.add(bot.id)}}
+    for(const bot of Object.values(state.bots??{})){
+      const monitor=isMonitorBot(bot)
+      if(!vaultConfigured.has(bot.id)){
+        const targetInstructions=monitor?monitorInstructions:instructions
+        if(!String(bot.instructions??'').includes(vault))await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+targetInstructions})
+        vaultConfigured.add(bot.id)
+      }
+      if(monitor){
+        await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+      }
+    }
     for(const [platformSessionId,held] of bindings){const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
     const fresh=new Map(pendingFromState(state).map(r=>[r.requestId,r]))
     for(const r of fresh.values())if(!requests.has(r.requestId))emit({type:'request-open',id:r.sessionId,request:r.body})
@@ -177,6 +206,19 @@ if (role === 'agent') {
         value={deleted:true}
       }
       else if(message.method==='send')value=await api('send',{sessionId:nativeFor(p.platformSessionId),text:p.text})
+      else if(message.method==='vault-feedback'){
+        const controller=ctx.get('sessionController')
+        const resolved=controller?await controller.resolveAgent(nativeFor(p.platformSessionId)):undefined
+        const agent=resolved&&'agent' in resolved?resolved.agent:undefined
+        if(agent&&typeof agent.followup==='function'&&typeof p.text==='string'&&p.text.trim()!==''){
+          const llm=await import('@deepseek-ai/dsh-llm').catch(()=>undefined)
+          const msg=llm?.createUserMessage
+            ? llm.createUserMessage({content:[{type:'text',text:p.text}],source:{kind:'anywhere-vault-feedback',form:'notice',summary:'Vault validation feedback'}})
+            : {role:'user',content:[{type:'text',text:p.text}],source:{kind:'anywhere-vault-feedback',form:'notice',summary:'Vault validation feedback'}}
+          agent.followup(msg)
+          value={injected:true}
+        }else value={injected:false}
+      }
       else if(message.method==='answer'){
         const r=requests.get(p.requestId)
         if(!r||r.sessionId!==nativeFor(p.platformSessionId))value=false

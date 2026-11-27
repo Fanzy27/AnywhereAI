@@ -213,7 +213,7 @@ export class DailyDigest {
     out.push(`1. 用原生 read 工具读取根 AGENTS.md、journal/AGENTS.md 和目标日记 \`${datePath}\`（存在时）；不要用 bash cat。`)
     out.push(`2. 目标文档：\`${datePath}\`。frontmatter 至少 \`type: daily\`、\`created: ${date}\`；已有则原地合并更新，不存在则创建。`)
     out.push('3. 只能用原生 write/edit/apply_patch 修改文档；禁止 bash/printf/cat >/tee/sed -i 写 Vault。')
-    out.push(`4. 完成后只回复用户一条简短消息：\`已生成今日日报：${date}\`（失败则简短说明原因）。`)
+    out.push('4. 完成后用两三句话回复用户：今天的主线是什么、有几件事需要跟进，并说明日报已写进今天的日记。用户会直接读这条回复，所以不要贴文件路径，不要只回复“已完成”。失败时用一句话说明没写成的原因。')
     out.push('')
     out.push('## 现有今日日记（如果非空，合并时保留其内容和语气）')
     out.push(existing.trim() ? existing.slice(0, 8_000) : '（今天还没有日记）')

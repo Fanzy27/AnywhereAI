@@ -141,13 +141,15 @@ export class ChiefService {
     } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onDevice failed') }
   }
 
-  /** Running sessions without a new event for AA_CHIEF_STUCK_MIN minutes (once per stall). */
+  /** Running sessions without a new event for AA_CHIEF_STUCK_MIN minutes (once per stall). Excludes Chief's own session and offline devices. */
   async scanStuck(): Promise<number> {
     const cutoff = this.now() - this.cfg.AA_CHIEF_STUCK_MIN * 60_000
     const rows = (await this.hub.db.query<{ id: string; device_id: string | null; title: string; privacy: string; last_at: number }>(
-      `SELECT id, device_id, title, privacy, last_at FROM sessions WHERE state='running' AND kind='normal' AND last_at < $1 LIMIT 200`, [cutoff])).rows
+      `SELECT id, device_id, title, privacy, last_at FROM sessions
+        WHERE state='running' AND kind='normal' AND agent_id <> 'chief' AND last_at < $1 LIMIT 200`, [cutoff])).rows
     let n = 0
     for (const r of rows) {
+      if (r.device_id !== null && !this.hub.isOnline(r.device_id)) continue
       if (this.stuck.has(r.id)) continue
       this.stuck.add(r.id); n++
       this.events.emit({ kind: 'agent_stuck', sessionId: r.id, ...(r.device_id ? { deviceId: r.device_id } : {}), summary: `session ${r.id}${r.privacy === 'normal' && r.title ? ` "${r.title}"` : ''} has been running without activity for ${String(Math.round((this.now() - r.last_at) / 60_000))} min` })

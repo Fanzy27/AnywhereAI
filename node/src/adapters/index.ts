@@ -3,6 +3,20 @@ export * from './emitter.ts'
 export * from './env.ts'
 export * from './jsonrpc.ts'
 export { createClaudeAdapter } from './claude.ts'
+export { ClaudeSdkSession, NEVER_AUTO_APPROVE_TOOLS, cloneClaudeTranscriptAsync } from './claude-sdk.ts'
 export { createCodexAdapter } from './codex.ts'
-export { createAcpAdapter } from './acp.ts'
+export { CodexSharedServerPool } from './codex-pool.ts'
+export { createAcpAdapter, createDialectAcpAdapter } from './acp.ts'
+export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks } from './acp.ts'
+export { AcpJsonRpcPeer, AcpConnectionClosedError, AcpRpcError } from './acp-peer.ts'
+export { ACP_LAUNCH_SPECS, getAcpAgentSpec, extraSearchDirsForAcp } from './acp-dialects.ts'
+export {
+  BUILTIN_STRUCTURED_AGENT_IDS,
+  BUILTIN_ACP_AGENT_IDS,
+  ALL_KNOWN_AGENT_IDS,
+  isKnownAgentId,
+  scanInstalledAcpAgents,
+  createRegisteredAdapter,
+} from './registry.ts'
+export type { ScannedAcpAgent } from './registry.ts'
 export { createOarAdapter } from './oar.ts'

@@ -44,6 +44,7 @@ export const ConfigSchema = z.object({
   /** a running session without new events for this long is reported to the Chief as stuck */
   AA_CHIEF_STUCK_MIN: int(15, 1, 10_080),
   AA_CHIEF_BOARD_CHARS: int(2_500, 500, 20_000),
+  AA_CHIEF_VAULT_CHARS: int(2_400, 400, 20_000),
   /** extraction pipeline: OpenAI-compatible model provider. Empty base URL/key = analysis off (nothing is faked). */
   AA_LLM_BASE_URL: z.string().url().max(500).optional(),
   AA_LLM_API_KEY: z.string().min(1).max(1000).optional(),
@@ -74,6 +75,26 @@ export const ConfigSchema = z.object({
   AA_PGVECTOR: bool.default(false),
   AA_SETUP_MAX_FAILURES: int(5, 1, 100),
   AA_SETUP_LOCK_SEC: int(900, 10, 86_400),
+  /** Optional static master key for source connector credential encryption (defaults to ${AA_DATA_DIR}/keys/source-secrets.key). */
+  AA_SOURCE_SECRET_KEY: z.string().min(16).max(512).optional(),
+  /** Auto-start configured cloud source connectors on Core boot. */
+  AA_CONNECTORS_AUTOSTART: bool.default(true),
+  /** Optional public base URL for OAuth redirect URIs (defaults to request Host / X-Forwarded-Proto). */
+  AA_PUBLIC_URL: z.string().url().max(300).optional(),
+  /** Optional pre-configured OAuth2 app credentials (admins can also configure these in the UI). */
+  AA_OAUTH_GOOGLE_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_GOOGLE_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_MICROSOFT_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_MICROSOFT_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_SLACK_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_SLACK_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_FEISHU_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_FEISHU_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_LARK_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_LARK_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_DISCORD_CLIENT_ID: z.string().min(1).max(300).optional(),
+  AA_OAUTH_DISCORD_CLIENT_SECRET: z.string().min(1).max(500).optional(),
+  AA_OAUTH_DISCORD_BOT_TOKEN: z.string().min(1).max(500).optional(),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

@@ -12,6 +12,7 @@ import { requireScope } from '../auth/service.ts'
 import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
+import { buildVaultOverview } from '../extract/structure.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -124,7 +125,44 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','task_candidate','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review'])
     if (b.ok && wake && hub.notifications && notifyKinds.has(wake.kind)) {
       const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘' }
-      await hub.notifications.create({ kind: wake.kind, title: labels[wake.kind] ?? 'Anywhere 主动提醒', body: wake.text, ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
+      const p = wake.payload
+      const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
+      const num = (k: string): number | undefined => (typeof p[k] === 'number' ? p[k] as number : undefined)
+      let body: string
+      switch (wake.kind) {
+        case 'morning_brief': body = `今天（${str('date') ?? '今日'}）的早间简报已生成，点击查看今日重点与安排。`; break
+        case 'evening_brief': body = `今天（${str('date') ?? '今日'}）的晚间收尾已完成，点击查看总结与明日跟进。`; break
+        case 'weekly_review': body = `本周复盘已整理完毕，点击查看主线进展与下周重点。`; break
+        case 'reminder_due': body = [str('title'), str('body')].filter(Boolean).join(' · ') || '有一条定时提醒已到期。'; break
+        case 'calendar_soon': {
+          const title = str('title') ?? '日程'
+          const start = str('start')?.slice(11, 16)
+          const mins = num('minutes')
+          const loc = str('location')
+          body = `${title}${start ? `（${start}` + (mins !== undefined ? `，约 ${mins} 分钟后` : '') + '）' : ''}${loc ? ` · ${loc}` : ''}`
+          break
+        }
+        case 'todo_due': {
+          const overdue = num('overdueCount') ?? 0, todayN = num('dueTodayCount') ?? 0, upcoming = num('upcomingCount') ?? 0
+          const parts = [overdue > 0 ? `${overdue} 项逾期` : '', todayN > 0 ? `${todayN} 项今天到期` : '', upcoming > 0 ? `${upcoming} 项即将到期` : ''].filter(Boolean)
+          const top = Array.isArray(p['topItems']) ? (p['topItems'] as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 2) : []
+          body = parts.length > 0 ? `${parts.join('、')}${top.length > 0 ? `：${top.join('；')}` : ''}` : '有到期或逾期待办需要关注。'
+          break
+        }
+        case 'approval_waiting': body = str('title') ? `会话「${str('title')}」正在等待你的回复。` : '有一个会话正在等待你的回复。'; break
+        case 'task_stall': body = str('title') ? `任务「${str('title')}」已较长时间没有新进展。` : '有一项任务长时间未更新，请查看。'; break
+        default: {
+          // Strip internal model-facing instructions or raw IDs if falling back to wake.text
+          body = wake.text
+            .replace(/（内部编号[^）]*）/g, '')
+            .replace(/（reminder\s+[^）]*）/g, '')
+            .replace(/请用原生[\s\S]*$/g, '')
+            .replace(/请核对结果后[\s\S]*$/g, '')
+            .replace(/请用自然[\s\S]*$/g, '')
+            .trim() || (labels[wake.kind] ?? 'Anywhere 主动提醒')
+        }
+      }
+      await hub.notifications.create({ kind: wake.kind, title: labels[wake.kind] ?? 'Anywhere 主动提醒', body: body.slice(0, 240), ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
     }
     return { ok: true }
   })
@@ -149,6 +187,18 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await chiefAuth(req)
     const b = await buildChiefBoard(hub.db, { maxChars: hub.cfg.AA_CHIEF_BOARD_CHARS, isOnline: (id) => hub.isOnline(id), offlineSince: (id) => hub.offlineSinceOf(id) })
     return b
+  })
+
+  app.get('/api/v1/chief/vault-overview', async (req, reply) => {
+    await chiefAuth(req)
+    const v = await buildVaultOverview(hub.db, { maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS, vaultPath: hub.cfg.AA_VAULT, compact: true })
+    const etag = `"${v.hash}"`
+    void reply.header('etag', etag)
+    const inm = req.headers['if-none-match']
+    if (typeof inm === 'string' && inm.split(',').map((s) => s.trim()).includes(etag)) {
+      return reply.status(304).send()
+    }
+    return v
   })
 
   /** Wake-up feed. SSE by default; `?wait=false` returns the retained events after `after` as JSON (polling clients). Resume with Last-Event-ID or ?after=. */

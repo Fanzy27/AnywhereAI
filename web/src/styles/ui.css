@@ -126,7 +126,7 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 /* ---------- Overlay: modal / sheet / panel ---------- */
 .scrim { position: fixed; inset: 0; background: rgba(15, 17, 20, .42); z-index: 60; animation: fade-in var(--t-panel) var(--ease); }
 .modal { position: fixed; z-index: 61; left: 50%; top: 14vh; transform: translateX(-50%); width: min(560px, calc(100vw - 32px)); max-height: 72vh; display: flex; flex-direction: column;
-  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sheet); box-shadow: var(--shadow-float); animation: rise-in var(--t-panel) var(--ease); overflow: hidden; }
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-sheet); box-shadow: var(--shadow-float); animation: modal-rise-in var(--t-panel) var(--ease); overflow: hidden; }
 .sheet { position: fixed; z-index: 61; left: 0; right: 0; bottom: 0; max-height: 88vh; display: flex; flex-direction: column; background: var(--surface); border-radius: var(--r-sheet) var(--r-sheet) 0 0;
   box-shadow: var(--shadow-float); animation: slide-up var(--t-panel) var(--ease); padding-bottom: var(--safe-bottom); }
 .sheet-grip { width: 36px; height: 4px; border-radius: 4px; background: var(--line-strong); margin: 8px auto 4px; flex: none; }

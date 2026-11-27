@@ -13,6 +13,8 @@ export interface FakeHub {
   token: string
   /** Replace the board text served at /chief/board. */
   setBoard(text: string | undefined): void
+  /** Replace the Vault overview served at /chief/vault-overview (undefined => 404). */
+  setVaultOverview(text: string | undefined): void
   /** Make board answer 503 (hub "unreachable"). */
   failBoard(on: boolean): void
   /** Push one SSE frame to every connected events client. */
@@ -25,6 +27,7 @@ export interface FakeHub {
 
 export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeHub> {
   let board: string | undefined = 'sessions: none'
+  let vaultOverview: string | undefined
   let boardDown = false
   const clients = new Set<ServerResponse>()
   const seen: FakeHub['seen'] = { auth: [], mcpMethods: [], toolCalls: [], boardFetches: 0, eventConnects: [] }
@@ -44,6 +47,11 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
       seen.boardFetches += 1
       if (boardDown || board === undefined) { res.writeHead(503).end('down'); return }
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(board)
+      return
+    }
+    if (url.pathname === '/api/v1/chief/vault-overview') {
+      if (boardDown || vaultOverview === undefined) { res.writeHead(404).end('not configured'); return }
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ text: vaultOverview }))
       return
     }
     if (url.pathname === '/api/v1/chief/events') {
@@ -90,6 +98,7 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
     token,
     seen,
     setBoard(text) { board = text },
+    setVaultOverview(text) { vaultOverview = text },
     failBoard(on) { boardDown = on },
     push({ id, event, data }) {
       const frame = `${id === undefined ? '' : `id: ${id}\n`}${event === undefined ? '' : `event: ${event}\n`}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`

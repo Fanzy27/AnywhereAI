@@ -13,13 +13,6 @@ export function extraChat(lang: Lang): ChatMsg[] {
   ]
 }
 
-export function suggestions(lang: Lang, kind: Agent['kind']): string[] {
-  const L = (zh: string[], en: string[]) => (lang === 'zh' ? zh : en)
-  if (kind === 'super') return L(['今天有什么事？', '让 Mac 上的 Claude Code 跑个实验', '总结本周进展'], ['What’s on today?', 'Have Claude Code on the Mac run an experiment', 'Summarise this week’s progress'])
-  if (kind === 'cli') return L(['现在进展到哪一步了？', '跑完后把结果整理成表格', '先暂停，等我确认'], ['Where are you up to?', 'Put the results in a table when done', 'Pause until I confirm'])
-  return L(['你现在在做什么？', '把最近的结果总结一下', '下一步打算做什么？'], ['What are you working on?', 'Summarise your latest results', 'What will you do next?'])
-}
-
 export function reply(lang: Lang, kind: Agent['kind'], name: string): string {
   if (lang === 'zh') {
     if (kind === 'super') return '好的，我先看一下你今天的日程、待办和各个 Agent 的进展，再给你一份简短的清单。需要动设备或对外发送的事，我会先放进收件箱等你确认。'

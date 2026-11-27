@@ -29,8 +29,9 @@ import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAt
 import { onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
+import { OrcaDockedTaskList } from '../../features/orca-chat'
 import { Composer } from '../../features/chat/Composer'
-import { DraftSession } from '../../features/chat/DraftSession'
+import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl, PermissionControl } from '../../features/chat/WorkspaceControl'
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
@@ -43,7 +44,7 @@ import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../.
 import { orderPending } from '../../features/chat/decisionRules'
 import { dockUi } from '../../features/chat/answerUi'
 import { pendingCards } from '../../lib/api/answers'
-import { extraChat, reply, suggestions } from './data'
+import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -51,7 +52,7 @@ import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession, useSes
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession } from '../../features/live/sessionStore'
+import { prefetchSession, ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { PhoneChatList, PhoneConvBar, PhonePush } from './PhoneChat'
@@ -115,6 +116,10 @@ export default function Page({ param, go }: PageProps) {
   const [createdPending, setCreatedPending] = useState<Session | null>(null)
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
   const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; at: number } | null>(null)
+  /** The first message of a draft whose session could not be opened: restored into the draft composer. */
+  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string; sessionId: string } | null>(null)
+  /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
+  const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
@@ -300,6 +305,55 @@ export default function Page({ param, go }: PageProps) {
       })
       .finally(() => setCreating(false))
   }
+  /**
+   * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
+   * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
+   */
+  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string) => {
+    if (!a.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
+    const sentAt = Date.now()
+    // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
+    // idempotent open, so a session that was actually created is not duplicated behind the user's back.
+    const sessionId = draftRetry?.agentId === a.id ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
+    const optimistic: Session = {
+      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), state: 'idle', startedBy: 'you',
+      writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
+      ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+    }
+    setDraftRetry(null)
+    setDraftAbort(null)
+    setCreatedPending(optimistic)
+    setDraftPendingSend({ sid: sessionId, text: firstMessage, at: sentAt })
+    setShowNavigation(false)
+    go('chat', sessionId)
+    const fail = (e: unknown) => {
+      setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
+      setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
+      setDraftRetry({ agentId: a.id, text: firstMessage, sessionId }) // give the message back instead of losing it
+      go('chat', draftParamOf(a.id))
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+    void openLiveSession({
+      deviceId: a.deviceId, agentId: a.id, sessionId,
+      ...(start.cwd ? { cwd: start.cwd } : {}), permissionMode: start.permissionMode,
+      ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+    }).then(() => {
+      void liveSessions.refresh()
+      if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
+      const inputId = crypto.randomUUID()
+      return hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
+        text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
+      }).catch((e: unknown) => {
+        // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
+        // optimistic bubble/working header and put the text in THIS conversation's composer; the user can retry safely.
+        const code = isApiError(e) ? e.code : 'E_NETWORK'
+        setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
+        setDraftAbort({ sid: sessionId, at: Date.now() })
+        runs.setDraft(sessionId, { text: firstMessage, attachments: [] })
+        toast(t('chat.draft.firstFailed', { code }), { tone: 'danger' })
+      })
+    }, fail)
+  }
   const createSession = (a: Agent, title = '', cwd?: string, writes?: boolean, permissionMode?: 'read' | 'write' | 'full', noProject = false) => {
     if (liveOn) { createLiveSession({ agentId: a.id, ...(cwd ? { cwd } : {}), noProject, ...(permissionMode ? { permissionMode } : {}), ...(title ? { title } : {}) }, a); return }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
@@ -398,23 +452,13 @@ export default function Page({ param, go }: PageProps) {
 
   const draftEl = draftAgent ? (
         <DraftSession agent={draftAgent}
-          onCreated={(session, firstMessage, sentAt) => {
-            // Show the new conversation immediately (optimistic row) and deliver the first message in the background; the
-            // draft page already painted the bubble + working header at `sentAt`, keep it across the route change until the
-            // device echo lands.
-            setCreatedPending(session)
-            setDraftPendingSend({ sid: session.id, text: firstMessage, at: sentAt })
-            void liveSessions.refresh()
-            go('chat', session.id)
-            const inputId = crypto.randomUUID()
-            void hubClient.post(`/api/v1/sessions/${encodeURIComponent(session.id)}/messages`, {
-              text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
-            }).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-          }} />
+          initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
+          onStart={(start, firstMessage) => startFromDraft(draftAgent, start, firstMessage)} />
   ) : null
   const convEl = selected && selAgent ? (
         <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgent)}
           onCwd={(cwd) => {
             void patchSession(selected.id, { cwd, noProject: false })
@@ -832,7 +876,7 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
+function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, abortSendAt, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
   session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
@@ -840,7 +884,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   /** Drag handle for the right inspector width (kept on the desktop panes). */
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
 ; onTitle?: (title: string) => void
-  /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend }) {
+  /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
+  /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
   const { toast, online } = useStore()
   const tl = useTodoLaunch()
@@ -854,13 +899,19 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const [sendMark, setSendMark] = useState<{ text: string; at: number; turnBase: number; echoed: boolean } | undefined>(
     initialPendingSend ? { ...initialPendingSend, turnBase: 1, echoed: false } : undefined,
   )
+  useEffect(() => { if (abortSendAt) setSendMark(undefined) }, [abortSendAt])
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
   const liveOn = useLiveMode()
   const ls = useLiveSession(liveOn ? sid : undefined)
   const events = liveOn ? ls.events : runs.data.events[sid]
-  const tr = useMemo(() => foldEvents([...chatToEvents(base), ...(events ?? [])]), [base, events])
+  // Live sessions consume the incrementally folded, reference-stable `Transcript` straight from `sessionStore`
+  // (0ms switch, zero O(N) full re-fold per 33ms streaming delta).
+  const tr = useMemo(
+    () => (liveOn && base.length === 0 && ls.transcript ? ls.transcript : foldEvents([...chatToEvents(base), ...(events ?? [])])),
+    [liveOn, base, ls.transcript, events],
+  )
   /** Highest turn number seen (turns is a sparse Record keyed by turn number, not an array). */
   const lastTurnNumber = useMemo(() => Math.max(0, ...Object.keys(tr.turns).map((k) => Number(k))), [tr.turns])
   // Right-hand inspector (contract §2): subagent catalog + files the agent opened. Enabled in demo mode too — the
@@ -905,10 +956,24 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       }
     : undefined
   const extBusy = !running && liveState === 'running' && !isBot(agent)
-  const queue = liveOn ? [] : runs.data.queue[sid] ?? []   // live: the hub owns the queue (ls.queue / session.queued)
+  const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
+  const supportsLiveSteer = bareAgentId === 'claude' || bareAgentId === 'codex' || bareAgentId === 'dsh'
+  const queue = liveOn
+    ? (ls.queue?.items ?? []).map((item) => ({
+        id: item.inputId,
+        text: item.preview?.trim() || '…',
+        at: item.enqueuedAt ?? Date.now(),
+      }))
+    : runs.data.queue[sid] ?? []
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const prefs = runs.data.prefs[sid] ?? defaultPrefs(!!session.writes)
-  const runtimeInfo = [...tr.nodes].reverse().find(n=>n.k==='info'&&n.model)
+  const runtimeInfo = useMemo(() => {
+    for (let i = tr.nodes.length - 1; i >= 0; i--) {
+      const n = tr.nodes[i]!
+      if (n.k === 'info' && n.model) return n
+    }
+    return undefined
+  }, [tr.nodes])
   const actualModel = runtimeInfo?.k==='info'&&runtimeInfo.model ? runtimeInfo.model : agent.model
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
   const todos = tl.todosOf(sid)
@@ -916,8 +981,11 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
   const isBotAgent = isBot(agent)
   const engine = !cli ? PLATFORM_ENGINE : ENGINES.find((e) => agent.name.toLowerCase().includes(e.command.split(' ')[0]) || e.models.some((m) => m.id === agent.model)) ?? ENGINES[0]
-  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 0
-  const usage = cli ? { used: tr.usage?.used ?? estimateTokens(tr.nodes), window: tr.usage?.window ?? window_ } : undefined
+  const window_ = engine.models.find((m) => m.id === (prefs.model ?? engine.models[0].id))?.window ?? 200_000
+  const hasRealUsage = tr.usage?.used !== undefined && (tr.usage.window ?? window_) > 0
+  const usage = hasRealUsage
+    ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
+    : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
   const catalog = useAgentCatalog(liveOn && agent.deviceId ? agent.id : undefined, agent.deviceId)
   const liveModelValue = ls.meta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
@@ -990,7 +1058,6 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const decisionHead = pending[0]?.id
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
-  const suggest = tr.nodes.length === 0 ? suggestions(lang, agent.kind).slice(0, 3) : undefined
 
   const send = (text: string, attachments: UserAttachment[]) => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
@@ -1021,7 +1088,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
-      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && !liveOn} disabled={!online} notes={notes} suggestions={suggest}
+      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && (!liveOn || supportsLiveSteer)} disabled={!online} notes={notes}
       onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact' && !liveOn) runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
       allowNew={!isBotAgent}
       permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
@@ -1045,26 +1112,50 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         onOpenFile={inspector.openFile}
+        onOpenSubagent={inspector.openSubagent}
+        onOpenDiff={inspector.openDiff}
+        onOpenTerminal={inspector.openTerminal}
+        onOpenUrl={inspector.openUrl}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? () => void ls.loadOlder() : undefined}
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
       {pending.length > 0 ? (
         <>
-          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
-            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+          <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
+            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
+            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
+            onSteer={(id) => {
+              if (liveOn) {
+                const item = queue.find((x) => x.id === id)
+                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
+            }} />
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
-          {folded ? composer : null}
+          {folded ? (
+            <div className="chat-bottom-dock">
+              <OrcaDockedTaskList nodes={viewNodes} running={running} />
+              {composer}
+            </div>
+          ) : null}
         </>
       ) : roReason && !running ? (
         <ReadOnlyDock reason={roReason} actionLabel={t('cx.ro.settings')} onAction={() => go('settings', 'agents')} />
       ) : (
-        <>
-          <QueueDock items={queue} canSteer={running && cli} onEdit={(id, text) => runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x)))}
-            onRemove={(id) => runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))} onSteer={(id) => { if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer')) }} />
+        <div className="chat-bottom-dock">
+          <OrcaDockedTaskList nodes={viewNodes} running={running} />
+          <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
+            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
+            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
+            onSteer={(id) => {
+              if (liveOn) {
+                const item = queue.find((x) => x.id === id)
+                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
+            }} />
           {composer}
-        </>
+        </div>
       )}
       <Overlay open={renameOpen} onClose={() => setRenameOpen(false)} title={t('chat.rename.title')}>
         <form className="stack gap-4" onSubmit={(e) => { e.preventDefault(); const v = renameText.trim(); if (!v) return; onRename(v); setRenameOpen(false) }}>
@@ -1078,7 +1169,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       </Overlay>
     </section>
     {inspector.visible && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} engineRef={session.agentId.split(':').pop() === 'dsh' ? session.engineRef : undefined} deviceId={agent.deviceId ?? undefined} cwd={session.cwd} events={events ?? []} go={go} />}
+    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} sessionEngineRef={ls.meta?.engineRef ?? session.engineRef} agentId={session.agentId} deviceId={agent.deviceId ?? undefined} cwd={ls.meta?.cwd ?? session.cwd} events={events ?? []} go={go} />}
     </>
   )
 }

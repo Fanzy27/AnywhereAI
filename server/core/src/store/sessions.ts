@@ -33,11 +33,7 @@ export interface AppendResult { lastSeq: number; accepted: number; duplicates: n
 export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
-  (SELECT COALESCE(
-      CASE e.payload->>'reason' WHEN 'done' THEN 'done' WHEN 'cancelled' THEN 'cancelled' WHEN 'error' THEN 'error' WHEN 'overflow' THEN 'overflow' END,
-      CASE e.payload->'outcome'->>'kind' WHEN 'completed' THEN 'done' WHEN 'aborted' THEN 'cancelled' WHEN 'failed' THEN 'error' END
-    ) FROM session_events e WHERE e.session_id = sessions.id AND e.kind='turn_ended' ORDER BY e.seq DESC LIMIT 1) AS last_turn_reason`
+  no_project, permission_mode, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason`
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -257,7 +253,7 @@ export class SessionStore {
         if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0 }
 
         // 2) assign seq + fold derived state
-        const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: [...cur.pending_requests] }
+        const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: [...cur.pending_requests], lastTurnReason: (cur.last_turn_reason as DerivedState['lastTurnReason']) ?? null }
         let seq = cur.last_seq
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
@@ -267,7 +263,12 @@ export class SessionStore {
           const k = sourceKey(source)
           cols.seq.push(seq); cols.ap.push(JSON.stringify(d.agentPath)); cols.kind.push(d.kind); cols.payload.push(JSON.stringify(payload))
           cols.src.push(source ? JSON.stringify(source) : null); cols.ss.push(k ? k.stream : null); cols.sq.push(k ? k.seq : null); cols.ix.push(k ? k.index : null); cols.ra.push(d.receivedAt)
-          applyEvent(ds, { kind: d.kind, agentPath: d.agentPath, requestId: (d as { requestId?: unknown }).requestId })
+          applyEvent(ds, {
+            kind: d.kind, agentPath: d.agentPath,
+            requestId: (d as { requestId?: unknown }).requestId,
+            reason: (d as { reason?: unknown }).reason,
+            outcome: (d as { outcome?: unknown }).outcome,
+          })
           events.push({ ...(d as object), seq } as unknown as SessionEvent)
         }
         await c.query(
@@ -284,12 +285,14 @@ export class SessionStore {
         // engine's own name (DSH session/title, Codex thread/name/updated) through `core.session.upsert`
         // (`titleSource='engine'`), and an explicit rename is `user`. Without one the title stays `default` (untitled).
         const autoTitle: string | undefined = undefined
+        const nextLastTurnReason = ds.lastTurnReason ?? null
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
-                  title=CASE WHEN $9::text IS NULL THEN title ELSE $9::text END,
-                  title_source=CASE WHEN $9::text IS NULL THEN title_source ELSE 'auto' END WHERE id=$1`,
-          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, autoTitle ?? null])
-        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state,
+                  last_turn_reason=$9,
+                  title=CASE WHEN $10::text IS NULL THEN title ELSE $10::text END,
+                  title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END WHERE id=$1`,
+          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null])
+        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason,
           ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
         return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined }
       })
@@ -462,7 +465,7 @@ export class SessionStore {
       const s = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!s) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       await c.query(`DELETE FROM session_events WHERE session_id=$1`, [sessionId])
-      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL WHERE id=$1`, [sessionId])
       return s.last_seq
     }))
     this.emit('onReset', sessionId, resetSeq)

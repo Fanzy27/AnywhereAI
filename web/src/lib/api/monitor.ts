@@ -114,6 +114,7 @@ export function useMonitor(): LiveMonitor {
   const alive = useRef(true)
   const hubRef = useRef(hub); hubRef.current = hub
   const lastAt = useRef(0)
+  const hasData = useRef(false)
 
   const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
     if (!hubRef.current) return
@@ -121,7 +122,7 @@ export function useMonitor(): LiveMonitor {
     try {
       const next = await getMonitor()
       if (!alive.current) return
-      setData(next); setError(null); lastAt.current = Date.now()
+      setData(next); setError(null); lastAt.current = Date.now(); hasData.current = true
     } catch (e) {
       if (!alive.current) return
       setError(isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
@@ -132,9 +133,14 @@ export function useMonitor(): LiveMonitor {
 
   useEffect(() => {
     alive.current = true
-    if (!on) { setData(null); setError(null); setLoading(false); return () => { alive.current = false } }
-    setLoading(true)
-    void load()
+    if (!on) {
+      hasData.current = false
+      setData(null); setError(null); setLoading(false)
+      return () => { alive.current = false }
+    }
+    // Keep the card mounted across polls. A loading flag that clears the card makes it pop in and out.
+    if (!hasData.current) setLoading(true)
+    void load({ silent: hasData.current })
     const id = window.setInterval(() => { void load({ silent: true }) }, MONITOR_POLL_MS)
     const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - lastAt.current > MONITOR_POLL_MS) void load({ silent: true }) }
     document.addEventListener('visibilitychange', onVisible)

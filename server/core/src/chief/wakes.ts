@@ -118,9 +118,13 @@ export class ChiefWakes {
       const cooldown = this.settings.kindRule(s, input.kind).cooldownSec ?? 0
       if (cooldown > 0) {
         const since = now - cooldown * 1_000
-        const sid = input.payload?.['sessionId']
-        const r = await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND created_at >= $2${typeof sid === 'string' ? " AND payload->>'sessionId'=$3" : ''}`,
-          typeof sid === 'string' ? [input.kind, since, sid] : [input.kind, since])
+        const entity = (['sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
+          .map((k) => (typeof input.payload?.[k] === 'string' ? [k, input.payload[k] as string] as const : undefined))
+          .find((pair) => pair !== undefined)
+        const r = await this.db.query<{ n: string }>(
+          `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2${entity ? ` AND payload->>'${entity[0]}'=$3` : ''}`,
+          entity ? [input.kind, since, entity[1]] : [input.kind, since],
+        )
         if (Number(r.rows[0]?.n ?? 0) > 0) { this.log.info({ kind: input.kind }, 'wake skipped: cooldown'); return undefined }
       }
       availableAt = this.settings.deferForQuiet(s, availableAt, input.priority ?? 50)
@@ -133,27 +137,79 @@ export class ChiefWakes {
     return r.rows[0]?.id
   }
 
-  /** Atomically claim the next due pending wake. */
+  /** Atomically claim the next due pending wake, skipping stale items and deferring low-priority wakes during quiet hours or active user chat. */
   async claim(): Promise<WakeRow | undefined> {
-    if (this.settings) {
-      const s = await this.settings.get()
-      if (s.maxModelTurnsPerDay > 0 && await this.settings.modelTurnsToday(s) >= s.maxModelTurnsPerDay) return undefined
+    const settings = this.settings ? await this.settings.get() : undefined
+    if (settings && this.settings) {
+      if (!settings.enabled) return undefined
+      if (settings.maxModelTurnsPerDay > 0 && await this.settings.modelTurnsToday(settings) >= settings.maxModelTurnsPerDay) return undefined
     }
     return this.db.tx(async (c) => {
       const now = this.now()
-      const r = await c.query<Record<string, unknown>>(
+      // Detect if the user is actively conversing with the Chief right now so low-priority background wakes do not interrupt mid-flow.
+      const chiefActiveRow = (await c.query<{ state: string; last_at: number }>(
+        `SELECT state, last_at FROM sessions WHERE agent_id='chief' AND state IN ('running', 'idle', 'waiting_user') ORDER BY last_at DESC LIMIT 1`,
+      )).rows[0]
+      const chiefBusy = chiefActiveRow !== undefined && (chiefActiveRow.state === 'running' || (now - Number(chiefActiveRow.last_at)) < 90_000)
+
+      const candidates = (await c.query<Record<string, unknown>>(
         `SELECT id,kind,text,priority,hidden,payload,attempts,created_at FROM chief_wakes
           WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
             AND (expires_at IS NULL OR expires_at > $1)
-          ORDER BY priority DESC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [now])
-      const row = r.rows[0]
-      if (!row) return undefined
-      await c.query(`UPDATE chief_wakes SET status='delivered', attempts=attempts+1, claimed_at=$1, lease_until=$2 WHERE id=$3`, [now, now + 60_000, row['id']])
-      return {
-        id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
-        hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']) + 1,
-        createdAt: Number(row['created_at']),
+          ORDER BY priority DESC, id ASC LIMIT 8 FOR UPDATE SKIP LOCKED`, [now])).rows
+
+      for (const row of candidates) {
+        const id = Number(row['id'])
+        const kind = String(row['kind'])
+        const priority = Number(row['priority'])
+        const payload = (row['payload'] ?? {}) as Record<string, unknown>
+
+        // Re-check quiet hours at delivery time (handles quiet-window changes or retries crossing into quiet hours).
+        if (settings && this.settings) {
+          const deferred = this.settings.deferForQuiet(settings, now, priority)
+          if (deferred > now) {
+            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [deferred, id])
+            continue
+          }
+        }
+
+        // Drop stale state-dependent wakes before waking the model.
+        if (kind === 'approval_waiting' && typeof payload['sessionId'] === 'string') {
+          const s = (await c.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [payload['sessionId']])).rows[0]
+          if (!s || s.state !== 'waiting_user') {
+            await c.query(`UPDATE chief_wakes SET status='dropped', last_error='session no longer waiting_user', lease_until=NULL WHERE id=$1`, [id])
+            continue
+          }
+        }
+        if (kind === 'agent_stuck' && typeof payload['sessionId'] === 'string') {
+          const s = (await c.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [payload['sessionId']])).rows[0]
+          if (!s || s.state !== 'running') {
+            await c.query(`UPDATE chief_wakes SET status='dropped', last_error='session no longer running', lease_until=NULL WHERE id=$1`, [id])
+            continue
+          }
+        }
+        if (kind === 'task_stall' && typeof payload['taskId'] === 'string') {
+          const t = (await c.query<{ state: string }>(`SELECT state FROM tasks WHERE id=$1`, [payload['taskId']])).rows[0]
+          if (!t || !['running', 'waiting_user', 'waiting_device'].includes(t.state)) {
+            await c.query(`UPDATE chief_wakes SET status='dropped', last_error='task no longer stalled', lease_until=NULL WHERE id=$1`, [id])
+            continue
+          }
+        }
+
+        // Defer low-priority proactive nudges while the user is actively chatting with Chief; urgent items (>= 80) still go through.
+        if (chiefBusy && priority < 80) {
+          await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 90_000, id])
+          continue
+        }
+
+        await c.query(`UPDATE chief_wakes SET status='delivered', attempts=attempts+1, claimed_at=$1, lease_until=$2 WHERE id=$3`, [now, now + 60_000, id])
+        return {
+          id, kind, text: String(row['text']), priority,
+          hidden: Boolean(row['hidden']), payload, attempts: Number(row['attempts']) + 1,
+          createdAt: Number(row['created_at']),
+        }
       }
+      return undefined
     })
   }
 
@@ -164,11 +220,12 @@ export class ChiefWakes {
       const row = r.rows[0]
       return row === undefined ? undefined : { id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']), hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']), createdAt: Number(row['created_at']) }
     }
-    // Retry with backoff up to 5 attempts, otherwise leave failed for observability/UI.
+    // Retry with exponential backoff (10s -> 30s -> 90s -> 270s) up to 5 attempts, otherwise leave failed for observability/UI.
     await this.db.query(
       `UPDATE chief_wakes SET status=CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END,
-              available_at=$1, last_error=$2, lease_until=NULL
-        WHERE id=$3`, [now + 5_000, (error ?? '').slice(0, 1_000), id])
+              available_at=$1 + (10000 * POWER(3, LEAST(GREATEST(attempts - 1, 0), 3)))::bigint,
+              last_error=$2, lease_until=NULL
+        WHERE id=$3`, [now, (error ?? '').slice(0, 1_000), id])
     return undefined
   }
 

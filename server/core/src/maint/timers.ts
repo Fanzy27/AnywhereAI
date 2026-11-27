@@ -31,7 +31,7 @@ export async function purgeIdempotency(db: Db, ttlMs: number, now: number): Prom
  */
 export async function purgeLedgers(db: Db, ttlMs: number, now: number): Promise<number> {
   const cut = now - ttlMs
-  const a = await db.query(`DELETE FROM answer_ledger WHERE status IN ('unknown','acked') AND updated_at < $1`, [cut])
+  const a = await db.query(`DELETE FROM answer_ledger WHERE status IN ('unknown','acked','failed') AND updated_at < $1`, [cut])
   const d = await db.query(`DELETE FROM deliveries WHERE status IN ('unknown','landed','rejected','failed') AND updated_at < $1`, [cut])
   const t = await db.query(`DELETE FROM tool_requests WHERE status IN ('done','unknown') AND updated_at < $1`, [cut])
   return (a.rowCount ?? 0) + (d.rowCount ?? 0) + (t.rowCount ?? 0)

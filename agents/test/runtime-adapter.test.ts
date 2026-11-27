@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DraftEmitter } from '../../node/src/adapters/emitter.ts'
 // @ts-expect-error production runtime is plain ESM
-import { createDshAdapter } from '../runtime/adapter.mjs'
+import { createDshAdapter, formatVaultValidationFeedback } from '../runtime/adapter.mjs'
 import type { SessionEventDraft } from '@anywhereai/protocol'
 test('multi native sessions are routed independently; answer and child events preserve session identity',async()=>{
   let observer:(m:unknown)=>void=()=>{}
@@ -148,5 +148,56 @@ test('an adapter without fixedBotId keeps the chief/binding semantics (no botId 
   await a.catalog!()
   await a.configure!({sessionId:'chief',model:'m'})
   for(const method of ['open','models','configure'])assert.equal('botId' in calls.find(c=>c.method===method)!.params,false,method)
+  await a.dispose()
+})
+
+test('vault validation failure injects structured feedback back to the session (capped per turn) and resets on next user prompt', async () => {
+  let observer: (m: unknown) => void = () => {}
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: unknown) => void) { observer = cb; return () => {} },
+    async request(method: string, params: any) {
+      calls.push({ method, params })
+      if (method === 'open') return { engineRef: 'native:chief' }
+      if (method === 'state') return { questions: {}, work: { approvals: [] } }
+      return { injected: true }
+    },
+    async dispose() {},
+  }
+  const observeVault = async () => ({
+    results: [
+      { ok: false, path: 'projects/alpha', code: 'E_VALIDATION', issues: [{ line: 3, message: '缺少目标章节', expected: '## 目标', fix: '添加 ## 目标 章节' }] },
+      { ok: false, path: 'system/home', code: 'E_CORE_LOCKED' },
+    ],
+  })
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', observeVault })
+  const s = await a.open({ sessionId: 'chief-1', cwd: '/tmp/v' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  const trigger = async () => {
+    observer({ type: 'vault-observation', id: 'native:chief', reads: [], writes: [{ path: 'projects/alpha', body: '# x' }] })
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  await trigger()
+  await trigger()
+  await trigger() // 3rd consecutive failure in same turn should not spam another auto-feedback
+
+  const feedbacks = calls.filter((c) => c.method === 'vault-feedback')
+  assert.equal(feedbacks.length, 2, 'auto-feedback is capped at 2 injections per turn')
+  assert.match(feedbacks[0]!.params.text, /projects\/alpha/)
+  assert.match(feedbacks[0]!.params.text, /第 3 行/)
+  assert.match(feedbacks[0]!.params.text, /添加 ## 目标 章节/)
+  assert.match(feedbacks[0]!.params.text, /system\/home/)
+  assert.match(feedbacks[0]!.params.text, /受保护/)
+  assert.ok(drafts.some((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_DOC_VALIDATION'))
+
+  // A new user prompt resets the per-turn feedback cap.
+  await s.prompt('00000000-0000-4000-8000-0000000000a1', 'try again')
+  await trigger()
+  assert.equal(calls.filter((c) => c.method === 'vault-feedback').length, 3)
+
+  assert.equal(formatVaultValidationFeedback([{ ok: true, path: 'notes/a' }]), undefined)
   await a.dispose()
 })

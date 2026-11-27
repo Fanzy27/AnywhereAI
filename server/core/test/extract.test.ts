@@ -10,7 +10,7 @@ import { commit } from '../src/docs/commit.ts'
 import { getDoc } from '../src/docs/query.ts'
 import { buildWindows, claimWindow, completeWindow, windowEvents } from '../src/extract/windows.ts'
 import { insertCandidates, applyCandidate } from '../src/extract/candidates.ts'
-import { loadStructure } from '../src/extract/structure.ts'
+import { loadStructure, vaultOverviewText, buildVaultOverview } from '../src/extract/structure.ts'
 import { loadPolicy, savePolicy } from '../src/extract/policy.ts'
 import { ExtractionWorker } from '../src/extract/worker.ts'
 import { sweepAcceptances, proposalHash } from '../src/proposals/service.ts'
@@ -342,7 +342,7 @@ test('analysis status endpoint reflects configuration and pending windows', asyn
   assert.equal(policy.body.policy.defaultLevel, 'approve')
 })
 
-const BOT_TOOLS = ['vault_map', 'vault_search', 'vault_read', 'source_window_get', 'source_query', 'candidate_write', 'notify_anywhere']
+const BOT_TOOLS = ['source_window_get', 'source_query', 'candidate_write', 'window_skip', 'notify_anywhere']
 
 const agentToken = async (agentId: string): Promise<string> => {
   const code = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true, agentId })
@@ -351,7 +351,7 @@ const agentToken = async (agentId: string): Promise<string> => {
 }
 const mcp = async (token: string, body: unknown): Promise<{ status: number; body: any }> => env.http('POST', '/api/v1/mcp', { token, body: { jsonrpc: '2.0', id: 1, ...(body as object) } })
 
-test('monitor bot: tool policy fail-closed, granted tools work, candidate_write + notify_anywhere', async () => {
+test('monitor bot: tool policy fail-closed, no vault_* MCP tools, source_window_get carries vault_overview + similar_docs, candidate_write + notify_anywhere', async () => {
   const bot = await agentToken('bot_monitor')
   // no policy rows yet: the bound bot sees nothing and may call nothing
   const emptyList = await mcp(bot, { method: 'tools/list' })
@@ -361,10 +361,14 @@ test('monitor bot: tool policy fail-closed, granted tools work, candidate_write 
   assert.equal(denied.body.result.structuredContent.ok, false)
   assert.equal(denied.body.result.structuredContent.code, 'E_TOOL_NOT_DECLARED')
 
-  // grant the monitor surface
-  for (const toolName of BOT_TOOLS) await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_monitor',$1,true,$2)`, [toolName, Date.now()])
+  // grant the monitor surface (even a legacy vault_read row must never expose removed vault_* MCP tools)
+  for (const toolName of [...BOT_TOOLS, 'vault_map', 'vault_read']) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_monitor',$1,true,$2)`, [toolName, Date.now()])
+  }
   const list = await mcp(bot, { method: 'tools/list' })
   assert.deepEqual(list.body.result.tools.map((t: { name: string }) => t.name).sort(), [...BOT_TOOLS].sort())
+  const removedVault = await mcp(bot, { method: 'tools/call', params: { name: 'vault_read', arguments: { path: 'inbox/tasks' } } })
+  assert.equal(removedVault.body.result.structuredContent.code, 'E_UNSUPPORTED_METHOD')
 
   // a real window: ingest → build → claim (processing) → read via tool → write candidates via tool
   const src = await makeSource('MCP 来源')
@@ -380,6 +384,10 @@ test('monitor bot: tool policy fail-closed, granted tools work, candidate_write 
   assert.equal(winBody.ok, true, JSON.stringify(winBody))
   assert.equal(winBody.events.length, 1)
   assert.match(winBody.events[0].text, /接口设计/)
+  assert.match(String(winBody.vault_overview ?? ''), /== Vault overview ==/)
+  assert.match(String(winBody.vault_overview ?? ''), /inbox\/tasks/)
+  assert.ok(Array.isArray(winBody.todo_docs) && winBody.todo_docs.some((d: { path: string }) => d.path === 'inbox/tasks'))
+  assert.ok(Array.isArray(winBody.similar_docs))
 
   const wrote = await mcp(bot, { method: 'tools/call', params: { name: 'candidate_write', arguments: { window: win!.id, candidates: [{
     kind: 'todo', title: '和张三过接口设计', confidence: 0.8,
@@ -448,5 +456,118 @@ test('GET /monitor: built-in worker status; bot mode reports the bot device and 
   } finally {
     await botEnv.close()
     await rm(local2, { recursive: true, force: true })
+  }
+})
+
+test('rich Vault overview + GET /api/v1/chief/vault-overview (ETag/304) + handToBot upfront delivery', async () => {
+  const local = await mkdtemp(join(tmpdir(), 'aa-extract-overview-'))
+  const ovEnv = await makeEnv({ AA_DATA_DIR: join(local, 'data'), AA_MONITOR_MODE: 'bot', AA_MONITOR_AGENT_ID: 'ag_monitor' })
+  try {
+    // Seed a realistic mini-vault with directory guides, projects, people, knowledge, and open todos
+    const seeded = await commit({
+      session: 'ui', lang: 'zh', source: 'human', description: 'seed overview',
+      writes: [
+        { path: 'projects/AGENTS.md', base_revision: 0, body: '---\ntype: guide\ncreated: 2026-11-20\n---\n# 项目规则\n\n> 记录所有进行中项目的目标、里程碑与关键决策。\n' },
+        { path: 'projects/apollo', base_revision: 0, body: '---\ntype: project\ncreated: 2026-11-20\nstatus: active\nsummary: 新一代实时信息流同步与监控引擎\n---\n# Apollo 项目\n\n## 目标\n完成移动端和飞书渠道实时同步。\n\n## 下一步\n推进飞书和微信渠道灰度联调。\n\n## 待办\n- [ ] 补齐微信同步失败重试告警\n\n## 近期日志\n- 2026-11-20：第一版 OAuth 流程已打通。\n' },
+        { path: 'people/zhangsan', base_revision: 0, body: '---\ntype: person\ncreated: 2026-11-20\nrole: 后端架构师，负责网关与鉴权\n---\n# 张三\n\n## 基本信息\n主要配合 Apollo 项目的接口设计。\n\n## 最近互动\n- 2026-11-20：一起评审了 OAuth 回调安全方案。\n' },
+        { path: 'knowledge/oauth-notes', base_revision: 0, body: '---\ntype: note\ncreated: 2026-11-20\n---\n# OAuth 接入备忘\n\n记录各云端信息源回调地址与 Token 刷新策略。\n\n## 回调约束\n使用一次性 state 校验。\n' },
+        { path: 'inbox/tasks', base_revision: 0, body: '---\ntype: tasks\ncreated: 2026-11-20\n---\n# 待办\n\n## 待办\n- [ ] 周五前整理 Apollo 发布清单\n- [x] 已完成的旧待办\n' },
+      ],
+    }, { db: ovEnv.db, log: ovEnv.core.hub.log })
+    assert.equal(seeded.ok, true, JSON.stringify(seeded))
+
+    const structure = await loadStructure(ovEnv.db, {})
+    const fullText = vaultOverviewText(structure, { maxChars: 3_500, vaultPath: '/srv/vault', includeRevisions: true })
+    assert.match(fullText, /== Vault overview ==/)
+    assert.match(fullText, /\/srv\/vault/)
+    assert.match(fullText, /projects\/.*记录所有进行中项目的目标/)
+    assert.match(fullText, /projects\/apollo.*\[active\].*新一代实时信息流同步与监控引擎/)
+    assert.match(fullText, /章节: 目标 \/ 下一步 \/ 待办 \/ 近期日志/)
+    assert.match(fullText, /people\/zhangsan.*后端架构师，负责网关与鉴权/)
+    assert.match(fullText, /knowledge\/oauth-notes.*记录各云端信息源回调地址/)
+    assert.match(fullText, /周五前整理 Apollo 发布清单/)
+    assert.doesNotMatch(fullText, /已完成的旧待办/, 'checked-off todos should not crowd open todo samples')
+
+    // Deterministic hash + HTTP endpoint with ETag/304
+    const ov1 = await buildVaultOverview(ovEnv.db, { maxChars: 2_400, compact: true })
+    const ov2 = await buildVaultOverview(ovEnv.db, { maxChars: 2_400, compact: true })
+    assert.equal(ov1.hash, ov2.hash)
+
+    const chiefCode = await ovEnv.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true })
+    const chiefPaired = await ovEnv.auth.pair({
+      protocolVersions: ['1.0'], pairingCode: chiefCode.pairingCode,
+      device: { id: 'chief-ov', name: 'Chief', platform: 'linux', os: { name: 'linux' }, app: { name: 't', version: '0' } },
+      client: { kind: 'node', version: '0' },
+    }, '127.0.0.1')
+    const r1Raw = await fetch(ovEnv.base + '/api/v1/chief/vault-overview', { headers: { authorization: 'Bearer ' + chiefPaired.deviceToken } })
+    assert.equal(r1Raw.status, 200)
+    const r1Body = await r1Raw.json() as { text: string; hash: string }
+    assert.match(r1Body.text, /== Vault overview ==/)
+    assert.match(r1Body.text, /projects\/apollo/)
+    const etag = r1Raw.headers.get('etag') ?? ''
+    assert.ok(etag !== '' && etag.includes(r1Body.hash))
+
+    // Unchanged => 304 Not Modified
+    const r304 = await ovEnv.http('GET', '/api/v1/chief/vault-overview', { token: chiefPaired.deviceToken, headers: { 'if-none-match': etag } })
+    assert.equal(r304.status, 304)
+
+    // Updating a document changes the hash and returns 200 with fresh summary
+    const upd = await commit({
+      session: 'ui', lang: 'zh', source: 'human', description: 'add task',
+      writes: [{ path: 'inbox/tasks', base_revision: 1, body: '---\ntype: tasks\ncreated: 2026-11-20\n---\n# 待办\n\n## 待办\n- [ ] 周五前整理 Apollo 发布清单\n- [ ] 下周一评审 OAuth 方案\n' }],
+    }, { db: ovEnv.db, log: ovEnv.core.hub.log })
+    assert.equal(upd.ok, true)
+    const r2 = await ovEnv.http('GET', '/api/v1/chief/vault-overview', { token: chiefPaired.deviceToken, headers: { 'if-none-match': etag } })
+    assert.equal(r2.status, 200)
+    assert.notEqual(r2.body.hash, r1Body.hash)
+    assert.match(r2.body.text, /下周一评审 OAuth 方案/)
+
+    // handToBot delivers upfront Vault overview + similar docs + native read-only workflow (no vault_* MCP mentions)
+    const paired = await ovEnv.pairDevice('monitor-host')
+    await ovEnv.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-host', 1, [
+      { id: 'ag_monitor', name: '监控员', kind: 'server-bot', state: 'idle', model: 'deepseek-v4.1-flash' },
+    ]) as never)
+    const ovSrcSvc = new SourcesService(ovEnv.db, ovEnv.core.hub.log)
+    const createdSrc = await ovSrcSvc.create({
+      kind: 'wechat', name: 'Apollo 项目群', cloudAnalysis: true,
+      monitoring: { mode: 'selected', targets: [{ id: 'g1', kind: 'group', label: 'Apollo 核心群', note: '关注发布进度与阻塞' }] },
+    })
+    await ovSrcSvc.ingest(createdSrc.source.id, {
+      events: [{ externalId: 'w1', kind: 'message', subject: { id: 'g1', kind: 'group', label: 'Apollo 核心群' }, occurredAt: new Date(T0).toISOString(), actor: '张三', text: 'Apollo 发布清单我明天更新，OAuth 回调再核对一次' }],
+    })
+    const delivered: Array<{ sessionId: string; text: string }> = []
+    const origIsOnline = ovEnv.hub.isOnline.bind(ovEnv.hub)
+    const origOpen = ovEnv.hub.openSession.bind(ovEnv.hub)
+    const origDeliver = ovEnv.hub.deliver.bind(ovEnv.hub)
+    ;(ovEnv.hub as unknown as Record<string, unknown>)['isOnline'] = (id: string) => id === paired.deviceId || origIsOnline(id)
+    ;(ovEnv.hub as unknown as Record<string, unknown>)['openSession'] = async () => ({ session: { id: 'se_monitor_test' } } as never)
+    ;(ovEnv.hub as unknown as Record<string, unknown>)['deliver'] = async (sessionId: string, body: { text: string }) => {
+      delivered.push({ sessionId, text: body.text })
+      return {} as never
+    }
+    try {
+      const worker = new ExtractionWorker({ db: ovEnv.db, log: createRootLogger('silent'), cfg: ovEnv.cfg, hub: ovEnv.hub, tasks: ovEnv.core.chief.tasks, now: () => T0 + 3600_000 })
+      const run = await worker.runOnce({ maxWindows: 1 })
+      assert.equal(run.windows, 1)
+      assert.equal(run.errors, 0)
+      assert.equal(delivered.length, 1)
+      const promptText = delivered[0]!.text
+      assert.match(promptText, /Apollo 项目群/)
+      assert.match(promptText, /Apollo 核心群/)
+      assert.match(promptText, /关注发布进度与阻塞/)
+      assert.match(promptText, /== Vault overview ==/)
+      assert.match(promptText, /projects\/apollo/)
+      assert.match(promptText, /原生只读文件工具（read \/ glob \/ grep）/)
+      assert.match(promptText, /source_window_get/)
+      assert.match(promptText, /candidate_write/)
+      assert.doesNotMatch(promptText, /vault_map|vault_search|vault_read/)
+    } finally {
+      ;(ovEnv.hub as unknown as Record<string, unknown>)['isOnline'] = origIsOnline
+      ;(ovEnv.hub as unknown as Record<string, unknown>)['openSession'] = origOpen
+      ;(ovEnv.hub as unknown as Record<string, unknown>)['deliver'] = origDeliver
+    }
+  } finally {
+    await ovEnv.close()
+    await rm(local, { recursive: true, force: true })
   }
 })

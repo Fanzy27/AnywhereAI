@@ -86,6 +86,8 @@ export class Hub {
   proactivity: import('../chief/proactivity.ts').ProactivitySettings | undefined
   /** P2-1 user-defined proactive rules. */
   rules: import('../chief/rules.ts').Rules | undefined
+  /** Dual-placement information source connector manager (cloud 24/7 + local_device). */
+  sources: import('../sources/manager.ts').SourceConnectorManager | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -95,7 +97,7 @@ export class Hub {
       onEvents: (c) => { for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e }) },
       onMeta: (m) => d.fanout.publish(m.id, { type: 'meta', session: m }),
       onQueue: (q) => d.fanout.publish(q.sessionId, { type: 'queue', queue: q }),
-      onReset: (sid, seq) => d.fanout.publish(sid, { type: 'reset', resetSeq: seq }),
+      onReset: (sid, seq) => d.fanout.publish(sid, { type: 'reset', resetSeq: seq, sessionId: sid }),
     })
   }
 
@@ -122,6 +124,7 @@ export class Hub {
   /** Subscribe to device online/offline transitions (a replaced link does not count as offline). */
   onOnlineChange(fn: (deviceId: string, online: boolean) => void): () => void { this.onlineListeners.add(fn); return () => this.onlineListeners.delete(fn) }
   private fireOnline(deviceId: string, online: boolean): void {
+    this.fanout.publishGlobal({ type: 'device_presence', deviceId, online, at: Date.now() })
     for (const l of this.onlineListeners) { try { l(deviceId, online) } catch (e) { this.log.error({ err: (e as Error).message }, 'online listener failed') } }
   }
   /** Since when the device has been offline (epoch ms); undefined while online. */
@@ -189,6 +192,7 @@ export class Hub {
       `UPDATE devices SET node_hello = CASE WHEN ${apply} THEN $2::jsonb ELSE node_hello END, node_rev = GREATEST(node_rev, $3), name = CASE WHEN ${apply} THEN $4 ELSE name END
         WHERE id=$1 AND revoked_at IS NULL RETURNING node_rev`, [deviceId, JSON.stringify(node), node.revision, node.device.name])
     if (!r.rows[0]) throw new ProtocolError('E_TOKEN_REVOKED', 'device was revoked')
+    this.fanout.publishGlobal({ type: 'device_presence', deviceId, online: this.isOnline(deviceId), revision: r.rows[0].node_rev, at: Date.now() })
     return r.rows[0].node_rev
   }
 
@@ -302,6 +306,19 @@ export class Hub {
     const hello=dev.node_hello as NodeHello|undefined
     const decl=hello?.agents?.find(a=>a.id===input.agentId)
     if(!decl)throw new ProtocolError('E_NO_AGENT','agent is not advertised by this device')
+    // Client-minted ids are only for the draft page's optimistic open. Reject a malformed or already-bound id BEFORE
+    // touching the device/lease; a same-owner retry is idempotent (the server may have committed the first attempt even
+    // when its HTTP response was lost), while a collision with another session is a hard conflict.
+    if (input.sessionId !== undefined) {
+      if (!/^ses_[A-Za-z0-9_-]{8,}$/.test(input.sessionId)) throw new ProtocolError('E_VALIDATION', 'sessionId must look like ses_<8+ url-safe chars>')
+      if (input.mode === 'new') {
+        const existing = await this.store.getMeta(input.sessionId)
+        if (existing) {
+          if (existing.deviceId === input.deviceId && existing.agentId === input.agentId && existing.state !== 'archived') return { session: existing }
+          throw new ProtocolError('E_CONFLICT', 'session id already exists', { sessionId: input.sessionId })
+        }
+      }
+    }
     if(isSingleSessionKind(decl.kind)){
       // One permanent conversation per single-session agent (chief `super`, every user-created `server-bot`): return the
       // existing row, but make sure the device still has it (its state file may have been lost); re-open it when it is
@@ -766,26 +783,32 @@ export class Hub {
         if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
         if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
         if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier answer has an unknown outcome; verify app_resolved before using a new key')
-        throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
+        if (ex.status === 'sending') throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
+        // status === 'failed': allow clean retry with the same idempotencyKey + identical params below
       }
     }
     if (!s.pending_requests.includes(input.requestId)) throw new ProtocolError('E_CONFLICT', `requestId ${input.requestId} is not a pending app_request for this session (unknown or already resolved)`)
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
 
-    // ledger: insert-or-read (idempotencyKey)
+    // ledger: insert-or-reclaim-failed (idempotencyKey)
     if (input.idempotencyKey) {
       const ins = await this.db.query(
         `INSERT INTO answer_ledger(session_id, idempotency_key, request_id, params_hash, status, created_at, updated_at) VALUES ($1,$2,$3,$4,'sending',$5,$5) ON CONFLICT DO NOTHING`,
         [sessionId, input.idempotencyKey, input.requestId, ph, now])
       if ((ins.rowCount ?? 0) === 0) {
-        const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean } | null }>(
-          `SELECT params_hash, status, result FROM answer_ledger WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey])).rows[0]
-        if (!ex) throw new ProtocolError('E_INTERNAL', 'answer ledger race')
-        if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
-        if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
-        if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier attempt with this idempotency key has an unknown outcome; verify the app_resolved event, then retry with a new key')
-        // status 'sending' => still in flight
-        throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
+        const reclaimed = await this.db.query(
+          `UPDATE answer_ledger SET status='sending', updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2 AND params_hash=$3 AND status='failed'`,
+          [sessionId, input.idempotencyKey, ph, now])
+        if ((reclaimed.rowCount ?? 0) === 0) {
+          const ex = (await this.db.query<{ params_hash: string; status: string; result: { accepted: boolean } | null }>(
+            `SELECT params_hash, status, result FROM answer_ledger WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey])).rows[0]
+          if (!ex) throw new ProtocolError('E_INTERNAL', 'answer ledger race')
+          if (ex.params_hash !== ph) throw new ProtocolError('E_CONFLICT', 'idempotency key reused with different parameters')
+          if (ex.status === 'acked' && ex.result) return { accepted: ex.result.accepted }
+          if (ex.status === 'unknown') throw new ProtocolError('E_OUTCOME_UNKNOWN', 'an earlier attempt with this idempotency key has an unknown outcome; verify the app_resolved event, then retry with a new key')
+          // status 'sending' => still in flight
+          throw new ProtocolError('E_CONFLICT', 'an answer with this idempotency key is still in flight')
+        }
       }
     }
 
@@ -796,7 +819,7 @@ export class Hub {
       return { accepted: res.accepted }
     } catch (e) {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'
-      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, unknown ? 'unknown' : 'sending', Date.now()])
+      if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, unknown ? 'unknown' : 'failed', Date.now()])
       throw e
     }
   }

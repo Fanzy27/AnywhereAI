@@ -172,5 +172,14 @@ export class Fanout {
     if (set || this.all.size > 0) this.stats.published++
   }
 
+  /** Publish a hub-wide message (e.g. `device_presence`) to all global shell streams. */
+  publishGlobal(msg: StreamMsg): void {
+    if (this.all.size === 0) return
+    for (const sink of [...this.all]) {
+      try { sink('', msg) } catch { this.all.delete(sink) }
+    }
+    this.stats.published++
+  }
+
   closeAll(reason: string): void { for (const set of [...this.bySession.values()]) for (const ch of [...set]) ch.close(reason) }
 }

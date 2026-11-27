@@ -1,16 +1,31 @@
 /** Hub-side session state derivation from the event log (running / waiting_user / idle / queued / archived). Own work. */
 import type { SessionState } from '@anywhereai/protocol'
 
-export interface DerivedState { turnActive: boolean; turnCount: number; pending: string[] }
+export interface DerivedState { turnActive: boolean; turnCount: number; pending: string[]; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow' | null }
 
-export interface DraftLike { kind: string; agentPath: string[]; requestId?: unknown }
+export interface DraftLike { kind: string; agentPath: string[]; requestId?: unknown; reason?: unknown; outcome?: unknown }
+
+export function extractTurnReason(e: DraftLike): 'done' | 'cancelled' | 'error' | 'overflow' | undefined {
+  if (e.reason === 'done' || e.reason === 'cancelled' || e.reason === 'error' || e.reason === 'overflow') return e.reason
+  if (e.outcome && typeof e.outcome === 'object') {
+    const o = e.outcome as { kind?: unknown; failure?: unknown }
+    if (o.kind === 'completed') return 'done'
+    if (o.kind === 'aborted') return 'cancelled'
+    if (o.kind === 'failed') return o.failure === 'input_too_large' ? 'overflow' : 'error'
+  }
+  return undefined
+}
 
 /** Pure fold of one event into the derived counters. Only the root agent's turns drive `running`; sub-agent requests still block on the user. */
 export function applyEvent(s: DerivedState, e: DraftLike): void {
   const root = e.agentPath.length === 0
   switch (e.kind) {
     case 'turn_started': case 'turn_active': if (root) s.turnActive = true; break
-    case 'turn_ended': if (root) { s.turnActive = false; s.turnCount += 1 } break
+    case 'turn_ended': if (root) {
+      s.turnActive = false; s.turnCount += 1
+      const r = extractTurnReason(e)
+      if (r !== undefined) s.lastTurnReason = r
+    } break
     case 'exited': case 'released': if (root) { s.turnActive = false; s.pending = [] } break
     case 'app_request': if (typeof e.requestId === 'string' && !s.pending.includes(e.requestId) && s.pending.length < 100) s.pending.push(e.requestId); break
     case 'app_answered': case 'app_resolved': case 'app_request_cancelled':

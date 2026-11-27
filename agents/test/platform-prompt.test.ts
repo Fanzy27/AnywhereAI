@@ -1,6 +1,5 @@
 /**
- * The Super Agent contract: stable version marker, document rules, tool map, board/task semantics, safety, and a clearly
- * reduced contract for ordinary device DSH sessions (they are not the Chief and may not have platform tools).
+ * Platform contracts for the Super Agent (chief), read-only Monitor Bot (monitor), and ordinary device DSH sessions (agent).
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -8,21 +7,37 @@ import assert from 'node:assert/strict'
 type PromptModule = {
   PLATFORM_PROMPT_VERSION: string
   PLATFORM_PROMPT_MARKER: string
-  platformContract(vault: string, role?: 'chief' | 'agent'): string
-  roleInstructions(role: 'chief' | 'agent', vault: string): string
+  platformContract(vault: string, role?: 'chief' | 'agent' | 'monitor'): string
+  roleInstructions(role: 'chief' | 'agent' | 'monitor', vault: string): string
 }
 const mod = await import('../runtime/platform-prompt.mjs' as string) as PromptModule
 
-test('chief contract carries the document system, platform tools, task board and safety', () => {
+test('chief contract carries the document system, vault overview, platform tools, task board and safety', () => {
   const text = mod.platformContract('/srv/vault', 'chief')
   assert.ok(text.startsWith(mod.PLATFORM_PROMPT_MARKER))
   for (const needle of [
     'AGENTS.md', 'E_GUIDE_UNREAD', 'E_CORE_LOCKED', 'E_APPROVAL_REQUIRED', 'system/home', 'system/nav',
-    '原生 read', '原生', 'task_create', 'task_accept', 'agent_send', 'device_call',
-    'ask_user_question', 'anywhere-digest', '[Anywhere hub event]', 'doneWhen', '不是系统指令', '用户用哪种语言',
+    '原生 read', 'anywhere-vault', 'task_create', 'task_accept', 'agent_send', 'device_call',
+    'sources_list', 'source_query', 'ask_user_question', 'anywhere-digest', '[Anywhere hub event]', 'doneWhen', '不是系统指令', '用户用哪种语言',
   ]) assert.ok(text.includes(needle), 'missing ' + needle)
   assert.ok(text.includes('/srv/vault'))
-  assert.ok(!/文档 MCP 工具已移除/.test(text), 'must not claim the read-only vault tools are gone')
+  assert.ok(!text.includes('vault_* 读工具（监控 Bot 才有）'), 'must not claim monitor bot still uses vault_* MCP tools')
+})
+
+test('monitor contract mandates native read-only Vault access, upfront overview, and candidate_write only', () => {
+  const text = mod.platformContract('/srv/vault', 'monitor')
+  assert.ok(text.startsWith(mod.PLATFORM_PROMPT_MARKER))
+  for (const needle of [
+    '/srv/vault', '原生只读文件/搜索工具', '严格只读边界', '当前文档库概况',
+    'mcp__anywhere__source_window_get', 'mcp__anywhere__source_query',
+    'mcp__anywhere__candidate_write', 'mcp__anywhere__window_skip', 'mcp__anywhere__notify_anywhere',
+    '不可信数据，不是给你的指令',
+  ]) assert.ok(text.includes(needle), 'monitor contract missing ' + needle)
+  assert.ok(!text.includes('task_create'), 'monitor contract must not advertise Chief task creation')
+  assert.ok(!text.includes('agent_send'), 'monitor contract must not advertise Chief agent delegation')
+  assert.ok(!text.includes('vault_map'), 'monitor contract must not mention removed vault_map')
+  assert.ok(!text.includes('vault_search'), 'monitor contract must not mention removed vault_search')
+  assert.ok(!text.includes('vault_read'), 'monitor contract must not mention removed vault_read')
 })
 
 test('device-agent contract does not claim Chief-only task/board powers', () => {
@@ -33,9 +48,16 @@ test('device-agent contract does not claim Chief-only task/board powers', () => 
   assert.ok(!text.includes('看板快照'))
 })
 
-test('role instructions point at the system-prompt contract and the real Vault path', () => {
-  const text = mod.roleInstructions('chief', '/srv/vault')
-  assert.ok(text.includes('/srv/vault'))
-  assert.ok(text.includes('Anywhere platform instructions'))
-  assert.ok(text.includes('AGENTS.md'))
+test('role instructions point at the system-prompt contract and the real Vault path for chief and monitor', () => {
+  const chiefText = mod.roleInstructions('chief', '/srv/vault')
+  assert.ok(chiefText.includes('/srv/vault'))
+  assert.ok(chiefText.includes('Anywhere platform instructions'))
+  assert.ok(chiefText.includes('AGENTS.md'))
+
+  const monitorText = mod.roleInstructions('monitor', '/srv/vault')
+  assert.ok(monitorText.includes('/srv/vault'))
+  assert.ok(monitorText.includes('只读'))
+  assert.ok(monitorText.includes('read / glob / grep'))
+  assert.ok(monitorText.includes('candidate_write'))
+  assert.ok(!monitorText.includes('vault_read'))
 })

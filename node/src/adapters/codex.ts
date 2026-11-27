@@ -8,14 +8,16 @@
  * see NOTICE. Changes: protocol draft events with `source`, per-session platform id, decision mapping to
  * allow_once / allow_always / deny, `thread/list` for discovery, typed. The DS-Bot MCP bridge parts are dropped.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import type { AgentCapabilities, InputOrigin, SessionEventDraft } from '@anywhereai/protocol'
-import { cleanEnv, findExecutable, terminateChild, probeVersion } from './env.ts'
+import { tmpdir } from 'node:os'
+import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
+import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { CodexStreamProjection } from './codex-stream.ts'
-import { JsonRpcPeer, wireLines } from './jsonrpc.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo } from './types.ts'
+import type { JsonRpcPeer } from './jsonrpc.ts'
+import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
+import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome } from './types.ts'
 
 const SANDBOX = { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' } as const
 
@@ -77,12 +79,72 @@ function refusalFor(method: string): unknown {
 
 const SIDE_RULES = 'This is a read-only side question about the conversation so far. Answer ONLY from the conversation history/snapshot. Do NOT call any tool, run any command or edit any file. Reply with plain text only.'
 
+const MAX_UNROUTED_FRAMES = 512
+const UNROUTED_TTL_MS = 30_000
+const MAX_RETIRED_THREADS = 2_048
+
+const nonEmptyStr = (v: unknown): string | undefined => typeof v === 'string' && v.trim() !== '' ? v : undefined
+const recOf = (v: unknown): Record<string, unknown> | undefined =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+
+/** Codex may report root thread activity as `subAgentActivity` with `agentPath: '/root'`; never treat root as a child. */
+export function isCodexRootAgentPath(agentPath: unknown): boolean {
+  if (typeof agentPath !== 'string') return false
+  const segs = agentPath.split('/').map((s) => s.trim()).filter(Boolean)
+  return segs.length === 1 && segs[0] === 'root'
+}
+
+export interface CodexSubagentThreadMeta {
+  parentThreadId: string
+  name?: string
+}
+
+/**
+ * Authoritative subagent identification from a Codex `Thread` payload (`thread/started` or `thread/list`).
+ * Follows the real `codex app-server` v2 schema (`Thread.ts` / `SubAgentSource.ts`) and Orca's shared-server router:
+ *  - Only threads with an explicit parent (`source.subAgent.thread_spawn.parent_thread_id` or `parentThreadId`) are subagents.
+ *  - Internal Codex threads (`compact`, `review`, `memory_consolidation`, `other`, `internal`), `ephemeral: true` side threads
+ *    (e.g. `suggestTitle` / `askSide`), regular `appServer` root threads, and forked roots (`forkedFromId`) are NEVER subagents.
+ */
+export function codexSubagentMetaFromThread(th: Record<string, unknown>): CodexSubagentThreadMeta | undefined {
+  // Ephemeral side threads (`suggestTitle`/`askSide`) and forked conversations are root/side threads, never subagents.
+  if (th.ephemeral === true) return undefined
+  if (nonEmptyStr(th.forkedFromId) !== undefined) return undefined
+  const src = recOf(th.source)
+  if (src !== undefined) {
+    if ('internal' in src) return undefined
+    const sub = src.subAgent ?? src.subagent
+    if (sub !== undefined) {
+      const subObj = recOf(sub)
+      const spawn = recOf(subObj?.thread_spawn)
+      if (spawn === undefined) return undefined // compact / review / memory_consolidation / other
+      const parentThreadId = nonEmptyStr(spawn.parent_thread_id) ?? nonEmptyStr(th.parentThreadId)
+      if (parentThreadId === undefined) return undefined
+      const name = nonEmptyStr(spawn.agent_path) ?? nonEmptyStr(spawn.agent_nickname) ?? nonEmptyStr(th.agentNickname) ?? nonEmptyStr(spawn.agent_role) ?? nonEmptyStr(th.agentRole)
+      return { parentThreadId, ...(name !== undefined ? { name } : {}) }
+    }
+  }
+  const parentThreadId = nonEmptyStr(th.parentThreadId)
+  if (parentThreadId === undefined) return undefined
+  const name = nonEmptyStr(th.agentNickname) ?? nonEmptyStr(th.agentRole)
+  return { parentThreadId, ...(name !== undefined ? { name } : {}) }
+}
+
 interface Thread { session: CodexSession; threadId: string | undefined }
+
+interface ChildCatalogEntry {
+  name?: string
+  parentId: string
+  depth: number
+  status: 'running' | 'done' | 'failed' | 'stopped'
+}
 
 class CodexSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
   threadId: string | undefined
+  /** Working directory of this thread (children inherit it for the sub-agent card). */
+  cwd: string | undefined
   turnId: string | undefined
   notifiedTurnId: string | undefined
   lastCompletedTurnId: string | undefined
@@ -94,14 +156,17 @@ class CodexSession implements AdapterSession {
   /** Async `request_user_input_async` prompts already surfaced as a platform question (Codex puts them on the agentMessage item). */
   readonly asyncAsked = new Set<string>()
   readonly content = new CodexStreamProjection()
+  /** Children ever seen for this thread tree (survives child completion): the read-only catalog behind `node.subagent.list`. */
+  readonly childCatalog = new Map<string, ChildCatalogEntry>()
   model: string | undefined
   effort: string | undefined
-  /** Sub-agent lane: this session shares its parent's emitter and tags every event with `agentPath = [threadId]`. */
+  /** Sub-agent lane: this session shares its parent's emitter and tags every event with its nested `agentPath`. */
   readonly childOf: CodexSession | undefined
   /** The synthetic parent-side "spawn subagent" tool row that owns this child lane. */
   spawnCallId: string | undefined
   spawnEnded = false
-  private readonly extraPath: readonly string[]
+  taskEnded = false
+  readonly agentPath: readonly string[]
   private readonly host: CodexHost
   private readonly idWaiters: Array<(id: string | undefined) => void> = []
   private idleTimer: NodeJS.Timeout | undefined
@@ -110,13 +175,18 @@ class CodexSession implements AdapterSession {
   constructor(sessionId: string, host: CodexHost, idleMs: number, opts: { emitter?: DraftEmitter; path?: readonly string[]; childOf?: CodexSession } = {}) {
     this.sessionId = sessionId
     this.emitter = opts.emitter ?? new DraftEmitter(sessionId)
-    this.extraPath = opts.path ?? []
+    this.agentPath = opts.path ?? []
     this.childOf = opts.childOf
     this.host = host
     this.idleMs = idleMs
   }
-  /** Emit into this lane (the root lane has an empty path; a child lane carries its thread id). */
-  emit(body: { kind: string; [k: string]: unknown }): void { this.emitter.emit(body, this.extraPath) }
+  rootSession(): CodexSession {
+    let cur: CodexSession = this
+    while (cur.childOf !== undefined) cur = cur.childOf
+    return cur
+  }
+  /** Emit into this lane (the root lane has an empty path; a child lane carries its full nested thread path). */
+  emit(body: { kind: string; [k: string]: unknown }): void { this.emitter.emit(body, this.agentPath) }
   engineRef(): string | undefined { return this.threadId }
   lastTurnId(): string | undefined { return this.lastCompletedTurnId }
   whenEngineRef(): Promise<string | undefined> {
@@ -143,11 +213,11 @@ class CodexSession implements AdapterSession {
     const id = reply?.turn?.id ?? reply?.id
     if (id !== undefined && !this.host.completed.has(id)) this.turnId = id
   }
-  async steer(inputId: string, text: string): Promise<boolean> {
+  async steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
     if (this.turnId === undefined) return false
     try {
       await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: [{ type: 'text', text, text_elements: [] }] }, { timeout: 15_000 })
-      this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
+      this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
       return true
     } catch { return false }
   }
@@ -166,6 +236,8 @@ class CodexSession implements AdapterSession {
     }, { timeout: 30_000 })) as { thread?: { id?: string } } | undefined
     const forkRef = r?.thread?.id
     if (typeof forkRef !== 'string' || forkRef === '') throw new Error('thread/fork returned no thread id')
+    // A forked thread is a separate root conversation (opened later by the hub), never a child of this thread.
+    this.host.retireThread(forkRef)
     return { forkRef }
   }
   /**
@@ -224,6 +296,23 @@ class CodexSession implements AdapterSession {
     }, this.idleMs)
     this.idleTimer.unref()
   }
+  /** Read-only child catalog (inspector panel). Local facts only: never opens or disturbs a child session. */
+  async listSubagents(): Promise<SubagentListOutcome> {
+    const root = this.rootSession()
+    const parentsWithKids = new Set<string>()
+    for (const r of root.childCatalog.values()) parentsWithKids.add(r.parentId)
+    const rows = [...root.childCatalog.entries()].map(([id, r]) => ({
+      id,
+      ...(r.name !== undefined ? { name: r.name } : {}),
+      mode: 'one-shot' as const,
+      activity: (r.status === 'running' ? 'running' : 'inactive') as 'running' | 'inactive',
+      parentId: r.parentId,
+      depth: r.depth,
+      hasChildren: parentsWithKids.has(id),
+    }))
+    return { supported: rows.length > 0, subagents: rows }
+  }
+
   close(): Promise<void> {
     clearTimeout(this.idleTimer)
     this.dead = true
@@ -236,103 +325,232 @@ class CodexSession implements AdapterSession {
   }
 }
 
-/** One `codex app-server` process shared by all Codex sessions of this adapter. */
+/** Shared `codex app-server` host backed by Orca-style refcounted `CodexSharedServerPool`. */
 class CodexHost {
-  private child: ChildProcess | undefined
-  private rpc: JsonRpcPeer | undefined
+  private server: PooledCodexServer | undefined
   private starting: Promise<JsonRpcPeer> | undefined
   readonly threads = new Set<CodexSession>()
+  private readonly leases = new Map<CodexSession, () => void>()
   /** Native sub-agent threads, keyed by thread id: lanes on their parent's emitter (never a second platform session). */
   readonly children = new Map<string, CodexSession>()
   readonly completed = new Set<string>()
-  /** Ephemeral side threads (ask): their notifications never reach a platform session. */
+  /** Ephemeral side threads (ask / suggestTitle): their notifications never reach a platform session. */
   readonly side = new Map<string, { texts: string[]; done: (status: string, error?: string) => void }>()
+  /** Short-lived hold buffer for unclaimed thread frames (e.g. thread/name/updated before thread/start resolves). */
+  private readonly unrouted = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>()
+  private unroutedCount = 0
+  private unroutedSweep: NodeJS.Timeout | undefined
+  /** Closed / unsubscribed / forked thread ids whose late notifications must be dropped without creating lanes. */
+  private readonly retired = new Set<string>()
   private readonly spec: LaunchSpec
-  constructor(spec: LaunchSpec) { this.spec = spec }
+  private readonly pool: CodexSharedServerPool
+  constructor(spec: LaunchSpec, pool: CodexSharedServerPool) {
+    this.spec = spec
+    this.pool = pool
+  }
 
   peer(): JsonRpcPeer {
-    if (this.rpc === undefined) throw new Error('codex app-server is not running')
-    return this.rpc
+    if (this.server === undefined || this.server.exited) throw new Error('codex app-server is not running')
+    return this.server.rpc
   }
 
   ensure(): Promise<JsonRpcPeer> {
-    if (this.rpc !== undefined) return Promise.resolve(this.rpc)
+    if (this.server !== undefined && !this.server.exited) return Promise.resolve(this.server.rpc)
     this.starting ??= this.start().finally(() => { this.starting = undefined })
     return this.starting
   }
 
   private async start(): Promise<JsonRpcPeer> {
-    const bin = findExecutable(this.spec.command)
-    if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
-    const child = spawn(bin, [...(this.spec.args ?? []), ...CODEX_FEATURE_ARGS, 'app-server', '--listen', 'stdio://'], { env: cleanEnv(process.env, this.spec.env ?? {}), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
-    this.child = child
-    const rpc = new JsonRpcPeer((m) => { child.stdin.write(`${JSON.stringify(m)}\n`) })
-    wireLines(child, (l) => { rpc.handleLine(l) })
-    const gone = (error: Error): void => {
-      rpc.close(error)
-      if (this.child !== child) return
-      this.child = undefined
-      this.rpc = undefined
-      for (const t of [...this.threads, ...this.children.values()]) { t.dead = true; t.turnId = undefined; t.emit({ kind: 'exited', code: null, reason: error.message }) }
-      this.children.clear()
+    const srv = await this.pool.acquire(this.spec, {
+      onNotification: (m, p) => this.onNotice(m, p),
+      onRequest: (m, p) => this.onRequest(m, p) ?? Promise.resolve({}),
+      onExit: (err) => {
+        if (this.server !== srv) return
+        this.server = undefined
+        for (const release of this.leases.values()) release()
+        this.leases.clear()
+        this.clearUnrouted()
+        this.retired.clear()
+        for (const t of [...this.threads, ...this.children.values()]) {
+          t.dead = true
+          t.turnId = undefined
+          t.emit({ kind: 'exited', code: null, reason: err.message })
+        }
+        this.children.clear()
+      },
+    })
+    this.server = srv
+    return srv.rpc
+  }
+
+  trackThread(t: CodexSession): void {
+    this.threads.add(t)
+    if (this.server && !this.server.exited && !this.leases.has(t)) {
+      this.leases.set(t, this.server.acquireLease(t.sessionId))
     }
-    child.on('exit', (code) => { gone(new Error(`codex exited${code === null ? '' : ` (${String(code)})`}`)) })
-    child.on('error', (e) => { gone(new Error(`codex could not start: ${e.message}`)) })
-    rpc.notificationHandler = (m, p) => { this.onNotice(m, p as Record<string, unknown> | undefined) }
-    rpc.requestHandler = (m, p) => this.onRequest(m, p as Record<string, unknown> | undefined)
-    try {
-      await rpc.request('initialize', { clientInfo: { name: 'anywhereai-node', title: null, version: '1' }, capabilities: { experimentalApi: true, requestAttestation: false } }, { timeout: 30_000 })
-      rpc.notify('initialized', {})
-    } catch (e) {
-      rpc.close(e)
-      this.child = undefined
-      void terminateChild(child)
-      throw e
-    }
-    this.rpc = rpc
-    return rpc
   }
 
   private byThreadId(id: unknown): CodexSession | undefined {
+    if (typeof id !== 'string' || id === '') return undefined
     for (const t of this.threads) if (t.threadId === id) return t
-    for (const c of this.children.values()) if (c.threadId === id) return c
-    return undefined
+    return this.children.get(id)
+  }
+
+  private holdUnrouted(threadId: string, method: string, params: Record<string, unknown>): void {
+    if (this.retired.has(threadId)) return
+    let bucket = this.unrouted.get(threadId)
+    if (bucket === undefined) { bucket = []; this.unrouted.set(threadId, bucket) }
+    bucket.push({ method, params, at: Date.now() })
+    this.unroutedCount += 1
+    while (this.unroutedCount > MAX_UNROUTED_FRAMES) {
+      const oldestKey = this.unrouted.keys().next().value as string | undefined
+      if (oldestKey === undefined) { this.unroutedCount = 0; break }
+      const dropped = this.unrouted.get(oldestKey)
+      this.unrouted.delete(oldestKey)
+      this.unroutedCount -= dropped?.length ?? 0
+    }
+    if (this.unroutedSweep === undefined) {
+      this.unroutedSweep = setTimeout(() => this.sweepUnrouted(), UNROUTED_TTL_MS)
+      this.unroutedSweep.unref?.()
+    }
+  }
+
+  private takeUnrouted(threadId: string): Array<{ method: string; params: Record<string, unknown> }> {
+    const bucket = this.unrouted.get(threadId)
+    if (bucket === undefined) return []
+    this.unrouted.delete(threadId)
+    this.unroutedCount = Math.max(0, this.unroutedCount - bucket.length)
+    return bucket
+  }
+
+  private sweepUnrouted(): void {
+    this.unroutedSweep = undefined
+    const cutoff = Date.now() - UNROUTED_TTL_MS
+    for (const [id, bucket] of this.unrouted) {
+      if ((bucket[0]?.at ?? 0) <= cutoff) {
+        this.unrouted.delete(id)
+        this.unroutedCount = Math.max(0, this.unroutedCount - bucket.length)
+      }
+    }
+    if (this.unrouted.size > 0) {
+      this.unroutedSweep = setTimeout(() => this.sweepUnrouted(), UNROUTED_TTL_MS)
+      this.unroutedSweep.unref?.()
+    }
+  }
+
+  private clearUnrouted(): void {
+    if (this.unroutedSweep !== undefined) { clearTimeout(this.unroutedSweep); this.unroutedSweep = undefined }
+    this.unrouted.clear()
+    this.unroutedCount = 0
+  }
+
+  /** Mark a thread id as retired (closed, unsubscribed side thread, or forked root) so late frames are ignored. */
+  retireThread(threadId: string): void {
+    this.takeUnrouted(threadId)
+    this.retired.add(threadId)
+    while (this.retired.size > MAX_RETIRED_THREADS) {
+      const oldest = this.retired.values().next().value as string | undefined
+      if (oldest === undefined) break
+      this.retired.delete(oldest)
+    }
+  }
+
+  /** Claim a root conversation thread opened via `thread/start` or `thread/resume` and replay any early buffered frames. */
+  claimRootThread(s: CodexSession, threadId: string): void {
+    this.retired.delete(threadId)
+    s.setThread(threadId)
+    const buffered = this.takeUnrouted(threadId).filter((f) => f.method !== 'thread/started')
+    if (buffered.length > 0) {
+      // Defer replay one turn so callers of `await adapter.open(...)` attach `s.onEvent(...)` first.
+      setImmediate(() => {
+        if (s.dead) return
+        for (const f of buffered) this.onNotice(f.method, f.params)
+      })
+    }
+  }
+
+  /** Claim an ephemeral side thread (`askSide` / `suggestTitle`) and drain any early buffered frames into the side collector. */
+  claimSideThread(threadId: string, entry: { texts: string[]; done: (status: string, error?: string) => void }): void {
+    this.retired.delete(threadId)
+    this.side.set(threadId, entry)
+    for (const f of this.takeUnrouted(threadId)) {
+      if (f.method !== 'thread/started') this.onSideNotice(f.method, f.params)
+    }
   }
 
   /**
-   * A codex sub-agent thread runs INSIDE the same app-server process and is a native child session, not a new platform
-   * session: it gets a lane on its parent's emitter (`agentPath = [threadId]`), plus `session_linked` and one task pair.
+   * Register a verified Codex sub-agent child thread under an EXPLICIT owning parent session.
+   * Never guesses a parent from unrelated sessions on the shared app-server.
    */
-  private ensureChild(threadId: string, parentEngineRef?: string): CodexSession | undefined {
+  private ensureChild(threadId: string, parent: CodexSession, meta?: { name?: string }): CodexSession | undefined {
+    if (threadId === '' || threadId === parent.threadId) return undefined
+    if (this.side.has(threadId)) return undefined
+    for (const root of this.threads) if (root.threadId === threadId) return undefined
     const existing = this.children.get(threadId)
-    if (existing !== undefined) return existing
-    const explicit = parentEngineRef !== undefined ? this.byThreadId(parentEngineRef) : undefined
-    const only = this.threads.size === 1 ? this.threads.values().next().value as CodexSession : undefined
-    const parent = explicit ?? only
-    if (parent === undefined) return undefined
-    const child = new CodexSession(parent.sessionId, this, 0, { emitter: parent.emitter, path: [threadId], childOf: parent })
+    if (existing !== undefined) {
+      if (meta?.name !== undefined) {
+        const root = existing.rootSession()
+        const rec = root.childCatalog.get(threadId)
+        if (rec !== undefined && rec.name === undefined) rec.name = meta.name
+      }
+      return existing
+    }
+    this.retired.delete(threadId)
+    const path = [...parent.agentPath, threadId]
+    const child = new CodexSession(parent.sessionId, this, 0, { emitter: parent.emitter, path, childOf: parent })
     child.threadId = threadId
+    child.cwd = parent.cwd
+    const root = parent.rootSession()
+    const parentId = parent.threadId ?? parent.sessionId
+    const existingRec = root.childCatalog.get(threadId)
+    root.childCatalog.set(threadId, {
+      ...(meta?.name !== undefined ? { name: meta.name } : existingRec?.name !== undefined ? { name: existingRec.name } : {}),
+      parentId,
+      depth: path.length,
+      status: 'running',
+    })
     child.spawnCallId = `spawn:${threadId}`
     this.children.set(threadId, child)
-    // Codex creates the child thread without emitting a visible spawnAgent item on every build. Synthesize the same
-    // parent-side tool row the Claude adapter provides, so the transcript always shows “启动子智能体 …” and the child
-    // lane (task_started.toolCallId) nests under it. This is observation/display only; app-server already did the spawn.
-    parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: '启动子智能体', input: JSON.stringify({ child: threadId }) })
-    child.emit({ kind: 'session_linked', parent: parent.sessionId, child: threadId, via: 'tool_call' })
-    child.emit({ kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, toolCallId: child.spawnCallId })
+    const parentOwnerId = parent.childOf !== undefined ? (parent.threadId ?? parent.sessionId) : parent.sessionId
+    // Display/navigation row for native sub-agent spawn (locale-neutral title; UI handles localization).
+    // Emit spawn tool, session_linked, and task_started on `parent`'s path so `web-bridge` prefixes
+    // `task_started.toolCallId` identically to `tool_call_started.callId` (`parentCallId` matches cleanly at every depth).
+    parent.emit({ kind: 'tool_call_started', callId: child.spawnCallId, tool: 'subagent.spawn', toolKind: 'other', title: 'Subagent', input: JSON.stringify({ child: threadId }) })
+    parent.emit({ kind: 'session_linked', parent: parentOwnerId, child: threadId, via: 'tool_call' })
+    parent.emit({
+      kind: 'task_started', taskId: threadId, taskType: 'agent', childSessionId: threadId, background: true, toolCallId: child.spawnCallId,
+      ...(meta?.name !== undefined ? { description: meta.name.slice(0, 200) } : {}),
+      ...(parent.model ? { model: parent.model } : {}),
+      ...(parent.effort ? { effort: parent.effort } : {}),
+      ...(parent.cwd ? { cwd: parent.cwd } : {}),
+    })
+    // Replay any child frames that raced ahead of the explicit parent announcement.
+    for (const f of this.takeUnrouted(threadId)) {
+      if (f.method !== 'thread/started') this.onNotice(f.method, f.params)
+    }
     return child
   }
 
-  private endChild(threadId: string, status: 'completed' | 'failed' | 'stopped'): void {
+  private endChild(threadId: string, status: 'completed' | 'failed' | 'stopped', remove = false): void {
     const child = this.children.get(threadId)
     if (child === undefined) return
-    this.children.delete(threadId)
-    child.dead = true
-    child.emit({ kind: 'task_ended', taskId: threadId, status })
+    const rec = child.rootSession().childCatalog.get(threadId)
+    if (rec !== undefined) rec.status = status === 'completed' ? 'done' : status
+    const owner = child.childOf ?? child
+    if (!child.taskEnded) {
+      child.taskEnded = true
+      owner.emit({ kind: 'task_updated', taskId: threadId, status })
+      owner.emit({ kind: 'task_ended', taskId: threadId, status })
+    }
     this.endSpawnTool(child, status)
+    if (remove) {
+      child.dead = true
+      this.children.delete(threadId)
+      this.retireThread(threadId)
+    }
   }
 
-  /** Close the synthetic parent tool row once; turn/end and thread/close can both report the child. */
+  /** Close the synthetic parent tool row once; turn/end, subAgentActivity, and thread/close can all report the child. */
   private endSpawnTool(child: CodexSession, status: 'completed' | 'failed' | 'stopped'): void {
     if (child.spawnEnded || child.spawnCallId === undefined || child.childOf === undefined) return
     child.spawnEnded = true
@@ -340,7 +558,8 @@ class CodexHost {
   }
 
   private onSideNotice(method: string, p: Record<string, unknown>): boolean {
-    const side = typeof p.threadId === 'string' ? this.side.get(p.threadId) : undefined
+    const tid = nonEmptyStr(p.threadId) ?? nonEmptyStr(recOf(p.thread)?.id)
+    const side = tid !== undefined ? this.side.get(tid) : undefined
     if (side === undefined) return false
     if (method === 'item/completed') {
       const item = (p.item ?? {}) as Record<string, unknown>
@@ -356,21 +575,31 @@ class CodexHost {
     if (p === undefined) return
     if (this.onSideNotice(method, p)) return
     if (method === 'thread/started') {
-      const th = (p.thread ?? {}) as Record<string, unknown>
-      const id = typeof th.id === 'string' ? th.id : typeof p.threadId === 'string' ? p.threadId : undefined
-      if (id !== undefined && this.byThreadId(id) === undefined) this.ensureChild(id, typeof th.parentThreadId === 'string' ? th.parentThreadId : undefined)
+      const th = recOf(p.thread) ?? {}
+      const id = nonEmptyStr(th.id) ?? nonEmptyStr(p.threadId)
+      if (id === undefined || this.byThreadId(id) !== undefined || this.side.has(id) || this.retired.has(id)) return
+      // ONLY register a child when the Thread payload explicitly declares an owned parent subagent lineage.
+      // Root opens, forks, ephemeral side threads (suggestTitle / askSide), and compact/review threads are NEVER children.
+      const sub = codexSubagentMetaFromThread(th)
+      if (sub === undefined) return
+      const parent = this.byThreadId(sub.parentThreadId)
+      if (parent !== undefined) this.ensureChild(id, parent, sub.name !== undefined ? { name: sub.name } : undefined)
       return
     }
-    if ((method === 'thread/closed' || method === 'thread/archived') && typeof p.threadId === 'string' && this.children.has(p.threadId)) {
-      this.endChild(p.threadId, method === 'thread/closed' ? 'completed' : 'stopped')
+    if (method === 'thread/closed' || method === 'thread/archived') {
+      const id = nonEmptyStr(p.threadId) ?? nonEmptyStr(recOf(p.thread)?.id)
+      if (id !== undefined) {
+        if (this.children.has(id)) this.endChild(id, method === 'thread/closed' ? 'completed' : 'stopped', true)
+        else this.takeUnrouted(id)
+      }
       return
     }
-    let t = this.byThreadId(p.threadId)
+    const tid = nonEmptyStr(p.threadId) ?? nonEmptyStr(recOf(p.thread)?.id)
+    const t = tid !== undefined ? this.byThreadId(tid) : undefined
     if (t === undefined) {
-      // A child thread whose `thread/started` we never saw still becomes a lane instead of being dropped.
-      if (typeof p.threadId !== 'string') return
-      t = this.ensureChild(p.threadId)
-      if (t === undefined) return
+      // Never promote an unknown thread on the shared app-server to a subagent; buffer briefly until claimed.
+      if (tid !== undefined && !this.retired.has(tid)) this.holdUnrouted(tid, method, p)
+      return
     }
     // A late item from a completed/replaced turn must not append to the next
     // turn or change its state. Token-usage notices may not name a turn.
@@ -382,6 +611,11 @@ class CodexHost {
         const id = (p.turn as { id?: unknown } | undefined)?.id
         if (typeof id !== 'string' || this.completed.has(id) || t.notifiedTurnId === id) break
         t.turnId = id; t.notifiedTurnId = id; t.content.begin(id)
+        if (t.childOf !== undefined && t.threadId !== undefined) {
+          t.taskEnded = false
+          const rec = t.rootSession().childCatalog.get(t.threadId)
+          if (rec !== undefined) rec.status = 'running'
+        }
         t.emit({ kind: 'turn_started' })
         break
       }
@@ -419,21 +653,31 @@ class CodexHost {
           // here preserves the task prompt and child thread mapping that would otherwise disappear from the UI.
           const callId = String(item.id ?? p.itemId ?? id)
           const tool = String(item.tool ?? 'collab')
-          const receiverList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
-          const receivers = [...new Set([
+          const statesObj = (recOf(item.agents_states) ?? recOf(item.agentsStates) ?? {})
+          const receiverList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []
+          const explicitReceivers = [...new Set([
             ...receiverList(item.receiver_thread_ids), ...receiverList(item.receiverThreadIds),
             ...receiverList(item.new_thread_ids), ...receiverList(item.newThreadIds),
-            ...Object.keys((item.agents_states ?? {}) as Record<string, unknown>),
-            ...Object.keys((item.agentsStates ?? {}) as Record<string, unknown>),
-          ])]
+            ...Object.keys(statesObj),
+          ])].filter((rid) => {
+            if (rid === t.threadId) return false
+            const st = recOf(statesObj[rid])
+            return st?.status !== 'notFound'
+          })
+          // Codex often sends `wait` with no receivers (it waits on "any"): attribute it to this thread's live children so the
+          // row names the sub-agents it is actually waiting for instead of showing an unlinked wait.
+          const liveChildren = [...this.children.entries()].filter(([, c]) => c.childOf === t && !c.taskEnded).map(([cid]) => cid)
+          const receivers = explicitReceivers.length === 0 && /wait/i.test(tool) ? liveChildren : explicitReceivers
           const prompt = typeof item.prompt === 'string' ? item.prompt : typeof item.task === 'string' ? item.task : undefined
-          const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), receivers })
+          const cModel = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
+          const cEffort = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : typeof item.reasoning_effort === 'string' ? item.reasoning_effort : undefined
+          const input = JSON.stringify({ tool, ...(prompt !== undefined ? { prompt } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), receivers })
           if (!done) {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
               t.emit({ kind: 'tool_call_started', callId, tool: `collab.${tool}`, toolKind: 'other', input })
             }
-            for (const child of receivers) this.ensureChild(child, t.threadId)
+            for (const child of receivers) this.ensureChild(child, t)
           } else {
             if (!t.announced.has(callId)) {
               t.announced.add(callId)
@@ -441,8 +685,29 @@ class CodexHost {
             }
             t.announced.delete(callId)
             t.emit({ kind: 'tool_call_ended', callId, result: item.status === 'failed' || item.status === 'interrupted' ? 'failed' : 'ok', content: item.agents_states !== undefined || item.agentsStates !== undefined ? [{ type: 'text', text: JSON.stringify(item.agents_states ?? item.agentsStates) }] : [] })
+            // A completed spawn can name receivers for the first time at completion: register them explicitly.
+            for (const child of receivers) this.ensureChild(child, t)
             // The spawn item carries the task prompt; attach it to the child lane so the UI can show what was delegated.
-            if (prompt !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, description: prompt.slice(0, 500) })
+            if (prompt !== undefined || cModel !== undefined) for (const child of receivers) t.emit({ kind: 'task_updated', taskId: child, ...(prompt !== undefined ? { description: prompt.slice(0, 500) } : {}), ...(cModel ? { model: cModel } : {}), ...(cEffort ? { effort: cEffort } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+          }
+        }
+        else if (type === 'subAgentActivity') {
+          // Newer app-servers report child activity as its own item (started | interacted | interrupted | completed) instead of
+          // a spawnAgent collab call. Ignore root-self announcements (`agentPath: '/root'` or `agentThreadId === t.threadId`).
+          const child = nonEmptyStr(item.agentThreadId)
+          const name = nonEmptyStr(item.agentPath)
+          if (child !== undefined && child !== t.threadId && !isCodexRootAgentPath(name)) {
+            this.ensureChild(child, t, name !== undefined ? { name } : undefined)
+            const m = typeof item.model === 'string' && item.model !== '' ? item.model : undefined
+            const e = typeof item.reasoningEffort === 'string' && item.reasoningEffort !== '' ? item.reasoningEffort : undefined
+            if (name !== undefined) {
+              const owner = t.rootSession()
+              const rec = owner.childCatalog.get(child)
+              if (rec !== undefined) rec.name = name
+            }
+            if (m !== undefined || e !== undefined || name !== undefined) t.emit({ kind: 'task_updated', taskId: child, ...(name ? { description: name.slice(0, 200) } : {}), ...(m ? { model: m } : {}), ...(e ? { effort: e } : {}), ...(t.cwd ? { cwd: t.cwd } : {}) })
+            if (done && item.kind === 'completed') this.endChild(child, 'completed', false)
+            else if (done && item.kind === 'interrupted') this.endChild(child, 'stopped', false)
           }
         }
         else if (type === 'commandExecution' || type === 'fileChange' || type === 'mcpToolCall' || type === 'webSearch') {
@@ -455,9 +720,24 @@ class CodexHost {
             ? JSON.stringify({ changes: changes.map((c) => ({ path: String(c.path ?? ''), kind: kindOf(c.kind), diff: String(c.diff ?? '') })) })
             : toolItemInput(item)
           const locations = changes.map((c) => ({ path: String(c.path ?? '') })).filter((x) => x.path !== '')
-          const toolKind = type === 'commandExecution' ? 'shell' : type === 'webSearch' ? 'search' : type
+          const toolKind = type === 'commandExecution' ? 'shell' : type === 'webSearch' ? 'web_search' : type
+          // mcpToolCall names the real server/tool in `server`/`tool`; keep them so the UI shows "MCP · server" and the tool.
+          const mcpServer = type === 'mcpToolCall' && typeof item.server === 'string' && item.server !== '' ? item.server : undefined
+          const mcpTool = type === 'mcpToolCall' && typeof item.tool === 'string' && item.tool !== '' ? item.tool : undefined
+          const rawKindHint = type === 'commandExecution' ? 'run' : type === 'fileChange' ? 'edit' : type === 'webSearch' ? 'web' : undefined
+          const canon = canonicalizeToolStart(mcpTool ?? toolKind, input, { server: mcpServer, hintKind: rawKindHint }, locations)
           // Only real arguments: the complete `item` (id/type/timestamps) is never the input.
-          const started = { kind: 'tool_call_started', callId: id, tool: toolKind, toolKind: type === 'commandExecution' ? 'run' as const : type === 'fileChange' ? 'edit' as const : type === 'webSearch' ? 'web' as const : 'other' as const, ...(input !== undefined ? { input } : {}), ...(locations.length > 0 ? { locations } : {}) }
+          const started = {
+            kind: 'tool_call_started' as const,
+            callId: id,
+            tool: mcpTool ?? (type === 'webSearch' ? 'search' : toolKind),
+            ...(canon.server !== undefined ? { server: canon.server } : {}),
+            ...(canon.toolName !== undefined ? { toolName: canon.toolName } : {}),
+            toolKind: type === 'webSearch' ? 'web' as const : type === 'commandExecution' ? 'run' as const : type === 'fileChange' ? 'edit' as const : canon.toolKind,
+            ...(canon.title !== undefined ? { title: canon.title } : {}),
+            ...(input !== undefined ? { input } : {}),
+            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          }
           if (!done) {
             t.tasks.add(id)
             if (!t.announced.has(id)) { t.announced.add(id); t.emit(started) }
@@ -466,8 +746,23 @@ class CodexHost {
             // A late subscriber may only see `item/completed`: still give the UI a start line carrying the input.
             if (!t.announced.has(id)) { t.announced.add(id); t.emit(started) }
             t.announced.delete(id)
-            const output = changes.length > 0 ? changes.map((c) => String(c.diff ?? '')).filter(Boolean).join('\n') : undefined
-            t.emit({ kind: 'tool_call_ended', callId: id, result: item.status === 'failed' || item.status === 'declined' ? 'failed' : 'ok', exitCode: typeof item.exitCode === 'number' ? item.exitCode : null, content: item.aggregatedOutput !== undefined ? [{ type: 'text', text: String(item.aggregatedOutput) }] : output !== undefined ? [{ type: 'text', text: output }] : [] })
+            const derivedDiffs = changes.length > 0
+              ? deriveDiffs('fileChange', { changes: changes.map((c) => ({ path: String(c.path ?? ''), kind: kindOf(c.kind), diff: String(c.diff ?? '') })) })
+              : []
+            const rawOut = item.aggregatedOutput !== undefined
+              ? String(item.aggregatedOutput)
+              : changes.length > 0
+                ? changes.map((c) => String(c.diff ?? '')).filter(Boolean).join('\n')
+                : undefined
+            const boundedOut = rawOut !== undefined && rawOut !== '' ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : rawOut
+            t.emit({
+              kind: 'tool_call_ended',
+              callId: id,
+              result: item.status === 'failed' || item.status === 'declined' ? 'failed' : 'ok',
+              exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
+              content: boundedOut !== undefined ? [{ type: 'text', text: boundedOut }] : [],
+              ...(derivedDiffs.length > 0 ? { diff: derivedDiffs } : {}),
+            })
           }
         } else if (type === 'contextCompaction') t.emit(done ? { kind: 'compaction_ended', outcome: 'completed' } : { kind: 'compaction_started' })
         break
@@ -481,14 +776,12 @@ class CodexHost {
         if (turn.id !== undefined && turn.status !== 'inProgress') t.lastCompletedTurnId = turn.id
         if (turn.id === undefined || t.turnId === turn.id) t.turnId = undefined
         const status = turn.status === 'failed' ? 'failed' : turn.status === 'interrupted' ? 'interrupted' : 'completed'
-        t.emit({ kind: 'turn_ended', outcome: status === 'failed' ? { kind: 'failed', failure: 'unknown', reason: turn.error?.message ?? 'the turn failed' } : status === 'interrupted' ? { kind: 'aborted' } : { kind: 'completed' } })
+        const errMsg = turn.error?.message ?? 'the turn failed'
+        t.emit({ kind: 'turn_ended', outcome: status === 'failed' ? { kind: 'failed', failure: classifyFailure(errMsg), reason: errMsg } : status === 'interrupted' ? { kind: 'aborted' } : { kind: 'completed' } })
         if (t.childOf !== undefined && t.threadId !== undefined) {
           const taskStatus = status === 'completed' ? 'completed' : status === 'interrupted' ? 'stopped' : 'failed'
-          t.emit({ kind: 'task_updated', taskId: t.threadId, status: taskStatus })
-          // Codex does not emit thread/closed for sub-agent threads; without this the inspector kept showing every child
-          // "running" forever even after its turn had completed.
-          t.emit({ kind: 'task_ended', taskId: t.threadId, status: taskStatus })
-          this.endSpawnTool(t, taskStatus)
+          // Codex does not emit thread/closed for sub-agent threads; settle catalog + task_ended + spawn tool idempotently.
+          this.endChild(t.threadId, taskStatus, false)
         }
         t.scheduleIdle()
         t.content.clear()
@@ -611,7 +904,9 @@ class CodexHost {
       if (threadId === undefined) throw new Error('thread/fork|start returned no thread id')
       const id = threadId
       const texts: string[] = []
-      const finished = new Promise<{ status: string; error?: string | undefined }>((resolve) => { this.side.set(id, { texts, done: (status, error) => { resolve({ status, error }) } }) })
+      const finished = new Promise<{ status: string; error?: string | undefined }>((resolve) => {
+        this.claimSideThread(id, { texts, done: (status, error) => { resolve({ status, error }) } })
+      })
       const prompt = [o.mode === 'snapshot' && o.snapshot ? `Conversation snapshot (oldest first):\n${o.snapshot}\n` : '', `Question: ${o.question}`, `(Keep the reply under ${String(o.maxReplyChars)} characters.)`].filter(Boolean).join('\n')
       await rpc.request('turn/start', { threadId: id, input: [{ type: 'text', text: prompt, text_elements: [] }] }, { timeout: o.timeoutMs })
       let timer: NodeJS.Timeout | undefined
@@ -624,6 +919,7 @@ class CodexHost {
     } finally {
       if (threadId !== undefined) {
         this.side.delete(threadId)
+        this.retireThread(threadId)
         await rpc.request('thread/unsubscribe', { threadId }, { timeout: 5_000 }).catch(() => undefined)
       }
     }
@@ -631,17 +927,31 @@ class CodexHost {
 
   forget(t: CodexSession): void {
     this.threads.delete(t)
-    for (const [id, c] of this.children) if (c === t) this.children.delete(id)
+    const release = this.leases.get(t)
+    if (release) {
+      this.leases.delete(t)
+      release()
+    }
+    if (t.threadId !== undefined) this.retireThread(t.threadId)
+    for (const [id, c] of [...this.children.entries()]) {
+      if (c === t || c.rootSession() === t) {
+        c.dead = true
+        this.children.delete(id)
+        this.retireThread(id)
+      }
+    }
   }
 
   async close(): Promise<void> {
-    const c = this.child
-    this.child = undefined
-    this.rpc = undefined
+    this.server = undefined
+    this.clearUnrouted()
+    this.retired.clear()
+    for (const release of this.leases.values()) release()
+    this.leases.clear()
     for (const t of [...this.threads, ...this.children.values()]) { t.dead = true }
     this.threads.clear()
     this.children.clear()
-    await terminateChild(c)
+    await this.pool.disposeAll()
   }
 }
 
@@ -688,11 +998,24 @@ async function readCodexModels(host: CodexHost): Promise<CatalogInfo> {
   }
 }
 
-export interface CodexAdapterOptions { idleReclaimMs?: number }
+export interface CodexAdapterOptions {
+  idleReclaimMs?: number
+  serverIdleStopMs?: number
+  rssCeilingKb?: number
+  ownership?: ProviderOwnershipJournal
+  pool?: CodexSharedServerPool
+}
 
 export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOptions = {}): AgentAdapter {
-  const host = new CodexHost(spec)
+  const pool = options.pool ?? new CodexSharedServerPool({
+    featureArgs: CODEX_FEATURE_ARGS,
+    ...(options.serverIdleStopMs !== undefined ? { idleStopMs: options.serverIdleStopMs } : {}),
+    ...(options.rssCeilingKb !== undefined ? { rssCeilingKb: options.rssCeilingKb } : {}),
+    ...(options.ownership ? { ownership: options.ownership } : {}),
+  })
+  const host = new CodexHost(spec, pool)
   const idleMs = options.idleReclaimMs ?? 600_000
+  let lastSessionCwd: string | undefined
   return {
     kind: 'codex',
     async detect(): Promise<DetectResult> {
@@ -705,9 +1028,13 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     async catalog(): Promise<CatalogInfo> { return readCodexModels(host) },
     defaultModel(): string | undefined { return undefined },
     capabilities(): AgentCapabilities {
-      // thread/fork (ephemeral, excludeTurns) is in the REAL schema and its thread plumbing was exercised against the real binary
-      // without a model turn; the model turn on the fork needs a login and is UNVERIFIED => forkProbe says so.
-      return { fork: 'native', ask: ['fork', 'snapshot'], steer: true, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true, forkProbe: 'schema_confirmed_turn_unverified' }
+      return {
+        fork: 'native', ask: ['fork', 'snapshot'], steer: true,
+        queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
+        forkProbe: 'schema_confirmed_turn_unverified',
+        transport: 'app-server', contextUsage: true, subagents: true,
+        terminalHandoff: true, approvalEnforcement: true,
+      }
     },
     async listSessions(cwd?: string): Promise<EngineSessionMeta[]> {
       const rpc = await host.ensure()
@@ -716,6 +1043,9 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       for (let page = 0; page < 10; page++) { // real schema: {data, nextCursor}; timestamps are epoch SECONDS
         const r = (await rpc.request('thread/list', { limit: 100, sortKey: 'updated_at', ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }, { timeout: 30_000 })) as { data?: Array<Record<string, unknown>>; threads?: Array<Record<string, unknown>>; nextCursor?: string | null } | undefined
         for (const t of r?.data ?? r?.threads ?? []) {
+          if (t.ephemeral === true) continue
+          const subMeta = codexSubagentMetaFromThread(t)
+          const parentRef = subMeta?.parentThreadId ?? nonEmptyStr(t.parentThreadId)
           out.push({
             engineRef: String(t.id), cwd: typeof t.cwd === 'string' ? t.cwd : undefined,
             // Engine NAME only: `preview` is the first user message, and the platform must not turn owner text into a title.
@@ -723,7 +1053,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
             lastAt: typeof t.updatedAt === 'number' ? t.updatedAt * (t.updatedAt < 1e12 ? 1000 : 1) : undefined,
             createdAt: typeof t.createdAt === 'number' ? t.createdAt * (t.createdAt < 1e12 ? 1000 : 1) : undefined,
             startedBy: 'device' as const, engine: 'codex',
-            ...(typeof t.parentThreadId === 'string' ? { parentEngineRef: t.parentThreadId } : {}),
+            ...(parentRef !== undefined ? { parentEngineRef: parentRef } : {}),
           })
         }
         cursor = r?.nextCursor ?? null
@@ -735,7 +1065,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     /** Engine-model title fallback: one ephemeral snapshot thread, a tiny prompt, no platform session touched. */
     async suggestTitle(snapshot: string): Promise<string | undefined> {
       const r = await host.askSide({
-        mode: 'snapshot', cwd: process.cwd(), snapshot,
+        mode: 'snapshot', cwd: lastSessionCwd ?? tmpdir(), snapshot,
         question: 'Give this conversation a short title (2-6 words, same language as the conversation). Reply with only the title.',
         timeoutMs: 30_000, maxReplyChars: 80,
       })
@@ -744,7 +1074,8 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const rpc = await host.ensure()
       const s = new CodexSession(opts.sessionId, host, idleMs)
-      host.threads.add(s)
+      host.trackThread(s)
+      lastSessionCwd = opts.cwd
       const params = {
         cwd: opts.cwd,
         ...(opts.system ? { developerInstructions: opts.system } : {}),
@@ -753,15 +1084,24 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
       s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
       s.effort = opts.effort
+      s.cwd = opts.cwd
       if (opts.engineRef !== undefined) {
         s.threadId = opts.engineRef
-        try { await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 }); s.setThread(opts.engineRef); return s } catch { s.threadId = undefined }
+        try {
+          await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 })
+          host.claimRootThread(s, opts.engineRef)
+          return s
+        } catch (err) {
+          s.threadId = undefined
+          const detail = err instanceof Error ? err.message : String(err)
+          s.emit({ kind: 'notice', tone: 'warn', code: 'E_CODEX_RESUME_FALLBACK', text: `Could not resume thread ${opts.engineRef}; started a fresh thread (${detail.slice(0, 160)})` })
+        }
       }
       const r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
       if (typeof r?.model === 'string') s.model = r.model
       const id = r?.thread?.id ?? r?.threadId
       if (id === undefined) { host.forget(s); throw new Error('thread/start returned no id') }
-      s.setThread(id)
+      host.claimRootThread(s, id)
       return s
     },
     dispose(): Promise<void> { return host.close() },

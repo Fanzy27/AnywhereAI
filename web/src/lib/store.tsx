@@ -374,7 +374,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
     if (launching.current.has(todoId)) return { ok: false, code: 'E_ALREADY_LAUNCHED', sessionId: todo.activeSessionId }
     const pv = resolveLaunchPreview({ agents: data.agents, devices: data.devices, sessions: data.sessions, todos }, todo, o)
-    if (pv.blocker) return { ok: false, code: pv.blocker, sessionId: pv.blocker === 'E_WRITE_LEASE_TAKEN' ? pv.lease?.id : pv.activeSession?.id }
+    if (pv.blocker) return { ok: false, code: pv.blocker, sessionId: pv.activeSession?.id }
     const agent = pv.agent!
     const target = pv.mode === 'attach' ? data.sessions.find((x) => x.id === o.sessionId) : pv.mode === 'resume' ? data.sessions.find((x) => x.id === (o.sessionId ?? pv.boundSession?.id)) : undefined
     if (pv.mode === 'attach' && (!target || target.state === 'archived')) return { ok: false, code: 'E_SESSION_NOT_FOUND' }
@@ -385,8 +385,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const sessionId = target?.id ?? `se_td_${stamp}`
     const taskId = `tk_td_${stamp}`
     const queued = pv.willQueue
-    const prompt = buildFirstPrompt(todo, tr, { cwd: pv.cwd, writes: pv.writes, budget: pv.budget, mode })
-    const text = mode === 'resume' ? tr('todoLaunch.prompt.reopen', { text: todo.text }) + '\n\n' + prompt : prompt
+    const customPrompt = o.prompt?.trim()
+    const text = customPrompt || buildFirstPrompt(todo, tr, { cwd: pv.cwd, writes: pv.writes, ...(pv.budget ? { budget: pv.budget } : {}), mode })
     const task: Task = { id: taskId, title: todo.text, goal: todo.notes ?? todo.text, state: queued ? 'waiting_device' : 'queued', agentId: agent.id, deviceId: agent.deviceId ?? undefined, startedAt: now, doneWhen: todo.acceptance ?? [] }
     const session: Session = target ? { ...target, state: 'queued', taskId, writes: mode === 'resume' ? pv.writes : target.writes, lastAt: now, todoIds: Array.from(new Set([...(target.todoIds ?? []), todoId])) }
       : { id: sessionId, agentId: agent.id, title: todoSessionTitle(todo), cwd: pv.cwd || undefined, state: 'queued', startedBy: o.startedBy ?? 'you', writes: pv.writes && !!pv.cwd, taskId, lastAt: now, queued: queued ? 1 : 0, todoIds: [todoId] }
@@ -397,7 +397,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       chat: o.sendContext === false && mode === 'attach' ? d.chat : [...d.chat, { id: `td_${stamp}`, sessionId, role: 'user', from: o.startedBy ?? 'you', text, at: now, todoId }],
     }))
     // the todo's launch / binding state lives in its task line's machine comment (one doc patch)
-    editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, taskId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: agent.deviceId ?? undefined, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval, budget: pv.budget } })])
+    editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, taskId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: agent.deviceId ?? undefined, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval, ...(pv.budget ? { budget: pv.budget } : {}) } })])
     window.setTimeout(() => launching.current.delete(todoId), 600)
     if (!queued) {
       window.setTimeout(() => {

@@ -20,8 +20,9 @@ import { Reminders } from './reminders/service.ts'
 import { DailyDigest } from './digest/daily.ts'
 import { ProactiveScheduler } from './chief/proactive.ts'
 import { Notifications } from './notifications/service.ts'
+import { SourceConnectorManager } from './sources/manager.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -63,13 +64,16 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
+  const sources = new SourceConnectorManager({ hub, log })
+  hub.sources = sources
   const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks })
   proactive.start()
   monitor.start()
+  await sources.start()
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, app, maint, setupTokenPrinted, ...(vault?{vault}:{}),
-    async stop() { if (stopped) return; stopped = true; hub.proactive?.stop(); monitor.stop(); maint.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
+    db, auth, store, hub, chief, monitor, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}),
+    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
   }
 }

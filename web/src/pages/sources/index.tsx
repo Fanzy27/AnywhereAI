@@ -1,7 +1,7 @@
-/** Sources: configured connections on the left, monitoring and connection settings on the right. Own work. */
+/** Sources: configured connections on the left, monitoring & dual-placement connector settings on the right. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Download, FileUp, Mail, Webhook } from 'lucide-react'
-import { Copy, Mic, Plus, Radio, RefreshCw, X } from '../../ui/icons'
+import { Cloud, Download, FileUp } from 'lucide-react'
+import { AlertTriangle, Copy, Laptop, MessageCircle, Plus, Radio, RefreshCw } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useT, useLang, type TFn } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -9,108 +9,144 @@ import { getHub, useHub, hubKey } from '../../lib/api/hub'
 import { isApiError } from '../../lib/api/client'
 import {
   sourcesApi,
-  type CreateSourceInput,
+  type DeviceSummary,
   type InfoSource,
   type ImportResult,
-  type MonitorTarget,
+  type OAuthAppStatus,
+  type OAuthProviderId,
   type SourceEvent,
-  type SourceKind,
   type SourceSubject,
-  type SubjectKind,
 } from '../../lib/api/sources'
-import { BrandIcon, Button, EmptyState, Overlay, ConfirmDialog, cx, type IconComponent } from '../../ui'
+import { Button, EmptyState, Overlay, ConfirmDialog, cx } from '../../ui'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
-import { chatMetadata, scopeImport } from './importScope'
 import { MonitorCard } from '../../features/extraction/MonitorCard'
+import { scopeImport } from './importScope'
+import { SourceSetup, KIND_ICONS } from './SourceSetup'
+import { TargetEditor, mergeTargets } from './TargetEditor'
+import { ClawbotQrCard } from './ClawbotQrCard'
+import { OAuthConnectCard } from './OAuthConnectCard'
 import './sources.css'
-const KINDS: SourceKind[] = ['wechat', 'feishu', 'meeting', 'email', 'webhook']
-/** WeChat and Feishu show their own marks (ui/brands.tsx). */
-const WeChatMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="wechat" variant="mono" size={size} className={className} />
-const FeishuMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="feishu" variant="mono" size={size} className={className} />
-const ICONS: Record<string, IconComponent> = {
-  wechat: WeChatMark,
-  feishu: FeishuMark,
-  meeting: Mic,
-  email: Mail,
-  webhook: Webhook,
+
+function oauthProviderForSource(source: InfoSource): OAuthProviderId | null {
+  switch (source.provider) {
+    case 'gmail_oauth':
+      return 'google'
+    case 'outlook_oauth':
+      return 'microsoft'
+    case 'slack_oauth':
+      return 'slack'
+    case 'discord_oauth':
+      return 'discord'
+    case 'feishu_oauth':
+      return source.connectorConfig?.region === 'lark' ? 'lark' : 'feishu'
+    default:
+      return null
+  }
 }
-const SUBJECTS: SubjectKind[] = [
-  'person',
-  'group',
-  'channel',
-  'meeting',
-  'mailbox',
-  'feed',
-]
+
 const errorCode = (e: unknown) =>
   isApiError(e)
     ? e.code
     : e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.message)
       ? e.message
       : 'E_NETWORK'
-const targetOf = (s: SourceSubject, enabled = true): MonitorTarget => ({
-  ...s,
-  enabled,
-  note: '',
-})
-const mergeTargets = (
-  a: MonitorTarget[],
-  subjects: SourceSubject[],
-  enabled: boolean,
-) => [
-  ...a,
-  ...subjects
-    .filter((s) => !a.some((t) => t.id === s.id))
-    .map((s) => targetOf(s, enabled)),
-]
+
 const imported = (t: TFn, r: ImportResult) =>
   t('sources.importResult', {
     n: r.accepted,
     d: r.duplicates,
     f: r.filtered ?? 0,
   })
+
 export default function Sources({ param, go }: PageProps) {
-  const t = useT(),
-    hub = useHub(),
-    { toast } = useStore()
-  const [sources, setSources] = useState<InfoSource[]>([]),
-    [loading, setLoading] = useState(false),
-    [error, setError] = useState('')
-  const [adding, setAdding] = useState(false),
-    [credential, setCredential] = useState<{
-      source: InfoSource
-      token: string
-    } | null>(null)
+  const t = useT()
+  const hub = useHub()
+  const { toast } = useStore()
+  const [sources, setSources] = useState<InfoSource[]>([])
+  const [loading, setLoading] = useState(false)
+  const [ready, setReady] = useState(false)
+  const [error, setError] = useState('')
+  const [credential, setCredential] = useState<{
+    source: InfoSource
+    token: string
+  } | null>(null)
   const generation = useRef(0)
-  const refresh = useCallback(async () => {
-    if (!hub) return
+  const hubId = hub ? `${hub.url}\0${hub.token}` : ''
+  const sourcesRef = useRef<InfoSource[]>([])
+  const picked = useRef(false)
+  const [panel, setPanel] = useState<'catalog' | 'details' | null>(null)
+  const [openId, setOpenId] = useState<string | undefined>(param)
+
+  const refresh = useCallback(async (silent = false) => {
+    if (!getHub()) return
     const g = ++generation.current
-    setLoading(true)
+    if (!silent) setLoading(true)
     try {
       const out = await sourcesApi.list()
-      if (g === generation.current) {
-        setSources(out.sources)
-        setError('')
-      }
+      if (g !== generation.current) return
+      setSources((cur) => {
+        const next = JSON.stringify(cur) === JSON.stringify(out.sources) ? cur : out.sources
+        sourcesRef.current = next
+        return next
+      })
+      setError('')
+      setReady(true)
     } catch (e) {
-      if (g === generation.current) setError(errorCode(e))
+      if (g === generation.current) {
+        setError(errorCode(e))
+        setReady(true)
+      }
     } finally {
-      if (g === generation.current) setLoading(false)
+      if (!silent && g === generation.current) setLoading(false)
     }
-  }, [hub])
+  }, [])
+
   useEffect(() => {
+    if (!hubId) return
+    picked.current = false
+    sourcesRef.current = []
     setSources([])
+    setPanel(null)
+    setOpenId(undefined)
     setCredential(null)
-    setAdding(false)
-    void refresh()
-    const timer = setInterval(() => void refresh(), 15000)
+    setReady(false)
+    void refresh(false)
+    const timer = setInterval(() => void refresh(true), 15000)
     return () => {
       generation.current++
       clearInterval(timer)
     }
-  }, [refresh])
-  const selected = sources.find((s) => s.id === param) ?? sources[0]
-  if (!hub)
+  }, [hubId, refresh])
+
+  // Choose the main panel once. Later list changes only update the sidebar.
+  useEffect(() => {
+    if (!ready || picked.current) return
+    picked.current = true
+    const list = sourcesRef.current
+    if (param && list.some((s) => s.id === param)) {
+      setOpenId(param)
+      setPanel('details')
+      return
+    }
+    if (list.length > 0) {
+      setOpenId(list[0].id)
+      setPanel('details')
+      return
+    }
+    setPanel('catalog')
+  }, [ready, param])
+
+  useEffect(() => {
+    if (!param) return
+    if (!picked.current && !sourcesRef.current.some((s) => s.id === param)) return
+    setOpenId(param)
+    setPanel('details')
+  }, [param])
+
+  const selected = sources.find((s) => s.id === openId)
+  const showCatalog = panel === 'catalog'
+
+  if (!hub) {
     return (
       <div className="page">
         <EmptyState
@@ -125,6 +161,8 @@ export default function Sources({ param, go }: PageProps) {
         />
       </div>
     )
+  }
+
   return (
     <div className="sources-page sources-workspace">
       <aside className="sources-sidebar" aria-label={t('sources.connected')}>
@@ -135,16 +173,16 @@ export default function Sources({ param, go }: PageProps) {
             icon={RefreshCw}
             aria-label={t('sources.refresh')}
             disabled={loading}
-            onClick={() => void refresh()}
+            onClick={() => void refresh(false)}
           />
         </div>
         <MonitorCard />
         <Button
           className="sources-add"
-          variant={adding ? 'primary' : 'secondary'}
+          variant={showCatalog ? 'primary' : 'secondary'}
           icon={Plus}
           onClick={() => {
-            setAdding(true)
+            setPanel('catalog')
             setError('')
           }}
         >
@@ -152,34 +190,41 @@ export default function Sources({ param, go }: PageProps) {
         </Button>
         <nav className="sources-connections">
           {sources.map((s) => {
-            const Icon = ICONS[s.kind]
+            const Icon = KIND_ICONS[s.kind] ?? MessageCircle
+            const placement = s.placement ?? 'manual'
             return (
               <button
                 key={s.id}
                 className={cx(
                   'sources-connection',
-                  !adding && selected?.id === s.id && 'active',
+                  !showCatalog && selected?.id === s.id && 'active',
                 )}
                 aria-current={
-                  !adding && selected?.id === s.id ? 'page' : undefined
+                  !showCatalog && selected?.id === s.id ? 'page' : undefined
                 }
                 onClick={() => {
-                  setAdding(false)
+                  setPanel('details')
+                  setOpenId(s.id)
                   go('sources', s.id)
                 }}
               >
                 <Icon size={20} />
                 <span>
                   <strong>{s.name}</strong>
-                  <small className={'source-state is-' + s.state}>
-                    {t('sources.state.' + s.state)}
-                  </small>
+                  <div className="sources-connection-meta">
+                    <small className={'source-state is-' + s.state}>
+                      {t('sources.state.' + s.state)}
+                    </small>
+                    <em className={cx('sources-pill-mini', 'is-' + placement)}>
+                      {t('sources.placement.' + placement)}
+                    </em>
+                  </div>
                 </span>
               </button>
             )
           })}
         </nav>
-        {!loading && sources.length === 0 && (
+        {ready && sources.length === 0 && (
           <p className="sources-sidebar-empty">{t('sources.onlyConfigured')}</p>
         )}
         <p className="sources-sidebar-note">{t('sources.sidebarHint')}</p>
@@ -193,43 +238,45 @@ export default function Sources({ param, go }: PageProps) {
             {t('sources.error', { code: error })}
           </div>
         )}
-        {adding ? (
+        {showCatalog ? (
           <SourceSetup
             key={hubKey(hub)}
             sources={sources}
-            onCancel={() => setAdding(false)}
+            onCancel={openId ? () => setPanel('details') : undefined}
             onCreated={async (source, token, results) => {
               if (getHub() !== hub) return
-              await refresh()
+              await refresh(true)
               if (getHub() !== hub) return
-              setAdding(false)
+              setOpenId(source.id)
+              setPanel('details')
               go('sources', source.id)
-              if (source.connectionMode === 'bridge')
+              if (source.connectionMode === 'bridge') {
                 setCredential({ source, token })
-              if (results) toast(imported(t, results))
+              }
+              if (results) {
+                toast(imported(t, results), { tone: 'ok' })
+              } else {
+                toast(t('sources.createdToast', { name: source.name }), { tone: 'ok' })
+              }
             }}
           />
         ) : selected ? (
           <SourceDetails
             key={hubKey(hub) + ':' + selected.id}
             source={selected}
-            onChanged={refresh}
+            onChanged={() => refresh(true)}
             onCredential={(token) => setCredential({ source: selected, token })}
             onDeleted={async () => {
-              await refresh()
+              setOpenId(undefined)
+              setPanel('catalog')
+              await refresh(true)
               go('sources')
             }}
           />
         ) : (
           <EmptyState
             icon={Radio}
-            title={loading ? t('common.loading') : t('sources.empty')}
-            body={t('sources.emptyConfigured')}
-            action={
-              <Button onClick={() => setAdding(true)}>
-                {t('sources.add')}
-              </Button>
-            }
+            title={t('common.loading')}
           />
         )}
       </section>
@@ -237,550 +284,6 @@ export default function Sources({ param, go }: PageProps) {
         value={credential}
         onClose={() => setCredential(null)}
       />
-    </div>
-  )
-}
-
-interface ExportFile {
-  name: string
-  data: unknown
-  input: unknown
-}
-function SourceSetup({
-  sources,
-  onCancel,
-  onCreated,
-}: {
-  sources: InfoSource[]
-  onCancel(): void
-  onCreated(
-    source: InfoSource,
-    token: string,
-    result: ImportResult | null,
-  ): Promise<void>
-}) {
-  const t = useT(),
-    hub = useHub()
-  const [kind, setKind] = useState<SourceKind>('wechat'),
-    [mode, setMode] = useState<'file' | 'bridge'>('bridge'),
-    [account, setAccount] = useState(''),
-    [targets, setTargets] = useState<MonitorTarget[]>([])
-  const [files, setFiles] = useState<ExportFile[]>([]),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState(''),
-    [retention, setRetention] = useState(30)
-  const [format, setFormat] = useState('chatlab')
-  const [created, setCreated] = useState<{
-    source: InfoSource
-    token: string
-  } | null>(null)
-  const input = useRef<HTMLInputElement>(null),
-    alive = useRef(true)
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
-  }, [])
-  const changeKind = (k: SourceKind) => {
-    setKind(k)
-    setTargets([])
-    setFiles([])
-    setFormat(k === 'wechat' ? 'chatlab' : 'text')
-    setError('')
-  }
-  const readFiles = async (list: FileList | null) => {
-    if (!list) return
-    setBusy(true)
-    setError('')
-    try {
-      const next: ExportFile[] = [],
-        subjects: SourceSubject[] = []
-      if (files.length + list.length > 10)
-        throw new Error('E_EXPORT_SIZE_LIMIT')
-      for (const f of Array.from(list)) {
-        if (f.size > 1500000) throw new Error('E_EXPORT_SIZE_LIMIT')
-        const raw = await f.text()
-        if (format === 'text') {
-          const subject = {
-            id: 'manual-' + crypto.randomUUID(),
-            kind:
-              kind === 'email'
-                ? 'mailbox'
-                : kind === 'meeting'
-                  ? 'meeting'
-                  : 'feed',
-            label: f.name,
-          } as SourceSubject
-          subjects.push(subject)
-          next.push({
-            name: f.name,
-            data: raw,
-            input: {
-              format: 'normalized',
-              events: [
-                {
-                  externalId: 'manual-' + crypto.randomUUID(),
-                  occurredAt: new Date().toISOString(),
-                  kind:
-                    kind === 'email'
-                      ? 'email'
-                      : kind === 'meeting'
-                        ? 'meeting'
-                        : 'note',
-                  title: f.name,
-                  text: raw,
-                  subject,
-                },
-              ],
-            },
-          })
-          continue
-        }
-        let data: unknown
-        try {
-          data = JSON.parse(raw)
-        } catch {
-          throw new Error('E_EXPORT_JSON')
-        }
-        if (format === 'chatlab')
-          subjects.push(
-            ...(await sourcesApi.preview(chatMetadata(data))).subjects,
-          )
-        else {
-          const events = Array.isArray(data)
-            ? data
-            : (data as { events?: unknown[] })?.events
-          if (!Array.isArray(events) || !events.length)
-            throw new Error('E_VALIDATION')
-          for (const event of events) {
-            const s = event?.subject as SourceSubject | undefined
-            if (!s?.id || !SUBJECTS.includes(s.kind) || !s.label)
-              throw new Error('E_SUBJECT_REQUIRED')
-            subjects.push(s)
-          }
-        }
-        next.push({
-          name: f.name,
-          data,
-          input:
-            format === 'chatlab'
-              ? { format, data }
-              : {
-                  format: 'normalized',
-                  events: Array.isArray(data)
-                    ? data
-                    : (data as { events: unknown[] }).events,
-                },
-        })
-      }
-      if (!alive.current || getHub() !== hub) return
-      setFiles((cur) => [...cur, ...next])
-      setTargets((cur) => mergeTargets(cur, subjects, true))
-    } catch (e) {
-      if (alive.current) setError(errorCode(e))
-    } finally {
-      if (alive.current) setBusy(false)
-    }
-  }
-  const create = async () => {
-    if (busy || !targets.some((s) => s.enabled)) return
-    setBusy(true)
-    setError('')
-    try {
-      let out = created
-      if (!out) {
-        const same = sources.filter((s) => s.kind === kind).length
-        const name =
-          t('sources.kind.' + kind) +
-          (account.trim()
-            ? ' · ' + account.trim()
-            : same
-              ? ' ' + (same + 1)
-              : '')
-        const config: CreateSourceInput = {
-          kind,
-          name,
-          retentionDays: retention,
-          staleAfterMinutes: 60,
-          cloudAnalysis: false,
-          connectionMode: mode,
-          monitoring: { mode: 'selected', targets },
-        }
-        out = await sourcesApi.create(config)
-        if (!alive.current || getHub() !== hub) return
-        setCreated(out)
-      }
-      const result: ImportResult = { accepted: 0, duplicates: 0, filtered: 0 }
-      for (const f of files) {
-        const scoped = scopeImport(f.input, targets)
-        result.filtered = (result.filtered ?? 0) + scoped.filtered
-        if (!scoped.input) continue
-        const r = await sourcesApi.import(out.source.id, scoped.input)
-        result.accepted += r.accepted
-        result.duplicates += r.duplicates
-        result.filtered = (result.filtered ?? 0) + (r.filtered ?? 0)
-      }
-      if (alive.current && getHub() === hub)
-        await onCreated(out.source, out.token, result)
-    } catch (e) {
-      if (alive.current) setError(errorCode(e))
-    } finally {
-      if (alive.current) setBusy(false)
-    }
-  }
-  return (
-    <div className="sources-setup">
-      <header className="sources-detail-header">
-        <div>
-          <h2>{t('sources.add')}</h2>
-          <p>{t('sources.setupIntro')}</p>
-        </div>
-        <Button
-          variant="ghost"
-          icon={X}
-          aria-label={t('common.cancel')}
-          onClick={onCancel}
-          disabled={busy}
-        />
-      </header>
-      {error && (
-        <div className="sources-error" role="alert">
-          {t('sources.error', { code: error })}
-        </div>
-      )}
-      <fieldset disabled={busy || !!created} className="sources-form">
-        <legend>{t('sources.chooseService')}</legend>
-        <div className="sources-service-picker">
-          {KINDS.map((k) => {
-            const Icon = ICONS[k]
-            return (
-              <button
-                key={k}
-                aria-pressed={kind === k}
-                onClick={() => changeKind(k)}
-              >
-                <Icon size={21} />
-                {t('sources.kind.' + k)}
-              </button>
-            )
-          })}
-        </div>
-        <label>
-          {t('sources.accountOptional')}
-          <input
-            className="input"
-            value={account}
-            maxLength={100}
-            onChange={(e) => setAccount(e.target.value)}
-            placeholder={t('sources.accountExample')}
-          />
-        </label>
-        <h3>{t('sources.chooseConnection')}</h3>
-        <div className="sources-method-picker">
-          <button
-            aria-pressed={mode === 'file'}
-            onClick={() => {
-              setMode('file')
-              setTargets([])
-              setFiles([])
-            }}
-          >
-            <strong>{t('sources.fileMode')}</strong>
-            <span>{t('sources.fileModeHint')}</span>
-          </button>
-          <button
-            aria-pressed={mode === 'bridge'}
-            onClick={() => {
-              setMode('bridge')
-              setTargets([])
-              setFiles([])
-            }}
-          >
-            <strong>{t('sources.bridgeMode')}</strong>
-            <span>{t('sources.bridgeModeHint')}</span>
-          </button>
-        </div>
-        <ConnectionSteps kind={kind} mode={mode} />
-        {mode === 'file' && (
-          <div className="sources-file-select">
-            <select
-              className="input"
-              aria-label={t('sources.format')}
-              value={format}
-              onChange={(e) => {
-                setFormat(e.target.value)
-                setFiles([])
-                setTargets([])
-              }}
-            >
-              <option value="chatlab">ChatLab JSON</option>
-              <option value="normalized">{t('sources.normalized')}</option>
-              {kind !== 'wechat' && (
-                <option value="text">{t('sources.text')}</option>
-              )}
-            </select>
-            <input
-              type="file"
-              hidden
-              ref={input}
-              multiple
-              accept=".json,.txt,.md"
-              onChange={(e) => {
-                void readFiles(e.target.files)
-                e.target.value = ''
-              }}
-            />
-            <Button icon={FileUp} onClick={() => input.current?.click()}>
-              {t('sources.chooseFiles')}
-            </Button>
-            {files.length > 0 && (
-              <ul>
-                {files.map((f, i) => (
-                  <li key={i}>{f.name}</li>
-                ))}
-              </ul>
-            )}
-            <p>{t('sources.filePreviewPrivacy')}</p>
-          </div>
-        )}
-        <h3>{t('sources.monitorTargets')}</h3>
-        <p className="muted">
-          {t(kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
-        </p>
-        <TargetEditor
-          value={targets}
-          onChange={setTargets}
-          manual={mode === 'bridge'}
-          kind={kind}
-        />
-        {mode === 'file' && !targets.length && (
-          <p className="sources-inline-empty">
-            {t('sources.fileDiscoverHint')}
-          </p>
-        )}
-        <label>
-          {t('sources.retention')}
-          <select
-            className="input"
-            value={retention}
-            onChange={(e) => setRetention(Number(e.target.value))}
-          >
-            {[7, 30, 90, 365].map((n) => (
-              <option key={n} value={n}>
-                {t('sources.days', { n })}
-              </option>
-            ))}
-          </select>
-        </label>
-      </fieldset>
-      <p className="sources-privacy-note">{t('sources.notesBoundary')}</p>
-      <div className="sources-actions">
-        <Button variant="ghost" onClick={onCancel} disabled={busy}>
-          {t('common.cancel')}
-        </Button>
-        <Button
-          variant="primary"
-          disabled={
-            busy ||
-            !targets.some((s) => s.enabled) ||
-            (mode === 'file' && !files.length)
-          }
-          onClick={() => void create()}
-        >
-          {busy
-            ? t('common.loading')
-            : created
-              ? t('sources.retrySetup')
-              : t('sources.finishSetup')}
-        </Button>
-      </div>
-      {created && <p>{t('sources.createdRetryHint')}</p>}
-    </div>
-  )
-}
-
-function TargetEditor({
-  value,
-  onChange,
-  manual = true,
-  kind,
-}: {
-  value: MonitorTarget[]
-  onChange(value: MonitorTarget[]): void
-  manual?: boolean
-  kind: SourceKind
-}) {
-  const t = useT(),
-    [show, setShow] = useState(false),
-    [id, setId] = useState(''),
-    [label, setLabel] = useState(''),
-    [subjectKind, setSubjectKind] = useState<SubjectKind>(
-      kind === 'wechat'
-        ? 'person'
-        : kind === 'feishu'
-          ? 'channel'
-          : kind === 'email'
-            ? 'mailbox'
-            : kind === 'meeting'
-              ? 'meeting'
-              : 'feed',
-    )
-  const change = (index: number, patch: Partial<MonitorTarget>) =>
-    onChange(value.map((v, i) => (i === index ? { ...v, ...patch } : v)))
-  return (
-    <div className="sources-target-editor">
-      <div className="sources-target-list">
-        {value.map((v, i) => (
-          <article
-            className={cx('sources-target', !v.enabled && 'disabled')}
-            key={v.id}
-          >
-            <label className="sources-target-check">
-              <input
-                type="checkbox"
-                checked={v.enabled}
-                onChange={(e) => change(i, { enabled: e.target.checked })}
-              />
-              <span>
-                <strong>{v.label}</strong>
-                <small>{t('sources.subject.' + v.kind)}</small>
-              </span>
-            </label>
-            <code className="sources-target-id">{v.id}</code>
-            <label className="sources-target-note-label">
-              {t('sources.targetNote')}
-              <textarea
-                className="input sources-target-note"
-                value={v.note}
-                maxLength={2000}
-                onChange={(e) => change(i, { note: e.target.value })}
-                placeholder={t('sources.noteExample')}
-              />
-            </label>
-          </article>
-        ))}
-      </div>
-      {manual && (
-        <>
-          <Button variant="ghost" icon={Plus} onClick={() => setShow(!show)}>
-            {t('sources.addTarget')}
-          </Button>
-          {show && (
-            <div className="sources-manual-target">
-              <p>{t('sources.manualTargetHint')}</p>
-              <label>
-                {t('sources.targetType')}
-                <select
-                  className="input"
-                  value={subjectKind}
-                  onChange={(e) =>
-                    setSubjectKind(e.target.value as SubjectKind)
-                  }
-                >
-                  {SUBJECTS.map((k) => (
-                    <option key={k} value={k}>
-                      {t('sources.subject.' + k)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                {t('sources.targetLabel')}
-                <input
-                  className="input"
-                  value={label}
-                  maxLength={200}
-                  onChange={(e) => setLabel(e.target.value)}
-                />
-              </label>
-              <label>
-                {t('sources.targetId')}
-                <input
-                  className="input"
-                  value={id}
-                  maxLength={300}
-                  onChange={(e) => setId(e.target.value)}
-                  placeholder={kind === 'wechat' ? 'wechat:group:…' : ''}
-                />
-              </label>
-              <Button
-                disabled={
-                  !id.trim() ||
-                  !label.trim() ||
-                  value.some((v) => v.id === id.trim())
-                }
-                onClick={() => {
-                  onChange([
-                    ...value,
-                    {
-                      id: id.trim(),
-                      label: label.trim(),
-                      kind: subjectKind,
-                      enabled: true,
-                      note: '',
-                    },
-                  ])
-                  setId('')
-                  setLabel('')
-                  setShow(false)
-                }}
-              >
-                {t('sources.addTarget')}
-              </Button>
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  )
-}
-
-function ConnectionSteps({
-  kind,
-  mode,
-}: {
-  kind: SourceKind
-  mode: 'file' | 'bridge'
-}) {
-  const t = useT()
-  return (
-    <div className="sources-connection-steps">
-      <p>{t('sources.guide.' + kind)}</p>
-      <ol>
-        {mode === 'file' ? (
-          <>
-            <li>
-              {t(
-                kind === 'wechat'
-                  ? 'sources.wechatExportStep'
-                  : 'sources.exportStep',
-              )}
-            </li>
-            <li>{t('sources.fileSelectStep')}</li>
-            <li>{t('sources.selectTargetsStep')}</li>
-          </>
-        ) : (
-          <>
-            <li>{t('sources.adapterStep')}</li>
-            <li>{t('sources.configureTargetsStep')}</li>
-            <li>{t('sources.connectorConfigStep')}</li>
-          </>
-        )}
-      </ol>
-      {kind === 'wechat' && (
-        <p>
-          <a
-            href="https://github.com/hicccc77/WeFlow"
-            target="_blank"
-            rel="noreferrer"
-          >
-            WeFlow ↗
-          </a>{' '}
-          · {t('sources.weflowVersion')}
-        </p>
-      )}
-      {mode === 'bridge' && <p>{t('sources.bridgeLimit')}</p>}
     </div>
   )
 }
@@ -796,39 +299,53 @@ function SourceDetails({
   onCredential(token: string): void
   onDeleted(): Promise<void>
 }) {
-  const t = useT(),
-    lang = useLang(),
-    hub = useHub(),
-    { toast } = useStore()
-  const [tab, setTab] = useState<'monitor' | 'analysis' | 'connect' | 'events' | 'settings'>(
-      'monitor',
-    ),
-    [targets, setTargets] = useState(source.monitoring?.targets ?? []),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState('')
-  const [catalog, setCatalog] = useState<SourceSubject[]>([]),
-    [events, setEvents] = useState<SourceEvent[]>([]),
-    [cursor, setCursor] = useState<string | null>(null),
-    [remove, setRemove] = useState(false),
-    [rotate, setRotate] = useState(false)
-  const [text, setText] = useState(''),
-    [format, setFormat] = useState(
-      source.kind === 'wechat' ? 'chatlab' : 'text',
-    ),
-    [manualSubject, setManualSubject] = useState('')
+  const t = useT()
+  const lang = useLang()
+  const hub = useHub()
+  const { toast } = useStore()
+
+  const [tab, setTab] = useState<'monitor' | 'analysis' | 'connect' | 'events' | 'settings'>('monitor')
+  const [targets, setTargets] = useState(source.monitoring?.targets ?? [])
+  const [busy, setBusy] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [error, setError] = useState('')
+  const [catalog, setCatalog] = useState<SourceSubject[]>([])
+  const [events, setEvents] = useState<SourceEvent[]>([])
+  const [cursor, setCursor] = useState<string | null>(null)
+  const [remove, setRemove] = useState(false)
+  const [rotate, setRotate] = useState(false)
+  const [text, setText] = useState('')
+  const [format, setFormat] = useState(source.kind === 'wechat' ? 'chatlab' : 'text')
+  const [manualSubject, setManualSubject] = useState('')
   const [dirty, setDirty] = useState(false)
-  const input = useRef<HTMLInputElement>(null),
-    alive = useRef(true),
-    draft = useRef<{ key: string; input: unknown } | null>(null)
+  const [devices, setDevices] = useState<DeviceSummary[]>([])
+  const [selectedDeviceId, setSelectedDeviceId] = useState(source.deviceId ?? '')
+  const [newSecret, setNewSecret] = useState('')
+  const [oauthAppStatus, setOAuthAppStatus] = useState<OAuthAppStatus | undefined>(undefined)
+
+  const oauthProvider = oauthProviderForSource(source)
+
+  const input = useRef<HTMLInputElement>(null)
+  const alive = useRef(true)
+  const draft = useRef<{ key: string; input: unknown } | null>(null)
+
   useEffect(() => {
     alive.current = true
-    return () => {
-      alive.current = false
-    }
+    return () => { alive.current = false }
   }, [])
+
   useEffect(() => {
-    if (!dirty) setTargets(source.monitoring?.targets ?? [])
+    if (dirty) return
+    const next = source.monitoring?.targets ?? []
+    setTargets((cur) => (JSON.stringify(cur) === JSON.stringify(next) ? cur : next))
   }, [source.monitoring, dirty])
+
+  useEffect(() => {
+    setSelectedDeviceId(source.deviceId ?? '')
+  }, [source.deviceId])
+
+  const valid = () => alive.current && getHub() === hub
+
   const run = async (fn: () => Promise<void>) => {
     if (busy) return
     setBusy(true)
@@ -836,12 +353,12 @@ function SourceDetails({
     try {
       await fn()
     } catch (e) {
-      if (alive.current && getHub() === hub) setError(errorCode(e))
+      if (valid()) setError(errorCode(e))
     } finally {
       if (alive.current) setBusy(false)
     }
   }
-  const valid = () => alive.current && getHub() === hub
+
   const loadEvents = async (before?: string) => {
     const out = await sourcesApi.events(source.id, before)
     if (valid()) {
@@ -849,20 +366,55 @@ function SourceDetails({
       setCursor(out.nextCursor)
     }
   }
+
   const loadCatalog = async () => {
     const out = await sourcesApi.catalog(source.id)
     if (valid()) setCatalog(out.subjects)
   }
+
   useEffect(() => {
     void run(async () => {
       await loadCatalog()
       await loadEvents()
+      if (source.placement === 'local_device') {
+        const devs = await sourcesApi.devices().catch(() => ({ devices: [] }))
+        if (valid()) setDevices(devs.devices)
+      }
+      if (oauthProvider) {
+        const out = await sourcesApi.oauthApps().catch(() => ({ apps: [] }))
+        if (valid()) {
+          setOAuthAppStatus(out.apps.find((a) => a.provider === oauthProvider))
+        }
+      }
     })
   }, [])
+
+  const syncNow = async () => {
+    if (syncing || busy) return
+    setSyncing(true)
+    setError('')
+    try {
+      const res = await sourcesApi.sync(source.id)
+      if (!valid()) return
+      toast(t('sources.syncResult', { n: res.accepted, d: res.duplicates, c: res.discovered ?? res.subjects.length }))
+      await loadCatalog()
+      await loadEvents()
+      await onChanged()
+    } catch (e) {
+      if (valid()) {
+        const code = errorCode(e)
+        if (code !== 'E_CONNECTOR_AUTH') setError(code)
+        await onChanged()
+      }
+    } finally {
+      if (alive.current) setSyncing(false)
+    }
+  }
+
   const saveTargets = async () =>
     run(async () => {
       await sourcesApi.patch(source.id, {
-        monitoring: { mode: 'selected', targets },
+        monitoring: { mode: source.monitoring?.mode === 'all' && targets.length === 0 ? 'all' : 'selected', targets },
       })
       if (valid()) {
         setDirty(false)
@@ -870,6 +422,30 @@ function SourceDetails({
         toast(t('sources.savedTargets'))
       }
     })
+
+  const saveCredentialUpdate = async () => {
+    const trimmed = newSecret.trim()
+    if (!trimmed) return
+    const secretMap: Record<string, Record<string, string>> = {
+      feishu_app: { appSecret: trimmed },
+      imap: { password: trimmed },
+      telegram_bot: { botToken: trimmed },
+      slack_socket: { botToken: trimmed },
+      discord_bot: { botToken: trimmed },
+      wechat_weflow: { apiToken: trimmed },
+    }
+    const patchSecret = secretMap[source.provider ?? '']
+    if (!patchSecret) return
+    await run(async () => {
+      await sourcesApi.patch(source.id, { connectorSecret: patchSecret })
+      if (valid()) {
+        setNewSecret('')
+        await onChanged()
+        toast(t('sources.savedTargets'))
+      }
+    })
+  }
+
   const importRecords = async () =>
     run(async () => {
       let payload: unknown
@@ -877,7 +453,7 @@ function SourceDetails({
         const subject = targets.find((v) => v.id === manualSubject && v.enabled)
         if (!subject || !text.trim()) throw new Error('E_SUBJECT_REQUIRED')
         const key = JSON.stringify([subject.id, text])
-        if (draft.current?.key !== key)
+        if (draft.current?.key !== key) {
           draft.current = {
             key,
             input: {
@@ -902,6 +478,7 @@ function SourceDetails({
               ],
             },
           }
+        }
         payload = draft.current.input
       } else {
         let data
@@ -931,42 +508,124 @@ function SourceDetails({
         await onChanged()
       }
     })
-  const when = (n: number | null) =>
-    n
-      ? new Date(n).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')
-      : t('sources.never')
+
+  const when = (n: number | null | undefined) =>
+    n ? new Date(n).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US') : t('sources.never')
+
+  const placement = source.placement ?? 'manual'
+  const canSync = placement === 'cloud' || placement === 'local_device'
+  const supportsSecretUpdate = Boolean(
+    source.provider &&
+      ['feishu_app', 'imap', 'telegram_bot', 'slack_socket', 'discord_bot', 'wechat_weflow'].includes(source.provider),
+  )
+
   return (
     <div className="sources-details">
       <header className="sources-detail-header">
         <div>
           <h2>{source.name}</h2>
-          <p>
-            {t('sources.kind.' + source.kind)} ·{' '}
+          <p className="sources-detail-meta">
+            <span>{t('sources.kind.' + source.kind)}</span>
+            <span className={cx('sources-pill', 'is-' + placement)}>
+              {placement === 'cloud' ? <Cloud size={12} /> : placement === 'local_device' ? <Laptop size={12} /> : null}{' '}
+              {t('sources.placement.' + placement)}
+            </span>
             <span className={'source-state is-' + source.state}>
               {t('sources.state.' + source.state)}
             </span>
+            {source.accountLabel && <span className="muted">· {source.accountLabel}</span>}
           </p>
         </div>
-        <Button
-          variant="ghost"
-          icon={RefreshCw}
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              await onChanged()
-              await loadCatalog()
-              if (tab === 'events') await loadEvents()
-            })
-          }
-        >
-          {t('sources.refresh')}
-        </Button>
+        <div className="sources-header-actions">
+          {canSync && (
+            <Button
+              variant="secondary"
+              icon={RefreshCw}
+              disabled={syncing || busy || source.paused || source.state === 'device_offline'}
+              onClick={() => void syncNow()}
+            >
+              {syncing ? t('sources.syncing') : t('sources.syncNow')}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            icon={RefreshCw}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                await onChanged()
+                await loadCatalog()
+                if (tab === 'events') await loadEvents()
+              })
+            }
+          >
+            {t('sources.refresh')}
+          </Button>
+        </div>
       </header>
+
+      {/* Calm status banner when local device is offline (expected behavior, not a red failure) */}
+      {source.state === 'device_offline' && (
+        <div className="sources-offline-banner" role="status">
+          <Laptop size={18} />
+          <div>
+            <strong>{t('sources.deviceOfflineBannerTitle')}</strong>
+            <p>{t('sources.deviceOfflineBannerBody')}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Auth expired / re-authentication banner (with inline ClawBot QR re-scan!) */}
+      {source.state === 'auth_required' && (
+        <div className="sources-auth-banner" role="alert">
+          <div className="sources-auth-banner-head">
+            <AlertTriangle size={18} />
+            <div>
+              <strong>{t('sources.state.auth_required')}</strong>
+              {source.connectorMessage && <p>{source.connectorMessage}</p>}
+            </div>
+          </div>
+          {source.provider === 'wechat_clawbot' && (
+            <ClawbotQrCard
+              sourceId={source.id}
+              baseUrl={typeof source.connectorConfig?.baseUrl === 'string' ? source.connectorConfig.baseUrl : undefined}
+              onConfirmed={() => {
+                toast(t('sources.clawbot.confirmed', { account: source.accountLabel || source.name }))
+                void onChanged()
+              }}
+            />
+          )}
+          {oauthProvider && (
+            <OAuthConnectCard
+              provider={oauthProvider}
+              sourceId={source.id}
+              appStatus={oauthAppStatus}
+              onAppUpdated={setOAuthAppStatus}
+              onCompleted={(payload) => {
+                toast(
+                  t('sources.oauth.reconnected', {
+                    account: payload.accountLabel || source.accountLabel || source.name,
+                  }),
+                )
+                void onChanged()
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {source.state === 'error' && source.connectorMessage && (
+        <div className="sources-error" role="alert">
+          {source.connectorMessage}
+        </div>
+      )}
+
       {error && (
         <div className="sources-error" role="alert">
           {t('sources.error', { code: error })}
         </div>
       )}
+
       <nav className="sources-tabs" aria-label={t('sources.views')}>
         {(['monitor', 'analysis', 'connect', 'events', 'settings'] as const).map((v) => (
           <button
@@ -978,15 +637,12 @@ function SourceDetails({
           </button>
         ))}
       </nav>
+
       {tab === 'monitor' ? (
         <>
           <h3>{t('sources.monitorTargets')}</h3>
           <p className="muted">
-            {t(
-              source.kind === 'wechat'
-                ? 'sources.wechatScope'
-                : 'sources.scopeHint',
-            )}
+            {t(source.kind === 'wechat' ? 'sources.wechatScope' : 'sources.scopeHint')}
           </p>
           {source.monitoring?.mode === 'all' && (
             <div className="sources-warning">{t('sources.legacyScope')}</div>
@@ -995,6 +651,7 @@ function SourceDetails({
             <TargetEditor
               value={targets}
               kind={source.kind}
+              manual
               onChange={(value) => {
                 setTargets(value)
                 setDirty(true)
@@ -1039,19 +696,103 @@ function SourceDetails({
       ) : tab === 'analysis' ? (
         <SourceAnalysis key={source.id} sourceId={source.id} />
       ) : tab === 'connect' ? (
-        <>
+        <div className="sources-connect-tab">
           <h3>{t('sources.connectionCurrent')}</h3>
-          <p>
-            {t(
-              source.connectionMode === 'bridge'
-                ? 'sources.bridgeMode'
-                : 'sources.fileMode',
-            )}
-          </p>
-          <ConnectionSteps
-            kind={source.kind}
-            mode={source.connectionMode ?? 'file'}
-          />
+          <div className="sources-placement-summary">
+            <span className={cx('sources-pill', 'is-' + placement)}>
+              {t('sources.placement.' + placement)}
+            </span>
+            <p>{t('sources.placementHint.' + placement)}</p>
+          </div>
+
+          {source.provider === 'wechat_clawbot' && (
+            <div className="sources-provider-panel">
+              <ClawbotQrCard
+                sourceId={source.id}
+                baseUrl={typeof source.connectorConfig?.baseUrl === 'string' ? source.connectorConfig.baseUrl : undefined}
+                onConfirmed={() => {
+                  toast(t('sources.clawbot.confirmed', { account: source.accountLabel || source.name }))
+                  void onChanged()
+                }}
+              />
+            </div>
+          )}
+
+          {oauthProvider && (
+            <div className="sources-provider-panel">
+              <OAuthConnectCard
+                provider={oauthProvider}
+                sourceId={source.id}
+                appStatus={oauthAppStatus}
+                onAppUpdated={setOAuthAppStatus}
+                onCompleted={(payload) => {
+                  toast(
+                    t('sources.oauth.reconnected', {
+                      account: payload.accountLabel || source.accountLabel || source.name,
+                    }),
+                  )
+                  void onChanged()
+                }}
+              />
+            </div>
+          )}
+
+          {placement === 'local_device' && (
+            <div className="sources-provider-panel">
+              <label className="sources-field">
+                {t('sources.weflow.deviceLabel')}
+                <select
+                  className="input"
+                  value={selectedDeviceId}
+                  onChange={(e) => {
+                    const nextDev = e.target.value
+                    setSelectedDeviceId(nextDev)
+                    void run(async () => {
+                      await sourcesApi.patch(source.id, { deviceId: nextDev || null })
+                      await onChanged()
+                    })
+                  }}
+                >
+                  <option value="">—</option>
+                  {devices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline')})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <details className="sources-collapse">
+                <summary>{t('sources.weflow.cliFallbackTitle')}</summary>
+                <code className="sources-cmd">{t('sources.weflow.cliFallbackCmd')}</code>
+              </details>
+            </div>
+          )}
+
+          {supportsSecretUpdate && (
+            <div className="sources-provider-panel">
+              <label className="sources-field">
+                {t('sources.updateSecret')}
+                <div className="sources-inline-input">
+                  <input
+                    className="input"
+                    type="password"
+                    value={newSecret}
+                    onChange={(e) => setNewSecret(e.target.value)}
+                    placeholder={source.hasSecret ? '•••••••• (saved)' : ''}
+                  />
+                  <Button
+                    variant="secondary"
+                    disabled={busy || !newSecret.trim()}
+                    onClick={() => void saveCredentialUpdate()}
+                  >
+                    {t('sources.saveTargets')}
+                  </Button>
+                </div>
+              </label>
+              <p className="muted">{t('sources.secretEncryptedNote')}</p>
+            </div>
+          )}
+
           <div className="sources-protocol">
             <h3>{t('sources.protocolTitle')}</h3>
             <p>{t('sources.protocolHint')}</p>
@@ -1066,19 +807,13 @@ function SourceDetails({
             </Button>
           </div>
           <p>{t('sources.fileBridge')}</p>
-        </>
+        </div>
       ) : tab === 'events' ? (
         <>
           <div className="sources-summary">
-            <span>
-              {t('sources.last', { time: when(source.lastReceivedAt) })}
-            </span>
-            <span>
-              {t('sources.heartbeat', { time: when(source.lastHeartbeatAt) })}
-            </span>
-            <span>
-              {source.eventCount} {t('sources.records')}
-            </span>
+            <span>{t('sources.last', { time: when(source.lastReceivedAt) })}</span>
+            <span>{t('sources.heartbeat', { time: when(source.lastHeartbeatAt) })}</span>
+            <span>{source.eventCount} {t('sources.records')}</span>
           </div>
           <div className="sources-import">
             <h3>{t('sources.import')}</h3>
@@ -1115,11 +850,7 @@ function SourceDetails({
                   }
                 }}
               />
-              <Button
-                variant="ghost"
-                icon={FileUp}
-                onClick={() => input.current?.click()}
-              >
+              <Button variant="ghost" icon={FileUp} onClick={() => input.current?.click()}>
                 {t('sources.pickFile')}
               </Button>
             </div>
@@ -1177,18 +908,13 @@ function SourceDetails({
                   {e.conversation && <small>{e.conversation}</small>}
                   <p>{e.text}</p>
                   {e.monitorNote && <blockquote>{e.monitorNote}</blockquote>}
-                  <small>
-                    {t('sources.receivedAt', { time: when(e.receivedAt) })}
-                  </small>
+                  <small>{t('sources.receivedAt', { time: when(e.receivedAt) })}</small>
                 </li>
               ))}
             </ol>
           )}
           {cursor && (
-            <Button
-              disabled={busy}
-              onClick={() => void run(() => loadEvents(cursor))}
-            >
+            <Button disabled={busy} onClick={() => void run(() => loadEvents(cursor))}>
               {t('sources.older')}
             </Button>
           )}
@@ -1196,6 +922,23 @@ function SourceDetails({
       ) : (
         <div className="sources-settings">
           <h3>{t('sources.settingsTitle')}</h3>
+          <label className="sources-checkbox-row sources-analysis-opt">
+            <input
+              type="checkbox"
+              checked={source.cloudAnalysis}
+              disabled={busy}
+              onChange={(e) =>
+                void run(async () => {
+                  await sourcesApi.patch(source.id, { cloudAnalysis: e.target.checked })
+                  await onChanged()
+                })
+              }
+            />
+            <span>
+              <strong>{t('sources.cloudAnalysisToggle')}</strong>
+              <small>{t('sources.cloudAnalysisHint')}</small>
+            </span>
+          </label>
           <label>
             {t('sources.retention')}
             <select
@@ -1240,7 +983,6 @@ function SourceDetails({
               ))}
             </select>
           </label>
-          <p>{t('sources.settingsAnalysisHint')}</p>
           <p>{t('sources.retentionHint')}</p>
           <div className="sources-actions">
             <Button
@@ -1254,16 +996,13 @@ function SourceDetails({
             >
               {t(source.paused ? 'sources.resume' : 'sources.pause')}
             </Button>
-            <Button
-              disabled={busy}
-              variant="danger"
-              onClick={() => setRemove(true)}
-            >
+            <Button disabled={busy} variant="danger" onClick={() => setRemove(true)}>
               {t('sources.remove')}
             </Button>
           </div>
         </div>
       )}
+
       <ConfirmDialog
         open={remove}
         title={t('sources.remove')}
@@ -1302,9 +1041,9 @@ function CredentialDialog({
   value: { source: InfoSource; token: string } | null
   onClose(): void
 }) {
-  const t = useT(),
-    hub = useHub(),
-    { toast } = useStore()
+  const t = useT()
+  const hub = useHub()
+  const { toast } = useStore()
   if (!value || !hub) return null
   const config = JSON.stringify(
     {

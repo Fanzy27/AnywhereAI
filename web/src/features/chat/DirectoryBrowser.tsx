@@ -21,7 +21,7 @@ export interface WorkspaceListing {
   entries: { name: string; path: string; hidden?: boolean }[]
 }
 
-export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen }: {
+export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen, source }: {
   open: boolean
   /** The session agent's device; absent = the dialog asks nothing and shows the device-unavailable state. */
   deviceId?: string
@@ -30,6 +30,8 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen }:
   onClose: () => void
   /** The operator adopted a directory: the owner PATCHes the session's cwd and closes. */
   onOpen: (path: string) => void
+  /** Offline listing (demo). When set, the dialog does not call the device. */
+  source?: (path?: string) => Promise<WorkspaceListing>
 }) {
   const t = useT()
   const [listing, setListing] = useState<WorkspaceListing>()
@@ -45,18 +47,20 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen }:
   const nameInput = useRef<HTMLInputElement>(null)
 
   const load = useCallback(async (path?: string, select?: string) => {
-    if (!deviceId) return
+    if (!deviceId && !source) return
     const mine = ++seq.current
     setLoading(true); setError(undefined); setCreateError(undefined); setSelected(undefined)
     try {
-      const r = await hubClient.get<WorkspaceListing>(`/api/v1/devices/${encodeURIComponent(deviceId)}/workspaces/browse`, path ? { query: { path } } : undefined)
+      const r = source
+        ? await source(path)
+        : await hubClient.get<WorkspaceListing>(`/api/v1/devices/${encodeURIComponent(deviceId!)}/workspaces/browse`, path ? { query: { path } } : undefined)
       if (mine !== seq.current) return
       setListing(r); setSelected(select)
     } catch (e) {
       if (mine !== seq.current) return
       setError(errText(t, isApiError(e) ? e.code : 'E_NETWORK'))
     } finally { if (mine === seq.current) setLoading(false) }
-  }, [deviceId, t])
+  }, [deviceId, source, t])
 
   // Each open starts clean; closing invalidates an in-flight listing so it cannot repopulate a dismissed dialog.
   useEffect(() => {
@@ -99,7 +103,7 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen }:
       <div className="aa-dir-body" role="list" aria-label={t('chat.dir.list')} aria-busy={loading}>
         {/* A scan keeps the readable level on screen (no blank flash); only the status line changes. */}
         {loading && <p className="aa-dir-state" role="status"><Loader2 size={16} className="aa-spin" aria-hidden/>{t('chat.dir.loading')}</p>}
-        {!loading && !deviceId && <p className="aa-dir-state is-error" role="alert">{t('chat.workspace.noDevice')}</p>}
+        {!loading && !deviceId && !source && <p className="aa-dir-state is-error" role="alert">{t('chat.workspace.noDevice')}</p>}
         {!loading && deviceId && error && <div className="aa-dir-state is-error" role="alert"><span>{t('chat.dir.failed')} · {error}</span><Button size="sm" variant="ghost" onClick={()=>void load(listing?.path ?? startPath)}>{t('chat.dir.retry')}</Button></div>}
         {!error && listing && (listing.entries.length === 0
           ? <p className="aa-dir-state">{t('chat.dir.empty')}</p>
@@ -123,7 +127,7 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen }:
             <Button type="submit" size="sm" variant="primary" disabled={creating||!folderName.trim()}>{creating?t('chat.dir.creating'):t('chat.dir.create')}</Button>
             <Button type="button" size="sm" variant="ghost" disabled={creating} onClick={()=>{setNewFolder(false);setFolderName('');setCreateError(undefined)}}>{t('common.cancel')}</Button>
           </form>
-          : <div><Button size="sm" variant="ghost" icon={<FolderPlus size={16}/>} disabled={!deviceId||loading||!listing} onClick={()=>{setNewFolder(true);setCreateError(undefined);window.setTimeout(()=>nameInput.current?.focus(),0)}}>{t('chat.dir.newFolder')}</Button></div>}
+          : <div><Button size="sm" variant="ghost" icon={<FolderPlus size={16}/>} disabled={!deviceId||!!source||loading||!listing} onClick={()=>{setNewFolder(true);setCreateError(undefined);window.setTimeout(()=>nameInput.current?.focus(),0)}}>{t('chat.dir.newFolder')}</Button></div>}
         {createError && <p className="aa-dir-error" role="alert">{t('chat.dir.createFailed')} · {createError}</p>}
       </div>
       <div className="aa-dir-actions">

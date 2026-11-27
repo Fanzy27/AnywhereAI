@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { mkdtempSync, realpathSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, realpathSync, readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
@@ -68,7 +68,7 @@ test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: stdout events map to protoco
   for (const e of evs) assert.ok(SessionEventDraftSchema.safeParse(e).success, String(e.kind))
 })
 
-test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: interrupt request shape; capabilities never claim an unverified fork/ask', async () => {
+test('claude dialect: interrupt request shape; native fork is advertised, ask modes are not', async () => {
   const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-'))); const log = join(d, 'log.jsonl')
   const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: log } })
   try {
@@ -78,6 +78,38 @@ test('claude dialect [UNVERIFIED-AGAINST-REAL-CLI]: interrupt request shape; cap
     const m = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.kind === 'stdin').map((l) => l.v).find((v) => v.request?.subtype === 'interrupt')
     assert.equal(m.type, 'control_request'); assert.match(m.request_id, /^int-/)
     const c = a.capabilities()
-    assert.equal(c.fork, 'none'); assert.deepEqual(c.ask, []); assert.equal((c as any).forkProbe, 'unverified')
+    assert.equal(c.fork, 'native'); assert.deepEqual(c.ask, []); assert.equal((c as any).forkProbe, 'verified')
+  } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
+})
+
+
+test('claude native fork clones the persisted transcript to a fresh engine id', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-fork-')))
+  const cfg = join(d, 'claude'); const project = join(cfg, 'projects', '-tmp'); mkdirSync(project, { recursive: true })
+  const source = join(project, 'sess-1.jsonl')
+  writeFileSync(source, '{"type":"assistant","sessionId":"sess-1","text":"old"}\n')
+  const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: join(d, 'log'), CLAUDE_CONFIG_DIR: cfg } })
+  try {
+    const s = await a.open({ sessionId: 's-fork', cwd: d })
+    const evs: SessionEventDraft[] = []; s.onEvent((e) => evs.push(e))
+    await s.prompt('00000000-0000-4000-8000-0000000000f1', 'fork me')
+    await waitFor(() => evs.some((e) => e.kind === 'app_request'))
+    await s.answer((evs.find((e) => e.kind === 'app_request') as any).requestId, { decision: 'allow_once' })
+    await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+    const { forkRef } = await s.fork('last_turn_end')
+    assert.match(forkRef, /^[0-9a-f-]{36}$/)
+    const target = readFileSync(join(project, forkRef + '.jsonl'), 'utf8')
+    assert.ok(target.includes('"sessionId":"' + forkRef + '"'))
+    assert.ok(!target.includes('"sessionId":"sess-1"'))
+  } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
+})
+
+
+test('claude resumed sessions expose their engineRef before system/init (fork must not wait for a prompt)', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-resume-')))
+  const a = createClaudeAdapter({ command: process.execPath, args: [REC], env: { FAKE_CLAUDE_LOG: join(d, 'log') } })
+  try {
+    const s = await a.open({ sessionId: 's-resume', cwd: d, engineRef: 'resume-1' })
+    assert.equal(s.engineRef(), 'resume-1')
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })

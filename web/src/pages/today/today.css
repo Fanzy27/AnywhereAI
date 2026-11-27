@@ -135,6 +135,12 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 
 /* Todos widget */
 .wb-todo-list { list-style: none; margin: 0; padding: 0; }
+.wb-todo-add { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s2); }
+.wb-todo-add-in { flex: 1; min-width: 0; font-size: var(--fs-sm); padding: 6px var(--s3); border: 1px solid var(--line); border-radius: var(--r-control); background: var(--surface); color: var(--text); font-family: var(--font); line-height: 1.4; transition: border-color var(--t-micro); }
+.wb-todo-add-in::placeholder { color: var(--text-3); }
+.wb-todo-add-in:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.wb-todo-more { display: inline-flex; align-items: center; gap: 4px; margin-top: var(--s2); padding: var(--s1) 0; border: 0; background: none; color: var(--text-3); font-size: var(--fs-sm); cursor: pointer; }
+.wb-todo-more:hover { color: var(--accent); }
 .wb-todo-row { display: flex; align-items: center; gap: var(--s2); min-height: var(--tap); padding: var(--s1) 0; border-bottom: 1px solid var(--line); }
 .wb-todo-row:last-child { border-bottom: none; }
 .wb-todo-text { flex: 1; min-width: 0; font-size: var(--fs-md); overflow-wrap: anywhere; display: flex; align-items: center; flex-wrap: wrap; gap: var(--s2); }
@@ -180,7 +186,10 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-capture-input::placeholder { color: var(--text-3); }
 .wb-capture-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .wb-capture-recent { list-style: none; margin: var(--s2) 0 0; padding: 0; }
-.wb-capture-recent-row { font-size: var(--fs-sm); padding: var(--s1) 0; border-top: 1px solid var(--line); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wb-capture-recent-row { font-size: var(--fs-sm); border-top: 1px solid var(--line); }
+.wb-capture-recent-btn { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); width: 100%; padding: var(--s1) 0; border: 0; background: none; text-align: left; cursor: pointer; color: inherit; }
+.wb-capture-recent-btn:hover { color: var(--text); }
+.wb-capture-dest { flex: none; font-size: var(--fs-xs); color: var(--text-3); }
 
 /* Calendar widget */
 .wb-cal-label { font-size: var(--fs-sm); color: var(--text-2); margin-bottom: var(--s2); font-weight: 600; }

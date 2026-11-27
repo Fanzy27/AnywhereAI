@@ -109,7 +109,7 @@ describe('projector behaviour', () => {
     const p = createAgentEventProjector(); const out = p.push({ sessionId: SID, agentPath: [], receivedAt: 1, kind: 'text_delta', text: 'x' }); assert.ok(out.every((e) => e.seq === undefined))
   })
   test('toolKindOf classification and failure i18n key', () => {
-    assert.deepEqual(['Read', 'Edit', 'Bash', 'Grep', 'WebFetch', 'Mystery'].map(toolKindOf), ['read', 'edit', 'run', 'search', 'web', 'other'])
+    assert.deepEqual(['Read', 'Edit', 'Bash', 'Grep', 'WebFetch', 'Mystery'].map((n) => toolKindOf(n)), ['read', 'edit', 'run', 'search', 'web', 'other'])
     assert.equal(failureI18nKey('quota'), 'failure.quota'); assert.equal(failureI18nKey('nope'), 'failure.unknown')
   })
 })
@@ -161,4 +161,22 @@ test('empty tool arguments never materialise an input field', () => {
   const start = p.push(S({ kind: 'tool_call_started', callId: 'c2', tool: 'Read', input: '{}' }, 1)).find((e) => e.t === 'tool.start') as any
   assert.equal(start.input, undefined)
   assert.equal(start.title, undefined)
+})
+
+test('tool_call_started preserves MCP server & rawTool and doc_written projects to doc.write', () => {
+  const p = createAgentEventProjector()
+  const start = p.push(S({ kind: 'tool_call_started', callId: 'c3', tool: 'mcp__github__list_prs', toolName: 'list_prs', server: 'github', input: '{"repo":"orca"}' }, 1)).find((e) => e.t === 'tool.start') as any
+  assert.equal(start.name, 'list_prs')
+  assert.equal(start.server, 'github')
+  assert.equal(start.rawTool, 'mcp__github__list_prs')
+  const roundTripped = fromAgentEvent(start, { sessionId: SID })[0] as any
+  assert.equal(roundTripped.server, 'github')
+  assert.equal(roundTripped.tool, 'mcp__github__list_prs')
+  assert.equal(roundTripped.toolName, 'list_prs')
+
+  const docEv = p.push(S({ kind: 'doc_written', path: 'notes/a.md', revision: 2, changesetId: 'cs_1', change: 'update', session: 'ui' }, 2))[0] as any
+  assert.equal(docEv.t, 'doc.write')
+  assert.equal(docEv.path, 'notes/a.md')
+  assert.equal(docEv.revision, 2)
+  assert.equal(docEv.session, 'ui')
 })

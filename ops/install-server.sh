@@ -60,11 +60,18 @@ if [ "$DRY_RUN" = 0 ]; then
   command -v tar >/dev/null || die "tar is required"
   command -v systemctl >/dev/null || die "systemd is required"
 fi
+# Node runtime, embedded Postgres and cloudflared are per-CPU builds; the bundle itself is architecture-neutral.
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=x64; DEB_ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64; DEB_ARCH=arm64 ;;
+  *) die "unsupported CPU architecture: $(uname -m) (x86_64 and aarch64 are supported)" ;;
+esac
 
 say "release bundle: $BUNDLE"
 [ -n "$CHIEF_BUNDLE" ] && say "chief bundle: $CHIEF_BUNDLE" || say "chief bundle: (not provided; core-only install)"
 [ -n "$DOMAIN" ] && say "domain: $DOMAIN" || say "domain: (none)"
 say "tunnel: $TUNNEL"
+say "architecture: linux-$ARCH"
 [ "$DRY_RUN" = 1 ] && say "dry run: no changes will be made"
 
 # ── 1. Location and user ─────────────────────────────────────────────────────────────────────────────────────
@@ -80,10 +87,10 @@ node_ok() { command -v node >/dev/null 2>&1 && node -e 'const [a,b]=process.vers
 NODE_BIN=""
 if node_ok; then NODE_BIN=$(command -v node); say "using existing Node $(node -v)"
 else
-  NODE_DIR="$ROOT/runtime/node-v$NODE_VERSION-linux-x64"
+  NODE_DIR="$ROOT/runtime/node-v$NODE_VERSION-linux-$ARCH"
   if [ -x "$NODE_DIR/bin/node" ]; then NODE_BIN="$NODE_DIR/bin/node"; say "using installed Node runtime $NODE_BIN"
   else
-    URL=${AA_NODE_TARBALL_URL:-https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz}
+    URL=${AA_NODE_TARBALL_URL:-https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$ARCH.tar.xz}
     say "downloading Node runtime: $URL"
     if [ "$DRY_RUN" = 1 ]; then say "DRY: download and extract $URL"; NODE_BIN="$NODE_DIR/bin/node"
     else
@@ -112,8 +119,12 @@ if [ -d "$BUNDLE" ]; then run cp -a "$BUNDLE"/. "$CORE_DIR"/; else CORE_TGZ=$(mk
 [ "$DRY_RUN" = 1 ] || [ -f "$CORE_DIR/package.json" ] || die "bundle does not look like a core release (package.json missing)"
 say "installing core dependencies (npm ci)..."
 if [ "$DRY_RUN" = 0 ]; then
-  ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund >/dev/null )
-  [ -f "$CORE_DIR/node_modules/@embedded-postgres/linux-x64/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$CORE_DIR/node_modules/@embedded-postgres/linux-x64/scripts/hydrate-symlinks.js" || true
+  # Optional dependencies stay on: the embedded Postgres binaries are optional per-platform packages and npm installs
+  # only the one matching this CPU.
+  ( cd "$CORE_DIR" && PATH="$(dirname "$NODE_BIN"):$PATH" npm ci --ignore-scripts --omit=dev --no-audit --no-fund >/dev/null )
+  PG_PKG="$CORE_DIR/node_modules/@embedded-postgres/linux-$ARCH"
+  [ -d "$PG_PKG" ] || die "embedded Postgres for linux-$ARCH was not installed (bundle lockfile too old?)"
+  [ -f "$PG_PKG/scripts/hydrate-symlinks.js" ] && "$NODE_BIN" "$PG_PKG/scripts/hydrate-symlinks.js" || true
   # Super Agent headless browser: Playwright Chromium + its OS libraries (persistent login profile).
   if [ -f "$CORE_DIR/node_modules/playwright-core/cli.js" ]; then
     PLAYWRIGHT_BROWSERS_PATH="$DATA_DIR/browser/browsers" "$NODE_BIN" "$CORE_DIR/node_modules/playwright-core/cli.js" install chromium >/dev/null 2>&1 || true
@@ -209,12 +220,47 @@ if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
       apt-get update -qq && apt-get install -y -qq caddy >/dev/null
     fi
-    cat > /etc/caddy/Caddyfile <<CADDY
-$DOMAIN {
-  encode gzip
-  reverse_proxy 127.0.0.1:8787
-}
-CADDY
+    # The release's web build (ops/build-release.mjs --web) is served directly; everything else goes to core.
+    if [ -d "$ROOT/current/web" ]; then
+      chmod o+x "$(readlink -f "$ROOT/current")"; chmod -R o+rX "$ROOT/current/web"
+      SITE="$DOMAIN {
+	encode gzip
+	@web not path /api/* /healthz
+	handle @web {
+		root * $ROOT/current/web
+		try_files {path} /index.html
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8787 {
+			flush_interval -1
+		}
+	}
+}"
+    else
+      SITE="$DOMAIN {
+	encode gzip
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+}"
+    fi
+    CADDYFILE=/etc/caddy/Caddyfile
+    # A server that already runs other Caddy sites keeps them: append our site (after a backup) instead of replacing
+    # the file. Only the package's stock placeholder (or an empty file) is replaced.
+    if [ ! -s "$CADDYFILE" ] || grep -q '/usr/share/caddy' "$CADDYFILE" && ! grep -qE '^[^#[:space:]][^{]*\.[^{]*\{' "$CADDYFILE"; then
+      printf '%s\n' "$SITE" > "$CADDYFILE"
+    elif grep -qE "^$DOMAIN[[:space:]]*\{" "$CADDYFILE"; then
+      say "Caddy already has a site for $DOMAIN; leaving it unchanged"
+    else
+      BACKUP="$CADDYFILE.bak.$(date -u +%Y%m%dT%H%M%SZ).pre-anywhereai"
+      cp "$CADDYFILE" "$BACKUP"
+      printf '\n%s\n' "$SITE" >> "$CADDYFILE"
+      if ! caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+        cp "$BACKUP" "$CADDYFILE"; die "Caddy rejected the new site; restored $BACKUP"
+      fi
+      say "appended $DOMAIN to the existing Caddyfile (backup: $BACKUP)"
+    fi
     systemctl enable --now caddy; systemctl reload caddy || systemctl restart caddy
   fi
   EXTERNAL_URL="https://$DOMAIN"
@@ -232,7 +278,7 @@ elif [ "$TUNNEL" != "none" ]; then
     fi
   else
     if [ "$DRY_RUN" = 1 ]; then say "DRY: install cloudflared with CLOUDFLARE_TUNNEL_TOKEN and route to 127.0.0.1:8787"; else
-      command -v cloudflared >/dev/null || { curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; }
+      command -v cloudflared >/dev/null || { curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$DEB_ARCH -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; }
       [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ] || die "CLOUDFLARE_TUNNEL_TOKEN is required for --tunnel cloudflare"
       cloudflared service install "$CLOUDFLARE_TUNNEL_TOKEN"
     fi

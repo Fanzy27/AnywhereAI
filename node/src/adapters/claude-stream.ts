@@ -5,6 +5,7 @@
  * assistant snapshots fill a missing suffix; they never replay streamed text.
  */
 import type { DraftBody } from './emitter.ts'
+import { canonicalizeToolStart } from '@anywhereai/protocol'
 
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
@@ -98,7 +99,19 @@ export class ClaudeStreamProjection {
     this.announcedTools.add(id)
     const raw = body.input
     const hasInput = raw !== undefined && raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length > 0
-    return [{ kind: 'tool_call_started', callId: id, tool: typeof body.name === 'string' ? body.name : 'tool', ...(hasInput ? { input: JSON.stringify(raw) } : {}) }]
+    const tool = typeof body.name === 'string' ? body.name : 'tool'
+    const canon = canonicalizeToolStart(tool, hasInput ? raw : undefined)
+    return [{
+      kind: 'tool_call_started',
+      callId: id,
+      tool,
+      ...(canon.semantic.category !== 'other' ? { toolKind: canon.toolKind } : {}),
+      ...(canon.title ? { title: canon.title } : {}),
+      ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+      ...(canon.server ? { server: canon.server } : {}),
+      ...(canon.toolName ? { toolName: canon.toolName } : {}),
+      ...(hasInput ? { input: JSON.stringify(raw) } : {}),
+    }]
   }
 
   private text(type: string, text: string, id?: string): DraftBody {

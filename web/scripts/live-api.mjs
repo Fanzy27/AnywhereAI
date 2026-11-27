@@ -1179,6 +1179,19 @@ await ok('inspector: event fallback derives name/status/depth from lanes + task_
   ])
   assert.equal(failed[0].id, 'thr_fail')
   assert.equal(failed[0].status, 'failed')
+  // Non-agent tasks (shell / workflow / tool) must NEVER become AgentGroupNodes or inspector subagent rows.
+  const shellEvents = [
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'task.start', taskId: 'sh_1', taskType: 'shell', description: 'npm test', background: true, at: 2 },
+    { t: 'task.start', taskId: 'wf_1', taskType: 'workflow', childSessionId: 'wf_child', description: 'CI pipeline', background: true, at: 3 },
+    { t: 'task.start', taskId: 'ag_done', taskType: 'agent', description: 'Background agent', background: true, at: 4 },
+    { t: 'task.end', taskId: 'ag_done', status: 'completed', at: 5 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 6 },
+  ]
+  const foldedShell = F.foldEvents(shellEvents)
+  assert.equal(foldedShell.nodes.some((x) => x.k === 'agent'), false, 'non-agent tasks must not synthesize AgentGroupNode')
+  const derivedShell = IM.deriveSubagents(shellEvents)
+  assert.deepEqual(derivedShell.map((x) => [x.id, x.status]), [['ag_done', 'inactive']], 'only genuine agent tasks appear, and completed background tasks settle to inactive')
 })
 
 console.log(`\n${n} checks passed`)

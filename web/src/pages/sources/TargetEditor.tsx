@@ -1,0 +1,199 @@
+/** Shared monitoring target selector & per-target note editor. */
+import { useState } from 'react'
+import { Plus } from '../../ui/icons'
+import { useT } from '../../lib/i18n'
+import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
+import { Button, cx } from '../../ui'
+
+const SUBJECTS: SubjectKind[] = [
+  'person',
+  'group',
+  'channel',
+  'meeting',
+  'mailbox',
+  'feed',
+]
+
+export const targetOf = (s: SourceSubject, enabled = true): MonitorTarget => ({
+  ...s,
+  enabled,
+  note: '',
+})
+
+export const mergeTargets = (
+  a: MonitorTarget[],
+  subjects: SourceSubject[],
+  enabled: boolean,
+): MonitorTarget[] => [
+  ...a,
+  ...subjects
+    .filter((s) => !a.some((t) => t.id === s.id))
+    .map((s) => targetOf(s, enabled)),
+]
+
+export function TargetEditor({
+  value,
+  onChange,
+  manual,
+  kind,
+  compact,
+}: {
+  value: MonitorTarget[]
+  onChange(v: MonitorTarget[]): void
+  manual?: boolean
+  kind: SourceKind
+  compact?: boolean
+}) {
+  const t = useT()
+  const [show, setShow] = useState(false)
+  const [openNotes, setOpenNotes] = useState<Record<string, boolean>>({})
+  const [id, setId] = useState('')
+  const [label, setLabel] = useState('')
+  const [subjectKind, setSubjectKind] = useState<SubjectKind>(
+    kind === 'wechat'
+      ? 'person'
+      : kind === 'feishu' || kind === 'slack' || kind === 'discord'
+        ? 'channel'
+      : kind === 'email' || kind === 'outlook'
+        ? 'mailbox'
+          : kind === 'meeting'
+            ? 'meeting'
+            : kind === 'telegram'
+              ? 'group'
+              : 'feed',
+  )
+
+  const change = (index: number, patch: Partial<MonitorTarget>) =>
+    onChange(value.map((v, i) => (i === index ? { ...v, ...patch } : v)))
+
+  return (
+    <div className={cx('sources-target-editor', compact && 'is-compact')}>
+      <div className="sources-target-list">
+        {value.map((v, i) => {
+          const showNote = !compact || Boolean(openNotes[v.id]) || Boolean(v.note.trim())
+          return (
+            <article
+              className={cx('sources-target', !v.enabled && 'disabled', compact && 'is-compact')}
+              key={v.id}
+            >
+              <div className="sources-target-row">
+                <label className="sources-target-check">
+                  <input
+                    type="checkbox"
+                    checked={v.enabled}
+                    onChange={(e) => change(i, { enabled: e.target.checked })}
+                  />
+                  <span>
+                    <strong>{v.label}</strong>
+                    <small>{t('sources.subject.' + v.kind)}</small>
+                  </span>
+                </label>
+                {compact && !showNote && (
+                  <button
+                    type="button"
+                    className="sources-link-btn sources-target-note-toggle"
+                    onClick={() => setOpenNotes((cur) => ({ ...cur, [v.id]: true }))}
+                  >
+                    + {t('sources.simple.addNote')}
+                  </button>
+                )}
+              </div>
+              {!compact && <code className="sources-target-id">{v.id}</code>}
+              {showNote && (
+                compact ? (
+                  <input
+                    className="input sources-target-note-inline"
+                    value={v.note}
+                    maxLength={2000}
+                    onChange={(e) => change(i, { note: e.target.value })}
+                    placeholder={t('sources.simple.notePlaceholder')}
+                  />
+                ) : (
+                  <label className="sources-target-note-label">
+                    {t('sources.targetNote')}
+                    <textarea
+                      className="input sources-target-note"
+                      value={v.note}
+                      maxLength={2000}
+                      onChange={(e) => change(i, { note: e.target.value })}
+                      placeholder={t('sources.noteExample')}
+                    />
+                  </label>
+                )
+              )}
+            </article>
+          )
+        })}
+      </div>
+      {manual && (
+        <>
+          <Button variant="ghost" icon={Plus} onClick={() => setShow(!show)}>
+            {compact ? t('sources.simple.addTargetBtn') : t('sources.addTarget')}
+          </Button>
+          {show && (
+            <div className="sources-manual-target">
+              <p>{t('sources.manualTargetHint')}</p>
+              <label>
+                {t('sources.targetType')}
+                <select
+                  className="input"
+                  value={subjectKind}
+                  onChange={(e) => setSubjectKind(e.target.value as SubjectKind)}
+                >
+                  {SUBJECTS.map((k) => (
+                    <option key={k} value={k}>
+                      {t('sources.subject.' + k)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                {t('sources.targetLabel')}
+                <input
+                  className="input"
+                  value={label}
+                  maxLength={200}
+                  onChange={(e) => setLabel(e.target.value)}
+                />
+              </label>
+              <label>
+                {t('sources.targetId')}
+                <input
+                  className="input"
+                  value={id}
+                  maxLength={300}
+                  onChange={(e) => setId(e.target.value)}
+                  placeholder={kind === 'wechat' ? 'wechat:group:…' : ''}
+                />
+              </label>
+              <Button
+                disabled={
+                  !id.trim() ||
+                  !label.trim() ||
+                  value.some((v) => v.id === id.trim())
+                }
+                onClick={() => {
+                  onChange([
+                    ...value,
+                    {
+                      id: id.trim(),
+                      label: label.trim(),
+                      kind: subjectKind,
+                      enabled: true,
+                      note: '',
+                    },
+                  ])
+                  setId('')
+                  setLabel('')
+                  setShow(false)
+                }}
+              >
+                {t('sources.addTarget')}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
