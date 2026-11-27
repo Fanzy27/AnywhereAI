@@ -28,9 +28,10 @@ export function phoneImmersive(page: PageId, param?: string): boolean {
 }
 
 /** Pages that draw their own navigation bar (keep the tab bar): an open document or folder has the docs toolbar; the
- *  chat list puts its "new" button on its large-title row, so it needs no empty bar above the title. */
+ *  chat list puts its "new" button on its large-title row, and Home's greeting is its own title: neither needs an empty
+ *  bar above the title (Home's bar only ever held a scroll-in title). */
 export function phoneOwnBar(page: PageId, param?: string): boolean {
-  return (page === 'docs' && !!param) || (page === 'chat' && !param)
+  return (page === 'docs' && !!param) || (page === 'chat' && !param) || page === 'today'
 }
 
 /** Which tab is lit: the 5th tab ("More") owns every page that is not one of the first four. */

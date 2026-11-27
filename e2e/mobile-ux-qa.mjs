@@ -41,6 +41,14 @@ try {
       const ws = await page.$$eval('.wb-todo-text', (els) => els.map((e) => e.getBoundingClientRect().width))
       if (!ws.length || Math.min(...ws) < 160) throw new Error('todo text widths ' + ws.join(','))
     })
+    await check(`${tag} home: no empty bar above the greeting; cards 10–16px apart; schedule rows 44pt`, async () => {
+      const m = await page.evaluate(() => {
+        const slot = document.querySelector('.page-slot[data-active="on"]')
+        const cards = [...slot.querySelectorAll('.wb-main-col > .wb-slot')].map((e) => e.getBoundingClientRect())
+        return { bar: !!document.querySelector('.app-phone > .phone-bar'), head: Math.round(slot.querySelector('.wb-head').getBoundingClientRect().top), gaps: cards.slice(1).map((r, i) => Math.round(r.top - cards[i].bottom)), rows: [...slot.querySelectorAll('.wb-sch-row')].map((e) => Math.round(e.getBoundingClientRect().height)) }
+      })
+      if (m.bar || m.head > 24 || m.gaps.some((g) => g < 10 || g > 16) || m.rows.some((h) => h < 44 || h > 46)) throw new Error(JSON.stringify(m))
+    })
     await noOverflow(page, 'home')
 
     await page.goto(base + '/index.html#/inbox', { waitUntil: 'networkidle' }); await page.waitForTimeout(500)
