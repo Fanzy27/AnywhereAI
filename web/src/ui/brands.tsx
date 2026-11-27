@@ -4,8 +4,8 @@
  * single-colour variant. Sources (see NOTICE):
  *   - AI brands (Claude, Codex, DeepSeek, OpenAI, Anthropic): @lobehub/icons-static-svg 1.106.0 (MIT)
  *   - platforms and WeChat (Apple, Android, Linux, WeChat): simple-icons 16.38.1 (CC0-1.0)
- * Trademarks belong to their owners. Windows and Feishu have no openly licensed mark in either set, so they keep the
- * generic line icons. Our own agents (Chief, platform Bots) use the AnywhereAI mark, not a vendor's.
+ *   - Feishu / Lark (the current bird mark, line style): ByteDance IconPark `new-lark` via @iconify-json/icon-park 1.2.4 (Apache-2.0)
+ * Trademarks belong to their owners. Windows has no openly licensed mark in these sets, so it keeps a generic icon. Our own agents (Chief, platform Bots) use the AnywhereAI mark, not a vendor's.
  */
 import type { CSSProperties } from 'react'
 import claudeColor from './brands/claude-color.svg?raw'
@@ -20,10 +20,11 @@ import apple from './brands/apple.svg?raw'
 import android from './brands/android.svg?raw'
 import linux from './brands/linux.svg?raw'
 import wechat from './brands/wechat.svg?raw'
+import feishu from './brands/feishu.svg?raw'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 
-export type Brand = 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat'
+export type Brand = 'claude' | 'codex' | 'deepseek' | 'openai' | 'anthropic' | 'apple' | 'android' | 'linux' | 'wechat' | 'feishu'
 
 /** `mono` follows `currentColor` (avatars, dark mode); `color` is the vendor's own colour mark where one exists. */
 const SVG: Record<Brand, { mono: string; color?: string }> = {
@@ -36,12 +37,13 @@ const SVG: Record<Brand, { mono: string; color?: string }> = {
   android: { mono: android },
   linux: { mono: linux },
   wechat: { mono: wechat },
+  feishu: { mono: feishu },
 }
 
 /** Display names for accessible labels and titles. */
 export const BRAND_NAME: Record<Brand, string> = {
   claude: 'Claude', codex: 'Codex', deepseek: 'DeepSeek', openai: 'OpenAI', anthropic: 'Anthropic',
-  apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat',
+  apple: 'Apple', android: 'Android', linux: 'Linux', wechat: 'WeChat', feishu: 'Feishu',
 }
 
 export function BrandIcon({ brand, size = 16, variant = 'color', className, style, title }: {

@@ -130,9 +130,13 @@ Brand marks for connected agents, model providers, device platforms and sources 
   Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic
 simple-icons 16.38.1  —  CC0-1.0  (https://github.com/simple-icons/simple-icons)
   Used:  apple, android, linux, wechat
+ByteDance IconPark (via @iconify-json/icon-park 1.2.4)  —  Apache License 2.0, Copyright (c) ByteDance Inc.
+  (https://github.com/bytedance/IconPark)
+  Used:  new-lark  →  web/src/ui/brands/feishu.svg  (the current Feishu / Lark bird mark, line style)
+  Licence text: packages/protocol/LICENSES/Apache-2.0.txt
 What:      COPIED single SVG files; only the outer <svg> attributes were normalised (title/width/height/style removed,
-           aria-hidden added, `fill="currentColor"` for the simple-icons marks). Paths are unchanged.
+           aria-hidden added, `fill="currentColor"` for the simple-icons marks, `stroke="currentColor"` for IconPark). Paths are unchanged.
 Note:      The marks are trademarks of their owners (Anthropic, OpenAI, DeepSeek, Apple, Google, the Linux Foundation /
-           Larry Ewing, Tencent). They are shown only to identify the integration they stand for (nominative use), are
-           not modified, and do not imply endorsement. Windows and Feishu have no openly licensed mark in these sets and
-           keep generic icons.
+           Larry Ewing, Tencent, ByteDance). They are shown only to identify the integration they stand for (nominative use), are
+           not modified, and do not imply endorsement. Windows has no openly licensed mark in these sets and keeps a
+           generic icon.

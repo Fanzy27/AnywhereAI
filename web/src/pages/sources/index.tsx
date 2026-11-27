@@ -5,7 +5,6 @@ import {
   Download,
   FileUp,
   Mail,
-  MessageCircle,
   Mic,
   Plus,
   Radio,
@@ -35,11 +34,12 @@ import { chatMetadata, scopeImport } from './importScope'
 import { MonitorCard } from '../../features/extraction/MonitorCard'
 import './sources.css'
 const KINDS: SourceKind[] = ['wechat', 'feishu', 'meeting', 'email', 'webhook']
-/** WeChat shows its own mark (ui/brands.tsx); Feishu has no openly licensed mark, so it keeps a generic glyph. */
+/** WeChat and Feishu show their own marks (ui/brands.tsx). */
 const WeChatMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="wechat" variant="mono" size={size} className={className} />
+const FeishuMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="feishu" variant="mono" size={size} className={className} />
 const ICONS: Record<string, IconComponent> = {
   wechat: WeChatMark,
-  feishu: MessageCircle,
+  feishu: FeishuMark,
   meeting: Mic,
   email: Mail,
   webhook: Webhook,
