@@ -1194,4 +1194,18 @@ await ok('inspector: event fallback derives name/status/depth from lanes + task_
   assert.deepEqual(derivedShell.map((x) => [x.id, x.status]), [['ag_done', 'inactive']], 'only genuine agent tasks appear, and completed background tasks settle to inactive')
 })
 
+const MON = await load('../src/lib/api/monitor.ts')
+const BUI = await load('../src/features/chat/botUi.ts')
+await ok('monitor: monitorTone reflects configured/bot.online and isMonitorAgent matches UI-prefixed ids', () => {
+  const unconf = MON.parseMonitor({ mode: 'worker', agentId: null, name: '监控员', enabled: true, configured: false, model: 'deepseek-flash', bot: null })
+  assert.equal(MON.monitorTone(unconf), 'offline', 'unconfigured worker must show offline, not running')
+  const onlineBot = MON.parseMonitor({ mode: 'bot', agentId: 'bot_1', name: '监控员', enabled: true, configured: true, model: 'deepseek-flash', bot: { deviceId: 'dev_1', deviceName: 'Server', online: true, state: 'ready', model: 'deepseek-flash' } })
+  assert.equal(MON.monitorTone(onlineBot), 'online')
+  const offlineBot = MON.parseMonitor({ mode: 'bot', agentId: 'bot_1', name: '监控员', enabled: true, configured: true, model: 'deepseek-flash', bot: { deviceId: 'dev_1', deviceName: 'Server', online: false, state: 'idle' } })
+  assert.equal(MON.monitorTone(offlineBot), 'offline')
+  assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_1', deviceId: 'dev_1', kind: 'server-bot', name: '监控员' }, 'bot_1'), true)
+  assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_1', deviceId: 'dev_1', kind: 'server-bot', name: '监控员' }, null), true)
+  assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_2', deviceId: 'dev_1', kind: 'server-bot', name: '研究员' }, 'bot_1'), false)
+})
+
 console.log(`\n${n} checks passed`)

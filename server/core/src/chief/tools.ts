@@ -24,15 +24,16 @@ import type { ChiefEvents } from './events.ts'
 import { buildChiefBoard } from './board.ts'
 import { toToolError, fail } from './errors.ts'
 import { SourcesService } from '../sources/service.ts'
-import { insertCandidates, listCandidates, getCandidate, markCandidate } from '../extract/candidates.ts'
-import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc } from '../extract/structure.ts'
+import { insertCandidates, listCandidates, getCandidate, markCandidate, applyCandidate, type CandidateRow } from '../extract/candidates.ts'
+import { loadStructure, vaultOverviewText, buildVaultOverview, pickTodoDoc, zoneOf } from '../extract/structure.ts'
 import { findSimilarDocs } from '../extract/dedupe.ts'
 import { completeWindow, windowEvents } from '../extract/windows.ts'
 import { createProposal } from '../proposals/service.ts'
 import { ProposalTarget, ProposalRisk, SideEffectKind, type AssessmentDraft, type SideEffect } from '@anywhereai/protocol'
 import { newId } from '../util/ids.ts'
-import { forbiddenTarget } from '../extract/policy.ts'
+import { forbiddenTarget, loadPolicy, resolveLevel, autoAppliedToday } from '../extract/policy.ts'
 import { emitTaskCandidate } from '../extract/notify.ts'
+import { timelineSink } from '../docs/timeline.ts'
 
 import type { BrowserService } from '../browser/service.ts'
 export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined }
@@ -45,6 +46,47 @@ const Opt = {
   device: Id.optional().describe('device id; needed only if several devices offer the same agent id'),
 }
 const DEVICE_RECEIPT = (id: string | null, name: string | undefined, online: boolean): JsonValue => (id ? { id, name: name ?? id, online } : null)
+
+const CandidateEvidenceItem = z.object({
+  sourceId: Id.optional().describe('optional: defaults to this window source id'),
+  externalId: z.string().min(1).max(400).optional().describe('events[].id from source_window_get (required)'),
+  quote: z.string().min(1).max(2_000).optional().describe('verbatim substring from events[].text (required)'),
+  occurredAt: z.string().max(64).optional(),
+  subjectId: z.string().max(300).optional(),
+}).passthrough()
+
+const CandidateInputItem = z.object({
+  kind: z.enum(['todo', 'doc_patch', 'task']),
+  title: z.string().min(1).max(500),
+  confidence: z.number().min(0).max(1).optional().describe('0..1, defaults to 0.8'),
+  evidence: z.array(CandidateEvidenceItem).min(1).max(20),
+  why: z.string().max(2_000).optional(),
+  target: z.object({
+    path: z.string().min(1).max(400).describe('Vault relative path without .md, e.g. inbox/tasks or projects/foo'),
+    section: z.string().max(200).optional().describe('Markdown heading, e.g. ## 待办 or ## 记录'),
+    base_revision: z.number().int().min(0).optional(),
+    create: z.boolean().optional(),
+    template: z.string().max(60).optional(),
+  }).passthrough().optional().describe('required for doc_patch; optional for todo (defaults to inbox/tasks)'),
+  line: z.union([
+    z.string().min(1).max(500),
+    z.object({
+      text: z.string().min(1).max(500),
+      due: z.string().max(40).optional(),
+      prio: z.enum(['high', 'medium', 'low']).optional(),
+      project: z.string().max(200).optional(),
+      source: z.string().max(300).optional(),
+    }).passthrough(),
+  ]).optional().describe('required when kind="todo"'),
+  patch: z.object({
+    op: z.enum(['append', 'replace_text', 'set_field']),
+    text: z.string().min(1).max(20_000),
+    find: z.string().min(1).max(4_000).optional(),
+  }).passthrough().optional().describe('required when kind="doc_patch"'),
+  goal: z.string().min(1).max(20_000).optional().describe('required when kind="task"'),
+  doneWhen: z.array(z.string().min(1).max(2_000)).min(1).max(50).optional().describe('required when kind="task"'),
+  sideEffectsHint: z.array(z.object({ kind: SideEffectKind, detail: z.string().max(1_000).default('') })).max(10).optional(),
+}).passthrough()
 
 /** Device tool tier -> the permission the Chief needs to call it (`never` tools are listed but can never run). */
 const requiredTier = (t: ToolDecl['tier']): PermissionTier | 'never' => (t === 'read' ? 'read' : t === 'never' ? 'never' : 'act')
@@ -211,8 +253,8 @@ export class ToolRouter {
             `SELECT external_id, subject_id, kind, occurred_at, actor, text FROM source_events WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT $${String(args.length)}`, args)).rows
           return { events: rows.map((r) => ({ id: r.external_id, subject: r.subject_id, kind: r.kind, at: new Date(r.occurred_at).toISOString(), actor: r.actor, text: r.text.slice(0, 2_000) })) }
         }),
-      t('candidate_write', 'Record extraction candidates for a window (doc_patch | todo | task). The platform validates evidence and dedupes; it does not write documents here. Marks the window processed.', 'act',
-        z.object({ window: Id, candidates: z.array(z.unknown()).min(1).max(20) }), async (_c, a) => {
+      t('candidate_write', 'Record extraction candidates for a window (doc_patch | todo | task). The platform validates evidence and dedupes; it does not write documents here. Marks the window processed once at least one candidate is accepted or dedupe-suppressed; if all candidates fail validation, the window stays open so you can fix and retry.', 'act',
+        z.object({ window: Id, candidates: z.array(CandidateInputItem).min(1).max(20) }), async (_c, a) => {
           const w = (await this.hub.db.query<{ id: string; source_id: string; state: string; from_event_id: number; to_event_id: number }>(
             `SELECT id, source_id, state, from_event_id, to_event_id FROM source_windows WHERE id=$1`, [String(a['window'])])).rows[0]
           if (w === undefined) throw new ProtocolError('E_NOT_FOUND', 'window not found')
@@ -221,9 +263,48 @@ export class ToolRouter {
           const events = await windowEvents(this.hub.db, { ...w, subject_kind: null, first_occurred_at: null, last_occurred_at: null, closed_reason: 'idle', attempts: 0, next_attempt_at: null, closed_at: 0, processed_at: null } as never)
           const structure = await loadStructure(this.hub.db, {})
           const r = await insertCandidates({ db: this.hub.db, sourceId: w.source_id, windowId: w.id, sourceKind: src?.kind ?? 'unknown', events, structure, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), now: this.now }, a['candidates'])
+          if (r.inserted.length === 0 && r.suppressed === 0 && r.alreadyStored === 0) {
+            const detailMsg = r.reasons.map((x) => `#${String(x.index)} (${x.code}): ${x.message}`).join('; ')
+            throw new ProtocolError(
+              'E_VALIDATION',
+              `all candidates were rejected (${detailMsg || 'invalid candidate or unverified quote'}); window remains open — fix and call candidate_write again, or call window_skip`,
+              { reasons: r.reasons as unknown as JsonValue },
+            )
+          }
+          let autoApplied = 0
+          const policy = await loadPolicy(this.hub.db, w.source_id)
+          const autoToday = await autoAppliedToday(this.hub.db, w.source_id, this.now())
+          const emit = timelineSink(this.hub.store)
+          for (const c of r.inserted) {
+            if (c.kind === 'task') {
+              emitTaskCandidate(this.d.events, c, src?.name)
+              continue
+            }
+            if (c.status !== 'pending') continue
+            const row = (await this.hub.db.query<CandidateRow>(`SELECT * FROM candidates WHERE id=$1`, [c.id])).rows[0]
+            if (row === undefined) continue
+            const payload = row.payload as { patch?: { op?: string }; target?: { path?: string; create?: boolean } }
+            const facts = {
+              kind: row.kind, zone: zoneOf(payload.target?.path ?? ''), confidence: row.confidence,
+              ...(payload.patch?.op !== undefined ? { op: payload.patch.op } : {}), ...(payload.target?.create !== undefined ? { create: payload.target.create } : {}),
+              hasEvidence: row.evidence.length > 0,
+            }
+            const level = resolveLevel(policy, facts, autoToday + autoApplied)
+            if (level.level === 'auto_append' || level.level === 'auto_all') {
+              const applied = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit, now: this.now }, row)
+              if (applied.ok) { await markCandidate(this.hub.db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, this.now()); autoApplied++ }
+            }
+          }
           await completeWindow(this.hub.db, w.id, 'done', {}, this.now())
-          for (const c of r.inserted) if (c.kind === 'task') emitTaskCandidate(this.d.events, c, src?.name)
-          return { accepted: r.inserted.length, skipped: r.skipped, suppressed: r.suppressed, needs_review: r.needsReview, candidates: r.inserted.map((c) => ({ id: c.id, kind: c.kind, title: c.title })) }
+          return {
+            accepted: r.inserted.length,
+            auto_applied: autoApplied,
+            skipped: r.skipped,
+            suppressed: r.suppressed,
+            needs_review: r.needsReview,
+            ...(r.reasons.length > 0 ? { reasons: r.reasons } : {}),
+            candidates: r.inserted.map((c) => ({ id: c.id, kind: c.kind, title: c.title })),
+          }
         }),
       t('window_skip', 'Mark one window as processed with nothing worth keeping (or as impossible to process). Bounded and audited.', 'act',
         z.object({ window: Id, reason: z.string().max(500).optional() }), async (_c, a) => {

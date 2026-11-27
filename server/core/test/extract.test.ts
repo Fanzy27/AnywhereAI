@@ -571,3 +571,122 @@ test('rich Vault overview + GET /api/v1/chief/vault-overview (ETag/304) + handTo
     await rm(local, { recursive: true, force: true })
   }
 })
+
+test('auto-provisioned monitor bot: POST /chief/monitor-bot mints restricted token, auto mode resolves DS-Bot id, and deletion is refused', async () => {
+  const local = await mkdtemp(join(tmpdir(), 'aa-extract-autoprov-'))
+  // Default AA_MONITOR_MODE='auto' and default AA_MONITOR_AGENT_ID='ag_monitor', while DS-Bot mints its own `bot_*` id.
+  const autoEnv = await makeEnv({ AA_DATA_DIR: join(local, 'data') })
+  try {
+    const paired = await autoEnv.pairDevice('AnywhereAI Super Agent')
+    const chiefCode = await autoEnv.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true })
+    const chiefPaired = await autoEnv.auth.pair({
+      protocolVersions: ['1.0'], pairingCode: chiefCode.pairingCode,
+      device: { id: 'chief-token-host', name: 'chief-token-host', platform: 'linux', os: { name: 'linux' }, app: { name: 't', version: '0' } },
+      client: { kind: 'node', version: '0' },
+    }, '127.0.0.1')
+    const devCountBefore = Number((await autoEnv.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM devices WHERE revoked_at IS NULL`)).rows[0]?.n ?? 0)
+
+    const prov1 = await autoEnv.http('POST', '/api/v1/chief/monitor-bot', { token: chiefPaired.deviceToken, body: { agentId: 'bot_auto_mon' } })
+    assert.equal(prov1.status, 200, JSON.stringify(prov1.body))
+    assert.equal(prov1.body.agentId, 'bot_auto_mon')
+    assert.match(String(prov1.body.token), /^aat_/)
+    assert.deepEqual([...prov1.body.tools].sort(), [...BOT_TOOLS].sort())
+
+    const devCountAfter = Number((await autoEnv.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM devices WHERE revoked_at IS NULL`)).rows[0]?.n ?? 0)
+    assert.equal(devCountAfter, devCountBefore, 'provisioning attaches to Chief device without creating synthetic devices')
+
+    // A sub-bot token cannot provision another bot
+    const subDenied = await autoEnv.http('POST', '/api/v1/chief/monitor-bot', { token: prov1.body.token, body: { agentId: 'bot_evil' } })
+    assert.equal(subDenied.status, 403)
+
+    // Re-provisioning rotates the previous monitor token and keeps only the restricted 5 tools
+    const prov2 = await autoEnv.http('POST', '/api/v1/chief/monitor-bot', { token: chiefPaired.deviceToken, body: { agentId: 'bot_auto_mon' } })
+    assert.equal(prov2.status, 200)
+    const oldTokenTry = await autoEnv.http('POST', '/api/v1/mcp', { token: prov1.body.token, body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })
+    assert.equal(oldTokenTry.status, 401, 'old monitor token is revoked upon rotation')
+    const newTokenList = await autoEnv.http('POST', '/api/v1/mcp', { token: prov2.body.token, body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })
+    assert.deepEqual(newTokenList.body.result.tools.map((t: { name: string }) => t.name).sort(), [...BOT_TOOLS].sort())
+
+    // Advertise `监控员` with DS-Bot's generated id `bot_auto_mon` on an online device under default `AA_MONITOR_MODE='auto'`
+    await autoEnv.hub.saveNodeHello(paired.deviceId, nodeHello('AnywhereAI Super Agent', 1, [
+      { id: 'chief', name: 'Anywhere', kind: 'super', state: 'ready', model: 'deepseek-flash' },
+      { id: 'bot_auto_mon', name: '监控员', kind: 'server-bot', state: 'ready', model: 'deepseek-flash' },
+    ]) as never)
+    const origIsOnline = autoEnv.hub.isOnline.bind(autoEnv.hub)
+    ;(autoEnv.hub as unknown as Record<string, unknown>)['isOnline'] = (id: string) => id === paired.deviceId || origIsOnline(id)
+    try {
+      const mon = await autoEnv.http('GET', '/api/v1/monitor')
+      assert.equal(mon.status, 200, JSON.stringify(mon.body))
+      assert.equal(mon.body.mode, 'bot')
+      assert.equal(mon.body.requestedMode, 'auto')
+      assert.equal(mon.body.effectiveMode, 'bot')
+      assert.equal(mon.body.configured, true)
+      assert.equal(mon.body.agentId, 'bot_auto_mon')
+      assert.equal(mon.body.bot?.online, true)
+      assert.equal(mon.body.bot?.deviceName, 'AnywhereAI Super Agent')
+      assert.equal(mon.body.bot?.model, 'deepseek-flash')
+
+      // Deleting the built-in monitor bot via /api/v1/bots/:id is refused
+      const del = await autoEnv.http('DELETE', `/api/v1/bots/bot_auto_mon?deviceId=${paired.deviceId}`)
+      assert.equal(del.status, 409)
+    } finally {
+      ;(autoEnv.hub as unknown as Record<string, unknown>)['isOnline'] = origIsOnline
+    }
+  } finally {
+    await autoEnv.close()
+    await rm(local, { recursive: true, force: true })
+  }
+})
+
+test('candidate_write regression: advertises item schema, keeps window open on validation/evidence failure, and accepts compact WeChat todo', async () => {
+  const bot = await agentToken('bot_wechat_reg')
+  for (const toolName of BOT_TOOLS) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_wechat_reg',$1,true,$2)`, [toolName, Date.now()])
+  }
+  // 1) MCP tools/list exposes real candidate item properties instead of an empty `{}`
+  const listed = await mcp(bot, { method: 'tools/list' })
+  const cwSchema = listed.body.result.tools.find((t: { name: string }) => t.name === 'candidate_write')?.inputSchema
+  const itemProps = cwSchema?.properties?.candidates?.items?.properties
+  assert.ok(itemProps && 'kind' in itemProps && 'line' in itemProps && 'patch' in itemProps && 'goal' in itemProps, 'candidate_write must advertise structured candidate fields')
+
+  // 2) If all candidates fail validation/evidence, candidate_write returns E_VALIDATION with reasons AND keeps window open for retry
+  const src = await makeSource('微信回归来源')
+  await ingest(src.token, [{ externalId: 'clawbot:7531751868103128000', occurredAt: new Date(T0).toISOString(), text: '帮我创建一个待办，cursor接入' }])
+  await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3600_000)
+  await env.db.query(`UPDATE source_windows SET state='done' WHERE source_id <> $1 AND state IN ('closed','processing')`, [src.id])
+  const win = await claimWindow(env.db, T0 + 3600_000)
+  assert.ok(win)
+
+  const badAttempt = await mcp(bot, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_write',
+      arguments: {
+        window: win!.id,
+        candidates: [{ kind: 'todo', title: 'Cursor 接入', text: 'Cursor 接入', evidence: [{ externalId: 'clawbot:7531751868103128000', quote: '完全不存在的原文' }] }],
+      },
+    },
+  })
+  const badBody = badAttempt.body.result.structuredContent
+  assert.equal(badBody.ok, false)
+  assert.equal(badBody.code, 'E_VALIDATION')
+  assert.equal((await env.db.query<{ state: string }>(`SELECT state FROM source_windows WHERE id=$1`, [win!.id])).rows[0]?.state, 'processing', 'failed candidate_write must NOT prematurely close the window')
+
+  // 3) Immediate retry on the SAME window with compact todo fields + case-varied quote ("Cursor接入" vs "cursor接入") succeeds!
+  const retryAttempt = await mcp(bot, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_write',
+      arguments: {
+        window: win!.id,
+        candidates: [{ kind: 'todo', title: 'Cursor 接入', text: 'Cursor 接入', evidence: [{ externalId: 'clawbot:7531751868103128000', quote: 'Cursor接入' }] }],
+      },
+    },
+  })
+  const okBody = retryAttempt.body.result.structuredContent
+  assert.equal(okBody.ok, true, JSON.stringify(okBody))
+  assert.equal(okBody.accepted, 1)
+  assert.equal((await env.db.query<{ state: string }>(`SELECT state FROM source_windows WHERE id=$1`, [win!.id])).rows[0]?.state, 'done')
+})
+
+

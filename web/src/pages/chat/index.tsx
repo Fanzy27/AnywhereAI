@@ -36,7 +36,7 @@ import { WorkspaceControl, PermissionControl } from '../../features/chat/Workspa
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { BotCreate } from '../../features/chat/BotCreate'
-import { chatListSessions, isBot } from '../../features/chat/botUi'
+import { chatListSessions, isBot, isMonitorAgent } from '../../features/chat/botUi'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -77,10 +77,17 @@ export default function Page({ param, go }: PageProps) {
   const liveAgents = useLiveAgents(), liveSessions = useLiveSessions()
   // The monitor lives in Sources: it never appears as a chat agent (its single conversation is not a chat).
   const monitorAgentId = useMonitor().data?.agentId ?? null
+  const monitorUiIds = useMemo(
+    () => new Set(liveAgents.data.filter((a) => isMonitorAgent(a, monitorAgentId)).map((a) => a.id)),
+    [liveAgents.data, monitorAgentId],
+  )
   // A server Bot only exists once its single conversation exists; a runtime Bot without one is a half-created artifact
   // (failed create) and must not clutter the agent list.
-  const agents = liveOn ? liveAgents.data.filter((a) => (a.kind !== 'server-bot' || liveSessions.data.some((s) => s.agentId === a.id)) && a.id !== monitorAgentId) : demoAgents
-  const baseSessions = liveOn ? liveSessions.data : demoSessions
+  const agents = liveOn ? liveAgents.data.filter((a) => !monitorUiIds.has(a.id) && (a.kind !== 'server-bot' || liveSessions.data.some((s) => s.agentId === a.id))) : demoAgents
+  const baseSessions = useMemo(
+    () => (liveOn ? liveSessions.data.filter((s) => !monitorUiIds.has(s.agentId) && s.agentId !== monitorAgentId) : demoSessions),
+    [liveOn, liveSessions.data, monitorUiIds, monitorAgentId, demoSessions],
+  )
   const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
   const patchSession = useSessionPatch()

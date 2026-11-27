@@ -6,8 +6,24 @@
  * (`cli` / `device-bot` / `external`) keep the normal multi-session behaviour. Contract: bot-feature §2/§4/§6.
  */
 import type { Agent, Session } from '../../data/types'
+import { wireAgentId } from '../../lib/api/mappers'
 
 const BOT_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
+
+/**
+ * `true` for the built-in monitor bot (`监控员`), whether matched by `/api/v1/monitor`'s raw `agentId`
+ * (against both UI-prefixed `dev:bot` and raw `bot` ids) or by its reserved `server-bot` name before `/monitor` resolves.
+ */
+export function isMonitorAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
+  monitorAgentId?: string | null,
+): boolean {
+  if (monitorAgentId) {
+    const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+    if (agent.id === monitorAgentId || raw === monitorAgentId) return true
+  }
+  return agent.kind === 'server-bot' && agent.name === '监控员'
+}
 
 /** `true` for the kinds that are Bots. `kind` is an open string in the protocol, so anything unknown is never a Bot. */
 export function isBotKind(kind: string | null | undefined): boolean {

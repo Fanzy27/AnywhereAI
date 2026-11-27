@@ -22,6 +22,66 @@ import { newId } from '../util/ids.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { emitTaskCandidate } from './notify.ts'
 
+export const MONITOR_BOT_NAME = '监控员'
+export const MONITOR_BOT_TOOLS = ['source_window_get', 'source_query', 'candidate_write', 'window_skip', 'notify_anywhere'] as const
+
+export interface ResolvedMonitorBot {
+  agentId: string
+  deviceId: string
+  deviceName: string
+  online: boolean
+  state: string
+  model?: string
+  sessionId?: string
+}
+
+/**
+ * Resolve the active 监控员 Bot across paired devices:
+ * 1) Exact `cfg.AA_MONITOR_AGENT_ID` match (preferring an online device).
+ * 2) When `AA_MONITOR_AGENT_ID` uses its default `'ag_monitor'`, fall back to a `server-bot` named `'监控员'`
+ *    (preferring one with monitor tool policy rows and an online device), so auto-provisioned DS-Bot ids work out of the box.
+ */
+export async function resolveMonitorBot(db: Db, hub: Pick<Hub, 'isOnline'>, cfg: Pick<Config, 'AA_MONITOR_AGENT_ID'>): Promise<ResolvedMonitorBot | null> {
+  const devs = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; name?: string; kind?: string; state?: string; model?: string }[] } | null }>(
+    `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
+  type Candidate = { devId: string; devName: string; online: boolean; decl: { id: string; name?: string; kind?: string; state?: string; model?: string } }
+  const exact: Candidate[] = []
+  const byName: Candidate[] = []
+  for (const dev of devs) {
+    const online = hub.isOnline(dev.id)
+    for (const a of dev.node_hello?.agents ?? []) {
+      if (a.id === cfg.AA_MONITOR_AGENT_ID) exact.push({ devId: dev.id, devName: dev.name, online, decl: a })
+      else if (cfg.AA_MONITOR_AGENT_ID === 'ag_monitor' && a.kind === 'server-bot' && a.name === MONITOR_BOT_NAME) {
+        byName.push({ devId: dev.id, devName: dev.name, online, decl: a })
+      }
+    }
+  }
+  let chosen: Candidate | undefined
+  if (exact.length > 0) {
+    exact.sort((a, b) => Number(b.online) - Number(a.online))
+    chosen = exact[0]
+  } else if (byName.length > 0) {
+    const policySet = new Set(
+      (await db.query<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM agent_tool_policies WHERE tool='source_window_get' AND allowed=true`)).rows.map((r) => r.agent_id),
+    )
+    byName.sort((a, b) => (Number(policySet.has(b.decl.id)) - Number(policySet.has(a.decl.id))) || (Number(b.online) - Number(a.online)))
+    chosen = byName[0]
+  }
+  if (!chosen) return null
+  const sess = (await db.query<{ id: string }>(
+    `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
+    [chosen.devId, chosen.decl.id])).rows[0]
+  return {
+    agentId: chosen.decl.id,
+    deviceId: chosen.devId,
+    deviceName: chosen.devName,
+    online: chosen.online,
+    state: chosen.decl.state ?? 'idle',
+    ...(chosen.decl.model !== undefined ? { model: chosen.decl.model } : {}),
+    ...(sess !== undefined ? { sessionId: sess.id } : {}),
+  }
+}
+
 export interface WorkerDeps {
   db: Db
   log: Log
@@ -58,23 +118,18 @@ export class ExtractionWorker {
    * Effective executor: the 监控员 bot when it exists (same model/provider as every Super Agent, no separate core model config),
    * else the core worker when a model is configured for it, else idle. `auto` (default) prefers the bot.
    */
-  async status(): Promise<{ mode: 'bot' | 'worker' | 'idle'; enabled: boolean; configured: boolean; botKnown: boolean; botAvailable: boolean; botAgentId: string; requested: 'auto' | 'worker' | 'bot' }> {
+  async status(): Promise<{ mode: 'bot' | 'worker' | 'idle'; enabled: boolean; configured: boolean; botKnown: boolean; botAvailable: boolean; botAgentId: string; requested: 'auto' | 'worker' | 'bot'; bot: ResolvedMonitorBot | null }> {
     const requested = this.d.cfg.AA_MONITOR_MODE
-    const botKnown = await this.botKnown()
-    const botAvailable = botKnown && (await this.botAvailable()) !== undefined
+    const bot = await resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg)
+    const botKnown = bot !== null
+    const botAvailable = bot?.online === true
     const llmReady = this.d.llm?.configured === true
     // A configured-but-offline bot still IS the monitor (the card must show "Bot · offline"), it just cannot take windows.
     const mode: 'bot' | 'worker' | 'idle' = !this.enabled ? 'idle'
       : requested === 'worker' ? (llmReady ? 'worker' : 'idle')
         : requested === 'bot' ? (botKnown ? 'bot' : 'idle')
           : botKnown ? 'bot' : llmReady ? 'worker' : 'idle'
-    return { mode, enabled: this.enabled, configured: mode !== 'idle', botKnown, botAvailable, botAgentId: this.d.cfg.AA_MONITOR_AGENT_ID, requested }
-  }
-
-  /** Is the monitor agent advertised by any known device, online or not? */
-  private async botKnown(): Promise<boolean> {
-    const rows = (await this.d.db.query<{ node_hello: { agents?: { id: string }[] } | null }>(`SELECT node_hello FROM devices WHERE revoked_at IS NULL`)).rows
-    return rows.some((r) => (r.node_hello?.agents ?? []).some((a) => a.id === this.d.cfg.AA_MONITOR_AGENT_ID))
+    return { mode, enabled: this.enabled, configured: mode !== 'idle', botKnown, botAvailable, botAgentId: bot?.agentId ?? this.d.cfg.AA_MONITOR_AGENT_ID, requested, bot }
   }
 
   start(): void {
@@ -105,13 +160,18 @@ export class ExtractionWorker {
       await buildWindows(this.d.db, { idleMinutes: this.d.cfg.AA_EXTRACT_WINDOW_IDLE_MIN, maxEvents: this.d.cfg.AA_EXTRACT_WINDOW_MAX_EVENTS }, this.now())
       if (st.mode === 'bot') {
         // hand windows to the monitor bot; it calls source_window_get + candidate_write / window_skip itself
-        if (!st.botAvailable) { this.d.log.debug('monitor bot is not online; windows stay queued'); return out }
-        for (let i = 0; i < (o.maxWindows ?? 3); i++) {
-          const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000)
-          if (win === undefined) break
-          out.windows++
-          if (!(await this.handToBot(win))) out.errors++
+        if (!st.botAvailable) {
+          this.d.log.debug('monitor bot is not online; windows stay queued')
+        } else {
+          for (let i = 0; i < (o.maxWindows ?? 3); i++) {
+            const win = await claimWindow(this.d.db, this.now(), this.d.cfg.AA_MONITOR_BOT_TIMEOUT_MIN * 60_000)
+            if (win === undefined) break
+            out.windows++
+            if (!(await this.handToBot(win))) out.errors++
+          }
         }
+        await this.dispatchPending()
+        await sweepAcceptances({ db: this.d.db, hub: this.d.hub, tasks: this.d.tasks, ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.events !== undefined ? { events: this.d.events } : {}) }, this.now())
         return out
       }
       for (let i = 0; i < (o.maxWindows ?? 3); i++) {
@@ -137,16 +197,11 @@ export class ExtractionWorker {
     }
   }
 
-  /** The configured monitor agent must be advertised by an online device. */
-  private async botAvailable(): Promise<{ deviceId: string; sessionId: string } | undefined> {
-    const rows = (await this.d.db.query<{ id: string; node_hello: { agents?: { id: string }[] } | null }>(
-      `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
-    const dev = rows.find((r) => (r.node_hello?.agents ?? []).some((a) => a.id === this.d.cfg.AA_MONITOR_AGENT_ID))
-    if (dev === undefined || !this.d.hub.isOnline(dev.id)) return undefined
-    const existing = (await this.d.db.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE agent_id=$1 AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`, [this.d.cfg.AA_MONITOR_AGENT_ID])).rows[0]
-    if (existing !== undefined) return { deviceId: dev.id, sessionId: existing.id }
-    return { deviceId: dev.id, sessionId: '' }
+  /** The resolved monitor agent must be advertised by an online device. */
+  private async botAvailable(): Promise<{ agentId: string; deviceId: string; sessionId: string } | undefined> {
+    const bot = await resolveMonitorBot(this.d.db, this.d.hub, this.d.cfg)
+    if (!bot || !bot.online) return undefined
+    return { agentId: bot.agentId, deviceId: bot.deviceId, sessionId: bot.sessionId ?? '' }
   }
 
   /** Deliver one window to the monitor bot. The bot completes it through candidate_write / window_skip. */
@@ -156,7 +211,7 @@ export class ExtractionWorker {
       if (bot === undefined) { await completeWindow(this.d.db, win.id, 'closed', { retryAt: this.now() + 10 * 60_000, error: '监控员不在线' }, this.now()); return false }
       let sessionId = bot.sessionId
       if (sessionId === '') {
-        const opened = await this.d.hub.openSession({ deviceId: bot.deviceId, agentId: this.d.cfg.AA_MONITOR_AGENT_ID, mode: 'new', startedBy: 'chief', permissionMode: 'read', title: '监控员' })
+        const opened = await this.d.hub.openSession({ deviceId: bot.deviceId, agentId: bot.agentId, engineRef: bot.agentId, mode: 'new', startedBy: 'chief', writes: false, permissionMode: 'read', title: MONITOR_BOT_NAME })
         sessionId = opened.session.id
       }
       const src = (await this.d.db.query<{ id: string; kind: string; name: string; monitoring: { targets?: { id: string; kind?: string; label: string; note?: string }[] } }>(

@@ -41,6 +41,7 @@ export const MONITOR_POLL_MS = 30_000
 export function monitorTone(m: MonitorData | null): 'online' | 'offline' | 'builtin' | 'disabled' {
   if (m === null) return 'builtin'
   if (!m.enabled) return 'disabled'
+  if (!m.configured) return 'offline'
   if (m.mode === 'bot') return m.bot?.online === true ? 'online' : 'offline'
   return 'builtin'
 }
