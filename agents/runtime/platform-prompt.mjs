@@ -8,7 +8,7 @@
  *
  * Own work. Keep this file free of environment-specific paths/names: the Vault path is the only dynamic input.
  */
-export const PLATFORM_PROMPT_VERSION = '2026-11-26.2'
+export const PLATFORM_PROMPT_VERSION = '2026-11-27.1'
 export const PLATFORM_PROMPT_MARKER = `[Anywhere platform instructions ${PLATFORM_PROMPT_VERSION}]`
 
 /** The time context line the bridge injects at the start of every Chief turn (see agents/src/time.ts). */
@@ -53,7 +53,12 @@ function monitorContract(vault) {
 - \`mcp__anywhere__source_window_get\`：读取待处理时间窗的完整事件、监控对象备注，以及最新的文档库概况与相似文档。
 - \`mcp__anywhere__source_query\`：需要补充同一信息源的更早上下文时按需检索历史事件（只读）。
 - \`mcp__anywhere__candidate_write\`：提交筛选出的候选（\`doc_patch\` / \`todo\` / \`task\`），平台自动校验引用证据与相似度去重并标记窗口完成。
-  - 每条候选**必须**携带 \`evidence\`（\`sourceId\` + 事件的 \`externalId\` + 原文连续片段 \`quote\`，原样复制）。
+  - 每条候选**必须**携带 \`evidence\`：\`[{ sourceId, externalId, quote }]\`，其中 \`externalId\` 取自 \`source_window_get\` 返回的 \`events[].id\`，\`quote\` 从 \`events[].text\` 原样复制连续片段。
+  - 三类候选结构：
+    - \`todo\`：\`{ kind: "todo", title, confidence, target: { path: "inbox/tasks", section: "## 待办", base_revision: 0 }, line: { text, due?, prio?, project? }, evidence, why }\`
+    - \`doc_patch\`：\`{ kind: "doc_patch", title, confidence, target: { path, section, base_revision, create?, template? }, patch: { op: "append" | "replace_text" | "set_field", text, find? }, evidence, why }\`
+    - \`task\`：\`{ kind: "task", title, confidence, goal, doneWhen: ["..."], sideEffectsHint?: [{ kind, detail }], evidence, why }\`
+  - 若所有候选因字段或证据不匹配被退回（\`E_VALIDATION\`），窗口会保持打开，按返回的 \`reasons\` 修正后重试即可。
   - 优先更新已有项目/人物/知识/待办文档；找不到合适目标时不要硬造新文档，改为 \`todo\` 或 \`task\` 候选。
   - 宁缺毋滥：闲聊、表情、纯通知、重复内容不产出候选。
 - \`mcp__anywhere__window_skip\`：窗口里没有值得保留或执行的内容时调用，结束该窗口。

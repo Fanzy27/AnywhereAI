@@ -10,7 +10,7 @@ import * as bridge from '@anywhereai/agents'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, bareModel as bareModelOf, ensureBotTools as mountBotTools, makeCreateBot, resolveOpenBot, selectBot } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, bareModel as bareModelOf, ensureBotTools as mountBotTools, ensureMonitorBot, makeCreateBot, provisionMonitorBotToken, resolveOpenBot, selectBot } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import { providerConfig } from './provider.mjs'
@@ -84,11 +84,11 @@ if (role === 'agent') {
   // The monitor bot (监控员) has its own agent token and therefore its own tool policy: mount it with that token so
   // the hub's tools/list only exposes source_* / candidate_write / window_skip / notify_anywhere, and lock its DSH
   // scope to native read-only file tools (read/glob/grep) + read-only sandbox + monitor platform contract.
-  const monitorAgentId=process.env.ANYWHERE_BOT_AGENT_ID, monitorToken=process.env.ANYWHERE_BOT_TOKEN
-  const monitorMcpConfig=monitorToken?{...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}:undefined
+  let monitorAgentId=process.env.ANYWHERE_BOT_AGENT_ID, monitorToken=process.env.ANYWHERE_BOT_TOKEN
+  let monitorMcpConfig=monitorToken?{...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}:undefined
   const monitorInstructions=roleInstructions('monitor',vault)
   const monitorContractText=platformContract(vault,'monitor')
-  const isMonitorBot=bot=>monitorAgentId!==undefined&&monitorAgentId!==''&&bot!==undefined&&(bot.id===monitorAgentId||bot.sessionId===monitorAgentId)
+  const isMonitorBot=bot=>bot!==undefined&&((monitorAgentId!==undefined&&monitorAgentId!==''&&(bot.id===monitorAgentId||bot.sessionId===monitorAgentId))||(bot.name===MONITOR_BOT_NAME&&bot.role===DEFAULT_BOT_ROLE))
   const pinBotTools=async bot=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
@@ -99,6 +99,10 @@ if (role === 'agent') {
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         if(resolved?.agent)enforceMonitorReadOnly({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
       }
+      if(monitorMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
+        const fetched=await provisionMonitorBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id})
+        if(fetched){monitorToken=fetched;monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}}
+      }
       if(monitorMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:monitorMcpConfig,requiredTool:MONITOR_MCP_TOOL})
       enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
@@ -107,6 +111,22 @@ if (role === 'agent') {
     return mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
   }
   const chiefTools=await pinBotTools(chief)
+  if(role==='chief'&&process.env.AA_MONITOR_BOT!=='0'){
+    bootStage='monitor-bot'
+    const provisioned=await ensureMonitorBot({
+      api,provider,defaultModel:model,monitorInstructions,workDir:process.cwd(),
+      configuredBotId:monitorAgentId,configuredToken:monitorToken,
+      hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,
+    }).catch(()=>{emit({type:'status',code:'E_DSH_MONITOR_PROVISION'});return undefined})
+    if(provisioned){
+      monitorAgentId=provisioned.monitorAgentId
+      if(provisioned.monitorToken&&monitorMcpConfig===undefined){
+        monitorToken=provisioned.monitorToken
+        monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}
+      }
+      await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+    }
+  }
   const toolNames=()=>chiefTools.toolNames
   let stopping=false
   const nativeFor=sid=>bindings.get(sid)?.sessionId??chiefId
@@ -195,6 +215,7 @@ if (role === 'agent') {
       else if(message.method==='bot.delete'){
         const agentId=String(p.agentId??'')
         if(agentId==='')throw Object.assign(new Error('E_VALIDATION'),{code:'E_VALIDATION'})
+        if(isMonitorBot({id:agentId,sessionId:agentId}))throw Object.assign(new Error('E_BOT_MONITOR'),{code:'E_CONFLICT'})
         try{await api('delete-bot',{id:agentId})}
         catch(error){
           const reason=error instanceof Error?error.message:String(error)

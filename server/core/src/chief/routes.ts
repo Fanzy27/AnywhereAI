@@ -13,6 +13,7 @@ import type { RateLimiter } from '../util/ratelimit.ts'
 import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
+import { MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -111,6 +112,25 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const r = await hub.dailyDigest.prepareRun()
     return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
   })
+  // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools) ──
+  app.post('/api/v1/chief/monitor-bot', async (req) => {
+    const p = await chiefAuth(req)
+    if (p.kind === 'token' && p.agentId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
+    }
+    const b = parse(z.object({ agentId: Id }), req.body ?? {})
+    const now = Date.now()
+    await hub.db.tx(async (c) => {
+      await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
+      for (const tool of MONITOR_BOT_TOOLS) {
+        await c.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`, [b.agentId, tool, now])
+      }
+    })
+    const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
+    await hub.auth.audit(p, 'monitor.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...MONITOR_BOT_TOOLS] })
+    return { agentId: b.agentId, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
+  })
+
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/chief/wakes/next', async (req) => {
     await chiefAuth(req)

@@ -4,6 +4,8 @@
 // the runtime-state -> server-bot agent synchronisation.
 export const DEFAULT_BOT_ROLE = 'AnywhereAI Bot'
 export const CHIEF_BOT_NAME = 'Chief'
+export const MONITOR_BOT_NAME = '监控员'
+export const MONITOR_BOT_BRIEF = '信息源监控员'
 /** The platform tools every Bot must see once its Anywhere MCP server is mounted. */
 export const ANYWHERE_MCP_TOOL = 'mcp__anywhere__agent_list'
 
@@ -194,6 +196,73 @@ export function removeMissingBotAgents({ agents, bots, chiefName = CHIEF_BOT_NAM
     }
   }
   return changed
+}
+
+/**
+ * Request a restricted monitor-bot MCP token (and tool-policy registration) from Core using the Chief's token.
+ * Best-effort: returns `undefined` when the hub is temporarily unreachable so `refresh()` can retry later.
+ */
+export async function provisionMonitorBotToken({ hubUrl, chiefToken, agentId, fetchImpl = fetch } = {}) {
+  if (typeof hubUrl !== 'string' || hubUrl === '' || typeof chiefToken !== 'string' || chiefToken === '' || typeof agentId !== 'string' || agentId === '') {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/monitor-bot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + chiefToken },
+      body: JSON.stringify({ agentId }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    return typeof out?.token === 'string' && out.token !== '' ? out.token : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Ensure the built-in `监控员` Bot exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
+ * Idempotent across host restarts: reuses an existing `监控员` Bot (`configuredBotId` or `name === '监控员'`).
+ */
+export async function ensureMonitorBot({
+  api,
+  provider = '',
+  defaultModel,
+  monitorInstructions = '',
+  workDir,
+  configuredBotId,
+  configuredToken,
+  hubUrl,
+  chiefToken,
+  fetchImpl = fetch,
+} = {}) {
+  const state = await api('state', { locale: 'zh' })
+  const bots = botList(state?.bots)
+  let bot = (typeof configuredBotId === 'string' && configuredBotId !== '' ? botByRef(bots, configuredBotId) : undefined)
+    ?? bots.find(b => b.name === MONITOR_BOT_NAME && b.role === DEFAULT_BOT_ROLE)
+  if (bot === undefined) {
+    bot = await api('create-bot', buildCreateBotPayload({
+      name: MONITOR_BOT_NAME,
+      role: MONITOR_BOT_BRIEF,
+      instructions: '',
+      provider,
+      defaultModel,
+      platformInstructions: monitorInstructions,
+      workDir,
+    }))
+  } else if (typeof defaultModel === 'string' && defaultModel !== '') {
+    const fallbackModel = modelRef(provider, defaultModel)
+    const currentModel = typeof bot.model === 'string' ? bot.model : ''
+    if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
+      await api('update-bot', { id: bot.id, model: fallbackModel })
+      bot.model = fallbackModel
+    }
+  }
+  const token = (typeof configuredToken === 'string' && configuredToken !== '')
+    ? configuredToken
+    : await provisionMonitorBotToken({ hubUrl, chiefToken, agentId: bot.id, fetchImpl })
+  return { bot, monitorAgentId: bot.id, monitorToken: token }
 }
 
 /**

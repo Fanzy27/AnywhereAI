@@ -21,7 +21,7 @@ import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
 import type { SourceRow } from '../sources/types.ts'
 import { listProposals, getProposalRow, proposalView, decideProposal, listAcceptances, decideAcceptance, sweepAcceptances } from '../proposals/service.ts'
-import type { ExtractionWorker } from './worker.ts'
+import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { CandidateDraft } from '@anywhereai/protocol'
@@ -186,8 +186,10 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       `SELECT COALESCE(sum(r.tokens_in+r.tokens_out),0)::text AS n FROM extraction_runs r JOIN source_windows w ON w.id=r.window_id WHERE w.source_id=$1 AND r.started_at>=$2`, [id, Date.now() - 86_400_000])).rows[0]
     const candidateCounts: Record<string, number> = {}
     for (const c of counts) candidateCounts[c.kind] = Number(c.n)
+    const st = await d.worker?.status()
+    const resolvedBot = st ? st.bot : await resolveMonitorBot(hub.db, hub, hub.cfg)
     return {
-      sourceId: id, configured: (await d.worker?.status())?.configured ?? false, model: (await d.worker?.status())?.mode === 'bot' ? undefined : last?.model ?? undefined,
+      sourceId: id, configured: st?.configured ?? false, model: st?.mode === 'bot' ? (resolvedBot?.model ?? last?.model ?? undefined) : last?.model ?? undefined,
       paused: source.paused, cloudAnalysis: source.cloud_analysis,
       pendingWindows: stats?.pending ?? 0, processingWindows: stats?.processing ?? 0,
       lastProcessedAt: stats?.lastProcessedAt ?? undefined, lastError: last?.error ?? undefined,
@@ -276,22 +278,24 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   app.get('/api/v1/monitor', async (req) => {
     await client(req)
     const cfg = hub.cfg
-    const mode = cfg.AA_MONITOR_MODE
-    const agentId = mode === 'bot' ? cfg.AA_MONITOR_AGENT_ID : null
-    let bot: { deviceId: string; deviceName: string; online: boolean; state: string; model?: string; sessionId?: string } | null = null
-    if (agentId !== null) {
-      const devs = (await hub.db.query<{ id: string; name: string; node_hello: { agents?: { id: string; state?: string; model?: string }[] } | null }>(
-        `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
-      const dev = devs.find((d) => (d.node_hello?.agents ?? []).some((a) => a.id === agentId))
-      if (dev !== undefined) {
-        const decl = (dev.node_hello?.agents ?? []).find((a) => a.id === agentId)
-        const sess = (await hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE agent_id=$1 AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`, [agentId])).rows[0]
-        bot = { deviceId: dev.id, deviceName: dev.name, online: hub.isOnline(dev.id), state: decl?.state ?? 'idle', ...(decl?.model !== undefined ? { model: decl.model } : {}), ...(sess !== undefined ? { sessionId: sess.id } : {}) }
-      }
-    }
+    const st = await d.worker?.status()
+    const resolved = st ? st.bot : await resolveMonitorBot(hub.db, hub, cfg)
+    const isBotMode = st ? st.mode === 'bot' : (cfg.AA_MONITOR_MODE === 'bot' || (cfg.AA_MONITOR_MODE === 'auto' && resolved !== null))
+    const agentId = isBotMode ? (resolved?.agentId ?? (cfg.AA_MONITOR_MODE === 'bot' ? cfg.AA_MONITOR_AGENT_ID : null)) : null
+    const bot = isBotMode && resolved !== null
+      ? {
+          deviceId: resolved.deviceId,
+          deviceName: resolved.deviceName,
+          online: resolved.online,
+          state: resolved.state,
+          ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+          ...(resolved.sessionId !== undefined ? { sessionId: resolved.sessionId } : {}),
+        }
+      : null
     const queue = (await hub.db.query<{ pending: string; processing: string }>(
       `SELECT count(*) FILTER (WHERE state='closed')::text AS pending, count(*) FILTER (WHERE state='processing')::text AS processing FROM source_windows`)).rows[0]
-    const last = (await hub.db.query<{ at: number | null }>(`SELECT max(ended_at) AS at FROM extraction_runs`)).rows[0]
+    const last = (await hub.db.query<{ at: number | null }>(
+      `SELECT GREATEST((SELECT max(ended_at) FROM extraction_runs), (SELECT max(processed_at) FROM source_windows)) AS at`)).rows[0]
     const lastError = (await hub.db.query<{ error_code: string }>(`SELECT error_code FROM extraction_runs WHERE error_code IS NOT NULL ORDER BY started_at DESC LIMIT 1`)).rows[0]
     const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
     const counts = (await hub.db.query<{ kind: string; n: string }>(`SELECT kind, count(*)::text AS n FROM candidates WHERE created_at >= $1 GROUP BY kind`, [dayStart.getTime()])).rows
@@ -305,10 +309,9 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
         ORDER BY w.closed_at DESC, w.id LIMIT 5`)).rows
     const recentCandidates = (await hub.db.query<{ id: string; kind: string; title: string; status: string; created_at: number }>(
       `SELECT id, kind, title, status, created_at FROM candidates ORDER BY created_at DESC, id DESC LIMIT 5`)).rows
-    const st = await d.worker?.status()
     return {
-      mode: st?.mode === 'bot' ? 'bot' : 'worker', agentId, name: '监控员', enabled: cfg.AA_EXTRACT_ENABLED, configured: st?.configured ?? false,
-      requestedMode: cfg.AA_MONITOR_MODE, effectiveMode: st?.mode ?? 'idle', botAgentId: cfg.AA_MONITOR_AGENT_ID,
+      mode: isBotMode ? 'bot' : 'worker', agentId, name: '监控员', enabled: cfg.AA_EXTRACT_ENABLED, configured: st?.configured ?? (resolved !== null),
+      requestedMode: cfg.AA_MONITOR_MODE, effectiveMode: st?.mode ?? (isBotMode ? 'bot' : 'idle'), botAgentId: st?.botAgentId ?? cfg.AA_MONITOR_AGENT_ID,
       model: bot?.model ?? cfg.AA_LLM_MODEL, bot,
       queue: { pendingWindows: Number(queue?.pending ?? 0), processingWindows: Number(queue?.processing ?? 0) },
       lastProcessedAt: last?.at ?? undefined, lastError: lastError?.error_code ?? undefined,

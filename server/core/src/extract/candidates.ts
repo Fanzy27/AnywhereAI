@@ -41,16 +41,72 @@ export function viewOf(r: CandidateRow): Candidate {
 }
 
 const normWs = (s: string): string => s.replace(/\s+/g, ' ').trim()
+const normQuote = (s: string): string => normWs(s).toLowerCase()
 
-/** Keep only evidence whose quote really appears in one of the window events (whitespace-insensitive). */
+/** Keep only evidence whose quote really appears in one of the window events (whitespace- and ASCII-case-insensitive). */
 export function verifyEvidence(events: EventRow[], evidence: EvidenceRef[]): EvidenceRef[] {
   const out: EvidenceRef[] = []
   for (const ev of evidence) {
     const source = events.find((e) => String(e.id) === ev.externalId || e.external_id === ev.externalId)
     if (source === undefined) continue
     const quote = ev.quote ?? ''
-    if (quote === '' || !normWs(source.text).includes(normWs(quote))) continue
+    if (quote === '' || !normQuote(source.text).includes(normQuote(quote))) continue
     out.push(ev)
+  }
+  return out
+}
+
+/**
+ * Fill safe defaults for fields already known from the enclosing window (`sourceId`, `confidence`, default todo target,
+ * snake_case aliases on task drafts) before strict Zod validation, so an MCP bot caller is not tripped up by boilerplate.
+ */
+function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw
+  const r = raw as Record<string, unknown>
+  const out: Record<string, unknown> = { ...r }
+  if (typeof out['confidence'] !== 'number') out['confidence'] = 0.8
+  if (Array.isArray(out['evidence'])) {
+    out['evidence'] = out['evidence'].map((ev) => {
+      if (typeof ev !== 'object' || ev === null || Array.isArray(ev)) return ev
+      const e = ev as Record<string, unknown>
+      return {
+        ...e,
+        ...(typeof e['sourceId'] === 'string' && e['sourceId'] !== '' ? {} : { sourceId }),
+        ...(typeof e['external_id'] === 'string' && e['externalId'] === undefined ? { externalId: e['external_id'] } : {}),
+      }
+    })
+    for (const ev of out['evidence'] as Record<string, unknown>[]) {
+      if (ev && typeof ev === 'object') delete ev['external_id']
+    }
+  }
+  if (out['kind'] === 'todo') {
+    if (typeof out['line'] === 'string') out['line'] = { text: out['line'] }
+    else if (out['line'] === undefined && typeof out['text'] === 'string') {
+      out['line'] = { text: out['text'] }
+      delete out['text']
+    }
+    const tgt = (typeof out['target'] === 'object' && out['target'] !== null && !Array.isArray(out['target']))
+      ? (out['target'] as Record<string, unknown>)
+      : {}
+    out['target'] = {
+      path: typeof tgt['path'] === 'string' && tgt['path'].trim() !== '' ? tgt['path'] : 'inbox/tasks',
+      ...(typeof tgt['section'] === 'string' && tgt['section'].trim() !== '' ? { section: tgt['section'] } : {}),
+      base_revision: typeof tgt['base_revision'] === 'number' ? tgt['base_revision'] : 0,
+    }
+  } else if (out['kind'] === 'doc_patch') {
+    if (typeof out['target'] === 'object' && out['target'] !== null && !Array.isArray(out['target'])) {
+      const tgt = out['target'] as Record<string, unknown>
+      if (typeof tgt['base_revision'] !== 'number') out['target'] = { ...tgt, base_revision: 0 }
+    }
+  } else if (out['kind'] === 'task') {
+    if (out['doneWhen'] === undefined && Array.isArray(out['done_when'])) {
+      out['doneWhen'] = out['done_when']
+      delete out['done_when']
+    }
+    if (out['sideEffectsHint'] === undefined && Array.isArray(out['side_effects_hint'])) {
+      out['sideEffectsHint'] = out['side_effects_hint']
+      delete out['side_effects_hint']
+    }
   }
   return out
 }
@@ -76,19 +132,43 @@ export interface InsertCtx {
   verifyEvidence?: boolean | undefined
 }
 
-export interface InsertResult { inserted: Candidate[]; skipped: number; suppressed: number; needsReview: number }
+export interface CandidateSkipReason {
+  index: number
+  code: 'schema' | 'evidence' | 'target' | 'suppressed'
+  message: string
+}
+
+export interface InsertResult {
+  inserted: Candidate[]
+  skipped: number
+  suppressed: number
+  needsReview: number
+  alreadyStored: number
+  reasons: CandidateSkipReason[]
+}
 
 /** Validate + dedupe + persist the drafts of one window. Core-owned: a model suggestion cannot force a duplicate. */
 export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promise<InsertResult> {
   const now = ctx.now ?? Date.now
   const inserted: Candidate[] = []
-  let skipped = 0, suppressed = 0, needsReview = 0
-  for (const raw of drafts) {
+  const reasons: CandidateSkipReason[] = []
+  let skipped = 0, suppressed = 0, needsReview = 0, alreadyStored = 0
+  for (let index = 0; index < drafts.length; index++) {
+    const raw = normalizeDraftInput(drafts[index], ctx.sourceId)
     const parsed = CandidateDraft.safeParse(raw)
-    if (!parsed.success) { skipped++; continue }
+    if (!parsed.success) {
+      skipped++
+      const msg = parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; ')
+      reasons.push({ index, code: 'schema', message: msg || 'invalid candidate shape' })
+      continue
+    }
     const d = parsed.data
     const evidence = ctx.verifyEvidence === false ? d.evidence : verifyEvidence(ctx.events, d.evidence)
-    if (evidence.length === 0) { skipped++; continue }
+    if (evidence.length === 0) {
+      skipped++
+      reasons.push({ index, code: 'evidence', message: 'evidence externalId not in window or quote is not a verbatim substring of the event text' })
+      continue
+    }
 
     // ── target resolution + similarity (Core, not the model) ──────────────────────────────────────────────
     let payload: Record<string, unknown> = d as unknown as Record<string, unknown>
@@ -98,11 +178,11 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
       const target = d.target
       if (!target.create) {
         const known = ctx.structure.docs.find((x) => x.path === target.path)
-        if (known === undefined) { needsReview++; continue }
+        if (known === undefined) { needsReview++; reasons.push({ index, code: 'target', message: `unknown target doc: ${target.path}` }); continue }
         const forbidden = forbiddenTarget(target.path)
-        if (forbidden !== undefined) { needsReview++; continue }
+        if (forbidden !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: forbidden }); continue }
         const current = await getDoc(ctx.db, target.path)
-        if (current === null) { needsReview++; continue }
+        if (current === null) { needsReview++; reasons.push({ index, code: 'target', message: `doc not found: ${target.path}` }); continue }
         similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
         const todoLines = similarTodoLines(current.body, d.patch.text, target.path)
         const dup = decide([...todoLines, ...similar.filter((h) => h.path === target.path)], similar.filter((h) => h.path !== target.path), [], {})
@@ -110,19 +190,20 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
         action = dup.action === 'suppress' ? 'suppress' : 'new'
         payload = { ...d, target: { ...target, base_revision: current.revision } } as unknown as Record<string, unknown>
       } else {
-        if (forbiddenTarget(target.path) !== undefined) { needsReview++; continue }
+        const forbidden = forbiddenTarget(target.path)
+        if (forbidden !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: forbidden }); continue }
         const exists = ctx.structure.docs.find((x) => x.path === target.path)
-        if (exists !== undefined) { needsReview++; continue }
+        if (exists !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: `doc already exists (set create=false): ${target.path}` }); continue }
         similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
         action = 'new'
       }
     } else if (d.kind === 'todo') {
       const chosen = pickTodoDoc(ctx.structure, { ...(d.line.project !== undefined ? { project: d.line.project } : {}), ...(d.target.path !== '' ? { path: d.target.path } : {}) })
-      if (chosen === undefined) { needsReview++; continue }
+      if (chosen === undefined) { needsReview++; reasons.push({ index, code: 'target', message: 'no todo doc found in Vault' }); continue }
       const forbidden = forbiddenTarget(chosen.path)
-      if (forbidden !== undefined || zoneOf(chosen.path) === 'system') { needsReview++; continue }
+      if (forbidden !== undefined || zoneOf(chosen.path) === 'system') { needsReview++; reasons.push({ index, code: 'target', message: forbidden ?? `system target forbidden: ${chosen.path}` }); continue }
       const current = await getDoc(ctx.db, chosen.path)
-      if (current === null) { needsReview++; continue }
+      if (current === null) { needsReview++; reasons.push({ index, code: 'target', message: `todo doc missing: ${chosen.path}` }); continue }
       const todoLines = similarTodoLines(current.body, d.line.text, chosen.path)
       similar = todoLines
       action = decide(todoLines, [], await similarCandidates(ctx.db, ctx.sourceId, d.line.text), { duplicateAt: 0.86 }).action
@@ -136,17 +217,21 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
     const dedupe: DedupeInfo = { hits: (similar ?? []).slice(0, 6).map((h) => ({ path: h.path, ...(h.section !== undefined ? { section: h.section } : {}), score: h.score, ...(h.excerpt !== undefined ? { excerpt: h.excerpt } : {}) })), action }
     const idem = createHash('sha256').update([ctx.sourceId, ctx.windowId, d.kind, normWs(draftText(d))].join('\u0000')).digest('hex')
     const status = action === 'suppress' ? 'superseded' : 'pending'
-    if (action === 'suppress') suppressed++
+    if (action === 'suppress') {
+      suppressed++
+      const top = dedupe.hits[0]
+      reasons.push({ index, code: 'suppressed', message: top ? `duplicate of ${top.path} (score ${String(top.score)})` : 'duplicate candidate suppressed' })
+    }
     const r = await ctx.db.query<CandidateRow>(
       `INSERT INTO candidates(id, source_id, window_id, kind, title, payload, confidence, evidence, dedupe, status, idempotency_key, created_at, expires_at)
        VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13)
        ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
       [newId('cand'), ctx.sourceId, ctx.windowId, d.kind, d.title, JSON.stringify(payload), d.confidence, JSON.stringify(evidence), JSON.stringify(dedupe), status, idem, now(), now() + 30 * 86_400_000])
     const row = r.rows[0]
-    if (row === undefined) { skipped++; continue }
+    if (row === undefined) { skipped++; alreadyStored++; continue }
     if (status === 'pending') inserted.push(viewOf(row))
   }
-  return { inserted, skipped, suppressed, needsReview }
+  return { inserted, skipped, suppressed, needsReview, alreadyStored, reasons }
 }
 
 // ── reading ────────────────────────────────────────────────────────────────────────────────────────────────

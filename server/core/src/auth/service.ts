@@ -179,6 +179,43 @@ export class AuthService {
     return { token: tok.raw, tokenId }
   }
 
+  /**
+   * Issue or rotate an agent-scoped read token for an internal sub-bot (such as `监控员`).
+   * Attaches to the calling Chief's device (or an existing non-revoked device when called by admin) so no synthetic
+   * device row leaks into `/api/v1/devices`, and revokes older tokens for the same `agentId`.
+   */
+  async issueMonitorBotToken(by: Principal, agentId: string): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    const t = this.now()
+    const tok = this.mintToken()
+    const tokenId = newId('tok')
+    const deviceId = await this.db.tx(async (c) => {
+      let devId: string
+      if (by.kind === 'token') {
+        devId = by.deviceId
+      } else {
+        const existing = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY (node_hello IS NOT NULL) DESC, created_at ASC LIMIT 1`)).rows[0]
+        if (existing) {
+          devId = existing.id
+        } else {
+          devId = 'dev_monitor_internal'
+          await c.query(
+            `INSERT INTO devices(id, name, platform, info, created_at) VALUES ($1, 'Monitor Bot Internal', 'linux', '{"internal":true}', $2)
+               ON CONFLICT (id) DO UPDATE SET revoked_at=NULL, revoked_reason=NULL`,
+            [devId, t])
+        }
+      }
+      await c.query(
+        `UPDATE device_tokens SET revoked_at=$2, revoked_reason='rotated' WHERE agent_scope=true AND agent_id=$1 AND revoked_at IS NULL`,
+        [agentId, t])
+      await c.query(
+        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id) VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6)`,
+        [tokenId, devId, tok.hash, tok.prefix, t, agentId])
+      return devId
+    })
+    return { token: tok.raw, tokenId, deviceId }
+  }
+
   // ── token verification ──────────────────────────────────────────────────────────────────────────────────────
   private mintToken(): { raw: string; hash: string; prefix: string } {
     const raw = 'aat_' + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')

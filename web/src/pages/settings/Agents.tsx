@@ -9,6 +9,8 @@ import { setupValue, type ScanAgent } from '../../lib/setup'
 import { useLiveMode, hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { wireAgentId } from '../../lib/api/mappers'
+import { useMonitor } from '../../lib/api/monitor'
+import { isMonitorAgent } from '../../features/chat/botUi'
 import { useLiveAgents } from '../../features/live/useLive'
 import { errText } from '../../features/live/errors'
 import { ModelConfiguration } from './ModelConfiguration'
@@ -18,6 +20,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const { toast } = useStore()
   const liveOn = useLiveMode()
   const liveAgents = useLiveAgents()
+  const monitorAgentId = useMonitor().data?.agentId ?? null
 
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [busy, setBusy] = useState(false)
@@ -82,7 +85,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
   const manageRow = (a: (typeof liveAgents.data)[number]): { kind: string; action?: 'delete' | 'disconnect'; engine?: string } => {
     if (a.kind === 'super') return { kind: t('settings.agents.kind.super') }
-    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), action: 'delete' }
+    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), ...(isMonitorAgent(a, monitorAgentId) ? {} : { action: 'delete' as const }) }
     const engine = a.id.split(':').pop() ?? a.id
     const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && (engine === 'claude' || engine === 'codex')
     return { kind: t(`settings.agents.kind.${a.kind}`), ...(isLocalCli ? { action: 'disconnect' as const, engine } : {}) }

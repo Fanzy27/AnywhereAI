@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, ensureBotTools, makeCreateBot, planBotAgentSync, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, ensureBotTools, ensureMonitorBot, makeCreateBot, planBotAgentSync, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot } from '../runtime/bot-host.mjs'
 
 /** Fresh per-test DS-Bot state view: the Chief plus two user Bots (one with an earlier part). */
 const bots = () => [
@@ -158,3 +158,46 @@ test('removeMissingBotAgents drops deleted server Bots but keeps the chief and C
   assert.deepEqual(agents.map(a => a.id), ['chief', 'cli-1', 'bot-1'])
   assert.equal(removeMissingBotAgents({ agents, bots: [{ id: 'chief-bot', name: 'Anywhere' }, { id: 'bot-1', name: 'Keep' }] }), false, 'a second pass is a no-op')
 })
+
+test('ensureMonitorBot creates 监控员 once, reuses it on restart, and fetches its restricted hub token', async () => {
+  const stored: any[] = [{ id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' }]
+  const calls: Array<{ endpoint: string; payload: any }> = []
+  const hubCalls: Array<{ url: string; body: any; auth: string }> = []
+  const api = async (endpoint: string, payload: any = {}) => {
+    calls.push({ endpoint, payload })
+    if (endpoint === 'state') return { bots: stored }
+    if (endpoint === 'create-bot') {
+      const created = { id: 'bot-mon-1', sessionId: 'sess-mon-1', ...payload }
+      stored.push(created)
+      return created
+    }
+    return true
+  }
+  const fetchImpl = async (url: string, init: any) => {
+    hubCalls.push({ url, body: JSON.parse(init.body), auth: init.headers.authorization })
+    return { ok: true, json: async () => ({ agentId: 'bot-mon-1', token: 'aat_monitor_restricted' }) }
+  }
+  const first = await ensureMonitorBot({
+    api, provider: 'deepseek-official', defaultModel: 'deepseek-flash',
+    monitorInstructions: '只读监控指令', workDir: '/tmp/ws',
+    hubUrl: 'http://127.0.0.1:8787/', chiefToken: 'aat_chief_main', fetchImpl: fetchImpl as any,
+  })
+  assert.equal(first.monitorAgentId, 'bot-mon-1')
+  assert.equal(first.monitorToken, 'aat_monitor_restricted')
+  assert.equal(first.bot.name, MONITOR_BOT_NAME)
+  assert.equal(first.bot.role, DEFAULT_BOT_ROLE)
+  assert.equal(hubCalls.length, 1)
+  assert.equal(hubCalls[0]!.url, 'http://127.0.0.1:8787/api/v1/chief/monitor-bot')
+  assert.deepEqual(hubCalls[0]!.body, { agentId: 'bot-mon-1' })
+
+  // Restart: existing `监控员` is reused without calling create-bot again
+  const createCountBefore = calls.filter(c => c.endpoint === 'create-bot').length
+  const second = await ensureMonitorBot({
+    api, provider: 'deepseek-official', defaultModel: 'deepseek-flash',
+    monitorInstructions: '只读监控指令', workDir: '/tmp/ws',
+    hubUrl: 'http://127.0.0.1:8787', chiefToken: 'aat_chief_main', fetchImpl: fetchImpl as any,
+  })
+  assert.equal(second.monitorAgentId, 'bot-mon-1')
+  assert.equal(calls.filter(c => c.endpoint === 'create-bot').length, createCountBefore)
+})
+

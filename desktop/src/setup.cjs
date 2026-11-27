@@ -180,14 +180,26 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         }
         const dst = new URL(target + u.pathname + u.search),
           mod = dst.protocol === "https:" ? https : http;
+        const isSse =
+          String(req.headers.accept ?? "").includes("text/event-stream") ||
+          u.pathname.endsWith("/stream") ||
+          u.pathname === "/api/v1/client/events";
         const headers = { ...req.headers, host: dst.host };
         delete headers.origin;
         delete headers.cookie;
         delete headers.referer;
+        if (isSse) {
+          delete headers["accept-encoding"];
+          req.socket?.setTimeout?.(0);
+          res.socket?.setTimeout?.(0);
+          res.socket?.setNoDelay?.(true);
+        }
         const proxy = mod.request(dst, { method: req.method, headers }, (r) => {
           res.writeHead(r.statusCode, r.headers);
+          if (isSse) res.flushHeaders?.();
           r.pipe(res);
         });
+        if (isSse) proxy.setTimeout(0);
         proxy.on("error", () => {
           if (!res.headersSent) res.writeHead(502);
           res.end();
@@ -359,6 +371,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     const channel = new ipc.HostChannel(child, { onExit: () => { if (dshAdapter?.channel === channel) void stopManager().catch(()=>{}); }, onMessage: (m) => { if (m && m.type === 'dsh-web' && typeof m.url === 'string') dshWebUrl = m.url } });
     dshAdapter = mod.createDshAdapter({channel,DraftEmitter:node.DraftEmitter,model:m.model,role:data.mode==='local'?'chief':'agent',forkSupported:data.mode!=='local',observeVault:p=>manager.observeVault(p)});
     dshAdapter.channel = channel;
+    dshAdapter.mod = mod;
+    dshAdapter.node = node;
+    dshAdapter.manager = manager;
     dshSignature = signature;
     return dshAdapter;
   }
@@ -914,7 +929,21 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     for (const id of data.agentIds ?? []) {
       if (id === 'dsh') {
         if (!data.model) continue;
-        result.push({ id: 'dsh', name: data.mode === 'local' ? 'Anywhere' : 'DSH', kind: data.mode === 'local' ? 'super' : 'cli', model: data.model.model, eagerResume: true, adapter: await makeDshAdapter() });
+        const dsh = await makeDshAdapter();
+        result.push({ id: 'dsh', name: data.mode === 'local' ? 'Anywhere' : 'DSH', kind: data.mode === 'local' ? 'super' : 'cli', model: data.model.model, eagerResume: true, adapter: dsh });
+        if (data.mode === 'local' && dsh.channel) {
+          const ready = await dsh.channel.ready.catch(() => null);
+          for (const b of Array.isArray(ready?.bots) ? ready.bots : []) {
+            if (!b?.id || b.name === 'Chief' || b.role !== 'AnywhereAI Bot') continue;
+            result.push({
+              id: b.id,
+              name: b.name || b.id,
+              kind: 'server-bot',
+              model: b.model || data.model.model,
+              adapter: dsh.mod.createDshAdapter({ channel: dsh.channel, DraftEmitter: dsh.node.DraftEmitter, model: b.model || data.model.model, role: 'chief', fixedBotId: b.id, forkSupported: false, observeVault: p => dsh.manager.observeVault(p) }),
+            });
+          }
+        }
         continue;
       }
       // Generic ACP dialect agents (OpenCode, Grok, Cursor, Kimi, Copilot, Hermes, Qwen Code, CodeBuddy, Kiro, Goose, Cline, Devin, Droid, OMP, Auggie, Kilo).
