@@ -21,7 +21,7 @@ import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
-import { Button, Dot, EmptyState, IconButton, Overlay, Skeleton, cx, platformIcon } from '../../ui'
+import { BrandIcon, Button, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, platformIcon } from '../../ui'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
@@ -744,6 +744,9 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
 }
 
 function AgentIcon({ agent }: { agent?: Agent }) {
+  // Device CLIs show their vendor's mark (Claude, Codex, DeepSeek); platform agents keep the generic glyphs.
+  const brand = brandOfAgent(agent)
+  if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} size={18} /></span>
   const Icon = agent?.kind === 'super' ? Sparkles : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <span className="chat-agent-icon" aria-hidden><Icon size={18} strokeWidth={1.75} /></span>
 }

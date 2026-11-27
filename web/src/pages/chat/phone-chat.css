@@ -27,7 +27,7 @@
 
 /* identity colours (shared with session icons) */
 .tone-chief { background: linear-gradient(135deg, #2f3e5c, #6b5b95); }
-.tone-claude { background: #c1673e; } .tone-codex { background: #1f2328; } .tone-dsh { background: #3d6b7d; }
+.tone-claude { background: #d97757; } .tone-codex { background: #1f2328; } .tone-dsh { background: #4d6bfe; }
 .tone-teal { background: #3d6b7d; } .tone-green { background: #3f6b52; } .tone-slate { background: #5d646d; }
 .tone-add { background: var(--surface-3); color: var(--text-2); }
 :root[data-theme="dark"] .tone-codex { background: #3a3d43; }

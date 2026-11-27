@@ -29,14 +29,16 @@ import {
   type SourceSubject,
   type SubjectKind,
 } from '../../lib/api/sources'
-import { Button, EmptyState, Overlay, ConfirmDialog, cx } from '../../ui'
+import { BrandIcon, Button, EmptyState, Overlay, ConfirmDialog, cx, type IconComponent } from '../../ui'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
 import { chatMetadata, scopeImport } from './importScope'
 import { MonitorCard } from '../../features/extraction/MonitorCard'
 import './sources.css'
 const KINDS: SourceKind[] = ['wechat', 'feishu', 'meeting', 'email', 'webhook']
-const ICONS = {
-  wechat: MessageCircle,
+/** WeChat shows its own mark (ui/brands.tsx); Feishu has no openly licensed mark, so it keeps a generic glyph. */
+const WeChatMark: IconComponent = ({ size = 16, className }) => <BrandIcon brand="wechat" variant="mono" size={size} className={className} />
+const ICONS: Record<string, IconComponent> = {
+  wechat: WeChatMark,
   feishu: MessageCircle,
   meeting: Mic,
   email: Mail,

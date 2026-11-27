@@ -12,7 +12,7 @@ import type { Agent, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { cx } from '../../ui'
+import { BrandIcon, brandOfAgent, cx } from '../../ui'
 import { chatListSessions, isBot } from '../../features/chat/botUi'
 import { sessionTitle } from '../../features/chat/sessionTitle'
 import { createPortal } from 'react-dom'
@@ -31,6 +31,9 @@ export function agentTone(agent?: Agent): string {
   return 'tone-slate'
 }
 function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
+  // Vendor mark in white on the vendor-coloured avatar (Claude, Codex, DeepSeek); our own agents keep their glyphs.
+  const brand = brandOfAgent(agent)
+  if (brand) return <BrandIcon brand={brand} variant="mono" size={Math.round(size * 1.05)} />
   const Icon = agent?.kind === 'super' ? Sparkles : agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <Icon size={size} strokeWidth={1.9} aria-hidden />
 }

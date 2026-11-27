@@ -122,3 +122,17 @@ web/src/features/chat/Transcript.tsx and chat-ext.css follow DeepSeek
 ui-chat TurnProcessNodeView, TurnTailNodeView, ReasoningRow, ChatView and
 MessageIconActions; MIT, Copyright (c) 2026 DeepSeek. Retained license:
 web/src/features/chat/DSH-UI-LICENSE.txt. Platform event/transport state retained.
+
+------------------------------------------------------------------------------------------------------------------
+Brand marks for connected agents, model providers, device platforms and sources  (web/src/ui/brands/*.svg)
+------------------------------------------------------------------------------------------------------------------
+@lobehub/icons-static-svg 1.106.0  —  MIT License, Copyright (c) LobeHub  (https://github.com/lobehub/lobe-icons)
+  Used:  claude, claude-color, codex, codex-color, deepseek, deepseek-color, openai, anthropic
+simple-icons 16.38.1  —  CC0-1.0  (https://github.com/simple-icons/simple-icons)
+  Used:  apple, android, linux, wechat
+What:      COPIED single SVG files; only the outer <svg> attributes were normalised (title/width/height/style removed,
+           aria-hidden added, `fill="currentColor"` for the simple-icons marks). Paths are unchanged.
+Note:      The marks are trademarks of their owners (Anthropic, OpenAI, DeepSeek, Apple, Google, the Linux Foundation /
+           Larry Ewing, Tencent). They are shown only to identify the integration they stand for (nominative use), are
+           not modified, and do not imply endorsement. Windows and Feishu have no openly licensed mark in these sets and
+           keep generic icons.
