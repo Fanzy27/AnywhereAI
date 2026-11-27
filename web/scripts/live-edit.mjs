@@ -1,0 +1,87 @@
+// Self-check for the live document editor's pure helpers (src/pages/docs/liveEdit.ts) and block line ranges (markdown.tsx parseLines).
+// Run: node scripts/live-edit.mjs. Bundles TS in memory with esbuild.
+import { build } from 'esbuild'
+import assert from 'node:assert/strict'
+
+const load = async (rel) => {
+  const out = await build({ entryPoints: [new URL(rel, import.meta.url).pathname], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent', define: { 'import.meta.env': '{}' } })
+  return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+}
+const L = await load('../src/pages/docs/liveEdit.ts')
+const T = await load('../../packages/docs/src/mdTodos.ts')
+
+let n = 0
+const ok = (name, fn) => { fn(); n++; console.log('✓ ' + name) }
+
+const todoLine = '- [ ] 补交叉实验 @due(2026-11-20) <!-- todo:t1 state=running sessions=se_cc1 -->'
+ok('machine comments are split off and put back byte-for-byte', () => {
+  const h = L.splitHidden(todoLine)
+  assert.equal(h.text, '- [ ] 补交叉实验 @due(2026-11-20)')
+  assert.equal(h.text + h.tail, todoLine)
+  assert.equal(L.joinHidden(h.text, h.tail), todoLine)
+  assert.equal(L.joinHidden('- [ ] 补交叉实验和消融 @due(2026-11-20)', h.tail), '- [ ] 补交叉实验和消融 @due(2026-11-20) <!-- todo:t1 state=running sessions=se_cc1 -->')
+  const agent = '一段话 <!-- agent:整理@35m -->'
+  assert.deepEqual(L.splitHidden(agent), { text: '一段话', tail: ' <!-- agent:整理@35m -->' })
+  // a comment in the middle of the text is prose, not a tail
+  const mid = 'a <!-- todo:x --> b'
+  assert.deepEqual(L.splitHidden(mid), { text: mid, tail: '' })
+  // two trailing comments both hide; the text between them would not
+  assert.equal(L.splitHidden('x <!-- event:e1 --> <!-- agent:a@1m -->').text, 'x')
+  assert.equal(L.splitHidden('<!-- todo:x -->').tail, '')
+})
+ok('an edited todo keeps its id: mdTodos still parses the same todo', () => {
+  const h = L.splitHidden(todoLine)
+  const edited = L.joinHidden(h.text.replace('补交叉实验', '补交叉实验（第二轮）'), h.tail)
+  const before = T.parseTodos('inbox/tasks', todoLine)[0], after = T.parseTodos('inbox/tasks', edited)[0]
+  assert.equal(after.id, before.id)
+  assert.equal(after.state, 'running')
+  assert.deepEqual(after.sessionIds, ['se_cc1'])
+  assert.equal(after.text, '补交叉实验（第二轮）')
+})
+ok('tails follow their lines across inserts, splits and deletes', () => {
+  const prev = ['- [ ] a', '- [ ] b', '- [ ] c'], tails = [' <!-- todo:a -->', ' <!-- todo:b -->', ' <!-- todo:c -->']
+  assert.deepEqual(L.remapTails(prev, tails, ['- [ ] a', '- [ ] new', '- [ ] b', '- [ ] c']), [tails[0], '', tails[1], tails[2]])
+  assert.deepEqual(L.remapTails(prev, tails, ['- [ ] a', '- [ ] c']), [tails[0], tails[2]])
+  assert.deepEqual(L.remapTails(['- [ ] ab'], [' <!-- todo:x -->'], ['- [ ] a', '- [ ] b']), [' <!-- todo:x -->', ''])
+  assert.deepEqual(L.remapTails(['abc'], [' <!-- todo:x -->'], ['']), [' <!-- todo:x -->'])   // kept while the line is momentarily empty
+  assert.equal(L.joinHidden('', ' <!-- todo:x -->'), '')                                 // … but not written
+})
+ok('three-way merge: edits on different lines both apply; the same line conflicts', () => {
+  const base = 'a\nb\nc\nd'
+  assert.equal(L.merge3(base, 'a\nB\nc\nd', 'a\nb\nc\nD'), 'a\nB\nc\nD')
+  assert.equal(L.merge3(base, 'a\nb\nc\nD', 'A\nb\nc\nd'), 'A\nb\nc\nD')
+  assert.equal(L.merge3(base, 'a\nB\nc\nd', 'a\nb2\nc\nd'), null)
+  assert.equal(L.merge3(base, base, 'x'), 'x')
+  assert.equal(L.merge3(base, 'x', base), 'x')
+  assert.equal(L.merge3(base, 'a\nb\nc\nd\ne', 'a\nb\nc\nd\nf'), null)   // both appended: order unknown
+  assert.equal(L.merge3(base, 'a\nB\nc\nd', 'a\nb\nc\nd\nz'), 'a\nB\nc\nd\nz')
+})
+ok('relocate finds the block nearest to where it was', () => {
+  assert.equal(L.relocate(['x', 'p', 'y', 'p'], ['p'], 3), 3)
+  assert.equal(L.relocate(['new', 'x', 'p'], ['p'], 1), 2)
+  assert.equal(L.relocate(['x'], ['gone'], 0), -1)
+})
+ok('caret lands where the rendered text was clicked', () => {
+  assert.equal(L.caretFromRendered('## 目标', ''), 3)
+  assert.equal(L.caretFromRendered('## 项目目标', '项目'), 5)
+  assert.equal(L.caretFromRendered('- [ ] 写 **周报** 草稿', '写 周报'), '- [ ] 写 **周报'.length)
+  assert.equal(L.caretFromRendered('见 [[projects/alpha|Alpha]] 的说明', '见 Alpha'), '见 [[projects/alpha|Alpha'.length)
+})
+ok('Enter in a list item continues the list; Enter on an empty item ends it', () => {
+  assert.deepEqual(L.splitListItem('- [x] 读论文后半', 7), { current: '- [x] 读', next: '- [ ] 论文后半', nextCaret: 6 })
+  assert.deepEqual(L.splitListItem('3. 第三步', 6), { current: '3. 第三步', next: '4. ', nextCaret: 3 })
+  assert.deepEqual(L.splitListItem('  - [ ] ', 8), { end: '  ' })
+  assert.deepEqual(L.splitListItem('- [ ] 写回复 @due(2026-12-01)', 0), { above: '- [ ] ' })
+  assert.deepEqual(L.splitListItem('- [ ] 写回复', 6), { above: '- [ ] ' })
+})
+ok('checkbox toggle flips only the box', () => {
+  assert.equal(L.toggleTaskLine(todoLine), todoLine.replace('[ ]', '[x]'))
+  assert.equal(L.toggleTaskLine(L.toggleTaskLine(todoLine)), todoLine)
+  assert.equal(L.toggleTaskLine('普通一行 [ ]'), '普通一行 [ ]')
+})
+ok('only issues the edit introduced block autosave', () => {
+  const base = [{ code: 'E_SECTION_MISSING', params: { zh: '目标' } }]
+  assert.deepEqual(L.newIssues(base, base), [])
+  assert.equal(L.newIssues([...base, { code: 'E_TASK_FORMAT', params: { found: '- [ ]' } }], base).length, 1)
+})
+console.log(`live-edit: ${n} checks passed`)

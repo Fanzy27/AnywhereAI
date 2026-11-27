@@ -31,52 +31,61 @@ const takeMark = (line: string): { text: string; mark?: Mark } => {
 }
 
 /* ============================== parsing ============================== */
-interface ListItem { text: string; depth: number; task?: boolean; done?: boolean; mark?: Mark; line: number; ordered: boolean }
-type Block =
+interface ListItem { text: string; depth: number; task?: boolean; done?: boolean; mark?: Mark; line: number; ordered: boolean; num?: number }
+/** Every block carries its 0-based source line range [from, to] so the live editor can swap exactly those lines for a textarea. */
+export type Block =
   | { k: 'h'; level: number; text: string; mark?: Mark; from: number; to: number }
   | { k: 'p'; lines: string[]; mark?: Mark; from: number; to: number }
-  | { k: 'list'; items: ListItem[]; ordered: boolean }
+  | { k: 'list'; items: ListItem[]; ordered: boolean; from: number; to: number }
   | { k: 'quote'; callout?: 'agent' | 'info' | 'warn'; title?: string; paras: string[][]; mark?: Mark; from: number; to: number }
-  | { k: 'code'; lang: string; text: string }
-  | { k: 'query'; text: string }
+  | { k: 'code'; lang: string; text: string; from: number; to: number }
+  | { k: 'query'; text: string; from: number; to: number }
   | { k: 'table'; head: string[]; rows: string[][]; mark?: Mark; from: number; to: number }
-  | { k: 'hr' }
+  | { k: 'hr'; from: number; to: number }
 
 const isTableSep = (s: string) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(s) && s.includes('-')
 const cells = (s: string) => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
 const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
 const startsBlock = (s: string) => /^(#{1,6}\s|\s*```|\s*>|\s*([-*+]|\d+[.)])\s)/.test(s)
 
-export function parseBlocks(body: string): Block[] {
-  const lines = body.split('\n')
+/** First body line (0-based) after the frontmatter, or 0 when there is none / it is unclosed. */
+export function bodyStart(body: string): number {
   const fm = parseFrontmatter(body)
-  let i = fm && 'end' in fm ? fm.end + 1 : 0
+  return fm && 'end' in fm ? fm.end + 1 : 0
+}
+export function parseBlocks(body: string): Block[] {
+  return parseLines(body.split('\n'), bodyStart(body), Infinity)
+}
+/** Parse lines[start, end) into blocks; line numbers stay absolute. */
+export function parseLines(lines: string[], start: number, end: number): Block[] {
+  const stop = Math.min(end, lines.length)
+  let i = start
   const out: Block[] = []
-  while (i < lines.length) {
+  while (i < stop) {
     const line = lines[i]
     if (!line.trim()) { i++; continue }
 
     const fo = fenceOpen(line)
     if (fo) {
-      const buf: string[] = []; i++
-      while (i < lines.length && !fenceClose(lines[i], fo.len)) buf.push(lines[i++])
-      i++
-      out.push(fo.info === 'query' ? { k: 'query', text: buf.join('\n') } : { k: 'code', lang: fo.info, text: buf.join('\n') })
+      const from = i; const buf: string[] = []; i++
+      while (i < stop && !fenceClose(lines[i], fo.len)) buf.push(lines[i++])
+      const to = Math.min(i, stop - 1); i++
+      out.push(fo.info === 'query' ? { k: 'query', text: buf.join('\n'), from, to } : { k: 'code', lang: fo.info, text: buf.join('\n'), from, to })
       continue
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/)
     if (h) { const { text, mark } = takeMark(h[2]); out.push({ k: 'h', level: h[1].length, text, mark, from: i, to: i }); i++; continue }
-    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push({ k: 'hr' }); i++; continue }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { out.push({ k: 'hr', from: i, to: i }); i++; continue }
 
-    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+    if (line.includes('|') && i + 1 < stop && isTableSep(lines[i + 1])) {
       const from = i; const head = cells(line); i += 2
       const rows: string[][] = []; let mark: Mark | undefined
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) { const r = takeMark(lines[i]); mark = r.mark ?? mark; rows.push(cells(r.text)); i++ }
+      while (i < stop && lines[i].includes('|') && lines[i].trim()) { const r = takeMark(lines[i]); mark = r.mark ?? mark; rows.push(cells(r.text)); i++ }
       out.push({ k: 'table', head, rows, mark, from, to: i - 1 }); continue
     }
     if (/^\s*>/.test(line)) {
       const from = i; const raw: string[] = []
-      while (i < lines.length && /^\s*>/.test(lines[i])) raw.push(lines[i++].replace(/^\s*>\s?/, ''))
+      while (i < stop && /^\s*>/.test(lines[i])) raw.push(lines[i++].replace(/^\s*>\s?/, ''))
       let callout: 'agent' | 'info' | 'warn' | undefined, title: string | undefined
       const c = raw[0].match(/^\[!(agent|info|warn)\]\s*(.*)$/i)
       if (c) { callout = c[1].toLowerCase() as typeof callout; title = c[2].trim() || undefined; raw.shift() }
@@ -85,21 +94,21 @@ export function parseBlocks(body: string): Block[] {
       out.push({ k: 'quote', callout, title, paras: paras.filter((p) => p.length), mark, from, to: i - 1 }); continue
     }
     if (LIST_RE.test(line)) {
-      const items: ListItem[] = []
+      const items: ListItem[] = []; const from = i
       const ordered = /^\s*\d/.test(line)
-      while (i < lines.length && LIST_RE.test(lines[i])) {
+      while (i < stop && LIST_RE.test(lines[i])) {
         const m = lines[i].match(LIST_RE)!
         let { text, mark } = takeMark(m[3]); let task: boolean | undefined, done: boolean | undefined
         const tk = text.match(/^\[( |x|X)\]\s+(.*)$/)
         if (tk) { task = true; done = tk[1].toLowerCase() === 'x'; text = tk[2] }
-        items.push({ text, depth: Math.min(3, Math.floor(m[1].length / 2)), task, done, mark, line: i, ordered: /\d/.test(m[2]) })
+        items.push({ text, depth: Math.min(3, Math.floor(m[1].length / 2)), task, done, mark, line: i, ordered: /\d/.test(m[2]), ...(/\d/.test(m[2]) ? { num: parseInt(m[2], 10) } : {}) })
         i++
       }
-      out.push({ k: 'list', items, ordered }); continue
+      out.push({ k: 'list', items, ordered, from, to: i - 1 }); continue
     }
     // paragraph: consecutive lines; a line that carries an agent marker closes the paragraph
     const from = i; const buf: string[] = []; let mark: Mark | undefined
-    while (i < lines.length && lines[i].trim() && !(buf.length && (startsBlock(lines[i]) || (lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))))) {
+    while (i < stop && lines[i].trim() && !(buf.length && (startsBlock(lines[i]) || (lines[i].includes('|') && i + 1 < stop && isTableSep(lines[i + 1]))))) {
       const x = takeMark(lines[i]); buf.push(x.text); i++
       if (x.mark) { mark = x.mark; break }
     }
@@ -138,14 +147,14 @@ export function Inline({ text, ctx }: { text: string; ctx: MdCtx }): ReactNode {
 }
 
 /* ============================== agent provenance ============================== */
-function AgentWrap({ as: Tag = 'div', mark, from, to, ctx, className, children }: { as?: 'div' | 'li' | 'blockquote'; mark: Mark; from: number; to: number; ctx: MdCtx; className?: string; children: ReactNode }) {
+function AgentWrap({ as: Tag = 'div', mark, from, to, ctx, className, data, children }: { as?: 'div' | 'li' | 'blockquote'; mark: Mark; from: number; to: number; ctx: MdCtx; className?: string; data?: Record<string, string | number>; children: ReactNode }) {
   const t = useT(); const lang = useLang()
   const [hover, setHover] = useState(false)
   const [pin, setPin] = useState(false)
   const open = hover || pin
   const when = relTime(new Date(NOW.getTime() - mark.min * 60000).toISOString(), lang)
   return (
-    <Tag className={cx('docs-ab', className, open && 'is-open')} tabIndex={0}
+    <Tag className={cx('docs-ab', className, open && 'is-open')} tabIndex={0} {...data}
       onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
       onClick={(e) => { if (!(e.target as HTMLElement).closest('button, a')) setPin((p) => !p) }}
       onKeyDown={(e) => { if (e.key === 'Escape') setPin(false); else if (e.key === 'Enter' && e.target === e.currentTarget) setPin((p) => !p) }}
@@ -201,61 +210,77 @@ export function QueryBlock({ text }: { text: string }) {
 }
 
 /* ============================== render ============================== */
+/** Hooks the live editor (LiveDoc.tsx) passes in: every block gets a wrapper carrying its line range, task boxes become real checkboxes. */
+export interface LiveHooks {
+  onToggleTask: (line: number) => void
+}
+
 export function Markdown({ body, ctx }: { body: string; ctx: MdCtx }) {
+  return <div className="docs-md"><MdBlocks blocks={parseBlocks(body)} ctx={ctx} /></div>
+}
+
+export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; live?: LiveHooks }) {
   const t = useT()
-  const blocks = parseBlocks(body)
   return (
-    <div className="docs-md">
-      {blocks.map((b, bi) => {
-        switch (b.k) {
-          case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe key={bi} mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
-          case 'p': return <Maybe key={bi} mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
-          case 'hr': return <hr key={bi} className="hr" />
-          case 'code': return <pre key={bi} className="docs-pre scroll-x" tabIndex={0}><code>{b.text}</code></pre>
-          case 'query': return <QueryBlock key={bi} text={b.text} />
-          case 'list': {
-            const L = (b.ordered ? 'ol' : 'ul') as 'ul'
-            return (
-              <L key={bi} className={cx('docs-list', b.items.some((x) => x.task) && 'docs-tasks')}>
-                {b.items.map((it, ii) => {
-                  const inner = (
-                    <>
-                      {it.task && <span className={cx('docs-cb', it.done && 'is-done')} role="img" aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open')}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</span>}
-                      <span className={cx('docs-li-t', it.done && 'docs-struck')}><Inline text={it.text} ctx={ctx} /></span>
-                    </>
-                  )
-                  const cls = cx('docs-li', `docs-d${it.depth}`, it.task && 'is-task')
-                  return it.mark
-                    ? <AgentWrap key={ii} as="li" mark={it.mark} from={it.line} to={it.line} ctx={ctx} className={cls}>{inner}</AgentWrap>
-                    : <li key={ii} className={cls}>{inner}</li>
-                })}
-              </L>
-            )
-          }
-          case 'quote': {
-            const Ic = b.callout === 'agent' ? Sparkles : b.callout === 'warn' ? TriangleAlert : Info
-            const content = (
-              <>
-                {b.callout && <div className="docs-callout-t"><Ic size={14} aria-hidden /> <span>{b.title ?? t(`docs.callout.${b.callout}`)}</span></div>}
-                {b.paras.map((p, pi) => <p key={pi} className="docs-p">{p.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p>)}
-              </>
-            )
-            const cls = cx('docs-quote', b.callout && `docs-callout docs-callout-${b.callout}`)
-            return b.mark
-              ? <AgentWrap key={bi} as="blockquote" mark={b.mark} from={b.from} to={b.to} ctx={ctx} className={cls}>{content}</AgentWrap>
-              : <blockquote key={bi} className={cls}>{content}</blockquote>
-          }
-          case 'table':
-            return (
-              <Maybe key={bi} mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
-                <div className="docs-tablewrap scroll-x" tabIndex={0} role="region" aria-label={t('docs.table')}>
-                  <table className="docs-table"><thead><tr>{b.head.map((c, ci) => <th key={ci}><Inline text={c} ctx={ctx} /></th>)}</tr></thead>
-                    <tbody>{b.rows.map((r, ri) => <tr key={ri}>{r.map((c, ci) => <td key={ci}><Inline text={c} ctx={ctx} /></td>)}</tr>)}</tbody></table>
-                </div>
-              </Maybe>
-            )
-        }
+    <>
+      {blocks.map((b) => {
+        const el = renderBlock(b)
+        return live
+          ? <div key={b.from} className={cx('docs-live-b', `is-${b.k}`)} data-from={b.from} data-to={b.to} data-kind={b.k === 'h' ? `h${b.level}` : b.k}>{el}</div>
+          : <Fragment key={b.from}>{el}</Fragment>
       })}
-    </div>
+    </>
   )
+  function renderBlock(b: Block): ReactNode {
+    switch (b.k) {
+      case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
+      case 'p': return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
+      case 'hr': return <hr className="hr" />
+      case 'code': return <pre className="docs-pre scroll-x" tabIndex={live ? undefined : 0}><code>{b.text}</code></pre>
+      case 'query': return <QueryBlock text={b.text} />
+      case 'list': {
+        const cls = cx('docs-list', b.items.some((x) => x.task) && 'docs-tasks')
+        const items = b.items.map((it) => {
+              const box = it.task && (live
+                ? <button type="button" className={cx('docs-cb', 'is-live', it.done && 'is-done')} role="checkbox" aria-checked={!!it.done} aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open') + ' · ' + it.text.replace(/\s*@\w+\([^)\n]*\)/g, '').trim()}
+                    onClick={() => live.onToggleTask(it.line)}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</button>
+                : <span className={cx('docs-cb', it.done && 'is-done')} role="img" aria-label={t(it.done ? 'docs.task.done' : 'docs.task.open')}>{it.done && <Check size={12} strokeWidth={3} aria-hidden />}</span>)
+              const inner = (
+                <>
+                  {box}
+                  <span className={cx('docs-li-t', it.done && 'docs-struck')}><Inline text={it.text} ctx={ctx} /></span>
+                </>
+              )
+              const liCls = cx('docs-li', `docs-d${it.depth}`, it.task && 'is-task')
+              const data: Record<string, string | number> = live ? { 'data-from': it.line, 'data-to': it.line, 'data-kind': 'li' } : {}
+              return it.mark
+                ? <AgentWrap key={it.line} as="li" mark={it.mark} from={it.line} to={it.line} ctx={ctx} className={liCls} data={data}>{inner}</AgentWrap>
+                : <li key={it.line} className={liCls} {...data}>{inner}</li>
+            })
+        return b.ordered ? <ol className={cls} start={b.items[0]?.num}>{items}</ol> : <ul className={cls}>{items}</ul>
+      }
+      case 'quote': {
+        const Ic = b.callout === 'agent' ? Sparkles : b.callout === 'warn' ? TriangleAlert : Info
+        const content = (
+          <>
+            {b.callout && <div className="docs-callout-t"><Ic size={14} aria-hidden /> <span>{b.title ?? t(`docs.callout.${b.callout}`)}</span></div>}
+            {b.paras.map((p, pi) => <p key={pi} className="docs-p">{p.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p>)}
+          </>
+        )
+        const cls = cx('docs-quote', b.callout && `docs-callout docs-callout-${b.callout}`)
+        return b.mark
+          ? <AgentWrap as="blockquote" mark={b.mark} from={b.from} to={b.to} ctx={ctx} className={cls}>{content}</AgentWrap>
+          : <blockquote className={cls}>{content}</blockquote>
+      }
+      case 'table':
+        return (
+          <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}>
+            <div className="docs-tablewrap scroll-x" tabIndex={live ? undefined : 0} role="region" aria-label={t('docs.table')}>
+              <table className="docs-table"><thead><tr>{b.head.map((c, ci) => <th key={ci}><Inline text={c} ctx={ctx} /></th>)}</tr></thead>
+                <tbody>{b.rows.map((r, ri) => <tr key={ri}>{r.map((c, ci) => <td key={ci}><Inline text={c} ctx={ctx} /></td>)}</tr>)}</tbody></table>
+            </div>
+          </Maybe>
+        )
+    }
+  }
 }

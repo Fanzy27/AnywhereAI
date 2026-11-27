@@ -1,0 +1,447 @@
+// Live (in-place) document editing, Obsidian "live preview" style, without a third-party editor.
+// Own code. The document stays rendered by the existing renderer (markdown.tsx); the block (or list item) under the caret turns into
+// an auto-sized textarea holding exactly that block's Markdown source, everything else stays rendered. Machine comments
+// (`<!-- todo:… -->`, `<!-- event:… -->`, agent markers) are hidden from the textarea and put back on save (liveEdit.ts).
+// Saving: debounced (DEBOUNCE_MS after the last keystroke, plus on blur / leaving the page) through the caller's `onSave`, which is the
+// store's putDocumentBody — in live mode that is docSync's write-through to the hub. A body that changes underneath us (another
+// device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { AlertTriangle, Check, Loader2 } from 'lucide-react'
+import { useT } from '../../lib/i18n'
+import { cx } from '../../ui'
+import { docSync } from '../../features/live/docSync'
+import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
+import { caretFromRendered, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
+import { validate, type Issue } from './validate'
+
+export const DEBOUNCE_MS = 800
+/** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
+const HIDES = new Set(['p', 'li', 'quote', 'table', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
+
+interface Active {
+  from: number
+  /** number of source lines the textarea currently covers */
+  len: number
+  /** visible text per line (what the textarea shows) */
+  lines: string[]
+  /** hidden machine tail per visible line */
+  tails: string[]
+  kind: string
+  /** lines this editor inserted (a new paragraph / list item, plus blank separators): taken back out if left empty */
+  created?: { at: number; n: number }
+}
+interface Unit { from: number; to: number; kind: string }
+type Status = 'saved' | 'pending' | 'invalid' | 'conflict'
+
+/** An editor left with no content (an empty line, or a list marker with nothing after it). */
+const isEmpty = (a: Active): boolean => !a.lines.join('\n').trim() || (a.kind === 'li' && a.len === 1 && syntaxPrefix(a.lines[0]) >= a.lines[0].length)
+
+const unitsOf = (blocks: Block[]): Unit[] => blocks.flatMap((b) => b.k === 'list'
+  ? b.items.map((it) => ({ from: it.line, to: it.line, kind: 'li' }))
+  : [{ from: b.from, to: b.to, kind: b.k === 'h' ? `h${b.level}` : b.k }])
+
+/** Visible text from the start of `root` to the point (x, y), or null when the browser can't tell. */
+function renderedBefore(root: HTMLElement, x: number, y: number): string | null {
+  const d = document as Document & { caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null; caretRangeFromPoint?: (x: number, y: number) => Range | null }
+  let node: Node | null = null, offset = 0
+  const pos = d.caretPositionFromPoint?.(x, y)
+  if (pos) { node = pos.offsetNode; offset = pos.offset }
+  else { const r = d.caretRangeFromPoint?.(x, y); if (r) { node = r.startContainer; offset = r.startOffset } }
+  if (!node || !root.contains(node)) return null
+  const range = document.createRange()
+  range.setStart(root, 0)
+  try { range.setEnd(node, offset) } catch { return null }
+  return range.toString()
+}
+
+/** Caret's top offset inside a textarea, measured with a mirror element (handles soft wraps). */
+function caretTop(ta: HTMLTextAreaElement): number {
+  const cs = getComputedStyle(ta)
+  const m = document.createElement('div')
+  for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'boxSizing', 'whiteSpace', 'wordBreak', 'overflowWrap', 'tabSize'] as const) m.style[p] = cs[p]
+  m.style.position = 'absolute'; m.style.visibility = 'hidden'; m.style.left = '-9999px'; m.style.top = '0'
+  m.style.width = ta.clientWidth + 'px'; m.style.whiteSpace = 'pre-wrap'
+  m.textContent = ta.value.slice(0, ta.selectionStart)
+  const mark = document.createElement('span'); mark.textContent = '​'; m.appendChild(mark)
+  document.body.appendChild(m)
+  const top = mark.offsetTop
+  m.remove()
+  return top
+}
+
+export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
+  path: string
+  /** the stored body (store / hub) */
+  body: string
+  ctx: MdCtx
+  onSave: (next: string) => void
+  readOnly?: boolean
+  /** whole-document source textarea instead of live preview (same autosave) */
+  source?: boolean
+  /** live mode: conflicts go through docSync */
+  live?: boolean
+}) {
+  const t = useT()
+  const [draft, setDraftState] = useState(body)
+  const [active, setActive] = useState<Active | null>(null)
+  const [status, setStatus] = useState<Status>('saved')
+  const [issues, setIssues] = useState<Issue[]>([])
+  const [kb, setKb] = useState(0)
+  const draftRef = useRef(body)
+  /** the last body known to be in the store — what our pending edit is relative to */
+  const baseRef = useRef(body)
+  const activeRef = useRef<Active | null>(null)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const caretReq = useRef<number | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const taRef = useRef<HTMLTextAreaElement>(null)
+  const onSaveRef = useRef(onSave); onSaveRef.current = onSave
+  const sync = useSyncExternalStore(docSync.subscribe, () => docSync.state)
+  const conflict = live && !!sync.conflicts?.some((c) => c.path === path)
+  const unsynced = live && sync.unsynced.includes(path)
+  /** a write that did not reach the hub and is not retrying (failed, or a conflict set aside with "handle later") */
+  const stuck = unsynced && !conflict && status === 'saved' && !docSync.inFlight(path)
+
+  const setDraft = useCallback((next: string) => { draftRef.current = next; setDraftState(next) }, [])
+  const setAct = useCallback((a: Active | null) => { activeRef.current = a; setActive(a) }, [])
+
+  /* ---------- saving ---------- */
+  const flush = useCallback(() => {
+    if (timer.current) { clearTimeout(timer.current); timer.current = undefined }
+    const next = draftRef.current
+    if (next === baseRef.current) { setStatus('saved'); setIssues([]); return }
+    if (live && docSync.hasConflict(path)) { setStatus('conflict'); return }
+    const found = newIssues(validate(next), validate(baseRef.current))
+    if (found.length) { setIssues(found); setStatus('invalid'); return }
+    setIssues([])
+    baseRef.current = next
+    onSaveRef.current(next)
+    setStatus('saved')
+  }, [live, path])
+  const schedule = useCallback(() => {
+    setStatus('pending')
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(flush, DEBOUNCE_MS)
+  }, [flush])
+  const change = useCallback((next: string, immediate = false) => {
+    setDraft(next)
+    if (immediate) flush(); else schedule()
+  }, [setDraft, flush, schedule])
+
+  // leaving the document (route change, tab hidden, page closed) saves what was typed
+  useEffect(() => {
+    const hide = () => { if (document.visibilityState === 'hidden') flush() }
+    window.addEventListener('pagehide', flush); document.addEventListener('visibilitychange', hide)
+    return () => { window.removeEventListener('pagehide', flush); document.removeEventListener('visibilitychange', hide); flush() }
+  }, [flush])
+  // the conflict was settled (dialog answered): retry what is pending
+  useEffect(() => { if (!conflict && status === 'conflict') schedule() }, [conflict, status, schedule])
+
+  /* ---------- the body changed underneath us (another device, an agent, a checkbox elsewhere) ---------- */
+  useLayoutEffect(() => {
+    if (body === baseRef.current || body === draftRef.current) { baseRef.current = body; return }
+    const mine = draftRef.current
+    const merged = mine === baseRef.current ? body : merge3(baseRef.current, mine, body)
+    if (merged === null) {
+      // both sides changed the same lines: keep what is on screen, let the person decide in the conflict dialog
+      baseRef.current = mine
+      if (timer.current) { clearTimeout(timer.current); timer.current = undefined }
+      if (live) { docSync.holdConflict(path, mine, body); setStatus('conflict') } else { onSaveRef.current(mine); setStatus('saved') }
+      return
+    }
+    baseRef.current = body
+    const a = activeRef.current
+    if (a) {
+      const oldLines = mine.split('\n').slice(a.from, a.from + a.len)
+      const at = relocate(merged.split('\n'), oldLines, a.from)
+      if (at < 0) setAct(null)
+      else if (at !== a.from) setAct({ ...a, from: at })
+    }
+    setDraft(merged)
+    if (merged !== body) schedule(); else setStatus('saved')
+  }, [body, live, path, setAct, setDraft, schedule])
+
+  /* ---------- structure ---------- */
+  const lines = useMemo(() => draft.split('\n'), [draft])
+  const start = useMemo(() => bodyStart(draft), [draft])
+  const pre = useMemo(() => parseLines(lines, start, active ? active.from : Infinity), [lines, start, active])
+  const post = useMemo(() => (active ? parseLines(lines, active.from + active.len, Infinity) : []), [lines, active])
+  const units = useMemo(() => [...unitsOf(pre), ...unitsOf(post)], [pre, post])
+
+  /** Start editing source lines [from, to]. `caret`: offset into the visible text, or 'end'. */
+  const open = useCallback((from: number, to: number, kind: string, caret: number | 'end' = 'end', created?: Active['created']) => {
+    const ls = draftRef.current.split('\n')
+    const src = ls.slice(from, to + 1)
+    const hide = HIDES.has(kind)
+    const parts = src.map((l) => (hide ? splitHidden(l) : { text: l, tail: '' }))
+    const visible = parts.map((p) => p.text)
+    const text = visible.join('\n')
+    caretReq.current = caret === 'end' ? text.length : Math.max(0, Math.min(caret, text.length))
+    setAct({ from, len: src.length, lines: visible, tails: parts.map((p) => p.tail), kind, created })
+  }, [setAct])
+
+  /** Stop editing. An editor this component inserted and that was left empty takes its lines back. Returns the line shift it caused. */
+  const close = useCallback((): { at: number; shift: number } => {
+    const a = activeRef.current
+    if (!a) return { at: 0, shift: 0 }
+    setAct(null)
+    if (a.created && isEmpty(a)) {
+      const ls = draftRef.current.split('\n')
+      const n = a.created.n + a.len - 1
+      ls.splice(a.created.at, n)
+      change(ls.join('\n'))
+      return { at: a.created.at, shift: -n }
+    }
+    flush()
+    return { at: a.from, shift: 0 }
+  }, [setAct, change, flush])
+
+  /** Replace the active editor's visible text. */
+  const edit = useCallback((value: string, caret?: number) => {
+    const a = activeRef.current
+    if (!a) return
+    const next = value.split('\n')
+    const tails = remapTails(a.lines, a.tails, next)
+    const joined = next.map((l, i) => joinHidden(l, tails[i]))
+    const ls = draftRef.current.split('\n')
+    ls.splice(a.from, a.len, ...joined)
+    if (caret !== undefined) caretReq.current = caret
+    setAct({ ...a, len: joined.length, lines: next, tails })
+    change(ls.join('\n'))
+  }, [setAct, change])
+
+  /** Open a new paragraph after line `after`, separated by blank lines so it stays its own block. */
+  const openNewAfter = useCallback((after: number, text = '') => {
+    const ls = draftRef.current.split('\n')
+    const at = after + 1
+    const add: string[] = []
+    if (at > 0 && ls[at - 1]?.trim()) add.push('')
+    const line = at + add.length
+    add.push(text)
+    if (ls[at]?.trim()) add.push('')
+    ls.splice(at, 0, ...add)
+    setDraft(ls.join('\n'))
+    if (text) schedule()
+    open(line, line, 'p', 0, { at, n: add.length })
+  }, [setDraft, schedule, open])
+
+  /* ---------- focus, caret, size, keyboard ---------- */
+  const ensureVisible = useCallback(() => {
+    const ta = taRef.current
+    const sc = rootRef.current?.closest('.docs-center') as HTMLElement | null
+    if (!ta || !sc) return
+    const vv = window.visualViewport
+    const box = sc.getBoundingClientRect()
+    const top = box.top + 8
+    const bottom = Math.min(box.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight) - 16
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 24
+    const y = ta.getBoundingClientRect().top + caretTop(ta)
+    if (y + lh > bottom) sc.scrollTop += y + lh - bottom
+    else if (y < top) sc.scrollTop -= top - y
+  }, [])
+  const autosize = useCallback(() => {
+    const ta = taRef.current
+    if (!ta) return
+    const sc = rootRef.current?.closest('.docs-center') as HTMLElement | null
+    const keep = sc?.scrollTop
+    ta.style.height = '0px'
+    ta.style.height = ta.scrollHeight + 'px'
+    if (sc && keep !== undefined) sc.scrollTop = keep
+  }, [])
+  useLayoutEffect(() => {
+    const ta = taRef.current
+    if (!ta) return
+    autosize()
+    if (caretReq.current !== null) {
+      const c = caretReq.current; caretReq.current = null
+      if (document.activeElement !== ta) ta.focus({ preventScroll: true })
+      ta.setSelectionRange(c, c)
+      ensureVisible()
+    }
+  })
+  // iOS: the keyboard shrinks the visual viewport, not the layout. Pad the end of the document by the keyboard height and keep the
+  // caret line above it.
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv || !active) { setKb(0); return }
+    const onResize = () => { setKb(Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))); requestAnimationFrame(ensureVisible) }
+    onResize()
+    vv.addEventListener('resize', onResize); vv.addEventListener('scroll', onResize)
+    return () => { vv.removeEventListener('resize', onResize); vv.removeEventListener('scroll', onResize) }
+  }, [active !== null, ensureVisible]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ---------- pointer: tap a block to edit it ---------- */
+  const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (readOnly || e.button !== 0) return
+    const target = e.target as HTMLElement
+    if (target.closest('textarea')) return
+    // links, wikilinks, checkboxes, the agent popover: act on click, and keep the caret where it is
+    if (target.closest('button, a, input, select, [role="checkbox"], .docs-abpop')) { if (activeRef.current) e.preventDefault(); return }
+    const el = target.closest<HTMLElement>('[data-from]')
+    if (el && rootRef.current?.contains(el)) {
+      e.preventDefault()
+      const from = Number(el.dataset.from), to = Number(el.dataset.to), kind = el.dataset.kind ?? 'p'
+      const rendered = renderedBefore(el, e.clientX, e.clientY)
+      const { at, shift } = close()
+      const f = from >= at ? from + shift : from, tt = to >= at ? to + shift : to
+      const src = draftRef.current.split('\n').slice(f, tt + 1)
+      const visible = src.map((l) => (HIDES.has(kind) ? splitHidden(l).text : l)).join('\n')
+      open(f, tt, kind, rendered === null ? 'end' : caretFromRendered(visible, rendered))
+      return
+    }
+    if (target.closest('[data-end]')) {
+      e.preventDefault()
+      const a = activeRef.current
+      if (a?.created && isEmpty(a)) return
+      close()
+      const ls = draftRef.current.split('\n')
+      let last = ls.length - 1
+      while (last >= start && !ls[last].trim()) last--
+      openNewAfter(Math.max(last, start - 1))
+    }
+  }
+
+  const toggleTask = useCallback((line: number) => {
+    const ls = draftRef.current.split('\n')
+    const next = toggleTaskLine(ls[line] ?? '')
+    if (next === ls[line]) return
+    ls[line] = next
+    change(ls.join('\n'), true)
+  }, [change])
+
+  /* ---------- keyboard inside the block editor ---------- */
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const a = activeRef.current
+    const ta = e.currentTarget
+    if (!a) return
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush(); return }
+    if (e.key === 'Escape') { e.preventDefault(); close(); ta.blur(); return }
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return   // IME (pinyin) is choosing a candidate
+    const v = ta.value, s = ta.selectionStart, en = ta.selectionEnd
+    const collapsed = s === en
+    const prevUnit = () => [...units].reverse().find((u) => u.to < a.from)
+    const nextUnit = () => units.find((u) => u.from >= a.from + a.len)
+    if (e.key === 'Enter' && !e.shiftKey && collapsed) {
+      if (a.kind === 'li' && a.len === 1) {
+        e.preventDefault()
+        const r = splitListItem(v, s)
+        if ('end' in r) { edit(r.end, r.end.length); setAct({ ...activeRef.current!, kind: 'p' }); return }
+        if ('above' in r) {
+          const ls = draftRef.current.split('\n')
+          ls.splice(a.from, 0, r.above)
+          setAct(null); setDraft(ls.join('\n'))
+          open(a.from, a.from, 'li', r.above.length, { at: a.from, n: 1 })
+          return
+        }
+        edit(r.current)
+        const ls = draftRef.current.split('\n')
+        const at = a.from + 1
+        ls.splice(at, 0, r.next)
+        setDraft(ls.join('\n')); schedule()
+        open(at, at, 'li', r.nextCaret, { at, n: 1 })
+        return
+      }
+      if (/^h[1-6]$/.test(a.kind)) {
+        e.preventDefault()
+        const rest = v.slice(s)
+        edit(v.slice(0, s).replace(/\s+$/, ''))
+        openNewAfter(a.from + a.len - 1, rest.replace(/^\s+/, ''))
+        return
+      }
+    }
+    const edge = (which: 'first' | 'last') => {
+      const cs = getComputedStyle(ta), lh = parseFloat(cs.lineHeight) || 24, y = caretTop(ta)
+      return which === 'first' ? y < parseFloat(cs.paddingTop) + lh * 0.5 : y + lh * 1.5 > ta.scrollHeight - parseFloat(cs.paddingBottom)
+    }
+    if (e.key === 'ArrowUp' && collapsed && edge('first')) {
+      const u = prevUnit(); if (!u) return
+      e.preventDefault(); const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end'); return
+    }
+    if (e.key === 'ArrowDown' && collapsed && edge('last')) {
+      const u = nextUnit(); if (!u) return
+      e.preventDefault(); const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 0); return
+    }
+    if (e.key === 'Backspace' && collapsed && s === 0 && v === '') {
+      const u = prevUnit(); if (!u) return
+      e.preventDefault()
+      if (a.created) { const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end'); return }
+      const ls = draftRef.current.split('\n')
+      let from = a.from, n = a.len
+      while (from > u.to + 1 && ls[from - 1] === '') { from--; n++ }
+      ls.splice(from, n)
+      setAct(null)
+      change(ls.join('\n'))
+      open(u.from, u.to, u.kind, 'end')
+    }
+  }
+
+  const onBlur = () => {
+    // window switches keep focus on the textarea; only a real move elsewhere closes the editor
+    setTimeout(() => { if (taRef.current && document.activeElement !== taRef.current) close() }, 0)
+  }
+
+  /* ---------- render ---------- */
+  const shown: string = status === 'invalid' ? 'invalid' : status === 'conflict' || conflict ? 'conflict' : status === 'pending' ? 'pending' : stuck ? 'unsynced' : unsynced ? 'syncing' : 'saved'
+  const statusText = shown === 'invalid' ? t('docs.live.invalid', { n: issues.length }) : t(`docs.live.${shown}`)
+  const statusTone = shown === 'invalid' || shown === 'conflict' || shown === 'unsynced' ? 'warn' : shown === 'pending' || shown === 'syncing' ? 'busy' : 'ok'
+  const statusIcon = statusTone === 'warn' ? <AlertTriangle size={12} aria-hidden /> : statusTone === 'busy' ? <Loader2 size={12} className="spin" aria-hidden /> : <Check size={12} aria-hidden />
+  const statusEl = !readOnly && (shown === 'unsynced'
+    ? <button type="button" className="docs-live-status is-warn" data-status={shown} onClick={() => { void docSync.reopenConflicts() }}>{statusIcon}<span>{statusText}</span></button>
+    : <div className={cx('docs-live-status', `is-${statusTone}`)} role="status" aria-live="polite" data-status={shown}>{statusIcon}<span>{statusText}</span></div>)
+  const issueList = status === 'invalid' && issues.length > 0 && (
+    <ol className="docs-live-issues" aria-label={t('docs.err.head', { n: issues.length })}>
+      {issues.map((i, k) => (
+        <li key={k}>
+          <button type="button" className="docs-issue" onClick={() => {
+            const ln = i.line - 1
+            const u = units.find((x) => ln >= x.from && ln <= x.to) ?? (activeRef.current && ln >= activeRef.current.from && ln < activeRef.current.from + activeRef.current.len ? null : undefined)
+            if (u) { const { at, shift } = close(); open(u.from >= at ? u.from + shift : u.from, u.to >= at ? u.to + shift : u.to, u.kind, 'end') } else taRef.current?.focus()
+          }}>
+            <span className="docs-issue-top"><span className="docs-ecode">{i.code}</span><span className="docs-eline">{t('docs.line', { n: i.line })}</span></span>
+            <span className="docs-emsg">{t(`docs.err.${i.code}.msg`, i.params)}</span>
+            <span className="docs-efix"><b>{t('docs.err.fix')}</b> {t(`docs.err.${i.code}.fix`, i.params)}</span>
+          </button>
+        </li>
+      ))}
+    </ol>
+  )
+
+  if (source && !readOnly) {
+    return (
+      <div className="docs-live is-source" ref={rootRef}>
+        {statusEl}
+        {issueList}
+        <textarea ref={taRef} className="docs-live-src" value={draft} spellCheck={false} aria-label={t('docs.ed.label')}
+          onChange={(e) => { change(e.target.value); requestAnimationFrame(autosize) }}
+          onFocus={() => requestAnimationFrame(ensureVisible)}
+          onBlur={() => flush()}
+          onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flush() } }}
+          onSelect={ensureVisible} />
+        {kb > 0 && <div style={{ height: kb }} aria-hidden />}
+      </div>
+    )
+  }
+
+  const hooks = readOnly ? undefined : { onToggleTask: toggleTask }
+  const empty = !lines.slice(start).some((l) => l.trim()) && !active
+  return (
+    <div className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly')} ref={rootRef}>
+      {statusEl}
+      {issueList}
+      <div className="docs-md" onMouseDown={onMouseDown}>
+        <MdBlocks blocks={pre} ctx={ctx} live={hooks} />
+        {active && (
+          <div className={cx('docs-live-ed', `k-${active.kind}`)}>
+            <textarea ref={taRef} className={cx('docs-live-ta', `k-${active.kind}`)} value={active.lines.join('\n')} rows={1} spellCheck={false}
+              aria-label={t('docs.live.blockLabel')} autoCapitalize="sentences"
+              onChange={(e) => edit(e.target.value)} onKeyDown={onKeyDown} onBlur={onBlur}
+              onSelect={ensureVisible} onFocus={() => requestAnimationFrame(ensureVisible)} />
+          </div>
+        )}
+        <MdBlocks blocks={post} ctx={ctx} live={hooks} />
+        {!readOnly && <div className="docs-live-end" data-end>{empty && <span className="faint">{t('docs.live.empty')}</span>}</div>}
+      </div>
+      {kb > 0 && <div style={{ height: kb }} aria-hidden />}
+    </div>
+  )
+}

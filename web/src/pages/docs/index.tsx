@@ -23,7 +23,9 @@ import { DocumentHub, documentArea, type DocumentArea } from '../../features/Doc
 import { redirectPath } from '../../lib/shard'
 import { orderFromBody, shapeTree } from '../../lib/docTree'
 import { BODIES, fallbackBody, revisions, type Revision } from './data'
-import { Markdown, type MdCtx } from './markdown'
+import { type MdCtx } from './markdown'
+import { LiveDoc } from './LiveDoc'
+import { Eye, FileCode2 } from 'lucide-react'
 import { useActivePage } from '../../lib/active'
 import { applyNav, navView, NAV_PATH } from '../../lib/navDoc'
 import { allFileRows, withBodyNodes } from '../../lib/allFiles'
@@ -93,6 +95,7 @@ export default function Page({ param, go }: PageProps) {
   const [sysAsk, setSysAsk] = useState<string | null>(null)
   const [sysOk, setSysOk] = useState<Set<string>>(new Set())
   const [discardAsk, setDiscardAsk] = useState(false)
+  const [sourceMode, setSourceMode] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(true)
   const [aboutSheet, setAboutSheet] = useState(false)
   const [liveRevs, setLiveRevs] = useState<Record<string, ApiRevision[]>>({})
@@ -350,6 +353,13 @@ export default function Page({ param, go }: PageProps) {
     writeBody(cur, draft, t('docs.toast.saved', { title: cur.node.title }))
     setEditing(null); setDrafts((d) => { const n = { ...d }; delete n[cur.node.path]; return n })
   }
+  /** Live editor autosave: one quiet write per pause in typing (no toast; undo is the editor's own Cmd+Z). */
+  const saveLive = (f: Flat, next: string) => {
+    putDocumentBody(f.node.path, next, { updatedAt: localIso(currentTime()), by: 'human' })
+    setMetaEdits((m) => ({ ...m, [f.node.path]: { by: 'human', ago: 0 } }))
+  }
+  /** System documents keep the explicit edit → approval flow; everything else is edited in place. */
+  const liveEditable = (f: Flat) => f.node.zone !== 'system' && f.node.zone !== 'sealed'
   const discard = () => { if (!cur) return; setEditing(null); setAttempted(false); setDrafts((d) => { const n = { ...d }; delete n[cur.node.path]; return n }) }
   const isEditing = !!cur && editing === cur.node.path
   const draft = cur ? drafts[cur.node.path] ?? curBody : ''
@@ -365,7 +375,6 @@ export default function Page({ param, go }: PageProps) {
     const body = `---\ntype: note\ncreated: ${ymd(0)}\n---\n\n# ${title}\n\n`
     putDocumentBody(path, body)
     setNotes((n) => [...n, { path, title, at: new Date().toISOString() }])
-    setDrafts((d) => ({ ...d, [path]: body })); setEditing(path); setAttempted(false)
     setNewOpen(false); setNewTitle(''); setOpen((o) => new Set(o).add('my-notes'))
     go('docs', path)
   }
@@ -458,7 +467,8 @@ export default function Page({ param, go }: PageProps) {
     <article className="docs-article" aria-label={titleOf(f.node)}>
       {docMeta(f)}
       {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
-      <Markdown body={curBody} ctx={ctx} />
+      <LiveDoc key={f.node.path} path={f.node.path} body={curBody} ctx={ctx} live={live} readOnly={!liveEditable(f)} source={sourceMode}
+        onSave={(next) => saveLive(f, next)} />
     </article>
   )
 
@@ -475,7 +485,9 @@ export default function Page({ param, go }: PageProps) {
       {isDoc && !isEditing && (desktop
         ? <IconButton icon={aboutOpen ? PanelRightClose : PanelRightOpen} label={t(aboutOpen ? 'docs.about.hide' : 'docs.about.show')} onClick={() => setAboutOpen((v) => !v)} aria-pressed={aboutOpen} />
         : <IconButton icon={Info} label={t('docs.about.title')} onClick={() => setAboutSheet(true)} />)}
-      {isDoc && !isEditing && (phone
+      {isDoc && !isEditing && liveEditable(f) && (
+        <IconButton icon={sourceMode ? Eye : FileCode2} label={t(sourceMode ? 'docs.live.toPreview' : 'docs.live.toSource')} onClick={() => setSourceMode((v) => !v)} aria-pressed={sourceMode} />)}
+      {isDoc && !isEditing && !liveEditable(f) && (phone
         ? <IconButton icon={Pencil} label={t('common.edit')} onClick={() => startEdit(f)} />
         : <Button icon={Pencil} onClick={() => startEdit(f)}>{t('common.edit')}</Button>)}
     </div>

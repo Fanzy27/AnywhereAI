@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-11-27
-- **阶段**：**会话渲染 / 缓存状态机 / 统一 Agent 工具映射 / 手机端全栈大改（Orca 架构 + Bot 个人皮肤）完成并上线**：① `packages/protocol` + `agents/runtime/projector.mjs` + `node/src/adapters/{claude-stream,codex,acp}.ts` 统一走 `canonicalizeToolStart()` / `deriveDiffs()`（含 Codex `*** Begin Patch` 解析）与 128KiB `boundText()` 有界输出；② `web/` 前端缓存重写为 O(1) 增量 `TranscriptFolder`（Copy-on-Write 引用稳定）、O(1) 尾追加合并、热切换 0ms 快路径、静默 5 回合分块预取（消除 60 页 `syncAllHistory` 抢占与未打开会话后台 `/history` 请求）；③ 新增 `web/src/features/orca-chat/` 模块化渲染器（Flow-Spacer 虚拟化、全行 `React.memo` 隔离、桌面右侧 `OrcaMessageRail` 目录轨、毛玻璃 `OrcaJumpToLatest`、输入框上方可折叠 `OrcaDockedTaskList`、MCP server 徽章、保真 Bot 个人皮肤 `.cx-bot-turn`）并把 835 行 `Transcript.tsx` 收口为薄 Facade；④ 手机端（390px/375px）零横向溢出与流畅触控滚动专项收口；已部署 `<your-server>`（Core/Web/Chief `orca-overhaul-nov26`）。信息源白话向导、列表静默刷新、连接器/OAuth、Orca 会话与设备运行时随本次提交入库。本机 arm64 `AnywhereAI.app` 换上 `index-DN-3lQUC.js`。总管会话同一回合保持一个气泡，时间分隔放在气泡之间。Android 安装包为 2.6（versionCode 17）。
+- **最后更新**：2026-11-26
+- **阶段**：**文档页改为就地编辑（实时预览）**：打开文档就能点进正文改，光标所在的块显示 Markdown 源码，其余块保持渲染；停顿 800 ms 自动保存，走 `putDocumentBody` → docSync；系统区文档仍走「编辑 → 审批」。**会话渲染 / 缓存状态机 / 统一 Agent 工具映射 / 手机端全栈大改（Orca 架构 + Bot 个人皮肤）完成并上线**：① `packages/protocol` + `agents/runtime/projector.mjs` + `node/src/adapters/{claude-stream,codex,acp}.ts` 统一走 `canonicalizeToolStart()` / `deriveDiffs()`（含 Codex `*** Begin Patch` 解析）与 128KiB `boundText()` 有界输出；② `web/` 前端缓存重写为 O(1) 增量 `TranscriptFolder`（Copy-on-Write 引用稳定）、O(1) 尾追加合并、热切换 0ms 快路径、静默 5 回合分块预取（消除 60 页 `syncAllHistory` 抢占与未打开会话后台 `/history` 请求）；③ 新增 `web/src/features/orca-chat/` 模块化渲染器（Flow-Spacer 虚拟化、全行 `React.memo` 隔离、桌面右侧 `OrcaMessageRail` 目录轨、毛玻璃 `OrcaJumpToLatest`、输入框上方可折叠 `OrcaDockedTaskList`、MCP server 徽章、保真 Bot 个人皮肤 `.cx-bot-turn`）并把 835 行 `Transcript.tsx` 收口为薄 Facade；④ 手机端（390px/375px）零横向溢出与流畅触控滚动专项收口；已部署 `<your-server>`（Core/Web/Chief `orca-overhaul-nov26`）。信息源白话向导、列表静默刷新、连接器/OAuth、Orca 会话与设备运行时随本次提交入库。本机 arm64 `AnywhereAI.app` 换上 `index-DN-3lQUC.js`。总管会话同一回合保持一个气泡，时间分隔放在气泡之间。Android 安装包为 2.6（versionCode 17）。
 - **一句话**：会话列表改为 DSH 式 hover 三动作（固定/归档/更多：重命名/分叉/复制 ID）、顶部工具条删减；Codex 与 DSH 设备 Agent 的原生分叉已接入（只读新会话）；模型/思考强度可按设备目录真实选择；项目目录可多设备选择/新建并原地切换；工具参数与计划/通知等事件正确渲染；提问/审批进收件箱；会话标题自动命名/可重命名；总管会话可创建、presence 不再进对话、设备工具（fs/notify/可选 exec）经 MCP 可调用；**信息源监控管线（切窗→初筛→候选→文档/待办/提案→两段审批）已实现并有真实 HTTP+PG 测试**；**右侧检查器（子智能体面板 + 文件阅读器）已落地并真机复核**；**文档界面改版（统一目录 + 看板 + 新建模板/目录）已落地并真机复核（纯前端）**；上述未入库改动随本次提交进入 main。2026-11-25 追加：手机端 iOS 优先改版与个人助理回复/ARM64 安装器两个远程分支已合并进 main。
 
 ## 2. 仓库结构
@@ -56,6 +56,7 @@
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制 |
+| 文档就地编辑（实时预览，`web/src/pages/docs/LiveDoc.tsx`） | ✅ | 点块即编辑（标题/段落/列表/待办/引用/表格/代码），待办在渲染态直接勾选，`<!-- todo/event/agent -->` 机器注释在编辑框里隐藏、保存时原样放回；800 ms 防抖保存，保存不丢光标；远端改动与本地未保存内容按行三方合并，同一行冲突交给 docSync 冲突弹窗；可切「查看源码」整篇编辑；系统区只读。`live-edit` 9 项、`docs-live-edit-qa` 20/20（桌面、390px 触屏、真实中枢）。未做：跨块选择、跨块撤销 |
 | 文档系统（分片日记、嵌套、`system/nav`、全部文件） | ✅ | 2026-11-23 前端改版：单「文档库」根 + 用户目录并列、Obsidian 式工作台主页、日历日期跳日记；并已用初始 General 包重置文档库；设备 Agent 不再做全局 guide 注入，Super Agent 通过 system-prompt 平台契约管理文档；见 `docs/frontend/docs-workspace-2026-11-23.md` |
 | 待办/日程 Markdown 化 | ✅ | |
 | 预设包（4 套）、`AGENTS.md` 常驻指南、`customize-docs`/`docs-structure`/`restore-pack` skill | ✅ | |
@@ -120,6 +121,7 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
+| 2026-11-26 | （本次） | **文档页就地编辑（Obsidian 式实时预览）**：去掉「先点编辑、再改原始 Markdown」的两段式。新增 `web/src/pages/docs/LiveDoc.tsx`（块级编辑器，自写，未引第三方库，`NOTICE` 无需登记）与纯函数 `liveEdit.ts`（机器注释拆分与回填、按行三方合并、点击位置到源码偏移、列表回车续写、勾选只改复选框）。`markdown.tsx` 的块带上源码行号，可单独渲染，待办在编辑态是可点的复选框。保存：停顿 800 ms，经 `putDocumentBody` 写入，实时模式下由 docSync 提交到中枢；只有本次编辑新引入的校验问题会挡住保存，并在文中列出。远端改动：本地无未保存内容时直接采用，有未保存内容时按行合并，同一行冲突时调用新加的 `docSync.holdConflict()`，沿用原冲突弹窗；docSync 还会识别自己早先提交的回声，避免频繁自动保存时误报冲突；「稍后处理」之后状态显示「未同步，点此处理」。手机：触屏下正文与编辑框 16px（防 iOS 放大），键盘弹起时按 `visualViewport` 在文末补留白并把光标行滚到键盘上方。系统区文档只读，仍走原「编辑 → 审批」。验证：web `tsc`、`check:i18n`、`build`；新增 `scripts/live-edit.mjs` 9 项、`scripts/docs-live-edit-qa.mjs` 20/20（桌面演示模式、390×844 触屏加模拟键盘、内嵌 PG 的真实中枢：一次停顿一次提交、远端推送不动光标、不同行合并、同一行冲突弹窗、勾选带注释提交）；原有 `docs-browser-qa` 11/11、`e2e/mobile-ux-qa` 29/29、`document-sync-integration` 10/10、`live-api` 104、`docs-ui` 3、`md-roundtrip` 31、`workbench-doc` 27、`nav-doc` 35、`check-presets` 51。未验证：真实 iOS 设备键盘（只在 Chromium 里模拟 `visualViewport`）、中文输入法在自动化里的组字过程（代码已跳过 `isComposing` 的回车）。 |
 | 2026-11-27 | （本次） | **总管会话气泡与时间分隔**：同一回合的过程头和回复留在一个气泡里，过程块不再跨回合粘在一起；只有没有回合元数据的助手行在间隔过长时才拆开。时间钟放在气泡之间，按整段起止时间判断间隔。桌面端界面包 `index-DN-3lQUC.js`，Android `versionCode 17` / `2.6`。 |
 | 2026-11-26 | （本次） | **本机桌面端按当前源码重新打包**：`npm run build`（docs/protocol/core/node）+ agents + web `tsc -b && vite build`，`desktop/scripts/runtime.mjs` 后打出 arm64 `AnywhereAI.app`（web `index-DnsWVzlt.js`，node dist 与 runtime 哈希一致）。安装包配置仍同时要求 x64 PostgreSQL，DMG 未产出；可运行的是 `desktop/dist/mac-arm64/AnywhereAI.app`。 |
 | 2026-11-26 | （本次，未提交） | **子智能体接入全链路复审与“幽灵子智能体”根因修复（Codex / Claude / 前端折叠与侧栏）**：① **复现与根因实证**：逐毫秒核对 `AnywhereAI-Live/session-logs/.../ses_a841e6d9995b4bc2a3e253c31bf7bfbb.jsonl` 与 `~/.codex/sessions`，确认普通对话结束后 37ms 冒出并卡死 63s 的幽灵子智能体并非模型触发，而是 `maybeGenerateTitle()` → `codex.suggestTitle()` → `host.askSide()` 在共享 `codex app-server` 上发起 `thread/start { ephemeral: true }` 时，服务端先于 RPC 响应推送 `thread/started`，旧 `CodexHost.onNotice` 的 `ensureChild(id, undefined)` 兜底把唯一活跃会话猜作父线程并合成 `subagent.spawn` + `session_linked` + `task_started (background: true)`，随后 `this.side.set(id)` 又吞掉 `turn/completed` 致其永远卡在“运行中”；② **Codex 适配器彻底加固（`node/src/adapters/codex.ts`）**：对齐真实 `codex app-server` v2 `Thread`/`SubAgentSource` schema 与 Orca 共享服务端路由——新增 `codexSubagentMetaFromThread()` 与 `isCodexRootAgentPath()`（严格仅认显式 `source.subAgent.thread_spawn.parent_thread_id` / `parentThreadId`，拒绝 `ephemeral: true`、`forkedFromId`、`compact`/`review`/`memory_consolidation`/`other`/`internal`、根自身 `/root` `subAgentActivity` 与 `notFound` 接收者）；删除 `ensureChild` 盲猜父会话与未知 `threadId` 兜底建子线程；引入有界 `unrouted` 暂存缓冲（512 帧 / 30s TTL）+ `retired` 集合 + `claimRootThread()` / `claimSideThread()` / `retireThread()` 消除 `open()`/`fork()`/`askSide()` 竞态；将 `session_linked`/`task_started`/`task_ended` 改在父路径发出（修复 `web-bridge` `laneId` 前缀与 `parentCallId` 不匹配）、保留多层嵌套 `agentPath` 并在 `turn/completed` 同步结算 `childCatalog` 状态与 `hasChildren`；③ **Claude SDK / CLI 适配器加固（`node/src/adapters/{claude-sdk,claude}.ts`）**：新增 `classifyClaudeTaskFrame()` 归一化原生 `task_type`（`local_agent`→`agent`、`local_bash`→`shell`、`workflow`→`workflow`、`monitor`→`tool`）并抑制 `ambient`/`skip_transcript` 内部任务（保留 `/` forked 命令）；仅真子智能体发 `session_linked` / `childSessionId` 与进入 `listSubagents()`；修复 `task_progress` 误把 `last_tool_name` 写入 `status` 违反 `TaskStatusSchema` 的问题，并补齐 `claude.ts` CLI 分支与多层 `toolParents` 路径；④ **Web 折叠与检查器双防线（`web/src/lib/agentEvents.ts`、`web/src/features/inspector/model.ts`）**：`TaskInfo` 保留 `taskType` 与 `parentPath`，`TranscriptFolder` 与 `deriveSubagents()` 严格仅将 `taskType` 为空或 `'agent'` 的任务折叠为 `AgentGroupNode`/侧栏子智能体，并反映 `task.end` 终态。验证：`fake-codex.mjs` 对齐真实 `thread/started` 先行时序；node + protocol 回归 **226/226 PASS**（新增 `suggestTitle`/`fork`/多根会话零幽灵、`INTERNAL_NOISE`、深度 2 嵌套+乱序重放、Claude `local_bash`/`ambient`/schema 校验用例）；web `tsc --noEmit`/`check:i18n`/`vite build`/`live-api` **104/104**/`chat-engine` **6/6**/`chat-presentation` **17/17**/`inspector-browser-qa` **13/13**；真实本机 `/Users/alice/.local/bin/codex` 复现“你可以打开网页吗” + `suggestTitle` 实测 `phantomSubagentEvents: []`；已完整重建 `node/dist` + `desktop/runtime` + `web/dist`（`index-BHYXrVN4.js`）并重打包重启本机 `AnywhereAI.app`（PID 47788）。（未同步远端 `<your-server>` Web 产物，如需同步请告知。） |
@@ -299,7 +301,7 @@
 # 在 platform/ 下，PATH 前置 Node 24
 npm run build && npm test                          # protocol / docs / core / node
 cd web && npx tsc -p . --noEmit && npm run check:i18n && npm run build
-cd web && for s in workbench-doc md-roundtrip check-guides check-presets nav-doc live-api; do node scripts/$s.mjs | tail -1; done
+cd web && for s in workbench-doc md-roundtrip check-guides check-presets nav-doc live-api live-edit; do node scripts/$s.mjs | tail -1; done
 cd web && node scripts/live-integration.mjs       # 起内嵌 Postgres 中枢，约 90 秒；结束后确认无残留 postgres 进程
 cd desktop && node scripts/smoke.mjs               # 21/21
 ```
@@ -322,6 +324,7 @@ cd desktop && node scripts/smoke.mjs               # 21/21
 - Windows/Linux 未测；nodejieba 原生构建仅验证 macOS arm64（缺失时回退子串匹配）。
 - 前端冲突对话框、连接徽标、审批弹窗、子智能体分组未在浏览器里连真实中枢目视验证。
 - 提问回答在实时模式发「选项 id」，适配器是否按 id 处理未核对（协议里 `answers` 只是字符串映射）。
+- 文档就地编辑：键盘弹起时的光标可见只在 Chromium 里用模拟的 `visualViewport` 验证过，未在 iOS 真机上测；不支持跨块选中和跨块撤销（Cmd+Z 只在当前块内有效）；按行三方合并只把每一方的改动看成一个连续区域，同时改动多处的远端修改更容易落到冲突弹窗。
 - 桌面冒烟前必须关掉已运行的桌面应用（单实例锁会让测试实例立即退出）。
 - DSH 宿主在 Electron 44 下的完整 API 流程、打包后的 asar/签名路径未验证。
 - Electron 钥匙串（`window.aaSecrets`）未实现；目前令牌存 `localStorage`。
