@@ -216,9 +216,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .dwb-list > li + li .dwb-row { padding-left: 0; }
 
 /* ---------- small controls: keep the look, grow the hit area to 44pt ---------- */
-.app-phone .wb-pill-btn, .app-phone .tl-chip, .app-phone .tl-start, .app-phone .cx-todos .cx-queue-btn, .app-phone .ph-ctx, .app-phone .dwb-brief-link { position: relative; }
+.app-phone .wb-pill-btn, .app-phone .tl-chip, .app-phone .tl-start, .app-phone .cx-todos .cx-queue-btn, .app-phone .dwb-brief-link { position: relative; }
 .app-phone .wb-pill-btn::after, .app-phone .tl-chip::after, .app-phone .tl-start::after, .app-phone .cx-todos .cx-queue-btn::after, .app-phone .dwb-brief-link::after { content: ""; position: absolute; inset: -8px -4px; }
-.app-phone .ph-ctx { min-height: 44px; padding-bottom: 0; }
 /* docs on phones: warm grouped background; the workbench scrolls with the page so the large title scrolls away */
 .app-phone .docs-phone { background: var(--bg); }
 .app-phone .docs-phone:has(.docs-workbench) { height: auto; min-height: 100%; }
@@ -247,3 +246,6 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
    same hairline as the other lists */
 .app-phone .wb-proj-row, .app-phone .wb-doc-row, .app-phone .wb-inbox-row { border-radius: 0; border-bottom-color: var(--ph-sep); padding-left: 0; padding-right: 0; }
 .app-phone .wb-proj-row { padding-top: 10px; padding-bottom: 10px; }
+/* mobile app keyboard (lib/native.ts onNativeKeyboard): the shell's height follows the keyboard with the keyboard's own
+   timing (iOS ≈ .25s ease-out), so the conversation rises with it instead of jumping after it */
+html.kb-native .app-phone { transition: height .25s cubic-bezier(.17, .59, .4, .97); }

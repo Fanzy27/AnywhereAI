@@ -111,6 +111,26 @@ export const onNativeNavigate = (cb: (hash: string) => void) => window.aaNative?
 export function openExternal(url: string) { if (window.aaNative) window.aaNative.openExternal(url); else window.open(url, '_blank', 'noopener') }
 
 /** Mobile: status-bar text colour follows the theme (dark UI → light icons). */
+/**
+ * Mobile app keyboard (Capacitor Keyboard plugin, `resize: none` in mobile/capacitor.config.json). With the app's
+ * `scrollEnabled: false` the plugin pins the web view's scroll offset at 0, so iOS no longer scrolls the whole page to
+ * reveal the field (that scroll made the app slide out and snap back). The plugin's own `native` resize lands only after
+ * the keyboard animation (+0.2s), so the shell resizes itself from `keyboardWillShow`'s height instead, in step with the
+ * keyboard. Hides iOS's ↑↓✓ form bar. Calls `cb(height)` (0 = hidden); returns an unsubscribe, or null without the
+ * plugin (browser, older app builds) so the caller keeps its visualViewport fallback.
+ */
+export function onNativeKeyboard(cb: (height: number) => void): (() => void) | null {
+  const kb = cap('Keyboard')
+  if (!kb?.addListener) return null
+  try { if (nativePlatform() === 'ios') void kb.setAccessoryBarVisible?.({ isVisible: false }) } catch { /* best effort */ }
+  const subs: Promise<{ remove: () => void }>[] = []
+  try {
+    subs.push(Promise.resolve(kb.addListener('keyboardWillShow', (e: { keyboardHeight?: number }) => cb(Math.max(0, Math.round(e?.keyboardHeight ?? 0))))))
+    subs.push(Promise.resolve(kb.addListener('keyboardWillHide', () => cb(0))))
+  } catch { return null }
+  return () => { for (const s of subs) void s.then((h) => h?.remove?.()).catch(() => {}) }
+}
+
 export function setStatusBarDark(dark: boolean) {
   try { void cap('StatusBar')?.setStyle({ style: dark ? 'DARK' : 'LIGHT' }) } catch { /* best effort */ }
 }

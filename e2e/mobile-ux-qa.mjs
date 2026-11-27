@@ -90,9 +90,13 @@ try {
       const s = await page.evaluate(() => { const a = document.querySelector('.chat-msg-agent .chat-text'); const c = getComputedStyle(a); return { bg: c.backgroundColor, r: c.borderTopLeftRadius, max: c.maxWidth } })
       if (s.bg === 'rgba(0, 0, 0, 0)' || s.r !== '20px' || s.max !== '88%') throw new Error(JSON.stringify(s))
     })
-    await check(`${tag} composer: 16px input (no iOS zoom), 44pt +/send, one-line settings summary`, async () => {
-      const m = await page.evaluate(() => ({ font: getComputedStyle(document.querySelector('.ph-composer .chat-input')).fontSize, round: document.querySelector('.ph-round').getBoundingClientRect().height, send: document.querySelector('.ph-send').getBoundingClientRect().width, ctx: document.querySelector('.ph-ctx').getBoundingClientRect().height, composer: document.querySelector('.ph-composer').getBoundingClientRect().height }))
-      if (m.font !== '16px' || m.round < 44 || m.send < 44 || m.ctx < 44 || m.composer > 150) throw new Error(JSON.stringify(m))
+    await check(`${tag} composer: 16px input (no iOS zoom), 44pt +/send, settings button inside the field next to send/mic (no extra row)`, async () => {
+      const m = await page.evaluate(() => {
+        const opts = document.querySelector('.ph-field .ph-opts-btn'), send = document.querySelector('.ph-send')
+        const o = opts?.getBoundingClientRect(), sd = send.getBoundingClientRect()
+        return { font: getComputedStyle(document.querySelector('.ph-composer .chat-input')).fontSize, round: document.querySelector('.ph-round').getBoundingClientRect().height, send: sd.width, opts: o ? { h: Math.round(o.height), right: Math.round(o.right), sendLeft: Math.round(sd.left), sameRow: Math.abs(o.top + o.height / 2 - (sd.top + sd.height / 2)) < 2 } : null, oldRow: !!document.querySelector('.ph-ctx'), composer: Math.round(document.querySelector('.ph-composer').getBoundingClientRect().height) }
+      })
+      if (m.font !== '16px' || m.round < 44 || m.send < 44 || !m.opts || m.opts.h < 44 || !m.opts.sameRow || m.opts.right > m.opts.sendLeft + 1 || m.oldRow || m.composer > 64) throw new Error(JSON.stringify(m))
     })
     await check(`${tag} composer sits on the conversation background: no band, no top rule`, async () => {
       const m = await page.evaluate(() => { const c = getComputedStyle(document.querySelector('.ph-composer')); return { bg: c.backgroundColor, img: c.backgroundImage, border: c.borderTopWidth, blur: c.backdropFilter } })
@@ -112,7 +116,7 @@ try {
       if (!gaps.length || gaps.some((g) => g < 8 || g > 16)) throw new Error(JSON.stringify(gaps))
     })
     await check(`${tag} conversation settings open as a bottom sheet`, async () => {
-      await page.locator('.ph-ctx').click(); await page.waitForTimeout(450)
+      await page.locator('.ph-opts-btn').click(); await page.waitForTimeout(450)
       const m = await page.evaluate(() => ({ sheet: !!document.querySelector('.sheet .ph-opts'), rows: [...document.querySelectorAll('.ph-opt-row')].map((e) => e.getBoundingClientRect().height) }))
       if (!m.sheet || m.rows.length < 2 || Math.min(...m.rows) < 44) throw new Error(JSON.stringify(m))
       await page.keyboard.press('Escape'); await page.waitForTimeout(300)

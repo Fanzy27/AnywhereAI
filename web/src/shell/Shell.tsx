@@ -9,7 +9,7 @@ import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useT } from '../lib/i18n'
 import { Badge, Button, Kbd, Overlay, Toasts, cx } from '../ui'
-import { isFullscreen, onNativeCapture, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
+import { isFullscreen, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { NOW } from '../data/mock'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
@@ -170,9 +170,21 @@ function TopStrip({ page, phone, refs, panelWidth }: { page: PageId; phone: bool
  */
 function usePhoneKeyboard(enabled: boolean): boolean {
   const [open, setOpen] = useState(false)
+  // Mobile app: the keyboard plugin reports the keyboard height before it animates; the shell takes that height off its
+  // own box at once (CSS animates it with the keyboard) instead of following visualViewport, which iOS updates late.
+  useEffect(() => {
+    if (!enabled) return
+    const root = document.documentElement
+    let height = 0
+    const apply = () => { root.style.setProperty('--ph-vvh', `${window.innerHeight - height}px`); root.style.setProperty('--ph-vvtop', '0px') }
+    const off = onNativeKeyboard((h) => { height = h; root.classList.add('kb-native'); apply(); setOpen(h > 0) })
+    if (!off) return
+    window.addEventListener('resize', apply)
+    return () => { off(); window.removeEventListener('resize', apply); root.classList.remove('kb-native'); root.style.removeProperty('--ph-vvh'); root.style.removeProperty('--ph-vvtop') }
+  }, [enabled])
   useEffect(() => {
     const vv = window.visualViewport
-    if (!enabled || !vv) return
+    if (!enabled || !vv || window.Capacitor?.Plugins?.Keyboard) return
     const root = document.documentElement
     let frame = 0
     const apply = () => {
