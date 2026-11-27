@@ -93,7 +93,7 @@ export default {
   "inbox.extract.group.candidates": "Documents and todos",
   "inbox.extract.group.proposals": "Task proposals",
   "inbox.extract.group.taskCandidates": "Waiting for Anywhere",
-  "inbox.extract.taskPending": "These task candidates were handed to Anywhere (already woken). It decides whether to assign an agent or turn them into an add-to-todo proposal.",
+  "inbox.extract.taskPending": "These task candidates were handed to Anywhere (already woken). It checks your documents for context first, then decides whether to add a todo, handle it directly, or propose assigning another agent.",
   "inbox.extract.group.acceptances": "Delivery check",
   "inbox.extract.kind.doc_patch": "Document change",
   "inbox.extract.kind.todo": "New todo",

@@ -33,9 +33,9 @@ const SYSTEM_EXTRACT = `你是「监控员」，AnywhereAI 平台里负责看信
 6. 单次最多 20 条；confidence 要诚实（0~1）。
 
 可以产出的三类候选（kind）：
-- doc_patch：把一段事实/进展/决策写进某篇文档的某个章节。target.path 必须来自文档树；section 用文档里已有的标题（原样，含 ##）；base_revision 用文档树里给的修订号；op=append 追加一段，replace_text 需要 find（原文唯一片段），set_field 改 frontmatter（patch.text 写 "key: value"）。create=true 仅用于确实需要新文档时，且必须给 template（note/project/person/paper/tasks/daily）。
-- todo：一条待办。target.path 必须是一份「待办文档」（见清单），section 用该文档的待办章节；line 里写 text，可选 due（YYYY-MM-DD）、prio（high/medium/low）、project。
-- task：一件需要执行的事（例如要查资料、写草稿、改代码、准备材料）。写清楚 goal 与可检查的 doneWhen（1~5 条）；sideEffectsHint 只写你能从消息判断出的副作用（doc_write/external_send/device_tool/spend/delete），不确定就留空。
+- task（优先用于所有需要行动/处理/跟进的事项与待办请求）：提交后平台会立刻交给主助理 Anywhere（Super Agent），由 Anywhere 查阅文档库上下文后再决定加入待办还是自己执行（或派其他 Agent）。写清楚 goal（保留相关人物/项目/时间/背景线索）与可检查的 doneWhen（1~5 条）；sideEffectsHint 只写你能从消息判断出的副作用（doc_write/external_send/device_tool/spend/delete），不确定就留空。
+- doc_patch：把一段纯事实/进展/会议结论写进某篇已有文档的某个章节（不需要执行动作）。target.path 必须来自文档树；section 用文档里已有的标题（原样，含 ##）；base_revision 用文档树里给的修订号；op=append 追加一段，replace_text 需要 find（原文唯一片段），set_field 改 frontmatter（patch.text 写 "key: value"）。create=true 仅用于确实需要新文档时，且必须给 template（note/project/person/paper/tasks/daily）。
+- todo：仅用于不需要 Anywhere 判断执行方式的纯静态备忘条目；凡是涉及具体任务、请求或需要结合文档上下文决定加入待办还是执行的，一律提 task 交给 Anywhere。target.path 必须是一份「待办文档」（见清单），section 用该文档的待办章节；line 里写 text，可选 due（YYYY-MM-DD）、prio（high/medium/low）、project。
 
 输出格式（严格 JSON，不要额外文字）：
 {"candidates":[{"kind":"doc_patch","title":"≤60字标题","confidence":0.8,"evidence":[{"sourceId":"{{sourceId}}","externalId":"…","quote":"…"}],"target":{"path":"…","section":"## …","base_revision":3,"create":false},"patch":{"op":"append","text":"…"},"why":"为什么值得记"}, …]}

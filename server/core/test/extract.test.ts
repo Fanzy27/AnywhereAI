@@ -109,7 +109,7 @@ test('windows: idle gap and size split, idempotent rebuild, claim/complete queue
   assert.equal((await env.db.query<{ state: string }>(`SELECT state FROM source_windows WHERE id=$1`, [claimed!.id])).rows[0]?.state, 'done')
 })
 
-test('doc_patch candidate: evidence verified, approval writes through commit, duplicate is suppressed', async () => {
+test('doc_patch candidate: evidence verified, approval writes through commit, replay is idempotent and similar candidate stays pending', async () => {
   const src = await makeSource('文档来源')
   await ingest(src.token, [{ externalId: 'd1', occurredAt: new Date(T0).toISOString(), text: '张三确认周四 14:00 对齐 rebuttal，需要准备提纲' }])
   await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3600_000)
@@ -143,19 +143,19 @@ test('doc_patch candidate: evidence verified, approval writes through commit, du
   const applied = (await env.db.query<{ status: string; applied_changeset_id: string }>(`SELECT status, applied_changeset_id FROM candidates WHERE id=$1`, [cand.id])).rows[0]!
   assert.equal(applied.status, 'applied')
 
-  // replay the same window: idempotency key prevents a second candidate
+  // replay the exact same window draft: idempotency key prevents a duplicate DB row
   const again = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [draft])
   assert.equal(again.inserted.length, 0)
+  assert.equal(again.alreadyStored, 1)
 
-  // a *new* candidate with the same text is suppressed by similarity against the applied candidate
-  const dup = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [{ ...draft, title: '张三确认周四对齐（重复）' }])
-  assert.equal(dup.suppressed, 1)
-  assert.equal(dup.inserted.length, 0)
-  const stored = (await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE source_id=$1 AND title LIKE '%重复%'`, [src.id])).rows[0]
-  assert.equal(stored?.status, 'superseded')
+  // a distinct candidate with high character-bigram overlap is NOT auto-suppressed; it stays pending with informational similarity hits
+  const similarCand = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [{ ...draft, title: '张三确认周四对齐（补充）' }])
+  assert.equal(similarCand.inserted.length, 1)
+  assert.equal(similarCand.inserted[0]?.status, 'pending')
+  assert.ok((similarCand.inserted[0]?.dedupe?.hits.length ?? 0) >= 1)
 })
 
-test('todo candidate lands in the existing tasks document and is deduped', async () => {
+test('todo candidate lands in the existing tasks document and is not suppressed by bigram similarity', async () => {
   const src = await makeSource('待办来源')
   await ingest(src.token, [{ externalId: 't1', occurredAt: new Date(T0).toISOString(), text: '把接口文档补一下发给我' }])
   await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3600_000)
@@ -175,9 +175,9 @@ test('todo candidate lands in the existing tasks document and is deduped', async
   assert.equal(decided.status, 200, JSON.stringify(decided.body))
   const doc = await getDoc(env.db, 'inbox/tasks')
   assert.match(doc!.body, /- \[ \] 补接口文档并发给张三/)
-  const dup = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [{ ...draft, title: '补接口文档（重复）' }])
-  assert.equal(dup.inserted.length, 0)
-  assert.ok(dup.suppressed >= 1 || dup.skipped >= 1, JSON.stringify(dup))
+  const similarTodo = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [{ ...draft, title: '补接口文档（跟进）' }])
+  assert.equal(similarTodo.inserted.length, 1)
+  assert.equal(similarTodo.inserted[0]?.status, 'pending')
 })
 
 test('policy: daily preset auto-applies a knowledge append; system targets are refused', async () => {
@@ -687,6 +687,129 @@ test('candidate_write regression: advertises item schema, keeps window open on v
   assert.equal(okBody.ok, true, JSON.stringify(okBody))
   assert.equal(okBody.accepted, 1)
   assert.equal((await env.db.query<{ state: string }>(`SELECT state FROM source_windows WHERE id=$1`, [win!.id])).rows[0]?.state, 'done')
+})
+
+test('task_candidate hands off to Anywhere: context-first wake, candidate_resolve (self-execute/dismiss), candidate_to_todo apply=true, and stale wake drop', async () => {
+  const bot = await agentToken('bot_task_handoff')
+  for (const toolName of BOT_TOOLS) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_task_handoff',$1,true,$2)`, [toolName, Date.now()])
+  }
+  const src = await makeSource('微信任务交接')
+  await ingest(src.token, [
+    { externalId: 'wx:1', occurredAt: new Date(T0).toISOString(), text: '帮我查一下 Cursor 接入文档并记到待办里' },
+    { externalId: 'wx:2', occurredAt: new Date(T0 + 60_000).toISOString(), text: '整理一下本周的项目进展发一份纪要草稿' },
+    { externalId: 'wx:3', occurredAt: new Date(T0 + 120_000).toISOString(), text: '顺便看看上周那件事是不是已经办完了' },
+  ])
+  await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3600_000)
+  await env.db.query(`UPDATE source_windows SET state='done' WHERE source_id <> $1 AND state IN ('closed','processing')`, [src.id])
+  const win = await claimWindow(env.db, T0 + 3600_000)
+  assert.ok(win)
+
+  const beforeEv = env.core.chief.events.lastId
+  const submit = await mcp(bot, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_write',
+      arguments: {
+        window: win!.id,
+        candidates: [
+          { kind: 'task', title: 'Cursor 接入调研与待办', goal: '核对 Cursor 接入进展，决定加入待办或直接处理', doneWhen: ['待办已落盘或已执行'], evidence: [{ externalId: 'wx:1', quote: 'Cursor 接入文档并记到待办里' }] },
+          { kind: 'task', title: '起草本周项目进展纪要', goal: '整理本周项目进展并产出纪要草稿', doneWhen: ['纪要草稿写入知识库'], evidence: [{ externalId: 'wx:2', quote: '整理一下本周的项目进展发一份纪要草稿' }] },
+          { kind: 'task', title: '确认上周事项是否办完', goal: '核对文档确认上周事项状态', doneWhen: ['状态核实完成'], evidence: [{ externalId: 'wx:3', quote: '看看上周那件事是不是已经办完了' }] },
+        ],
+      },
+    },
+  })
+  const submitBody = submit.body.result.structuredContent
+  assert.equal(submitBody.ok, true, JSON.stringify(submitBody))
+  assert.equal(submitBody.accepted, 3)
+
+  // 1) Wake events carry context-first Vault lookup + decision guidance
+  const wakes = env.core.chief.events.since(beforeEv).events.filter((e) => e.kind === 'task_candidate')
+  assert.equal(wakes.length, 3)
+  assert.match(wakes[0]!.summary, /决策前必须先查文档库/)
+  assert.match(wakes[0]!.summary, /candidate_resolve/)
+  assert.match(wakes[0]!.summary, /candidate_to_todo/)
+
+  // 2) Monitor bot cannot call candidate_resolve (Chief/Super Agent only)
+  const [cTodoId, cExecId, cDismissId] = (submitBody.candidates as { id: string }[]).map((c) => c.id)
+  const forbidden = await mcp(bot, { method: 'tools/call', params: { name: 'candidate_resolve', arguments: { candidate: cExecId, outcome: 'done', summary: 'should fail' } } })
+  assert.equal(forbidden.body.result.structuredContent.ok, false)
+  assert.equal(forbidden.body.result.structuredContent.code, 'E_TOOL_NOT_DECLARED')
+
+  // 3) Anywhere inspects candidates_pending and gets source_name + window_id for context lookup
+  const admin = env.cfg.AA_ADMIN_TOKEN as string
+  const pending = await mcp(admin, { method: 'tools/call', params: { name: 'candidates_pending', arguments: { kind: 'task', limit: 20 } } })
+  const listed = pending.body.result.structuredContent.candidates as { id: string; source_name?: string; window_id?: string }[]
+  const found = listed.find((c) => c.id === cTodoId)
+  assert.ok(found)
+  assert.equal(found!.source_name, '微信任务交接')
+  assert.equal(found!.window_id, win!.id)
+
+  // 4) Decision A: Anywhere decides to add directly to Vault todo (apply=true) with context-enriched text
+  const toTodo = await mcp(admin, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_to_todo',
+      arguments: {
+        candidate: cTodoId,
+        text: '完成 Cursor 接入调研与配置',
+        due: '2026-12-01',
+        prio: 'high',
+        reason: '已核对 Vault 文档，需要用户本人确认凭证后接入，先直接记入待办',
+        apply: true,
+      },
+    },
+  })
+  const toTodoBody = toTodo.body.result.structuredContent
+  assert.equal(toTodoBody.ok, true, JSON.stringify(toTodoBody))
+  assert.equal(toTodoBody.applied, true)
+  assert.ok(toTodoBody.changesetId)
+  assert.equal(toTodoBody.todoCandidate.status, 'applied')
+  const tasksDoc = await getDoc(env.db, 'inbox/tasks')
+  assert.match(tasksDoc!.body, /完成 Cursor 接入调研与配置/)
+  assert.equal((await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [cTodoId])).rows[0]?.status, 'superseded')
+
+  // 5) Decision B: Anywhere executes the task itself and closes via candidate_resolve(outcome="done")
+  const resolved = await mcp(admin, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_resolve',
+      arguments: {
+        candidate: cExecId,
+        outcome: 'done',
+        summary: '已查阅 projects/ 与 journal/ 文档并完成本周进展纪要草稿',
+        doc_path: 'knowledge/monitor',
+      },
+    },
+  })
+  assert.equal(resolved.body.result.structuredContent.ok, true, JSON.stringify(resolved.body.result.structuredContent))
+  const execRow = (await env.db.query<{ status: string; decision_reason: string }>(`SELECT status, decision_reason FROM candidates WHERE id=$1`, [cExecId])).rows[0]
+  assert.equal(execRow?.status, 'applied')
+  assert.match(execRow?.decision_reason ?? '', /Anywhere 已自行执行/)
+
+  // 6) Decision C: Anywhere checks docs and dismisses already-completed task, and stale pending wake is dropped cleanly
+  await env.core.chief.wakes.enqueue({
+    kind: 'task_candidate',
+    text: 'stale check',
+    priority: 85,
+    dedupeKey: `test_stale:${cDismissId}`,
+    payload: { candidateId: cDismissId },
+  })
+  const dismissed = await mcp(admin, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_resolve',
+      arguments: { candidate: cDismissId, outcome: 'dismissed', summary: '查阅文档库确认上周事项已在上周五完成' },
+    },
+  })
+  assert.equal(dismissed.body.result.structuredContent.ok, true)
+  assert.equal((await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [cDismissId])).rows[0]?.status, 'rejected')
+  // Wait for async sink writes then drain wakes; the stale wake for cDismissId must end up dropped (not delivered)
+  await new Promise((r) => setTimeout(r, 30))
+  while (await env.core.chief.wakes.claim()) { /* drain other queued wakes */ }
+  const wakeStatus = (await env.db.query<{ status: string }>(`SELECT status FROM chief_wakes WHERE dedupe_key=$1`, [`test_stale:${cDismissId}`])).rows[0]?.status
+  assert.equal(wakeStatus, 'dropped')
 })
 
 

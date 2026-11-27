@@ -195,6 +195,13 @@ export class ChiefWakes {
             continue
           }
         }
+        if (kind === 'task_candidate' && typeof payload['candidateId'] === 'string') {
+          const cand = (await c.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [payload['candidateId']])).rows[0]
+          if (!cand || cand.status !== 'pending') {
+            await c.query(`UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL WHERE id=$1`, [id])
+            continue
+          }
+        }
 
         // Defer low-priority proactive nudges while the user is actively chatting with Chief; urgent items (>= 80) still go through.
         if (chiefBusy && priority < 80) {

@@ -253,7 +253,7 @@ export class ToolRouter {
             `SELECT external_id, subject_id, kind, occurred_at, actor, text FROM source_events WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT $${String(args.length)}`, args)).rows
           return { events: rows.map((r) => ({ id: r.external_id, subject: r.subject_id, kind: r.kind, at: new Date(r.occurred_at).toISOString(), actor: r.actor, text: r.text.slice(0, 2_000) })) }
         }),
-      t('candidate_write', 'Record extraction candidates for a window (doc_patch | todo | task). The platform validates evidence and dedupes; it does not write documents here. Marks the window processed once at least one candidate is accepted or dedupe-suppressed; if all candidates fail validation, the window stays open so you can fix and retry.', 'act',
+      t('candidate_write', 'Record extraction candidates for a window (doc_patch | todo | task). The platform validates evidence and target documents; it does not write documents directly unless source policy allows auto-apply. Marks the window processed once at least one candidate is accepted; if all candidates fail validation, the window stays open so you can fix and retry.', 'act',
         z.object({ window: Id, candidates: z.array(CandidateInputItem).min(1).max(20) }), async (_c, a) => {
           const w = (await this.hub.db.query<{ id: string; source_id: string; state: string; from_event_id: number; to_event_id: number }>(
             `SELECT id, source_id, state, from_event_id, to_event_id FROM source_windows WHERE id=$1`, [String(a['window'])])).rows[0]
@@ -263,7 +263,7 @@ export class ToolRouter {
           const events = await windowEvents(this.hub.db, { ...w, subject_kind: null, first_occurred_at: null, last_occurred_at: null, closed_reason: 'idle', attempts: 0, next_attempt_at: null, closed_at: 0, processed_at: null } as never)
           const structure = await loadStructure(this.hub.db, {})
           const r = await insertCandidates({ db: this.hub.db, sourceId: w.source_id, windowId: w.id, sourceKind: src?.kind ?? 'unknown', events, structure, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), now: this.now }, a['candidates'])
-          if (r.inserted.length === 0 && r.suppressed === 0 && r.alreadyStored === 0) {
+          if (r.inserted.length === 0 && r.alreadyStored === 0) {
             const detailMsg = r.reasons.map((x) => `#${String(x.index)} (${x.code}): ${x.message}`).join('; ')
             throw new ProtocolError(
               'E_VALIDATION',
@@ -300,7 +300,6 @@ export class ToolRouter {
             accepted: r.inserted.length,
             auto_applied: autoApplied,
             skipped: r.skipped,
-            suppressed: r.suppressed,
             needs_review: r.needsReview,
             ...(r.reasons.length > 0 ? { reasons: r.reasons } : {}),
             candidates: r.inserted.map((c) => ({ id: c.id, kind: c.kind, title: c.title })),
@@ -313,12 +312,29 @@ export class ToolRouter {
           await completeWindow(this.hub.db, w.id, 'skipped', { error: a['reason'] === undefined ? undefined : String(a['reason']) }, this.now())
           return { ok: true }
         }),
-      t('candidates_pending', 'Task/other candidates still waiting for a decision (read-only, for Anywhere).', 'read',
+      t('candidates_pending', 'Task/other candidates waiting for Anywhere decision (read-only). Before deciding on any task candidate, read related Vault documents (projects, people, knowledge, tasks, journals) with native read/glob/grep to gather full context.', 'read',
         z.object({ kind: z.enum(['doc_patch', 'todo', 'task']).optional(), limit: z.number().int().min(1).max(50).default(20) }), async (_c, a) => {
           const list = await listCandidates(this.hub.db, { status: 'pending', limit: Number(a['limit']), ...(a['kind'] !== undefined ? { kind: a['kind'] as 'doc_patch' } : {}) })
-          return { candidates: list.map((c) => ({ id: c.id, kind: c.kind, title: c.title, confidence: c.confidence, source_id: c.sourceId, payload: c.payload, evidence: c.evidence })) }
+          const sourceIds = [...new Set(list.map((c) => c.sourceId))]
+          const sourceNames = sourceIds.length === 0
+            ? new Map<string, string>()
+            : new Map((await this.hub.db.query<{ id: string; name: string }>(`SELECT id, name FROM information_sources WHERE id = ANY($1::text[])`, [sourceIds])).rows.map((r) => [r.id, r.name]))
+          return {
+            candidates: list.map((c) => ({
+              id: c.id,
+              kind: c.kind,
+              title: c.title,
+              confidence: c.confidence,
+              source_id: c.sourceId,
+              ...(sourceNames.has(c.sourceId) ? { source_name: sourceNames.get(c.sourceId) } : {}),
+              ...(c.windowId !== undefined ? { window_id: c.windowId } : {}),
+              created_at: new Date(c.createdAt).toISOString(),
+              payload: c.payload,
+              evidence: c.evidence,
+            })),
+          }
         }),
-      t('proposal_create', 'Turn a task candidate into a proposal (your assessment: feasible or not, which session, the message, done criteria, side effects). The user still approves; you never execute.', 'act',
+      t('proposal_create', 'Turn a task candidate into an approval proposal when it should be delegated to another agent session or involves high-risk/irreversible/external actions that need user approval first. (If you can safely execute it yourself after reading Vault context, do it directly and close with candidate_resolve; if it belongs in todos, use candidate_to_todo.)', 'act',
         z.object({ candidate: Id, feasible: z.boolean(), reason: z.string().max(2_000).default(''),
           target: z.object({ mode: z.enum(['reuse', 'new']), session: Id.optional(), agent: Id.optional(), device: Id.optional(), cwd: z.string().max(4_096).optional(), permission: z.enum(['read', 'write', 'full']).optional(), title: z.string().max(500).optional() }).optional(),
           message: z.string().max(8_000).optional(), goal: z.string().max(20_000).optional(), done_when: z.array(z.string().max(2_000)).max(50).optional(),
@@ -327,7 +343,7 @@ export class ToolRouter {
           const row = await getCandidate(this.hub.db, String(a['candidate']))
           if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
           if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates become proposals')
-          if (row.status !== 'pending') throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
+          if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
           const aAny = a as unknown as Record<string, unknown>
           if (aAny['feasible'] !== true) {
             await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${String(aAny['reason'] ?? '')}`.slice(0, 2_000) }, this.now())
@@ -356,28 +372,87 @@ export class ToolRouter {
           await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
           return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
         }),
-      t('candidate_to_todo', 'Turn a task candidate into an "add to my todo" candidate (the proposal the user approves). Use it when no agent should take the task now.', 'act',
-        z.object({ candidate: Id, reason: z.string().max(2_000).default(''), project: z.string().max(200).optional() }), async (_c, a) => {
+      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Pass apply=true to commit the todo directly into the target Vault todo doc (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
+        z.object({
+          candidate: Id,
+          reason: z.string().max(2_000).default(''),
+          project: z.string().max(200).optional(),
+          text: z.string().min(1).max(500).optional().describe('Context-enriched todo line text after checking Vault docs'),
+          path: z.string().min(1).max(400).optional().describe('Target todo doc path without .md, e.g. inbox/tasks or projects/foo/tasks'),
+          due: z.string().max(40).optional().describe('Optional due date YYYY-MM-DD'),
+          prio: z.enum(['high', 'medium', 'low']).optional(),
+          apply: z.boolean().default(false).describe('If true, commit directly into the target todo doc now instead of waiting for Inbox approval'),
+        }), async (_c, a) => {
           const row = await getCandidate(this.hub.db, String(a['candidate']))
           if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
           if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates can become a todo proposal')
-          if (row.status !== 'pending') throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
+          if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
           const structure = await loadStructure(this.hub.db, {})
-          const chosen = pickTodoDoc(structure, { ...(a['project'] !== undefined ? { project: String(a['project']) } : {}) })
+          const chosen = pickTodoDoc(structure, {
+            ...(a['project'] !== undefined ? { project: String(a['project']) } : {}),
+            ...(a['path'] !== undefined ? { path: String(a['path']) } : {}),
+          })
           if (chosen === undefined) throw new ProtocolError('E_NOT_FOUND', 'no todo document available')
           const payload = row.payload as { goal?: string }
           const goalText = typeof payload.goal === 'string' && payload.goal !== '' && payload.goal !== row.title ? `：${payload.goal.slice(0, 120)}` : ''
+          const lineText = typeof a['text'] === 'string' && a['text'].trim() !== '' ? a['text'].trim() : (row.title + goalText).slice(0, 500)
           const draft = {
             kind: 'todo' as const, title: row.title, confidence: row.confidence, evidence: row.evidence,
             target: { path: chosen.path, section: chosen.section, base_revision: 0 },
-            line: { text: (row.title + goalText).slice(0, 500), ...(a['project'] !== undefined ? { project: String(a['project']) } : {}) },
+            line: {
+              text: lineText,
+              ...(typeof a['due'] === 'string' && a['due'].trim() !== '' ? { due: a['due'].trim() } : {}),
+              ...(a['prio'] !== undefined ? { prio: a['prio'] as 'high' | 'medium' | 'low' } : {}),
+              ...(a['project'] !== undefined ? { project: String(a['project']) } : {}),
+            },
             why: String(a['reason'] ?? '').slice(0, 200),
           }
           const ins = await insertCandidates({ db: this.hub.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure, verifyEvidence: false, now: this.now }, [draft])
           const created = ins.inserted[0]
           if (created === undefined) throw new ProtocolError('E_CONFLICT', 'could not create the todo candidate')
-          await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (String(a['reason'] ?? '') || '转为待办候选').slice(0, 2_000) }, this.now())
-          return { ok: true, todoCandidate: { id: created.id, title: created.title, target: (created.payload as { target?: unknown }).target } }
+          let applied = false
+          let changesetId: string | undefined
+          let applyError: string | undefined
+          if (a['apply'] === true) {
+            const createdRow = await getCandidate(this.hub.db, created.id)
+            if (createdRow !== undefined) {
+              const res = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit: timelineSink(this.hub.store), now: this.now }, createdRow)
+              if (res.ok) {
+                applied = true
+                changesetId = res.changesetId
+                await markCandidate(this.hub.db, created.id, { status: 'applied', by: 'system', changesetId: res.changesetId, reason: 'Anywhere 结合文档上下文决定直接加入待办' }, this.now())
+              } else {
+                applyError = res.message
+              }
+            }
+          }
+          await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, this.now())
+          return {
+            ok: true,
+            applied,
+            ...(changesetId !== undefined ? { changesetId } : {}),
+            ...(applyError !== undefined ? { applyError } : {}),
+            todoCandidate: { id: created.id, title: created.title, status: applied ? 'applied' : created.status, target: (created.payload as { target?: unknown }).target },
+          }
+        }),
+      t('candidate_resolve', 'Close a pending task candidate after Anywhere has checked Vault documents for context and handled it directly (executed it yourself, wrote it directly to a Vault todo doc, or confirmed from Vault docs it is already done / not needed).', 'act',
+        z.object({
+          candidate: Id,
+          outcome: z.enum(['done', 'todo', 'dismissed']).describe('done = executed by Anywhere; todo = added directly to Vault todo doc by Anywhere; dismissed = already done / duplicate / no action needed after checking docs'),
+          summary: z.string().min(1).max(2_000).describe('What context you checked in Vault docs and what action you took (or why dismissed)'),
+          doc_path: z.string().max(400).optional().describe('Optional Vault doc path created or updated while handling this candidate'),
+        }), async (_c, a) => {
+          const row = await getCandidate(this.hub.db, String(a['candidate']))
+          if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
+          if (row.kind !== 'task') throw new ProtocolError('E_VALIDATION', 'only task candidates can be resolved via candidate_resolve')
+          if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
+          const outcome = String(a['outcome']) as 'done' | 'todo' | 'dismissed'
+          const status = outcome === 'done' ? 'applied' : outcome === 'todo' ? 'superseded' : 'rejected'
+          const prefix = outcome === 'done' ? 'Anywhere 已自行执行' : outcome === 'todo' ? 'Anywhere 已加入待办' : 'Anywhere 核对文档上下文后忽略'
+          const docNote = typeof a['doc_path'] === 'string' && a['doc_path'].trim() !== '' ? `（文档：${a['doc_path'].trim()}）` : ''
+          const reason = `${prefix}${docNote}：${String(a['summary'])}`.slice(0, 2_000)
+          await markCandidate(this.hub.db, row.id, { status, by: 'system', reason }, this.now())
+          return { ok: true, candidate: { id: row.id, status, outcome, reason } }
         }),
       t('reminder_create', 'Create a durable, time-based reminder for the user. Use `at` (ISO 8601 with offset) or `in_minutes`. The server stores it; the user is notified when due (desktop notification / phone local notification while the app has been opened).', 'act',
         z.object({ title: z.string().min(1).max(500), body: z.string().max(4_000).default(''), at: z.string().max(100).optional(), in_minutes: z.number().int().min(0).max(525_600).optional() }), async (c, a) => {

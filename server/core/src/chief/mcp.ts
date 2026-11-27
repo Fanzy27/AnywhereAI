@@ -36,7 +36,7 @@ export class McpServer {
           const want = (params as { protocolVersion?: string } | undefined)?.protocolVersion
           const v = (MCP_VERSIONS as readonly string[]).includes(want ?? '') ? (want as string) : MCP_VERSIONS[0]
           return { jsonrpc: '2.0', id: id ?? null, result: { protocolVersion: v, capabilities: { tools: { listChanged: false } }, serverInfo: this.info,
-            instructions: 'Hub tools. Both the Super Agent and the Monitor Bot inspect the local Vault with native file tools (Monitor Bot is strictly read-only); there are no doc_* or vault_* MCP tools. The Super Agent sees agent_*/session_*/task_*/device_*/sources_* plus candidates_pending/proposal_create/notify_anywhere; a bound Bot only sees its granted policy tools. Errors are {ok:false, code, retryable, hint}.' } }
+            instructions: 'Hub tools. Both the Super Agent and the Monitor Bot inspect the local Vault with native file tools (Monitor Bot is strictly read-only); there are no doc_* or vault_* MCP tools. The Super Agent sees agent_*/session_*/task_*/device_*/sources_* plus candidates_pending/candidate_to_todo/candidate_resolve/proposal_create/notify_anywhere; a bound Bot only sees its granted policy tools. Errors are {ok:false, code, retryable, hint}.' } }
         }
         case 'ping': return isNotification ? undefined : { jsonrpc: '2.0', id, result: {} }
         case 'tools/list': return isNotification ? undefined : { jsonrpc: '2.0', id, result: { tools: (await this.router.listFor(who)).map((t) => ({ name: t.name, description: `${t.description} [permission: ${t.tier}]`, inputSchema: t.inputSchema })) } }

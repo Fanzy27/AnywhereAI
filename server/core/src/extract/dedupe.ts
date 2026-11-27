@@ -1,7 +1,7 @@
 /**
- * Deterministic similarity / duplicate detection (design §5.2). Own work.
- * The model may *suggest* a duplicate, but these rules decide: a candidate whose text is already in a document
- * (or already generated as a candidate) must not create a second entry.
+ * Deterministic similarity lookup for Vault context and Inbox hints. Own work.
+ * Used as read-only reference (`source_window_get`, extraction prompt context, and Inbox card similarity hints);
+ * Core never auto-suppresses candidates by character-bigram similarity.
  */
 import { createHash } from 'node:crypto'
 import type { DedupeHit } from '@anywhereai/protocol'
@@ -109,32 +109,19 @@ export function similarTodoLines(body: string, text: string, path: string): Simi
   return out.sort((a, b) => b.score - a.score).slice(0, 5)
 }
 
-/** Compare against candidates already produced for this source (pending, rejected and applied). */
-export async function similarCandidates(db: DocQ, sourceId: string, text: string, opts: { days?: number; limit?: number } = {}): Promise<SimilarDocHit[]> {
-  const days = opts.days ?? 90
-  const rows = (await db.query<{ id: string; title: string; status: string; payload: { kind?: string } | null }>(
-    `SELECT id, title, status, payload FROM candidates WHERE source_id=$1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 500`,
-    [sourceId, Date.now() - days * 86_400_000])).rows
-  const out: SimilarDocHit[] = []
-  for (const r of rows) out.push({ path: `candidate:${r.id}`, score: Math.min(1, Number(similarity(text, r.title).toFixed(3))), excerpt: `${r.status} · ${r.title}`, mode: 'substring' })
-  return out.filter((h) => h.score >= 0.6).sort((a, b) => b.score - a.score).slice(0, 5)
-}
-
-export interface SimilarityDecision { hits: DedupeHit[]; action: 'new' | 'append' | 'update' | 'suppress' }
+export interface SimilarityDecision { hits: DedupeHit[]; action: 'new' | 'append' | 'update' }
 
 /**
- * Decide what to do with a drafted entry. `duplicateAt` = score at/above which the entry is considered already present.
- * `updateAt` = score at which an existing document hit means "this should replace/refresh that line".
+ * Summarize informational document similarity hits for UI display (`new` | `append` | `update`).
+ * Candidates are never auto-suppressed by bigram score.
  */
-export function decide(existingTodo: SimilarDocHit[], docs: SimilarDocHit[], candidates: SimilarDocHit[], o: { duplicateAt?: number; updateAt?: number } = {}): SimilarityDecision {
-  const duplicateAt = o.duplicateAt ?? 0.86
+export function decide(existingTodo: SimilarDocHit[], docs: SimilarDocHit[], o: { updateAt?: number } = {}): SimilarityDecision {
   const updateAt = o.updateAt ?? 0.8
-  const all = [...existingTodo, ...docs, ...candidates].filter((h) => h.score >= 0.35).sort((a, b) => b.score - a.score).slice(0, 6)
+  const all = [...existingTodo, ...docs].filter((h) => h.score >= 0.35).sort((a, b) => b.score - a.score).slice(0, 6)
   const hits: DedupeHit[] = all.map((h) => ({ path: h.path, ...(h.section !== undefined ? { section: h.section } : {}), score: h.score, ...(h.excerpt !== undefined ? { excerpt: h.excerpt } : {}) }))
   const top = all[0]
   const action: SimilarityDecision['action'] = top === undefined ? 'new'
-    : top.score >= duplicateAt ? 'suppress'
-      : top.score >= updateAt ? (top.path.startsWith('candidate:') ? 'suppress' : 'update')
-        : all.some((h) => h.score >= 0.6) ? 'append' : 'new'
+    : top.score >= updateAt ? 'update'
+      : all.some((h) => h.score >= 0.6) ? 'append' : 'new'
   return { hits, action }
 }

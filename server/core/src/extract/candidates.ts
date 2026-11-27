@@ -1,7 +1,7 @@
 /**
- * Candidate store, deterministic re-check and application (design §4–§5). Own work.
- * Flow: drafts from the model → validated against the window (evidence must be a verbatim quote) → dedupe
- * (Core decides, not the model) → candidate row → user approval (or policy auto-apply for appends) → docs.commit().
+ * Candidate store, deterministic validation and application (design §4–§5). Own work.
+ * Flow: drafts from the model → validated against the window (evidence must be a verbatim quote) → target check
+ * → candidate row → user approval (or policy auto-apply for appends) → docs.commit().
  */
 import { createHash } from 'node:crypto'
 import {
@@ -15,7 +15,7 @@ import type { Tokenizer } from '../docs/tokenize.ts'
 import type { Log } from '../util/logger.ts'
 import { newId } from '../util/ids.ts'
 import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
-import { decide, findSimilarDocs, similarCandidates, similarTodoLines, similarity, type SimilarDocHit } from './dedupe.ts'
+import { decide, findSimilarDocs, similarTodoLines, similarity, type SimilarDocHit } from './dedupe.ts'
 import { pickTodoDoc, zoneOf, type DocStructure } from './structure.ts'
 import type { EventRow } from './windows.ts'
 import { forbiddenTarget } from './policy.ts'
@@ -134,25 +134,24 @@ export interface InsertCtx {
 
 export interface CandidateSkipReason {
   index: number
-  code: 'schema' | 'evidence' | 'target' | 'suppressed'
+  code: 'schema' | 'evidence' | 'target'
   message: string
 }
 
 export interface InsertResult {
   inserted: Candidate[]
   skipped: number
-  suppressed: number
   needsReview: number
   alreadyStored: number
   reasons: CandidateSkipReason[]
 }
 
-/** Validate + dedupe + persist the drafts of one window. Core-owned: a model suggestion cannot force a duplicate. */
+/** Validate + persist the drafts of one window (with replay idempotency, no bigram suppression). */
 export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promise<InsertResult> {
   const now = ctx.now ?? Date.now
   const inserted: Candidate[] = []
   const reasons: CandidateSkipReason[] = []
-  let skipped = 0, suppressed = 0, needsReview = 0, alreadyStored = 0
+  let skipped = 0, needsReview = 0, alreadyStored = 0
   for (let index = 0; index < drafts.length; index++) {
     const raw = normalizeDraftInput(drafts[index], ctx.sourceId)
     const parsed = CandidateDraft.safeParse(raw)
@@ -170,7 +169,7 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
       continue
     }
 
-    // ── target resolution + similarity (Core, not the model) ──────────────────────────────────────────────
+    // ── target resolution + informational similarity hits (never suppresses candidates) ────────────────────
     let payload: Record<string, unknown> = d as unknown as Record<string, unknown>
     let similar: SimilarDocHit[] = []
     let action: DedupeInfo['action'] = 'new'
@@ -185,9 +184,8 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
         if (current === null) { needsReview++; reasons.push({ index, code: 'target', message: `doc not found: ${target.path}` }); continue }
         similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
         const todoLines = similarTodoLines(current.body, d.patch.text, target.path)
-        const dup = decide([...todoLines, ...similar.filter((h) => h.path === target.path)], similar.filter((h) => h.path !== target.path), [], {})
+        action = decide([...todoLines, ...similar.filter((h) => h.path === target.path)], similar.filter((h) => h.path !== target.path)).action
         similar = [...todoLines, ...similar]
-        action = dup.action === 'suppress' ? 'suppress' : 'new'
         payload = { ...d, target: { ...target, base_revision: current.revision } } as unknown as Record<string, unknown>
       } else {
         const forbidden = forbiddenTarget(target.path)
@@ -204,34 +202,25 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
       if (forbidden !== undefined || zoneOf(chosen.path) === 'system') { needsReview++; reasons.push({ index, code: 'target', message: forbidden ?? `system target forbidden: ${chosen.path}` }); continue }
       const current = await getDoc(ctx.db, chosen.path)
       if (current === null) { needsReview++; reasons.push({ index, code: 'target', message: `todo doc missing: ${chosen.path}` }); continue }
-      const todoLines = similarTodoLines(current.body, d.line.text, chosen.path)
-      similar = todoLines
-      action = decide(todoLines, [], await similarCandidates(ctx.db, ctx.sourceId, d.line.text), { duplicateAt: 0.86 }).action
+      similar = similarTodoLines(current.body, d.line.text, chosen.path)
+      action = decide(similar, []).action
       payload = { ...d, target: { path: chosen.path, section: chosen.section, base_revision: current.revision } } as unknown as Record<string, unknown>
     } else {
-      similar = await similarCandidates(ctx.db, ctx.sourceId, `${d.title} ${d.goal}`)
-      action = decide([], [], similar, { duplicateAt: 0.85 }).action
       payload = d as unknown as Record<string, unknown>
     }
 
-    const dedupe: DedupeInfo = { hits: (similar ?? []).slice(0, 6).map((h) => ({ path: h.path, ...(h.section !== undefined ? { section: h.section } : {}), score: h.score, ...(h.excerpt !== undefined ? { excerpt: h.excerpt } : {}) })), action }
+    const dedupe: DedupeInfo = { hits: similar.slice(0, 6).map((h) => ({ path: h.path, ...(h.section !== undefined ? { section: h.section } : {}), score: h.score, ...(h.excerpt !== undefined ? { excerpt: h.excerpt } : {}) })), action }
     const idem = createHash('sha256').update([ctx.sourceId, ctx.windowId, d.kind, normWs(draftText(d))].join('\u0000')).digest('hex')
-    const status = action === 'suppress' ? 'superseded' : 'pending'
-    if (action === 'suppress') {
-      suppressed++
-      const top = dedupe.hits[0]
-      reasons.push({ index, code: 'suppressed', message: top ? `duplicate of ${top.path} (score ${String(top.score)})` : 'duplicate candidate suppressed' })
-    }
     const r = await ctx.db.query<CandidateRow>(
       `INSERT INTO candidates(id, source_id, window_id, kind, title, payload, confidence, evidence, dedupe, status, idempotency_key, created_at, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb,'pending',$10,$11,$12)
        ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`,
-      [newId('cand'), ctx.sourceId, ctx.windowId, d.kind, d.title, JSON.stringify(payload), d.confidence, JSON.stringify(evidence), JSON.stringify(dedupe), status, idem, now(), now() + 30 * 86_400_000])
+      [newId('cand'), ctx.sourceId, ctx.windowId, d.kind, d.title, JSON.stringify(payload), d.confidence, JSON.stringify(evidence), JSON.stringify(dedupe), idem, now(), now() + 30 * 86_400_000])
     const row = r.rows[0]
     if (row === undefined) { skipped++; alreadyStored++; continue }
-    if (status === 'pending') inserted.push(viewOf(row))
+    inserted.push(viewOf(row))
   }
-  return { inserted, skipped, suppressed, needsReview, alreadyStored, reasons }
+  return { inserted, skipped, needsReview, alreadyStored, reasons }
 }
 
 // ── reading ────────────────────────────────────────────────────────────────────────────────────────────────

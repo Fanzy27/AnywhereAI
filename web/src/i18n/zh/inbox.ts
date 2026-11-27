@@ -93,7 +93,7 @@ export default {
   "inbox.extract.group.candidates": "文档与待办",
   "inbox.extract.group.proposals": "任务提案",
   "inbox.extract.group.taskCandidates": "等 Anywhere 评估",
-  "inbox.extract.taskPending": "这些任务候选已交给 Anywhere（它已被唤醒）：由它决定派 Agent 执行，还是转成加入待办的提案。",
+  "inbox.extract.taskPending": "这些任务候选已交给 Anywhere（它已被唤醒）：它会先查阅文档库上下文，再决定加入待办、自己直接执行，或发起提案派给其他 Agent。",
   "inbox.extract.group.acceptances": "交付验收",
   "inbox.extract.kind.doc_patch": "文档修改",
   "inbox.extract.kind.todo": "加入待办",
