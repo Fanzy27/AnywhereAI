@@ -13,6 +13,7 @@ import { Maintenance } from './maint/timers.ts'
 import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
 import { ChiefService } from './chief/service.ts'
 import { MarkdownVault } from './docs/vault.ts'
+import { MemoryAtlasMaintainer } from './docs/memory.ts'
 import type { Summarizer } from './digest/summarize.ts'
 import { ExtractionWorker, llmFromConfig } from './extract/worker.ts'
 import { timelineSink } from './docs/timeline.ts'
@@ -22,7 +23,7 @@ import { ProactiveScheduler } from './chief/proactive.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -58,6 +59,11 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const vault=cfg.AA_VAULT?new MarkdownVault(db,cfg.AA_VAULT,log,store,tokenize):undefined
   if(vault){await vault.start();hub.vault=vault
 }
+  const memoryAtlas = new MemoryAtlasMaintainer(
+    { db, log, emit: timelineSink(store), tokenize, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) },
+    { autoCreate: vault !== undefined },
+  )
+  await memoryAtlas.start()
   hub.reminders=new Reminders(db,log,opts.chiefNow)
   hub.dailyDigest=new DailyDigest(db,log,opts.chiefNow)
   hub.notifications=new Notifications(db,log,opts.chiefNow)
@@ -73,7 +79,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}),
-    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
+    db, auth, store, hub, chief, monitor, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas,
+    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
   }
 }

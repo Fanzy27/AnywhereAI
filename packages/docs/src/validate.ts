@@ -22,19 +22,40 @@ export interface Issue { code: IssueCode; line: number; params: Record<string, s
 export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined
   /** vault lookup for `system/nav` (E_NAV_DIR_MISSING); omitted = that check is skipped */ hasDir?: (dir: string) => boolean }
 
-export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav']
+export const KNOWN_TYPES = ['project', 'project-log', 'project-decisions', 'daily', 'review-week', 'review-month', 'person', 'paper', 'note', 'tasks', 'area', 'system', 'workbench', 'calendar', 'guide', 'nav', 'memory']
 export const REQUIRED_KEYS = ['type', 'created']
 const DATE_KEYS = ['created', 'updated', 'date', 'due', 'deadline']
 
-/** Fixed sections per document type: each entry lists the accepted heading texts (zh / en). */
+/**
+ * Fixed sections per document type.
+ * Index 0 is the canonical zh heading, index 1 is the canonical en heading; any further entries are accepted natural synonyms.
+ */
 export const FIXED_SECTIONS: Record<string, string[][]> = {
-  project: [['目标', 'Goal'], ['下一步', 'Next steps'], ['待办', 'Open tasks'], ['近期日志', 'Recent log']],
-  daily: [['今日重点', 'Focus'], ['记录', 'Notes']],
-  person: [['基本信息', 'Basics'], ['最近互动', 'Recent contact']],
-  paper: [['一句话摘要', 'One-line summary'], ['笔记', 'Notes']],
-  tasks: [['待办', 'Tasks']],
-  'project-log': [['日志', 'Log']],
-  'project-decisions': [['决策', 'Decisions']],
+  project: [
+    ['目标', 'Goal', '背景与目标'],
+    ['下一步', 'Next steps', '当前下一步'],
+    ['待办', 'Open tasks', 'Tasks'],
+    ['近期日志', 'Recent log', '进展日志', '日志'],
+  ],
+  daily: [
+    ['今日重点', 'Focus', '今日焦点'],
+    ['记录', 'Notes', '今日记录', '流水记录'],
+  ],
+  person: [
+    ['基本信息', 'Basics', '档案'],
+    ['最近互动', 'Recent contact', '互动记录'],
+  ],
+  paper: [
+    ['一句话摘要', 'One-line summary', '核心摘要'],
+    ['笔记', 'Notes', '阅读笔记'],
+  ],
+  tasks: [['待办', 'Tasks', '待办事项']],
+  'project-log': [['日志', 'Log', '进展日志']],
+  'project-decisions': [['决策', 'Decisions', '决策记录']],
+  memory: [
+    ['关于我', 'About me'],
+    ['文档库全景', 'Vault atlas'],
+  ],
   system: [['规则', 'Rules']],
 }
 
@@ -68,17 +89,59 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
   const fm = parseFrontmatter(body)
   let bodyStart = 0
 
-  if (!fm) out.push({ code: 'E_FM_MISSING', line: 1, params: {} })
-  else if ('unclosed' in fm) out.push({ code: 'E_FM_UNCLOSED', line: 1, params: {} })
-  else {
+  if (!fm) {
+    out.push({
+      code: 'E_FM_MISSING',
+      line: 1,
+      params: {},
+      expected: 'YAML frontmatter at line 1 delimited by `---` containing at least `type` and `created`',
+      fix: 'prepend `---\\ntype: <type>\\ncreated: YYYY-MM-DD\\n---` at the top of the document',
+    })
+  } else if ('unclosed' in fm) {
+    out.push({
+      code: 'E_FM_UNCLOSED',
+      line: 1,
+      params: {},
+      expected: 'a closing `---` line after the frontmatter fields',
+      fix: 'add a closing `---` line on its own line immediately after the frontmatter block',
+    })
+  } else {
     bodyStart = fm.end + 1
-    for (const k of REQUIRED_KEYS) if (!fm.fields[k]) out.push({ code: 'E_FM_REQUIRED', line: fm.lineOf[k] ?? 1, params: { key: k } })
-    if (fm.fields.type && !KNOWN_TYPES.includes(fm.fields.type)) out.push({ code: 'E_FM_TYPE', line: fm.lineOf.type, params: { value: fm.fields.type, list: KNOWN_TYPES.join(', ') } })
+    for (const k of REQUIRED_KEYS) {
+      if (!fm.fields[k]) {
+        out.push({
+          code: 'E_FM_REQUIRED',
+          line: fm.lineOf[k] ?? 1,
+          params: { key: k },
+          expected: `frontmatter field \`${k}\``,
+          fix: k === 'type'
+            ? `add \`type: <one of: ${KNOWN_TYPES.join(', ')}>\` inside the frontmatter block`
+            : `add \`${k}: YYYY-MM-DD\` inside the frontmatter block`,
+        })
+      }
+    }
+    if (fm.fields.type && !KNOWN_TYPES.includes(fm.fields.type)) {
+      out.push({
+        code: 'E_FM_TYPE',
+        line: fm.lineOf.type,
+        params: { value: fm.fields.type, list: KNOWN_TYPES.join(', ') },
+        expected: `one of: ${KNOWN_TYPES.join(', ')}`,
+        fix: `change \`type: ${fm.fields.type}\` to a valid document type (${KNOWN_TYPES.join(', ')})`,
+      })
+    }
     if (fm.fields.type === 'workbench') out.push(...validateWorkbench(body))
     if (fm.fields.type === 'nav') out.push(...validateNav(body, { hasDir: write?.hasDir }))
     for (const k of DATE_KEYS) {
       const v = fm.fields[k]
-      if (v && !isRealDate(v)) out.push({ code: 'E_DATE_FORMAT', line: fm.lineOf[k], params: { where: k, value: v } })
+      if (v && !isRealDate(v)) {
+        out.push({
+          code: 'E_DATE_FORMAT',
+          line: fm.lineOf[k],
+          params: { where: k, value: v },
+          expected: `${k}: real calendar date in YYYY-MM-DD format (e.g. 2026-11-27)`,
+          fix: `replace \`${k}: ${v}\` with a real YYYY-MM-DD date`,
+        })
+      }
     }
   }
 
@@ -93,7 +156,15 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
       fence = { line: ln, lang: fo.info, len: fo.len }
       if (fence.lang === 'query') {
         const first = (lines[i + 1] ?? '').trim().split(/\s+/)[0]
-        if (first && first !== 'tasks' && !first.startsWith('```')) out.push({ code: 'E_QUERY_VERB', line: ln + 1, params: { verb: first } })
+        if (first && first !== 'tasks' && !first.startsWith('```')) {
+          out.push({
+            code: 'E_QUERY_VERB',
+            line: ln + 1,
+            params: { verb: first },
+            expected: 'query block starting with `tasks` (e.g. `tasks project=Name done=false`)',
+            fix: `replace \`${first}\` with \`tasks\``,
+          })
+        }
       }
       continue
     }
@@ -105,15 +176,48 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     // task lines: only `- [ ] text` / `- [x] text` are valid
     if (/^\s*[-*+]\s*\[[ xX_*-]{0,2}\]/.test(raw)) {
       const ok = /^\s*- \[( |x)\] \S/.test(raw)
-      if (!ok) out.push({ code: 'E_TASK_FORMAT', line: ln, params: { found: raw.trim().slice(0, 28) } })
+      if (!ok) {
+        out.push({
+          code: 'E_TASK_FORMAT',
+          line: ln,
+          params: { found: raw.trim().slice(0, 28) },
+          expected: '`- [ ] task text` or `- [x] task text` (hyphen, space, `[ ]` or `[x]`, single space, non-empty text)',
+          fix: 'rewrite this task line using `- [ ] <text>` (open) or `- [x] <text>` (done)',
+        })
+      }
     }
-    for (const m of raw.matchAll(/@due\(([^)]*)\)/g)) if (!isRealDate(m[1].trim())) out.push({ code: 'E_DATE_FORMAT', line: ln, params: { where: '@due', value: m[1] || '∅' } })
-
-    // provenance markers (ignore text inside inline code)
+    // provenance markers & inline @due tags (ignore text inside inline code)
     const noCode = raw.replace(/`[^`]*`/g, '')
-    if (/<!--\s*agent:/.test(noCode) && !MARK_RE.test(noCode)) out.push({ code: 'E_MARK_FORMAT', line: ln, params: {} })
+    for (const m of noCode.matchAll(/@due\(([^)]*)\)/g)) {
+      if (!isRealDate(m[1].trim())) {
+        out.push({
+          code: 'E_DATE_FORMAT',
+          line: ln,
+          params: { where: '@due', value: m[1] || '∅' },
+          expected: '@due(YYYY-MM-DD) with a real calendar date',
+          fix: `change \`@due(${m[1]})\` to a real date like \`@due(2026-11-27)\``,
+        })
+      }
+    }
+    if (/<!--\s*agent:/.test(noCode) && !MARK_RE.test(noCode)) {
+      out.push({
+        code: 'E_MARK_FORMAT',
+        line: ln,
+        params: {},
+        expected: 'trailing provenance marker `<!-- agent:<name>@<num><m|h|d> -->` at end of line',
+        fix: 'rewrite the provenance comment at the end of the line as `<!-- agent:<name>@0m -->`',
+      })
+    }
   }
-  if (fence) out.push({ code: 'E_FENCE_UNCLOSED', line: fence.line, params: {} })
+  if (fence) {
+    out.push({
+      code: 'E_FENCE_UNCLOSED',
+      line: fence.line,
+      params: {},
+      expected: `a closing code fence matching line ${fence.line}`,
+      fix: `add \`${'`'.repeat(fence.len)}\` on its own line to close the code fence opened on line ${fence.line}`,
+    })
+  }
 
   // Markdown-native todos / calendar events (lib/mdTodos.ts, lib/mdEvents.ts): machine comments, @prio, ids, event grammar
   const docType = fm && !('unclosed' in fm) ? fm.fields.type : undefined
@@ -123,13 +227,20 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
   const type = fm && !('unclosed' in fm) ? fm.fields.type : undefined
   const required = type ? FIXED_SECTIONS[type] : undefined
   if (required) {
+    const allReqSummary = required.map((v) => `## ${v[0]} / ## ${v[1]}`).join(', ')
     required.forEach((variants, idx) => {
       const has = headings.some((h) => variants.some((v) => v.toLowerCase() === h.text.toLowerCase()))
       if (!has) {
         // point at the next required heading that does exist (that's where the missing one belongs), else the end
         let line = lines.length
         for (let j = idx + 1; j < required.length; j++) { const f = headings.find((h) => required[j].some((v) => v.toLowerCase() === h.text.toLowerCase())); if (f) { line = f.line; break } }
-        out.push({ code: 'E_SECTION_MISSING', line, params: { zh: variants[0], en: variants[1], type: type! } })
+        out.push({
+          code: 'E_SECTION_MISSING',
+          line,
+          params: { zh: variants[0], en: variants[1], type: type! },
+          expected: `required section heading \`## ${variants[0]}\` (or \`## ${variants[1]}\`) for \`type: ${type}\` (all required: ${allReqSummary})`,
+          fix: `add \`## ${variants[0]}\` (or \`## ${variants[1]}\`) section to this \`${type}\` document`,
+        })
       }
     })
   }

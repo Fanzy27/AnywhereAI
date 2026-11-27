@@ -21,7 +21,7 @@ export const parseStamp = (s?: string) => (s ? new Date(s) : undefined)
 export const agoMin = (s?: string) => { const d = parseStamp(s); return d ? Math.max(0, Math.round((NOW.getTime() - d.getTime()) / 60000)) : 0 }
 export const isoAgo = (min: number) => new Date(NOW.getTime() - min * 60000).toISOString()
 
-const TYPE_ICON: Record<string, LucideIcon> = { folder: Folder, project: Briefcase, 'project-log': ScrollText, 'project-decisions': Scale, daily: CalendarDays, person: UserRound, paper: BookOpen, tasks: ListChecks, area: Heart, system: ScrollText, note: FileText }
+const TYPE_ICON: Record<string, LucideIcon> = { folder: Folder, project: Briefcase, 'project-log': ScrollText, 'project-decisions': Scale, daily: CalendarDays, 'review-week': CalendarDays, 'review-month': CalendarDays, memory: Sparkles, person: UserRound, paper: BookOpen, tasks: ListChecks, area: Heart, system: ScrollText, note: FileText }
 export const typeIcon = (type: string) => TYPE_ICON[type] ?? FileText
 export const typeLabel = (t: TFn, type: string) => { const k = `docs.type.${type}`; const s = t(k); return s === k ? type : s }
 

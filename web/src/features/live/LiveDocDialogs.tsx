@@ -2,7 +2,7 @@
 import { useSyncExternalStore, useState } from 'react'
 import { Button, ConfirmDialog, Overlay } from '../../ui'
 import { useT } from '../../lib/i18n'
-import { docSync, type ConflictChoice, type ConflictEntry } from './docSync'
+import { docSync, type ConflictChoice, type ConflictEntry, type ConflictErrorInfo } from './docSync'
 import { errText } from './errors'
 
 export function LiveDocDialogs() {
@@ -11,6 +11,7 @@ export function LiveDocDialogs() {
   if (!s.stale && !s.issues && !s.approval && !s.conflicts) return null
   return (
     <>
+      {s.conflicts && <ConflictDialog entries={s.conflicts} errors={s.conflictErrors} />}
       <ConfirmDialog open={!!s.approval} title={t('live.doc.approval.title', { path: s.approval?.path ?? '' })} body={s.approval?.body === null ? t('live.doc.approval.deleteBody') : t('live.doc.approval.body')}
         confirmLabel={t('live.doc.approval.confirm')} onConfirm={() => { void docSync.approve() }} onClose={() => { void docSync.declineApproval() }} />
       <ConfirmDialog open={!!s.stale} title={t('live.doc.stale.title', { path: s.stale?.path ?? '' })} body={t('live.doc.stale.body')}
@@ -36,16 +37,16 @@ export function LiveDocDialogs() {
           </div>
         )}
       </Overlay>
-      {s.conflicts && <ConflictDialog entries={s.conflicts} />}
     </>
   )
 }
 
 /** Per-document choice dialog shown when hub has a newer version of locally-edited docs. */
-function ConflictDialog({ entries }: { entries: ConflictEntry[] }) {
+function ConflictDialog({ entries, errors }: { entries: ConflictEntry[]; errors: Record<string, ConflictErrorInfo> }) {
   const t = useT()
   const [choices, setChoices] = useState<Record<string, ConflictChoice>>({})
   const [applyAll, setApplyAll] = useState<ConflictChoice | null>(null)
+  const [busy, setBusy] = useState(false)
 
   const setChoice = (path: string, c: ConflictChoice) => setChoices((prev) => ({ ...prev, [path]: c }))
   const handleApplyAll = (c: ConflictChoice) => {
@@ -54,48 +55,78 @@ function ConflictDialog({ entries }: { entries: ConflictEntry[] }) {
     for (const e of entries) all[e.path] = c
     setChoices(all)
   }
-  const resolved = entries.every((e) => choices[e.path])
+  const effectiveChoice = (path: string): ConflictChoice | undefined => choices[path] ?? applyAll ?? undefined
+  const resolved = entries.every((e) => Boolean(effectiveChoice(e.path)))
+
+  const handleSubmit = async () => {
+    if (busy || !resolved) return
+    const planChoices: Record<string, ConflictChoice> = {}
+    for (const e of entries) {
+      const c = effectiveChoice(e.path)
+      if (c) planChoices[e.path] = c
+    }
+    setBusy(true)
+    try {
+      await docSync.resolveConflicts(planChoices)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
-    <Overlay open title={t('live.doc.conflict.title', { n: entries.length })} onClose={() => docSync.dismissConflicts()} wide>
+    <Overlay open title={t('live.doc.conflict.title', { n: entries.length })} onClose={() => { if (!busy) docSync.dismissConflicts() }} wide>
       <div className="stack gap-4">
         <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{t('live.doc.conflict.sub')}</p>
         <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
           <span style={{ fontSize: 'var(--fs-sm)' }}>{t('live.doc.conflict.applyAll')}</span>
-          <Button size="sm" variant="ghost" onClick={() => handleApplyAll('upload')}>{t('live.doc.conflict.upload')}</Button>
-          <Button size="sm" variant="ghost" onClick={() => handleApplyAll('useServer')}>{t('live.doc.conflict.useServer')}</Button>
-          <Button size="sm" variant="ghost" onClick={() => handleApplyAll('copy')}>{t('live.doc.conflict.copy')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('upload')}>{t('live.doc.conflict.upload')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('useServer')}>{t('live.doc.conflict.useServer')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => handleApplyAll('copy')}>{t('live.doc.conflict.copy')}</Button>
         </div>
         <ol className="stack gap-3" style={{ listStyle: 'none', padding: 0 }}>
-          {entries.map((e) => (
-            <li key={e.path} className="stack gap-1" style={{ paddingBottom: 'var(--space-3)', borderBottom: '1px solid var(--border)' }}>
-              <code style={{ fontSize: 'var(--fs-sm)' }}>{e.path}</code>
-              <div className="row gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
-                <ChoiceBtn value="upload" current={choices[e.path] ?? applyAll ?? null} label={t('live.doc.conflict.upload')} hint={t('live.doc.conflict.upload.hint')} onSelect={(v) => setChoice(e.path, v)} />
-                <ChoiceBtn value="useServer" current={choices[e.path] ?? applyAll ?? null} label={t('live.doc.conflict.useServer')} hint={t('live.doc.conflict.useServer.hint')} onSelect={(v) => setChoice(e.path, v)} />
-                <ChoiceBtn value="copy" current={choices[e.path] ?? applyAll ?? null} label={t('live.doc.conflict.copy')} hint={t('live.doc.conflict.copy.hint')} onSelect={(v) => setChoice(e.path, v)} />
-              </div>
-            </li>
-          ))}
+          {entries.map((e) => {
+            const err = errors[e.path]
+            return (
+              <li key={e.path} className="stack gap-1" style={{ paddingBottom: 'var(--space-3)', borderBottom: '1px solid var(--border)' }}>
+                <code style={{ fontSize: 'var(--fs-sm)' }}>{e.path}</code>
+                <div className="row gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+                  <ChoiceBtn value="upload" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.upload')} hint={t('live.doc.conflict.upload.hint')} onSelect={(v) => setChoice(e.path, v)} />
+                  <ChoiceBtn value="useServer" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.useServer')} hint={t('live.doc.conflict.useServer.hint')} onSelect={(v) => setChoice(e.path, v)} />
+                  <ChoiceBtn value="copy" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.copy')} hint={t('live.doc.conflict.copy.hint')} onSelect={(v) => setChoice(e.path, v)} />
+                </div>
+                {err && (
+                  <div className="stack gap-1" style={{ marginTop: 6, padding: '8px 10px', borderRadius: 'var(--radius)', background: 'var(--danger-soft, #fef2f2)', color: 'var(--danger, #b91c1c)', fontSize: 'var(--fs-xs, 12px)' }}>
+                    <strong>{errText(t, err.issues[0]?.code ?? err.code)}</strong>
+                    {err.issues.slice(0, 3).map((i, idx) => (
+                      <span key={idx}>
+                        [{i.code} · {t('docs.line', { n: i.line })}] {localized(t, `docs.err.${i.code}.fix`, i.params) ?? i.fix}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </li>
+            )
+          })}
         </ol>
         <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-          <Button variant="ghost" onClick={() => docSync.dismissConflicts()}>{t('live.doc.conflict.dismiss')}</Button>
-          <Button variant="primary" disabled={!resolved} onClick={() => { void docSync.resolveConflicts(choices) }}>{t('live.doc.conflict.apply')}</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => docSync.dismissConflicts()}>{t('live.doc.conflict.dismiss')}</Button>
+          <Button variant="primary" disabled={!resolved || busy} onClick={() => { void handleSubmit() }}>{t('live.doc.conflict.apply')}</Button>
         </div>
       </div>
     </Overlay>
   )
 }
 
-function ChoiceBtn({ value, current, label, hint, onSelect }: { value: ConflictChoice; current: ConflictChoice | null; label: string; hint: string; onSelect: (v: ConflictChoice) => void }) {
+function ChoiceBtn({ value, current, disabled, label, hint, onSelect }: { value: ConflictChoice; current: ConflictChoice | null; disabled?: boolean; label: string; hint: string; onSelect: (v: ConflictChoice) => void }) {
   const active = current === value
   return (
     <button
       type="button"
       title={hint}
+      disabled={disabled}
       aria-pressed={active}
       onClick={() => onSelect(value)}
-      style={{ minHeight: 44, padding: '6px 12px', borderRadius: 'var(--radius)', border: `1px solid ${active ? 'var(--color-accent, #4f80f0)' : 'var(--border)'}`, background: active ? 'var(--color-accent-muted, #eef2ff)' : 'transparent', cursor: 'pointer', fontSize: 'var(--fs-sm)', fontWeight: active ? 600 : 400 }}
+      style={{ minHeight: 44, padding: '6px 12px', borderRadius: 'var(--radius)', border: `1px solid ${active ? 'var(--color-accent, #4f80f0)' : 'var(--border)'}`, background: active ? 'var(--color-accent-muted, #eef2ff)' : 'transparent', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1, fontSize: 'var(--fs-sm)', fontWeight: active ? 600 : 400 }}
     >
       {label}
     </button>

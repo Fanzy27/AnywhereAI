@@ -224,7 +224,8 @@ if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
     if [ -d "$ROOT/current/web" ]; then
       chmod o+x "$(readlink -f "$ROOT/current")"; chmod -R o+rX "$ROOT/current/web"
       SITE="$DOMAIN {
-	encode gzip
+	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
+	encode @compressible gzip
 	@web not path /api/* /healthz
 	handle @web {
 		root * $ROOT/current/web
@@ -239,7 +240,8 @@ if [ -n "$DOMAIN" ] && [ "$NO_TLS" = 0 ]; then
 }"
     else
       SITE="$DOMAIN {
-	encode gzip
+	@compressible not path /api/v1/docs/stream /api/v1/client/events /api/v1/sessions/*/stream
+	encode @compressible gzip
 	reverse_proxy 127.0.0.1:8787 {
 		flush_interval -1
 	}

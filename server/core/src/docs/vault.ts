@@ -29,6 +29,8 @@ export class MarkdownVault {
   private issues=new Map<string,Issue>()
   private timer:ReturnType<typeof setInterval>|undefined
   private job:Promise<void>=Promise.resolve()
+  private scanQueued=false
+  private inScan=false
   private off:()=>void=()=>{}
   private closing=false
   private db:Db;private log:Log;private store:SessionStore;private tokenize:((s:string)=>string)|undefined
@@ -44,7 +46,7 @@ export class MarkdownVault {
     await this.syncFromDb()
     this.off=registerDocMirror(this.db,paths=>this.syncFromDb(paths))
     await this.scan()
-    this.timer=setInterval(()=>{void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed'))},500);this.timer.unref()
+    this.timer=setInterval(()=>{if(this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
   }
   private file(path:string):string {if(!DocPath.safeParse(path).success)throw new ProtocolError('E_VALIDATION','invalid vault path');return join(this.root,path==='AGENTS.md'||path.endsWith('/AGENTS.md')?path:path+'.md')}
   private async safeParents(file:string):Promise<void>{
@@ -58,7 +60,14 @@ export class MarkdownVault {
   private async atomic(file:string,text:string):Promise<void>{await this.safeParents(file);const tmp=join(dirname(file),'.aa-'+randomUUID());try{await writeFile(tmp,text,{mode:0o660,flag:'wx'});await chmod(tmp,0o660);await rename(tmp,file)}finally{await unlink(tmp).catch(()=>{})}}
   private async loadState():Promise<void>{try{const v=JSON.parse(await this.read(join(this.root,'.anywhereai-vault-state.json'))) as Record<string,Accepted>;for(const [p,a]of Object.entries(v))if(DocPath.safeParse(p).success&&Number.isInteger(a.revision)&&typeof a.hash==='string')this.accepted.set(p,a)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')this.log.warn({code:'E_VAULT_STATE'},'workspace state will be rebuilt')}}
   private async persist():Promise<void>{await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2));await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2))}
-  async syncFromDb(paths?:string[]):Promise<void>{
+  syncFromDb(paths?:string[]):Promise<void>{
+    if(this.inScan)return Promise.resolve()
+    const next=this.job.then(()=>this.syncFromDbOnce(paths))
+    this.job=next.catch(()=>{})
+    return next
+  }
+  private async syncFromDbOnce(paths?:string[]):Promise<void>{
+    if(this.closing)return
     const docs=(await this.db.query<{path:string;revision:number;body:string;session:string}>(`SELECT path,revision,body,session FROM documents ${paths?'WHERE path=ANY($1::text[])':''}`,paths?[paths]:[])).rows
     const found=new Set(docs.map(d=>d.path))
     for(const d of docs){const file=this.file(d.path),old=this.accepted.get(d.path);let body:string|undefined;try{body=await this.read(file)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT'){this.issues.set(d.path,{path:d.path,code:'E_VAULT_PATH',message:'symlink or unsupported file'});continue}}
@@ -86,7 +95,7 @@ export class MarkdownVault {
     await this.persist();for(const r of results)if(r.ok)for(const rr of r.revisions)this.onCommitted?.(rr.path,rr.revision);return{accepted:results.filter(r=>r.ok).length,results}
   }
   scan():Promise<void>{const next=this.job.then(()=>this.scanOnce());this.job=next.catch(()=>{});return next}
-  private async scanOnce():Promise<void>{if(this.closing)return;const files=new Map<string,string>()
+  private async scanOnce():Promise<void>{if(this.closing)return;this.inScan=true;try{const files=new Map<string,string>()
     const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory())await walk(file);else if(ent.isFile()&&ent.name.endsWith('.md')){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}}}
     await walk(this.root)
     for(const [path,body]of files){const a=this.accepted.get(path);if(a?.hash===hash(body))continue;const claim=this.claims.get(path);const sessionId=claim?.bodyHash===hash(body)?claim.sessionId:'vault-files';const current=await getDoc(this.db,path)
@@ -97,7 +106,7 @@ export class MarkdownVault {
     }
     for(const path of this.accepted.keys())if(!files.has(path)){this.issues.set(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})}
     await this.persist()
-  }
+  }finally{this.inScan=false}}
   async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

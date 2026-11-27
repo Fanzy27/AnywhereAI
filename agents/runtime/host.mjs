@@ -29,9 +29,19 @@ const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discover
 const bareModel=(ref)=>bareModelOf(provider,ref)
 const role=process.env.AA_DSH_ROLE==='agent'?'agent':'chief'
 const vault=process.env.AA_VAULT || join(process.env.AA_HOME || process.env.DSH_HOME,'vault')
-const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set()
+const ownSessionIds=[],bindings=new Map(),requests=new Map(),childParents=new Map(),vaultConfigured=new Set(),pendingObserve=new Map()
 let runningApp, bootStage = 'profile'
 const emit=message=>{if(process.connected)process.send(message)}
+const requestObserve=(payload,timeoutMs=8000)=>{
+  if(!process.connected)return Promise.resolve({ok:true,skipped:true})
+  const requestId=randomUUID()
+  return new Promise(resolve=>{
+    const timer=setTimeout(()=>{pendingObserve.delete(requestId);resolve({ok:true,timedOut:true})},timeoutMs)
+    timer.unref?.()
+    pendingObserve.set(requestId,{resolve,timer})
+    emit({type:'vault-observation',requestId,...payload})
+  })
+}
 const instructions=roleInstructions(role,vault)
 
 if (role === 'agent') {
@@ -57,7 +67,7 @@ if (role === 'agent') {
   // The platform contract is a fresh system-prompt section for every Chief/Bot session, so it cannot drift with the
   // editable DS-Bot instructions stored per Bot.
   ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'chief')}), 'anywhere: platform contract')
-  installVaultObserver(ctx,{root:vault,emit})
+  installVaultObserver(ctx,{root:vault,emit,requestObserve})
   bootStage='observer'
   const fiber=ctx.plugin(bridge,{ownSessionIds,...(role==='agent'?{hubUrl:'',token:''}:{}),onSessionEvent:(id,event)=>{if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}emit({type:'session-event',id,event})},onAssistantStream:(id,frame)=>emit({type:'assistant-stream',id,frame})})
   await fiber.await()
@@ -177,6 +187,11 @@ if (role === 'agent') {
   ctx.on('subagent/start',info=>{const child=ctx.get('agents')?.get?.(info.id),parent=child?.session?.header?.parentSession;if(parent){childParents.set(info.id,parent);emit({type:'subagent-start',id:parent,childId:info.id,runId:info.runId,info})}})
   ctx.on('subagent/end',info=>{const parent=childParents.get(info.id);if(parent)emit({type:'subagent-end',id:parent,childId:info.id,runId:info.runId,info})})
   process.on('message',async message=>{
+    if(message?.type==='vault-observation-result'&&typeof message.requestId==='string'){
+      const p=pendingObserve.get(message.requestId)
+      if(p){clearTimeout(p.timer);pendingObserve.delete(message.requestId);p.resolve(message)}
+      return
+    }
     if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
     if(message?.type!=='request'||stopping)return
     try{

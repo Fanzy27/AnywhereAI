@@ -5,6 +5,7 @@
  * todos — bounded and deterministic so prompt prefix caches stay intact when nothing changed.
  */
 import { createHash } from 'node:crypto'
+import { MEMORY_PATH, extractCuratedMemoryText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
 import { searchDocs, type SearchHit } from '../docs/query.ts'
@@ -33,6 +34,7 @@ export interface StructureDoc {
   zone: string
   status?: string | undefined
   summary?: string | undefined
+  nextStep?: string | undefined
   headings?: string[] | undefined
   openTodos?: number | undefined
   openTodoSamples?: string[] | undefined
@@ -60,6 +62,8 @@ export interface DocStructure {
   todoDocs: TodoDoc[]
   guides: Record<string, string>
   modules: Record<string, string>
+  /** Human/agent-curated personal memory extracted from `memory.md` (excludes auto-generated atlas). */
+  curatedMemory?: string | undefined
 }
 
 export interface VaultOverviewOpts {
@@ -179,6 +183,48 @@ const extractSummary = (head: string): string | undefined => {
   return undefined
 }
 
+const NEXT_STEP_PLACEHOLDERS = new Set([
+  '今天最重要的一件事',
+  'the single most important thing today',
+  '写下第一个具体的下一步。',
+  '写下第一个具体的下一步',
+  '写下最具体的第一步（≤ 3 条）。',
+  'write down the first concrete next step (<= 3 items).',
+  '最具体、可立即动手的下一步',
+])
+
+const extractNextStep = (head: string, type: string): string | undefined => {
+  const targets = type === 'project'
+    ? ['下一步', 'next steps', '当前下一步']
+    : type === 'daily'
+      ? ['今日重点', 'focus', '今日焦点']
+      : null
+  if (!targets) return undefined
+  const content = stripFrontmatter(head)
+  let inTarget = false
+  let inFence = false
+  for (const raw of content.split(/\r?\n/)) {
+    const t = raw.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence) continue
+    const hm = /^##\s+(.+)$/.exec(t)
+    if (hm) {
+      inTarget = targets.includes(cleanInline(hm[1] ?? '', 40).toLowerCase())
+      continue
+    }
+    if (!inTarget || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---')) continue
+    const stripped = t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, '').replace(/^>\s*/, '')
+    const c = cleanInline(stripped, 72)
+    if (c.length >= 2 && !NEXT_STEP_PLACEHOLDERS.has(c.toLowerCase())) return c
+  }
+  return undefined
+}
+
+const stripGuideBoilerplate = (s: string): string =>
+  s
+    .replace(/^(?:常驻规则[。.]\s*|先读根\s*AGENTS\.md[。.]\s*|Read the root AGENTS\.md first[。.]\s*|读写\s*\S+\s*下任何文档前读完本文[。.]\s*|Read this before touching any file under\s*\S+[。.]\s*)+/i, '')
+    .trim()
+
 const extractGuidePurpose = (dir: string, guides: Record<string, string>, modules: Record<string, string>, mountedLabel?: string): string => {
   const guide = guides[`${dir}/AGENTS.md`]
   if (guide) {
@@ -188,8 +234,8 @@ const extractGuidePurpose = (dir: string, guides: Record<string, string>, module
       const t = line.trim()
       if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
       if (inFence || t === '' || t.startsWith('#') || t.startsWith('---') || t.startsWith('|')) continue
-      const candidate = cleanInline(t.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''), 90)
-      if (candidate.length >= 6 && !/^常驻规则[。.]/.test(candidate)) return candidate
+      const candidate = stripGuideBoilerplate(cleanInline(t.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''), 110))
+      if (candidate.length >= 6) return candidate.length <= 90 ? candidate : candidate.slice(0, 89) + '…'
     }
   }
   const mod = modules[`${dir}/_module.md`]
@@ -214,10 +260,15 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
   const todoDocs: TodoDoc[] = []
   const guides: Record<string, string> = {}
   const modules: Record<string, string> = {}
+  let curatedMemory: string | undefined
 
   for (const r of rows) {
     if (r.path === 'AGENTS.md' || r.path.endsWith('/AGENTS.md')) guides[r.path] = r.head.slice(0, maxGuideChars)
     else if (r.path.endsWith('/_module.md')) modules[r.path] = r.head.slice(0, maxGuideChars)
+    if (r.path === MEMORY_PATH) {
+      const mem = extractCuratedMemoryText(r.head, 800)
+      if (mem) curatedMemory = mem
+    }
 
     const type = fmValue(r.head, 'type') ?? 'note'
     const zone = zoneOf(r.path)
@@ -225,6 +276,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
     const meta = isMetaDoc(r.path)
     const headings = meta ? undefined : extractHeadings(r.head)
     const summary = meta ? undefined : extractSummary(r.head)
+    const nextStep = meta ? undefined : extractNextStep(r.head, type)
     const todos = meta ? { count: 0, samples: [] } : extractOpenTodos(r.head)
 
     docs.push({
@@ -236,6 +288,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
       zone,
       ...(status !== undefined ? { status } : {}),
       ...(summary !== undefined ? { summary } : {}),
+      ...(nextStep !== undefined ? { nextStep } : {}),
       ...(headings !== undefined && headings.length > 0 ? { headings } : {}),
       ...(todos.count > 0 ? { openTodos: todos.count, openTodoSamples: todos.samples } : {}),
     })
@@ -257,8 +310,9 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
       if (!inMounted) continue
       const m = /^-\s+([^\{]+?)\s*(?:\{(.*)\})?\s*$/.exec(line.trim())
       if (!m || m[1] === undefined) continue
-      const label = /label:\s*([^,}]+)/.exec(m[2] ?? '')?.[1] ?? m[1]
-      mounted.push({ path: m[1].trim(), label: label.trim() })
+      const rawLabel = /label:\s*([^,}]+)/.exec(m[2] ?? '')?.[1] ?? m[1]
+      const label = rawLabel.trim().replace(/^["']|["']$/g, '').trim()
+      mounted.push({ path: m[1].trim(), label: label || m[1].trim() })
     }
   }
 
@@ -299,11 +353,11 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
   // Sort todoDocs stably (inbox/tasks first, then alphabetical by path) for deterministic hashing.
   todoDocs.sort((a, b) => (a.path === 'inbox/tasks' ? -1 : b.path === 'inbox/tasks' ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 
-  return { coreDirs: CORE_DIRS, mounted, dirs, docs, todoDocs, guides, modules }
+  return { coreDirs: CORE_DIRS, mounted, dirs, docs, todoDocs, guides, modules, ...(curatedMemory ? { curatedMemory } : {}) }
 }
 
 const isUserContentDoc = (d: StructureDoc): boolean => {
-  if (isMetaDoc(d.path) || d.zone === 'system') return false
+  if (isMetaDoc(d.path) || d.zone === 'system' || d.path === MEMORY_PATH) return false
   return true
 }
 
@@ -337,7 +391,13 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
   const compact = opts.compact === true
   const includeRevisions = opts.includeRevisions ?? !compact
   const lines: string[] = ['== Vault overview ==']
-  if (opts.vaultPath) lines.push(`本地文档库路径（用原生 read / glob / grep 查阅全文）：${opts.vaultPath}`)
+  if (opts.vaultPath) lines.push(`本地文档库路径（用原生 read / glob / grep 查阅全文；完整地图与个人记忆见 memory.md）：${opts.vaultPath}`)
+  if (s.curatedMemory) {
+    const cap = compact ? 360 : 600
+    const snippet = s.curatedMemory.length > cap ? s.curatedMemory.slice(0, cap).trimEnd() + '…' : s.curatedMemory
+    lines.push('用户长期记忆（来自 memory.md）：')
+    lines.push(snippet)
+  }
 
   // 1. Directory structure & purpose
   lines.push('目录与用途：')

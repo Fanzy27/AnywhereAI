@@ -34,6 +34,13 @@ export const DOC_LOCK_NS = 727_002
 export const SYSTEM_SESSION = 'system'
 const mirrors=new WeakMap<Db,(paths:string[])=>Promise<void>>()
 export function registerDocMirror(db:Db,mirror:(paths:string[])=>Promise<void>):()=>void{mirrors.set(db,mirror);return()=>{if(mirrors.get(db)===mirror)mirrors.delete(db)}}
+const changeListeners=new WeakMap<Db,Set<(paths:string[])=>void>>()
+export function onDocCommitted(db:Db,fn:(paths:string[])=>void):()=>void{
+  let set=changeListeners.get(db)
+  if(!set){set=new Set();changeListeners.set(db,set)}
+  set.add(fn)
+  return()=>{const cur=changeListeners.get(db);cur?.delete(fn);if(cur&&cur.size===0)changeListeners.delete(db)}
+}
 
 type Stage = 'B' | 'G' | 'C' | 'X' | 'M' | 'P'
 interface Found { path: string; stage: Stage; issue: CommitIssue }
@@ -233,7 +240,10 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
 
 /** Hand every changed path to the sink, in order, after COMMIT. A failing sink is logged and skipped: the document write is already durable. */
 export async function emitAll(deps: Pick<DocDeps, 'db' | 'emit' | 'log'>, session: string, sessionId: string, changesetId: string, revisions: { path: string; revision: number; change: DocWrittenEvent['change'] }[]): Promise<void> {
-  try { await mirrors.get(deps.db)?.(revisions.map(r=>r.path)) } catch { deps.log?.warn({code:'E_VAULT_MIRROR'},'document committed; Markdown mirror requires recovery') }
+  const changedPaths = revisions.map((r) => r.path)
+  const listeners=changeListeners.get(deps.db)
+  if(listeners)for(const fn of [...listeners]){try{fn(changedPaths)}catch{/* isolate stream listener */}}
+  try { await mirrors.get(deps.db)?.(changedPaths) } catch { deps.log?.warn({code:'E_VAULT_MIRROR'},'document committed; Markdown mirror requires recovery') }
   if (!deps.emit) return
   for (const r of revisions) {
     try { await deps.emit({ kind: 'doc_written', session, sessionId, path: r.path, revision: r.revision, changesetId, change: r.change }) }

@@ -15,6 +15,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { CircleAlert, CircleCheck } from 'lucide-react'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
+import { getHub } from '../../lib/api/hub'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { NOW } from '../../lib/clock'
@@ -59,8 +60,9 @@ export default function Page({ go }: PageProps) {
   }, [parsed, t])
   const docError = parsed.errors[0]
 
-  // one-off: move the old localStorage layout into the document
+  // one-off: move the old demo localStorage layout into the document (demo mode only; in live mode the hub owns system/home)
   useEffect(() => {
+    if (getHub()) return
     const legacy = takeLegacyLayout()
     if (legacy && documentBodies[WORKBENCH_PATH] === undefined) putDocumentBody(WORKBENCH_PATH, serializeWorkbench(legacy, undefined, lang))
     // eslint-disable-next-line react-hooks/exhaustive-deps

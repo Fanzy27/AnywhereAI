@@ -420,9 +420,12 @@ await ok('plan: missing choice defaults to useServer (overwriteLocal)', () => {
   const ops = DS.plan([{ path: 'x', kind: 'diverged', hubBody: 'h', hubRevision: 1 }], {})
   assert.equal(ops[0].action, 'overwriteLocal')
 })
-await ok('safeCopyPath: journal paths go into inbox; normal paths get a sibling -local-copy', () => {
+await ok('safeCopyPath: journal/system/calendar/guide paths go into inbox; normal paths get a sibling -local-copy', () => {
   assert.ok(DS.safeCopyPath('journal/2026/11/2026-11-18').startsWith('inbox/'), 'journal → inbox: ' + DS.safeCopyPath('journal/2026/11/2026-11-18'))
   assert.ok(DS.safeCopyPath('ledger/2026/expenses').startsWith('inbox/'), 'ledger → inbox: ' + DS.safeCopyPath('ledger/2026/expenses'))
+  assert.equal(DS.safeCopyPath('system/home'), 'inbox/home-local-copy')
+  assert.equal(DS.safeCopyPath('calendar/2026-11'), 'inbox/2026-11-local-copy')
+  assert.equal(DS.safeCopyPath('AGENTS.md'), 'inbox/AGENTS-local-copy')
   assert.equal(DS.safeCopyPath('notes/ideas'), 'notes/ideas-local-copy')
   assert.equal(DS.safeCopyPath('flat'), 'flat-local-copy')
 })

@@ -6,34 +6,72 @@ import { pendingFromState } from './requests.mjs'
 export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendants, subagentErrorCode, subagentHostError } from './subagent-mapping.mjs'
 
 /**
- * Format Core's rejected vault commit results into an actionable, model-facing correction notice so the agent never
- * falsely believes a rejected write succeeded. Hidden from the user transcript via `anywhere-vault-feedback`.
+ * Unpack failed Core commit results into flat `(path, code, issues[])` entries.
+ * Supports BOTH:
+ *  - Core `CommitFail` shape: `{ ok: false, code, issues: Array<{ path: string, issues: CommitIssue[] }> }`
+ *  - Legacy flat shape: `{ ok: false, path: string, code, issues?: CommitIssue[] }`
  */
-export function formatVaultValidationFeedback(results) {
+function unpackFailedResults(results) {
   const failed = Array.isArray(results) ? results.filter((r) => r && !r.ok) : []
-  if (failed.length === 0) return undefined
-  const lines = ['[Anywhere 文档校验反馈（内部，勿原样转发给用户）] 以下 Vault 文档写入未通过校验，尚未保存生效：']
+  const entries = []
   for (const r of failed) {
-    const path = String(r.path ?? 'unknown')
     const code = String(r.code ?? 'E_VALIDATION')
-    lines.push(`- 文档：${path}（原因：${code}）`)
-    if (code === 'E_GUIDE_UNREAD') {
-      lines.push('  处理：请先用原生 read 完整读取 Vault 根 AGENTS.md 和目标目录链上的 AGENTS.md，再重新写入该文档。')
-    } else if (code === 'E_CORE_LOCKED' || code === 'E_APPROVAL_REQUIRED' || code === 'E_AGENT_ACCESS') {
-      lines.push('  处理：该文档受保护或需要用户审批，请勿重复写入；向用户说明无法直接改写，并直接给出可复制的建议草稿或引导其在文档页修改。')
-    } else if (code === 'E_STALE_BASE' || code === 'E_CONFLICT') {
-      lines.push('  处理：文档已被外部更新，请先用原生 read 读取最新版本，合并后再写。')
-    }
-    const issues = Array.isArray(r.issues) ? r.issues : []
-    for (const issue of issues.slice(0, 6)) {
-      const loc = issue?.line ? `第 ${issue.line} 行` : '文档结构'
-      const msg = issue?.message ?? issue?.code ?? '格式不符合规范'
-      const exp = issue?.expected ? `｜期望：${issue.expected}` : ''
-      const fix = issue?.fix ? `｜建议：${issue.fix}` : ''
-      lines.push(`  · ${loc}：${msg}${exp}${fix}`)
+    const rawIssues = Array.isArray(r.issues) ? r.issues : []
+    const isGrouped = rawIssues.length > 0 && rawIssues.every((x) => x && typeof x === 'object' && typeof x.path === 'string' && Array.isArray(x.issues))
+    if (isGrouped) {
+      for (const group of rawIssues) {
+        entries.push({ path: group.path, code, issues: group.issues })
+      }
+    } else {
+      const fallbackPath = typeof r.path === 'string' && r.path
+        ? r.path
+        : (Array.isArray(r.approvalPaths) && r.approvalPaths[0] ? String(r.approvalPaths[0]) : 'unknown')
+      entries.push({ path: fallbackPath, code, issues: rawIssues })
     }
   }
-  lines.push('请按上述提示修正后再向用户回复最终结果；对用户只需用自然语言说明结果，不要暴露错误码或内部路径。')
+  return entries
+}
+
+export function extractFailedVaultPaths(results) {
+  return [...new Set(unpackFailedResults(results).map((e) => e.path).filter((p) => p && p !== 'unknown'))]
+}
+
+/**
+ * Format Core's rejected vault commit results into an actionable, model-facing correction notice so the agent never
+ * falsely believes a rejected write succeeded. Used both synchronously inside `tools/post-execute` (blocking the
+ * failing tool call within the same turn) and as the fallback `anywhere-vault-feedback` injection.
+ */
+export function formatVaultValidationFeedback(results) {
+  const entries = unpackFailedResults(results)
+  if (entries.length === 0) return undefined
+  const lines = ['[Anywhere 文档校验未通过（内部反馈，请立即修正，勿原样转发给用户）] 以下 Vault 文档写入未通过校验，尚未保存生效：']
+  for (const entry of entries) {
+    const { path, code, issues } = entry
+    lines.push(`- 文档：${path}（原因：${code}）`)
+    if (code === 'E_GUIDE_UNREAD') {
+      const unread = [...new Set(issues.flatMap((i) => {
+        const g = i?.params?.guides ?? i?.params?.unread
+        return typeof g === 'string' ? g.split(/[,\s]+/).filter(Boolean) : []
+      }))]
+      lines.push(unread.length > 0
+        ? `  处理：请先用原生 read 完整读取以下未读指南（如被截断必须读到末尾）：${unread.join('、')}，然后重新写入该文档。`
+        : '  处理：请先用原生 read 完整读取 Vault 根 AGENTS.md 和目标目录链上的 AGENTS.md（读到文件末尾），再重新写入该文档。')
+    } else if (code === 'E_CORE_LOCKED' || code === 'E_APPROVAL_REQUIRED' || code === 'E_AGENT_ACCESS') {
+      lines.push('  处理：该文档受保护或需要用户审批，请勿重复写入；向用户说明无法直接改写，并给出可复制的建议草稿或引导其在文档页修改。')
+    } else if (code === 'E_STALE_BASE' || code === 'E_CONFLICT') {
+      lines.push('  处理：文档已被外部更新，请先用原生 read 读取最新版本，合并后再写。')
+    } else if (code === 'E_SHARD_PATH') {
+      lines.push('  处理：日记/复盘路径必须按分片规范（journal/YYYY/MM/YYYY-MM-DD、journal/YYYY/YYYY-Www、journal/YYYY/YYYY-MM），请写入期望路径。')
+    }
+    for (const issue of issues.slice(0, 8)) {
+      const loc = issue?.line ? `第 ${issue.line} 行` : '文档结构'
+      const tag = issue?.message ?? issue?.code ?? '格式不符合规范'
+      const exp = issue?.expected ? `｜期望：${issue.expected}` : ''
+      const fix = issue?.fix ? `｜修复：${issue.fix}` : ''
+      lines.push(`  · ${loc} [${tag}]${exp}${fix}`)
+    }
+  }
+  lines.push('请按上述具体修复建议直接修改该文档，确认本次写入通过校验后再向用户回复最终结果；对用户只用自然语言汇报，不要暴露错误码或内部路径。')
   return lines.join('\n')
 }
 
@@ -71,15 +109,34 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
 
     if(message.type==='binding'){const s=sessions.get(message.platformSessionId);if(s){s.ref=message.engineRef;routes.set(message.engineRef,{sessionId:s.sessionId,path:[]});s.projector=new DshProjector(e=>s.emitter.emit(e));s.projectors.set(message.engineRef,s.projector)}return}
     const route=routes.get(message.id),s=route? sessions.get(route.sessionId):undefined
-    if(!s){if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}return}
-    if(!s.observing&&message.id&&['session-event','assistant-stream','request-open','request-closed','vault-observation','subagent-linked','subagent-start','subagent-end'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);return}
-    const projector=s.projectors.get(message.id)
-    if(message.type==='vault-observation'&&observeVault){
+    if(!s){
+      if(message.type==='vault-observation'&&typeof message.requestId==='string')channel.send?.({type:'vault-observation-result',requestId:message.requestId,ok:true})
+      if(message.id&&['session-event','assistant-stream'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);if(unrouted.size>64)unrouted.delete(unrouted.keys().next().value)}
+      return
+    }
+    if(message.type==='vault-observation'){
+      const replySync = (payload) => {
+        if (typeof message.requestId === 'string') {
+          channel.send?.({ type: 'vault-observation-result', requestId: message.requestId, ...payload })
+        }
+      }
+      if(!observeVault){replySync({ok:true});return}
       void observeVault({sessionId:s.sessionId,reads:message.reads,writes:message.writes}).then(result=>{
         const failed=Array.isArray(result?.results)?result.results.filter(r=>r&&!r.ok):[]
-        if(failed.length===0){s.vaultFeedbackCount=0;return}
+        if(failed.length===0){
+          s.vaultFeedbackCount=0
+          replySync({ok:true})
+          return
+        }
         const feedback=formatVaultValidationFeedback(failed)
-        const paths=failed.map(r=>String(r.path??'')).filter(Boolean).join('、')
+        const failedPaths=extractFailedVaultPaths(failed)
+        const paths=failedPaths.join('、')
+        if(typeof message.requestId==='string'){
+          // Synchronous in-tool validation (`tools/post-execute`): return exact error to the active tool call so the
+          // model fixes it inside the SAME turn without emitting a premature reply or a red retry banner.
+          replySync({ok:false,code:String(failed[0]?.code??'E_DOC_INVALID'),paths:failedPaths,feedback})
+          return
+        }
         const canAutoFeedback=feedback&&(s.vaultFeedbackCount??0)<2
         if(canAutoFeedback){
           s.vaultFeedbackCount=(s.vaultFeedbackCount??0)+1
@@ -89,10 +146,13 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       }).catch((error)=>{
         const detail=typeof error?.code==='string'?error.code:(typeof error?.message==='string'?error.message.slice(0,120):'E_NETWORK')
         console.error('E_DSH_VAULT_SYNC',detail)
+        replySync({ok:true,syncError:detail})
         s.emitter.emit({kind:'notice',tone:'error',code:'E_DSH_VAULT_SYNC',text:detail})
       })
       return
     }
+    if(!s.observing&&message.id&&['session-event','assistant-stream','request-open','request-closed','subagent-linked','subagent-start','subagent-end'].includes(message.type)){const pending=unrouted.get(message.id)??[];pending.push(message);if(pending.length>512)pending.shift();unrouted.set(message.id,pending);return}
+    const projector=s.projectors.get(message.id)
     if(message.type==='session-event'){
       const bot=botTasks.get(message.id)
       if(bot&&message.event?.type==='turn/start'){bot.turn=message.event.data?.turn??message.event.seq;s.children.add(message.id);s.emitter.emit({kind:'task_started',taskId:bot.id+':'+String(bot.turn),taskType:'agent',childSessionId:message.id,description:bot.name,background:true},bot.parentPath)}

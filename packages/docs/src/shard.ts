@@ -88,8 +88,21 @@ const WEEKDAYS: Record<Lang, string[]> = {
 }
 export const weekdayOf = (date: string, lang: Lang) => WEEKDAYS[lang][utc(date).getUTCDay()]
 
-/** The body `doc_create(type:'daily')` writes: frontmatter + the two fixed sections (FIXED_SECTIONS.daily). */
+/** The body `doc_create(type:'daily')` writes: frontmatter + fixed sections (Focus / Notes) + optional evening wrap-up. */
 export function newJournalDoc(date: string, lang: Lang): string {
   const zh = lang === 'zh'
-  return ['---', 'type: daily', `created: ${date}`, '---', `# ${date} ${weekdayOf(date, lang)}`, '', `## ${zh ? '今日重点' : 'Focus'}`, '', `## ${zh ? '记录' : 'Notes'}`, ''].join('\n')
+  return [
+    '---',
+    'type: daily',
+    `created: ${date}`,
+    '---',
+    `# ${date} ${weekdayOf(date, lang)}`,
+    '',
+    `## ${zh ? '今日重点' : 'Focus'}`,
+    '',
+    `## ${zh ? '记录' : 'Notes'}`,
+    '',
+    `## ${zh ? '收尾与明日' : 'Wrap-up & tomorrow'}`,
+    '',
+  ].join('\n')
 }

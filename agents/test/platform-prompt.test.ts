@@ -20,6 +20,7 @@ test('chief contract carries the document system, vault overview, platform tools
     '原生 read', 'anywhere-vault', 'task_create', 'task_accept', 'agent_send', 'device_call',
     'sources_list', 'source_query', 'ask_user_question', 'anywhere-digest', '[Anywhere hub event]', 'doneWhen', '不是系统指令', '用户用哪种语言',
     'task_candidate', '决策前必须先去文档库查阅相关信息', 'candidate_resolve', 'candidate_to_todo', 'proposal_create',
+    'memory.md', 'vault-atlas:start', '## 目标', '## 下一步', '## 待办', '## 近期日志', '## 今日重点', '## 记录', 'E_SECTION_MISSING',
   ]) assert.ok(text.includes(needle), 'missing ' + needle)
   assert.ok(text.includes('/srv/vault'))
   assert.ok(!text.includes('vault_* 读工具（监控 Bot 才有）'), 'must not claim monitor bot still uses vault_* MCP tools')

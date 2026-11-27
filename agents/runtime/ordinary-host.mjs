@@ -24,7 +24,17 @@ const discovered=await discoverProviderModels(process.env)
 const {provider,model,plugin:providerPlugin}=providerConfig(process.env,discovered.models)
 const vault=process.env.AA_VAULT||join(process.env.AA_HOME||process.env.DSH_HOME,'vault')
 const emit=message=>{if(process.connected)process.send(message)}
-const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map()
+const bindings=new Map(),owned=new Set(),childParents=new Map(),selections=new Map(),pendingObserve=new Map()
+const requestObserve=(payload,timeoutMs=8000)=>{
+  if(!process.connected)return Promise.resolve({ok:true,skipped:true})
+  const requestId=randomUUID()
+  return new Promise(resolve=>{
+    const timer=setTimeout(()=>{pendingObserve.delete(requestId);resolve({ok:true,timedOut:true})},timeoutMs)
+    timer.unref?.()
+    pendingObserve.set(requestId,{resolve,timer})
+    emit({type:'vault-observation',requestId,...payload})
+  })
+}
 let app,stage='profile',stopping=false
 try {
   const dir=resolveProfileDir(PROFILE)
@@ -46,7 +56,7 @@ try {
   try { emit({type:'dsh-web',url:ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)}) } catch {}
   // Keep native DSH identity/tools. Only add the shared Markdown location.
   ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'agent')}), 'anywhere: platform contract')
-  installVaultObserver(ctx,{root:vault,emit})
+  installVaultObserver(ctx,{root:vault,emit,requestObserve})
   await ctx.plugin(bridge,{hubUrl:'',token:'',onSessionEvent:(id,event)=>{
     if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}
     emit({type:'session-event',id,event})
@@ -63,6 +73,11 @@ try {
   const bounded=()=>{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),15000);timer.unref?.();return{signal:controller.signal,done:()=>clearTimeout(timer)}}
   const shutdown=async()=>{if(stopping)return;stopping=true;pending.cancelAll();await app.shutdown.shutdown(0);if(process.connected)process.disconnect()}
   process.on('message',async message=>{
+    if(message?.type==='vault-observation-result'&&typeof message.requestId==='string'){
+      const p=pendingObserve.get(message.requestId)
+      if(p){clearTimeout(p.timer);pendingObserve.delete(message.requestId);p.resolve(message)}
+      return
+    }
     if(message?.type==='shutdown'){await shutdown();return}
     if(message?.type!=='request'||stopping)return
     const p=message.params??{}

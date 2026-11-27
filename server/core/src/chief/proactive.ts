@@ -83,7 +83,7 @@ export class ProactiveScheduler {
     const evening = briefs.evening
     if (evening?.enabled === true && due(evening?.time ?? '21:30')) {
       await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
-        text: `晚间收尾（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记。完成后用两三句简洁自然的话告诉用户今天的主线和明天要跟进的事；不要只回复“已完成”，也不要在正文写内部路径或编号。`,
+        text: `晚间收尾（系统定时任务，不是用户的话）：请先用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节）。完成后用两三句简洁自然的话告诉用户今天的主线和明天第一步；不要只回复“已完成”，也不要在正文写内部路径或编号。`,
         payload: { date: today, timezone: tz } })
     }
     const weekly = briefs.weekly
@@ -91,7 +91,7 @@ export class ProactiveScheduler {
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay()
     if (weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
       await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 6 * 3_600_000,
-        text: `周复盘（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（写周日记/周复盘文档，保留用户原文）。完成后用三到五句结构清晰的话总结本周主线、关键进展和下周重点，引用复盘文档时可用 [[路径|文档标题]] 方便用户直达，不要写裸文件路径。`,
+        text: `周复盘（系统定时任务，不是用户的话）：请先用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（type: review-week，含「本周推进 / 卡点与教训 / 下周主线」，保留用户原文）。完成后用三到五句结构清晰的话总结本周主线、关键进展和下周重点，引用复盘文档时可用 [[路径|文档标题]] 方便用户直达，不要写裸文件路径。`,
         payload: { date: today, timezone: tz } })
     }
   }

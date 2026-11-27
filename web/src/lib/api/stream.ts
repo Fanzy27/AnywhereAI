@@ -161,6 +161,10 @@ export interface FetchSseOptions {
   headers?: Record<string, string>
   /** Caller abort (unmount / page hidden). */
   signal?: AbortSignal
+  /** Called on open and on every incoming chunk (including SSE comments/heartbeats) for liveness watchdogs. */
+  onActivity?: () => void
+  /** Abort the initial HTTP handshake if response headers do not arrive within this many ms. */
+  connectTimeoutMs?: number
 }
 
 export interface FetchSseHandle {
@@ -188,18 +192,26 @@ function makeSource(signal?: AbortSignal): SourceBase {
   return { source, listeners, ctl, release }
 }
 
-async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined): Promise<{ ok: boolean; status: number }> {
+async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Record<string, string> | undefined, o: Pick<FetchSseOptions, 'onActivity' | 'connectTimeoutMs'> = {}): Promise<{ ok: boolean; status: number }> {
   let res: Response
+  let connectTimer: ReturnType<typeof setTimeout> | undefined
+  if (o.connectTimeoutMs && o.connectTimeoutMs > 0) {
+    connectTimer = setTimeout(() => base.ctl.abort(), o.connectTimeoutMs)
+  }
   try {
     res = await f(url, { headers: { accept: 'text/event-stream', ...(headers ?? {}) }, signal: base.ctl.signal, cache: 'no-store' })
-  } catch { base.source.onerror?.({}); return { ok: false, status: 0 } }   // transport failure: no status; source reports the error
+  } catch { if (connectTimer) clearTimeout(connectTimer); base.source.onerror?.({}); return { ok: false, status: 0 } }   // transport failure: no status; source reports the error
+  if (connectTimer) clearTimeout(connectTimer)
   if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
+  o.onActivity?.()
   void (async () => {
     try {
       base.source.onopen?.({})
       const dec = new TextDecoder(); let buf = ''
       for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        o.onActivity?.()
         buf += dec.decode(chunk, { stream: true })
+        if (buf.includes('\r')) buf = buf.replace(/\r\n/g, '\n')
         let i: number
         while ((i = buf.indexOf('\n\n')) >= 0) {
           const frame = buf.slice(0, i); buf = buf.slice(i + 2)
@@ -223,7 +235,7 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
 /** One fetch-based SSE exchange for callers that need the HTTP status (auth detection) before reading frames. */
 export async function openFetchSse(url: string, o: FetchSseOptions = {}): Promise<FetchSseHandle> {
   const base = makeSource(o.signal)
-  const { ok, status } = await pump(base, url, o.fetchFn ?? fetch, o.headers)
+  const { ok, status } = await pump(base, url, o.fetchFn ?? fetch, o.headers, o)
   if (!ok) base.source.close()
   return { ok, status, source: base.source, close: () => base.source.close() }
 }
@@ -231,6 +243,6 @@ export async function openFetchSse(url: string, o: FetchSseOptions = {}): Promis
 /** Minimal fetch-based SSE source (EventSource replacement). Listeners may be attached synchronously. */
 export function fetchSseSource(url: string, fetchFn: typeof fetch = fetch, o: Omit<FetchSseOptions, 'fetchFn'> = {}): SseSource {
   const base = makeSource(o.signal)
-  void pump(base, url, fetchFn, o.headers)
+  void pump(base, url, fetchFn, o.headers, o)
   return base.source
 }

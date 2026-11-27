@@ -43,18 +43,30 @@ export function plan(entries: ConflictEntry[], choices: ConflictPlan): ConflictO
   })
 }
 
-/** Build a copy path that is valid for its directory and doesn't violate shard rules.
- *  For sharded journal paths, the copy goes into inbox/ instead (which is never sharded). */
+/** Build a copy path that is valid for its directory and doesn't violate shard or system-lock rules.
+ *  For sharded dirs (`journal/`, `ledger/`, `calendar/`), `system/`, and resident metadata (`AGENTS.md`, `_module.md`),
+ *  the copy goes into `inbox/` so saving a backup never triggers `E_SHARD_PATH`, `E_CORE_LOCKED`, or `E_APPROVAL_REQUIRED`. */
 export function safeCopyPath(path: string): string {
-  if (path.startsWith('journal/') || path.startsWith('ledger/')) {
-    // sharded dirs: copy goes to inbox/ using the base filename
-    const name = path.split('/').at(-1) ?? path
-    return `inbox/${name}-local-copy`
+  if (
+    path.startsWith('journal/')
+    || path.startsWith('ledger/')
+    || path.startsWith('calendar/')
+    || path.startsWith('system/')
+    || path === 'AGENTS.md'
+    || path.endsWith('/AGENTS.md')
+    || path === '_module.md'
+    || path.endsWith('/_module.md')
+  ) {
+    const base = (path.split('/').at(-1) ?? path).replace(/\.md$/i, '')
+    return `inbox/${base}-local-copy`
   }
   const slash = path.lastIndexOf('/')
   if (slash === -1) return `${path}-local-copy`
   return `${path.slice(0, slash)}/${path.slice(slash + 1)}-local-copy`
 }
+
+const normBody = (s: string | undefined): string | undefined =>
+  s === undefined ? undefined : s.replace(/\r\n?/g, '\n').replace(/\s+$/, '')
 
 // Persist actual unsent drafts, never accepted cache, by credential fingerprint.
 let draftKey: string | undefined
@@ -62,7 +74,15 @@ let drafts: Record<string, string | null> = {}
 function persistUnsynced(list: string[]): void {
   if (!draftKey) return
   const keep = Object.fromEntries(list.filter(p => p in drafts).map(p => [p, drafts[p]]))
-  try { if (list.length) localStorage.setItem(draftKey, JSON.stringify(keep)); else localStorage.removeItem(draftKey) } catch { /* storage unavailable */ }
+  try { if (Object.keys(keep).length) localStorage.setItem(draftKey, JSON.stringify(keep)); else localStorage.removeItem(draftKey) } catch { /* storage unavailable */ }
+}
+function dropDrafts(paths: Iterable<string>): void {
+  for (const p of paths) delete drafts[p]
+}
+
+export interface ConflictErrorInfo {
+  code: string
+  issues: DocIssue[]
 }
 
 export interface DocSyncState {
@@ -74,6 +94,8 @@ export interface DocSyncState {
   approval: { path: string; body: string | null } | null
   /** local-edit conflicts detected at hydrate; null = no pending dialog */
   conflicts: ConflictEntry[] | null
+  /** per-path error feedback when resolving a conflict failed (e.g. validation error on local draft) */
+  conflictErrors: Record<string, ConflictErrorInfo>
   /** how many conflicts are unresolved (shown in persistent banner) */
   unsyncedConflicts: string[]
 }
@@ -86,7 +108,7 @@ export interface DocSyncHost {
   t: (key: string, p?: Record<string, string | number>) => string
 }
 
-const empty = (): DocSyncState => ({ hydrated: false, unsynced: [], stale: null, issues: null, approval: null, conflicts: null, unsyncedConflicts: [] })
+const empty = (): DocSyncState => ({ hydrated: false, unsynced: [], stale: null, issues: null, approval: null, conflicts: null, conflictErrors: {}, unsyncedConflicts: [] })
 let state = empty()
 const subs = new Set<() => void>()
 const set = (p: Partial<DocSyncState>): void => {
@@ -115,8 +137,15 @@ export const docSync = {
   acceptCommitted(docs: RemoteDoc[]): void {
     for (const d of docs) { latest.set(d.path, d.revision); revisions.set(d.path, d.revision); host?.putLocal(d.path, d.body) }
     const accepted = new Set(docs.map(d => d.path))
-    set({ unsynced: state.unsynced.filter(p => !accepted.has(p)), unsyncedConflicts: state.unsyncedConflicts.filter(p => !accepted.has(p)),
-      conflicts: state.conflicts?.filter(d => !accepted.has(d.path)) ?? null })
+    dropDrafts(accepted)
+    const nextConflictErrors = { ...state.conflictErrors }
+    for (const p of accepted) delete nextConflictErrors[p]
+    set({
+      unsynced: state.unsynced.filter(p => !accepted.has(p)),
+      unsyncedConflicts: state.unsyncedConflicts.filter(p => !accepted.has(p)),
+      conflicts: state.conflicts?.filter(d => !accepted.has(d.path)) ?? null,
+      conflictErrors: nextConflictErrors,
+    })
   },
   changesetOf: (path: string): string | undefined => changesets.get(path),
   /** Session and library notifications deduplicate by accepted revision. */
@@ -183,51 +212,122 @@ export const docSync = {
     const ops = plan(conflicts, choices)
     const lang = h.lang()
     const remaining: string[] = []
+    const nextErrors: Record<string, ConflictErrorInfo> = {}
+
+    const clearPath = (p: string): void => {
+      dropDrafts([p])
+      set({
+        unsynced: state.unsynced.filter((x) => x !== p),
+        unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== p),
+      })
+    }
+
+    const applyServerVersion = async (path: string, conflict: ConflictEntry | undefined): Promise<boolean> => {
+      try {
+        const d = await b.get(path)
+        if (d) {
+          latest.set(d.path, d.revision)
+          revisions.set(d.path, d.revision)
+          h.putLocal(d.path, d.body)
+        } else {
+          revisions.delete(path)
+          h.putLocal(path, undefined)
+        }
+        clearPath(path)
+        return true
+      } catch (e) {
+        if (conflict && conflict.hubBody !== undefined) {
+          latest.set(path, conflict.hubRevision)
+          revisions.set(path, conflict.hubRevision)
+          h.putLocal(path, conflict.hubBody)
+          clearPath(path)
+          return true
+        }
+        fail(path, e)
+        nextErrors[path] = { code: isApiError(e) ? e.code : 'E_INTERNAL', issues: [] }
+        return false
+      }
+    }
+
     for (const op of ops) {
+      const conflict = conflicts.find((c) => c.path === op.path)
       if (op.action === 'overwriteLocal') {
-        // take hub version
-        const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
-        // remove from unsynced
-        set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
+        const ok = await applyServerVersion(op.path, conflict)
+        if (!ok) remaining.push(op.path)
       } else if (op.action === 'writeCopy') {
-        // write local body under sibling path, then take hub version
         const localBody = h.bodyOf(op.path)
-        if (localBody !== undefined && op.copyPath) h.putLocal(op.copyPath, localBody)
-        const d = await b.get(op.path).catch(() => null)
-        if (d) { revisions.set(d.path, d.revision); h.putLocal(d.path, d.body) } else h.putLocal(op.path, undefined)
-        set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
+        const ok = await applyServerVersion(op.path, conflict)
+        if (!ok) {
+          remaining.push(op.path)
+        } else if (localBody !== undefined && op.copyPath) {
+          h.putLocal(op.copyPath, localBody)
+          docSync.push(op.copyPath, localBody)
+        }
       } else if (op.action === 'upload') {
-        // upload local version; on E_STALE_BASE re-prompt with current hub revision
+        // Upload local version. Choosing "Upload mine" + "Apply choices" in the modal is an explicit human confirmation,
+        // so if the path requires an approval token (e.g. `system/home` or `system/nav`), mint one and complete the commit.
         const localBody = h.bodyOf(op.path) ?? null
-        const conflict = conflicts.find((c) => c.path === op.path)
+        const baseReq = {
+          path: op.path,
+          body: localBody,
+          ...(conflict?.hubRevision !== undefined ? { baseRevision: conflict.hubRevision } : {}),
+          lang,
+        }
         try {
-          const r = await b.commit({ path: op.path, body: localBody, baseRevision: conflict?.hubRevision, lang })
+          let approved = false
+          let r = await b.commit(baseReq)
+          if (!r.ok && r.code === 'E_APPROVAL_REQUIRED') {
+            const { token } = await b.approve([{ path: op.path, body: localBody }])
+            approved = true
+            r = await b.commit({ ...baseReq, description: 'resolved conflict in UI', approvalToken: token })
+          }
           if (r.ok) {
             for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
-            set({ unsynced: state.unsynced.filter((x) => x !== op.path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== op.path) })
+            if (r.changesetId) changesets.set(op.path, r.changesetId)
+            clearPath(op.path)
+            if (approved && r.changesetId) {
+              h.toast(h.t('live.doc.approved', { path: op.path }), { tone: 'ok', undo: () => { void docSync.revert(r.changesetId, op.path) } })
+            }
           } else if (r.code === 'E_CONFLICT' && r.issues.flatMap((i) => i.issues).some((i) => i.code === 'E_STALE_BASE')) {
-            // hub advanced again: re-fetch and re-add to conflicts
+            // Hub advanced again: re-fetch; if already equal, accept cleanly, else refresh conflict & notify user.
             const fresh = await b.get(op.path).catch(() => null)
-            if (fresh) {
-              const updated = { path: op.path, kind: 'diverged' as ConflictKind, hubBody: fresh.body, hubRevision: fresh.revision }
-              const newConflicts = [...(state.conflicts ?? []).filter((c) => c.path !== op.path), updated]
-              set({ conflicts: newConflicts })
+            if (fresh && normBody(fresh.body) === normBody(localBody ?? undefined)) {
+              latest.set(op.path, fresh.revision)
+              revisions.set(op.path, fresh.revision)
+              h.putLocal(op.path, fresh.body)
+              clearPath(op.path)
+            } else {
+              if (fresh) {
+                const updated: ConflictEntry = { path: op.path, kind: 'diverged', hubBody: fresh.body, hubRevision: fresh.revision }
+                const newConflicts = [...(state.conflicts ?? []).filter((c) => c.path !== op.path), updated]
+                set({ conflicts: newConflicts })
+              }
+              nextErrors[op.path] = { code: 'E_STALE_BASE', issues: [] }
+              h.toast(h.t('live.doc.stale.title', { path: op.path }), { tone: 'danger' })
               remaining.push(op.path)
             }
           } else {
+            const mine = r.issues.find((i) => i.path === op.path)?.issues ?? r.issues.flatMap((i) => i.issues)
+            nextErrors[op.path] = { code: r.code, issues: mine }
+            h.toast(h.t('live.doc.syncFail', { path: op.path, error: errText(h.t, mine[0]?.code ?? r.code) }), { tone: 'danger' })
             remaining.push(op.path)
           }
-        } catch { remaining.push(op.path) }
+        } catch (e) {
+          fail(op.path, e)
+          nextErrors[op.path] = { code: isApiError(e) ? e.code : 'E_INTERNAL', issues: [] }
+          remaining.push(op.path)
+        }
       }
     }
-    // dismiss dialog if all resolved
     const leftConflicts = (state.conflicts ?? []).filter((c) => remaining.includes(c.path))
-    set({ conflicts: leftConflicts.length ? leftConflicts : null })
+    set({
+      conflicts: leftConflicts.length ? leftConflicts : null,
+      conflictErrors: leftConflicts.length ? nextErrors : {},
+    })
   },
 
   /** Dismiss the conflict dialog without resolving; paths stay in unsyncedConflicts banner. */
-  dismissConflicts(): void { set({ conflicts: null }) },
+  dismissConflicts(): void { set({ conflicts: null, conflictErrors: {} }) },
 
   /** Re-open the review dialog from the banner: re-run hydrate, which re-classifies local vs hub (never overwrites local edits) and rebuilds `conflicts`. */
   async reopenConflicts(): Promise<void> {
@@ -267,11 +367,21 @@ export const docSync = {
   /** Drop the local version of `path` and take the hub's. */
   async reload(path: string): Promise<void> {
     const b = docBackend(); const h = host
-    set({ stale: null, issues: null, unsynced: state.unsynced.filter((x) => x !== path), unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== path) })
+    dropDrafts([path])
+    const nextConflictErrors = { ...state.conflictErrors }
+    delete nextConflictErrors[path]
+    set({
+      stale: null,
+      issues: null,
+      unsynced: state.unsynced.filter((x) => x !== path),
+      unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== path),
+      conflicts: state.conflicts?.filter((c) => c.path !== path) ?? null,
+      conflictErrors: nextConflictErrors,
+    })
     if (b.kind !== 'http' || !h) return
     try {
       const d = await b.get(path)
-      if (d) { revisions.set(path, d.revision); h.putLocal(path, d.body) } else { revisions.delete(path); h.putLocal(path, undefined) }
+      if (d) { latest.set(d.path, d.revision); revisions.set(d.path, d.revision); h.putLocal(path, d.body) } else { revisions.delete(path); h.putLocal(path, undefined) }
     } catch (e) { fail(path, e) }
   },
   dismiss(): void { set({ stale: null, issues: null }) },
@@ -301,7 +411,17 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
   if (r.ok) {
     for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision) }
     if (r.changesetId) changesets.set(path, r.changesetId)
-    if ((h.bodyOf(path) ?? null) === body) set({ unsynced: state.unsynced.filter((x) => x !== path), unsyncedConflicts: state.unsyncedConflicts.filter(x => x !== path), conflicts: state.conflicts?.filter(x => x.path !== path) ?? null })
+    if ((h.bodyOf(path) ?? null) === body) {
+      dropDrafts([path])
+      const nextConflictErrors = { ...state.conflictErrors }
+      delete nextConflictErrors[path]
+      set({
+        unsynced: state.unsynced.filter((x) => x !== path),
+        unsyncedConflicts: state.unsyncedConflicts.filter(x => x !== path),
+        conflicts: state.conflicts?.filter(x => x.path !== path) ?? null,
+        conflictErrors: nextConflictErrors,
+      })
+    }
     if (approved && r.changesetId) h.toast(h.t('live.doc.approved', { path }), { tone: 'ok', undo: () => { void docSync.revert(r.changesetId, path) } })
     return
   }
@@ -329,7 +449,7 @@ function applyAccepted(path: string, body: string | undefined, revision: number,
   const h = host
   if (!h || revision < (latest.get(path) ?? 0)) return
   const local = h.bodyOf(path)
-  if (local !== body && (state.unsynced.includes(path) || chains.has(path))) {
+  if (normBody(local) !== normBody(body) && (state.unsynced.includes(path) || chains.has(path))) {
     const conflict: ConflictEntry = { path, kind: classify(local, body), hubBody: body, hubRevision: body === undefined ? 0 : revision }
     set({ conflicts: [...(state.conflicts ?? []).filter(c => c.path !== path), conflict], unsyncedConflicts: [...new Set([...state.unsyncedConflicts, path])] })
     return
@@ -338,5 +458,15 @@ function applyAccepted(path: string, body: string | undefined, revision: number,
   if (body === undefined) revisions.delete(path); else revisions.set(path, revision)
   if (changesetId) changesets.set(path, changesetId)
   if (local !== body) h.putLocal(path, body)
-  if (state.unsynced.includes(path)) set({ unsynced: state.unsynced.filter(p => p !== path), unsyncedConflicts: state.unsyncedConflicts.filter(p => p !== path), conflicts: state.conflicts?.filter(c => c.path !== path) ?? null })
+  if (state.unsynced.includes(path)) {
+    dropDrafts([path])
+    const nextConflictErrors = { ...state.conflictErrors }
+    delete nextConflictErrors[path]
+    set({
+      unsynced: state.unsynced.filter(p => p !== path),
+      unsyncedConflicts: state.unsyncedConflicts.filter(p => p !== path),
+      conflicts: state.conflicts?.filter(c => c.path !== path) ?? null,
+      conflictErrors: nextConflictErrors,
+    })
+  }
 }

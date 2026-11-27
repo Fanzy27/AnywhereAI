@@ -201,3 +201,96 @@ test('vault validation failure injects structured feedback back to the session (
   assert.equal(formatVaultValidationFeedback([{ ok: true, path: 'notes/a' }]), undefined)
   await a.dispose()
 })
+
+test('formatVaultValidationFeedback unpacks real Core nested CommitFail payloads (never prints path=unknown)', () => {
+  const coreFail = [
+    {
+      ok: false,
+      code: 'E_DOC_INVALID',
+      issues: [
+        {
+          path: 'projects/data-efficient-rl',
+          issues: [
+            {
+              code: 'E_SECTION_MISSING',
+              line: 31,
+              params: { zh: '近期日志', en: 'Recent log', type: 'project' },
+              expected: 'required section heading `## 近期日志` (or `## Recent log`) for `type: project`',
+              fix: 'add `## 近期日志` (or `## Recent log`) section to this `project` document',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      ok: false,
+      code: 'E_GUIDE_UNREAD',
+      issues: [
+        {
+          path: 'projects/data-efficient-rl',
+          issues: [
+            {
+              code: 'E_GUIDE_UNREAD',
+              line: 1,
+              params: { guides: 'AGENTS.md, projects/AGENTS.md' },
+              expected: 'read every AGENTS.md on the chain',
+              fix: 'read AGENTS.md and projects/AGENTS.md first',
+            },
+          ],
+        },
+      ],
+    },
+  ]
+  const text = formatVaultValidationFeedback(coreFail)!
+  assert.ok(!text.includes('文档：unknown'), 'must never fall back to unknown when Core returns nested issues')
+  assert.match(text, /projects\/data-efficient-rl/)
+  assert.match(text, /第 31 行/)
+  assert.match(text, /E_SECTION_MISSING/)
+  assert.match(text, /近期日志/)
+  assert.match(text, /AGENTS\.md、projects\/AGENTS\.md/)
+})
+
+test('synchronous vault-observation with requestId replies over channel.send without firing duplicate follow-up turns', async () => {
+  let observer: (m: unknown) => void = () => {}
+  const sent: any[] = []
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: unknown) => void) { observer = cb; return () => {} },
+    send(msg: any) { sent.push(msg); return true },
+    async request(method: string, params: any) {
+      calls.push({ method, params })
+      if (method === 'open') return { engineRef: 'native:chief' }
+      if (method === 'state') return { questions: {}, work: { approvals: [] } }
+      return { injected: true }
+    },
+    async dispose() {},
+  }
+  const observeVault = async () => ({
+    results: [
+      {
+        ok: false,
+        code: 'E_DOC_INVALID',
+        issues: [{ path: 'projects/rl', issues: [{ code: 'E_SECTION_MISSING', line: 20, expected: '## 近期日志', fix: 'add ## 近期日志' }] }],
+      },
+    ],
+  })
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', observeVault })
+  const s = await a.open({ sessionId: 'chief-sync', cwd: '/tmp/v' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  observer({ type: 'vault-observation', requestId: 'req-1', id: 'native:chief', reads: [], writes: [{ path: 'projects/rl', body: '# x' }] })
+  await new Promise((r) => setTimeout(r, 15))
+
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].type, 'vault-observation-result')
+  assert.equal(sent[0].requestId, 'req-1')
+  assert.equal(sent[0].ok, false)
+  assert.deepEqual(sent[0].paths, ['projects/rl'])
+  assert.match(sent[0].feedback, /projects\/rl/)
+  assert.match(sent[0].feedback, /近期日志/)
+  assert.equal(calls.filter((c) => c.method === 'vault-feedback').length, 0, 'synchronous validation must not inject a second-turn followup')
+  assert.equal(drafts.filter((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_DOC_VALIDATION').length, 0, 'synchronous in-turn retry must not flash red banner')
+  await a.dispose()
+})

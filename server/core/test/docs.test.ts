@@ -118,11 +118,10 @@ test('agent can write a journal entry (sharded path); the flat legacy path and w
   // modify the same entry
   const cur = (await getDoc(env.db, 'journal/2026/11/2026-11-18'))!
   must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/11/2026-11-18', body: cur.body + 'and more\n', base_revision: cur.revision }] }), deps()))
-  // weekly / monthly shards
-  // NOTE: spec §6.1 says type review-week / review-month, but @anywhereai/docs KNOWN_TYPES does not list them yet (E_FM_TYPE for agents in core dirs): use `note` here
+  // weekly / monthly shards accept spec §6.1 types (`review-week` / `review-month`); genuinely unknown types still get E_FM_TYPE in core dirs
   const rev = (type: string) => `---\ntype: ${type}\ncreated: 2026-11-22\n---\n# review\n`
-  must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W47', body: rev('note') }, { path: 'journal/2026/2026-11', body: rev('note') }] }), deps()))
-  assert.equal(failed(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W48', body: rev('review-week') }] }), deps())).issues[0]!.issues[0]!.code, 'E_FM_TYPE')
+  must(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W47', body: rev('review-week') }, { path: 'journal/2026/2026-11', body: rev('review-month') }] }), deps()))
+  assert.equal(failed(await commit(agent('ag-j', { writes: [{ path: 'journal/2026/2026-W48', body: rev('unknown-journal-type') }] }), deps())).issues[0]!.issues[0]!.code, 'E_FM_TYPE')
   // wrong: flat legacy, wrong month folder, bad week number, impossible date
   for (const [path, legacy] of [['journal/2026-11-18', 1], ['journal/2026/10/2026-11-18', 0], ['journal/2026/2026-W99', 0], ['journal/2026/02/2026-02-31', 0], ['journal/2026-W47', 1]] as const) {
     const r = failed(await commit(agent('ag-j', { writes: [{ path, body: daily('2026-11-18') }] }), deps()))

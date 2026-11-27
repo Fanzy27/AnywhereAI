@@ -31,6 +31,10 @@ export class HostChannel {
     child.once('exit', () => { this.fail('E_CHIEF_HOST_EXIT'); onExit() })
   }
   onMessage(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener) }
+  send(message) {
+    if (this.dead || !this.child?.connected) return false
+    try { this.child.send(message, () => {}); return true } catch { return false }
+  }
   fail(code) {
     this.dead = true; clearTimeout(this.bootTimer); this.rejectReady(new Error(code))
     for (const p of this.pending.values()) { clearTimeout(p.timer); const failure = p.method === 'send' ? 'E_OUTCOME_UNKNOWN' : code; p.reject(Object.assign(new Error(failure), { code: failure })) }

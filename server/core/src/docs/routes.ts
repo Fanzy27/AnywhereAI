@@ -22,6 +22,7 @@ import { revert } from './revert.ts'
 import { registerDocSync } from './sync.ts'
 import { markGuideRead } from './guides.ts'
 import { ApprovalStore } from './approvals.ts'
+import { syncMemoryAtlas } from './memory.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
 import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type CommitFail, type DocEventSink } from './types.ts'
 
@@ -110,6 +111,11 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     await auth(req, { write: true })
     const b = parse(MarkReadBody, req.body)
     return { ok: true, ...(await markGuideRead(b.sessionId, b.session, b.guidePath, d.hub.db)) }
+  })
+
+  app.post('/api/v1/docs/memory/refresh', async (req) => {
+    await auth(req, { write: true, scope: 'write' })
+    return await syncMemoryAtlas(deps, { createIfMissing: true })
   })
 
   app.post('/api/v1/docs/approvals', async (req) => {

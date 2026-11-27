@@ -92,6 +92,13 @@ ok('hierarchy: every pack seeds a sharded journal note for today; shard paths va
     assert.deepEqual(j, ['journal/2026/11/2026-11-18'], `${pack.id}: journal seed`)
     assert.ok(parseShardPath(j[0])?.ok); assert.ok(!Object.keys(pack.docs).some((p) => /^journal\/\d{4}-\d{2}-\d{2}$/.test(p)), 'flat journal path')
     assert.match(pack.docs[j[0]][lang], /^---\ntype: daily\ncreated: 2026-11-18\n---\n# 2026-11-18 /)
+    const jBody = pack.docs[j[0]][lang]
+    const notesIdx = jBody.indexOf(lang === 'zh' ? '## 记录' : '## Notes')
+    const wrapIdx = jBody.indexOf(lang === 'zh' ? '## 收尾与明日' : '## Wrap-up & tomorrow')
+    assert.ok(notesIdx > 0 && wrapIdx > notesIdx, `${pack.id}/${lang}: journal has Notes before Wrap-up`)
+    assert.ok(jBody.slice(notesIdx, wrapIdx).includes('journal/AGENTS.md'), `${pack.id}/${lang}: journal starter note sits inside Notes, not Wrap-up`)
+    assert.ok(pack.docs.memory?.[lang]?.includes('type: memory'), `${pack.id}/${lang}: ships memory.md`)
+    assert.ok(pack.docs.memory?.[lang]?.includes('<!-- vault-atlas:start -->'), `${pack.id}/${lang}: memory.md has vault-atlas markers`)
     assert.ok(pack.tree.some((t) => t.path === 'journal/2026' && t.type === 'folder') && pack.tree.some((t) => t.path === 'journal/2026/11' && t.type === 'folder'))
     const guides = P.packDocs(pack.id, lang).filter((d) => d.kind === 'guide').map((d) => d.path)
     for (const g of ['journal/AGENTS.md', 'projects/AGENTS.md']) assert.ok(guides.includes(g), g)

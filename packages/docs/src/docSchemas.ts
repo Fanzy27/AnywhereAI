@@ -1,0 +1,366 @@
+// Single-source-of-truth cognitive-psychology-grounded schemas for every AnywhereAI document type,
+// plus pure helpers for the persistent Agent Memory & Live Vault Atlas document (`memory.md`).
+// Pure, React-free; imported by guideSeeds.ts, server/core/src/docs/memory.ts, and web templates.
+
+import type { Lang } from './types.ts'
+import { FIXED_SECTIONS } from './validate.ts'
+
+export const MEMORY_PATH = 'memory'
+export const VAULT_ATLAS_START = '<!-- vault-atlas:start -->'
+export const VAULT_ATLAS_END = '<!-- vault-atlas:end -->'
+
+export interface DocTypeSpec {
+  type: string
+  pathPattern: string
+  frontmatter: { required: string[]; recommended: string[] }
+  /** Canonical required headings pulled from FIXED_SECTIONS (zh / en). Empty when freeform. */
+  requiredSections: { zh: string; en: string }[]
+  /** Recommended optional sections that reduce cognitive load without failing validation. */
+  optionalSections: { zh: string; en: string }[]
+  purpose: { zh: string; en: string }
+  cognitiveRule: { zh: string; en: string }
+}
+
+const req = (type: string): { zh: string; en: string }[] =>
+  (FIXED_SECTIONS[type] ?? []).map((v) => ({ zh: v[0], en: v[1] }))
+
+export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
+  {
+    type: 'project',
+    pathPattern: 'projects/<slug>',
+    frontmatter: { required: ['type', 'created'], recommended: ['status', 'summary', 'deadline', 'area'] },
+    requiredSections: req('project'),
+    optionalSections: [{ zh: '关键思路与难点', en: 'Key ideas & challenges' }],
+    purpose: { zh: '项目主工作台（单屏可扫视）', en: 'Project working cockpit (scannable in one screen)' },
+    cognitiveRule: {
+      zh: '主文档只留热信息：目标（1-3句）、关键思路与难点（复杂/科研项目用）、下一步（≤3条具体动作）、待办、最近3-5条日志；历史全量放 projects/<slug>/log，关键决策放 decisions',
+      en: 'Keep only hot context in the main doc: goal (1-3 sentences), key ideas & challenges (for complex/research work), next steps (<=3 concrete actions), tasks, and latest 3-5 log lines; offload history to log and major choices to decisions',
+    },
+  },
+  {
+    type: 'project-log',
+    pathPattern: 'projects/<slug>/log',
+    frontmatter: { required: ['type', 'created'], recommended: ['project', 'summary'] },
+    requiredSections: req('project-log'),
+    optionalSections: [],
+    purpose: { zh: '项目追加式进展日志', en: 'Append-only project progress log' },
+    cognitiveRule: {
+      zh: '按日期倒序追加，记录实验数据、会议进展与踩坑，避免把主项目页拉长到难以扫视',
+      en: 'Append reverse-chronologically (experiments, meetings, findings) so the main project page stays concise',
+    },
+  },
+  {
+    type: 'project-decisions',
+    pathPattern: 'projects/<slug>/decisions',
+    frontmatter: { required: ['type', 'created'], recommended: ['project', 'summary'] },
+    requiredSections: req('project-decisions'),
+    optionalSections: [],
+    purpose: { zh: '项目关键决策记录（ADR-lite）', en: 'Project decision log (ADR-lite)' },
+    cognitiveRule: {
+      zh: '每条写清「背景 / 结论 / 放弃的方案与理由」，避免数周后重复争论同一问题',
+      en: 'Record context, decision, and rejected alternatives so you never re-litigate settled choices',
+    },
+  },
+  {
+    type: 'daily',
+    pathPattern: 'journal/YYYY/MM/YYYY-MM-DD',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
+    requiredSections: req('daily'),
+    optionalSections: [{ zh: '收尾与明日', en: 'Wrap-up & tomorrow' }],
+    purpose: { zh: '每日重点、零摩擦流水记录与晚间收尾', en: 'Daily focus, zero-friction capture, and evening shutdown' },
+    cognitiveRule: {
+      zh: '今日重点严格 ≤3 条（控制工作记忆负载）；记录区按时间零格式负担随手写；晚间用 2 分钟写「收尾与明日」释放悬念（蔡格尼克效应）并消除次日冷启动成本',
+      en: 'Limit focus to <=3 outcomes; capture notes chronologically with zero friction; spend 2 minutes on evening wrap-up + tomorrow’s first step to release mental loops and eliminate morning cold-start',
+    },
+  },
+  {
+    type: 'review-week',
+    pathPattern: 'journal/YYYY/YYYY-Www',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
+    requiredSections: req('review-week'),
+    optionalSections: [
+      { zh: '本周推进', en: 'Progress' },
+      { zh: '卡点与教训', en: 'Friction & lessons' },
+      { zh: '下周主线', en: 'Next week focus' },
+    ],
+    purpose: { zh: 'ISO 周复盘（归属周四所在年）', en: 'ISO weekly review (owned by Thursday’s year)' },
+    cognitiveRule: {
+      zh: '只提炼 3 块：本周真正推进了什么、最耗时的卡点/判断偏差、下周 ≤3 条主线，不照抄每日流水',
+      en: 'Distill into 3 blocks—real progress, friction/lessons, and <=3 priorities for next week—instead of copying daily logs',
+    },
+  },
+  {
+    type: 'review-month',
+    pathPattern: 'journal/YYYY/YYYY-MM',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
+    requiredSections: req('review-month'),
+    optionalSections: [
+      { zh: '本月里程碑', en: 'Milestones' },
+      { zh: '方向与节奏复盘', en: 'Direction & pace' },
+      { zh: '下月目标', en: 'Next month goals' },
+    ],
+    purpose: { zh: '月度复盘与方向校准', en: 'Monthly review and direction calibration' },
+    cognitiveRule: {
+      zh: '拉高视角检视精力分配与长期目标是否对齐，决定下月要「做什么」和「不做/暂停什么」',
+      en: 'Zoom out to check alignment between energy spent and long-term goals; decide what to push and what to pause',
+    },
+  },
+  {
+    type: 'person',
+    pathPattern: 'people/<slug>',
+    frontmatter: { required: ['type', 'created'], recommended: ['role', 'org', 'summary'] },
+    requiredSections: req('person'),
+    optionalSections: [
+      { zh: '关注与协作', en: 'Focus & collaboration' },
+      { zh: '待跟进', en: 'Follow-ups' },
+    ],
+    purpose: { zh: '人物上下文与互动备忘', en: 'Person context and interaction log' },
+    cognitiveRule: {
+      zh: '会前 3 秒恢复关系上下文：顶部基本信息，紧接倒序最近互动，把双方承诺收进待跟进',
+      en: 'Restore relational context in 3 seconds before a meeting: basics on top, reverse-chronological contact next, commitments in follow-ups',
+    },
+  },
+  {
+    type: 'paper',
+    pathPattern: 'research/papers/<slug>',
+    frontmatter: { required: ['type', 'created'], recommended: ['authors', 'venue', 'year', 'summary'] },
+    requiredSections: req('paper'),
+    optionalSections: [
+      { zh: '元数据', en: 'Metadata' },
+      { zh: '与我相关', en: 'Relevance' },
+    ],
+    purpose: { zh: '精读论文卡片（主动迁移编码）', en: 'Paper card optimized for active transfer' },
+    cognitiveRule: {
+      zh: '先逼自己写「一句话摘要」（检索线索），笔记聚焦「核心洞见 / 方法 / 证据 / 局限」，并用「与我相关」显式双链到自己的 [[projects/...]]',
+      en: 'Force a one-line summary as a retrieval cue; focus notes on core insight, method, evidence, and limits; link explicitly to your [[projects/...]] under Relevance',
+    },
+  },
+  {
+    type: 'note',
+    pathPattern: 'notes/<slug>（或任意用户目录）',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary', 'tags'] },
+    requiredSections: req('note'),
+    optionalSections: [
+      { zh: '核心结论', en: 'Key takeaway' },
+      { zh: '展开', en: 'Details' },
+      { zh: '关联', en: 'Links' },
+    ],
+    purpose: { zh: '通用原子笔记与想法沉淀', en: 'General-purpose atomic note' },
+    cognitiveRule: {
+      zh: '无强制章节以保零摩擦，推荐倒金字塔「核心结论（3行内）→ 展开 → [[关联]]」把新概念接入既有知识网络',
+      en: 'No mandatory headings to preserve capture speed; prefer an inverted pyramid (Key takeaway -> Details -> [[Links]])',
+    },
+  },
+  {
+    type: 'tasks',
+    pathPattern: 'inbox/tasks',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
+    requiredSections: req('tasks'),
+    optionalSections: [{ zh: '等待与搁置', en: 'Waiting / someday' }],
+    purpose: { zh: '无归属杂事的统一收件箱', en: 'Single inbox for loose non-project tasks' },
+    cognitiveRule: {
+      zh: '把脑中零散事项立刻外化到「待办」；委派或被阻塞的事项挪到「等待与搁置」，避免产生虚假紧迫感',
+      en: 'Externalize loose tasks immediately into Tasks; move delegated/blocked items to Waiting so they do not create false urgency',
+    },
+  },
+  {
+    type: 'area',
+    pathPattern: 'areas/<slug>',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
+    requiredSections: req('area'),
+    optionalSections: [
+      { zh: '长期标准', en: 'Standards' },
+      { zh: '关联项目', en: 'Projects' },
+    ],
+    purpose: { zh: '无截止日期的长期责任领域', en: 'Ongoing area of responsibility (no end date)' },
+    cognitiveRule: {
+      zh: '区分「有终点的项目」与「持续维护的领域」，用领域页聚合旗下项目与底线标准',
+      en: 'Separate finite projects from ongoing responsibilities; aggregate related projects and standing criteria here',
+    },
+  },
+  {
+    type: 'calendar',
+    pathPattern: 'calendar/YYYY-MM',
+    frontmatter: { required: ['type', 'created', 'month'], recommended: [] },
+    requiredSections: req('calendar'),
+    optionalSections: [],
+    purpose: { zh: '按月记录的日程事实来源', en: 'Monthly source-of-truth calendar events' },
+    cognitiveRule: {
+      zh: '每月一篇按时间排序，只放确定时间锚点，细节链接到项目或日记',
+      en: 'One chronologically ordered doc per month for hard time anchors; keep details in project or daily docs',
+    },
+  },
+  {
+    type: 'memory',
+    pathPattern: 'memory',
+    frontmatter: { required: ['type', 'created'], recommended: ['updated', 'summary'] },
+    requiredSections: req('memory'),
+    optionalSections: [
+      { zh: '当前主线', en: 'Current focus' },
+      { zh: '偏好与约定', en: 'Preferences & glossary' },
+    ],
+    purpose: { zh: 'Agent 长期记忆 + 系统自动维护的文档库全景地图', en: 'Persistent agent memory + auto-maintained vault atlas' },
+    cognitiveRule: {
+      zh: '前半部分（关于我 / 当前主线 / 偏好与约定）由人与 Agent 共同维护，沉淀身份、当前重点、沟通偏好与专有术语（避免 Agent 猜错缩写）；后半部分「文档库全景」标记内由系统自动刷新，禁止手改',
+      en: 'Top half (About me / Current focus / Preferences & glossary) is co-maintained by human and agent for durable background and domain acronyms; bottom Vault atlas markers are auto-refreshed by the system—never hand-edit inside the markers',
+    },
+  },
+] as const
+
+/** Generate the Markdown table of all document types + required headings directly from DOC_TYPE_SPECS / FIXED_SECTIONS. */
+export function renderDocTypeTable(lang: Lang): string {
+  const zh = lang === 'zh'
+  const header = zh
+    ? ['| `type` | 推荐路径 | 必填 `##` 章节（缺则校验拒绝） | 建议可选章节与认知要点 |', '|---|---|---|---|']
+    : ['| `type` | Path convention | Required `##` headings (validated) | Recommended optional sections & rationale |', '|---|---|---|---|']
+  const rows = DOC_TYPE_SPECS.map((s) => {
+    const reqStr = s.requiredSections.length
+      ? s.requiredSections.map((h) => `\`## ${zh ? h.zh : h.en}\``).join(' · ')
+      : (zh ? '无固定章节（自由组织）' : 'None (freeform)')
+    const optStr = s.optionalSections.length
+      ? s.optionalSections.map((h) => `\`${zh ? h.zh : h.en}\``).join(' / ') + (zh ? ' — ' : ' — ') + (zh ? s.purpose.zh : s.purpose.en)
+      : (zh ? s.purpose.zh : s.purpose.en)
+    return `| \`${s.type}\` | \`${s.pathPattern}\` | ${reqStr} | ${optStr} |`
+  })
+  return [...header, ...rows].join('\n')
+}
+
+/** Generate a fresh `memory.md` seed document containing curated sections + the auto-maintained atlas markers. */
+export function renderMemorySeedDoc(lang: Lang, date: string, atlasInner?: string): string {
+  const zh = lang === 'zh'
+  const inner = (atlasInner?.trim() || (zh ? '_（文档库地图会在文档变更后自动刷新。）_' : '_(The vault atlas refreshes automatically whenever documents change.)_'))
+  return zh ? [
+    '---',
+    'type: memory',
+    `created: ${date}`,
+    `updated: ${date}`,
+    'summary: 个人长期记忆与文档库全景地图（供 Agent 快速建立上下文）',
+    '---',
+    '# 个人记忆与文档地图',
+    '',
+    '> 给 Agent 的快速上下文入口。前半部分（关于我 / 当前主线 / 偏好与约定）由你与 Agent 共同维护，系统刷新时原样保留；后半部分「文档库全景」标记内由系统在文档变更后自动更新，请勿手改标记内内容。',
+    '',
+    '## 关于我',
+    '- 身份与方向：',
+    '- 工作习惯与沟通风格：',
+    '',
+    '## 当前主线',
+    '- ',
+    '',
+    '## 偏好与约定',
+    '- 专有术语与缩写（如内部框架名、项目简称，写清全称与含义，避免 Agent 误判）：',
+    '- 文档与协作偏好：',
+    '',
+    '## 文档库全景',
+    VAULT_ATLAS_START,
+    inner,
+    VAULT_ATLAS_END,
+    '',
+  ].join('\n') : [
+    '---',
+    'type: memory',
+    `created: ${date}`,
+    `updated: ${date}`,
+    'summary: Persistent personal memory and auto-maintained vault atlas for agents',
+    '---',
+    '# Personal Memory & Vault Atlas',
+    '',
+    '> Quick-start context for agents. The top sections (About me / Current focus / Preferences & glossary) are co-maintained by you and agents and preserved verbatim; the Vault atlas block inside the markers below is refreshed automatically by the system—do not hand-edit inside the markers.',
+    '',
+    '## About me',
+    '- Role & focus: ',
+    '- Working style & communication preferences: ',
+    '',
+    '## Current focus',
+    '- ',
+    '',
+    '## Preferences & glossary',
+    '- Domain terms & acronyms (define internal frameworks or shorthand here so agents never misguess): ',
+    '- Documentation & workflow preferences: ',
+    '',
+    '## Vault atlas',
+    VAULT_ATLAS_START,
+    inner,
+    VAULT_ATLAS_END,
+    '',
+  ].join('\n')
+}
+
+/**
+ * Update ONLY the `<!-- vault-atlas:start --> ... <!-- vault-atlas:end -->` region of `memory.md`
+ * (and `updated:` in frontmatter when the atlas actually changed). Everything written by the user
+ * or agents outside those markers is preserved byte-for-byte.
+ */
+export function mergeMemoryAtlas(
+  existingBody: string | undefined,
+  atlasInner: string,
+  lang: Lang,
+  date: string,
+): { body: string; changed: boolean } {
+  const cleanInner = atlasInner.trim()
+  if (!existingBody || !existingBody.trim()) {
+    return { body: renderMemorySeedDoc(lang, date, cleanInner), changed: true }
+  }
+  const startIdx = existingBody.indexOf(VAULT_ATLAS_START)
+  const endIdx = startIdx >= 0 ? existingBody.indexOf(VAULT_ATLAS_END, startIdx + VAULT_ATLAS_START.length) : -1
+  let next: string
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const currentInner = existingBody.slice(startIdx + VAULT_ATLAS_START.length, endIdx).trim()
+    if (currentInner === cleanInner) return { body: existingBody, changed: false }
+    next = existingBody.slice(0, startIdx + VAULT_ATLAS_START.length)
+      + '\n' + cleanInner + '\n'
+      + existingBody.slice(endIdx)
+  } else {
+    // Existing memory.md lacks markers (e.g. created manually): append the atlas section cleanly without touching user prose.
+    const hasHeading = /^##\s+(文档库全景|Vault atlas)\s*$/im.test(existingBody)
+    const suffix = (existingBody.endsWith('\n') ? '' : '\n')
+      + (hasHeading ? '\n' : `\n## ${lang === 'zh' ? '文档库全景' : 'Vault atlas'}\n`)
+      + VAULT_ATLAS_START + '\n' + cleanInner + '\n' + VAULT_ATLAS_END + '\n'
+    next = existingBody + suffix
+  }
+  // Bump `updated:` in frontmatter only when the atlas body actually changed.
+  const fmEnd = next.startsWith('---\n') ? next.indexOf('\n---', 4) : -1
+  if (fmEnd > 0) {
+    const fmBlock = next.slice(0, fmEnd)
+    const updatedFm = /^updated\s*:.*$/m.test(fmBlock)
+      ? fmBlock.replace(/^updated\s*:.*$/m, `updated: ${date}`)
+      : fmBlock + `\nupdated: ${date}`
+    next = updatedFm + next.slice(fmEnd)
+  }
+  return { body: next, changed: next !== existingBody }
+}
+
+const PLACEHOLDER_LINE = /^[-*]\s*(?:[^：:]{1,28}[：:]\s*|（[^）]*）\s*|\([^)]*\)\s*)?$/
+
+/**
+ * Extract only the human/agent-curated personal memory from `memory.md` (everything before the
+ * auto-generated Vault atlas section/markers, ignoring unfilled template placeholders).
+ */
+export function extractCuratedMemoryText(body: string, maxChars = 1200): string {
+  if (!body) return ''
+  let text = body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+  const markerIdx = text.indexOf(VAULT_ATLAS_START)
+  if (markerIdx >= 0) text = text.slice(0, markerIdx)
+  text = text.replace(/\n##\s+(文档库全景|Vault atlas)\b[\s\S]*$/i, '')
+
+  const sections: { heading: string; lines: string[] }[] = []
+  let current: { heading: string; lines: string[] } | null = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('# ') || line.startsWith('>')) continue
+    const hm = line.match(/^##\s+(.+?)\s*$/)
+    if (hm) {
+      current = { heading: hm[1], lines: [] }
+      sections.push(current)
+      continue
+    }
+    if (!current) continue
+    // Skip unfilled template prompts like "- 身份与方向：" or "- "
+    if (PLACEHOLDER_LINE.test(line)) continue
+    current.lines.push(line)
+  }
+  const nonEmpty = sections.filter((s) => s.lines.length > 0)
+  if (!nonEmpty.length) return ''
+  const rendered = nonEmpty.map((s) => `### ${s.heading}\n${s.lines.join('\n')}`).join('\n')
+  return rendered.length > maxChars ? rendered.slice(0, maxChars).trimEnd() + '…' : rendered
+}

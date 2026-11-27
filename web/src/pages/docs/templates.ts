@@ -6,7 +6,9 @@
  * The create dialog shows these as cards; `body()` is what gets written.
  */
 
-export type TemplateId = 'note' | 'project' | 'daily' | 'person' | 'paper' | 'guide' | 'blank'
+import { renderMemorySeedDoc } from '../../../../packages/docs/src/docSchemas.ts'
+
+export type TemplateId = 'note' | 'project' | 'daily' | 'person' | 'paper' | 'memory' | 'guide' | 'blank'
 
 export interface DocTemplate {
   id: TemplateId
@@ -25,35 +27,42 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
     type: 'note',
     labelKey: 'docs.tpl.note',
     descKey: 'docs.tpl.note.desc',
-    body: (title, date) => `${frontmatter('note', date)}# ${title}\n\n## 摘要\n\n（一句话说明这篇笔记解决什么问题。）\n\n## 正文\n\n\n\n## 关联\n\n- \n`,
+    body: (title, date) => `${frontmatter('note', date, ['summary: '])}# ${title}\n\n## 核心结论\n\n（3 行内写清核心观点或解决什么问题。）\n\n## 展开\n\n\n\n## 关联\n\n- [[]]\n`,
   },
   {
     id: 'project',
     type: 'project',
     labelKey: 'docs.tpl.project',
     descKey: 'docs.tpl.project.desc',
-    body: (title, date) => `${frontmatter('project', date, ['status: active'])}# ${title}\n\n## 目标\n\n（要达成什么，什么时候算完成。）\n\n## 下一步\n\n- [ ] 第一步（改成你要做的事）\n\n## 待办\n\n\`\`\`query\ntasks project=${title}\n\`\`\`\n\n## 近期日志\n\n- \n`,
+    body: (title, date) => `${frontmatter('project', date, ['status: 进行中', 'summary: '])}# ${title}\n\n## 目标\n\n（1–3 句话说明场景、核心问题与成功标准。）\n\n## 关键思路与难点\n\n- 核心难点：\n- 关键方案 / 相对优势：\n\n## 下一步\n\n1. 当下最具体的第一步（≤ 3 条）\n\n## 待办\n\n- [ ] 第一项具体任务 @prio(high)\n\n\`\`\`query\ntasks project=${title}\n\`\`\`\n\n## 近期日志\n\n- ${date}：立项。\n`,
   },
   {
     id: 'daily',
     type: 'daily',
     labelKey: 'docs.tpl.daily',
     descKey: 'docs.tpl.daily.desc',
-    body: (title, date) => `${frontmatter('daily', date)}# ${date} ${title}\n\n## 今日重点\n\n- [ ] 今天最重要的一件事\n\n## 记录\n\n\n\n## 明日\n\n- \n`,
+    body: (title, date) => `${frontmatter('daily', date)}# ${date} ${title}\n\n## 今日重点\n\n- 1. 今天最核心的一件事（严格 ≤ 3 条）\n\n## 记录\n\n- \n\n## 收尾与明日\n\n- 今日收获 / 卡点：\n- 明日第一步：\n`,
   },
   {
     id: 'person',
     type: 'person',
     labelKey: 'docs.tpl.person',
     descKey: 'docs.tpl.person.desc',
-    body: (title, date) => `${frontmatter('person', date)}# ${title}\n\n## 基本信息\n\n- 关系：\n- 联系方式：\n\n## 最近互动\n\n- ${date} \n\n## 待跟进\n\n- [ ] 下次聊到要跟进的事\n`,
+    body: (title, date) => `${frontmatter('person', date, ['summary: '])}# ${title}\n\n## 基本信息\n\n- 身份 / 关系：\n- 联系方式：\n- 沟通偏好：\n\n## 最近互动\n\n- ${date}：\n\n## 关注与协作\n\n- \n\n## 待跟进\n\n- [ ] 下次沟通要跟进的事\n`,
   },
   {
     id: 'paper',
     type: 'paper',
     labelKey: 'docs.tpl.paper',
     descKey: 'docs.tpl.paper.desc',
-    body: (title, date) => `${frontmatter('paper', date, ['status: reading'])}# ${title}\n\n## 一句话摘要\n\n（用一句话说清这篇论文做了什么。）\n\n## 元数据\n\n- 作者：\n- 年份：\n- 链接：\n\n## 笔记\n\n- 要点：\n\n## 与我相关\n\n- \n`,
+    body: (title, date) => `${frontmatter('paper', date, ['status: reading', 'summary: '])}# ${title}\n\n## 一句话摘要\n\n（一句话说清核心问题、方法与关键结果。）\n\n## 元数据\n\n- 作者 / 机构：\n- 会议 / 年份：\n- 链接 / 代码：\n\n## 笔记\n\n- 核心洞见：\n- 关键方法：\n- 实验证据与局限：\n\n## 与我相关\n\n- 可借鉴 / 对比方向（关联 [[projects/]]）：\n`,
+  },
+  {
+    id: 'memory',
+    type: 'memory',
+    labelKey: 'docs.tpl.memory',
+    descKey: 'docs.tpl.memory.desc',
+    body: (_title, date) => renderMemorySeedDoc('zh', date),
   },
   {
     id: 'guide',
