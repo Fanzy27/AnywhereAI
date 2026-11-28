@@ -15,7 +15,7 @@ import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
-import { BrandIcon, Button, Overlay, Segmented, brandOfAgent } from '../../ui'
+import { BotAvatarPicker, BrandIcon, Button, Overlay, Segmented, brandOfAgent, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
 import type { PageProps } from '../../App'
 import { useLiveAgents } from '../live/useLive'
 import { errText } from '../live/errors'
@@ -39,6 +39,9 @@ export function BotCreate({ open, onClose, go, onCreated }: {
   const [role, setRole] = useState('')
   const [model, setModel] = useState('')
   const [effort, setEffort] = useState('')
+  const takenAvatars = useMemo(() => agents.data.filter((a) => isQuietCatAgent(a) && a.kind !== 'super').map((a) => resolveBotAvatar(a)), [agents.data])
+  const [avatar, setAvatar] = useState<BotAvatarSpec>(() => suggestBotAvatar('', '', takenAvatars))
+  const [avatarTouched, setAvatarTouched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   /** Tab 2 scans THIS machine only (aaSetup.scanAgents); no device list is shown. */
@@ -56,12 +59,23 @@ export function BotCreate({ open, onClose, go, onCreated }: {
   const efforts = useMemo(() => effortsOf(catalog.data, model || undefined), [catalog.data, model])
 
   // Keep stale validation while the dialog is closed from being shown on the next open.
-  useEffect(() => { if (open) setError('') }, [open])
+  useEffect(() => {
+    if (open) {
+      setError('')
+      setAvatarTouched(false)
+      setAvatar(suggestBotAvatar('', '', takenAvatars))
+    }
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Auto-suggest an intuitive, non-repeating Quiet Cat pose while typing until the user explicitly picks one.
+  useEffect(() => {
+    if (!open || avatarTouched) return
+    setAvatar(suggestBotAvatar(name, role, takenAvatars))
+  }, [name, role, open, avatarTouched, takenAvatars])
   const scanLocal = async () => {
     if (!window.aaSetup) return
     setScanBusy(true); setScanError('')
     try {
-      const list = await setupValue(window.aaSetup.scanAgents())
+      const list = (await setupValue(window.aaSetup.scanAgents())).filter((a) => a.installed || a.id === 'claude' || a.id === 'codex')
       setScan(list)
       setChosen(list.filter((a) => !a.selected && a.installed && a.readiness !== 'needs_login').map((a) => a.id))
     } catch (e) { setScanError(isApiError(e) ? e.code : 'E_SETUP_FAILED') } finally { setScanBusy(false) }
@@ -85,15 +99,16 @@ export function BotCreate({ open, onClose, go, onCreated }: {
     if (!value || busy) return
     setBusy(true); setError('')
     try {
-      const body: Record<string, unknown> = { name: value }
+      const body: Record<string, unknown> = { name: value, color: toneHex(avatar.tone) }
       if (role.trim()) body.role = role.trim()
       if (model) body.model = model
       if (effort) body.effort = effort
-      const result = await hubClient.post<{ session?: { id?: string } }>('/api/v1/bots', body)
+      const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body)
+      saveBotAvatar({ id: result?.agent?.id ?? null, name: value }, avatar)
       // The Bot exists from here on: a failed list refresh must not be reported as a failed create (the live hooks poll).
       try { await onCreated?.() } catch { /* keep going; the next list refresh catches up */ }
       toast(t('chat.bot.created'))
-      setName(''); setRole(''); setModel(''); setEffort('')
+      setName(''); setRole(''); setModel(''); setEffort(''); setAvatarTouched(false)
       onClose()
       if (result?.session?.id) go('chat', result.session.id)
     } catch (e) {
@@ -123,6 +138,10 @@ export function BotCreate({ open, onClose, go, onCreated }: {
               <label className="field-label" htmlFor="chat-bot-role">{t('chat.bot.role')}</label>
               <textarea id="chat-bot-role" className="textarea" rows={3} value={role} maxLength={200} disabled={busy}
                 placeholder={t('chat.bot.rolePh')} onChange={(e) => setRole(e.target.value)} />
+            </div>
+            <div className="chat-bot-field">
+              <span className="field-label">{t('chat.bot.avatar')}</span>
+              <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
             </div>
             {/* No catalogue read (older device / offline) = no seats at all: never invent models (§6.1). */}
             {models.length > 0 && (

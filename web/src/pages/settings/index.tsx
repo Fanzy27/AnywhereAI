@@ -64,7 +64,7 @@ function DevicesSection({ go }: { go: PageProps['go'] }) { return useLiveMode() 
 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
-  const { devices, sources, agents, theme, lang, documentBodies } = useStore()
+  const { devices, sources, agents, theme, accent, lang, documentBodies } = useStore()
   const hubOn = useLiveMode()
   const bad = sources.filter((s) => s.state === 'error').length
   return {
@@ -75,7 +75,7 @@ function useSummaries(): Record<SectionId, string> {
     daily: t('settings.sum.daily'),
     sources: !hubOn ? t('live.server.sum.off') : bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
     home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
-    appearance: t('settings.sum.appearance', { theme: t(`settings.look.theme.${theme}`), lang: lang === 'zh' ? '中文' : 'English' }),
+    appearance: `${t(`settings.look.theme.${theme}`)} · ${t(`settings.look.accent.${accent}`)} · ${lang === 'zh' ? '中文' : 'English'}`,
     data: hubOn ? t('settings.sum.dataLive') : t('settings.sum.dataLocal'),
     about: `v${APP_VERSION.split(' ')[0]}`,
   }
@@ -91,7 +91,8 @@ export default function Page({ param, go }: PageProps) {
   const noticeUnread = useNotificationUnread()
 
   const phoneShell = typeof window !== 'undefined' && typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative
-  if (param === 'onboarding') return phoneShell ? <MobileOnboarding go={go} /> : <Onboarding go={go} />
+  const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
+  if (param === 'onboarding') return phoneShell ? <MobileOnboarding go={go} onClose={closeWizard} /> : <Onboarding go={go} onPause={closeWizard} />
 
   const section: SectionId | undefined = (ALL as string[]).includes(param ?? '') ? (param as SectionId) : undefined
   const open = (s: SectionId) => go('settings', s)

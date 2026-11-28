@@ -30,8 +30,8 @@ export interface ManagerOptions {
   platform: NodeJS.Platform
   homeDir?: string
   env?: Readonly<Record<string, string | undefined>>
-  /** Explicit discovery roots (opt-in, never default). */
-  discovery?: DeviceNodeOptions['discovery']
+  /** Explicit discovery roots (opt-in, never default). Accepts a thunk so runtime preferences stay fresh across restarts. */
+  discovery?: DeviceNodeOptions['discovery'] | (() => DeviceNodeOptions['discovery'])
   /** DSH install (optional capability). Absent = capability not advertised. */
   dsh?: Omit<DshHostOptions, 'dataDir' | 'workspaceDir'>
   /** Overrides for tests. */
@@ -65,12 +65,13 @@ export function createDeviceManager(o: ManagerOptions) {
       { id: 'codex', name: 'Codex', adapter: createCodexAdapter({ command: 'codex' }) },
     ]
     const homeDir = o.homeDir ?? locations.home.path
+    const resolvedDiscovery = typeof o.discovery === 'function' ? o.discovery() : o.discovery
     return new DeviceNode({
       hubUrl: url, stateDir: stateDir(), locations, homeDir, store: credentials(), device, agents,
       // The desktop device node is the only place the Super Agent can touch this computer: it declares the minimum
       // read/act tool set here (the hub still checks the declaration and the node re-validates every path).
       tools: buildDeviceTools({ locations, homeDir, ...(o.env ? { env: o.env } : {}) }),
-      ...(o.discovery ? { discovery: o.discovery } : {}), capabilities: o.dsh ? ['dsh-host'] : [], ...(o.log ? { log: o.log } : {}),
+      ...(resolvedDiscovery ? { discovery: resolvedDiscovery } : {}), capabilities: o.dsh ? ['dsh-host'] : [], ...(o.log ? { log: o.log } : {}),
     })
   }
 

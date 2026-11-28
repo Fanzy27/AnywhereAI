@@ -1,13 +1,14 @@
 /**
- * Real first-run onboarding wizard:
- * - Desktop: 4 focused steps (1. Model API [activates bundled DSH, skippable if joining via code] -> 2. Connect / Agent Server Setup -> 3. Local Agents [optional] -> 4. Workspace & Finish).
- * - Web browser: 2 focused steps (1. Connect -> 2. Workspace & Finish) — skips desktop-only dead steps.
- * Secrets stay in transient inputs or the desktop main process.
+ * First-run onboarding wizard (Desktop & Web):
+ * - Desktop: 4 focused steps (1. Welcome & Look -> 2. Connect -> 3. AI & Agents [optional] -> 4. Daily Digest & Workspace).
+ * - Web: 3 focused steps (1. Welcome & Look -> 2. Connect -> 3. Daily Digest & Workspace).
+ * Designed for calm simplicity: smart defaults on every screen, at most one primary button per view,
+ * real server-backed Daily Digest setup showcasing AnywhereAI's proactive workflow, and zero secret persistence in web storage.
  */
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Cloud, FolderOpen, Link2 } from 'lucide-react'
-import { Check, Laptop, Plug, RefreshCw, AiMark } from '../../ui/icons'
-import { Button, Pill, ScanCodeButton, cx } from '../../ui'
+import { ArrowLeft, CalendarClock, Cloud, FolderOpen, Link2, SlidersHorizontal } from 'lucide-react'
+import { AiMark, Check, FileText, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
+import { Button, Pill, ScanCodeButton, Switch, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -20,6 +21,7 @@ import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { AgentSetupChat } from './AgentSetupChat'
 import { ModelApiForm } from './ModelConfiguration'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
 import './settings.css'
 
 const AssistantChat = lazy(() => import('../chat'))
@@ -32,9 +34,12 @@ interface StorageBridge {
 }
 const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge }).aaStorage
 
-type StepId = 'connect' | 'model' | 'agents' | 'workspace'
+type StepId = 'welcome' | 'connect' | 'ai' | 'personalize'
 const DOC_TYPES = ['project', 'daily', 'note', 'tasks', 'paper', 'person'] as const
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
+const localTimeZone = () => {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' } catch { return 'Asia/Shanghai' }
+}
 
 const defaultDeviceName = (lang: 'zh' | 'en') => {
   if (typeof navigator !== 'undefined') {
@@ -46,19 +51,21 @@ const defaultDeviceName = (lang: 'zh' | 'en') => {
 
 export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: string) => void; onPause?: () => void }) {
   const t = useT()
-  const { lang, setLang } = useStore()
+  const { lang, setLang, theme, setTheme, accent, setAccent } = useStore()
   const p = usePrefs()
   const bridge = window.aaSetup
   const desktop = Boolean(bridge)
 
   const steps: StepId[] = useMemo(
-    () => (desktop ? ['model', 'connect', 'agents', 'workspace'] : ['connect', 'workspace']),
+    () => (desktop ? ['welcome', 'connect', 'ai', 'personalize'] : ['welcome', 'connect', 'personalize']),
     [desktop],
   )
   const total = steps.length
-  const initialIdx = p.onboardingDone ? 0 : Math.min(Math.max(0, (p.setup.step || 1) - 1), total - 1)
+  const initialIdx = p.onboardingDone || p.setup.version < 4
+    ? 0
+    : Math.min(Math.max(0, (p.setup.step || 1) - 1), total - 1)
   const [stepIdx, setStepIdx] = useState(initialIdx)
-  const stepId: StepId = steps[stepIdx] ?? 'connect'
+  const stepId: StepId = steps[stepIdx] ?? 'welcome'
 
   const [mode, setMode] = useState<'local' | 'remote'>(desktop ? (getHub() ? p.setup.mode : 'local') : 'remote')
   const [serverUrl, setServerUrl] = useState(p.setup.serverUrl || getHub()?.url || (window.location.protocol.startsWith('http') ? '/' : ''))
@@ -71,16 +78,24 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const [modelSummary, setModelSummary] = useState('')
   const [modelSaved, setModelSaved] = useState(false)
   const [modelResult, setModelResult] = useState<number | null>(null)
+  const [modelExpanded, setModelExpanded] = useState(false)
+  const [returnToServerSetup, setReturnToServerSetup] = useState(false)
 
   const [agents, setAgents] = useState<ScanAgent[]>([])
-  const [enabled, setEnabled] = useState(false)
+  const [scanningAgents, setScanningAgents] = useState(false)
+  const [agentsEnabled, setAgentsEnabled] = useState(false)
+
+  const [dailyEnabled, setDailyEnabled] = useState(p.setup.dailyEnabled)
+  const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
+  const [dailyTz, setDailyTz] = useState(localTimeZone)
+  const dailyTouchedRef = useRef(false)
 
   const [locations, setLocations] = useState<Record<string, Location>>({})
   const [lockedLocations, setLockedLocations] = useState<StorageKey[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [approved, setApproved] = useState(false)
   const [done, setDone] = useState(false)
+  const [doneMeta, setDoneMeta] = useState<{ created: number; totalDocs: number } | null>(null)
   const [paused, setPaused] = useState(false)
   const [agentSetupOpen, setAgentSetupOpen] = useState(false)
   const [assistantSession, setAssistantSession] = useState<string | null>(null)
@@ -96,7 +111,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   const move = (nextIdx: number) => {
     const clamped = Math.min(Math.max(0, nextIdx), total - 1)
     setStepIdx(clamped)
-    patch({ version: 3, step: clamped + 1, mode, serverUrl })
+    patch({ version: 4, step: clamped + 1, mode, serverUrl })
     setError('')
   }
 
@@ -117,6 +132,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     return () => el.removeEventListener('keydown', trap)
   }, [])
 
+  // Load existing connection / model status on mount
   useEffect(() => {
     let live = true
     const load = async () => {
@@ -139,16 +155,37 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
         if (live) setConnection(checked)
       }
     }
-    void load().catch((e) => {
+    void load().catch(() => {
       if (!live) return
-      setError(errorCode(e))
-      if (stepIdx > 0) { setStepIdx(0); patch({ step: 1 }) }
+      if (stepIdx > 1) { setStepIdx(1); patch({ version: 4, step: 2 }) }
     })
     return () => { live = false }
   }, [])
 
+  // Sync current server daily-digest schedule once connected (unless user already changed it here).
+  // On a brand-new server (0 documents) whose untouched seed row is still off, keep the friendly default (ON · 22:30)
+  // so first-time users immediately see and can one-tap adjust their daily digest schedule.
   useEffect(() => {
-    if (stepId !== 'workspace' || !desktop) return
+    if (!connection) return
+    let live = true
+    void new HubClient({ hub: () => connection.hub, retries: 0 })
+      .request<{ enabled: boolean; localTime: string; timezone: string }>('GET', '/api/v1/daily-digest')
+      .then((res) => {
+        if (!live || dailyTouchedRef.current) return
+        if (typeof res.timezone === 'string' && res.timezone) setDailyTz(res.timezone)
+        if (connection.documents > 0 || res.enabled) {
+          setDailyEnabled(Boolean(res.enabled))
+          if (typeof res.localTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(res.localTime)) {
+            setDailyTime(res.localTime)
+          }
+        }
+      })
+      .catch(() => undefined)
+    return () => { live = false }
+  }, [connection?.hub.url, connection?.hub.token, connection?.documents])
+
+  useEffect(() => {
+    if (stepId !== 'personalize' || !desktop) return
     const s = storageBridge()
     if (!s) return
     void s.get().then((r) => {
@@ -159,16 +196,25 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     }).catch(() => undefined)
   }, [stepId, desktop])
 
-  const scan = () => act(async () => {
-    if (bridge) {
+  const scan = async () => {
+    if (!bridge) return
+    setScanningAgents(true)
+    setError('')
+    try {
       const list = await setupValue(bridge.scanAgents())
       setAgents(list)
-      if (!getPrefs().setup.selectedAgents.length) patch({ selectedAgents: list.filter((a) => a.installed).map((a) => a.id) })
-    } else if (connection) {
-      await new HubClient({ hub: () => connection.hub }).get<{ agents: unknown[] }>('/api/v1/agents')
+      if (!getPrefs().setup.selectedAgents.length) {
+        patch({ selectedAgents: list.filter((a) => a.installed).map((a) => a.id) })
+      }
+    } catch (e) {
+      setError(errorCode(e))
+    } finally {
+      setScanningAgents(false)
     }
-  })
-  useEffect(() => { if (stepId === 'agents') void scan() }, [stepId])
+  }
+  useEffect(() => {
+    if (stepId === 'ai' && desktop) void scan()
+  }, [stepId, desktop])
 
   const connect = () => act(async () => {
     let hub: HubConfig
@@ -209,57 +255,107 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       const status = await setupValue(bridge.status())
       if (status.mode) { setMode(status.mode); patch({ mode: status.mode }) }
       if (status.hub) { setHub(status.hub); setConnection(await checkServer(status.hub)) }
-    } catch { /* non-fatal; user can still connect in step 2 */ }
+    } catch { /* non-fatal */ }
   }
 
-  const addAgents = () => act(async () => {
-    if (!bridge) throw new Error('E_DESKTOP_REQUIRED')
-    await setupValue(bridge.enableAgents({ ids: getPrefs().setup.selectedAgents }))
-    setEnabled(true); patch({ agentsDeferred: false })
-  })
+  const installedAgents = useMemo(() => agents.filter((a) => a.installed), [agents])
+  const missingAgents = useMemo(() => agents.filter((a) => !a.installed), [agents])
+  const selectedInstalledIds = useMemo(
+    () => installedAgents.filter((a) => p.setup.selectedAgents.includes(a.id)).map((a) => a.id),
+    [installedAgents, p.setup.selectedAgents],
+  )
 
   const hasExistingDocs = Boolean(connection && connection.documents > 0)
+
+  const saveDailySchedule = async (hub: HubConfig) => {
+    try {
+      const tz = localTimeZone()
+      await new HubClient({ hub: () => hub, retries: 0 }).request('PATCH', '/api/v1/daily-digest', {
+        body: { enabled: dailyEnabled, localTime: dailyTime, timezone: tz },
+      })
+      setDailyTz(tz)
+    } catch { /* Older hubs or offline digest service should never block onboarding completion. */ }
+  }
 
   const finish = () => act(async () => {
     if (!connection) throw new Error('E_CONNECTION_REQUIRED')
     const checked = await checkServer(connection.hub)
+    patch({ dailyEnabled, dailyTime })
+    await saveDailySchedule(checked.hub)
     if (checked.documents > 0) {
       setConnection(checked)
-      setPrefs({ packApplied: true, onboardingDone: true, setup: { ...getPrefs().setup, step: 1 } })
-      go('today')
+      setPrefs({ packApplied: true })
+      setDoneMeta({ created: 0, totalDocs: checked.documents })
+      setDone(true)
       return
     }
-    if (!approved) throw new Error('E_APPROVAL_REQUIRED')
     const r = await initializeDocuments(checked.hub, p.pack, lang, p.setup.documentTypes)
     docSync.acceptCommitted(r.documents)
     setConnection({ ...checked, documents: r.documents.length })
     setPrefs({ packApplied: true })
+    setDoneMeta({ created: r.created, totalDocs: r.documents.length })
     setDone(true)
   })
 
   const enter = () => {
-    setPrefs({ onboardingDone: true, setup: { ...getPrefs().setup, step: 1 } })
+    setPrefs({ onboardingDone: true, setup: { ...getPrefs().setup, version: 4, step: 1, dailyEnabled, dailyTime } })
     go('today')
   }
 
+  const proceedFromAi = () => act(async () => {
+    if (bridge && selectedInstalledIds.length > 0 && !agentsEnabled) {
+      await setupValue(bridge.enableAgents({ ids: selectedInstalledIds }))
+      setAgentsEnabled(true)
+      patch({ agentsDeferred: false })
+    } else if (!selectedInstalledIds.length) {
+      patch({ agentsDeferred: true })
+    }
+    if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
+    if (returnToServerSetup) {
+      setReturnToServerSetup(false)
+      setAgentSetupOpen(true)
+      move(steps.indexOf('connect'))
+      return
+    }
+    move(stepIdx + 1)
+  })
+
+  const skipAi = () => {
+    if (!modelSaved && modelResult === null) patch({ modelDeferred: true })
+    if (!agentsEnabled) patch({ agentsDeferred: true })
+    if (returnToServerSetup) {
+      setReturnToServerSetup(false)
+      setAgentSetupOpen(true)
+      move(steps.indexOf('connect'))
+      return
+    }
+    move(stepIdx + 1)
+  }
+
   const next = () => {
-    if (stepId === 'workspace') { void finish(); return }
-    if (stepId === 'model' && modelResult === null && !modelSaved) patch({ modelDeferred: true })
-    if (stepId === 'agents' && !enabled) patch({ agentsDeferred: true })
+    if (stepId === 'personalize') { void finish(); return }
+    if (stepId === 'ai') { void proceedFromAi(); return }
     move(stepIdx + 1)
   }
 
   const connected = Boolean(connection && (!desktop || p.setup.mode === mode))
   const canNext = !busy
-    && (stepId !== 'model' || modelSaved || modelResult !== null)
     && (stepId !== 'connect' || connected)
-    && (stepId !== 'workspace' || (connection !== null && (hasExistingDocs || approved)))
+    && (stepId !== 'personalize' || connection !== null)
+
+  // Honor DESIGN.md Von Restorff rule: strictly one primary CTA visible per screen.
+  const connectActionIsPrimary = stepId === 'connect' && !connected && !agentSetupOpen
+  const footerNextVariant: 'primary' | 'secondary' = connectActionIsPrimary ? 'secondary' : 'primary'
 
   const stepMeta: Record<StepId, { label: string; title: string; sub: string }> = {
-    connect: { label: 'first.step.connect', title: stepIdx === 0 ? 'first.title' : 'first.step.connect', sub: 'first.connect.sub' },
-    model: { label: 'first.step.model', title: 'first.model.title', sub: 'first.model.sub' },
-    agents: { label: 'first.step.agents', title: 'first.agents.title', sub: 'first.agents.sub' },
-    workspace: { label: 'first.step.workspace', title: hasExistingDocs ? 'first.workspace.readyTitle' : 'first.docs.title', sub: hasExistingDocs ? 'first.workspace.readySub' : 'first.docs.sub' },
+    welcome: { label: 'first.step.welcome', title: 'first.welcome.title', sub: 'first.welcome.sub' },
+    connect: { label: 'first.step.connect', title: desktop ? 'first.connect.titleDesktop' : 'first.connect.titleWeb', sub: 'first.connect.sub' },
+    ai: { label: 'first.step.ai', title: 'first.ai.title', sub: 'first.ai.sub' },
+    personalize: {
+      label: 'first.step.personalize',
+      title: hasExistingDocs ? 'first.personalize.readyTitle' : 'first.personalize.title',
+      sub: hasExistingDocs ? 'first.personalize.readySub' : 'first.personalize.sub',
+    },
   }
 
   const titleKey = done ? 'first.done' : paused ? 'first.paused' : stepMeta[stepId].title
@@ -271,350 +367,693 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     return t('first.error', { code: errText(t, codeStr) })
   }
 
+  const showModelForm = modelExpanded || (!modelSaved && (mode === 'local' || returnToServerSetup))
+  const canJumpTo = (idx: number) => {
+    if (busy || idx === stepIdx) return false
+    if (idx < stepIdx) return true
+    if (idx <= steps.indexOf('connect')) return true
+    return connected
+  }
+
+  const handleCloseOrPause = () => {
+    setToken(''); setCode('')
+    if (onPause) onPause()
+    else setPaused(true)
+  }
+
+  const updateDailyEnabled = (v: boolean) => {
+    dailyTouchedRef.current = true
+    setDailyEnabled(v)
+    patch({ dailyEnabled: v })
+  }
+
+  const updateDailyTime = (v: string) => {
+    if (!v) return
+    dailyTouchedRef.current = true
+    setDailyTime(v)
+    if (!dailyEnabled) setDailyEnabled(true)
+    patch({ dailyTime: v, dailyEnabled: true })
+  }
+
+  const hasAdvancedOptions = !hasExistingDocs || (desktop && Object.keys(locations).length > 0)
+
   return (
     <div className="onb" ref={root} role="dialog" aria-modal="true" aria-label={t('onboarding.title')}>
-      <header className="onb-top">
-        <div className="row gap-2" style={{ alignItems: 'center' }}>
-          <span className="onb-brand-mark" aria-hidden><AiMark size={15} strokeWidth={2} /></span>
-          <strong className="onb-brand">AnywhereAI</strong>
-        </div>
-        {!done && !paused && (
-          <nav className="onb-stepper" aria-label={t('onboarding.step', { n: stepIdx + 1, m: total })}>
-            {steps.map((s, idx) => (
-              <span key={s} className={cx('onb-step-pill', idx === stepIdx && 'is-active', idx < stepIdx && 'is-done')}>
-                <span className="onb-step-num">{idx < stepIdx ? <Check size={12} strokeWidth={2.5} aria-hidden /> : idx + 1}</span>
-                <span>{t(stepMeta[s].label)}</span>
-              </span>
-            ))}
-          </nav>
-        )}
-        <div className="row gap-2" style={{ alignItems: 'center' }}>
-          <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
-            <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
-            <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>
+      <div className="onb-top-bar">
+        <header className="onb-top">
+          <div className="row gap-2" style={{ alignItems: 'center' }}>
+            <span className="onb-brand-mark" aria-hidden><AiMark size={15} strokeWidth={2} /></span>
+            <strong className="onb-brand">AnywhereAI</strong>
           </div>
           {!done && !paused && (
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => { setToken(''); setCode(''); if (onPause) onPause(); else setPaused(true) }}>
-              {t('first.pause')}
-            </Button>
+            <nav className="onb-stepper" aria-label={t('onboarding.step', { n: stepIdx + 1, m: total })}>
+              {steps.map((s, idx) => {
+                const clickable = canJumpTo(idx)
+                const isDone = idx < stepIdx || (s === 'connect' && connected && idx !== stepIdx)
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    disabled={!clickable}
+                    className={cx('onb-step-pill', idx === stepIdx && 'is-active', isDone && 'is-done', clickable && 'is-clickable')}
+                    onClick={() => clickable && move(idx)}
+                  >
+                    <span className="onb-step-num">{isDone ? <Check size={11} strokeWidth={2.6} aria-hidden /> : idx + 1}</span>
+                    <span>{t(stepMeta[s].label)}</span>
+                  </button>
+                )
+              })}
+            </nav>
           )}
-        </div>
-      </header>
-
-      <main className="onb-main">
-        <div className="onb-card">
-          <section className="stack gap-4" aria-labelledby="onb-h">
-            {done && <span className="onb-check"><Check size={30} /></span>}
-            <div className="stack gap-1">
-              <h1 id="onb-h" ref={head} tabIndex={-1}>{t(titleKey)}</h1>
-              <p className="muted">{t(subKey)}</p>
-            </div>
-
-            {/* Step 1: Connect */}
-            {!done && !paused && stepId === 'connect' && (
-              <>
-                {desktop && (
-                  <div className="onb-mode-grid" role="radiogroup" aria-label={t('first.review.connection')}>
-                    {(['local', 'remote'] as const).map((m) => (
-                      <label key={m} className={cx('onb-pack', mode === m && 'is-on')}>
-                        <input
-                          type="radio"
-                          name="deployment"
-                          checked={mode === m}
-                          disabled={busy}
-                          onChange={() => { setMode(m); setConnection(null); patch({ mode: m }) }}
-                        />
-                        <div className="row gap-2" style={{ alignItems: 'center' }}>
-                          {m === 'local' ? <Laptop size={16} aria-hidden /> : <Cloud size={16} aria-hidden />}
-                          <strong>{t('first.' + m)}</strong>
-                        </div>
-                        <span className="muted">{t('first.' + m + '.sub')}</span>
-                        {m === 'local' && <span className="settings-hint">{t('first.local.note')}</span>}
-                      </label>
-                    ))}
-                  </div>
-                )}
-
-                {mode === 'remote' && (
-                  <div className="stack gap-3 onb-server-card">
-                    {agentSetupOpen ? (
-                      <>
-                        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <div className="row gap-2" style={{ alignItems: 'center' }}>
-                            <AiMark size={16} aria-hidden />
-                            <strong>{t('live.server.agent.title')}</strong>
-                          </div>
-                          <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => setAgentSetupOpen(false)}>
-                            {t('serverSetup.backToCode')}
-                          </Button>
-                        </div>
-                        <AgentSetupChat
-                          go={go}
-                          onOpenAssistant={(sid) => setAssistantSession(sid)}
-                          onConfigureModel={desktop ? () => move(steps.indexOf('model')) : undefined}
-                          onConnected={async (nextHub) => {
-                            try {
-                              const checked = await checkServer(nextHub)
-                              setHub(checked.hub)
-                              setConnection(checked)
-                              patch({ mode: 'remote', serverUrl: checked.hub.url || '/' })
-                            } catch (e) {
-                              setError(errorCode(e))
-                            }
-                          }}
-                        />
-                      </>
-                    ) : (
-                      <>
-                        <div className="row gap-2" style={{ alignItems: 'center' }}>
-                          <Link2 size={16} aria-hidden />
-                          <strong>{t('live.server.join.title')}</strong>
-                          <Pill tone="accent">{t('live.server.recommended')}</Pill>
-                        </div>
-                        <div>
-                          <label className="field-label" htmlFor="setup-join">{t('first.join.label')}</label>
-                          <textarea
-                            className="textarea"
-                            id="setup-join"
-                            rows={2}
-                            value={joinInput}
-                            disabled={busy}
-                            placeholder={t('first.join.placeholder')}
-                            onChange={(e) => { setJoinInput(e.target.value); setConnection(null) }}
-                          />
-                          <p className="settings-hint">{t('first.join.hint')}</p>
-                        </div>
-                        <div>
-                          <label className="field-label" htmlFor="setup-device-name">{t('first.join.deviceName')}</label>
-                          <input
-                            className="input"
-                            id="setup-device-name"
-                            value={deviceName}
-                            disabled={busy}
-                            placeholder={t('first.join.deviceNamePh')}
-                            onChange={(e) => setDeviceName(e.target.value)}
-                          />
-                          <p className="settings-hint">{t('first.join.deviceNameHint')}</p>
-                        </div>
-                        <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
-                          <div className="row gap-2 wrap">
-                            <ScanCodeButton disabled={busy} onResult={(value) => { setJoinInput(value); setConnection(null) }} />
-                            <Button variant="ghost" size="sm" icon={AiMark} onClick={() => setAgentSetupOpen(true)}>
-                              {t('first.join.agent')}
-                            </Button>
-                          </div>
-                          <Button variant={connected ? 'ghost' : 'primary'} icon={Plug} disabled={busy} onClick={() => void connect()}>
-                            {t(busy ? 'first.busy' : 'first.server.connect')}
-                          </Button>
-                        </div>
-
-                        <details className="agent-setup-help">
-                          <summary className="settings-hint">{t('first.join.advanced')}</summary>
-                          <div className="stack gap-2" style={{ marginTop: 10 }}>
-                            <div>
-                              <label className="field-label" htmlFor="setup-url">{t('first.server.url')}</label>
-                              <input className="input" id="setup-url" value={serverUrl} onChange={(e) => { setServerUrl(e.target.value); setConnection(null) }} inputMode="url" placeholder="https://hub.example.com" />
-                            </div>
-                            <div>
-                              <label className="field-label" htmlFor="setup-token">{t('first.server.token')}</label>
-                              <input className="input" id="setup-token" type="password" autoComplete="off" value={token} onChange={(e) => { setToken(e.target.value); setConnection(null) }} />
-                              <p className="settings-hint">{t('first.server.token.hint')}</p>
-                            </div>
-                            {desktop && (
-                              <div>
-                                <label className="field-label" htmlFor="setup-code">{t('first.server.code')}</label>
-                                <input className="input" id="setup-code" type="password" autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} />
-                              </div>
-                            )}
-                            <div className="row" style={{ justifyContent: 'flex-end' }}>
-                              <Button size="sm" disabled={busy} onClick={() => void connect()}>{t(busy ? 'first.busy' : 'first.server.connect')}</Button>
-                            </div>
-                          </div>
-                        </details>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {mode === 'local' && (
-                  <div className="onb-server-card row between gap-3 wrap" style={{ alignItems: 'center' }}>
-                    <span className="settings-hint grow">{t('first.local.startHint')}</span>
-                    <Button variant={connected ? 'ghost' : 'primary'} disabled={busy} onClick={() => void connect()}>
-                      {t(busy ? 'first.busy' : 'first.server.start')}
-                    </Button>
-                  </div>
-                )}
-
-                {connection && (
-                  <div className="onb-connected-bar" role="status">
-                    <Check size={16} aria-hidden />
-                    <span>{t('first.server.ok', { n: connection.devices, m: connection.documents })}</span>
-                  </div>
-                )}
-
-                {!desktop && <p className="settings-hint">{t('first.browser')}</p>}
-              </>
-            )}
-
-            {/* Step 1 (Desktop): Model API + multi-model selection */}
-            {!done && !paused && stepId === 'model' && (
-              <div className="onb-server-card">
-                <ModelApiForm
-                  idPrefix="setup-api"
-                  onStatusLoaded={(s) => {
-                    if (s.configured) {
-                      setModelSaved(true)
-                      setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
-                    }
-                  }}
-                  onConfigured={handleModelConfigured}
-                />
+          <div className="row gap-2" style={{ alignItems: 'center' }}>
+            {stepId !== 'welcome' && (
+              <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
+                <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
+                <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>
               </div>
             )}
-
-            {/* Step 3 (Desktop): Local Agents */}
-            {!done && !paused && stepId === 'agents' && (
-              <>
-                <div className="onb-packs">
-                  {agents.map((a) => (
-                    <label key={a.id} className={cx('onb-agent', !a.installed && 'is-disabled')}>
-                      <input
-                        type="checkbox"
-                        disabled={!a.installed || busy}
-                        checked={p.setup.selectedAgents.includes(a.id)}
-                        onChange={(e) => patch({ selectedAgents: e.target.checked ? [...p.setup.selectedAgents, a.id] : p.setup.selectedAgents.filter((id) => id !== a.id) })}
-                      />
-                      <span className="grow stack">
-                        <strong>{a.name}</strong>
-                        <span className="settings-hint">{a.installed ? a.version || t('first.agents.detected') : t('first.agents.install')}</span>
-                        {a.path && <code>{a.path}</code>}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-                <div className="row gap-2 wrap">
-                  <Button icon={RefreshCw} disabled={busy} onClick={() => void scan()}>{t('first.agents.scan')}</Button>
-                  <Button variant="primary" disabled={busy || !p.setup.selectedAgents.length} onClick={() => void addAgents()}>{t('first.agents.add')}</Button>
-                </div>
-                {enabled && <p className="onb-result is-ok"><Check size={16} />{t('first.agents.connected', { n: p.setup.selectedAgents.length })}</p>}
-                <p className="settings-hint">{t('first.agents.none')}</p>
-              </>
+            {!done && !paused && (
+              <Button variant="ghost" size="sm" icon={p.onboardingDone ? X : undefined} disabled={busy} onClick={handleCloseOrPause}>
+                {t(p.onboardingDone ? 'first.close' : 'first.pause')}
+              </Button>
             )}
+          </div>
+        </header>
+      </div>
 
-            {/* Final Step: Workspace & Confirmation */}
-            {!done && !paused && stepId === 'workspace' && (
-              <>
-                <dl className="onb-review">
-                  <dt>{t('first.review.connection')}</dt>
-                  <dd>
-                    {t('first.' + mode)} <Pill tone="ok">{t('first.review.verified')}</Pill>
-                    <code>{connection?.hub.url || window.location.origin}</code>
-                  </dd>
+      <main className="onb-main">
+        <div className="onb-surface">
+          <div className="onb-card">
+            <section className="stack gap-5" aria-labelledby="onb-h">
+              {/* Step header */}
+              <div className={cx('onb-head', (stepId === 'welcome' || done) && 'is-hero')}>
+                {done ? (
+                  <span className="onb-check" aria-hidden><Check size={28} strokeWidth={2.2} /></span>
+                ) : stepId === 'welcome' ? (
+                  <span className="onb-hero-mark" aria-hidden><AiMark size={24} strokeWidth={1.85} /></span>
+                ) : null}
+                <div className="stack gap-1">
+                  <h1 id="onb-h" ref={head} tabIndex={-1}>{t(titleKey)}</h1>
+                  <p className="muted onb-sub">{t(subKey)}</p>
+                </div>
+              </div>
+
+              {/* ================= Step 1: Welcome (Language + Appearance + Color Palette) ================= */}
+              {!done && !paused && stepId === 'welcome' && (
+                <div className="stack gap-4">
+                  <div className="stack gap-2">
+                    <span className="onb-sec-label">{t('first.welcome.langLabel')}</span>
+                    <div className="onb-lang-grid" role="radiogroup" aria-label={t('onboarding.s1.lang')}>
+                      {([
+                        { id: 'zh', name: '简体中文', sub: '中文界面、文档模板与汇报' },
+                        { id: 'en', name: 'English', sub: 'English UI, templates & reports' },
+                      ] as const).map((opt) => {
+                        const active = lang === opt.id
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={cx('onb-choice-card', active && 'is-on')}
+                            onClick={() => setLang(opt.id)}
+                          >
+                            <div className="row between gap-2" style={{ width: '100%' }}>
+                              <strong>{opt.name}</strong>
+                              <span className={cx('onb-radio-dot', active && 'is-on')} aria-hidden>
+                                {active && <Check size={11} strokeWidth={2.8} />}
+                              </span>
+                            </div>
+                            <span className="settings-hint">{opt.sub}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="onb-look-panel">
+                    <div className="onb-look-row">
+                      <div className="stack gap-1">
+                        <span className="onb-sec-label">{t('settings.look.theme')}</span>
+                        <span className="settings-hint">{t('first.welcome.themeHint')}</span>
+                      </div>
+                      <ThemeModePicker
+                        label={t('settings.look.theme')}
+                        value={theme}
+                        onChange={setTheme}
+                      />
+                    </div>
+
+                    <div className="onb-look-divider" />
+
+                    <div className="stack gap-3">
+                      <div className="row between gap-2 wrap" style={{ alignItems: 'baseline' }}>
+                        <span className="onb-sec-label">{t('settings.look.accent')}</span>
+                        <span className="settings-hint">{t('first.welcome.accentHint')}</span>
+                      </div>
+                      <AccentSwatchPicker
+                        label={t('settings.look.accent')}
+                        value={accent}
+                        onChange={setAccent}
+                      />
+                    </div>
+
+                    {/* Subtle live workspace preview reflecting chosen language, theme, and color immediately */}
+                    <div className="onb-look-preview" aria-hidden>
+                      <div className="onb-pv-bar">
+                        <span className="onb-pv-dot" />
+                        <span className="onb-pv-title">{t('first.welcome.previewTitle')}</span>
+                        <span className="onb-pv-pill">{t('first.welcome.previewBadge', { time: dailyTime })}</span>
+                      </div>
+                      <div className="onb-pv-row">
+                        <span className="onb-pv-check"><Check size={10} strokeWidth={3} /></span>
+                        <span className="onb-pv-task">{t('first.welcome.previewTask')}</span>
+                        <span className="onb-pv-cta">{t('first.welcome.previewCta')}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ================= Step 2: Connect Server ================= */}
+              {!done && !paused && stepId === 'connect' && (
+                <div className="stack gap-4">
                   {desktop && (
-                    <>
-                      <dt>{t('first.review.api')}</dt>
-                      <dd>{modelResult !== null || modelSaved ? modelSummary : t('first.review.pending')}</dd>
-                      <dt>{t('first.review.agents')}</dt>
-                      <dd>{enabled ? agents.filter((a) => p.setup.selectedAgents.includes(a.id)).map((a) => a.name).join(', ') : t('first.review.pending')}</dd>
-                    </>
-                  )}
-                  <dt>{t('first.review.docs')}</dt>
-                  <dd>{hasExistingDocs ? t('first.docs.existing', { n: connection!.documents }) : packById(p.pack)?.name[lang]}</dd>
-                </dl>
-
-                {!hasExistingDocs && (
-                  <>
-                    <div className="onb-packs" role="radiogroup" aria-label={t('onboarding.s1.pack')}>
-                      {PACKS.map((pack) => (
-                        <label key={pack.id} className={cx('onb-pack', p.pack === pack.id && 'is-on')}>
-                          <input type="radio" name="setup-pack" checked={p.pack === pack.id} onChange={() => setPrefs({ pack: pack.id })} />
-                          <strong>{pack.name[lang]}</strong>
-                          <span className="muted">{pack.description[lang]}</span>
-                          <span className="onb-tree">{packFolders(pack).map((d) => <code key={d}>{d}/</code>)}</span>
+                    <div className="onb-mode-grid" role="radiogroup" aria-label={t('first.review.connection')}>
+                      {(['local', 'remote'] as const).map((m) => (
+                        <label key={m} className={cx('onb-pack', mode === m && 'is-on')}>
+                          <input
+                            type="radio"
+                            name="deployment"
+                            checked={mode === m}
+                            disabled={busy}
+                            onChange={() => { setMode(m); setConnection(null); setAgentSetupOpen(false); patch({ mode: m }) }}
+                          />
+                          <div className="row between gap-2" style={{ alignItems: 'center' }}>
+                            <div className="row gap-2" style={{ alignItems: 'center' }}>
+                              {m === 'local' ? <Laptop size={16} aria-hidden /> : <Cloud size={16} aria-hidden />}
+                              <strong>{t('first.' + m)}</strong>
+                            </div>
+                            <Pill tone={m === 'local' ? 'accent' : undefined}>{t(`first.${m}.badge`)}</Pill>
+                          </div>
+                          <span className="muted">{t('first.' + m + '.sub')}</span>
                         </label>
                       ))}
                     </div>
-                    <details className="agent-setup-help">
-                      <summary className="settings-hint">{t('first.docs.types')}</summary>
-                      <fieldset className="onb-types" style={{ marginTop: 8 }}>
-                        {DOC_TYPES.map((type) => (
-                          <label key={type}>
+                  )}
+
+                  {mode === 'remote' && (
+                    <div className="stack gap-3 onb-server-card">
+                      {agentSetupOpen ? (
+                        <>
+                          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <div className="row gap-2" style={{ alignItems: 'center' }}>
+                              <AiMark size={16} aria-hidden />
+                              <strong>{t('live.server.agent.title')}</strong>
+                            </div>
+                            <Button variant="ghost" size="sm" icon={ArrowLeft} onClick={() => setAgentSetupOpen(false)}>
+                              {t('serverSetup.backToCode')}
+                            </Button>
+                          </div>
+                          <AgentSetupChat
+                            go={go}
+                            onOpenAssistant={(sid) => setAssistantSession(sid)}
+                            onConfigureModel={desktop ? () => {
+                              setReturnToServerSetup(true)
+                              setModelExpanded(true)
+                              move(steps.indexOf('ai'))
+                            } : undefined}
+                            onConnected={async (nextHub) => {
+                              try {
+                                const checked = await checkServer(nextHub)
+                                setHub(checked.hub)
+                                setConnection(checked)
+                                patch({ mode: 'remote', serverUrl: checked.hub.url || '/' })
+                              } catch (e) {
+                                setError(errorCode(e))
+                              }
+                            }}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                            <div className="row gap-2" style={{ alignItems: 'center' }}>
+                              <Link2 size={16} aria-hidden />
+                              <strong>{t('live.server.join.title')}</strong>
+                              <Pill tone="accent">{t('live.server.recommended')}</Pill>
+                            </div>
+                            <ScanCodeButton disabled={busy} onResult={(value) => { setJoinInput(value); setConnection(null) }} />
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor="setup-join">{t('first.join.label')}</label>
+                            <textarea
+                              className="textarea"
+                              id="setup-join"
+                              rows={2}
+                              value={joinInput}
+                              disabled={busy}
+                              placeholder={t('first.join.placeholder')}
+                              onChange={(e) => { setJoinInput(e.target.value); setConnection(null) }}
+                            />
+                            <p className="settings-hint">{t('first.join.hint')}</p>
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor="setup-device-name">{t('first.join.deviceName')}</label>
+                            <input
+                              className="input"
+                              id="setup-device-name"
+                              value={deviceName}
+                              disabled={busy}
+                              placeholder={t('first.join.deviceNamePh')}
+                              onChange={(e) => setDeviceName(e.target.value)}
+                            />
+                          </div>
+                          <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
+                            <Button variant="ghost" size="sm" icon={AiMark} onClick={() => setAgentSetupOpen(true)}>
+                              {t('first.join.agent')}
+                            </Button>
+                            <Button
+                              variant={connected ? 'ghost' : 'primary'}
+                              icon={Plug}
+                              disabled={busy}
+                              onClick={() => void connect()}
+                            >
+                              {t(busy ? 'first.busy' : 'first.server.connect')}
+                            </Button>
+                          </div>
+
+                          <details className="agent-setup-help">
+                            <summary className="settings-hint">{t('first.join.advanced')}</summary>
+                            <div className="stack gap-2" style={{ marginTop: 10 }}>
+                              <div>
+                                <label className="field-label" htmlFor="setup-url">{t('first.server.url')}</label>
+                                <input className="input" id="setup-url" value={serverUrl} onChange={(e) => { setServerUrl(e.target.value); setConnection(null) }} inputMode="url" placeholder="https://hub.example.com" />
+                              </div>
+                              <div>
+                                <label className="field-label" htmlFor="setup-token">{t('first.server.token')}</label>
+                                <input className="input" id="setup-token" type="password" autoComplete="off" value={token} onChange={(e) => { setToken(e.target.value); setConnection(null) }} />
+                                <p className="settings-hint">{t('first.server.token.hint')}</p>
+                              </div>
+                              {desktop && (
+                                <div>
+                                  <label className="field-label" htmlFor="setup-code">{t('first.server.code')}</label>
+                                  <input className="input" id="setup-code" type="password" autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} />
+                                </div>
+                              )}
+                              <div className="row" style={{ justifyContent: 'flex-end' }}>
+                                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void connect()}>{t(busy ? 'first.busy' : 'first.server.connect')}</Button>
+                              </div>
+                            </div>
+                          </details>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {mode === 'local' && (
+                    <div className="onb-server-card row between gap-3 wrap" style={{ alignItems: 'center' }}>
+                      <div className="stack gap-1 grow">
+                        <strong>{t('first.local.readyCardTitle')}</strong>
+                        <span className="settings-hint">{t('first.local.startHint')}</span>
+                      </div>
+                      <Button variant={connected ? 'ghost' : 'primary'} disabled={busy} onClick={() => void connect()}>
+                        {t(busy ? 'first.busy' : connected ? 'first.local.recheck' : 'first.server.start')}
+                      </Button>
+                    </div>
+                  )}
+
+                  {connection && (
+                    <div className="onb-connected-bar" role="status">
+                      <Check size={16} aria-hidden />
+                      <span>{t('first.server.ok', { n: connection.devices, m: connection.documents })}</span>
+                    </div>
+                  )}
+
+                  {!desktop && <p className="settings-hint">{t('first.browser')}</p>}
+                </div>
+              )}
+
+              {/* ================= Step 3 (Desktop): Local Agents + Optional Model API ================= */}
+              {!done && !paused && stepId === 'ai' && (
+                <div className="stack gap-4">
+                  {returnToServerSetup && (
+                    <div className="onb-tip-bar">
+                      <AiMark size={15} aria-hidden />
+                      <span className="grow">{t('first.ai.returnHint')}</span>
+                      {modelSaved && (
+                        <Button size="sm" variant="secondary" onClick={() => {
+                          setReturnToServerSetup(false)
+                          setAgentSetupOpen(true)
+                          move(steps.indexOf('connect'))
+                        }}>
+                          {t('first.ai.returnNow')}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Local CLI Agents */}
+                  <div className="onb-server-card stack gap-3">
+                    <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                      <div className="stack gap-1">
+                        <strong>{t('first.agents.title')}</strong>
+                        <span className="settings-hint">{t('first.ai.agentsSub')}</span>
+                      </div>
+                      <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy || scanningAgents} onClick={() => void scan()}>
+                        {t('first.agents.scan')}
+                      </Button>
+                    </div>
+
+                    {scanningAgents && agents.length === 0 ? (
+                      <p className="settings-hint">{t('common.loading')}</p>
+                    ) : installedAgents.length > 0 ? (
+                      <div className="onb-packs">
+                        {installedAgents.map((a) => (
+                          <label key={a.id} className={cx('onb-agent', p.setup.selectedAgents.includes(a.id) && 'is-on')}>
                             <input
                               type="checkbox"
-                              checked={p.setup.documentTypes.includes(type)}
-                              onChange={(e) => patch({ documentTypes: e.target.checked ? [...p.setup.documentTypes, type] : p.setup.documentTypes.filter((k) => k !== type) })}
+                              disabled={busy}
+                              checked={p.setup.selectedAgents.includes(a.id)}
+                              onChange={(e) => {
+                                setAgentsEnabled(false)
+                                patch({ selectedAgents: e.target.checked ? [...p.setup.selectedAgents, a.id] : p.setup.selectedAgents.filter((id) => id !== a.id) })
+                              }}
                             />
-                            {t('first.docs.' + type)}
+                            <span className="grow stack">
+                              <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                                <strong>{a.name}</strong>
+                                <Pill tone="ok">{a.version || t('first.agents.detected')}</Pill>
+                              </span>
+                              {a.path && <code>{a.path}</code>}
+                            </span>
                           </label>
                         ))}
-                      </fieldset>
-                    </details>
-                    <label className="onb-consent">
-                      <input type="checkbox" checked={approved} onChange={(e) => setApproved(e.target.checked)} />
-                      <span>{t('first.review.approval')}</span>
-                    </label>
-                  </>
-                )}
+                      </div>
+                    ) : (
+                      <p className="settings-hint">{t('first.ai.noCliFound')}</p>
+                    )}
 
-                {desktop && Object.keys(locations).length > 0 && (
-                  <details className="agent-setup-help">
-                    <summary className="settings-hint"><FolderOpen size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} aria-hidden />{t('first.storage.advanced')}</summary>
-                    <div className="stack gap-2" style={{ marginTop: 10 }}>
-                      {(['home', 'vault', 'workspace', 'shellData'] as const).map((k) => (
-                        <div className="onb-location" key={k}>
-                          <div className="grow">
-                            <strong>{k === 'home' ? (lang === 'zh' ? '应用数据' : 'Application data') : k === 'vault' ? (lang === 'zh' ? '文档副本' : 'Document copies') : k === 'workspace' ? (lang === 'zh' ? '工作区' : 'Workspace') : (lang === 'zh' ? '界面数据' : 'UI data')}</strong>
-                            <code>{typeof locations[k] === 'string' ? locations[k] as string : (locations[k] as { path?: string })?.path ?? '—'}</code>
-                          </div>
-                          <Button
-                            disabled={busy || k === 'shellData' || lockedLocations.includes(k)}
-                            size="sm"
-                            onClick={() => void act(async () => {
-                              const s = storageBridge()
-                              if (!s) throw new Error('E_STORAGE')
-                              const r = await s.move(k)
-                              if (!r.ok) throw new Error('E_STORAGE')
-                              const v = await s.get()
-                              setLocations(v.value?.locations ?? {})
-                              setLockedLocations(v.value?.locked ?? [])
-                            })}
-                          >
-                            {t('first.storage.change')}
-                          </Button>
+                    {selectedInstalledIds.length > 0 && (
+                      <p className="settings-hint">
+                        {agentsEnabled
+                          ? t('first.agents.connected', { n: selectedInstalledIds.length })
+                          : t('first.ai.autoEnableHint', { n: selectedInstalledIds.length })}
+                      </p>
+                    )}
+
+                    {missingAgents.length > 0 && (
+                      <details className="agent-setup-help">
+                        <summary className="settings-hint">{t('first.ai.otherClis', { n: missingAgents.length })}</summary>
+                        <div className="onb-missing-list">
+                          {missingAgents.map((a) => (
+                            <span key={a.id} className="onb-missing-chip">{a.name} · {t('first.agents.install')}</span>
+                          ))}
                         </div>
-                      ))}
+                      </details>
+                    )}
+                  </div>
+
+                  {/* Model API for bundled DSH */}
+                  <div className="onb-server-card stack gap-3">
+                    <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+                      <div className="stack gap-1 grow">
+                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <strong>{t('first.model.title')}</strong>
+                          {modelSaved && <Pill tone="ok">{modelSummary || t('settings.prov.status.ok')}</Pill>}
+                        </div>
+                        <span className="settings-hint">{t('first.ai.modelSub')}</span>
+                      </div>
+                      {modelSaved ? (
+                        <Button size="sm" variant="ghost" onClick={() => setModelExpanded((v) => !v)}>
+                          {t(modelExpanded ? 'first.ai.collapse' : 'first.ai.editModel')}
+                        </Button>
+                      ) : !showModelForm ? (
+                        <Button size="sm" variant="secondary" onClick={() => setModelExpanded(true)}>
+                          {t('first.ai.expandModel')}
+                        </Button>
+                      ) : null}
                     </div>
-                  </details>
-                )}
+
+                    {showModelForm && (
+                      <ModelApiForm
+                        idPrefix="setup-api"
+                        submitVariant="secondary"
+                        onStatusLoaded={(s) => {
+                          if (s.configured) {
+                            setModelSaved(true)
+                            setModelSummary(s.models.length > 1 ? `${s.model} (+${s.models.length - 1})` : s.model)
+                          }
+                        }}
+                        onConfigured={handleModelConfigured}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* ================= Final Step: Daily Report Showcase + Workspace ================= */}
+              {!done && !paused && stepId === 'personalize' && (
+                <div className="stack gap-4">
+                  {/* Daily Digest Feature Showcase & Quick Schedule */}
+                  <div className="onb-digest-card">
+                    <div className="onb-digest-head">
+                      <span className="onb-digest-icon" aria-hidden>
+                        <CalendarClock size={18} strokeWidth={1.85} />
+                      </span>
+                      <div className="grow stack gap-1">
+                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <strong>{t('first.daily.title')}</strong>
+                          <Pill tone="accent">{t('first.daily.badge')}</Pill>
+                        </div>
+                        <p className="settings-hint">{t('first.daily.lead')}</p>
+                      </div>
+                      <Switch
+                        checked={dailyEnabled}
+                        onChange={updateDailyEnabled}
+                        label={t('first.daily.title')}
+                      />
+                    </div>
+
+                    <div className={cx('onb-digest-picker', !dailyEnabled && 'is-muted')}>
+                      <span className="onb-sec-label">{t('first.daily.pickTime')}</span>
+                      <div className="onb-time-row">
+                        <div className="onb-time-presets" role="radiogroup" aria-label={t('first.daily.pickTime')}>
+                          {DAILY_TIME_PRESETS.map((pr) => {
+                            const active = dailyEnabled && dailyTime === pr.time
+                            return (
+                              <button
+                                key={pr.time}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                className={cx('onb-time-chip', active && 'is-on')}
+                                onClick={() => updateDailyTime(pr.time)}
+                              >
+                                <strong className="num">{pr.time}</strong>
+                                <span>{t(pr.labelKey)}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                        <div className="onb-time-custom">
+                          <input
+                            id="setup-daily-time"
+                            className="input"
+                            type="time"
+                            value={dailyTime}
+                            aria-label={t('settings.daily.time')}
+                            onChange={(e) => updateDailyTime(e.target.value)}
+                          />
+                          <span className="settings-hint">{dailyTz}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Calm 3-point platform capability showcase */}
+                    <div className="onb-showcase-grid">
+                      <div className="onb-showcase-item">
+                        <AiMark size={14} strokeWidth={1.8} aria-hidden />
+                        <div className="stack">
+                          <strong>{t('first.daily.feat1.title')}</strong>
+                          <span>{t('first.daily.feat1.sub')}</span>
+                        </div>
+                      </div>
+                      <div className="onb-showcase-item">
+                        <FileText size={14} strokeWidth={1.8} aria-hidden />
+                        <div className="stack">
+                          <strong>{t('first.daily.feat2.title')}</strong>
+                          <span>{t('first.daily.feat2.sub')}</span>
+                        </div>
+                      </div>
+                      <div className="onb-showcase-item">
+                        <SlidersHorizontal size={14} strokeWidth={1.8} aria-hidden />
+                        <div className="stack">
+                          <strong>{t('first.daily.feat3.title')}</strong>
+                          <span>{t('first.daily.feat3.sub')}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="onb-digest-foot">
+                      {dailyEnabled
+                        ? t('first.daily.scheduleOn', { time: dailyTime, tz: dailyTz })
+                        : t('first.daily.scheduleOff')}
+                    </p>
+                  </div>
+
+                  {/* Workspace: preserve existing docs or pick starter layout */}
+                  {hasExistingDocs ? (
+                    <div className="onb-connected-bar" role="status">
+                      <Check size={16} aria-hidden />
+                      <span>{t('first.docs.existing', { n: connection!.documents })}</span>
+                    </div>
+                  ) : (
+                    <div className="stack gap-2">
+                      <div className="stack gap-1">
+                        <span className="onb-sec-label">{t('first.workspace.packTitle')}</span>
+                        <span className="settings-hint">{t('first.workspace.packSub')}</span>
+                      </div>
+                      <div className="onb-pack-grid" role="radiogroup" aria-label={t('onboarding.s1.pack')}>
+                        {PACKS.map((pack) => (
+                          <label key={pack.id} className={cx('onb-pack', p.pack === pack.id && 'is-on')}>
+                            <input type="radio" name="setup-pack" checked={p.pack === pack.id} onChange={() => setPrefs({ pack: pack.id })} />
+                            <div className="row between gap-2" style={{ alignItems: 'center' }}>
+                              <strong>{pack.name[lang]}</strong>
+                              {pack.id === 'general' && <Pill tone="accent">{t('onboarding.recommended')}</Pill>}
+                            </div>
+                            <span className="settings-hint">{pack.description[lang]}</span>
+                            <span className="onb-tree">{packFolders(pack).slice(0, 4).map((d) => <code key={d}>{d}/</code>)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {hasAdvancedOptions && (
+                    <details className="agent-setup-help">
+                      <summary className="settings-hint">
+                        <FolderOpen size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} aria-hidden />
+                        {t('first.personalize.advanced')}
+                      </summary>
+                      <div className="stack gap-3" style={{ marginTop: 10 }}>
+                        {!hasExistingDocs && (
+                          <div className="stack gap-2">
+                            <span className="field-label" style={{ margin: 0 }}>{t('first.docs.types')}</span>
+                            <fieldset className="onb-types">
+                              {DOC_TYPES.map((type) => (
+                                <label key={type}>
+                                  <input
+                                    type="checkbox"
+                                    checked={p.setup.documentTypes.includes(type)}
+                                    onChange={(e) => patch({ documentTypes: e.target.checked ? [...p.setup.documentTypes, type] : p.setup.documentTypes.filter((k) => k !== type) })}
+                                  />
+                                  {t('first.docs.' + type)}
+                                </label>
+                              ))}
+                            </fieldset>
+                          </div>
+                        )}
+                        {desktop && Object.keys(locations).length > 0 && (
+                          <div className="stack gap-2">
+                            <span className="field-label" style={{ margin: 0 }}>{t('first.storage.title')}</span>
+                            {(['home', 'vault', 'workspace', 'shellData'] as const).map((k) => (
+                              <div className="onb-location" key={k}>
+                                <div className="grow">
+                                  <strong>{k === 'home' ? (lang === 'zh' ? '应用数据' : 'Application data') : k === 'vault' ? (lang === 'zh' ? '文档副本' : 'Document copies') : k === 'workspace' ? (lang === 'zh' ? '工作区' : 'Workspace') : (lang === 'zh' ? '界面数据' : 'UI data')}</strong>
+                                  <code>{typeof locations[k] === 'string' ? locations[k] as string : (locations[k] as { path?: string })?.path ?? '—'}</code>
+                                </div>
+                                <Button
+                                  disabled={busy || k === 'shellData' || lockedLocations.includes(k)}
+                                  size="sm"
+                                  onClick={() => void act(async () => {
+                                    const s = storageBridge()
+                                    if (!s) throw new Error('E_STORAGE')
+                                    const r = await s.move(k)
+                                    if (!r.ok) throw new Error('E_STORAGE')
+                                    const v = await s.get()
+                                    setLocations(v.value?.locations ?? {})
+                                    setLockedLocations(v.value?.locked ?? [])
+                                  })}
+                                >
+                                  {t('first.storage.change')}
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              )}
+
+              {/* ================= Done Summary ================= */}
+              {done && (
+                <div className="stack gap-4">
+                  <dl className="onb-summary-grid">
+                    <div>
+                      <dt>{t('first.done.look')}</dt>
+                      <dd>{`${t(`settings.look.theme.${theme}`)} · ${t(`settings.look.accent.${accent}`)} · ${lang === 'zh' ? '中文' : 'English'}`}</dd>
+                    </div>
+                    <div>
+                      <dt>{t('first.done.daily')}</dt>
+                      <dd>{dailyEnabled ? t('first.done.dailyAt', { time: dailyTime }) : t('first.done.dailyOff')}</dd>
+                    </div>
+                    <div>
+                      <dt>{t('first.done.workspace')}</dt>
+                      <dd>
+                        {doneMeta && doneMeta.created > 0
+                          ? t('first.done.workspaceCreated', { pack: packById(p.pack)?.name[lang] ?? p.pack, n: doneMeta.totalDocs })
+                          : t('first.done.workspaceExisting', { n: doneMeta?.totalDocs ?? connection?.documents ?? 0 })}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="settings-hint">{t('first.done.tip')}</p>
+                </div>
+              )}
+
+              {error && <p className="onb-result is-bad" role="alert">{humanError(error)}</p>}
+            </section>
+          </div>
+
+          <footer className="onb-foot">
+            {done ? (
+              <Button variant="primary" size="lg" block onClick={enter}>{t('first.done.go')}</Button>
+            ) : paused ? (
+              <Button variant="primary" size="lg" block onClick={() => setPaused(false)}>{t('first.continue')}</Button>
+            ) : (
+              <>
+                <Button key={stepId} variant={footerNextVariant} size="lg" className="onb-main-btn" disabled={!canNext} onClick={next}>
+                  {t(
+                    busy
+                      ? 'first.busy'
+                      : stepId === 'welcome'
+                        ? 'first.welcome.start'
+                        : stepId === 'personalize'
+                          ? (hasExistingDocs ? 'first.personalize.saveEnter' : 'first.finish')
+                          : 'onboarding.next',
+                  )}
+                </Button>
+                <div className="onb-sec">
+                  {stepIdx > 0 ? (
+                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => move(stepIdx - 1)}>
+                      {t('onboarding.back')}
+                    </Button>
+                  ) : (
+                    <span className="settings-hint onb-foot-note">{t('first.welcome.footnote')}</span>
+                  )}
+                  {stepId === 'ai' && (
+                    <Button variant="ghost" disabled={busy} onClick={skipAi}>
+                      {t('onboarding.later')}
+                    </Button>
+                  )}
+                </div>
               </>
             )}
-
-            {error && <p className="onb-result is-bad" role="alert">{humanError(error)}</p>}
-          </section>
+          </footer>
         </div>
       </main>
-
-      <footer className="onb-foot">
-        {done ? (
-          <Button variant="primary" size="lg" block onClick={enter}>{t('first.done.go')}</Button>
-        ) : paused ? (
-          <Button variant="primary" size="lg" block onClick={() => setPaused(false)}>{t('first.continue')}</Button>
-        ) : (
-          <>
-            <Button variant="primary" size="lg" className="onb-main-btn" disabled={!canNext} onClick={next}>
-              {t(busy ? 'first.busy' : stepId === 'workspace' ? (hasExistingDocs ? 'first.done.go' : 'first.finish') : 'onboarding.next')}
-            </Button>
-            <div className="onb-sec">
-              {stepIdx > 0 ? <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => move(stepIdx - 1)}>{t('onboarding.back')}</Button> : <span />}
-              {(stepId === 'model' || stepId === 'agents') && (
-                <Button variant="ghost" disabled={busy} onClick={next}>
-                  {t(stepId === 'model' ? 'first.model.defer' : 'onboarding.later')}
-                </Button>
-              )}
-            </div>
-          </>
-        )}
-      </footer>
 
       {assistantSession && (
         <section className="onb-assistant" role="dialog" aria-modal="true" aria-label={t('first.assistant.title')}>

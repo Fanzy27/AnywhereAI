@@ -13,9 +13,9 @@
  */
 import { WebSocket } from 'ws'
 import {
-  PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, METHODS, LIMITS, FEATURES,
+  PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, METHODS, NOTIFICATIONS, LIMITS, FEATURES,
   decodeFrame, encodeFrame, parseRequest, parseResult, makeError, ProtocolError, describeFrame,
-  type Frame, type NodeHello, type SessionEventDraft, type ErrorObject, type HelloResult, type PairResult, type DeviceInfo, type MethodName,
+  type Frame, type NodeHello, type SessionEventDraft, type ErrorObject, type HelloResult, type PairResult, type DeviceInfo, type MethodName, type NotificationName,
 } from '@anywhereai/protocol'
 import { Outbox } from './outbox.ts'
 import { backoffDelay } from './backoff.ts'
@@ -61,6 +61,7 @@ export class HubLink {
   private nextId = 0
   private readonly pending = new Map<string, Pending>()
   private readonly handlers = new Map<string, Handler>()
+  private readonly notifHandlers = new Map<string, (params: unknown) => void>()
   private readonly ledger = new Map<string, Settled>()
   private readonly socketIds = new WeakMap<WebSocket, number>()
   private nextSocketId = 0
@@ -87,6 +88,12 @@ export class HubLink {
   handle<M extends MethodName>(method: M, fn: Handler): void {
     if (METHODS[method].direction !== 'hub_to_device') throw new Error(`${method} is not a hub->device method`)
     this.handlers.set(method, fn)
+  }
+
+  /** Register a handler for a hub -> device notification (fire-and-forget). */
+  onNotification<N extends NotificationName>(method: N, fn: (params: unknown) => void): void {
+    if (NOTIFICATIONS[method].direction !== 'hub_to_device') throw new Error(`${method} is not a hub->device notification`)
+    this.notifHandlers.set(method, fn)
   }
 
   // ── pairing ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -282,6 +289,12 @@ export class HubLink {
     if (f.type === 'notification') {
       if (f.method === 'node.auth.revoked') { this.log('warn', 'token revoked by hub'); this.revoke(); ws.close() }
       else if (f.method === 'node.hub.closing') { this.log('info', 'hub closing') }
+      else {
+        const nh = this.notifHandlers.get(f.method)
+        if (nh) {
+          try { nh(f.params) } catch (e) { this.log('warn', 'notification handler failed', { method: f.method, error: String((e as Error).message) }) }
+        }
+      }
       return
     }
     void this.handleRequest(ws, f)

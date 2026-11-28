@@ -22,7 +22,8 @@ import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { ClaudeSdkSession, classifyClaudeTaskFrame, cloneClaudeTranscriptAsync, findClaudeTranscriptPath } from './claude-sdk.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome } from './types.ts'
+import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport } from './types.ts'
 
 /** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
 function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
@@ -160,6 +161,7 @@ class ClaudeSession implements AdapterSession {
   private readonly spec: LaunchSpec
   private readonly idleMs: number
   private readonly ownership: ProviderOwnershipJournal | undefined
+  private readonly remote: RemoteSpawnTransport | undefined
   private supervised: SupervisedProcess | undefined
   private ownershipHandle: OwnershipHandle | undefined
   private child: ChildProcess | undefined
@@ -179,12 +181,13 @@ class ClaudeSession implements AdapterSession {
   private readonly taskToChildId = new Map<string, string>()
   private idleWaiters: Array<() => void> = []
 
-  constructor(sessionId: string, spec: LaunchSpec, idleMs: number, ownership?: ProviderOwnershipJournal) {
+  constructor(sessionId: string, spec: LaunchSpec, idleMs: number, ownership?: ProviderOwnershipJournal, remote?: RemoteSpawnTransport) {
     this.sessionId = sessionId
     this.emitter = new DraftEmitter(sessionId)
     this.spec = spec
     this.idleMs = idleMs
     this.ownership = ownership
+    this.remote = remote
   }
 
   engineRef(): string | undefined { return this.cliSessionId }
@@ -229,8 +232,6 @@ class ClaudeSession implements AdapterSession {
   }
 
   private async doStart(opts: OpenOptions): Promise<void> {
-    const bin = findExecutable(this.spec.command)
-    if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
     // Fixture scripts ride in spec.args ahead of the real CLI flags. The stream-json formats only exist in print mode.
     const args = [...(this.spec.args ?? []), '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages']
     // A resumed CLI does not emit system/init until its first user message. The platform's engineRef is already the
@@ -243,14 +244,28 @@ class ClaudeSession implements AdapterSession {
     // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
     args.push('--permission-prompt-tool', 'stdio')
 
-    const proc = spawnSupervisedProcess({
-      command: bin,
-      args,
-      cwd: opts.cwd,
-      env: cleanEnv(process.env, this.spec.env ?? {}),
-      lifetime: 'session',
-      closeRequest: 'stdin-end-and-sigterm',
-    })
+    let proc: SupervisedProcess
+    if (this.remote) {
+      const bin = await this.remote.which(this.spec.command)
+      if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.remote.label}`), { code: 'NOT_FOUND' })
+      proc = this.remote.spawn({
+        command: bin,
+        args,
+        cwd: opts.cwd,
+        env: { ...(this.spec.env ?? {}) },
+      })
+    } else {
+      const bin = findExecutable(this.spec.command)
+      if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+      proc = spawnSupervisedProcess({
+        command: bin,
+        args,
+        cwd: opts.cwd,
+        env: cleanEnv(process.env, this.spec.env ?? {}),
+        lifetime: 'session',
+        closeRequest: 'stdin-end-and-sigterm',
+      })
+    }
     this.supervised = proc
     const child = proc.child
     this.child = child
@@ -538,15 +553,27 @@ export interface ClaudeAdapterOptions {
   transport?: 'auto' | 'sdk' | 'stream-json'
   ownership?: ProviderOwnershipJournal
   queryImpl?: typeof ClaudeSdkModule.query
+  /** Optional remote transport (e.g. SSH stdio relay) — forces `stream-json` over remote stdio. */
+  remote?: RemoteSpawnTransport
+  /** Explicit Claude config dir for native `custom-title` writeback (defaults to `spec.env.CLAUDE_CONFIG_DIR` or `~/.claude`). */
+  claudeRoot?: string
 }
 
 export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOptions = {}): AgentAdapter {
   const idleMs = options.idleReclaimMs ?? 600_000
-  const useSdk = options.transport === 'sdk' || options.queryImpl !== undefined || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0))
+  const useSdk = !options.remote && (options.transport === 'sdk' || options.queryImpl !== undefined || (options.transport !== 'stream-json' && (!spec.args || spec.args.length === 0)))
   const sessions = new Map<string, ClaudeSession | ClaudeSdkSession>()
+  const claudeRoot = options.claudeRoot ?? spec.env?.['CLAUDE_CONFIG_DIR'] ?? process.env['CLAUDE_CONFIG_DIR'] ?? join(homedir(), '.claude')
   return {
     kind: 'claude',
     async detect(): Promise<DetectResult> {
+      if (options.remote) {
+        const path = await options.remote.which(spec.command)
+        if (!path) return { found: false, signedIn: 'unknown' }
+        const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+        const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+        return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
+      }
       const path = findExecutable(spec.command)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
       const { version } = await probeVersion(path)
@@ -559,6 +586,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
           if (live && live.length > 0) return live
         }
       }
+      if (options.remote) return CLAUDE_MODELS.map((m) => ({ ...m, efforts: [...(m.efforts ?? [])] }))
       return (await claudeModels(spec)).models
     },
     async catalog(): Promise<CatalogInfo> {
@@ -568,13 +596,14 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
           if (live && live.length > 0) return { models: live, canSwitch: true, source: 'runtime' }
         }
       }
+      if (options.remote) return { models: CLAUDE_MODELS.map((m) => ({ ...m, efforts: [...(m.efforts ?? [])] })), canSwitch: true, source: 'static' }
       const { models, live } = await claudeModels(spec)
       return { models, canSwitch: true, source: live ? 'runtime' : 'static' }
     },
     defaultModel(): string | undefined { return 'default' },
     capabilities(): AgentCapabilities {
       return {
-        fork: 'native', ask: [], forkProbe: 'verified', steer: true,
+        fork: options.remote ? 'none' : 'native', ask: [], forkProbe: options.remote ? 'not_advertised' : 'verified', steer: true,
         queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true,
         transport: useSdk ? 'sdk' : 'cli',
         compact: true, contextUsage: true, mcpServers: true, subagents: true,
@@ -589,7 +618,12 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       }
       return { hotSwitched: false }
     },
+    async syncTitle(engineRef: string, title: string): Promise<boolean> {
+      if (options.remote) return false
+      return writeClaudeCustomTitle(claudeRoot, engineRef, title)
+    },
     suggestTitle(snapshot: string): Promise<string | undefined> {
+      if (options.remote) return Promise.resolve(undefined)
       return new Promise((resolve) => {
         const bin = findExecutable(spec.command)
         if (bin === undefined) { resolve(undefined); return }
@@ -615,7 +649,7 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
               ...(options.ownership ? { ownership: options.ownership } : {}),
               ...(options.queryImpl ? { queryImpl: options.queryImpl } : {}),
             })
-          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership)
+          : new ClaudeSession(opts.sessionId, spec, idleMs, options.ownership, options.remote)
         sessions.set(opts.sessionId, s)
         await s.start(opts)
       }

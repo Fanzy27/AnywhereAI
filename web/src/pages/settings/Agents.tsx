@@ -1,12 +1,22 @@
-/** Settings > Agents: real model API config (desktop), connected live agents & bot management, and local CLI scan (desktop). No fake local-only model/budget cards. */
-import { useEffect, useState } from 'react'
-import { Cloud, PlugZap } from 'lucide-react'
-import { RefreshCw, Trash2 } from '../../ui/icons'
+/**
+ * Settings > Agents:
+ *  - Real model API config (desktop)
+ *  - Connected live agents & Bot management (disconnect works for Claude, Codex, and ANY ACP / custom ACP agent)
+ *  - Local CLI & ACP scan (22+ built-in ACP agents, collapsible uninstalled list with install/login hints, + Custom ACP modal)
+ *  - Session interoperability controls (auto-sync toggle + Codex Desktop ~/.codex mirror toggle with live path diagnostics)
+ */
+import { useEffect, useMemo, useState } from 'react'
+import { Cloud, PlugZap, Plus, RefreshCw, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { AgentTile, Button, Card, ConfirmDialog, StatusLabel, cx } from '../../ui'
+import { AgentTile, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { setupValue, type ScanAgent } from '../../lib/setup'
+import {
+  setupValue,
+  type CustomAcpAgentConfig,
+  type InteropPrefs,
+  type ScanAgent,
+} from '../../lib/setup'
 import { useLiveMode, hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { wireAgentId } from '../../lib/api/mappers'
@@ -30,20 +40,50 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const [botDeleteTarget, setBotDeleteTarget] = useState<{ id: string; name: string; deviceId?: string; agentId: string } | null>(null)
   const [disconnectTarget, setDisconnectTarget] = useState<{ name: string; engine: string } | null>(null)
   const [localDeviceId, setLocalDeviceId] = useState<string | undefined>(undefined)
+  const [showAbsent, setShowAbsent] = useState(false)
+
+  // Custom ACP modal state
+  const [customOpen, setCustomOpen] = useState(false)
+  const [customForm, setCustomForm] = useState({ id: '', name: '', command: '', args: 'acp', envText: '', loginHint: '' })
+  const [customErr, setCustomErr] = useState('')
+  const [customBusy, setCustomBusy] = useState(false)
+  const [customDeleteId, setCustomDeleteId] = useState<string | null>(null)
+
+  // Session interop preferences state
+  const [interop, setInterop] = useState<InteropPrefs | null>(null)
+  const [interopBusy, setInteropBusy] = useState(false)
 
   const refresh = async () => {
     if (!window.aaSetup) return
-    try { setScan(await setupValue(window.aaSetup.scanAgents())) }
-    catch { setError(t('chat.init.failed')) }
+    try {
+      setScan(await setupValue(window.aaSetup.scanAgents()))
+    } catch {
+      setError(t('chat.init.failed'))
+    }
   }
-  useEffect(() => { void refresh() }, [])
+  const refreshInterop = async () => {
+    if (!window.aaSetup?.getInteropPrefs) return
+    try {
+      setInterop(await setupValue(window.aaSetup.getInteropPrefs()))
+    } catch { /* ignore */ }
+  }
+
+  useEffect(() => {
+    void refresh()
+    void refreshInterop()
+  }, [])
 
   useEffect(() => {
     if (!window.aaSetup) return
     let alive = true
-    void window.aaSetup.status().then((r) => { if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId) }).catch(() => undefined)
+    void window.aaSetup.status().then((r) => {
+      if (alive && r.ok && r.value.deviceId) setLocalDeviceId(r.value.deviceId)
+    }).catch(() => undefined)
     return () => { alive = false }
   }, [])
+
+  const installedScan = useMemo(() => scan.filter((a) => a.installed || a.custom), [scan])
+  const absentScan = useMemo(() => scan.filter((a) => !a.installed && !a.custom), [scan])
 
   const enable = async () => {
     if (!window.aaSetup || busy) return
@@ -54,7 +94,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       await refresh()
       await liveAgents.refresh()
       toast(t('first.agents.connected', { n: ids.length }), { tone: 'ok' })
-    } catch { setError(t('chat.init.failed')) } finally { setBusy(false) }
+    } catch {
+      setError(t('chat.init.failed'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const confirmDeleteBot = async () => {
@@ -68,7 +112,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       await liveAgents.refresh()
     } catch (e) {
       toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
-    } finally { setManageBusy(false) }
+    } finally {
+      setManageBusy(false)
+    }
   }
 
   const confirmDisconnect = async () => {
@@ -80,17 +126,81 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       await setupValue(window.aaSetup.disconnectAgent({ id: target.engine }))
       toast(t('chat.agent.disconnected'))
       setDisconnectTarget(null)
+      await refresh()
       await liveAgents.refresh()
     } catch (e) {
       toast(errText(t, isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_INTERNAL')), { tone: 'danger' })
-    } finally { setManageBusy(false) }
+    } finally {
+      setManageBusy(false)
+    }
+  }
+
+  const saveCustomAcp = async () => {
+    if (!window.aaSetup?.saveCustomAcp || customBusy) return
+    setCustomBusy(true)
+    setCustomErr('')
+    try {
+      const env: Record<string, string> = {}
+      for (const rawLine of customForm.envText.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (!line) continue
+        const eq = line.indexOf('=')
+        if (eq <= 0) { setCustomErr(t('settings.acp.custom.envInvalid')); setCustomBusy(false); return }
+        env[line.slice(0, eq).trim()] = line.slice(eq + 1)
+      }
+      const args = customForm.args.trim() ? customForm.args.trim().split(/\s+/) : []
+      const payload: CustomAcpAgentConfig = {
+        id: customForm.id.trim().toLowerCase(),
+        name: customForm.name.trim(),
+        command: customForm.command.trim(),
+        args,
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+        ...(customForm.loginHint.trim() ? { loginHint: customForm.loginHint.trim() } : {}),
+      }
+      const res = await setupValue(window.aaSetup.saveCustomAcp(payload))
+      setScan(res.agents)
+      setCustomOpen(false)
+      setCustomForm({ id: '', name: '', command: '', args: 'acp', envText: '', loginHint: '' })
+      toast(t('settings.acp.custom.saved'), { tone: 'ok' })
+    } catch (e) {
+      setCustomErr(e instanceof Error ? e.message : t('chat.init.failed'))
+    } finally {
+      setCustomBusy(false)
+    }
+  }
+
+  const confirmDeleteCustom = async () => {
+    if (!customDeleteId || !window.aaSetup?.deleteCustomAcp) return
+    try {
+      const res = await setupValue(window.aaSetup.deleteCustomAcp({ id: customDeleteId }))
+      setScan(res.agents)
+      setCustomDeleteId(null)
+      await liveAgents.refresh()
+      toast(t('settings.acp.custom.deleted'), { tone: 'ok' })
+    } catch (e) {
+      toast(e instanceof Error ? e.message : t('chat.init.failed'), { tone: 'danger' })
+    }
+  }
+
+  const updateInterop = async (patch: { autoSync?: boolean; mirrorCodexToDesktop?: boolean }) => {
+    if (!window.aaSetup?.setInteropPrefs || interopBusy) return
+    setInteropBusy(true)
+    try {
+      const next = await setupValue(window.aaSetup.setInteropPrefs(patch))
+      setInterop(next)
+      toast(t('settings.saved'), { tone: 'ok' })
+    } catch (e) {
+      toast(e instanceof Error ? e.message : t('chat.init.failed'), { tone: 'danger' })
+    } finally {
+      setInteropBusy(false)
+    }
   }
 
   const manageRow = (a: (typeof liveAgents.data)[number]): { kind: string; action?: 'delete' | 'disconnect'; engine?: string } => {
     if (a.kind === 'super') return { kind: t('settings.agents.kind.super') }
     if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), ...(isBuiltinWorkerBot(a, monitorAgentId) ? {} : { action: 'delete' as const }) }
     const engine = a.id.split(':').pop() ?? a.id
-    const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && (engine === 'claude' || engine === 'codex')
+    const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && engine !== 'dsh'
     return { kind: t(`settings.agents.kind.${a.kind}`), ...(isLocalCli ? { action: 'disconnect' as const, engine } : {}) }
   }
 
@@ -143,32 +253,177 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
       {window.aaSetup && (
         <Card className="settings-card">
-          <div className="row between gap-3">
+          <div className="row between gap-3 wrap">
             <h3>{t('chat.init.title')}</h3>
-            <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy} onClick={() => void refresh()}>{t('first.agents.scan')}</Button>
+            <div className="row gap-2 wrap">
+              {window.aaSetup.saveCustomAcp && (
+                <Button size="sm" variant="ghost" icon={Plus} disabled={busy} onClick={() => { setCustomErr(''); setCustomOpen(true) }}>
+                  {t('settings.acp.custom.add')}
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy} onClick={() => void refresh()}>
+                {t('first.agents.scan')}
+              </Button>
+            </div>
           </div>
           <p className="settings-hint">{t('chat.init.hint')}</p>
+
           <div className="settings-cli-list">
-            {scan.map((a) => {
+            {installedScan.map((a) => {
               const dshLocked = a.id === 'dsh' && a.configured && !!a.selected
               return (
-                <label key={a.id} className={cx('settings-cli-row', !a.installed && 'is-absent')}>
-                  <input
-                    type="checkbox"
-                    checked={!!a.selected}
-                    disabled={!a.installed || busy || dshLocked}
-                    onChange={(e) => setScan((s) => s.map((x) => x.id === a.id ? { ...x, selected: e.target.checked } : x))}
-                  />
-                  <span className="grow clamp-1">{a.name}{a.version ? ` · ${a.version}` : ''}</span>
-                  <span className="settings-hint">{t(!a.installed ? 'chat.init.absent' : a.readiness === 'needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}</span>
-                </label>
+                <div key={a.id} className={cx('settings-cli-row', !a.installed && 'is-absent')} style={{ gap: 10 }}>
+                  <label className="row grow gap-2" style={{ alignItems: 'center', minWidth: 0, cursor: a.installed ? 'pointer' : 'default' }}>
+                    <input
+                      type="checkbox"
+                      checked={!!a.selected}
+                      disabled={!a.installed || busy || dshLocked}
+                      onChange={(e) => setScan((s) => s.map((x) => x.id === a.id ? { ...x, selected: e.target.checked } : x))}
+                    />
+                    <span className="grow stack" style={{ minWidth: 0 }}>
+                      <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                        <span className="clamp-1">{a.name}{a.version ? ` · ${a.version}` : ''}</span>
+                        {a.transport === 'acp' && <Pill>ACP</Pill>}
+                        {a.custom && <Pill tone="accent">{t('settings.acp.custom.badge')}</Pill>}
+                      </span>
+                      {a.loginHint && a.readiness === 'needs_login' && (
+                        <span className="settings-hint" style={{ fontSize: 12 }}>{a.loginHint}</span>
+                      )}
+                    </span>
+                  </label>
+                  <span className="settings-hint">
+                    {t(!a.installed ? 'chat.init.absent' : a.readiness === 'needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}
+                  </span>
+                  {a.custom && window.aaSetup?.deleteCustomAcp && (
+                    <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setCustomDeleteId(a.id)}>
+                      {t('common.delete')}
+                    </Button>
+                  )}
+                </div>
               )
             })}
           </div>
+
+          {absentScan.length > 0 && (
+            <div className="settings-collapse" style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                className="settings-collapse-head"
+                aria-expanded={showAbsent}
+                onClick={() => setShowAbsent((v) => !v)}
+              >
+                <span className="settings-panel-icon" aria-hidden><Terminal size={15} /></span>
+                <span className="grow stack gap-1">
+                  <b>{t('settings.acp.more.title', { n: absentScan.length })}</b>
+                  <span className="settings-hint">{t('settings.acp.more.hint')}</span>
+                </span>
+                <ChevronDown size={16} aria-hidden className={cx('settings-chev', showAbsent && 'is-open')} />
+              </button>
+              {showAbsent && (
+                <div className="settings-collapse-body stack gap-2">
+                  {absentScan.map((a) => (
+                    <div key={a.id} className="row between gap-3" style={{ padding: '6px 4px', alignItems: 'flex-start' }}>
+                      <div className="grow stack gap-1" style={{ minWidth: 0 }}>
+                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                          <span style={{ fontWeight: 500 }}>{a.name}</span>
+                          {a.transport === 'acp' && <Pill>ACP</Pill>}
+                          {a.command && <code className="settings-hint" style={{ fontSize: 12 }}>{a.command}</code>}
+                        </div>
+                        {a.installHint && <span className="settings-hint" style={{ fontSize: 12 }}>{a.installHint}</span>}
+                      </div>
+                      <span className="settings-hint">{t('chat.init.absent')}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {error && <p className="settings-err" role="alert">{error}</p>}
           <div><Button variant="primary" disabled={busy} onClick={() => void enable()}>{t('chat.init.connect')}</Button></div>
         </Card>
       )}
+
+      {window.aaSetup?.getInteropPrefs && interop && (
+        <Card className="settings-card">
+          <div className="row gap-2" style={{ alignItems: 'center' }}>
+            <ArrowLeftRight size={17} aria-hidden />
+            <h3>{t('settings.interop.title')}</h3>
+          </div>
+          <p className="settings-hint">{t('settings.interop.hint')}</p>
+
+          <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+            <span className="grow stack gap-1">
+              <span style={{ fontWeight: 500 }}>{t('settings.interop.codexMirror.title')}</span>
+              <span className="settings-hint">{t('settings.interop.codexMirror.hint')}</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={interop.mirrorCodexToDesktop}
+              disabled={interopBusy}
+              onChange={(e) => void updateInterop({ mirrorCodexToDesktop: e.target.checked })}
+            />
+          </label>
+
+          <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+            <span className="grow stack gap-1">
+              <span style={{ fontWeight: 500 }}>{t('settings.interop.autoSync.title')}</span>
+              <span className="settings-hint">{t('settings.interop.autoSync.hint')}</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={interop.autoSync}
+              disabled={interopBusy}
+              onChange={(e) => void updateInterop({ autoSync: e.target.checked })}
+            />
+          </label>
+
+          <div className="stack gap-1 settings-hint" style={{ fontSize: 12, paddingTop: 4 }}>
+            <span>Claude: <code>{interop.paths.claudeRoot}</code></span>
+            <span>Codex CLI: <code>{interop.paths.codexCliHome}</code></span>
+            {interop.paths.dualCodexHome && (
+              <span>Codex Desktop: <code>{interop.paths.codexDesktopHome}</code> ({t('settings.interop.dualCodex')})</span>
+            )}
+          </div>
+        </Card>
+      )}
+
+      <Overlay open={customOpen} onClose={() => !customBusy && setCustomOpen(false)} title={t('settings.acp.custom.title')}>
+        <div className="stack gap-3">
+          <p className="settings-hint">{t('settings.acp.custom.hint')}</p>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.id')}</span>
+            <input className="settings-input" value={customForm.id} onChange={(e) => setCustomForm((f) => ({ ...f, id: e.target.value }))} placeholder="my-agent" />
+          </label>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.name')}</span>
+            <input className="settings-input" value={customForm.name} onChange={(e) => setCustomForm((f) => ({ ...f, name: e.target.value }))} placeholder="My ACP Agent" />
+          </label>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.command')}</span>
+            <input className="settings-input" value={customForm.command} onChange={(e) => setCustomForm((f) => ({ ...f, command: e.target.value }))} placeholder="my-agent-cli" />
+          </label>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.args')}</span>
+            <input className="settings-input" value={customForm.args} onChange={(e) => setCustomForm((f) => ({ ...f, args: e.target.value }))} placeholder="acp" />
+          </label>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.env')}</span>
+            <textarea className="settings-input" rows={2} value={customForm.envText} onChange={(e) => setCustomForm((f) => ({ ...f, envText: e.target.value }))} placeholder="KEY=VALUE" />
+          </label>
+          <label className="stack gap-1">
+            <span className="settings-label">{t('settings.acp.custom.loginHint')}</span>
+            <input className="settings-input" value={customForm.loginHint} onChange={(e) => setCustomForm((f) => ({ ...f, loginHint: e.target.value }))} placeholder="my-agent login" />
+          </label>
+          {customErr && <p className="settings-err" role="alert">{customErr}</p>}
+          <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+            <Button variant="ghost" disabled={customBusy} onClick={() => setCustomOpen(false)}>{t('common.cancel')}</Button>
+            <Button variant="primary" disabled={customBusy || !customForm.id.trim() || !customForm.name.trim() || !customForm.command.trim()} onClick={() => void saveCustomAcp()}>
+              {t('settings.acp.custom.save')}
+            </Button>
+          </div>
+        </div>
+      </Overlay>
 
       <ConfirmDialog open={botDeleteTarget !== null} danger title={t('chat.bot.delete.title')}
         body={t('chat.bot.delete.body', { name: botDeleteTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.bot.deleting') : t('chat.bot.delete')}
@@ -176,6 +431,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       <ConfirmDialog open={disconnectTarget !== null} danger title={t('chat.agent.disconnect.title')}
         body={t('chat.agent.disconnect.body', { name: disconnectTarget?.name ?? '' })} confirmLabel={manageBusy ? t('chat.agent.disconnecting') : t('chat.agent.disconnect')}
         onConfirm={() => { if (!manageBusy) void confirmDisconnect() }} onClose={() => { if (!manageBusy) setDisconnectTarget(null) }} />
+      <ConfirmDialog open={customDeleteId !== null} danger title={t('settings.acp.custom.deleteTitle')}
+        body={t('settings.acp.custom.deleteBody', { id: customDeleteId ?? '' })} confirmLabel={t('common.delete')}
+        onConfirm={() => void confirmDeleteCustom()} onClose={() => setCustomDeleteId(null)} />
     </div>
   )
 }

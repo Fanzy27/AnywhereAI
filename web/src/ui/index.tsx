@@ -6,7 +6,11 @@ import type { AgentState, DeviceState, Platform, Agent } from '../data/types'
 import { useT } from '../lib/i18n'
 import { useActivePage } from '../lib/active'
 import { BrandIcon, brandOfAgent, PLATFORM_BRAND, type Brand } from './brands'
+import { BotAvatar } from './BotAvatar'
+import { isQuietCatAgent } from './bot-avatars'
 export { BrandIcon, brandIcon, brandOfAgent, BRAND_NAME, PLATFORM_BRAND, type Brand } from './brands'
+export { BotAvatar, BotCatIcon, BotAvatarPicker, useBotAvatarSpec } from './BotAvatar'
+export { isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, BOT_CAT_POSES, BOT_DOT_TONES, BOT_DOT_TONE_MAP, BOT_USER_POSE_IDS, type BotAvatarSpec, type BotCatPoseId, type BotDotToneId } from './bot-avatars'
 
 const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(' ')
 export { cx }
@@ -63,10 +67,11 @@ export const platformIcon: Record<Platform, IconComponent> = Object.fromEntries(
 export function DeviceTile({ platform, size = 'md' }: { platform: Platform; size?: 'sm' | 'md' | 'lg' }) {
   const I = platformIcon[platform]; return <span className={cx('tile', `tile-${size}`)} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }
-export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'> & Partial<Pick<Agent, 'id' | 'name' | 'model'>>; size?: 'sm' | 'md' | 'lg' }) {
-  // Chief ("Anywhere") and vendor CLIs (Claude, Codex, DeepSeek) show their coloured brand mark; others keep quiet glyphs.
+export function AgentTile({ agent, size = 'md' }: { agent: Pick<Agent, 'kind'> & Partial<Pick<Agent, 'id' | 'name' | 'role' | 'model'>>; size?: 'sm' | 'md' | 'lg' }) {
+  // Chief ("Anywhere") and platform Bots use the Quiet Cat Clan; vendor CLIs keep their vendor brand marks.
   const brand = brandOfAgent(agent)
-  if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={brand === 'anywhere' ? (size === 'sm' ? 16 : 20) : (size === 'sm' ? 15 : 19)} /></span>
+  if (brand) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BrandIcon brand={brand} size={brand === 'anywhere' ? (size === 'sm' ? 18 : size === 'lg' ? 26 : 22) : (size === 'sm' ? 15 : 19)} /></span>
+  if (isQuietCatAgent(agent)) return <span className={cx('tile', `tile-${size}`, 'tile-agent', 'tile-brand')} aria-hidden><BotAvatar agent={agent} size={size === 'sm' ? 18 : size === 'lg' ? 26 : 21} /></span>
   const I = agent.kind === 'cli' ? Terminal : agent.kind === 'external' ? Cpu : agent.kind === 'server-bot' ? Server : Bot
   return <span className={cx('tile', `tile-${size}`, 'tile-agent')} aria-hidden><I size={size === 'sm' ? 15 : 19} strokeWidth={1.75} /></span>
 }

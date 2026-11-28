@@ -17,7 +17,7 @@ import { cleanEnv, findExecutable } from './env.ts'
 import { JsonRpcPeer, wireLines } from './jsonrpc.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { LaunchSpec } from './types.ts'
+import type { LaunchSpec, RemoteSpawnTransport } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -62,6 +62,8 @@ export interface CodexSharedServerPoolOptions {
   ownership?: ProviderOwnershipJournal
   featureArgs?: readonly string[]
   directSpawn?: boolean
+  /** Optional remote transport (e.g. SSH stdio relay) — spawns `codex app-server` on the remote host instead of locally. */
+  remote?: RemoteSpawnTransport
 }
 
 interface PoolEntry {
@@ -86,6 +88,7 @@ export class CodexSharedServerPool {
   private readonly ownership: ProviderOwnershipJournal | undefined
   private readonly featureArgs: readonly string[]
   private readonly directSpawn: boolean
+  private readonly remote: RemoteSpawnTransport | undefined
 
   constructor(opts: CodexSharedServerPoolOptions = {}) {
     this.idleStopMs = opts.idleStopMs ?? CODEX_SHARED_IDLE_STOP_MS
@@ -93,17 +96,18 @@ export class CodexSharedServerPool {
     this.ownership = opts.ownership
     this.featureArgs = opts.featureArgs ?? []
     this.directSpawn = opts.directSpawn ?? false
+    this.remote = opts.remote
   }
 
   /** Obtain a ready shared `codex app-server` for `spec`, starting one if no healthy non-draining server exists. */
   async acquire(spec: LaunchSpec, handlers: CodexPoolHandlers): Promise<PooledCodexServer> {
-    const key = codexSpecKey(spec)
+    const key = `${this.remote ? `remote:${this.remote.id}:` : ''}${codexSpecKey(spec)}`
     const group = this.entries.get(key) ?? []
     let entry = group.find((e) => !e.draining && !e.exited)
     if (entry) {
-      this.checkRssAsync(entry)
+      if (!this.remote) this.checkRssAsync(entry)
     } else {
-      entry = this.spawnEntry(key, spec)
+      entry = await this.spawnEntry(key, spec)
       group.push(entry)
       this.entries.set(key, group)
     }
@@ -115,7 +119,26 @@ export class CodexSharedServerPool {
     } catch (err) {
       entry.handlers.delete(handlers)
       this.maybeScheduleIdle(entry)
-      throw err
+      // Fallback: older Codex CLIs (e.g. remote 0.165) may reject experimental featureArgs on launch.
+      if (this.featureArgs.length > 0 && entry.exited) {
+        const retryKey = `${key}:nofeatures`
+        const fallback = await this.spawnEntry(retryKey, spec, false)
+        const retryGroup = this.entries.get(retryKey) ?? []
+        retryGroup.push(fallback)
+        this.entries.set(retryKey, retryGroup)
+        fallback.handlers.add(handlers)
+        try {
+          await fallback.ready
+          if (fallback.exited) throw new Error('codex shared app-server exited before becoming ready')
+          entry = fallback
+        } catch {
+          fallback.handlers.delete(handlers)
+          this.maybeScheduleIdle(fallback)
+          throw err
+        }
+      } else {
+        throw err
+      }
     }
 
     const activeEntry = entry
@@ -156,18 +179,30 @@ export class CodexSharedServerPool {
     return n
   }
 
-  private spawnEntry(key: string, spec: LaunchSpec): PoolEntry {
-    const bin = findExecutable(spec.command)
-    if (!bin) throw Object.assign(new Error(`${spec.command}: not found`), { code: 'NOT_FOUND' })
-    const proc = spawnSupervisedProcess({
-      command: bin,
-      args: [...(spec.args ?? []), ...this.featureArgs, 'app-server', '--listen', 'stdio://'],
-      cwd: process.cwd(),
-      env: cleanEnv(process.env, spec.env ?? {}),
-      lifetime: 'session',
-      closeRequest: 'stdin-end-and-sigterm',
-      direct: this.directSpawn,
-    })
+  private async spawnEntry(key: string, spec: LaunchSpec, withFeatureArgs = true): Promise<PoolEntry> {
+    const args = [...(spec.args ?? []), ...(withFeatureArgs ? this.featureArgs : []), 'app-server', '--listen', 'stdio://']
+    let proc: SupervisedProcess
+    if (this.remote) {
+      const bin = await this.remote.which(spec.command)
+      if (!bin) throw Object.assign(new Error(`${spec.command}: not found on ${this.remote.label}`), { code: 'NOT_FOUND' })
+      proc = this.remote.spawn({
+        command: bin,
+        args,
+        env: { ...(spec.env ?? {}) },
+      })
+    } else {
+      const bin = findExecutable(spec.command)
+      if (!bin) throw Object.assign(new Error(`${spec.command}: not found`), { code: 'NOT_FOUND' })
+      proc = spawnSupervisedProcess({
+        command: bin,
+        args,
+        cwd: process.cwd(),
+        env: cleanEnv(process.env, spec.env ?? {}),
+        lifetime: 'session',
+        closeRequest: 'stdin-end-and-sigterm',
+        direct: this.directSpawn,
+      })
+    }
 
     const rpc = new JsonRpcPeer((m) => {
       try { proc.child.stdin?.write(`${JSON.stringify(m)}\n`) } catch { /* stream closed */ }

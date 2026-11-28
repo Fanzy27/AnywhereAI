@@ -1,0 +1,328 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  SshTransport,
+  SshRelayManager,
+  buildSshBaseArgs,
+  validateSshTarget,
+  createRemoteFsBridge,
+  buildRemoteDeviceTools,
+  createRemoteDiscoveryBridge,
+} from '../src/remote/index.ts'
+import { createRegisteredAdapter } from '../src/adapters/registry.ts'
+import { FakeHub } from './helpers/fake-hub.ts'
+
+function createFakeSshEnv() {
+  const base = mkdtempSync(join(tmpdir(), 'aa-ssh-relay-'))
+  const remoteHome = join(base, 'remote-home')
+  const remoteBin = join(remoteHome, '.local', 'bin')
+  const remoteWork = join(remoteHome, 'repo')
+  const argLog = join(base, 'ssh-args.jsonl')
+  mkdirSync(remoteBin, { recursive: true })
+  mkdirSync(remoteWork, { recursive: true })
+  mkdirSync(join(remoteHome, '.ssh'), { recursive: true })
+  writeFileSync(join(remoteHome, '.ssh', 'id_ed25519'), 'SECRET-KEY-DO-NOT-READ', 'utf8')
+  writeFileSync(join(remoteWork, 'hello.txt'), 'hello from remote-box\n', 'utf8')
+
+  // Fake remote Claude CLI (`stream-json`)
+  const fakeClaude = join(remoteBin, 'claude')
+  writeFileSync(
+    fakeClaude,
+    `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('claude 2.1.99-remote'); process.exit(0) }
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+send({ type: 'system', subtype: 'init', session_id: 'remote-claude-1', model: 'claude-sonnet-4' })
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.type === 'user') {
+    send({ type: 'control_request', request_id: 'req-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'tu-1', input: { command: 'ls' } } })
+  } else if (msg.type === 'control_response') {
+    const allowed = msg.response?.response?.behavior === 'allow'
+    send({ type: 'assistant', message: { content: [{ type: 'text', text: allowed ? 'remote-claude-approved' : 'remote-claude-denied' }] } })
+    send({ type: 'result', subtype: 'success', is_error: false })
+  }
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeClaude, 0o755)
+
+  // Fake remote Codex CLI (`app-server --listen stdio://`)
+  const fakeCodex = join(remoteBin, 'codex')
+  writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('codex-cli 0.165.0-remote'); process.exit(0) }
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (!m.id) return
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { serverInfo: { name: 'codex-remote' } } })
+  else if (m.method === 'model/list') send({ jsonrpc: '2.0', id: m.id, result: { data: [{ id: 'gpt-5.2', displayName: 'GPT-5.2', isDefault: true }] } })
+  else if (m.method === 'thread/start') send({ jsonrpc: '2.0', id: m.id, result: { thread: { id: 'remote-codex-thr-1' }, model: 'gpt-5.2' } })
+  else if (m.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: m.id, result: { turn: { id: 'turn-1' } } })
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: m.params.threadId, turn: { id: 'turn-1' } } })
+    send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId: m.params.threadId, itemId: 'im-1', delta: 'hello from remote codex' } })
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: m.params.threadId, turn: { id: 'turn-1', status: 'completed' } } })
+  } else send({ jsonrpc: '2.0', id: m.id, result: {} })
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeCodex, 0o755)
+
+  // Fake remote OpenCode ACP CLI (`opencode acp`)
+  const fakeOpenCode = join(remoteBin, 'opencode')
+  writeFileSync(
+    fakeOpenCode,
+    `#!/usr/bin/env node
+import readline from 'node:readline'
+if (process.argv.includes('--version')) { console.log('opencode 1.4.0-remote'); process.exit(0) }
+if (process.argv.includes('models')) { process.stdout.write('anthropic/claude-sonnet-4\\nopenai/gpt-5.2\\n'); process.exit(0) }
+const rl = readline.createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  if (!m.id) return
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'remote-oc-1' } })
+  else if (m.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello from remote opencode' } } } })
+    send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  } else send({ jsonrpc: '2.0', id: m.id, result: {} })
+})
+`,
+    'utf8',
+  )
+  chmodSync(fakeOpenCode, 0o755)
+
+  // Seed remote Claude transcript for remote discovery/import test
+  const remoteClaudeProj = join(remoteHome, '.claude', 'projects', '-remote-repo')
+  mkdirSync(remoteClaudeProj, { recursive: true })
+  writeFileSync(
+    join(remoteClaudeProj, 'remote-ses-42.jsonl'),
+    [
+      JSON.stringify({ type: 'user', sessionId: 'remote-ses-42', cwd: remoteWork, timestamp: '2026-11-28T09:00:00Z', message: { role: 'user', content: 'Deploy service on remote-box' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'remote-ses-42', cwd: remoteWork, timestamp: '2026-11-28T09:00:05Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Deployed cleanly.' }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  )
+
+  // Fake SSH shim: asserts zero port forwarding flags, logs args, executes the final remote command with HOME=remoteHome
+  const fakeSsh = join(base, 'fake-ssh.mjs')
+  writeFileSync(
+    fakeSsh,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(argLog)}, JSON.stringify(args) + '\\n')
+for (const a of args) {
+  if (/^-[LRDW]/.test(a) || /LocalForward|RemoteForward|DynamicForward/i.test(a)) {
+    process.stderr.write('FORBIDDEN PORT FORWARDING FLAG: ' + a + '\\n')
+    process.exit(99)
+  }
+}
+const cmd = args[args.length - 1]
+const child = spawn('/bin/sh', ['-c', cmd], {
+  stdio: 'inherit',
+  env: { ...process.env, HOME: ${JSON.stringify(remoteHome)}, PATH: ${JSON.stringify(remoteBin)} + ':' + (process.env.PATH || '') }
+})
+child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
+`,
+    'utf8',
+  )
+  chmodSync(fakeSsh, 0o755)
+
+  return { base, remoteHome, remoteWork, fakeSsh, argLog }
+}
+
+test('validateSshTarget and buildSshBaseArgs enforce strict non-forwarding compliance', () => {
+  const args = buildSshBaseArgs({ id: 'r1', displayName: 'RemoteBox', host: 'remote-box', user: 'alice', port: 2222 })
+  assert.ok(args.includes('-T'))
+  assert.ok(args.includes('BatchMode=yes'))
+  assert.ok(args.includes('ClearAllForwardings=yes'))
+  assert.ok(!args.some((a) => /^-[LRDW]/.test(a)))
+
+  assert.throws(() => validateSshTarget({ id: 'bad1', displayName: 'x', host: '-oProxyCommand=evil' }))
+  assert.throws(() => validateSshTarget({ id: 'bad2', displayName: 'x', host: 'remote-box', user: '-root' }))
+  assert.throws(() => validateSshTarget({ id: 'bad3', displayName: 'x', host: 'remote-box', port: 99999 }))
+})
+
+test('SshTransport probes remote host and executes Claude, Codex, ACP turns + remote fs/discovery over fake SSH stdio', async () => {
+  const env = createFakeSshEnv()
+  try {
+    const transport = new SshTransport({
+      id: 'relay-1',
+      displayName: 'RemoteBox Test',
+      host: 'remote-box',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    // 1. Probe remote host
+    const probe = await transport.probeHost()
+    assert.equal(probe.ok, true)
+    assert.equal(probe.home, env.remoteHome)
+    const installedIds = probe.agents.filter((a) => a.installed).map((a) => a.id)
+    assert.ok(installedIds.includes('claude'))
+    assert.ok(installedIds.includes('codex'))
+    assert.ok(installedIds.includes('opencode'))
+
+    // 2. Remote Claude turn with approval over SSH stdio
+    const claude = createRegisteredAdapter('claude', { remote: transport })
+    const cSes = await claude.open({ sessionId: 'ses_rc', cwd: env.remoteWork, mode: 'write' })
+    const cTexts: string[] = []
+    let approved = false
+    const cDone = new Promise<void>((resolve) => {
+      cSes.onEvent((e) => {
+        if (e.kind === 'app_request' && !approved) {
+          approved = true
+          void cSes.answer(e.requestId, { decision: 'allow_once' })
+        }
+        if (e.kind === 'text_delta') cTexts.push(e.text)
+        if (e.kind === 'turn_ended') resolve()
+      })
+    })
+    await cSes.prompt('in-1', 'run ls')
+    await cDone
+    assert.equal(cTexts.join(''), 'remote-claude-approved')
+    await claude.dispose()
+
+    // 3. Remote Codex turn over SSH stdio
+    const codex = createRegisteredAdapter('codex', { remote: transport })
+    const xSes = await codex.open({ sessionId: 'ses_rx', cwd: env.remoteWork, mode: 'write' })
+    const xTexts: string[] = []
+    const xDone = new Promise<void>((resolve) => {
+      xSes.onEvent((e) => {
+        if (e.kind === 'text_delta') xTexts.push(e.text)
+        if (e.kind === 'turn_ended') resolve()
+      })
+    })
+    await xSes.prompt('in-1', 'say hi')
+    await xDone
+    assert.equal(xTexts.join(''), 'hello from remote codex')
+    await codex.dispose()
+
+    // 4. Remote ACP (OpenCode) turn + model catalog over SSH stdio
+    const oc = createRegisteredAdapter('opencode', { remote: transport, defaultCwd: env.remoteWork })
+    const cat = await oc.catalog!()
+    assert.deepEqual(cat.models.map((m) => m.id), ['anthropic/claude-sonnet-4', 'openai/gpt-5.2'])
+    const ocSes = await oc.open({ sessionId: 'ses_roc', cwd: env.remoteWork, mode: 'write' })
+    const ocTexts: string[] = []
+    const ocDone = new Promise<void>((resolve) => {
+      ocSes.onEvent((e) => {
+        if (e.kind === 'text_delta') ocTexts.push(e.text)
+        if (e.kind === 'turn_ended') resolve()
+      })
+    })
+    await ocSes.prompt('in-1', 'hi')
+    await ocDone
+    assert.equal(ocTexts.join(''), 'hello from remote opencode')
+    await oc.dispose()
+
+    // 5. Remote filesystem browse / create / tools + security checks
+    const fsBridge = createRemoteFsBridge(transport, env.remoteHome)
+    const browsed = await fsBridge.browse(env.remoteHome, false)
+    assert.ok(browsed.entries.some((e) => e.name === 'repo'))
+    assert.ok(!browsed.entries.some((e) => e.name === '.ssh'))
+    const created = await fsBridge.create('sub-proj', env.remoteWork)
+    assert.ok(created.cwd.endsWith('/sub-proj'))
+    await assert.rejects(() => fsBridge.browse(join(env.remoteHome, '.ssh'), true))
+    await assert.rejects(() => fsBridge.browse('/', false))
+
+    const tools = new Map(buildRemoteDeviceTools(transport, env.remoteHome).map((t) => [t.decl.name, t]))
+    const readRes = (await tools.get('fs.read')!.run({ path: join(env.remoteWork, 'hello.txt') })) as { text: string }
+    assert.equal(readRes.text, 'hello from remote-box\n')
+    await tools.get('fs.write')!.run({ path: join(env.remoteWork, 'written.txt'), content: 'atomic ok' })
+    assert.equal(readFileSync(join(env.remoteWork, 'written.txt'), 'utf8'), 'atomic ok')
+    await assert.rejects(() => tools.get('fs.read')!.run({ path: join(env.remoteHome, '.ssh', 'id_ed25519') }))
+
+    // 6. Remote external session discovery & full-history import
+    const discovery = createRemoteDiscoveryBridge(transport, env.remoteHome, ['claude', 'codex'])
+    const found = await discovery.discover({ limit: 20 })
+    assert.equal(found.length, 1)
+    assert.equal(found[0]!.engineRef, 'remote-ses-42')
+    const imported = await discovery.importHistory({
+      agentId: 'claude',
+      engineRef: 'remote-ses-42',
+      sessionId: 'ses_remote_imp',
+      maxEvents: 100,
+      maxBytes: 500_000,
+    })
+    assert.ok(imported.events.some((e) => e.kind === 'user_message' && e.input === 'Deploy service on remote-box'))
+    assert.ok(imported.events.some((e) => e.kind === 'text_delta' && e.text === 'Deployed cleanly.'))
+
+    // 7. Verify EVERY single ssh invocation passed ClearAllForwardings=yes and ZERO -L/-R/-D
+    const logged = readFileSync(env.argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[])
+    assert.ok(logged.length >= 10)
+    for (const call of logged) {
+      assert.ok(call.includes('ClearAllForwardings=yes'))
+      assert.ok(call.includes('BatchMode=yes'))
+      assert.ok(!call.some((a) => /^-[LRDW]/.test(a)))
+    }
+  } finally {
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SshRelayManager pairs, connects, declares ssh-relay metadata on Hub, and cleanly disconnects/removes', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-SSH-1234')
+  try {
+    const stateDir = join(env.base, 'relay-state')
+    const mgr = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-SSH-1234',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    const added = mgr.add({ displayName: 'RemoteBox Container', host: 'remote-box', agents: ['claude', 'opencode'], autoConnect: true })
+    assert.equal(added.state, 'disconnected')
+
+    const connected = await mgr.connect(added.id)
+    assert.equal(connected.state, 'online')
+    assert.ok(connected.deviceId)
+
+    // Wait for hello to arrive at FakeHub
+    const deadline = Date.now() + 5_000
+    while (hub.hellos.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.ok(hub.hellos.length >= 1)
+    const hello = hub.hellos[0]!['node'] as {
+      device: { name: string }
+      meta?: Record<string, unknown>
+      agents: Array<{ id: string }>
+    }
+    assert.equal(hello.device.name, 'RemoteBox Container')
+    assert.equal(hello.meta?.['transport'], 'ssh-relay')
+    assert.equal(hello.meta?.['relayedBy'], 'dev_local_mac')
+    assert.equal(hello.meta?.['sshHost'], 'remote-box')
+    assert.ok(hello.agents.some((a) => a.id === 'claude'))
+    assert.ok(hello.agents.some((a) => a.id === 'opencode'))
+
+    await mgr.disconnect(added.id)
+    assert.equal(mgr.list()[0]!.state, 'disconnected')
+
+    const removed = await mgr.remove(added.id)
+    assert.equal(removed.removed, true)
+    assert.equal(mgr.list().length, 0)
+  } finally {
+    await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})

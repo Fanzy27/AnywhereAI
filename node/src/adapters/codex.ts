@@ -17,7 +17,7 @@ import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport } from './types.ts'
 
 const SANDBOX = { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' } as const
 
@@ -1009,6 +1009,8 @@ export interface CodexAdapterOptions {
   rssCeilingKb?: number
   ownership?: ProviderOwnershipJournal
   pool?: CodexSharedServerPool
+  /** Optional remote transport (e.g. SSH stdio relay) to run `codex app-server` on a remote host. */
+  remote?: RemoteSpawnTransport
 }
 
 export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOptions = {}): AgentAdapter {
@@ -1017,6 +1019,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
     ...(options.serverIdleStopMs !== undefined ? { idleStopMs: options.serverIdleStopMs } : {}),
     ...(options.rssCeilingKb !== undefined ? { rssCeilingKb: options.rssCeilingKb } : {}),
     ...(options.ownership ? { ownership: options.ownership } : {}),
+    ...(options.remote ? { remote: options.remote } : {}),
   })
   const host = new CodexHost(spec, pool)
   const idleMs = options.idleReclaimMs ?? 600_000
@@ -1024,6 +1027,13 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
   return {
     kind: 'codex',
     async detect(): Promise<DetectResult> {
+      if (options.remote) {
+        const path = await options.remote.which(spec.command)
+        if (!path) return { found: false, signedIn: 'unknown' }
+        const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+        const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+        return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
+      }
       const path = findExecutable(spec.command)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
       const { version } = await probeVersion(path)
@@ -1076,6 +1086,17 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       })
       return r.text
     },
+    async syncTitle(engineRef: string, title: string): Promise<boolean> {
+      const clean = title.trim().slice(0, 200)
+      if (!engineRef || !clean) return false
+      try {
+        const rpc = await host.ensure()
+        await rpc.request('thread/name/set', { threadId: engineRef, name: clean }, { timeout: 10_000 })
+        return true
+      } catch {
+        return false
+      }
+    },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const rpc = await host.ensure()
       const s = new CodexSession(opts.sessionId, host, idleMs)
@@ -1102,11 +1123,27 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
           s.emit({ kind: 'notice', tone: 'warn', code: 'E_CODEX_RESUME_FALLBACK', text: `Could not resume thread ${opts.engineRef}; started a fresh thread (${detail.slice(0, 160)})` })
         }
       }
-      const r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+      // Mark `threadSource: 'user'` so Codex Desktop recognizes sessions created here as normal user threads;
+      // fall back cleanly if an older `codex app-server` rejects the newer parameter.
+      let r: { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+      try {
+        r = (await rpc.request('thread/start', { ...params, threadSource: 'user' }, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/unknown field|invalid params|-32602|threadSource/i.test(msg)) {
+          r = (await rpc.request('thread/start', params, { timeout: 60_000 })) as { thread?: { id?: string }; threadId?: string; model?: string } | undefined
+        } else {
+          host.forget(s)
+          throw err
+        }
+      }
       if (typeof r?.model === 'string') s.model = r.model
       const id = r?.thread?.id ?? r?.threadId
       if (id === undefined) { host.forget(s); throw new Error('thread/start returned no id') }
       host.claimRootThread(s, id)
+      if (opts.title && opts.title.trim()) {
+        void rpc.request('thread/name/set', { threadId: id, name: opts.title.trim().slice(0, 200) }, { timeout: 10_000 }).catch(() => undefined)
+      }
       return s
     },
     dispose(): Promise<void> { return host.close() },

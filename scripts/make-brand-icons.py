@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MASTER = Image.open(os.path.join(ROOT, 'docs/frontend/brand/anywhereai-icon-master.png')).convert('RGB')
-INK = (40, 54, 84)  # --brand-ink #283654
+PAPER = (243, 239, 225)  # Quiet Cat warm ivory paper #F3EFE1
 
 def out(rel, im):
     p = os.path.join(ROOT, rel)
@@ -63,8 +63,8 @@ def padded(size, scale):
 MARK_SVG = open(os.path.join(ROOT, 'docs/frontend/brand/anywhereai-mark.svg')).read()
 
 def line(size, rgb, stroke=1.6):
-    """The vector line mark in one colour on transparent (tray templates, Android notification icon)."""
-    svg = MARK_SVG.replace('currentColor', '#%02x%02x%02x' % rgb).replace('stroke-width="1.6"', f'stroke-width="{stroke}"')
+    """The vector silhouette mark in one colour on transparent (tray templates, Android notification icon)."""
+    svg = MARK_SVG.replace('currentColor', '#%02x%02x%02x' % rgb)
     png = subprocess.run(['rsvg-convert', '-w', str(size), '-h', str(size)], input=svg.encode(), capture_output=True, check=True).stdout
     return Image.open(io.BytesIO(png)).convert('RGBA')
 
@@ -90,5 +90,5 @@ if os.path.isdir(os.path.join(ROOT, res)):
         out(f'{res}/drawable-{d}/ic_stat_icon.png', line(s, (255, 255, 255), stroke=2))
     bg = os.path.join(ROOT, res, 'values/ic_launcher_background.xml')
     with open(bg, 'w') as f:
-        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#283654</color>\n</resources>\n')
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#F3EFE1</color>\n</resources>\n')
 print('brand icons written')

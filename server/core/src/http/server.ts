@@ -227,7 +227,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
     const r = await hub.db.query<{
       id: string; name: string; platform: string; created_at: number; revoked_at: number | null;
       info: { client?: { kind?: string }; app?: { name?: string }; internal?: boolean } | null;
-      node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[] } | null;
+      node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[]; meta?: Record<string, unknown> } | null;
       has_device_token: boolean; has_user_client_token: boolean; has_agent_token: boolean; last_used_at: number | null;
     }>(
       `SELECT d.id, d.name, d.platform, d.created_at, d.revoked_at, d.info, d.node_hello,
@@ -258,8 +258,20 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
         // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
         tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
         agents: d.node_hello?.agents ?? [],
+        ...(d.node_hello?.meta ? { meta: d.node_hello.meta } : {}),
       }
     }) }
+  })
+  app.get('/api/v1/devices/:id/external-sessions', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({
+      agentId: Id.optional(),
+      cwd: z.string().max(4_096).optional(),
+      query: z.string().max(500).optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+    }), req.query ?? {})
+    return hub.discoverExternalSessions(id, q)
   })
   app.post('/api/v1/devices/:id/revoke', async (req) => {
     const p = await clientAuth(req, 'full')
@@ -370,8 +382,8 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
 
   app.get('/api/v1/agents', async (req) => {
     await clientAuth(req)
-    const r = await hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[] } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)
-    return { agents: r.rows.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => ({ ...a, deviceId: d.id, deviceName: d.name, deviceOnline: hub.isOnline(d.id) }))) }
+    const r = await hub.db.query<{ id: string; name: string; node_hello: { agents?: Record<string, unknown>[]; meta?: Record<string, unknown> } | null }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)
+    return { agents: r.rows.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => ({ ...a, deviceId: d.id, deviceName: d.name, deviceOnline: hub.isOnline(d.id), ...(d.node_hello?.meta ? { deviceMeta: d.node_hello.meta } : {}) }))) }
   })
 /** `?deviceId=` disambiguates agent ids, which are device-local (`codex` exists on several devices). */
 const CatalogQuery = z.object({ deviceId: Id.optional() })
@@ -496,6 +508,32 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const r = await hub.forkSession(id, b.upToAt)
     await hub.auth.audit(p, 'session.fork', 'session', id, { forked: r.session.id })
     void reply.status(201)
+    return r
+  })
+  /** Import an external desktop/CLI session with its full conversation history into AnywhereAI. */
+  app.post('/api/v1/sessions/import', async (req, reply) => {
+    const p = await clientAuth(req, 'write')
+    const b = parse(z.object({
+      deviceId: Id,
+      agentId: Id,
+      engineRef: z.string().min(1).max(500),
+      cwd: z.string().max(4_096).optional(),
+      title: z.string().max(500).optional(),
+      permissionMode: z.enum(['read', 'write', 'full']).optional(),
+      sourceStore: z.string().max(100).optional(),
+    }), req.body ?? {})
+    const r = await hub.importExternalSession(b)
+    await hub.auth.audit(p, 'session.import', 'session', r.session.id, { deviceId: b.deviceId, agentId: b.agentId, importedEvents: r.importedEvents })
+    void reply.status(r.alreadyImported ? 200 : 201)
+    return r
+  })
+  /** Incrementally sync new turns written outside AnywhereAI (e.g. in Claude/Codex Desktop) into this session. */
+  app.post('/api/v1/sessions/:id/sync-external', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(z.object({ sourceStore: z.string().max(100).optional() }), req.body ?? {})
+    const r = await hub.syncExternalSession(id, b)
+    await hub.auth.audit(p, 'session.sync_external', 'session', id, { importedEvents: r.importedEvents })
     return r
   })
 

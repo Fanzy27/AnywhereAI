@@ -23,7 +23,8 @@ function registerDeviceIpc(deps) {
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged))
     return mod.createDeviceManager({
       userDataDir: app.getPath('userData'), programDir: path.dirname(app.getAppPath()), appVersion: app.getVersion(), platform: process.platform,
-      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
+      homeDir: app.getPath('home'),
+      env: deps.setup?.managerEnv ?? process.env, credentialStore: deps.setup?.credentials, configuredAgents: deps.setup?.configuredAgents, discovery: () => deps.setup?.discoveryConfig?.(), vaultSync: deps.setup?.vaultSync, dsh: dshOptions({ dshInstallDir: deps.dshInstallDir || process.env.AA_DSH_INSTALL }),
     })
   })())
 

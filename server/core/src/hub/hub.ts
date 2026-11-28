@@ -399,10 +399,21 @@ export class Hub {
       let titleMeta: SessionMeta | undefined
       if (patch.title !== undefined) titleMeta = await this.store.patchTitle(sessionId, patch.title)
       const deviceFields = patch.permissionMode !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.cwd !== undefined || patch.noProject !== undefined
-      if (!deviceFields) return { session: titleMeta ?? (await this.store.getMeta(sessionId)) as SessionMeta }
+      if (!deviceFields) {
+        // Best-effort title sync back to native desktop/CLI stores (Codex thread/name/set, Claude custom-title)
+        // via a fire-and-forget notification so title-only PATCH remains hub-owned and never invokes `node.session.configure`.
+        if (patch.title !== undefined && s.device_id) {
+          const link = this.links.get(s.device_id)
+          if (link?.isOpen) {
+            try { link.notify('node.session.title_sync', { sessionId, title: patch.title }) } catch { /* best-effort */ }
+          }
+        }
+        return { session: titleMeta ?? (await this.store.getMeta(sessionId)) as SessionMeta }
+      }
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
       const result = await this.callDevice(s.device_id, 'node.session.configure', {
         sessionId,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
         ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
@@ -442,6 +453,195 @@ export class Hub {
     this.catalogs.set(key, { at: now, value })
     if (this.catalogs.size > 500) for (const [k, v] of this.catalogs) if (now - v.at >= 60_000) this.catalogs.delete(k)
     return value
+  }
+
+  // ── external session discovery & full-history import (bidirectional session interoperability) ───────────────
+  async discoverExternalSessions(
+    deviceId: string,
+    query: { agentId?: string; cwd?: string; query?: string; limit?: number } = {},
+  ): Promise<ResultOf<'node.session.discover'>> {
+    const dev = await this.auth.getDevice(deviceId)
+    if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    const res = await this.callDevice(
+      deviceId,
+      'node.session.discover',
+      {
+        ...(query.agentId ? { agentId: query.agentId } : {}),
+        ...(query.cwd ? { cwd: query.cwd } : {}),
+        ...(query.query ? { query: query.query } : {}),
+        limit: query.limit ?? 50,
+      },
+      25_000,
+    )
+    const rows = (await this.db.query<{ id: string; agent_id: string; engine_ref: string }>(
+      `SELECT id, agent_id, engine_ref FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
+      [deviceId],
+    )).rows
+    const existingByRef = new Map<string, string>()
+    for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, r.id)
+    return {
+      sessions: res.sessions.map((s) => {
+        const linked = existingByRef.get(`${s.agentId}\u0000${s.engineRef}`) ?? s.importedSessionId
+        return { ...s, ...(linked ? { importedSessionId: linked } : {}) }
+      }),
+    }
+  }
+
+  async importExternalSession(input: {
+    deviceId: string
+    agentId: string
+    engineRef: string
+    cwd?: string
+    title?: string
+    permissionMode?: 'read' | 'write' | 'full'
+    sourceStore?: string
+  }): Promise<{ session: SessionMeta; importedEvents: number; duplicates: number; truncated: boolean; alreadyImported: boolean }> {
+    const dev = await this.auth.getDevice(input.deviceId)
+    if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    if (!this.isOnline(input.deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: input.deviceId })
+
+    // If this (deviceId, agentId, engineRef) is already imported and unarchived, perform incremental sync instead of duplicating.
+    const existing = (await this.db.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND engine_ref=$3 AND state <> 'archived' ORDER BY last_at DESC LIMIT 1`,
+      [input.deviceId, input.agentId, input.engineRef],
+    )).rows[0]
+    if (existing) {
+      const synced = await this.syncExternalSession(existing.id, { ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}) })
+      return { ...synced, alreadyImported: true }
+    }
+
+    const sessionId = newId('ses')
+    // Pull page 1 FIRST so we obtain authoritative cwd/title/model AND let Codex Desktop mirror copy the thread
+    // into the CLI's active CODEX_HOME before `openSession` calls `thread/resume`.
+    const firstPage = await this.callDevice(
+      input.deviceId,
+      'node.session.import_history',
+      {
+        agentId: input.agentId,
+        engineRef: input.engineRef,
+        sessionId,
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
+        maxEvents: 300,
+        maxBytes: 550_000,
+      },
+      45_000,
+    )
+
+    const permissionMode = input.permissionMode ?? 'write'
+    const opened = await this.openSession({
+      deviceId: input.deviceId,
+      agentId: input.agentId,
+      mode: 'resume',
+      engineRef: input.engineRef,
+      sessionId,
+      ...(input.cwd || firstPage.cwd ? { cwd: input.cwd ?? firstPage.cwd } : {}),
+      ...(input.title || firstPage.title ? { title: input.title ?? firstPage.title } : {}),
+      ...(firstPage.model ? { model: firstPage.model } : {}),
+      startedBy: 'device',
+      permissionMode,
+      writes: permissionMode !== 'read',
+    })
+
+    let importedEvents = 0
+    let duplicates = 0
+    let truncated = firstPage.truncated
+    let page = firstPage
+
+    for (let i = 0; i < 10; i++) {
+      if (page.events.length > 0) {
+        const appended = await this.store.append(input.deviceId, opened.session.id, page.events as SessionEventDraft[])
+        importedEvents += appended.accepted
+        duplicates += appended.duplicates
+      }
+      if (!page.hasMore) {
+        truncated = firstPage.truncated && !firstPage.hasMore
+        break
+      }
+      truncated = true
+      page = await this.callDevice(
+        input.deviceId,
+        'node.session.import_history',
+        {
+          agentId: input.agentId,
+          engineRef: input.engineRef,
+          sessionId: opened.session.id,
+          ...(input.cwd || firstPage.cwd ? { cwd: input.cwd ?? firstPage.cwd } : {}),
+          ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
+          afterSourceSeq: page.nextSourceSeq,
+          maxEvents: 300,
+          maxBytes: 550_000,
+        },
+        45_000,
+      )
+    }
+
+    const meta = (await this.store.getMeta(opened.session.id)) ?? opened.session
+    this.fanout.publish(meta.id, { type: 'meta', session: meta })
+    return { session: meta, importedEvents, duplicates, truncated, alreadyImported: false }
+  }
+
+  async syncExternalSession(
+    sessionId: string,
+    opts: { sourceStore?: string } = {},
+  ): Promise<{ session: SessionMeta; importedEvents: number; duplicates: number; truncated: boolean }> {
+    const s = await this.store.require(sessionId)
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    if (!s.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engineRef to sync')
+
+    const importStream = `import:${s.engine_ref}`
+    const maxRow = (await this.db.query<{ max_seq: string | number | null }>(
+      `SELECT MAX(source_seq) AS max_seq FROM session_events WHERE session_id=$1 AND source_stream=$2`,
+      [sessionId, importStream],
+    )).rows[0]
+    let afterSourceSeq = maxRow?.max_seq !== null && maxRow?.max_seq !== undefined ? Number(maxRow.max_seq) : undefined
+    let importedEvents = 0
+    let duplicates = 0
+    let truncated = false
+    let latestTitle: string | undefined
+
+    for (let i = 0; i < 10; i++) {
+      const page = await this.callDevice(
+        s.device_id,
+        'node.session.import_history',
+        {
+          agentId: s.agent_id,
+          engineRef: s.engine_ref,
+          sessionId,
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(opts.sourceStore ? { sourceStore: opts.sourceStore } : {}),
+          ...(afterSourceSeq !== undefined ? { afterSourceSeq } : {}),
+          maxEvents: 300,
+          maxBytes: 550_000,
+        },
+        45_000,
+      )
+      if (page.title) latestTitle = page.title
+      if (page.events.length > 0) {
+        const appended = await this.store.append(s.device_id, sessionId, page.events as SessionEventDraft[])
+        importedEvents += appended.accepted
+        duplicates += appended.duplicates
+      }
+      if (!page.hasMore) {
+        truncated = page.truncated
+        break
+      }
+      truncated = true
+      afterSourceSeq = page.nextSourceSeq
+    }
+
+    if (latestTitle && (s.title_source === 'default' || s.title_source === 'auto')) {
+      await this.store.upsertSession(s.device_id, {
+        ...(await this.store.getMeta(sessionId))!,
+        title: latestTitle.slice(0, 500),
+        titleSource: 'engine',
+      })
+    }
+    const meta = (await this.store.getMeta(sessionId))!
+    this.fanout.publish(meta.id, { type: 'meta', session: meta })
+    return { session: meta, importedEvents, duplicates, truncated }
   }
 
   // ── user-facing native session fork ──────────────────────────────────────────────────────────────────────────

@@ -1,12 +1,15 @@
-// Settings preferences: a tiny external store persisted to localStorage (demo).
+// Settings preferences: a tiny external store persisted to localStorage (web) or Electron userData (`window.aaPreferences`).
 // Every change is applied immediately; `setPrefs(patch, flashId)` also lights the inline "saved" tick next to that control.
 import { useSyncExternalStore } from 'react'
 import { DEFAULT_PACK, PACK_IDS, type PackId } from '../../presets'
+import type { AccentId, Lang, ThemePref } from '../../data/types'
 
 export type Autonomy = 'ask' | 'auto' | 'notify'
 export type TierPick = 'read' | 'act' | 'control'
 export type FontSize = 'sm' | 'md' | 'lg'
 export type DocType = 'project' | 'daily' | 'person' | 'paper' | 'note' | 'skip'
+
+export const ACCENT_IDS: readonly AccentId[] = ['ink', 'terracotta', 'sage', 'cobalt', 'iris']
 
 export interface Prefs {
   digests: 1 | 2 | 3
@@ -20,13 +23,28 @@ export interface Prefs {
   screening: Record<string, boolean>
   retention: 7 | 30 | 90
   fontSize: FontSize
+  /** Persisted interface look (also mirrors to localStorage so Electron random loopback origins keep preferences). */
+  accent: AccentId
+  theme?: ThemePref
+  lang?: Lang
   docLang: 'zh' | 'en' | 'ui'
   agentLang: 'zh' | 'en' | 'ui'
   importMap: Record<string, DocType>
   archiveCleared: boolean
   onboardingDone: boolean
   /** Non-secret draft; an interrupted installation resumes at this step. */
-  setup: { version: number; step: number; mode: 'local' | 'remote'; serverUrl: string; selectedAgents: string[]; modelDeferred: boolean; agentsDeferred: boolean; documentTypes: string[] }
+  setup: {
+    version: number
+    step: number
+    mode: 'local' | 'remote'
+    serverUrl: string
+    selectedAgents: string[]
+    modelDeferred: boolean
+    agentsDeferred: boolean
+    documentTypes: string[]
+    dailyEnabled: boolean
+    dailyTime: string
+  }
   /** chosen starter pack (src/presets); the pack is the source of truth for "reset to defaults" */
   pack: PackId
   /** the pack's documents were written once (first run / skip). Switching later goes through Settings → Home. */
@@ -50,12 +68,24 @@ export const defaults: Prefs = {
   screening: {},
   retention: 30,
   fontSize: 'md',
+  accent: 'ink',
   docLang: 'ui',
   agentLang: 'ui',
   importMap: { Projects: 'project', Daily: 'daily', People: 'person', Papers: 'paper', Misc: 'note' },
   archiveCleared: false,
   onboardingDone: false,
-  setup: { version: 2, step: 1, mode: 'remote', serverUrl: '', selectedAgents: [], modelDeferred: false, agentsDeferred: false, documentTypes: ['project', 'daily', 'note', 'tasks', 'paper', 'person'] },
+  setup: {
+    version: 4,
+    step: 1,
+    mode: 'remote',
+    serverUrl: '',
+    selectedAgents: [],
+    modelDeferred: false,
+    agentsDeferred: false,
+    documentTypes: ['project', 'daily', 'note', 'tasks', 'paper', 'person'],
+    dailyEnabled: true,
+    dailyTime: '22:30',
+  },
   pack: DEFAULT_PACK,
   packApplied: false,
 }
@@ -69,6 +99,8 @@ const load = (): Prefs => {
     p.setup = { ...defaults.setup, ...p.setup }
     if (!Number.isInteger(p.setup.step) || p.setup.step < 1 || p.setup.step > 6) p.setup.step = 1
     if (!(PACK_IDS as readonly string[]).includes(p.pack)) p.pack = DEFAULT_PACK      // e.g. the retired 'minimal' pack
+    if (!(ACCENT_IDS as readonly string[]).includes(p.accent)) p.accent = 'ink'
+    if (typeof p.setup.dailyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(p.setup.dailyTime)) p.setup.dailyTime = '22:30'
     return p
   } catch { return defaults }
 }
@@ -82,6 +114,10 @@ export const applyFontSize = (s: FontSize) => {
   document.documentElement.style.fontSize = FONT_PX[s]
   if (s === 'md') delete document.documentElement.dataset.fontSize
   else document.documentElement.dataset.fontSize = s
+}
+export const applyAccent = (accent: AccentId) => {
+  if (accent === 'ink') delete document.documentElement.dataset.accent
+  else document.documentElement.dataset.accent = accent
 }
 
 /* ---- "saved" tick ---- */

@@ -2,21 +2,31 @@
 import { Card, Segmented } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import type { Lang, ThemePref } from '../../data/types'
+import type { Lang } from '../../data/types'
 import { applyFontSize, setPrefs, usePrefs, type FontSize } from './prefs'
+import { AccentSwatchPicker, ThemeModePicker } from './lookControls'
 import { Row } from './shared'
 
 export function Appearance() {
   const t = useT()
-  const { theme, setTheme, lang, setLang } = useStore()
+  const { theme, setTheme, accent, setAccent, lang, setLang } = useStore()
   const p = usePrefs()
   return (
     <div className="settings-stack">
       <Card className="settings-card">
         <Row label={t('settings.look.theme')} hint={t('settings.look.theme.hint')} savedId="theme">
-          <Segmented<ThemePref> label={t('settings.look.theme')} value={theme}
-            options={[{ value: 'system', label: t('settings.look.theme.system') }, { value: 'light', label: t('settings.look.theme.light') }, { value: 'dark', label: t('settings.look.theme.dark') }]}
-            onChange={(v) => { setTheme(v); setPrefs({}, 'theme') }} />
+          <ThemeModePicker
+            label={t('settings.look.theme')}
+            value={theme}
+            onChange={(v) => { setTheme(v); setPrefs({}, 'theme') }}
+          />
+        </Row>
+        <Row label={t('settings.look.accent')} hint={t('settings.look.accent.hint')} savedId="accent">
+          <AccentSwatchPicker
+            label={t('settings.look.accent')}
+            value={accent}
+            onChange={(v) => { setAccent(v); setPrefs({}, 'accent') }}
+          />
         </Row>
         <Row label={t('settings.look.lang')} hint={t('settings.look.lang.hint')} savedId="lang">
           <Segmented<Lang> label={t('settings.look.lang')} value={lang}

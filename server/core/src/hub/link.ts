@@ -284,7 +284,7 @@ export class DeviceLink {
     })
   }
 
-  notify(method: 'node.auth.revoked' | 'node.hub.closing', params: JsonValue): void { this.send({ type: 'notification', method, params }) }
+  notify(method: 'node.auth.revoked' | 'node.hub.closing' | 'node.session.title_sync', params: JsonValue): void { this.send({ type: 'notification', method, params }) }
 
   /** false = nothing was written (closed, over buffer cap, or encode failure). */
   private send(frame: Frame): boolean {

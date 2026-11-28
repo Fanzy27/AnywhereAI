@@ -58,9 +58,71 @@ export const SessionConfigureParamsSchema = looseObject({
   /** Switch the working directory / project without opening a new session. `null` = device default directory. */
   cwd: z.string().max(4_096).nullable().optional(),
   noProject: z.boolean().optional(),
+  /** Sync a renamed title back to the native engine / desktop app store when supported. */
+  title: z.string().min(1).max(500).optional(),
 })
 /** `null` means "leave unchanged"; the hub fills it before forwarding, so devices see a plain value. */
 export type SessionConfigureParams = z.infer<typeof SessionConfigureParamsSchema>
+
+// ── external session discovery & full-history import (session interoperability) ──────────────────────────────────
+export const ExternalSessionItemSchema = looseObject({
+  agentId: Id,
+  engine: z.string().min(1).max(60),
+  engineRef: z.string().min(1).max(500),
+  title: z.string().max(500),
+  cwd: z.string().max(4_096).optional(),
+  model: z.string().max(200).optional(),
+  createdAt: EpochMs.optional(),
+  lastAt: EpochMs.optional(),
+  messageCount: z.number().int().min(0).optional(),
+  /** Native storage source identifier, e.g. 'claude-code', 'codex-desktop', 'codex-cli', 'opencode', 'acp-rpc'. */
+  sourceStore: z.string().max(100).optional(),
+  /** Human-friendly source label, e.g. 'Codex Desktop (~/.codex)'. */
+  sourceLabel: z.string().max(200).optional(),
+  /** Platform sessionId if this engineRef is already imported/linked on this device. */
+  importedSessionId: Id.optional(),
+  /** Whether full history import is available (false = metadata attach only). */
+  canImportHistory: z.boolean().optional(),
+})
+export type ExternalSessionItem = z.infer<typeof ExternalSessionItemSchema>
+
+export const SessionDiscoverParamsSchema = looseObject({
+  agentId: Id.optional(),
+  cwd: z.string().max(4_096).optional(),
+  query: z.string().max(500).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+})
+export const SessionDiscoverResultSchema = looseObject({
+  sessions: z.array(ExternalSessionItemSchema).max(200),
+})
+
+export const SessionImportHistoryParamsSchema = looseObject({
+  agentId: Id,
+  engineRef: z.string().min(1).max(500),
+  sessionId: Id,
+  cwd: z.string().max(4_096).optional(),
+  sourceStore: z.string().max(100).optional(),
+  /** Incremental catch-up: only return events whose source.seq > afterSourceSeq. */
+  afterSourceSeq: z.number().int().min(0).optional(),
+  maxEvents: z.number().int().min(1).max(LIMITS.maxBatchEvents).default(300),
+  /** Soft UTF-8 byte budget per page so the response stays comfortably below LIMITS.maxFrameBytes. */
+  maxBytes: z.number().int().min(16_384).max(800_000).default(550_000),
+})
+export const SessionImportHistoryResultSchema = looseObject({
+  title: z.string().max(500).optional(),
+  cwd: z.string().max(4_096).optional(),
+  model: z.string().max(200).optional(),
+  createdAt: EpochMs.optional(),
+  lastAt: EpochMs.optional(),
+  events: z.array(AppendDraft).max(LIMITS.maxBatchEvents),
+  /** Highest source.seq returned in this page (or afterSourceSeq when empty). */
+  nextSourceSeq: z.number().int().min(0),
+  hasMore: z.boolean(),
+  truncated: z.boolean(),
+  totalMessages: z.number().int().min(0).optional(),
+  /** True if the device mirrored the thread into the CLI's active store so native resume works immediately. */
+  mirroredForResume: z.boolean().optional(),
+})
 
 export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() })
 export const SessionStopResultSchema = looseObject({ stopped: z.boolean(), droppedInputs: z.number().int().min(0) })
@@ -199,6 +261,8 @@ export const METHODS = {
   'node.session.configure': m('hub_to_device', SessionConfigureParamsSchema, SessionOpenResultSchema, 'device', true),
   'node.ping': m('hub_to_device', PingParamsSchema, PingResultSchema, 'device', false),
   'node.session.list': m('hub_to_device', SessionListParamsSchema, SessionListResultSchema, 'device', false),
+  'node.session.discover': m('hub_to_device', SessionDiscoverParamsSchema, SessionDiscoverResultSchema, 'device', false),
+  'node.session.import_history': m('hub_to_device', SessionImportHistoryParamsSchema, SessionImportHistoryResultSchema, 'device', false),
   'node.session.open': m('hub_to_device', SessionOpenParamsSchema, SessionOpenResultSchema, 'device', true),
   'node.session.send': m('hub_to_device', DeliverParamsSchema, DeliverResultSchema, 'device', true),
   'node.session.withdraw': m('hub_to_device', WithdrawParamsSchema, WithdrawResultSchema, 'device', true),
@@ -241,6 +305,7 @@ export const NOTIFICATIONS = {
   'core.queue.update': { direction: 'device_to_hub', params: SessionQueueStateSchema },
   'node.auth.revoked': { direction: 'hub_to_device', params: AuthRevokedParamsSchema },
   'node.hub.closing': { direction: 'hub_to_device', params: HubClosingParamsSchema },
+  'node.session.title_sync': { direction: 'hub_to_device', params: looseObject({ sessionId: Id, title: z.string().min(1).max(500) }) },
 } as const satisfies Record<string, { direction: Direction; params: z.ZodType }>
 export type NotificationName = keyof typeof NOTIFICATIONS
 export function isKnownNotification(name: string): name is NotificationName { return Object.hasOwn(NOTIFICATIONS, name) }

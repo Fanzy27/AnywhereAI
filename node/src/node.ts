@@ -22,7 +22,20 @@ import { LineageTable } from './discovery/lineage.ts'
 import { DigestLedger } from './digest.ts'
 import { scanClaudeSessions } from './discovery/claude.ts'
 import { scanCodexSessions } from './discovery/codex.ts'
+import {
+  findClaudeTranscriptFile,
+  findCodexRolloutFile,
+  importClaudeTranscript,
+  importCodexRollout,
+  scanNativeAcpStores,
+} from './discovery/transcript-import.ts'
+import {
+  listCodexStoreSessions,
+  mirrorCodexThread,
+  updateCodexStoreTitle,
+} from './discovery/codex-desktop-sync.ts'
 import type { DiscoveredSession } from './discovery/types.ts'
+import type { ImportedHistoryBatch } from './adapters/types.ts'
 import { deniedDirs } from './locations/validate.ts'
 import { tildify, real, within } from './locations/paths.ts'
 import type { ResolvedLocations } from './locations/resolve.ts'
@@ -31,7 +44,39 @@ import { TerminalRegistry } from './terminal.ts'
 import { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
 import { LocalSourceManager } from './sources/manager.ts'
 
-export interface DiscoveryRoots { claude?: string; codex?: string }
+export interface DiscoveryRoots {
+  claude?: string
+  codex?: string
+  /** Separate Codex Desktop home (e.g. `~/.codex`) when CLI uses a wrapper `CODEX_HOME` (e.g. `~/.codex-gw`). */
+  codexDesktop?: string
+  /** User home directory for scanning native ACP agent stores (OpenCode, CodeBuddy, Qwen Code, etc.). */
+  homeDir?: string
+  /** Auto-sync discovered external sessions to Hub on a timer. Defaults to `true` when discovery roots are provided unless explicitly `false`. */
+  autoSync?: boolean
+  /** Mirror AnywhereAI Codex sessions into `codexDesktop` (`~/.codex`) safely (rollouts + SQLite index only; never touches config.toml/auth.json). */
+  mirrorCodexToDesktop?: boolean
+}
+
+export interface RemoteFsBridge {
+  validateCwd(candidate: string): Promise<string>
+  browse(path: string | undefined, showHidden: boolean): Promise<ResultOf<'node.workspace.browse'>>
+  create(name: string, parent: string | undefined): Promise<{ cwd: string }>
+}
+
+export interface RemoteDiscoveryBridge {
+  discover(params: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>['sessions']>
+  importHistory(params: ParamsOf<'node.session.import_history'>): Promise<ImportedHistoryBatch>
+}
+
+export interface TerminalController {
+  open(p: ParamsOf<'node.terminal.open'> & { cwd: string }): ResultOf<'node.terminal.open'> | Promise<ResultOf<'node.terminal.open'>>
+  read(p: ParamsOf<'node.terminal.read'>): ResultOf<'node.terminal.read'>
+  input(p: ParamsOf<'node.terminal.input'>): ResultOf<'node.terminal.input'>
+  resize(p: ParamsOf<'node.terminal.resize'>): ResultOf<'node.terminal.resize'>
+  close(p: ParamsOf<'node.terminal.close'>): ResultOf<'node.terminal.close'> | Promise<ResultOf<'node.terminal.close'>>
+  closeSession(sessionId: string): Promise<void>
+  closeAll(): Promise<void>
+}
 
 export interface AgentEntry { id: string; adapter: AgentAdapter; name?: string; kind?: string; model?: string; defaultPermission?: 'read' | 'write' | 'full'; /** Server runtimes can emit independently of user sends. Restore their observer on startup. */ eagerResume?: boolean }
 
@@ -67,6 +112,14 @@ export interface DeviceNodeOptions {
   tools?: DeviceTool[]
   /** Optional capabilities advertised in node.hello `meta.capabilities`. */
   capabilities?: string[]
+  /** Extra non-secret metadata merged into `node.hello.meta` (e.g. `{ transport: 'ssh-relay', relayedBy, sshHost }`). */
+  nodeMeta?: Record<string, unknown>
+  /** Optional remote filesystem bridge for relayed virtual devices (e.g. SSH stdio relay). */
+  remoteFs?: RemoteFsBridge
+  /** Optional remote terminal controller for relayed virtual devices. */
+  remoteTerminals?: TerminalController
+  /** Optional remote external-session discovery/import bridge for relayed virtual devices. */
+  remoteDiscovery?: RemoteDiscoveryBridge
   leaseDisconnectMs?: number
   log?: (level: 'debug' | 'info' | 'warn' | 'error', msg: string, fields?: Record<string, unknown>) => void
   backoff?: { baseMs?: number; capMs?: number }
@@ -122,7 +175,7 @@ export class DeviceNode {
   /** Random per PROCESS: the hub uses it to tell a restarted device runtime from a network blip. */
   readonly bootId: string = randomUUID()
   private readonly tools: Map<string, DeviceTool>
-  readonly terminals: TerminalRegistry
+  readonly terminals: TerminalController
   readonly ownership: ProviderOwnershipJournal
   readonly localSources: LocalSourceManager
   private readonly sessionsFile: string
@@ -137,7 +190,7 @@ export class DeviceNode {
 
   constructor(o: DeviceNodeOptions) {
     this.o = o
-    this.terminals = new TerminalRegistry({ homeDir: o.homeDir })
+    this.terminals = o.remoteTerminals ?? new TerminalRegistry({ homeDir: o.homeDir })
     this.ownership = new ProviderOwnershipJournal(o.stateDir, this.bootId)
     this.sessionsFile = join(o.stateDir, 'sessions.json')
     this.workspaceFile = join(o.stateDir, 'workspaces.json')
@@ -183,7 +236,7 @@ export class DeviceNode {
         id: a.id, kind: a.kind ?? 'cli', name: a.name ?? a.id,
         engine: { runtime: a.adapter.kind, ...(engineModel ? { model: engineModel } : {}), ...('version' in d && d.version ? { version: d.version } : {}) },
         state: d.found ? (d.signedIn === 'no' ? 'needs_login' : 'ready') : 'unavailable',
-        capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover && this.o.discovery !== undefined },
+        capabilities: { ...a.adapter.capabilities(), discover: a.adapter.capabilities().discover || this.o.discovery !== undefined || this.o.remoteDiscovery !== undefined },
         defaultPermission: a.defaultPermission ?? this.workspace.permissionMode,
       })
     }
@@ -284,13 +337,283 @@ export class DeviceNode {
       },
       revision: this.revision,
       workspaceDefaults: this.workspaceDefaults(),
-      meta: { capabilities: [...new Set([...(this.o.capabilities ?? []), 'terminal'])], node: 'anywhereai-node/0.1.0', bootId: this.bootId },
+      meta: { ...(this.o.nodeMeta ?? {}), capabilities: [...new Set([...(this.o.capabilities ?? []), 'terminal'])], node: 'anywhereai-node/0.1.0', bootId: this.bootId },
     }
   }
 
   private workspaceDefaults(): { defaultCwd: string; cwd: string; permissionMode: 'read' | 'write' | 'full'; recentProjects: string[] } {
     const cwd = this.o.locations.workspace.path
     return { defaultCwd: cwd, cwd, permissionMode: this.workspace.permissionMode, recentProjects: this.workspace.recentProjects }
+  }
+
+  /** Validate working directory (delegates to remoteFs when running as a relayed virtual device). */
+  private async validateCwd(candidate: string): Promise<string> {
+    if (this.o.remoteFs) return this.o.remoteFs.validateCwd(candidate)
+    return this.sessionCwd(candidate)
+  }
+
+  /** Sync title and/or Codex Desktop mirror back to native desktop/CLI stores (best-effort, never fails a turn). */
+  private syncNativeSession(r: Rec, opts: { titleChanged?: boolean } = {}): void {
+    const ref = r.meta.engineRef
+    if (!ref) return
+    const title = r.meta.title?.trim()
+    if (opts.titleChanged && title && typeof r.agent.adapter.syncTitle === 'function') {
+      void r.agent.adapter.syncTitle(ref, title, r.meta.cwd).catch(() => undefined)
+    }
+    const d = this.o.discovery
+    if (r.agent.adapter.kind === 'codex' && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop) {
+      if (d.mirrorCodexToDesktop) {
+        void mirrorCodexThread({
+          sourceHome: d.codex,
+          targetHome: d.codexDesktop,
+          threadId: ref,
+          ...(title ? { title } : {}),
+          ...(r.meta.cwd ? { cwd: r.meta.cwd } : {}),
+        }).catch(() => undefined)
+      }
+      if (opts.titleChanged && title) {
+        void updateCodexStoreTitle(d.codex, ref, title).catch(() => undefined)
+        if (d.mirrorCodexToDesktop) void updateCodexStoreTitle(d.codexDesktop, ref, title).catch(() => undefined)
+      }
+    }
+  }
+
+  /** Browse external sessions across all native stores + live adapter `listSessions` (on-demand for UI import modal). */
+  async discoverExternalSessions(p: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>> {
+    if (this.o.remoteDiscovery) {
+      const items = await this.o.remoteDiscovery.discover(p)
+      const annotated = items.map((item) => {
+        const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
+        return { ...item, ...(linked ? { importedSessionId: linked } : {}) }
+      })
+      return { sessions: annotated.slice(0, p.limit) }
+    }
+
+    const d = this.o.discovery
+    const byKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
+    const addItem = (item: ResultOf<'node.session.discover'>['sessions'][number]): void => {
+      if (p.agentId && item.agentId !== p.agentId) return
+      if (p.cwd && item.cwd !== p.cwd) return
+      const key = `${item.agentId}\u0000${item.engineRef}`
+      const prev = byKey.get(key)
+      if (!prev || (item.lastAt ?? 0) > (prev.lastAt ?? 0) || (item.canImportHistory && !prev.canImportHistory)) {
+        const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
+        byKey.set(key, {
+          ...prev,
+          ...item,
+          ...(linked ? { importedSessionId: linked } : {}),
+        })
+      }
+    }
+
+    const agentForEngine = (engine: string): string | undefined => {
+      const exact = this.o.agents.find((a) => a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`)
+      return exact?.id
+    }
+
+    // 1. Claude Code on-disk transcripts
+    if (d?.claude) {
+      const claudeAgentId = agentForEngine('claude')
+      if (claudeAgentId && (!p.agentId || p.agentId === claudeAgentId)) {
+        for (const s of scanClaudeSessions({ root: d.claude, maxFiles: 400 })) {
+          if (s.parentEngineRef) continue
+          addItem({
+            agentId: claudeAgentId,
+            engine: 'claude',
+            engineRef: s.engineRef,
+            title: s.title,
+            ...(s.cwd ? { cwd: s.cwd } : {}),
+            ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+            ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+            sourceStore: 'claude-code',
+            sourceLabel: 'Claude Code',
+            canImportHistory: true,
+          })
+        }
+      }
+    }
+
+    // 2. Codex CLI + Codex Desktop stores (supports dual CODEX_HOME like ~/.codex-gw + ~/.codex!)
+    const codexAgentId = agentForEngine('codex')
+    if (codexAgentId && (!p.agentId || p.agentId === codexAgentId)) {
+      const codexStores: Array<{ root: string; id: string; label: string }> = []
+      if (d?.codexDesktop) {
+        codexStores.push({ root: d.codexDesktop, id: 'codex-desktop', label: 'Codex Desktop (~/.codex)' })
+      }
+      if (d?.codex && d.codex !== d.codexDesktop) {
+        codexStores.push({
+          root: d.codex,
+          id: 'codex-cli',
+          label: d.codexDesktop ? `Codex CLI (${basename(d.codex)})` : 'Codex',
+        })
+      }
+      for (const store of codexStores) {
+        const list = await listCodexStoreSessions({ root: store.root, sourceStore: store.id, sourceLabel: store.label, limit: 200 }).catch(() => [])
+        for (const s of list) {
+          if (s.parentEngineRef) continue
+          addItem({
+            agentId: codexAgentId,
+            engine: 'codex',
+            engineRef: s.engineRef,
+            title: s.title,
+            ...(s.cwd ? { cwd: s.cwd } : {}),
+            ...(s.model ? { model: s.model } : {}),
+            ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+            ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+            sourceStore: s.sourceStore ?? store.id,
+            sourceLabel: s.sourceLabel ?? store.label,
+            canImportHistory: s.canImportHistory ?? true,
+          })
+        }
+      }
+    }
+
+    // 3. On-disk ACP native stores (OpenCode, CodeBuddy, Qwen Code, etc.)
+    const scanHome = d?.homeDir ?? this.o.homeDir
+    if (d && scanHome) {
+      for (const s of scanNativeAcpStores(scanHome)) {
+        const aid = agentForEngine(s.engine)
+        if (!aid || (p.agentId && p.agentId !== aid)) continue
+        addItem({
+          agentId: aid,
+          engine: s.engine,
+          engineRef: s.engineRef,
+          title: s.title,
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+          ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+          ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
+          ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+          canImportHistory: s.canImportHistory ?? true,
+        })
+      }
+    }
+
+    // 4. Live RPC `adapter.listSessions()` for ACP agents (or Codex if no local root)
+    for (const entry of this.o.agents) {
+      if (p.agentId && entry.id !== p.agentId) continue
+      if (typeof entry.adapter.listSessions !== 'function') continue
+      if (entry.adapter.kind === 'codex' && (d?.codex || d?.codexDesktop)) continue
+      const live = await entry.adapter.listSessions(p.cwd).catch(() => [])
+      for (const s of live) {
+        if (s.parentEngineRef) continue
+        addItem({
+          agentId: entry.id,
+          engine: s.engine,
+          engineRef: s.engineRef,
+          title: s.title || '(untitled)',
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.model ? { model: s.model } : {}),
+          ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+          ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+          ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
+          ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+          canImportHistory: s.canImportHistory ?? typeof entry.adapter.loadHistory === 'function',
+        })
+      }
+    }
+
+    let items = [...byKey.values()]
+    if (p.query && p.query.trim()) {
+      const q = p.query.trim().toLowerCase()
+      items = items.filter((s) =>
+        s.title.toLowerCase().includes(q) ||
+        (s.cwd?.toLowerCase().includes(q) ?? false) ||
+        s.engineRef.toLowerCase().includes(q) ||
+        (s.sourceLabel?.toLowerCase().includes(q) ?? false) ||
+        s.agentId.toLowerCase().includes(q),
+      )
+    }
+    items.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
+    return { sessions: items.slice(0, p.limit) }
+  }
+
+  /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
+  async importSessionHistory(p: ParamsOf<'node.session.import_history'>): Promise<ResultOf<'node.session.import_history'>> {
+    const agent = this.agent(p.agentId)
+    this.lineage.record(p.sessionId, p.engineRef)
+
+    if (this.o.remoteDiscovery) {
+      const batch = await this.o.remoteDiscovery.importHistory(p)
+      return batch as unknown as ResultOf<'node.session.import_history'>
+    }
+
+    const d = this.o.discovery
+    const importOpts = {
+      sessionId: p.sessionId,
+      engineRef: p.engineRef,
+      ...(p.afterSourceSeq !== undefined ? { afterSourceSeq: p.afterSourceSeq } : {}),
+      maxEvents: p.maxEvents,
+      maxBytes: p.maxBytes,
+    }
+
+    // 1. Claude Code transcript JSONL
+    if (agent.adapter.kind === 'claude' && d?.claude) {
+      const file = findClaudeTranscriptFile(d.claude, p.engineRef)
+      if (file) {
+        return importClaudeTranscript(file, importOpts) as unknown as ResultOf<'node.session.import_history'>
+      }
+    }
+
+    // 2. Codex rollout JSONL (checks both CLI CODEX_HOME and Codex Desktop ~/.codex; mirrors into CLI home for resume!)
+    if (agent.adapter.kind === 'codex') {
+      const preferredRoots: Array<{ root: string; isDesktop: boolean }> = []
+      if (p.sourceStore === 'codex-desktop') {
+        if (d?.codexDesktop) preferredRoots.push({ root: d.codexDesktop, isDesktop: true })
+        if (d?.codex && d.codex !== d.codexDesktop) preferredRoots.push({ root: d.codex, isDesktop: false })
+      } else {
+        if (d?.codex) preferredRoots.push({ root: d.codex, isDesktop: false })
+        if (d?.codexDesktop && d.codexDesktop !== d.codex) preferredRoots.push({ root: d.codexDesktop, isDesktop: true })
+      }
+      for (const candidate of preferredRoots) {
+        const file = findCodexRolloutFile(candidate.root, p.engineRef)
+        if (!file) continue
+        let mirroredForResume = false
+        // If importing from Codex Desktop (~/.codex) while CLI uses a separate CODEX_HOME (e.g. ~/.codex-gw),
+        // mirror the rollout + SQLite index into the CLI's home so `thread/resume` succeeds immediately!
+        if (candidate.isDesktop && d?.codex && d.codex !== candidate.root) {
+          const res = await mirrorCodexThread({
+            sourceHome: candidate.root,
+            targetHome: d.codex,
+            threadId: p.engineRef,
+            ...(p.cwd ? { cwd: p.cwd } : {}),
+            originator: 'anywhereai-node',
+          }).catch(() => ({ mirrored: false, indexedInSqlite: false }))
+          mirroredForResume = res.mirrored
+        }
+        const batch = importCodexRollout(file, importOpts)
+        return { ...batch, ...(mirroredForResume ? { mirroredForResume: true } : {}) } as unknown as ResultOf<'node.session.import_history'>
+      }
+    }
+
+    // 3. ACP adapter native `loadHistory` (via ACP `session/load`)
+    if (typeof agent.adapter.loadHistory === 'function') {
+      const batch = await agent.adapter.loadHistory(p.engineRef, {
+        sessionId: p.sessionId,
+        ...(p.cwd ? { cwd: p.cwd } : {}),
+        ...(p.afterSourceSeq !== undefined ? { afterSourceSeq: p.afterSourceSeq } : {}),
+        maxEvents: p.maxEvents,
+        maxBytes: p.maxBytes,
+      }).catch(() => undefined)
+      if (batch) return batch as unknown as ResultOf<'node.session.import_history'>
+    }
+
+    // 4. Fallback for Claude-compatible ACP stores (CodeBuddy / Qwen Code)
+    const home = d?.homeDir ?? this.o.homeDir
+    if (home) {
+      const storeRoot = agent.id === 'codebuddy' ? join(home, '.codebuddy') : agent.id === 'qwen-code' ? join(home, '.qwen') : undefined
+      if (storeRoot) {
+        const file = findClaudeTranscriptFile(storeRoot, p.engineRef)
+        if (file) return importClaudeTranscript(file, importOpts) as unknown as ResultOf<'node.session.import_history'>
+      }
+    }
+
+    return {
+      events: [],
+      nextSourceSeq: Math.max(0, p.afterSourceSeq ?? 0),
+      hasMore: false,
+      truncated: false,
+    }
   }
 
   /** Workspace paths are local policy; the server supplies a path, never an executable. */
@@ -403,7 +726,7 @@ export class DeviceNode {
     await this.refreshAgents()
     for (const r of this.recs.values()) if (r.agent.eagerResume) await this.ensureOpen(r)
     this.link.start()
-    if (this.o.discovery && (this.o.discoveryIntervalMs ?? 60_000) > 0) {
+    if (this.o.discovery && this.o.discovery.autoSync !== false && (this.o.discoveryIntervalMs ?? 60_000) > 0) {
       this.scanTimer = setInterval(() => { void this.syncDiscovered() }, this.o.discoveryIntervalMs ?? 60_000)
       this.scanTimer.unref()
     }
@@ -424,7 +747,7 @@ export class DeviceNode {
       this.offlineSince = undefined
       clearTimeout(this.leaseTimer)
       for (const r of this.recs.values()) this.pushQueue(r)
-      void this.syncDiscovered()
+      if (this.o.discovery?.autoSync !== false) void this.syncDiscovered()
     } else if (this.offlineSince === undefined && s !== 'idle') {
       this.offlineSince = Date.now()
       clearTimeout(this.leaseTimer)
@@ -562,6 +885,7 @@ export class DeviceNode {
       r.meta.title = title
       r.meta.titleSource = 'auto'
       this.persist()
+      this.syncNativeSession(r, { titleChanged: true })
       void this.link.request('core.session.upsert', { session: r.meta }).catch(() => undefined)
     }).catch(() => { /* untitled is honest; the next turn may ask once more */ })
   }
@@ -609,6 +933,7 @@ export class DeviceNode {
       case 'app_request': this.setState(r, 'waiting_user'); break
       case 'turn_ended': {
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle')
+        this.syncNativeSession(r)
         void r.queue.flush(r.session!).then(() => { r.meta.queued = r.queue.size(); this.pushQueue(r); if (r.session?.state() === 'running') this.setState(r, 'running') })
         break
       }
@@ -685,21 +1010,23 @@ export class DeviceNode {
   private registerHandlers(): void {
     const L = this.link
     L.handle('node.ping', () => ({ serverTime: Date.now() }) as never)
-    L.handle('node.terminal.open', ((p: ParamsOf<'node.terminal.open'>) => {
+    L.handle('node.terminal.open', (async (p: ParamsOf<'node.terminal.open'>) => {
       const r = this.rec(p.sessionId)
       if (r.meta.state === 'archived') throw new ProtocolError('E_FORBIDDEN', 'the session is archived')
-      return this.terminals.open({ ...p, cwd: this.sessionCwd(r.meta.cwd ?? this.o.locations.workspace.path) })
+      const cwd = await this.validateCwd(r.meta.cwd ?? this.o.locations.workspace.path)
+      return this.terminals.open({ ...p, cwd })
     }) as never)
     L.handle('node.terminal.read', ((p: ParamsOf<'node.terminal.read'>) => this.terminals.read(p)) as never)
     L.handle('node.terminal.input', ((p: ParamsOf<'node.terminal.input'>) => this.terminals.input(p)) as never)
     L.handle('node.terminal.resize', ((p: ParamsOf<'node.terminal.resize'>) => this.terminals.resize(p)) as never)
     L.handle('node.terminal.close', ((p: ParamsOf<'node.terminal.close'>) => this.terminals.close(p)) as never)
-    L.handle('node.workspace.list', (() => ({ ...this.workspaceDefaults(), home: this.deviceHome() })) as never)
+    L.handle('node.workspace.list', (() => ({ ...this.workspaceDefaults(), home: this.o.remoteFs ? this.o.homeDir : this.deviceHome() })) as never)
     /**
      * Read-only directory browser over the DEVICE's own filesystem (the device is the authority; the hub never reads
      * local paths). Nothing here has a side effect: it lists, it never creates, adopts or remembers anything.
      */
-    L.handle('node.workspace.browse', ((p: ParamsOf<'node.workspace.browse'>) => {
+    L.handle('node.workspace.browse', (async (p: ParamsOf<'node.workspace.browse'>) => {
+      if (this.o.remoteFs) return this.o.remoteFs.browse(p.path ?? this.o.locations.workspace.path, p.showHidden === true)
       const target = this.browseDir(p.path ?? this.o.locations.workspace.path)
       const parent = this.workspaceParent(target)
       return {
@@ -763,13 +1090,20 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.configure', (async (p: ParamsOf<'node.session.configure'>) => {
       const r = this.rec(p.sessionId)
+      // Title sync is non-disruptive and allowed even while a turn runs.
+      if (p.title !== undefined && p.title.trim() !== '') {
+        r.meta.title = p.title.trim().slice(0, 500)
+        r.meta.titleSource = 'user'
+        this.persist()
+        this.syncNativeSession(r, { titleChanged: true })
+      }
       const isSuper = r.agent.kind === 'super'
       // The Super Agent has one permanent conversation: its model/thinking level ARE user-selectable (same provider
       // catalogue as any other agent), but permissions/project are properties of its host, not of the session.
       if (isSuper && (p.permissionMode !== undefined || p.cwd !== undefined || p.noProject !== undefined)) throw new ProtocolError('E_FORBIDDEN', 'Super Agent permissions and directory are configured on its host')
       const oldCwd = r.meta.cwd ?? this.o.locations.workspace.path
       const oldPermission = r.meta.permissionMode ?? (r.meta.writes ? 'write' : 'read')
-      const nextCwd = p.cwd === undefined ? oldCwd : p.cwd === null ? this.sessionCwd(this.o.locations.workspace.path) : this.sessionCwd(p.cwd)
+      const nextCwd = p.cwd === undefined ? oldCwd : p.cwd === null ? await this.validateCwd(this.o.locations.workspace.path) : await this.validateCwd(p.cwd)
       const nextPermission = p.permissionMode ?? oldPermission
       const nextModel = p.model === undefined ? r.meta.model : p.model === null ? undefined : p.model
       const nextEffort = p.effort === undefined ? r.meta.effort : p.effort === null ? undefined : p.effort
@@ -825,6 +1159,11 @@ export class DeviceNode {
     }) as never)
     L.handle('node.workspace.create', (async (p: ParamsOf<'node.workspace.create'>) => {
       if (p.name === '.' || p.name === '..' || /[\/\\\0]/.test(p.name)) throw new ProtocolError('E_VALIDATION', 'invalid project name')
+      if (this.o.remoteFs) {
+        const res = await this.o.remoteFs.create(p.name, p.parent)
+        this.rememberWorkspace(res.cwd, this.workspace.permissionMode)
+        return res
+      }
       // `parent` = the folder the browser is showing: create exactly one level below it, nothing deeper.
       if (p.parent !== undefined) {
         const parent = this.browseDir(p.parent)
@@ -848,6 +1187,8 @@ export class DeviceNode {
       const found = this.discoveredMetas().filter((m) => m.agentId === p.agentId && (p.cwd === undefined || m.cwd === p.cwd) && !own.some((o) => o.engineRef === m.engineRef))
       return { sessions: [...own, ...found].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, p.limit) }
     }) as never)
+    L.handle('node.session.discover', (async (p: ParamsOf<'node.session.discover'>) => this.discoverExternalSessions(p)) as never)
+    L.handle('node.session.import_history', (async (p: ParamsOf<'node.session.import_history'>) => this.importSessionHistory(p)) as never)
     L.handle('node.session.open', (async (p: ParamsOf<'node.session.open'>) => {
       const agent = this.agent(p.agentId)
       // A worker conversation is an EXTRA conversation, so only a Bot (`server-bot`) may own one; the hub enforces the
@@ -857,7 +1198,7 @@ export class DeviceNode {
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
       const id = p.sessionId ?? `s_${randomUUID()}`
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id && r.meta.id !== id && r.meta.state !== 'archived')) throw new ProtocolError('E_CONFLICT', 'Super Agent has one permanent conversation')
-      const cwd = this.sessionCwd(p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
+      const cwd = await this.validateCwd(p.cwd ?? existing?.meta.cwd ?? this.o.locations.workspace.path)
       const permissionMode = p.permissionMode ?? (p.writes ? 'write' : 'read')
       if ((permissionMode !== 'read') !== p.writes) throw new ProtocolError('E_VALIDATION', 'permissionMode and writes must agree')
       if (p.mode === 'resume' || p.mode === 'attach') {
@@ -1004,7 +1345,7 @@ export class DeviceNode {
         return out.messageId !== undefined ? { messageId: out.messageId } : {}
       } catch (e) { throw this.subagentFailure(e, 'subagent prompt failed') }
     }) as never)
-    L.handle('node.lease.acquire', ((p: ParamsOf<'node.lease.acquire'>) => ({ lease: this.leases.acquire(this.sessionCwd(p.cwd), p.sessionId, p.ttlMs) })) as never)
+    L.handle('node.lease.acquire', (async (p: ParamsOf<'node.lease.acquire'>) => ({ lease: this.leases.acquire(await this.validateCwd(p.cwd), p.sessionId, p.ttlMs) })) as never)
     L.handle('node.lease.release', ((p: ParamsOf<'node.lease.release'>) => ({ released: this.leases.release({ ...(p.leaseId ? { leaseId: p.leaseId } : {}), ...(p.sessionId ? { sessionId: p.sessionId } : {}), reason: p.reason }) })) as never)
     L.handle('node.tool.call', (async (p: ParamsOf<'node.tool.call'>) => {
       const t = this.tools.get(p.tool)
@@ -1016,6 +1357,18 @@ export class DeviceNode {
     L.handle('node.source.probe', (async (p: ParamsOf<'node.source.probe'>) => this.localSources.probe(p)) as never)
     L.handle('node.source.sync', (async (p: ParamsOf<'node.source.sync'>) => this.localSources.sync(p)) as never)
     L.handle('node.source.watch', (async (p: ParamsOf<'node.source.watch'>) => ({ watching: this.localSources.setWatches(p.sources) })) as never)
+    L.onNotification('node.session.title_sync', (raw) => {
+      const p = raw as { sessionId?: unknown; title?: unknown }
+      if (typeof p?.sessionId !== 'string' || typeof p?.title !== 'string') return
+      const title = p.title.trim()
+      if (!title) return
+      const r = this.recs.get(p.sessionId)
+      if (!r || r.meta.state === 'archived') return
+      r.meta.title = title.slice(0, 500)
+      r.meta.titleSource = 'user'
+      this.persist()
+      this.syncNativeSession(r, { titleChanged: true })
+    })
   }
 
   // ── transcript / digest / ask (read-only paths: they never touch a session's queue, lease, adapter session or event stream) ──

@@ -9,7 +9,8 @@ import { fetchRecentReports, openWorkerDrawer, type RecentReportItem } from '../
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
-import { Button, Card, Pill, SectionHeader, Switch } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Switch, cx } from '../../ui'
+import { DAILY_TIME_PRESETS } from './lookControls'
 import { Advanced } from './shared'
 
 interface Settings { enabled: boolean; localTime: string; timezone: string; lastRunDate: string | null }
@@ -98,9 +99,24 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
                   <span className="settings-hint">{t('settings.daily.timezone', { tz: s.timezone })}</span>
                 </div>
                 <div className="settings-row-ctl">
-                  <input className="input" type="time" value={s.localTime} disabled={saving || !s.enabled}
-                    aria-label={t('settings.daily.time')}
-                    onChange={(e) => e.target.value && void patch({ localTime: e.target.value, timezone: localTz() })} />
+                  <div className="daily-time-ctl">
+                    <div className="daily-preset-pills" role="group" aria-label={t('settings.daily.time')}>
+                      {DAILY_TIME_PRESETS.map((pr) => (
+                        <button
+                          key={pr.time}
+                          type="button"
+                          disabled={saving || !s.enabled}
+                          className={cx('daily-preset-pill', s.localTime === pr.time && 'is-on')}
+                          onClick={() => { if (s.localTime !== pr.time) void patch({ localTime: pr.time, timezone: localTz() }) }}
+                        >
+                          {pr.time}
+                        </button>
+                      ))}
+                    </div>
+                    <input className="input" type="time" value={s.localTime} disabled={saving || !s.enabled}
+                      aria-label={t('settings.daily.time')}
+                      onChange={(e) => e.target.value && void patch({ localTime: e.target.value, timezone: localTz() })} />
+                  </div>
                 </div>
               </div>
               <p className="settings-hint">{t('settings.daily.resultHint', { date: new Date().toLocaleDateString('en-CA') })}</p>

@@ -8,12 +8,12 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Cpu } from 'lucide-react'
-import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, AiMark, SquarePen, Terminal, X } from '../../ui/icons'
+import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
 import type { Agent, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { BrandIcon, brandOfAgent, cx } from '../../ui'
+import { BotAvatar, BrandIcon, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
 import { chatListSessions, isBot } from '../../features/chat/botUi'
 import { sessionTitle } from '../../features/chat/sessionTitle'
 import { createPortal } from 'react-dom'
@@ -27,14 +27,14 @@ export function agentTone(agent?: Agent): string {
   if (id.includes('claude')) return 'tone-claude'
   if (id.includes('codex')) return 'tone-codex'
   if (id.includes('dsh')) return 'tone-dsh'
+  if (isQuietCatAgent(agent)) return `tone-cat-${resolveBotAvatar(agent).tone}`
   if (agent.kind === 'server-bot') return 'tone-teal'
   if (agent.kind === 'device-bot') return 'tone-green'
   return 'tone-slate'
 }
 function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
-  // The Ai mark fills less of its 24 grid than the line glyphs, so it is drawn larger to sit well in the round avatar.
-  if (agent?.kind === 'super') return <AiMark size={Math.round(size * 1.5)} strokeWidth={1.55} aria-hidden />
-  // Vendor mark in white on the vendor-coloured avatar (Claude, Codex, DeepSeek); our own agents keep their glyphs.
+  // Chief and platform Bots use the Quiet Cat Clan silhouettes; vendor CLIs keep their vendor marks.
+  if (isQuietCatAgent(agent)) return <BotAvatar agent={agent} size={Math.round(size * 1.12)} />
   const brand = brandOfAgent(agent)
   if (brand) return <BrandIcon brand={brand} variant="mono" size={Math.round(size * 1.05)} />
   const Icon = agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot

@@ -6,10 +6,18 @@ export { createClaudeAdapter } from './claude.ts'
 export { ClaudeSdkSession, NEVER_AUTO_APPROVE_TOOLS, cloneClaudeTranscriptAsync } from './claude-sdk.ts'
 export { createCodexAdapter } from './codex.ts'
 export { CodexSharedServerPool } from './codex-pool.ts'
-export { createAcpAdapter, createDialectAcpAdapter } from './acp.ts'
-export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks } from './acp.ts'
+export { createAcpAdapter, createDialectAcpAdapter, createCustomAcpAdapter } from './acp.ts'
+export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks, CustomAcpAgentConfig } from './acp.ts'
 export { AcpJsonRpcPeer, AcpConnectionClosedError, AcpRpcError } from './acp-peer.ts'
-export { ACP_LAUNCH_SPECS, getAcpAgentSpec, extraSearchDirsForAcp } from './acp-dialects.ts'
+export {
+  ACP_LAUNCH_SPECS,
+  getAcpAgentSpec,
+  extraSearchDirsForAcp,
+  validateCustomAcpAgent,
+  specFromCustomAcp,
+  parseLineModelListing,
+} from './acp-dialects.ts'
+export type { AcpPermissionModes, AcpInteropInfo } from './acp-dialects.ts'
 export {
   BUILTIN_STRUCTURED_AGENT_IDS,
   BUILTIN_ACP_AGENT_IDS,

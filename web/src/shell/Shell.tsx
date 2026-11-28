@@ -106,7 +106,7 @@ export function Shell({ page, param, go, children, detail }: {
     <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
-        <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={16} /></span></div>
+        <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
         <nav className="side-nav">
           {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>

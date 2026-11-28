@@ -28,7 +28,8 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     statusTask,
     dshAdapter,
     dshSignature,
-    dshWebUrl;
+    dshWebUrl,
+    relayManager;
   const available = () => {
     try {
       return safeStorage.isEncryptionAvailable() &&
@@ -475,6 +476,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       if (data.model) currentAdapters = await adapters();
       await manager.start();
       await waitOnline(manager);
+      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
       return { hub: hub(), deviceId: data.device?.deviceId };
     })().finally(() => {
       starting = undefined;
@@ -515,7 +517,12 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       await manager.pair({ code: input.pairingCode, hubUrl: wsUrl(url) });
       await manager.start();
       await waitOnline(manager);
-    } else if (data.device) { await manager.start(); await waitOnline(manager); }
+      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    } else if (data.device) {
+      await manager.start();
+      await waitOnline(manager);
+      void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
+    }
     return { hub: hub(), deviceId: data.device?.deviceId };
   }
   /**
@@ -557,6 +564,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     await manager.adoptDevice({ hubUrl: wsUrl(url), deviceId: body.deviceId, deviceToken: body.deviceToken });
     await manager.start();
     await waitOnline(manager);
+    void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
     return { hub: hub(), deviceId: body.deviceId };
   }
   /**
@@ -662,6 +670,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
           // Let the device register before the page's first /agents fetch, otherwise the UI paints "本机离线" for
           // up to one poll interval even though the node is still connecting. Bounded so a real outage still loads.
           await Promise.race([waitOnline(manager), new Promise((resolve) => setTimeout(resolve, 4000))]).catch(() => undefined);
+          void getRelayManager().then((rm) => rm.connectAuto()).catch(() => undefined);
         }
       }
       if (data.clientToken) {
@@ -725,18 +734,28 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         };
       }),
     );
-    const acpInstalled = typeof mod.scanInstalledAcpAgents === 'function'
-      ? await mod.scanInstalledAcpAgents({ homeDir: app.getPath('home') })
+    const acpList = typeof mod.scanInstalledAcpAgents === 'function'
+      ? await mod.scanInstalledAcpAgents({
+          homeDir: app.getPath('home'),
+          includeMissing: true,
+          customSpecs: Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [],
+        })
       : [];
-    const acpCards = acpInstalled.map((a) => ({
+    const acpCards = acpList.map((a) => ({
       id: a.id,
       name: a.name,
-      installed: true,
-      path: a.path,
+      command: a.command,
+      ...(Array.isArray(a.args) ? { args: a.args } : {}),
+      installed: a.installed,
+      ...(a.path ? { path: a.path } : {}),
       selected: (data.agentIds ?? []).includes(a.id),
-      readiness: 'ready',
-      configured: true,
+      readiness: a.installed ? 'ready' : 'unavailable',
+      configured: a.installed,
       transport: 'acp',
+      ...(a.custom ? { custom: true } : {}),
+      ...(a.loginHint ? { loginHint: a.loginHint } : {}),
+      ...(a.installHint ? { installHint: a.installHint } : {}),
+      ...(a.interop ? { interop: a.interop } : {}),
       ...(a.version ? { version: a.version } : {}),
     }));
     return [
@@ -984,10 +1003,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         }
         continue;
       }
-      // Generic ACP dialect agents (OpenCode, Grok, Cursor, Kimi, Copilot, Hermes, Qwen Code, CodeBuddy, Kiro, Goose, Cline, Devin, Droid, OMP, Auggie, Kilo).
-      const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id) : undefined;
+      // Generic ACP dialect agents (22+ built-in dialects + user-defined custom ACP agents).
+      const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+      const acpSpec = typeof mod.getAcpAgentSpec === 'function' ? mod.getAcpAgentSpec(id, customSpecs) : undefined;
       if (acpSpec && typeof mod.createDialectAcpAdapter === 'function') {
-        const adapter = mod.createDialectAcpAdapter(id);
+        const adapter = mod.createDialectAcpAdapter(id, { customSpecs });
         result.push({ id: acpSpec.id, name: acpSpec.name, adapter });
         continue;
       }
@@ -1070,15 +1090,16 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
   }
   let currentAdapters = [];
   async function enableAgents(i) {
+    load();
     const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
-    const allowed = (id) => ["claude", "codex", "dsh"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id));
+    const customSpecs = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+    const allowed = (id) => ["claude", "codex", "dsh"].includes(id) || (typeof mod.isKnownAgentId === 'function' && mod.isKnownAgentId(id, customSpecs));
     if (
       !i ||
       !Array.isArray(i.ids) ||
       i.ids.some((id) => !allowed(id))
     )
       throw new Error("E_VALIDATION");
-    load();
     const scans = await scanAgents();
     if (i.ids.some((id) => !scans.find((s) => s.id === id && s.installed)))
       throw new Error("E_AGENT_UNAVAILABLE");
@@ -1097,13 +1118,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     return manager.status();
   }
   /**
-   * 取消接入一个本机 Agent（Claude Code / Codex）：把它从本机 Agent 列表移除，停掉设备节点后带着新的声明重启。
+   * 取消接入一个本机 Agent（Claude Code / Codex / 任意 ACP Agent）：把它从本机 Agent 列表移除，停掉设备节点后带着新的声明重启。
    * 设备重连时 hello 不再声明该 Agent，平台侧随之消失；已存在的会话保留（历史仍在本地/中枢）。
    * DSH 是 App 自带的配置助手宿主，不允许移除（E_VALIDATION）。
    */
   async function disconnectAgent(input) {
-    const id = input?.id;
-    if (!["claude", "codex"].includes(id)) throw new Error("E_VALIDATION");
+    const id = typeof input?.id === "string" ? input.id.trim() : "";
+    if (!id || id === "dsh") throw new Error("E_VALIDATION");
     load();
     if (!(data.agentIds ?? []).includes(id)) throw new Error("E_NOT_CONNECTED");
     data.agentIds = (data.agentIds ?? []).filter((entry) => entry !== id);
@@ -1119,6 +1140,146 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     }
     return { status: undefined, agents: await scanAgents() };
   }
+  async function listCustomAcp() {
+    load();
+    return Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+  }
+  async function saveCustomAcp(input) {
+    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
+    const clean = mod.validateCustomAcpAgent(input);
+    load();
+    const prev = Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+    const idx = prev.findIndex((x) => x.id === clean.id);
+    if (idx >= 0) prev[idx] = clean;
+    else prev.push(clean);
+    data.customAcpAgents = prev;
+    save();
+    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents() };
+  }
+  async function deleteCustomAcp(input) {
+    const id = typeof input?.id === "string" ? input.id.trim() : "";
+    if (!id) throw new Error("E_VALIDATION");
+    load();
+    data.customAcpAgents = (Array.isArray(data.customAcpAgents) ? data.customAcpAgents : []).filter((x) => x.id !== id);
+    const wasConnected = (data.agentIds ?? []).includes(id);
+    if (wasConnected) {
+      data.agentIds = (data.agentIds ?? []).filter((x) => x !== id);
+    }
+    save();
+    if (wasConnected) {
+      await stopManager();
+      currentAdapters = await adapters();
+      if (data.device) {
+        const manager = await getManager();
+        await manager.start();
+        await waitOnline(manager);
+      }
+    }
+    return { customAcpAgents: data.customAcpAgents, agents: await scanAgents() };
+  }
+  function discoveryConfig() {
+    load();
+    const home = app.getPath("home");
+    const claudeRoot = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+    const codexAdapterEntry = currentAdapters.find((a) => a.id === "codex");
+    const codexCliHome = codexAdapterEntry?.realHome || codexRealHome(codexAdapterEntry?.realCli);
+    const codexDesktopHome = path.join(home, ".codex");
+    return {
+      claude: claudeRoot,
+      codex: codexCliHome,
+      codexDesktop: codexDesktopHome,
+      homeDir: home,
+      autoSync: data.interop?.autoSync === true,
+      mirrorCodexToDesktop: data.interop?.mirrorCodexToDesktop !== false,
+    };
+  }
+  async function getInteropPrefs() {
+    const cfg = discoveryConfig();
+    return {
+      autoSync: cfg.autoSync,
+      mirrorCodexToDesktop: cfg.mirrorCodexToDesktop,
+      paths: {
+        claudeRoot: cfg.claude,
+        codexCliHome: cfg.codex,
+        codexDesktopHome: cfg.codexDesktop,
+        dualCodexHome: path.resolve(cfg.codex) !== path.resolve(cfg.codexDesktop),
+      },
+    };
+  }
+  async function setInteropPrefs(input) {
+    load();
+    data.interop = {
+      autoSync: typeof input?.autoSync === "boolean" ? input.autoSync : (data.interop?.autoSync === true),
+      mirrorCodexToDesktop: typeof input?.mirrorCodexToDesktop === "boolean" ? input.mirrorCodexToDesktop : (data.interop?.mirrorCodexToDesktop !== false),
+    };
+    save();
+    if (data.device) {
+      const manager = await getManager();
+      await stopManager();
+      await manager.start();
+      await waitOnline(manager);
+    }
+    return getInteropPrefs();
+  }
+  async function getRelayManager() {
+    if (relayManager) return relayManager;
+    const mod = await loadNodePackage(nodeDist(process.resourcesPath, app.isPackaged));
+    relayManager = new mod.SshRelayManager({
+      stateDir: path.join(dir, "ssh-relays"),
+      appVersion: app.getVersion(),
+      getHubUrl: () => {
+        load();
+        if (target) return wsUrl(target);
+        if (data.target) return wsUrl(data.target);
+        return undefined;
+      },
+      getLocalDeviceId: () => {
+        load();
+        return data.device?.deviceId;
+      },
+      getCustomAcpSpecs: () => {
+        load();
+        return Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
+      },
+      requestPairingCode: async (deviceName) => {
+        load();
+        const base = target || data.target;
+        const tok = data.adminToken || data.clientToken;
+        if (!base || !tok) throw new Error("E_PAIRING_REQUIRED");
+        const r = await request(base, "/api/v1/pairing", { role: "device", scope: "full", ttlSeconds: 300, label: deviceName }, tok);
+        if (!r || typeof r.pairingCode !== "string") throw new Error("E_PAIRING_FAILED");
+        return r.pairingCode;
+      },
+      createTokenStore: (relayId) => ({
+        load: () => {
+          load();
+          return data.relayDevices?.[relayId];
+        },
+        save: (creds) => {
+          load();
+          data.relayDevices = { ...(data.relayDevices ?? {}), [relayId]: creds };
+          save();
+        },
+        clear: () => {
+          load();
+          if (data.relayDevices) {
+            delete data.relayDevices[relayId];
+            save();
+          }
+        },
+      }),
+    });
+    return relayManager;
+  }
+  const remoteBridge = {
+    list: async () => (await getRelayManager()).list(),
+    probe: async (input) => (await getRelayManager()).probe(input),
+    add: async (input) => (await getRelayManager()).add(input),
+    update: async (input) => (await getRelayManager()).update(input?.id, input?.patch ?? input),
+    connect: async (input) => (await getRelayManager()).connect(input?.id ?? input),
+    disconnect: async (input) => (await getRelayManager()).disconnect(input?.id ?? input),
+    remove: async (input) => (await getRelayManager()).remove(input?.id ?? input),
+  };
   async function openAssistant(input) {
     load();
     if (!data.model) throw new Error('E_MODEL_REQUIRED');
@@ -1158,6 +1319,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     joinRemote,
     provisionServer,
     disconnectAgent,
+    listCustomAcp,
+    saveCustomAcp,
+    deleteCustomAcp,
+    getInteropPrefs,
+    setInteropPrefs,
+    discoveryConfig,
+    remote: remoteBridge,
     startGateway,
     secretStore,
     credentials,
@@ -1180,7 +1348,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       const failures = [];
       // A locked credential store can make manager.stop's final status read fail.
       // Still close every owned runtime before exiting.
-      for (const stop of [async () => stopManager(),
+      for (const stop of [async () => relayManager?.stopAll(), async () => stopManager(),
         async () => dshAdapter?.dispose(), async () => core?.stop(), async () => pg?.stop()]) {
         try { await stop(); } catch (e) { failures.push(e); }
       }

@@ -14,8 +14,56 @@
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
 import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry } from '@anywhereai/protocol'
+import type { SupervisedProcess } from '../runtime/supervisor.ts'
 
 export type PermissionTier = 'read' | 'write' | 'full'
+
+export interface RemoteExecResult {
+  code: number | null
+  stdout: string
+  stderr: string
+}
+
+/**
+ * Pluggable process transport for running agent CLIs on a remote host (e.g. SSH stdio relay via `ssh -T`).
+ * Never uses port forwarding (`-L/-R/-D`).
+ */
+export interface RemoteSpawnTransport {
+  readonly id: string
+  readonly label: string
+  /** Spawn a long-lived or one-shot stdio command on the remote host. */
+  spawn(opts: {
+    command: string
+    args: string[]
+    cwd?: string
+    env?: Record<string, string>
+  }): SupervisedProcess
+  /** Run a short bounded command on the remote host. */
+  exec(opts: {
+    command: string
+    args?: string[]
+    cwd?: string
+    env?: Record<string, string>
+    timeoutMs?: number
+    stdin?: string
+  }): Promise<RemoteExecResult>
+  /** Resolve an executable on the remote host's PATH + extraDirs. */
+  which(command: string, extraDirs?: readonly string[]): Promise<string | undefined>
+}
+
+export interface ImportedHistoryBatch {
+  title?: string | undefined
+  cwd?: string | undefined
+  model?: string | undefined
+  createdAt?: number | undefined
+  lastAt?: number | undefined
+  events: SessionEventDraft[]
+  nextSourceSeq: number
+  hasMore: boolean
+  truncated: boolean
+  totalMessages?: number | undefined
+  mirroredForResume?: boolean | undefined
+}
 
 export interface DetectResult {
   found: boolean
@@ -62,8 +110,14 @@ export interface EngineSessionMeta {
   /** Earlier engine ids this session was resumed from (resume may mint a new id). */
   resumedFrom?: string[] | undefined
   agentPath?: string[] | undefined
-  /** `claude` | `codex`. */
+  /** `claude` | `codex` | ACP dialect id. */
   engine: string
+  model?: string | undefined
+  messageCount?: number | undefined
+  sourceStore?: string | undefined
+  sourceLabel?: string | undefined
+  filePath?: string | undefined
+  canImportHistory?: boolean | undefined
 }
 
 export interface OpenOptions {
@@ -188,6 +242,18 @@ export interface AgentAdapter {
    * engine did not name the session itself and the platform must not fall back to the first user message. Optional.
    */
   suggestTitle?(snapshot: string): Promise<string | undefined>
+  /**
+   * Push a platform-side title rename back to the native engine or desktop store (best-effort).
+   * Returns true if the native title was updated.
+   */
+  syncTitle?(engineRef: string, title: string, cwd?: string): Promise<boolean>
+  /**
+   * Load full conversation history for an engine session into idempotent `SessionEventDraft`s (e.g. via ACP `session/load`).
+   */
+  loadHistory?(
+    engineRef: string,
+    opts: { sessionId: string; cwd?: string; afterSourceSeq?: number; maxEvents?: number; maxBytes?: number },
+  ): Promise<ImportedHistoryBatch | undefined>
   /** Release everything (processes, timers). */
   dispose(): Promise<void>
 }

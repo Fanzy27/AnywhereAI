@@ -16,6 +16,8 @@ import { getPrefs, setPrefs } from './prefs'
 export interface ModelApiFormProps {
   /** HTML id prefix so Settings and Onboarding do not collide if kept alive. */
   idPrefix?: string
+  /** Submit button variant (Onboarding can pass 'secondary' to honor one-primary-CTA-per-screen). */
+  submitVariant?: 'primary' | 'secondary'
   /** Called after verification succeeds and credentials + enabled model list are saved. */
   onConfigured?: (info: { latencyMs: number; model: string; models: string[] }) => void | Promise<void>
   /** Called when initial status load detects an already-configured model. */
@@ -26,7 +28,7 @@ type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
 
 const normUrl = (u: string) => u.trim().replace(/\/+$/, '')
 
-export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }: ModelApiFormProps) {
+export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onConfigured, onStatusLoaded }: ModelApiFormProps) {
   const t = useT()
   const bridge = window.aaSetup
 
@@ -174,9 +176,18 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
 
   const saveAndTest = async () => {
     if (!bridge) return
-    const activeDefault = primaryModel && selected.includes(primaryModel) ? primaryModel : (selected[0] ?? '')
+    // If the user typed a model ID in the custom field without pressing "Add", include it automatically.
+    const pendingCustom = customInput.trim()
+    let effectiveSelected = selected
+    if (pendingCustom && pendingCustom.length <= 200 && !selected.includes(pendingCustom)) {
+      effectiveSelected = [...selected, pendingCustom]
+      setCustomModels((prev) => (prev.includes(pendingCustom) ? prev : [...prev, pendingCustom]))
+      setSelected(effectiveSelected)
+      setCustomInput('')
+    }
+    const activeDefault = primaryModel && effectiveSelected.includes(primaryModel) ? primaryModel : (effectiveSelected[0] ?? '')
     if (!activeDefault) { setError('E_NEED_MODEL'); return }
-    const orderedModels = [activeDefault, ...selected.filter((id) => id !== activeDefault)]
+    const orderedModels = [activeDefault, ...effectiveSelected.filter((id) => id !== activeDefault)]
     const cleanUrl = url.trim()
     setBusy(true); setError(''); setResult(null)
     try {
@@ -205,7 +216,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
   const canReuseSavedKey = configured && savedUrl !== '' && normUrl(url) === normUrl(savedUrl)
   const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const canFetch = Boolean(bridge?.listModels && url.trim() && hasKey && !fetching && !busy)
-  const canSave = Boolean(bridge && url.trim() && hasKey && selected.length > 0 && !busy)
+  const canSave = Boolean(bridge && url.trim() && hasKey && (selected.length > 0 || customInput.trim().length > 0) && !busy)
   const urlPlaceholder = protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'
 
   if (!bridge) return <p className="onb-notice">{t('first.model.web')}</p>
@@ -222,8 +233,8 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
             disabled={busy}
             onChange={(e) => switchProtocol(e.target.value as ModelInput['protocol'])}
           >
-            <option value="anthropic">Anthropic Messages / Claude Code</option>
-            <option value="openai">OpenAI Responses / Codex</option>
+            <option value="anthropic">Anthropic (Claude)</option>
+            <option value="openai">OpenAI (Codex)</option>
           </select>
         </div>
         <div>
@@ -370,7 +381,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
 
       <div className="row gap-2 wrap between" style={{ alignItems: 'center' }}>
         {configured && !result ? <span className="settings-hint">{t('first.model.saved')}</span> : <span />}
-        <Button variant="primary" disabled={!canSave} onClick={() => void saveAndTest()}>
+        <Button variant={submitVariant} disabled={!canSave} onClick={() => void saveAndTest()}>
           {t(busy ? 'first.busy' : 'first.model.test')}
         </Button>
       </div>

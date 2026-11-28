@@ -6,7 +6,94 @@ import { type PackId } from './presets'
 import { setupDocuments, initializeSetupDocs } from './setupDocs'
 import type { Lang } from '../data/types'
 
-export interface ScanAgent { id: string; name: string; installed: boolean; path?: string; version?: string; error?: string; selected?: boolean; configured?: boolean; readiness?: 'ready' | 'needs_login' | 'unavailable' }
+export interface AcpInteropInfo {
+  exportToDesktop: 'native' | 'mirror' | 'cli_only'
+  importFromDesktop: boolean
+  storeLabel?: string
+}
+export interface CustomAcpAgentConfig {
+  id: string
+  name: string
+  command: string
+  args: string[]
+  env?: Record<string, string>
+  loginHint?: string
+}
+export interface InteropPrefs {
+  autoSync: boolean
+  mirrorCodexToDesktop: boolean
+  paths: {
+    claudeRoot: string
+    codexCliHome: string
+    codexDesktopHome: string
+    dualCodexHome: boolean
+  }
+}
+export interface RemoteProbedAgent {
+  id: string
+  name: string
+  command: string
+  transport: 'sdk' | 'app-server' | 'acp' | 'cli'
+  installed: boolean
+  path?: string
+  version?: string
+  custom?: boolean
+}
+export interface RemoteHostProbeResult {
+  ok: boolean
+  host: string
+  hostname?: string
+  platform: 'linux' | 'macos' | 'windows'
+  osName?: string
+  arch?: string
+  home?: string
+  defaultCwd?: string
+  agents: RemoteProbedAgent[]
+  latencyMs: number
+  error?: string
+}
+export interface SshRelayStatus {
+  id: string
+  displayName: string
+  host: string
+  user?: string
+  port?: number
+  identityFile?: string
+  sshConfigPath?: string
+  agents: string[]
+  autoConnect: boolean
+  deviceId?: string
+  state: 'disconnected' | 'connecting' | 'online' | 'error'
+  error?: string
+  relayedBy?: string
+  lastProbe?: {
+    at: number
+    hostname?: string
+    platform: 'linux' | 'macos' | 'windows'
+    osName?: string
+    arch?: string
+    home?: string
+    agents: RemoteProbedAgent[]
+  }
+}
+export interface ScanAgent {
+  id: string
+  name: string
+  installed: boolean
+  path?: string
+  version?: string
+  error?: string
+  selected?: boolean
+  configured?: boolean
+  readiness?: 'ready' | 'needs_login' | 'unavailable'
+  transport?: 'acp' | 'cli' | 'sdk' | 'app-server'
+  command?: string
+  args?: string[]
+  custom?: boolean
+  loginHint?: string
+  installHint?: string
+  interop?: AcpInteropInfo
+}
 export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[] }
 export interface GatewayModelEntry { id: string; name?: string }
 export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
@@ -23,14 +110,28 @@ export interface SetupBridge {
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
   enableAgents(input: { ids: string[] }): Promise<SetupResult<unknown>>
-  /** 取消接入本机 CLI Agent（Claude / Codex）：设备重启并刷新声明后，平台侧不再出现。 */
+  /** 取消接入本机 CLI / ACP Agent：设备重启并刷新声明后，平台侧不再出现。 */
   disconnectAgent(input: { id: string }): Promise<SetupResult<unknown>>
+  listCustomAcp?(): Promise<SetupResult<CustomAcpAgentConfig[]>>
+  saveCustomAcp?(input: CustomAcpAgentConfig): Promise<SetupResult<{ customAcpAgents: CustomAcpAgentConfig[]; agents: ScanAgent[] }>>
+  deleteCustomAcp?(input: { id: string }): Promise<SetupResult<{ customAcpAgents: CustomAcpAgentConfig[]; agents: ScanAgent[] }>>
+  getInteropPrefs?(): Promise<SetupResult<InteropPrefs>>
+  setInteropPrefs?(input: { autoSync?: boolean; mirrorCodexToDesktop?: boolean }): Promise<SetupResult<InteropPrefs>>
   /** 连接码加入服务器：换 device/client token 并启动设备节点（桌面）。 */
   joinRemote(input: { url: string; code: string; deviceName?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
   /** 让 Agent 经 SSH 安装服务器并返回安装卡（URL + 两个连接码）。 */
   provisionServer(input: { host?: string; sshAlias?: string; user?: string; port?: number; keyPath?: string; domain?: string; installerUrl?: string; bundleUrl?: string }): Promise<SetupResult<{ ok: true; url: string; deviceCode: string; clientCode: string }>>
 }
-declare global { interface Window { aaSetup?: SetupBridge } }
+export interface RemoteBridge {
+  list(): Promise<SetupResult<SshRelayStatus[]>>
+  probe(input: { host: string; displayName?: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string }): Promise<SetupResult<RemoteHostProbeResult>>
+  add(input: { displayName?: string; host: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string; agents?: string[]; autoConnect?: boolean; lastProbe?: SshRelayStatus['lastProbe'] }): Promise<SetupResult<SshRelayStatus>>
+  update(input: { id: string; patch: Partial<Pick<SshRelayStatus, 'displayName' | 'user' | 'port' | 'identityFile' | 'agents' | 'autoConnect'>> }): Promise<SetupResult<SshRelayStatus>>
+  connect(input: { id: string }): Promise<SetupResult<SshRelayStatus>>
+  disconnect(input: { id: string }): Promise<SetupResult<SshRelayStatus | undefined>>
+  remove(input: { id: string }): Promise<SetupResult<{ removed: boolean }>>
+}
+declare global { interface Window { aaSetup?: SetupBridge; aaRemote?: RemoteBridge } }
 export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> { const r = await p; if (!r.ok) throw new Error(r.error.code ?? 'E_SETUP_FAILED'); return r.value }
 
 /** Health alone does not validate credentials. This also checks client role and write permission. */

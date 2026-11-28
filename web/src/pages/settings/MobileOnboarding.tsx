@@ -1,23 +1,34 @@
 /**
- * Mobile first-run: server connection only, with inline language toggle and clear 2-step guidance.
+ * Mobile first-run: fast, thumb-friendly 2-stage flow.
+ * Stage 1: Connect to server with inline language + theme + color palette bar (zero extra step).
+ * Stage 2 (once connected): Daily report time quick-pick & capability showcase -> Enter AnywhereAI.
  */
 import { useState } from 'react'
-import { AiMark } from '../../ui/icons'
-import { Button, ScanCodeButton, cx } from '../../ui'
+import { CalendarClock } from 'lucide-react'
+import { AiMark, Check, X } from '../../ui/icons'
+import { Button, Pill, ScanCodeButton, Switch, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import { getHub, setHub, useHub } from '../../lib/api'
+import { getHub, setHub, useHub, HubClient, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { parseConnectionCode, exchangeConnectionCode } from '../../lib/api/join'
 import { checkServer } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
-import { getPrefs, setPrefs } from './prefs'
+import { getPrefs, setPrefs, usePrefs } from './prefs'
+import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
 import './settings.css'
 
-export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
+const localTimeZone = () => {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' } catch { return 'Asia/Shanghai' }
+}
+
+export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void; onClose?: () => void }) {
   const t = useT()
-  const { toast, lang, setLang } = useStore()
+  const p = usePrefs()
+  const { toast, lang, setLang, theme, setTheme, accent, setAccent } = useStore()
   const hub = useHub()
+
+  const [stage, setStage] = useState<'connect' | 'daily'>('connect')
   const [code, setCode] = useState('')
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -25,15 +36,51 @@ export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
   const [advanced, setAdvanced] = useState(false)
   const [url, setUrl] = useState(getHub()?.url ?? '')
   const [token, setToken] = useState('')
-  const [connected, setConnected] = useState<{ devices: number; documents: number } | null>(null)
+  const [activeHub, setActiveHub] = useState<HubConfig | null>(hub)
 
-  const done = () => { setPrefs({ onboardingDone: true, setup: { ...getPrefs().setup, mode: 'remote' } }); go('today') }
+  const [dailyEnabled, setDailyEnabled] = useState(p.setup.dailyEnabled)
+  const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
+  const [dailyTz, setDailyTz] = useState(localTimeZone)
+  const [dailyTouched, setDailyTouched] = useState(false)
+
+  const loadDailyFromHub = async (target: HubConfig) => {
+    try {
+      const res = await new HubClient({ hub: () => target, retries: 0 })
+        .request<{ enabled: boolean; localTime: string; timezone: string }>('GET', '/api/v1/daily-digest')
+      setDailyEnabled(Boolean(res.enabled))
+      if (typeof res.localTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(res.localTime)) {
+        setDailyTime(res.localTime)
+      }
+      if (typeof res.timezone === 'string' && res.timezone) setDailyTz(res.timezone)
+    } catch { /* non-fatal */ }
+  }
+
+  const finishAndEnter = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const target = activeHub ?? hub
+      if (target && dailyTouched) {
+        const tz = localTimeZone()
+        await new HubClient({ hub: () => target, retries: 0 })
+          .request('PATCH', '/api/v1/daily-digest', { body: { enabled: dailyEnabled, localTime: dailyTime, timezone: tz } })
+          .catch(() => undefined)
+      }
+      setPrefs({
+        onboardingDone: true,
+        setup: { ...getPrefs().setup, version: 4, mode: 'remote', dailyEnabled, dailyTime },
+      })
+      go('today')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const connect = async () => {
     if (busy) return
     setError(''); setBusy(true)
     try {
-      let hubConfig
+      let hubConfig: HubConfig
       if (code.trim() !== '') {
         const parsed = parseConnectionCode(code, getHub()?.url || undefined)
         if (parsed === null) throw new Error('E_CONNECTION_CODE')
@@ -47,72 +94,170 @@ export function MobileOnboarding({ go }: { go: (page: 'today') => void }) {
         setHub(hubConfig)
       }
       const checked = await checkServer(hubConfig)
-      setConnected({ devices: checked.devices, documents: checked.documents })
+      setActiveHub(checked.hub)
       toast(t('mobileSetup.connected'), { tone: 'ok' })
-      done()
+      await loadDailyFromHub(checked.hub)
+      setStage('daily')
     } catch (e) {
       setError(isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_NETWORK'))
     } finally { setBusy(false) }
   }
 
+  const continueExisting = async () => {
+    if (!hub || busy) return
+    setBusy(true)
+    try {
+      setActiveHub(hub)
+      await loadDailyFromHub(hub)
+      setStage('daily')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="mobile-setup">
       <div className="mobile-setup-card">
-        <div className="row between" style={{ alignItems: 'center' }}>
+        <div className="row between gap-2" style={{ alignItems: 'center' }}>
           <span className="mobile-setup-badge"><AiMark size={13} aria-hidden />AnywhereAI</span>
-          <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
-            <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
-            <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>
+          <div className="row gap-2" style={{ alignItems: 'center' }}>
+            <div className="onb-lang-switch" role="group" aria-label={t('onboarding.s1.lang')}>
+              <button type="button" className={cx(lang === 'zh' && 'is-on')} onClick={() => setLang('zh')}>中文</button>
+              <button type="button" className={cx(lang === 'en' && 'is-on')} onClick={() => setLang('en')}>EN</button>
+            </div>
+            {onClose && (
+              <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}>
+                <X size={16} aria-hidden />
+              </button>
+            )}
           </div>
         </div>
-        <div className="stack gap-1">
-          <h1>{t('mobileSetup.title')}</h1>
-          <p className="settings-hint">{t('mobileSetup.lead')}</p>
+
+        {/* Inline compact theme + color picker — instant live preview without adding a separate step */}
+        <div className="mobile-look-bar">
+          <ThemeModePicker compact label={t('settings.look.theme')} value={theme} onChange={setTheme} />
+          <AccentSwatchPicker compact label={t('settings.look.accent')} value={accent} onChange={setAccent} />
         </div>
 
-        <ol className="mobile-setup-steps">
-          <li><span>1</span><span>{t('mobileSetup.step1')}</span></li>
-          <li><span>2</span><span>{t('mobileSetup.step2')}</span></li>
-        </ol>
+        {stage === 'connect' ? (
+          <>
+            <div className="stack gap-1">
+              <h1>{t('mobileSetup.title')}</h1>
+              <p className="settings-hint">{t('mobileSetup.lead')}</p>
+            </div>
 
-        {hub && !connected && (
-          <div className="mobile-setup-current">
-            <span className="settings-hint">{t('mobileSetup.current', { url: hub.url })}</span>
-            <Button variant="primary" onClick={done}>{t('mobileSetup.continue')}</Button>
-          </div>
+            <ol className="mobile-setup-steps">
+              <li><span>1</span><span>{t('mobileSetup.step1')}</span></li>
+              <li><span>2</span><span>{t('mobileSetup.step2')}</span></li>
+            </ol>
+
+            {hub && (
+              <div className="mobile-setup-current">
+                <span className="settings-hint">{t('mobileSetup.current', { url: hub.url })}</span>
+                <Button variant="secondary" disabled={busy} onClick={() => void continueExisting()}>{t('mobileSetup.continue')}</Button>
+              </div>
+            )}
+
+            <label className="agent-setup-field">
+              <span className="field-label">{t('mobileSetup.code')}</span>
+              <textarea
+                className="textarea"
+                rows={2}
+                value={code}
+                disabled={busy}
+                placeholder={t('first.join.placeholder')}
+                onChange={(e) => setCode(e.target.value)}
+                aria-label={t('mobileSetup.code')}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+              <div className="row gap-2" style={{ alignItems: 'center' }}>
+                <ScanCodeButton disabled={busy} onResult={(value) => setCode(value)} />
+                <span className="settings-hint grow">{t('mobileSetup.codeHint')}</span>
+              </div>
+            </label>
+            <label className="agent-setup-field">
+              <span className="field-label">{t('mobileSetup.name')}</span>
+              <input className="input" value={name} disabled={busy} placeholder={t('mobileSetup.namePh')} onChange={(e) => setName(e.target.value)} aria-label={t('mobileSetup.name')} />
+            </label>
+            <details className="agent-setup-help" open={advanced} onToggle={(e) => setAdvanced((e.target as HTMLDetailsElement).open)}>
+              <summary className="settings-hint">{t('mobileSetup.advanced')}</summary>
+              <div className="stack gap-2" style={{ marginTop: 8 }}>
+                <label className="agent-setup-field"><span className="field-label">{t('first.server.url')}</span><input className="input" value={url} disabled={busy} placeholder="https://hub.example.com" onChange={(e) => setUrl(e.target.value)} /></label>
+                <label className="agent-setup-field"><span className="field-label">{t('first.server.token')}</span><input className="input" type="password" autoComplete="off" value={token} disabled={busy} placeholder={t('first.server.token')} onChange={(e) => setToken(e.target.value)} /></label>
+              </div>
+            </details>
+            {error !== '' && (
+              <p className="settings-err" role="alert">
+                {error === 'E_CONNECTION_CODE' ? t('first.join.invalid') : t('mobileSetup.error', { code: errText(t, error) })}
+              </p>
+            )}
+            <Button variant="primary" size="lg" block disabled={busy || (code.trim() === '' && (!url.trim() || !token.trim()))} onClick={() => void connect()}>
+              {busy ? t('mobileSetup.connecting') : t('mobileSetup.connect')}
+            </Button>
+            <p className="settings-hint">{t('mobileSetup.note')}</p>
+          </>
+        ) : (
+          <>
+            <div className="onb-connected-bar" role="status">
+              <Check size={15} aria-hidden />
+              <span>{t('mobileSetup.connected')}</span>
+            </div>
+            <div className="stack gap-1">
+              <h1>{t('first.daily.title')}</h1>
+              <p className="settings-hint">{t('first.daily.lead')}</p>
+            </div>
+            <div className="onb-digest-card is-compact">
+              <div className="row between gap-2" style={{ alignItems: 'center' }}>
+                <div className="row gap-2" style={{ alignItems: 'center' }}>
+                  <CalendarClock size={16} aria-hidden />
+                  <strong>{t('settings.daily.enable')}</strong>
+                  <Pill tone="accent">{t('first.daily.badge')}</Pill>
+                </div>
+                <Switch
+                  checked={dailyEnabled}
+                  onChange={(v) => { setDailyEnabled(v); setDailyTouched(true) }}
+                  label={t('settings.daily.enable')}
+                />
+              </div>
+              <div className={cx('stack gap-2 onb-digest-picker', !dailyEnabled && 'is-muted')}>
+                <div className="daily-preset-pills" role="radiogroup" aria-label={t('first.daily.pickTime')}>
+                  {DAILY_TIME_PRESETS.map((pr) => (
+                    <button
+                      key={pr.time}
+                      type="button"
+                      role="radio"
+                      aria-checked={dailyEnabled && dailyTime === pr.time}
+                      className={cx('daily-preset-pill', dailyEnabled && dailyTime === pr.time && 'is-on')}
+                      onClick={() => { setDailyEnabled(true); setDailyTime(pr.time); setDailyTouched(true) }}
+                    >
+                      {pr.time}
+                    </button>
+                  ))}
+                </div>
+                <div className="row gap-2" style={{ alignItems: 'center' }}>
+                  <input
+                    className="input"
+                    type="time"
+                    value={dailyTime}
+                    aria-label={t('settings.daily.time')}
+                    onChange={(e) => { if (e.target.value) { setDailyEnabled(true); setDailyTime(e.target.value); setDailyTouched(true) } }}
+                  />
+                  <span className="settings-hint">{dailyTz}</span>
+                </div>
+              </div>
+              <p className="onb-digest-foot">
+                {dailyEnabled
+                  ? t('first.daily.scheduleOn', { time: dailyTime, tz: dailyTz })
+                  : t('first.daily.scheduleOff')}
+              </p>
+            </div>
+            <Button variant="primary" size="lg" block disabled={busy} onClick={() => void finishAndEnter()}>
+              {t('first.done.go')}
+            </Button>
+          </>
         )}
-
-        {!connected && <>
-          <label className="agent-setup-field">
-            <span className="field-label">{t('mobileSetup.code')}</span>
-            <textarea className="textarea" rows={2} value={code} disabled={busy} placeholder={t('first.join.placeholder')} onChange={(e) => setCode(e.target.value)} aria-label={t('mobileSetup.code')} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-            <div className="row gap-2" style={{ alignItems: 'center' }}>
-              <ScanCodeButton disabled={busy} onResult={(value) => setCode(value)} />
-              <span className="settings-hint grow">{t('mobileSetup.codeHint')}</span>
-            </div>
-          </label>
-          <label className="agent-setup-field">
-            <span className="field-label">{t('mobileSetup.name')}</span>
-            <input className="input" value={name} disabled={busy} placeholder={t('mobileSetup.namePh')} onChange={(e) => setName(e.target.value)} aria-label={t('mobileSetup.name')} />
-            <span className="settings-hint">{t('mobileSetup.nameHint')}</span>
-          </label>
-          <details className="agent-setup-help" open={advanced} onToggle={(e) => setAdvanced((e.target as HTMLDetailsElement).open)}>
-            <summary className="settings-hint">{t('mobileSetup.advanced')}</summary>
-            <div className="stack gap-2" style={{ marginTop: 8 }}>
-              <label className="agent-setup-field"><span className="field-label">{t('first.server.url')}</span><input className="input" value={url} disabled={busy} placeholder="https://hub.example.com" onChange={(e) => setUrl(e.target.value)} /></label>
-              <label className="agent-setup-field"><span className="field-label">{t('first.server.token')}</span><input className="input" type="password" autoComplete="off" value={token} disabled={busy} placeholder={t('first.server.token')} onChange={(e) => setToken(e.target.value)} /></label>
-            </div>
-          </details>
-          {error !== '' && (
-            <p className="settings-err" role="alert">
-              {error === 'E_CONNECTION_CODE' ? t('first.join.invalid') : t('mobileSetup.error', { code: errText(t, error) })}
-            </p>
-          )}
-          <Button variant="primary" size="lg" block disabled={busy || (code.trim() === '' && (!url.trim() || !token.trim()))} onClick={() => void connect()}>
-            {busy ? t('mobileSetup.connecting') : t('mobileSetup.connect')}
-          </Button>
-          <p className="settings-hint">{t('mobileSetup.note')}</p>
-        </>}
       </div>
     </div>
   )

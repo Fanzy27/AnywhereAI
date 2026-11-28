@@ -202,7 +202,7 @@ export function installChrome(): () => void {
     const dark = root.dataset.theme === 'dark' || (root.dataset.theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
     syncTitleBarOverlay(dark ? 'dark' : 'light')
   })
-  mo.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+  mo.observe(root, { attributes: true, attributeFilter: ['data-theme', 'data-accent'] })
   syncTitleBarOverlay(root.dataset.theme === 'dark' ? 'dark' : 'light')
   return () => { offFs(); mo.disconnect() }
 }

@@ -13,9 +13,17 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const iso = (ms: number | undefined): string => new Date(ms ?? 0).toISOString()
 
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; kind: string; name?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none' } }
-/** `presence` / `tools` are what the device declared in `node.hello` (GET /devices passes both through). */
-export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[] }
+export interface HubDeviceMeta {
+  transport?: string
+  sshHost?: string
+  relayedBy?: string
+  remoteHostname?: string
+  remoteHome?: string
+  [k: string]: unknown
+}
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none' } }
+/** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
+export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'

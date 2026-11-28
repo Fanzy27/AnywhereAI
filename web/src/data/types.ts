@@ -146,6 +146,7 @@ export interface ChatMsg {
 }
 
 export type ThemePref = 'system' | 'light' | 'dark'
+export type AccentId = 'ink' | 'terracotta' | 'sage' | 'cobalt' | 'iris'
 
 // Document-domain types live in @anywhereai/docs (packages/docs); re-exported so every existing import keeps working.
 export type { SourceRef, CalEvent, TodoItem, TodoState, TodoApproval, TodoLaunchMode, TodoLaunchConfig, DocNode, Lang } from '../../../packages/docs/src/types.ts'

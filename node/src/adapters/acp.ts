@@ -1,17 +1,19 @@
 /**
- * Generalized ACP (Agent Client Protocol) adapter supporting 17+ coding agent CLIs via lightweight dialects.
+ * Generalized ACP (Agent Client Protocol) adapter supporting 22+ built-in coding agent CLIs plus custom ACP agents.
  * Rebuilt on top of Orca's `AcpJsonRpcPeer`, POSIX process-group supervisor, and dialect hooks
  * (stablyai/orca, MIT, Copyright (c) 2026 Lovecast Inc.; earlier DS-Bot Apache-2.0 lineage kept in NOTICE).
  *
  * Capabilities:
  *  - Incremental NDJSON framing with 16 MiB oversized-line safety + 32 MiB write backpressure queue.
- *  - Supervised POSIX process group + crash ownership journal.
+ *  - Supervised POSIX process group + crash ownership journal (and pluggable RemoteSpawnTransport for SSH stdio relay).
  *  - Full ACP lifecycle: `initialize` (capability negotiation), optional `authenticate`, `session/new`,
- *    `session/load` / `session/resume`, `session/fork` (when advertised), `session/prompt`, `session/cancel`,
- *    `session/set_config_option`, `session/set_model`.
- *  - Native permission approval (`session/request_permission`) + structured question forms (`elicitation/create` / `session/request_form`).
- *  - Deterministic 128 KiB UTF-8 tool output bounding and dialect hooks (OpenCode, Grok, Cursor, Kimi, Copilot, etc.).
+ *    `session/load` / `session/resume`, `session/list`, `session/fork` (when advertised), `session/prompt`,
+ *    `session/cancel`, `session/set_mode`, `session/set_config_option`, `session/set_model`.
+ *  - Pre-session model catalog probing (initialize / CLI command / disposable session), idle process reclaim.
+ *  - Native permission approval (`session/request_permission`), permission-tier enforcement, structured question forms
+ *    (`elicitation/create` / `session/request_form`), full history import via `session/load`, and read-only fork `askSide`.
  */
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   boundText,
@@ -19,6 +21,7 @@ import {
   classifyFailure,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
+  utf8ByteLength,
   type AgentCapabilities,
   type DiffFile,
   type InputOrigin,
@@ -27,7 +30,15 @@ import {
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { AcpJsonRpcPeer, type AcpRequestContext } from './acp-peer.ts'
-import { getAcpAgentSpec, extraSearchDirsForAcp, type AcpAgentSpec, type AcpDialectHooks } from './acp-dialects.ts'
+import {
+  getAcpAgentSpec,
+  extraSearchDirsForAcp,
+  parseLineModelListing,
+  specFromCustomAcp,
+  type AcpAgentSpec,
+  type AcpDialectHooks,
+  type CustomAcpAgentConfig,
+} from './acp-dialects.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type {
@@ -40,7 +51,15 @@ import type {
   LaunchSpec,
   CatalogInfo,
   PermissionTier,
+  EngineSessionMeta,
+  ImportedHistoryBatch,
+  SideAskOptions,
+  SideAskResult,
+  RemoteSpawnTransport,
 } from './types.ts'
+
+const CATALOG_CACHE_TTL_MS = 5 * 60_000
+const DEFAULT_IDLE_RECLAIM_MS = 10 * 60_000
 
 const kindOf = (k: unknown): 'allow_once' | 'allow_always' | 'deny' =>
   k === 'allow_once' ? 'allow_once' : k === 'allow_always' ? 'allow_always' : 'deny'
@@ -110,12 +129,29 @@ interface PendingAcpAnswer {
   resolve: (input: AnswerInput | null) => void
 }
 
+interface HistoryCapture {
+  sessionId: string
+  streamId: string
+  seq: number
+  title?: string
+  events: SessionEventDraft[]
+  hasOpenTurn: boolean
+}
+
+interface SideAskCapture {
+  acpId: string
+  chunks: string[]
+  maxChars: number
+}
+
 class AcpSession implements AdapterSession {
   readonly sessionId: string
   readonly emitter: DraftEmitter
   acpId: string | undefined
   dead = false
   running = false
+  /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
+  suppressReplay = false
   mode: PermissionTier = 'write'
   readonly pending = new Map<string, PendingAcpAnswer>()
   readonly calls = new Set<string>()
@@ -201,6 +237,7 @@ class AcpSession implements AdapterSession {
       try { this.host.peer().notify('session/cancel', { sessionId: this.acpId }) } catch { /* ignore */ }
     }
     this.host.sessions.delete(this)
+    this.host.scheduleIdleReclaim()
     return Promise.resolve()
   }
 }
@@ -208,9 +245,16 @@ class AcpSession implements AdapterSession {
 export interface AcpAdapterOptions {
   dialectId?: string
   dialect?: AcpDialectHooks
+  agentSpec?: AcpAgentSpec
   ownership?: ProviderOwnershipJournal
   extraSearchDirs?: string[]
   directSpawn?: boolean
+  /** Optional remote transport (e.g. SSH stdio relay) — spawns the ACP CLI on a remote host instead of locally. */
+  remote?: RemoteSpawnTransport
+  /** Reclaim idle ACP host process after this many ms with zero open sessions (0 disables; default 10 min). */
+  idleReclaimMs?: number
+  /** Default working directory for host launch / catalog probes. */
+  defaultCwd?: string
 }
 
 class AcpHost {
@@ -218,11 +262,19 @@ class AcpHost {
   private ownershipHandle: OwnershipHandle | undefined
   private rpc: AcpJsonRpcPeer | undefined
   private starting: Promise<AcpJsonRpcPeer> | undefined
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private catalogProbedAt = 0
+  private catalogProbing: Promise<void> | undefined
   readonly sessions = new Set<AcpSession>()
+  readonly historyCaptures = new Map<string, HistoryCapture>()
+  readonly sideAskCaptures = new Map<string, SideAskCapture>()
   listed: Listed = { models: [], config: [] }
   forkAdvertised: boolean | undefined
   loadAdvertised = false
   resumeAdvertised = false
+  listAdvertised = false
+  deleteAdvertised = false
+  closeAdvertised = false
   private readonly spec: LaunchSpec
   private readonly opts: AcpAdapterOptions
 
@@ -236,25 +288,62 @@ class AcpHost {
     return this.rpc
   }
 
+  cancelIdleReclaim(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+  }
+
+  scheduleIdleReclaim(): void {
+    this.cancelIdleReclaim()
+    const ms = this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
+    if (ms <= 0) return
+    if (this.sessions.size > 0 || this.historyCaptures.size > 0 || this.sideAskCaptures.size > 0) return
+    if (!this.proc) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.sessions.size === 0 && this.historyCaptures.size === 0 && this.sideAskCaptures.size === 0) {
+        void this.close()
+      }
+    }, ms)
+    this.idleTimer.unref?.()
+  }
+
   ensure(): Promise<AcpJsonRpcPeer> {
+    this.cancelIdleReclaim()
     if (this.rpc !== undefined && !this.rpc.closed) return Promise.resolve(this.rpc)
     this.starting ??= this.start().finally(() => { this.starting = undefined })
     return this.starting
   }
 
   private async start(): Promise<AcpJsonRpcPeer> {
-    const bin = findExecutable(this.spec.command, process.env['PATH'] ?? '', this.opts.extraSearchDirs ?? [])
-    if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
-    const env = cleanEnv(process.env, this.spec.env ?? {})
-    const proc = spawnSupervisedProcess({
-      command: bin,
-      args: [...(this.spec.args ?? [])],
-      cwd: process.cwd(),
-      env,
-      lifetime: 'session',
-      closeRequest: 'stdin-end-and-sigterm',
-      direct: this.opts.directSpawn ?? false,
-    })
+    const env = this.opts.remote
+      ? { ...(this.spec.env ?? {}) }
+      : cleanEnv(process.env, this.spec.env ?? {})
+    let proc: SupervisedProcess
+    if (this.opts.remote) {
+      const bin = await this.opts.remote.which(this.spec.command, this.opts.extraSearchDirs ?? [])
+      if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
+      proc = this.opts.remote.spawn({
+        command: bin,
+        args: [...(this.spec.args ?? [])],
+        ...(this.opts.defaultCwd ? { cwd: this.opts.defaultCwd } : {}),
+        env,
+      })
+    } else {
+      const bin = findExecutable(this.spec.command, process.env['PATH'] ?? '', this.opts.extraSearchDirs ?? [])
+      if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+      proc = spawnSupervisedProcess({
+        command: bin,
+        args: [...(this.spec.args ?? [])],
+        cwd: this.opts.defaultCwd ?? process.cwd(),
+        env,
+        lifetime: 'session',
+        closeRequest: 'stdin-end-and-sigterm',
+        direct: this.opts.directSpawn ?? false,
+      })
+    }
     this.proc = proc
     if (this.opts.ownership) {
       void proc.pgid.then((pgid) => {
@@ -276,6 +365,7 @@ class AcpHost {
 
     const gone = (error: Error): void => {
       if (this.proc !== proc) return
+      this.cancelIdleReclaim()
       this.proc = undefined
       this.rpc = undefined
       this.ownershipHandle?.remove()
@@ -317,23 +407,25 @@ class AcpHost {
           terminal: false,
           ...(this.opts.dialect?.clientCapabilities ?? {}),
         },
-        clientInfo: { name: 'anywhereai-node', version: '1' },
-      }, { timeoutMs: 30_000 })) as {
-        authMethods?: Array<{ id?: unknown }>
-        agentCapabilities?: {
-          loadSession?: boolean
-          sessionCapabilities?: { fork?: unknown; resume?: unknown; list?: unknown }
-        }
-      } | undefined
+        clientInfo: this.opts.agentSpec?.clientInfo ?? { name: 'anywhereai-node', version: '1' },
+      }, { timeoutMs: 30_000 })) as Record<string, unknown> | undefined
 
-      const caps = init?.agentCapabilities
-      this.forkAdvertised = caps?.sessionCapabilities?.fork !== undefined && caps.sessionCapabilities.fork !== false
-      this.loadAdvertised = caps?.loadSession === true
-      this.resumeAdvertised = caps?.sessionCapabilities?.resume !== undefined && caps.sessionCapabilities.resume !== false
+      const caps = isRec(init?.['agentCapabilities']) ? init!['agentCapabilities'] : undefined
+      const sessionCaps = isRec(caps?.['sessionCapabilities']) ? caps!['sessionCapabilities'] : undefined
+      this.forkAdvertised = sessionCaps?.['fork'] !== undefined && sessionCaps['fork'] !== false
+      this.loadAdvertised = caps?.['loadSession'] === true
+      this.resumeAdvertised = sessionCaps?.['resume'] !== undefined && sessionCaps['resume'] !== false
+      this.listAdvertised = sessionCaps?.['list'] !== undefined && sessionCaps['list'] !== false
+      this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
+      this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
+
+      // Some ACP servers advertise models/configOptions directly on `initialize` (e.g. Grok / custom servers)
+      this.rememberModels(init)
 
       // Optional non-interactive auth handshake (e.g. Grok XAI_API_KEY / cached_token)
-      const advertisedAuth = Array.isArray(init?.authMethods)
-        ? init.authMethods.map((a) => (typeof a?.id === 'string' ? a.id : '')).filter(Boolean)
+      const authMethodsRaw = init?.['authMethods']
+      const advertisedAuth = Array.isArray(authMethodsRaw)
+        ? authMethodsRaw.map((a) => (isRec(a) && typeof a['id'] === 'string' ? a['id'] : '')).filter(Boolean)
         : []
       const methodId = this.opts.dialect?.pickAuthMethod?.(advertisedAuth, env)
       if (methodId) {
@@ -351,8 +443,13 @@ class AcpHost {
 
   rememberModels(reply: Record<string, unknown> | undefined): void {
     const modelsRaw = isRec(reply?.['models']) ? reply!['models'] : undefined
-    const fromList = Array.isArray(modelsRaw?.['availableModels'])
-      ? (modelsRaw['availableModels'] as unknown[]).filter(isRec).flatMap((m): ModelInfo[] => {
+    const rawList = Array.isArray(modelsRaw?.['availableModels'])
+      ? modelsRaw!['availableModels']
+      : Array.isArray(reply?.['availableModels'])
+        ? reply!['availableModels']
+        : undefined
+    const fromList = Array.isArray(rawList)
+      ? (rawList as unknown[]).filter(isRec).flatMap((m): ModelInfo[] => {
           const id = typeof m['modelId'] === 'string' ? m['modelId'] : typeof m['id'] === 'string' ? m['id'] : undefined
           if (id === undefined) return []
           return [{ id, name: typeof m['name'] === 'string' ? m['name'] : id }]
@@ -363,8 +460,8 @@ class AcpHost {
     const fromConfig = (modelOption?.options ?? []).map((o): ModelInfo => ({ id: o.value, name: o.name ?? o.value }))
     const models = fromList.length > 0 ? fromList : fromConfig
     if (models.length === 0 && config.length === 0) return
-    this.listed = { models, config }
-    const effort = findOption(config, 'thought_level') ?? findOption(config, 'effort')
+    this.listed = { models: models.length > 0 ? models : this.listed.models, config: config.length > 0 ? config : this.listed.config }
+    const effort = findOption(this.listed.config, 'thought_level') ?? findOption(this.listed.config, 'effort')
     if (effort !== undefined) {
       const levels = (effort.options ?? []).map((o) => o.value)
       if (levels.length > 0) {
@@ -374,6 +471,80 @@ class AcpHost {
           ...(effort.currentValue !== undefined ? { defaultEffort: effort.currentValue } : {}),
         }))
       }
+    }
+  }
+
+  async probeCatalogIfNeeded(): Promise<void> {
+    if (this.listed.models.length > 0 && Date.now() - this.catalogProbedAt < CATALOG_CACHE_TTL_MS) return
+    if (this.catalogProbing) return this.catalogProbing
+    this.catalogProbing = this.doProbeCatalog().finally(() => {
+      this.catalogProbing = undefined
+      this.catalogProbedAt = Date.now()
+    })
+    return this.catalogProbing
+  }
+
+  private async doProbeCatalog(): Promise<void> {
+    const agentSpec = this.opts.agentSpec
+    const strategy = agentSpec?.modelDiscovery ?? 'initialize'
+    if (strategy === 'none') return
+
+    if (strategy === 'command' && agentSpec?.modelListArgs && agentSpec.modelListArgs.length > 0) {
+      try {
+        let stdout = ''
+        if (this.opts.remote) {
+          const bin = await this.opts.remote.which(this.spec.command, this.opts.extraSearchDirs ?? [])
+          if (!bin) return
+          const res = await this.opts.remote.exec({
+            command: bin,
+            args: [...agentSpec.modelListArgs],
+            env: { ...(this.spec.env ?? {}) },
+            timeoutMs: 12_000,
+          })
+          if (res.code === 0) stdout = res.stdout
+        } else {
+          const bin = findExecutable(this.spec.command, process.env['PATH'] ?? '', this.opts.extraSearchDirs ?? [])
+          if (!bin) return
+          const env = cleanEnv(process.env, this.spec.env ?? {})
+          stdout = await new Promise<string>((resolve) => {
+            execFile(bin, [...agentSpec.modelListArgs!], { encoding: 'utf8', timeout: 12_000, env, windowsHide: true }, (err, out) => {
+              resolve(err ? '' : out)
+            })
+          })
+        }
+        const parsed = (agentSpec.parseModelList ?? parseLineModelListing)(stdout)
+        if (parsed.length > 0) {
+          this.listed = { ...this.listed, models: parsed }
+          return
+        }
+      } catch {
+        // Fall through to RPC probe if supported
+      }
+    }
+
+    if (strategy === 'initialize') {
+      try {
+        await this.ensure()
+        this.scheduleIdleReclaim()
+      } catch { /* ignore */ }
+      return
+    }
+
+    if (strategy === 'session' && !agentSpec?.keepsEverySession) {
+      try {
+        const rpc = await this.ensure()
+        const reply = (await rpc.request('session/new', { cwd: this.opts.defaultCwd ?? process.cwd(), mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+        this.rememberModels(reply)
+        const probeId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : undefined
+        if (probeId) {
+          if (this.deleteAdvertised) {
+            await rpc.request('session/delete', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+          } else if (this.closeAdvertised) {
+            await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+          }
+        }
+        this.scheduleIdleReclaim()
+      } catch { /* ignore */ }
     }
   }
 
@@ -389,6 +560,10 @@ class AcpHost {
       await rpc.request('session/set_model', { sessionId: s.acpId, modelId: value }, { timeoutMs: 15_000 })
       return
     }
+    if (option === undefined && category === 'mode') {
+      await rpc.request('session/set_mode', { sessionId: s.acpId, modeId: value }, { timeoutMs: 15_000 })
+      return
+    }
     const reply = (await rpc.request(
       'session/set_config_option',
       { sessionId: s.acpId, configId: option?.id ?? category, value },
@@ -401,11 +576,177 @@ class AcpHost {
     }
   }
 
+  async applyPermissionMode(s: AcpSession, tier: PermissionTier): Promise<void> {
+    s.mode = tier
+    const mapping = this.opts.dialect?.permissionModes
+    if (!mapping) return
+    const nativeMode = mapping[tier]
+    if (!nativeMode) return
+    const configId = mapping.configId ?? 'mode'
+    try {
+      await this.setOption(s, configId, nativeMode)
+    } catch {
+      // Best-effort: older versions may not advertise mode switching
+    }
+  }
+
+  private captureHistoryUpdate(cap: HistoryCapture, u: Record<string, unknown>): void {
+    const push = (body: Record<string, unknown>): void => {
+      cap.events.push({
+        ...body,
+        sessionId: cap.sessionId,
+        agentPath: [],
+        receivedAt: Date.now(),
+        source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
+      } as unknown as SessionEventDraft)
+    }
+    switch (u['sessionUpdate']) {
+      case 'user_message_chunk': {
+        const txt = textOf(u['content'])
+        if (!txt) return
+        if (cap.hasOpenTurn) {
+          push({ kind: 'turn_ended', outcome: { kind: 'completed' } })
+          cap.hasOpenTurn = false
+        }
+        push({ kind: 'user_message', input: txt, evidence: 'conversation' })
+        push({ kind: 'turn_started' })
+        cap.hasOpenTurn = true
+        break
+      }
+      case 'agent_message_chunk': {
+        const txt = textOf(u['content'])
+        if (!txt) return
+        if (!cap.hasOpenTurn) {
+          push({ kind: 'turn_started' })
+          cap.hasOpenTurn = true
+        }
+        push({ kind: 'text_delta', text: txt })
+        break
+      }
+      case 'agent_thought_chunk': {
+        const txt = textOf(u['content'])
+        if (!txt) return
+        if (!cap.hasOpenTurn) {
+          push({ kind: 'turn_started' })
+          cap.hasOpenTurn = true
+        }
+        push({ kind: 'reasoning', content: { kind: 'text', text: txt } })
+        break
+      }
+      case 'tool_call': {
+        if (!cap.hasOpenTurn) {
+          push({ kind: 'turn_started' })
+          cap.hasOpenTurn = true
+        }
+        const id = String(u['toolCallId'] ?? `tc-${cap.seq}`)
+        const raw = u['rawInput']
+        const input = raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)
+          ? JSON.stringify(raw)
+          : undefined
+        const locations = extractAcpLocations(u['locations'])
+        const toolName = String(u['title'] ?? u['kind'] ?? 'tool')
+        const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
+        const canon = canonicalizeToolStart(toolName, raw, { hintKind: rawKind }, locations)
+        push({
+          kind: 'tool_call_started',
+          callId: id,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(typeof u['title'] === 'string' && u['title'] !== '' ? { title: u['title'] } : canon.title ? { title: canon.title } : {}),
+          ...(input !== undefined ? { input } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        })
+        break
+      }
+      case 'tool_call_update': {
+        if (u['status'] !== 'completed' && u['status'] !== 'failed') return
+        const id = String(u['toolCallId'] ?? `tc-${cap.seq}`)
+        const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
+        let contentText = ''
+        const diffs: DiffFile[] = []
+        if (Array.isArray(u['content'])) {
+          const parts: string[] = []
+          for (const part of u['content']) {
+            if (!isRec(part)) continue
+            if (part['type'] === 'diff' && typeof part['path'] === 'string' && typeof part['newText'] === 'string') {
+              diffs.push({ path: part['path'], oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null, newText: part['newText'] })
+            } else {
+              const t = textOf(isRec(part['content']) ? part['content'] : part)
+              if (t) parts.push(t)
+            }
+          }
+          contentText = parts.join('\n')
+        }
+        const merged = contentText || dialectNorm.text || ''
+        const bounded = merged ? boundText(merged, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
+        push({
+          kind: 'tool_call_ended',
+          callId: id,
+          result: u['status'] === 'failed' ? 'failed' : 'ok',
+          ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+          ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
+        })
+        break
+      }
+      case 'plan': {
+        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).map((e) => ({
+          text: String(e.content ?? ''),
+          status: e.status === 'completed' ? 'done' as const : e.status === 'in_progress' ? 'running' as const : 'pending' as const,
+        }))
+        push({ kind: 'plan', entries })
+        break
+      }
+      case 'session_info_update': {
+        if (typeof u['title'] === 'string' && u['title'].trim()) {
+          cap.title = u['title'].trim().slice(0, 500)
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+
   private onNotice(method: string, p: Record<string, unknown> | undefined): void {
     if (method !== 'session/update' || p === undefined) return
-    const s = this.byAcpId(p['sessionId'])
+    const sid = typeof p['sessionId'] === 'string' ? p['sessionId'] : undefined
     const u = isRec(p['update']) ? p['update'] : undefined
-    if (s === undefined || u === undefined) return
+    if (!sid || u === undefined) return
+
+    // Ephemeral read-only fork ask capture
+    const sideAsk = this.sideAskCaptures.get(sid)
+    if (sideAsk) {
+      if (u['sessionUpdate'] === 'agent_message_chunk') {
+        const txt = textOf(u['content'])
+        if (txt) {
+          const curLen = sideAsk.chunks.reduce((n, c) => n + c.length, 0)
+          if (curLen < sideAsk.maxChars) {
+            sideAsk.chunks.push(txt.slice(0, sideAsk.maxChars - curLen))
+          }
+        }
+      }
+      return
+    }
+
+    // History import capture via session/load
+    const cap = this.historyCaptures.get(sid)
+    if (cap) {
+      this.captureHistoryUpdate(cap, u)
+      return
+    }
+
+    const s = this.byAcpId(sid)
+    if (s === undefined) return
+
+    // Suppress historical replay frames while `session/load` attaches an already-imported live session
+    if (s.suppressReplay) {
+      if (u['sessionUpdate'] === 'config_option_update') {
+        const next = configOptionsOf(u['configOptions'])
+        if (next.length > 0) { s.config = next; this.listed.config = next }
+      }
+      return
+    }
 
     switch (u['sessionUpdate']) {
       case 'agent_message_chunk': {
@@ -543,6 +884,7 @@ class AcpHost {
       }
       case 'available_commands_update':
       case 'current_mode_update':
+      case 'user_message_chunk':
         break
       default:
         if (typeof u['sessionUpdate'] === 'string') {
@@ -553,8 +895,21 @@ class AcpHost {
   }
 
   private onRequest(method: string, p: Record<string, unknown> | undefined, ctx: AcpRequestContext): Promise<unknown> {
+    const reqSid = typeof p?.['sessionId'] === 'string' ? p['sessionId'] : undefined
+    // Read-only side-ask forks ALWAYS decline every tool permission or elicitation request
+    if (reqSid && this.sideAskCaptures.has(reqSid)) {
+      if (method === 'session/request_permission') {
+        const options = ((p?.['options'] ?? []) as Array<{ optionId?: string; kind?: string }>)
+        const deny = options.find((o) => kindOf(o.kind) === 'deny')
+        return Promise.resolve(deny?.optionId ? { outcome: { outcome: 'selected', optionId: String(deny.optionId) } } : { outcome: { outcome: 'cancelled' } })
+      }
+      if (method === 'elicitation/create' || method === 'session/request_form') {
+        return Promise.resolve({ action: 'decline' })
+      }
+    }
+
     if (method === 'session/request_permission') {
-      const s = this.byAcpId(p?.['sessionId'])
+      const s = this.byAcpId(reqSid)
       if (s === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
       const options = ((p?.['options'] ?? []) as Array<{ optionId?: string; name?: string; kind?: string }>).map((o) => ({
         id: String(o.optionId),
@@ -597,9 +952,9 @@ class AcpHost {
       })
     }
 
-    // Structured ACP user question / elicitation form (OpenCode 2, Grok, OMP, etc.)
+    // Structured ACP user question / elicitation form (OpenCode 2, Grok, OMP, etc.) — NEVER auto-approved
     if (method === 'elicitation/create' || method === 'session/request_form') {
-      const s = this.byAcpId(p?.['sessionId']) ?? (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
+      const s = this.byAcpId(reqSid) ?? (this.sessions.size === 1 ? this.sessions.values().next().value as AcpSession : undefined)
       if (!s) return Promise.resolve({ action: 'decline' })
       const requestId = `acp-form-${randomUUID().slice(0, 8)}`
       const message = typeof p?.['message'] === 'string' ? p['message'] : 'The agent asks a question'
@@ -658,6 +1013,7 @@ class AcpHost {
   }
 
   async close(): Promise<void> {
+    this.cancelIdleReclaim()
     const proc = this.proc
     this.proc = undefined
     const rpc = this.rpc
@@ -669,6 +1025,8 @@ class AcpHost {
       s.pending.clear()
     }
     this.sessions.clear()
+    this.historyCaptures.clear()
+    this.sideAskCaptures.clear()
     if (proc) await proc.stop().catch(() => undefined)
     this.ownershipHandle?.remove()
     this.ownershipHandle = undefined
@@ -685,36 +1043,204 @@ function extractAcpLocations(raw: unknown): Array<{ path: string; line?: number 
   return out
 }
 
+function parseEpochMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e12 ? Math.round(raw) : Math.round(raw * 1000)
+  if (typeof raw === 'string' && raw.trim()) {
+    const n = Date.parse(raw)
+    if (Number.isFinite(n)) return n
+  }
+  return undefined
+}
+
 export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = {}): AgentAdapter {
   const host = new AcpHost(spec, options)
+  const engineId = options.dialectId ?? 'acp'
   return {
     kind: options.dialectId ? `acp:${options.dialectId}` : 'acp',
     async detect(): Promise<DetectResult> {
+      if (options.remote) {
+        const path = await options.remote.which(spec.command, options.extraSearchDirs ?? [])
+        if (!path) return { found: false, signedIn: 'unknown' }
+        const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+        const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
+        return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
+      }
       const path = findExecutable(spec.command, process.env['PATH'] ?? '', options.extraSearchDirs ?? [])
       if (path === undefined) return { found: false, signedIn: 'unknown' }
       const { version } = await probeVersion(path)
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
     },
-    listModels(): Promise<ModelInfo[]> { return Promise.resolve(host.catalog().models) },
-    catalog(): Promise<CatalogInfo> { return Promise.resolve(host.catalog()) },
+    async listModels(): Promise<ModelInfo[]> {
+      await host.probeCatalogIfNeeded()
+      return host.catalog().models
+    },
+    async catalog(): Promise<CatalogInfo> {
+      await host.probeCatalogIfNeeded()
+      return host.catalog()
+    },
     defaultModel(): string | undefined { return host.catalog().model },
-    async probeCapabilities(): Promise<void> { await host.ensure() },
+    async probeCapabilities(): Promise<void> {
+      await host.ensure()
+      host.scheduleIdleReclaim()
+    },
     capabilities(): AgentCapabilities {
       const forkSupported = host.forkAdvertised === true
       const resumeSupported = host.resumeAdvertised || host.loadAdvertised || options.dialect?.supportsResume === true
       return {
         fork: forkSupported ? 'native' : 'none',
-        ask: [],
+        ask: forkSupported ? ['fork'] : [],
         forkProbe: host.forkAdvertised === undefined ? 'unverified' : forkSupported ? 'verified' : 'not_advertised',
         steer: false,
         queue: { supported: true, durable: false },
         withdraw: false,
-        discover: false,
+        discover: host.listAdvertised,
         resume: resumeSupported,
         transport: 'acp',
         contextUsage: true,
         approvalEnforcement: true,
         ...(options.dialectId ? { dialect: options.dialectId } : {}),
+      }
+    },
+    async listSessions(cwd?: string): Promise<EngineSessionMeta[]> {
+      const rpc = await host.ensure()
+      if (!host.listAdvertised) return []
+      const out: EngineSessionMeta[] = []
+      let cursor: string | undefined
+      try {
+        for (let page = 0; page < 3 && out.length < 200; page++) {
+          const params: Record<string, unknown> = { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) }
+          const reply = (await rpc.request('session/list', params, { timeoutMs: 20_000 })) as {
+            sessions?: unknown[]
+            nextCursor?: unknown
+          } | undefined
+          const items = Array.isArray(reply?.sessions) ? reply.sessions : []
+          for (const raw of items) {
+            if (!isRec(raw)) continue
+            const id = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : typeof raw['id'] === 'string' ? raw['id'] : undefined
+            if (!id) continue
+            const itemCwd = typeof raw['cwd'] === 'string' ? raw['cwd'] : undefined
+            const title = typeof raw['title'] === 'string' && raw['title'].trim() ? raw['title'].trim().slice(0, 500) : '(untitled)'
+            const lastAt = parseEpochMs(raw['updatedAt'] ?? raw['lastAt'] ?? raw['updated_at'])
+            const createdAt = parseEpochMs(raw['createdAt'] ?? raw['created_at'])
+            out.push({
+              engineRef: id,
+              ...(itemCwd ? { cwd: itemCwd } : {}),
+              title,
+              ...(lastAt !== undefined ? { lastAt } : {}),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              startedBy: 'device',
+              engine: engineId,
+              sourceStore: 'acp-rpc',
+              sourceLabel: options.agentSpec?.interop?.storeLabel ?? options.agentSpec?.name ?? engineId,
+              canImportHistory: host.loadAdvertised,
+            })
+          }
+          cursor = typeof reply?.nextCursor === 'string' && reply.nextCursor ? reply.nextCursor : undefined
+          if (!cursor || items.length === 0) break
+        }
+      } finally {
+        host.scheduleIdleReclaim()
+      }
+      return out
+    },
+    async loadHistory(
+      engineRef: string,
+      opts: { sessionId: string; cwd?: string; afterSourceSeq?: number; maxEvents?: number; maxBytes?: number },
+    ): Promise<ImportedHistoryBatch | undefined> {
+      const rpc = await host.ensure()
+      if (!host.loadAdvertised) return undefined
+      const capture: HistoryCapture = {
+        sessionId: opts.sessionId,
+        streamId: `import:${engineRef}`,
+        seq: 0,
+        events: [],
+        hasOpenTurn: false,
+      }
+      host.historyCaptures.set(engineRef, capture)
+      try {
+        await rpc.request(
+          'session/load',
+          { sessionId: engineRef, cwd: opts.cwd ?? options.defaultCwd ?? process.cwd(), mcpServers: [] },
+          { timeoutMs: 60_000 },
+        )
+      } finally {
+        host.historyCaptures.delete(engineRef)
+        host.scheduleIdleReclaim()
+      }
+      if (capture.hasOpenTurn) {
+        capture.events.push({
+          kind: 'turn_ended',
+          outcome: { kind: 'completed' },
+          sessionId: capture.sessionId,
+          agentPath: [],
+          receivedAt: Date.now(),
+          source: { streamId: capture.streamId, seq: capture.seq++, index: 0 },
+        } as unknown as SessionEventDraft)
+      }
+      const after = opts.afterSourceSeq ?? -1
+      const maxEvents = opts.maxEvents ?? 300
+      const maxBytes = opts.maxBytes ?? 550_000
+      const filtered = capture.events.filter((e) => (e.source?.seq ?? 0) > after)
+      const page: SessionEventDraft[] = []
+      let bytes = 0
+      let truncated = false
+      for (const ev of filtered) {
+        const sz = utf8ByteLength(JSON.stringify(ev)) + 2
+        if (page.length >= maxEvents || (page.length > 0 && bytes + sz > maxBytes)) {
+          truncated = true
+          break
+        }
+        page.push(ev)
+        bytes += sz
+      }
+      const nextSourceSeq = page.length > 0 ? (page[page.length - 1]!.source?.seq ?? after) : Math.max(0, after)
+      return {
+        ...(capture.title ? { title: capture.title } : {}),
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        events: page,
+        nextSourceSeq,
+        hasMore: truncated,
+        truncated,
+        totalMessages: capture.events.filter((e) => e.kind === 'user_message').length,
+      }
+    },
+    async askSide(opts: SideAskOptions): Promise<SideAskResult> {
+      if (opts.mode !== 'fork' || !opts.engineRef) {
+        throw Object.assign(new Error('ACP askSide only supports fork mode with an engineRef'), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      const rpc = await host.ensure()
+      if (!host.forkAdvertised) {
+        throw Object.assign(new Error('ACP agent does not advertise session/fork'), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      const forked = (await rpc.request('session/fork', { sessionId: opts.engineRef, cwd: opts.cwd }, { timeoutMs: 30_000 })) as { sessionId?: unknown } | undefined
+      const forkRef = typeof forked?.sessionId === 'string' && forked.sessionId ? forked.sessionId : undefined
+      if (!forkRef) {
+        throw Object.assign(new Error('ACP session/fork returned no sessionId'), { code: 'E_FORK_UNSUPPORTED' })
+      }
+      const capture: SideAskCapture = { acpId: forkRef, chunks: [], maxChars: opts.maxReplyChars }
+      host.sideAskCaptures.set(forkRef, capture)
+      const promptText = [
+        'Answer the following question using ONLY your existing context from this conversation.',
+        'Do NOT run tools, shell commands, or modify any files. Keep the answer concise.',
+        '',
+        opts.question,
+      ].join('\n')
+      try {
+        await rpc.request(
+          'session/prompt',
+          { sessionId: forkRef, prompt: [{ type: 'text', text: promptText }] },
+          { timeoutMs: opts.timeoutMs },
+        )
+        return { text: capture.chunks.join('').trim().slice(0, opts.maxReplyChars), forkRef }
+      } finally {
+        host.sideAskCaptures.delete(forkRef)
+        try { rpc.notify('session/cancel', { sessionId: forkRef }) } catch { /* ignore */ }
+        if (host.deleteAdvertised) {
+          void rpc.request('session/delete', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+        } else if (host.closeAdvertised) {
+          void rpc.request('session/close', { sessionId: forkRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+        }
+        host.scheduleIdleReclaim()
       }
     },
     async configure(opts: { sessionId: string; model?: string | null; effort?: string | null }): Promise<unknown> {
@@ -737,15 +1263,30 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       let reply: Record<string, unknown> | undefined
       if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
         const method = host.resumeAdvertised ? 'session/resume' : 'session/load'
+        // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
+        if (method === 'session/load') {
+          s.acpId = opts.engineRef
+          s.suppressReplay = true
+          host.sessions.add(s)
+        }
         try {
           reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
           s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
         } catch {
+          host.sessions.delete(s)
+          s.acpId = undefined
           reply = undefined
+        } finally {
+          s.suppressReplay = false
         }
       }
       if (!s.acpId) {
-        reply = (await rpc.request('session/new', { cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+        const newParams: Record<string, unknown> = {
+          cwd: opts.cwd,
+          mcpServers: [],
+          ...(opts.system && opts.system.trim() ? { _meta: { systemPrompt: opts.system } } : {}),
+        }
+        reply = (await rpc.request('session/new', newParams, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
         if (reply?.['sessionId'] === undefined) throw new Error('session/new returned no sessionId')
         s.acpId = String(reply['sessionId'])
       }
@@ -754,6 +1295,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       s.model = findOption(s.config, 'model')?.currentValue
       s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
       host.sessions.add(s)
+
+      // Apply permission mode via ACP mode/config_option when dialect defines mode mappings
+      await host.applyPermissionMode(s, s.mode)
 
       if (opts.model !== undefined && opts.model !== 'default' && opts.model !== s.model) {
         try {
@@ -779,12 +1323,20 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
   }
 }
 
-/** Create an ACP adapter pre-configured with one of the built-in multi-agent dialects (e.g. `opencode`, `grok`, `cursor`, `kimi`). */
+/** Create an ACP adapter pre-configured with one of the built-in multi-agent dialects or a custom ACP config. */
 export function createDialectAcpAdapter(
   agentId: string,
-  overrides: { command?: string; env?: Record<string, string>; mode?: PermissionTier; ownership?: ProviderOwnershipJournal } = {},
+  overrides: {
+    command?: string
+    env?: Record<string, string>
+    mode?: PermissionTier
+    ownership?: ProviderOwnershipJournal
+    customSpecs?: readonly CustomAcpAgentConfig[]
+    remote?: RemoteSpawnTransport
+    defaultCwd?: string
+  } = {},
 ): AgentAdapter {
-  const spec = getAcpAgentSpec(agentId)
+  const spec = getAcpAgentSpec(agentId, overrides.customSpecs)
   if (!spec) throw new Error(`Unknown ACP agent dialect: ${agentId}`)
   return createAcpAdapter(
     {
@@ -794,11 +1346,42 @@ export function createDialectAcpAdapter(
     },
     {
       dialectId: spec.id,
+      agentSpec: spec,
       ...(spec.dialect ? { dialect: spec.dialect } : {}),
       ...(overrides.ownership ? { ownership: overrides.ownership } : {}),
-      extraSearchDirs: extraSearchDirsForAcp(spec),
+      ...(overrides.remote ? { remote: overrides.remote } : {}),
+      ...(overrides.defaultCwd ? { defaultCwd: overrides.defaultCwd } : {}),
+      extraSearchDirs: overrides.remote ? [] : extraSearchDirsForAcp(spec),
     },
   )
 }
 
-export type { AcpAgentSpec, AcpDialectHooks }
+/** Create an ACP adapter directly from a validated user-defined `CustomAcpAgentConfig`. */
+export function createCustomAcpAdapter(
+  config: CustomAcpAgentConfig,
+  overrides: {
+    ownership?: ProviderOwnershipJournal
+    remote?: RemoteSpawnTransport
+    defaultCwd?: string
+  } = {},
+): AgentAdapter {
+  const spec = specFromCustomAcp(config)
+  return createAcpAdapter(
+    {
+      command: spec.command,
+      args: spec.args({}),
+      ...(spec.env ? { env: spec.env } : {}),
+    },
+    {
+      dialectId: spec.id,
+      agentSpec: spec,
+      ...(spec.dialect ? { dialect: spec.dialect } : {}),
+      ...(overrides.ownership ? { ownership: overrides.ownership } : {}),
+      ...(overrides.remote ? { remote: overrides.remote } : {}),
+      ...(overrides.defaultCwd ? { defaultCwd: overrides.defaultCwd } : {}),
+      extraSearchDirs: overrides.remote ? [] : extraSearchDirsForAcp(spec),
+    },
+  )
+}
+
+export type { AcpAgentSpec, AcpDialectHooks, CustomAcpAgentConfig } from './acp-dialects.ts'

@@ -986,6 +986,7 @@ try {
   await check('onboarding server step offers a single connection code and the Agent installer', async () => {
     await page.goto(base + '/#/settings/onboarding')
     await page.locator('.onb').waitFor({ timeout: 10000 })
+    await page.getByRole('button', { name: /Get started|开始配置/ }).click()
     const box = page.getByLabel('Connection code')
     await box.waitFor({ timeout: 5000 })
     assert.equal(await page.getByRole('button', { name: 'Scan', exact: true }).count() >= 1, true, 'QR scanning entry is next to the code')

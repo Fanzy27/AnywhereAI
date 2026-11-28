@@ -20,6 +20,7 @@
 :root[data-theme="dark"] .chat-agent-row.is-sel, :root[data-theme="dark"] .chat-session-row.is-sel { background: var(--surface-3); }
 .chat-agent-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; color: var(--text-2); }
 .chat-agent-icon svg { width: 15px; height: 15px; }
+.chat-agent-icon svg.aa-cat-ic { width: 17px; height: 17px; }
 .chat-agent-copy { display: flex; flex: 1; flex-direction: row; align-items: center; justify-content: space-between; min-width: 0; gap: 6px; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--text); }
 .chat-agent-row.is-sel .chat-agent-copy { font-weight: 400; color: var(--text); }
 .chat-agent-copy > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

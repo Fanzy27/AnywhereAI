@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ensurePackNodes } from './presets'
 import { buildMock, localIso, NOW, type Mock } from '../data/mock'
-import type { Lang, ThemePref, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
+import type { Lang, ThemePref, AccentId, InboxItem, CalEvent, DocNode, Task, Session, SessionState, TodoItem, TodoState } from '../data/types'
+import { ACCENT_IDS, applyAccent, getPrefs, setPrefs } from '../pages/settings/prefs'
 import { buildFirstPrompt, deriveTodoState, resolveLaunchPreview, todoSessionTitle, todoStateOf, TODO_ACTIVE, type LaunchOptions, type LaunchResult } from './todoLaunchCore'
 import { I18nProvider, translate } from './i18n'
 import { BODIES } from '../pages/docs/data'
@@ -68,6 +69,7 @@ export type TodoDetailsPatch = Partial<Pick<TodoItem, 'text' | 'detailDoc' | 'no
 interface Store extends Mock {
   lang: Lang; setLang: (l: Lang) => void
   theme: ThemePref; setTheme: (t: ThemePref) => void
+  accent: AccentId; setAccent: (a: AccentId) => void
   // inbox
   inboxTotal: number                       // size of today's queue at start → progress "3 of 7"
   approve: (id: string, opts?: ApproveOptions) => void
@@ -143,6 +145,8 @@ export const useStore = () => {
 const initialLang = (): Lang => {
   const q = new URLSearchParams(window.location.search).get('lang')
   if (q === 'en' || q === 'zh') return q
+  const pref = getPrefs().lang
+  if (pref === 'en' || pref === 'zh') return pref
   const saved = localStorage.getItem('aa.lang')
   if (saved === 'en' || saved === 'zh') return saved
   return navigator.language.startsWith('zh') ? 'zh' : 'en'
@@ -150,7 +154,18 @@ const initialLang = (): Lang => {
 const initialTheme = (): ThemePref => {
   const q = new URLSearchParams(window.location.search).get('theme')
   if (q === 'light' || q === 'dark' || q === 'system') return q
+  const pref = getPrefs().theme
+  if (pref === 'light' || pref === 'dark' || pref === 'system') return pref
   return (localStorage.getItem('aa.theme') as ThemePref) || 'system'
+}
+const initialAccent = (): AccentId => {
+  const q = new URLSearchParams(window.location.search).get('accent')
+  if (q && (ACCENT_IDS as readonly string[]).includes(q)) return q as AccentId
+  const pref = getPrefs().accent
+  if (pref && (ACCENT_IDS as readonly string[]).includes(pref)) return pref
+  const saved = localStorage.getItem('aa.accent')
+  if (saved && (ACCENT_IDS as readonly string[]).includes(saved)) return saved as AccentId
+  return 'ink'
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
@@ -161,6 +176,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const emptyData = (): Mock => ({devices:[],agents:[],tasks:[],inbox:[],events:[],todos:[],settled:[],docs:[],sources:[],chat:[],sessions:[]})
   const [lang, setLangState] = useState<Lang>(initialLang)
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
+  const [accent, setAccentState] = useState<AccentId>(initialAccent)
   const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
     try { if (live) return cachedLibraryBodies() ?? {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
@@ -391,19 +407,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   // switching language re-builds demo data in that language but keeps user's handled state
   const setLang = useCallback((l: Lang) => {
-    localStorage.setItem('aa.lang', l); setLangState(l)
+    try { localStorage.setItem('aa.lang', l) } catch {}
+    setPrefs({ lang: l })
+    setLangState(l)
     setData((prev) => {
       if (liveRef.current) return prev
       const fresh = liveRef.current ? emptyData() : buildMock(l)
       return { ...fresh, docs: applyDocumentMeta(withCalendarNodes(fresh.docs, Object.keys(overridesRef.current), l), documentMeta), inbox: fresh.inbox.filter((i) => prev.inbox.some((p) => p.id === i.id)), sessions: [...fresh.sessions.map((x) => { const p = prev.sessions.find((y) => y.id === x.id); return p ? { ...x, state: p.state, writes: p.writes, todoIds: p.todoIds } : x }), ...prev.sessions.filter((p) => p.id.startsWith('se_td_'))], chat: [...fresh.chat, ...prev.chat.filter((m) => m.todoId || m.id.startsWith('td_'))], tasks: [...fresh.tasks, ...prev.tasks.filter((k) => k.id.startsWith('tk_td_'))] }
     })
   }, [documentMeta])
-  const setTheme = useCallback((t: ThemePref) => { localStorage.setItem('aa.theme', t); setThemeState(t) }, [])
+  const setTheme = useCallback((t: ThemePref) => {
+    try { localStorage.setItem('aa.theme', t) } catch {}
+    setPrefs({ theme: t })
+    setThemeState(t)
+  }, [])
+  const setAccent = useCallback((a: AccentId) => {
+    try { localStorage.setItem('aa.accent', a) } catch {}
+    applyAccent(a)
+    setPrefs({ accent: a })
+    setAccentState(a)
+  }, [])
 
   useEffect(() => {
     const apply = () => {
       const dark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
       document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+      applyAccent(accent)
       setStatusBarDark(dark)
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     }
@@ -411,7 +440,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     mq.addEventListener('change', apply)
     return () => mq.removeEventListener('change', apply)
-  }, [theme, lang])
+  }, [theme, accent, lang])
 
   const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), [])
   const toast = useCallback((text: string, o?: { undo?: () => void; tone?: Toast['tone'] }) => {
@@ -734,12 +763,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return withFolderNodes(withBodies, folders)
   }, [live, data.docs, documentBodies, folders, deletedDemo, lang])
   const value: Store = useMemo(() => ({
-    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
+    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

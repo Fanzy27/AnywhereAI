@@ -11,7 +11,7 @@
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { copyText } from '../../lib/clipboard'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, Send, Square, Undo2 } from 'lucide-react'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Square, Undo2 } from 'lucide-react'
 import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
@@ -23,7 +23,7 @@ import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
-import { BrandIcon, Button, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, platformIcon } from '../../ui'
+import { BotAvatar, BrandIcon, Button, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
@@ -38,6 +38,7 @@ import { WorkspaceControl, PermissionControl } from '../../features/chat/Workspa
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { BotCreate } from '../../features/chat/BotCreate'
+import { ImportSessionModal } from '../../features/chat/ImportSession'
 import { chatListSessions, isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
@@ -146,7 +147,25 @@ export default function Page({ param, go }: PageProps) {
   const panes = usePaneWidths()
   const [creating, setCreating] = useState(false)
   const [botOpen, setBotOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const archiving = useRef(false)
+
+  const syncExternalSession = useCallback(async (sid: string) => {
+    if (!liveOn) return
+    try {
+      const res = await hubClient.post<{ importedEvents: number }>(`/api/v1/sessions/${encodeURIComponent(sid)}/sync-external`, {})
+      await liveSessions.refresh()
+      if (hub) await ensureSnapshot(hubKey(hub), sid).catch(() => undefined)
+      toast(
+        res.importedEvents > 0
+          ? t('chat.syncExternal.done', { n: res.importedEvents })
+          : t('chat.syncExternal.upToDate'),
+        { tone: 'ok' },
+      )
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+    }
+  }, [liveOn, liveSessions, hub, toast, t])
 
   useEffect(() => {
     try { localStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ created, archived, activity })) } catch { /* Keep the current tab usable when storage is unavailable. */ }
@@ -493,6 +512,18 @@ export default function Page({ param, go }: PageProps) {
   ) : null
   const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
     onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
+  const importModal = liveOn ? (
+    <ImportSessionModal
+      open={importOpen}
+      onClose={() => setImportOpen(false)}
+      onImported={(sid) => {
+        void liveSessions.refresh().then(async () => {
+          if (hub) await ensureSnapshot(hubKey(hub), sid).catch(() => undefined)
+          go('chat', sid)
+        })
+      }}
+    />
+  ) : null
 
   /* Phone: the list is the page; a conversation (or the unsaved draft) is pushed over it full-screen (PhoneChat.tsx). */
   if (phone) {
@@ -532,6 +563,8 @@ export default function Page({ param, go }: PageProps) {
       {(!phone || !inView || showNavigation) && (
         <>
         <SessionList agents={ordered} sessions={sessions} unread={unreadMap} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading} onAddBot={() => setBotOpen(true)}
+          onImportExternal={liveOn ? () => setImportOpen(true) : undefined}
+          onSyncExternal={liveOn ? (sid) => void syncExternalSession(sid) : undefined}
           pinned={pinned}
           onPin={togglePin}
           onRename={(id, title) => void renameSession(id, title)}
@@ -547,15 +580,16 @@ export default function Page({ param, go }: PageProps) {
       {selected && selAgent && (!phone || !showNavigation) && convEl}
       {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}
       {botCreate}
+      {importModal}
     </div>
   )
 }
 
 /* ---------------- Compact Agent picker + one globally time-sorted session list ---------------- */
-function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, loading, pinned, onPick, onPickAgent, onAddBot, onHoverSession, onPin, onRename, onArchive, onFork }: {
+function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, loading, pinned, onPick, onPickAgent, onAddBot, onImportExternal, onSyncExternal, onHoverSession, onPin, onRename, onArchive, onFork }: {
   agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; selectedId?: string; selectedAgentId?: string; loading: boolean
   pinned: Set<string>
-  onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void; onHoverSession?: (id: string) => void
+  onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void; onImportExternal?: () => void; onSyncExternal?: (id: string) => void; onHoverSession?: (id: string) => void
   onPin: (id: string) => void
   onRename: (id: string, title: string) => void
   onArchive: (id: string) => void
@@ -722,6 +756,9 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
           <button role="menuitem" onClick={() => { setMenuFor(null); setEditingId(session.id); setEditText(isUntitled(session.title) ? '' : session.title) }}>{t('chat.menu.rename')}</button>
           <button role="menuitem" disabled={!canFork} title={canFork ? undefined : t('chat.fork.unsupported')}
             onClick={() => { if (!canFork) return; setMenuFor(null); onFork(session, agent) }}><GitFork size={13} aria-hidden />{t('chat.fork.action')}</button>
+          {onSyncExternal && session.engineRef && (
+            <button role="menuitem" onClick={() => { setMenuFor(null); onSyncExternal(session.id) }}><RefreshCw size={13} aria-hidden />{t('chat.menu.syncExternal')}</button>
+          )}
           <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
         </div>
       )}
@@ -831,6 +868,10 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
                 <span className="chat-section-title">{t('chat.sessions.all')}</span>
                 <span className="chat-section-count">{allCount}</span>
               </button>
+          <div className="row gap-1" style={{ alignItems: 'center' }}>
+          {onImportExternal && (
+            <IconButton icon={Download} size={15} label={t('chat.import.open')} onClick={onImportExternal} />
+          )}
           <div className="chat-view-wrap" ref={viewMenuRef}>
             <IconButton icon={MoreHorizontal} size={16} label={t('chat.list.options')} aria-expanded={viewMenu} onClick={() => setViewMenu((v) => !v)} />
             {viewMenu && (
@@ -863,6 +904,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
               </div>
             )}
           </div>
+          </div>
             </div>
             {sectionsOpen.all && (
               <ul className="chat-sessions-all">
@@ -893,9 +935,11 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
 }
 
 function AgentIcon({ agent }: { agent?: Agent }) {
-  // Chief ("Anywhere") keeps a whisper-light monochrome emblem; vendor CLIs keep their brand marks; others use quiet glyphs.
+  // Chief ("Anywhere") and platform Bots use the Quiet Cat Clan (body in ink + one subtle Morandi dot); vendor CLIs keep their marks.
   const brand = brandOfAgent(agent)
-  if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} variant={brand === 'anywhere' ? 'mono' : 'color'} size={brand === 'anywhere' ? 16 : 16} /></span>
+  if (brand === 'anywhere') return <span className="chat-agent-icon is-brand" aria-hidden><BotAvatar agent={agent} size={17} /></span>
+  if (brand) return <span className="chat-agent-icon is-brand" aria-hidden><BrandIcon brand={brand} variant="color" size={16} /></span>
+  if (isQuietCatAgent(agent)) return <span className="chat-agent-icon is-brand" aria-hidden><BotAvatar agent={agent} size={17} /></span>
   const Icon = agent?.kind === 'cli' ? Terminal : agent?.kind === 'external' ? Cpu : agent?.kind === 'server-bot' ? Server : Bot
   return <span className="chat-agent-icon" aria-hidden><Icon size={16} strokeWidth={1.65} /></span>
 }

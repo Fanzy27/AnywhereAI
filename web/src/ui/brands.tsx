@@ -108,6 +108,8 @@ export function brandOfAgent(agent: { id?: string; name?: string; kind?: string;
   if (/claude/.test(s)) return 'claude'
   if (/codex/.test(s)) return 'codex'
   if (/\bdsh\b|deepseek/.test(s)) return 'deepseek'
+  if (/gemini|antigravity|\bagy\b/.test(s)) return 'google'
+  if (/copilot/.test(s)) return 'microsoft'
   return null
 }
 

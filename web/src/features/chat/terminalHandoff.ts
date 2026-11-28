@@ -44,17 +44,32 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
 
   switch (agent) {
     case 'claude':
+    case 'claude-acp':
       cliCmd = ref ? `claude --resume ${shellQuote(ref)}` : 'claude'
       label = ref ? 'Resume in Claude CLI' : 'Open Claude CLI'
       break
     case 'codex':
+    case 'codex-acp':
       cliCmd = ref ? `codex resume ${shellQuote(ref)}` : 'codex'
       label = ref ? 'Resume in Codex CLI' : 'Open Codex CLI'
       break
+    case 'gemini':
+      cliCmd = ref ? `gemini --resume ${shellQuote(ref)}` : 'gemini'
+      label = ref ? 'Resume in Gemini CLI' : 'Open Gemini CLI'
+      break
+    case 'antigravity':
+      cliCmd = ref ? `agy --conversation ${shellQuote(ref)}` : 'agy'
+      label = ref ? 'Resume in Antigravity CLI' : 'Open Antigravity CLI'
+      break
     case 'opencode':
     case 'opencode2':
+    case 'mimo':
       cliCmd = ref ? `${agent} -s ${shellQuote(ref)}` : agent
       label = ref ? `Resume in ${agent}` : `Open ${agent}`
+      break
+    case 'codebuddy':
+      cliCmd = ref ? `codebuddy --resume ${shellQuote(ref)}` : 'codebuddy'
+      label = ref ? 'Resume in CodeBuddy' : 'Open CodeBuddy'
       break
     case 'grok':
       cliCmd = ref ? `grok --resume ${shellQuote(ref)}` : 'grok'
@@ -85,7 +100,6 @@ export function buildResumeTerminalCommand(input: TerminalHandoffInput): Termina
       label = 'Open Kiro CLI'
       break
     case 'hermes':
-    case 'codebuddy':
     case 'cline':
     case 'devin':
     case 'droid':
