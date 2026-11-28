@@ -11,8 +11,8 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-11-28
-- **阶段**：**原生会话互通导入、SSH 远程设备中继、22 种 ACP 适配器扩展、全新品牌图标与 Onboarding/外观体系升级落地**：① **外部会话互通与双向同步**：新增 Claude/Codex 原生记录导入与增量同步（`node/src/discovery/{transcript-import,native-sync,codex-desktop-sync}.ts`、`web/src/features/chat/ImportSession.tsx`、Core `external-sessions` 协议与标题回写），支持 Codex 桌面 rollout/SQLite 双向镜像；② **SSH 远程中继（`node/src/remote/`）**：支持零端口转发合规 SSH 远程探活与远端 Claude/Codex/ACP 执行、远端文件/会话发现、`GET /api/v1/devices` `ssh-relay` 元数据展示及桌面/前端设备页管理；③ **ACP 适配器扩展**：内置扩展至 22 种规范（新增 `gemini`、`antigravity`、`mimo`、`claude-acp`、`codex-acp` 等）并支持自定义 ACP 校验、会话前目录枚举、权限模式、`listSessions`/`loadHistory` 与 `askSide` 分叉；④ **视觉与引导升级**：全平台品牌图标更新（桌面/托盘/Android/iOS/Web）、`BotAvatar` 头像体系、重构桌面/移动端 Onboarding 与外观控制（`lookControls.tsx`、`Appearance.tsx`、`tokens.css`）。
-- **一句话**：在文档系统重构与定期汇报 worker 基础上，补齐原生会话导入同步、SSH 远程中继、22 种 ACP 适配器与全新品牌图标/引导/外观体验，全链路构建与测试通过。
+- **阶段**：**Phase 0 差距审计、基线实测与自治项目大脑（`docs/autonomous-journal.md`）建立**：① **全面盘点与路线图**：对照 `AnywhereAI_平台方案_v1.3.html`、`AGENTS.md` 与 `docs/` 完成 P1/P2/P3 差距审计与 4 类用户画像痛点池，制定 Iterations 1–6+ 演进路线（含每 3–5 轮一次的陌生人冷启动全链路审计）；② **隔离环境基线实测**：完成 root/`web`/`desktop`/`mobile` `npm ci`（`agents` 无 lockfile 用 `npm install --no-package-lock`）及 root/`web`/`agents` 构建，实测隔离环境全包单测、前端校验与 typecheck，探测白名单测试服 `root@<your-server>` 连通（`ALIYUN_OK`）；③ **交接账本对账**：消除 `§3.2b–e` 过期「未提交」标记，核正 `pullFromDevice`、`review-week`/`review-month` 与 `window.aaSecrets` 3 项已落地声明。
+- **一句话**：完成接管后 Phase 0 现状审计、隔离环境基线度量与 `docs/autonomous-journal.md` 初始化，对齐 `AGENTS.md` 后准备进入 Iteration 1（打通实时模式首页/急停/队列与 QA 漂移修复）。
 
 ## 2. 仓库结构
 
@@ -45,7 +45,7 @@
 | 回合回收（设备运行时重启） | ✅ | `node.hello.meta.bootId` + 离线重连对账：新 bootId 时把 running/waiting 会话 `turn_ended{aborted}` + 取消 pending + notice；同 bootId 不动；core 228、node 102P+1S、e2e 40 |
 | 设备节点 | ✅ | 48 测试；假 CLI 端到端；Codex 适配器已对照**真实 codex 0.167 的协议类型**校正并有夹具；设备端 `ask`/`transcript`/`digest_pull` 与 fork 能力探测；离线摘要账本 |
 | 桌面 IPC | ✅ | smoke 21/21 |
-| 摘要簿业务逻辑 | ✅ | 每轮仅存最终回复、脱敏、隐私标记、可插拔摘要器、中英检索、新鲜度；`pullFromDevice` 已实现但**没有自动触发点** |
+| 摘要簿业务逻辑 | ✅ | 每轮仅存最终回复、脱敏、隐私标记、可插拔摘要器、中英检索、新鲜度；`pullFromDevice` 已实现并在设备重连 `onDevice(deviceId, true)` 时自动触发（`chief/service.ts:137`） |
 | 总管工具（中枢侧 MCP：15 个工具、账本、看板、唤醒事件、`agent_ask` 降级阶梯） | ✅ | 手写 MCP（未引官方 SDK）；`agent_ask` 对目标会话零接触有测试；未连真实 MCP 客户端 |
 | 总管桥接插件 `anywhere-bridge`（dsh 侧，`agents/`） | ✅ | 21 测试；对 dsh/ds-bot 集成点逐条标 CONFIRMED/WRONG/UNVERIFIED（见 `agents/INTEGRATION.md`）；设计里 4 个 ds-bot 补丁实际都不需要；演示用 mock 模型，未接真实模型 |
 | 摄入、推送、调度、飞书/CalDAV | ⬜ | P2+ |
@@ -69,7 +69,7 @@
 | 右侧检查器（Orca 右侧工作台） | ✅ | 纯 Orca 右侧边栏（彻底移除 DSH `dsh-sidebar.cjs` / `DshSidebar.tsx` / `StartTab.tsx` 与双顶栏冲突）；顶部单一活动栏（文件/改动/子智能体/终端/浏览器）；Orca 多级懒加载文件树 + 名称过滤/隐藏文件开关/A·M 会话状态标 + 内联文件预览；Orca 子智能体卡片流/嵌套竖轨 + 详情下拉切换器 + Continuable 续聊；QA 13/13 与浅/深色 2x Retina 截图复核 |
 | 素纸极简（Alabaster Atelier）全端 UI 与轻量化排版（2026-11-28） | ✅ | 暖素纸/纯白/暖炭黑双主题 Token、桌面 `56px` 侧轨 + 手机悬浮磨砂胶囊底栏、会话列表 `224px` 左对齐 + `12.5px` 轻墨分层、全站 UI 控件统一 `font-weight: 400` 去加粗；桌面+移动 Retina 实拍核验与构建脚本全通 |
 
-### 3.2b 2026-11-22 缺陷修复轮 + 工作区轮（未提交）
+### 3.2b 2026-11-22 缺陷修复轮 + 工作区轮（已入库）
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
 | 模型/思考强度（所有 Agent） | ✅ | 协议目录 + 设备适配器真实目录 + `PATCH /sessions/:id` + Web 双下拉；e2e #32、browser-QA #1 |
@@ -86,7 +86,7 @@
 | 工作区（DSH 对齐） | ✅ | 新建会话直达设备默认工作区；输入框旁工作区菜单（设备本地 recent）+ 目录浏览器（打开/新建文件夹）；删除「此电脑」与「…」；e2e #38、browser-QA workspace 检查 |
 | 新建会话 = 草稿页 | ✅ | `#/chat/new~<agent>` 草稿页（居中 Composer + 工作区/模型/权限），**不创建**任何会话、不进左侧列表、不发 `node.session.open`；该页再点新建无响应；首条消息发送即用客户端 `ses_` id 进入真实会话（乐观行/气泡/工作中计时，无「正在打开」中间页），后台 `POST /sessions` 并入列表；打开失败回退草稿并还原消息，打开成功但投递失败则回填该会话输入框并清除乐观发送；客户端 id 由服务端校验且同 owner 重试幂等；live-api 83、browser-QA 8 PASS；PR #2 合并并补测 e2e 27/27 |
 
-### 3.2c 信息源监控管线（2026-11-22，未提交）
+### 3.2c 信息源监控管线（已入库）
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
 | 数据模型 | ✅ | `migrations/0019_source_extraction.sql`：windows / runs / candidates / proposals / acceptances / policies / agent_tool_policies / chief_notices，`device_tokens.agent_id`、`pairing_codes.agent_id` |
@@ -101,7 +101,7 @@
 | HTTP + UI | ✅ | `/candidates`、`/proposals`、`/acceptances`、`/sources/:id/analysis`、`/sources/:id/policy`、`/agents/:id/tool-policy`、`/monitor`；收件箱三类卡 + 「等 Anywhere 评估」+ 来源分析区；**监控员只在信息源页可见（`auto` 模式正确解析在线状态），对话页按 UI/wire 双 ID 过滤监控员及其会话，设置页与 `DELETE /bots/:id` 禁止误删内置监控员** |
 | 测试 | ✅ | `server/core/test/extract.test.ts` 13 项（真实 HTTP + embedded PG + 假模型 HTTP）：含自动自举令牌轮换、`auto` 模式 DS-Bot ID 解析、`candidate_write` Schema 暴露 + 校验失败保窗可重试 + 紧凑微信待办、取消 Bigram 抑制验证、以及 `task_candidate` 先查文档唤醒 + `candidate_resolve` + `candidate_to_todo(apply=true)` + 陈旧唤醒丢弃；`agents` 99/99、`web/scripts/live-api.mjs` 105/105 PASS |
 
-### 3.2d 多 Agent 统一适配与高流畅度全栈重构（2026-11-26，借鉴 `stablyai/orca` MIT，未提交）
+### 3.2d 多 Agent 统一适配与高流畅度全栈重构（2026-11-26，借鉴 `stablyai/orca` MIT，已入库）
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
 | 协议收口与边界防护 | ✅ | `@anywhereai/protocol` 补齐 `doc.write`/`server`/`rawTool`/`outputTruncated`/`cancelled`、修 `web-bridge` 丢 `server`、细粒度 `AgentCapabilitiesSchema`、新增 `boundText()` / `ProviderTimelineEvent` / `classifyFailure()`；207/207 PASS |
@@ -113,7 +113,7 @@
 | 前端 Orca 引擎与流畅 UI | ✅ | 意图感知 Autoscroll、共享 rAF 输入优先 Reveal、`remend` 分块零重解析 Markdown、`@tanstack/react-virtual` Flow Spacers 虚拟化、WeakMap 缓存 Turn Diff Rollup、防误触审批、实时 Steer / QueueDock / 真实 Context Usage / `device_presence` 实时刷新 / Chat↔Terminal 无损接管；web 引擎单测 6/6、`chat-presentation` 17/17、`scroll-stability` 桌面/Bot 各 8/8 |
 | Orca 模块化渲染器 + O(1) 增量缓存 + 统一工具映射 + 手机端流畅度大改 | ✅ | `canonicalizeToolStart`/`parsePatchToDiffs`/`boundText` 统一协议/DSH/Claude/Codex/17 ACP；`Timeline.pushDelta` + `TranscriptFolder` COW O(1) 增量投影 + `sessionStore` 静默 5 回合分块与 0ms 热切；`web/src/features/orca-chat/`（`OrcaTranscript`/`OrcaMessageRow`/`OrcaToolRun`/`OrcaRichText`/`OrcaMessageRail`/`OrcaJumpToLatest`/`OrcaDockedTaskList`）替代 835 行单体 `Transcript.tsx`，保留 Bot 个人皮肤；实测：protocol 190/190、agents 87/87、node 适配器 27/27、web `chat-engine` 6/6 + `live-api` 104/104（热切 0.13ms）、真实 Chromium `chat-presentation` 17/17、`scroll-stability` 桌面 8/8 & Bot 8/8、`history-chunk-qa` 5/5、`inspector-browser-qa` 13/13、`mobile-ux-qa` 29/29；已上线 `<your-server>` (`orca-overhaul-nov26`) 与本机 `AnywhereAI.app` |
 
-### 3.2e 首页待办与手机会话（2026-11-26，分支 `claude/ux-todo-batch-a46c23`，未部署）
+### 3.2e 首页待办与手机会话（2026-11-26，PR #5 已合并入库，未部署）
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
 | 首页文档变更秒级同步、不闪屏 | ✅ | 客户端缓存最后一次被中枢接受的整库正文（`docSync.cachedLibraryBodies`），冷启动直接画真实首页，`hydrate()` 只替换变化的文档；文档 SSE 改为中枢每 15 秒发 `event: ping`，客户端 40 秒无流量即重连，联网 / 回到前台立即重连，退避上限 5 秒。`e2e/home-sync-qa.mjs` 14/14：中枢提交后 14–227 ms 出现在首页、部件不重挂载；慢网刷新空列表帧 85→0；断网 12 秒恢复后 3.8 s→0.2 s |
@@ -122,18 +122,19 @@
 | 审批附带回复 | ✅ | 审批卡（收件箱 / 会话内 / 手机抽屉同一组件）加「回复（可选）」；`POST /answers` 新增 `message`。Claude CLI/SDK 拒绝时作为原生拒绝理由，Codex 旧版 `denied{rejection}` 写进 rejection；其余情况中枢在审批后把回复作为该会话下一条用户消息发送（按答复幂等键去重，失败不回滚审批，返回 `reply: native/message/failed`）。原生送达的回复记录在 `app_resolved.message`，会话里显示「你的回复：…」。顺带修收件箱答复状态按 `requestId` 单独计键导致不同会话同号请求互相串状态。core answers 21/21（新增 3）、node 133（132 通过 + 1 跳过）、`e2e/approval-reply-qa.mjs` 6/6 |
 
 ### 3.3 待办清单（按优先级）
-1. **接线**：设备重连后触发 `digest_pull`（G2 已实现但无触发点，G3 设备端已能响应）；把 `anywhere-bridge` 接到真实中枢的 `/api/v1/mcp`、`/chief/board`、`/chief/events`（G4 用假中枢测过）；用真实 MCP 客户端连一次。
+1. **接线与实时闭环**：把 `anywhere-bridge` 接到真实中枢的 `/api/v1/mcp`、`/chief/board`、`/chief/events` 并用真实 MCP 客户端联调；补齐实时模式首页 `Today`/`WidgetInbox`/`WidgetRunning`、`Console`/急停、`QueueDock` 单条编辑/删除、Inbox 失败候选重试（详见 `docs/autonomous-journal.md` Iteration 1）。
 2. **端到端冒烟**：设备节点（假 CLI）＋中枢＋前端；必须真实触发一次 `system/nav` 审批弹窗（目前仅代码审阅）。
-3. （已完成）子智能体分组渲染。
-4. 桌面：令牌存系统钥匙串（`window.aaSecrets` 接口已留）。
-5. `packages/docs` 补 `review-week`/`review-month` 类型与 `W_SHARD_PATH` 警告通道；`fts_tokens` 回填脚本。
+3. （已完成）子智能体分组渲染与重连 `digest_pull` 自动触发（`chief/service.ts:137`）。
+4. 桌面钥匙串与多端凭据：`window.aaSecrets` 已基于 Electron `safeStorage` 在 `desktop/src/{main,preload,setup}.cjs` 落地；Web/PWA/Mobile 令牌仍存 `localStorage`。
+5. `packages/docs` 补 `W_SHARD_PATH` 警告通道（`review-week`/`review-month` 类型已落地于 `validate.ts`/`docSchemas.ts`）；`fts_tokens` 回填脚本。
 6. P2：总管桥接与摘要簿；真实 Claude/Codex 会话烟测（隔离 HOME）；真 Postgres16＋pgvector 复跑迁移。
 
 ## 4. 最近变更（新的写在最上面；每次提交加一行）
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-28 | （本次） | **原生会话导入互通 + SSH 远程中继 + 22 种 ACP 扩展 + 品牌图标/引导/外观升级**：① **原生会话互通（`protocol`/`core`/`node`/`web`）**：新增 `node/src/discovery/{transcript-import,native-sync,codex-desktop-sync}.ts`、`packages/protocol/src/methods.ts` 与 `server/core/src/hub/hub.ts` 外部会话发现/全量导入/幂等重导/增量同步/标题回写，Codex 桌面 rollout/SQLite 双向镜像（不动 `config.toml`/`auth.json`），前端新增 `ImportSession.tsx` 入口。② **SSH 远程中继（`node/src/remote/` + `desktop` + `core`）**：实现严格非端口转发合规的 `SshTransport` 与 `SshRelayManager`，支持远端探活与 Claude/Codex/ACP 执行、`GET /api/v1/devices` 暴露 `ssh-relay` 元数据，前端 `DevicesLive.tsx` 与 `desktop/src/setup.cjs` 接入管理。③ **ACP 适配器扩展（`node/src/adapters/{acp,acp-dialects,registry}.ts`）**：内置规格扩至 22 种（新增 `gemini`/`antigravity`/`mimo`/`claude-acp`/`codex-acp` 等），支持自定义 ACP 校验、会话前目录、权限模式、`listSessions`/`loadHistory` 与 `askSide` 分叉。④ **品牌与前端升级**：更新桌面/托盘/Android/iOS/Web 品牌图标，新增 `BotAvatar.tsx`、`lookControls.tsx`，升级 `Onboarding.tsx`/`MobileOnboarding.tsx`/`Appearance.tsx`/`Agents.tsx` 与双语 i18n。**验证**：`npm run build` 全通、`protocol` 194/194、`node` 新增 `acp-expanded`/`session-interop`/`ssh-relay` 10/10、`core` `session-interop-and-relay` 2/2、`web` `check:i18n` 15/15 + `tsc -b && vite build`（`index-DYw19Tnv.js`）全通。 |
+| 2026-11-28 | （本次） | **Phase 0 差距审计、基线实测与项目大脑 `docs/autonomous-journal.md` 初始化**：① 新增 `docs/autonomous-journal.md`，对照 `AnywhereAI_平台方案_v1.3.html`、`AGENTS.md` 与 `docs/` 系统梳理 P1/P2/P3 差距、4 类用户画像痛点池、Iterations 1–6+ 战略路线图（含每 3–5 轮陌生人冷启动审计）及 Iteration 1 行动单。② 在隔离临时环境实测基线：`npm ci`（root 352 包 / `web` 217 包 / `desktop` 387 包 / `mobile` 101 包；`agents` 因无 lockfile 用 `npm install --no-package-lock` 补装 3 包）、`npm run build`（root / `web` `index-DYw19Tnv.js` / `agents`）全通；`docs` 100/100、`protocol` 194/194、`core` 308/311（确定性失败 `chief2:191`/`link:72` + 并发偶发 `link:63`）、`node` 141P+1F+1S（`ask-digest:160`）、`agents` 107/107、`web` `check:i18n`(15)/`check:guides`(38)/`check:presets`(51)/`chat-engine`(6/6)/`tsc --noEmit` 全通；记录 root/`agents` 既有测试文件 typecheck 报错；确认无残留 test/postgres 进程。③ 探测白名单阿里云测试服 `<your-server>`：`root@<your-server>` 免密 SSH 连通（`ALIYUN_OK`），`anywhereai@` 拒签。④ 同步对账 `AGENTS.md`：`§3.2b–e` 去除过期「未提交」标记并核正 `pullFromDevice` 自动触发、`review-week`/`review-month`、`window.aaSecrets` 三处状态。 |
+| 2026-11-28 | `0ab1c78` | **原生会话导入互通 + SSH 远程中继 + 22 种 ACP 扩展 + 品牌图标/引导/外观升级**：① **原生会话互通（`protocol`/`core`/`node`/`web`）**：新增 `node/src/discovery/{transcript-import,native-sync,codex-desktop-sync}.ts`、`packages/protocol/src/methods.ts` 与 `server/core/src/hub/hub.ts` 外部会话发现/全量导入/幂等重导/增量同步/标题回写，Codex 桌面 rollout/SQLite 双向镜像（不动 `config.toml`/`auth.json`），前端新增 `ImportSession.tsx` 入口。② **SSH 远程中继（`node/src/remote/` + `desktop` + `core`）**：实现严格非端口转发合规的 `SshTransport` 与 `SshRelayManager`，支持远端探活与 Claude/Codex/ACP 执行、`GET /api/v1/devices` 暴露 `ssh-relay` 元数据，前端 `DevicesLive.tsx` 与 `desktop/src/setup.cjs` 接入管理。③ **ACP 适配器扩展（`node/src/adapters/{acp,acp-dialects,registry}.ts`）**：内置规格扩至 22 种（新增 `gemini`/`antigravity`/`mimo`/`claude-acp`/`codex-acp` 等），支持自定义 ACP 校验、会话前目录、权限模式、`listSessions`/`loadHistory` 与 `askSide` 分叉。④ **品牌与前端升级**：更新桌面/托盘/Android/iOS/Web 品牌图标，新增 `BotAvatar.tsx`、`lookControls.tsx`，升级 `Onboarding.tsx`/`MobileOnboarding.tsx`/`Appearance.tsx`/`Agents.tsx` 与双语 i18n。**验证**：`npm run build` 全通、`protocol` 194/194、`node` 新增 `acp-expanded`/`session-interop`/`ssh-relay` 10/10、`core` `session-interop-and-relay` 2/2、`web` `check:i18n` 15/15 + `tsc -b && vite build`（`index-DYw19Tnv.js`）全通。 |
 | 2026-11-28 | `faa644d` | **文档系统架构与飞书风格体验全面重构 + 定期汇报独立 Worker 会话 + 设置/对话/SSH 配置优化 + Android 2.8**：① **文档层级与项目/研究解耦（`@anywhereai/docs`/`core`/`web`/`agents`）**：`docTree.ts` 新增 `buildProjectTree`、`isTopLevelProject`、`projectAncestorsOf`、`nearestProjectOf`、`MAX_PROJECT_NESTING=3` 并支持同名文件夹与所有者文档合并；`docSchemas.ts` 新增 `DocRole`；`mdIndex.ts` 自动为待办派生 `projectPath`/`projectAncestors`；首页 `WidgetProjects` 严格只显示顶层活跃/暂停项目并汇总子树待办与子项目数，`WidgetPinned` 改为读取 frontmatter `pinned: true`；`QueryBlock` 支持 `tasks project=self`/`scope=direct|subtree`；预设包、指南与 `platform-prompt.mjs` 统一「活跃课题与实验 → `projects/`，外部文献与复用知识 → `knowledge/papers/`」，`memory.ts` Vault Atlas 递归缩进渲染子项目。② **真实空目录持久化与原子移动/双链重写（`0037_doc_folders_and_redirects.sql`）**：新增 `docs/{folders,move}.ts` 与 `GET/POST/DELETE /api/v1/docs/folders`、`POST /api/v1/docs/move`（单事务+单 changeset 移动文档/子目录、重写全库 `[[wikilink]]`/`![[embed]]`、写 `document_redirects`、支持一键 `revert` 撤销），打通 `sync.ts` SSE `folders` 推送、`vault.ts` 磁盘双向镜像与 `node/src/vault-replica.ts`。③ **飞书风格侧边栏与极简就地新建**：`navDoc.ts` 默认保留全部真实顶级目录；`pages/docs/{index,parts,LiveDoc,docs.css}` 移除 `@vault` 与 `localStorage` 伪文档层、底部锚定 `memory`/`system`、`AGENTS.md` 收进 `...` 菜单与目录页头部；支持可拖拽缩放/折叠（`⌘\`）、缩进引导线、展开态持久化、自动定位/全部折叠、悬停 `+`/`...`、行内重命名与新建目录、拖拽移动排序、首页置顶与复制双链；移除繁琐新建弹窗，点击 `+` 直接在选中目录下创建空白 `.md` 并选中 H1（首次编辑自动按可读 UTF-8 文件名就地重命名），正文为空时展示就地模板栏（套用绝不改目录）；新增项目子项目栏与右侧大纲/信息双页签。④ **定期汇报独立 Worker 会话（`0038_periodic_report_workers.sql`）**：新增 `server/core/src/reports/{runner,prompts}.ts`、`digest/{compress,session-explorer}.ts`、`agents/runtime/reporter-policy.mjs` 与 `web/src/features/reports/ReportWorkerDrawer.tsx`，内置受保护「报告员」与 `session_outline`/`session_read`/`session_grep` 只读探索工具，支持早/晚/日报同日复用与周/月报独立运行。⑤ **桌面/对话/设置精调与移动打包**：新增 `desktop/src/ssh-config.cjs` 自动读取本机 SSH 配置、优化 `OrcaTranscript`/`sessionStore`/设置页与推送通知；Android 客户端升级至 `2.8`（`versionCode 19`）。**验证**：`@anywhereai/docs` 100/100、`@anywhereai/protocol` 全通、`@anywhereai/core` 核心回归（`docs`/`docs-folders-move`/`document-sync`/`memory-atlas`/`migrations`/`vault`/`reports`/`session-explorer`/`digest`/`auth`/`extract`/`setup`）95/95、`@anywhereai/node` 132P+1S、`agents` 全通、`web` `check:i18n`/`check:guides`/`check:presets`(51/51)/`docs-ui`/`nav-doc`(35/35)/`live-api`(108/108)/`chat-readability`/`tsc -b && vite build` 全通。 |
 |---|---|---|
 | 2026-11-28 | （本次，未提交） | **信息源窗口改为独立 worker 会话（Step 1–3 全量落地）**：① **协议/Hub**：`SessionMeta.worker?`、`node.session.open.worker?`、`openSession({worker:true})` 仅限 `server-bot` 且跳过单会话、`archiveSession` 对 worker 放行；普通会话列表/store、`singleSessionRow`、`listBots`、看板、提案库存、主动提醒、卡死扫描、摘要回填全部排除 worker；新增稳定错误码 `E_SESSION_ARCHIVED`。② **设备节点 + DSH 宿主**（`agents/runtime/{adapter,host,bot-host}.mjs`）：`worker:true` 时用 `sessionController.create` 建**独立原生会话**、命名「监控窗口 …」、把监控 MCP 挂到该会话（无 token 先 `provisionMonitorBotToken`，缺失则 `E_DSH_MONITOR_POLICY` 回队）+ `enforceMonitorReadOnly`；pinned 绑定不被 `refresh` 覆盖；`stop` 归档 pinned 原生会话并留 closed 墓碑，墓碑上除 stop 外一律 `E_SESSION_ARCHIVED`（绝不回退/污染监控员主聊天）。③ **抽取 worker**（`extract/{worker,worker-session}.ts` + `0035_source_window_sessions` / `0036_session_worker`）：每 tick 先 sweep 归档已结束窗口会话，再按并发（默认 2）并行认领→建会话→投递；投递包含「独立窗口会话」说明、上窗水位+候选摘要、跨源全量只读补查提示；失败回队并归档该次会话；`AA_MONITOR_WORKER_SESSIONS=false` 回退旧单会话路径；`/monitor` 增 `today.windows` 与 `workerSessions.active`，窗口 API 增 `sessionId/sessionArchived`。④ **监控工具**：`source_query` 支持跨源（≤20）+ event-id 游标翻页（limit≤200）、`source_window_get` 放开 done/skipped/failed 回读、新增只读 `source_windows_list`（含 sessionId）；监控员策略改显式 6 工具白名单（fail-closed）；Chief 工具对显式 worker 会话 fail-closed（`agent_send/agent_ask` 拒绝、`session_archive/stop` 放行）。⑤ **UI**：自动整理卡片新增「今日窗口」统计与「独立会话 N 个处理中」提示；来源分析「最近的窗口」显示独立会话/已归档标记与「复制会话 ID」（chat 页过滤监控员会话，故不做跳转）。**验证**：仓库代码真实 DSH/ds-bot 运行时探针 PASS（worker 原生会话中位 18–28ms、engineRef 与主会话不同、MCP 双挂载、独立 `turn/end`+回复、监控员主会话 0 事件、归档后 send 返回 `E_SESSION_ARCHIVED` 且不执行）；core **292/293**（唯一失败为既有 WS 大帧偶发，单跑 14/14）、protocol **190/190**、node **132P+1S**、agents **103/103**、web `check:i18n`+`tsc -b`+`vite build`+`live-api` **107/107**、真实浏览器 UI 实拍 **47/47**（53 截图）。新增 env：`AA_MONITOR_WORKER_SESSIONS`（默认 true）、`AA_MONITOR_WORKER_CONCURRENCY`（默认 2）、`AA_MONITOR_WORKER_ARCHIVE_MIN`（默认 10）。**未做**真实 Core Hub + 真实设备 + 真实模型的端到端实跑与真实模型下的成本 A/B。**已发布（2026-11-28）**：云端 `<your-server>` release `monitor-worker-sessions-nov28`（core active、迁移 0035/0036 已应用、新前端 `index-BlAMrzvH.js`、`/healthz` ok；`GET /monitor`：`mode=bot`、监控员 `online=true/state=ready`、`today.windows=5`、`workerSessions.active=0`）；本机 App 按 `67d07bf` 重打包并重启（`Resources/web=index-BlAMrzvH.js`、DSH 宿主新代码、设备已重连 device hello）。监控队列当时为空，窗口独立会话路径将在下一批真实消息到达时生效（隔离探针与分层测试已 PASS，生产环境真实窗口尚未触发）。** |
@@ -355,14 +356,14 @@ cd desktop && node scripts/smoke.mjs               # 21/21
 - `agents/` 没有 workspace 入口（根 `package.json` 的 workspaces 不含 `agents`，需要时追加）；未用真实模型和真实 MCP 客户端联调。
 - 中枢只在内嵌 Postgres 16 上测过；pgvector 路径（`AA_PGVECTOR=1`）未验证；生产需官方 pgvector 镜像。
 - 单实例：事件扇出和 `/chief/events` 的 ring 都在进程内存里；重启后 `Last-Event-ID` 会收到 gap；多实例未做。
-- 总管工具：`pullFromDevice` 无自动触发点；`agent_stop`/`session_archive` 只允许停归档 chief 发起的会话（用户会话需确认卡，前端未做）；LLM 摘要器未做；默认设备权限档 `AA_CHIEF_DEFAULT_TIER=act` 偏宽松，待你定。
+- 总管工具：`agent_stop`/`session_archive` 只允许停归档 chief 发起的会话（用户会话需确认卡，前端未做）；LLM 摘要器未做；默认设备权限档 `AA_CHIEF_DEFAULT_TIER=act` 偏宽松，待你定。（注：`pullFromDevice` 已在 `chief/service.ts:137` 重连时自动触发。）
 - Windows/Linux 未测；nodejieba 原生构建仅验证 macOS arm64（缺失时回退子串匹配）。
 - 前端冲突对话框、连接徽标、审批弹窗、子智能体分组未在浏览器里连真实中枢目视验证。
 - 提问回答在实时模式发「选项 id」，适配器是否按 id 处理未核对（协议里 `answers` 只是字符串映射）。
 - 文档就地编辑：键盘弹起时的光标可见只在 Chromium 里用模拟的 `visualViewport` 验证过，未在 iOS 真机上测；不支持跨块选中和跨块撤销（Cmd+Z 只在当前块内有效）；按行三方合并只把每一方的改动看成一个连续区域，同时改动多处的远端修改更容易落到冲突弹窗。
 - 桌面冒烟前必须关掉已运行的桌面应用（单实例锁会让测试实例立即退出）。
 - DSH 宿主在 Electron 44 下的完整 API 流程、打包后的 asar/签名路径未验证。
-- Electron 钥匙串（`window.aaSecrets`）未实现；目前令牌存 `localStorage`。
+- Electron 钥匙串（`window.aaSecrets`）已基于 `safeStorage` 在 `desktop/src/{main,preload,setup}.cjs` 实现；Web/PWA/Mobile 令牌仍存 `localStorage`。
 - `npm audit`：nodejieba 的传递依赖（tar）有已知漏洞，只影响安装期；`ws` 告警在引入前已存在。
 - **离线设备残留会显示成离线 Agent**：每次用 `ops/live-device.mjs`（真机验收）配对都会在 hub 留一条设备记录（设备名现在由 `AA_DEVICE_NAME` 控制，默认 “AnywhereAI live test device”），脚本退出后它永远离线；换 App 数据目录（`AA_SHELL_DATA`）重新配对也会多一条同名离线设备。这些旧设备的 agent 会在对话页 Agent 列表里显示为「离线」。清理：设置 › 设备 里撤销，或用 admin token `POST /devices/:id/revoke`（需要 full scope，client token 只有 write）。2026-11-22 已清理 `本机 Codex` 与旧 `my-mac` 两条。
 
