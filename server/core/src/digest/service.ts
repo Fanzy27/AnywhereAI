@@ -189,7 +189,7 @@ export class DigestService {
   async backfillHeads(): Promise<number> {
     const r = await this.d.db.query(
       `INSERT INTO session_digest_head (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, privacy, state, turn_count)
-       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.privacy, s.state, s.turn_count FROM sessions s WHERE s.kind = 'normal' ON CONFLICT DO NOTHING`)
+       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.privacy, s.state, s.turn_count FROM sessions s WHERE s.kind = 'normal' AND s.worker = false ON CONFLICT DO NOTHING`)
     return r.rowCount ?? 0
   }
 

@@ -36,7 +36,7 @@ type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
 
-const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'device_presence', 'closing'] as const
+const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'device_presence', 'inbox_changed', 'closing'] as const
 const OFFLINE_AFTER = 3
 
 /** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
@@ -60,6 +60,7 @@ export class ClientEventStream {
   private readonly frames = new Set<FrameListener>()
   private readonly states = new Set<StateListener>()
   private readonly presenceListeners = new Set<PresenceListener>()
+  private readonly inboxListeners = new Set<() => void>()
   private readonly waiters: (() => void)[] = []
   private proto: Protocol | null = null
   private protoPromise: Promise<Protocol> | null = null
@@ -137,6 +138,8 @@ export class ClientEventStream {
 
   subscribe(fn: FrameListener): () => void { this.frames.add(fn); return () => { this.frames.delete(fn) } }
   subscribePresence(fn: PresenceListener): () => void { this.presenceListeners.add(fn); return () => { this.presenceListeners.delete(fn) } }
+  /** The hub says candidates / proposals / acceptances changed (created or decided anywhere); refetch the extraction lists. */
+  subscribeInbox(fn: () => void): () => void { this.inboxListeners.add(fn); return () => { this.inboxListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
 
   /* ---------------- connection ---------------- */
@@ -219,6 +222,10 @@ export class ClientEventStream {
         ...(typeof msg.reason === 'string' ? { reason: msg.reason } : {}),
       }
       for (const fn of this.presenceListeners) { try { fn(pf) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'inbox_changed') {
+      for (const fn of this.inboxListeners) { try { fn() } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed' || msg.type === 'snapshot_required') return

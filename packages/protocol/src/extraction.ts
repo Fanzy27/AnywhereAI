@@ -159,6 +159,9 @@ export const ProposalTarget = z
     cwd: z.string().max(4096).optional(),
     permission: z.enum(['read', 'write', 'full']).optional(),
     title: z.string().max(500).optional(),
+    /** new: model / reasoning effort from the device catalogue (`node.agent.catalog`); absent = the agent's default */
+    model: z.string().max(200).optional(),
+    effort: z.string().max(100).optional(),
   })
   .strict()
 export type ProposalTarget = z.infer<typeof ProposalTarget>
@@ -287,4 +290,9 @@ export const ProposalDecision = z.object({
   acceptance: AcceptanceMode.default('user'),
   /** approve: edits made in the card (message / doneWhen / target) — changes the content hash and re-binds approval */
   message: z.string().max(8000).optional(),
+  /** Free-text reply to the agent / Super Agent. approve: appended to the dispatched message; reject/defer: kept as the reason. */
+  note: z.string().max(2000).optional(),
+  /** approve (new-session proposals): the user's model / effort choice, validated against the device catalogue */
+  model: z.string().max(200).optional(),
+  effort: z.string().max(100).optional(),
 })

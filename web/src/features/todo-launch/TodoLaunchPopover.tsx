@@ -6,6 +6,7 @@ import { useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
 import { useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'
 import { DirectoryBrowser, type WorkspaceListing } from '../chat/DirectoryBrowser'
+import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 
 /** One level of the directories this launch already knows, so a demo without a device can still be walked. */
 function demoWorkspaceListing(requested: string | undefined, known: string[]): WorkspaceListing {
@@ -52,6 +53,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
   const [sessionId, setSessionId] = useState<string>()
   const [approval, setApproval] = useState<TodoApproval>()
   const [writesOverride, setWritesOverride] = useState<boolean>()
+  const [pick, setPick] = useState<ModelEffortValue>({})
   const [customPrompt, setCustomPrompt] = useState<string | null>(null)
   const [browsing, setBrowsing] = useState(false)
   const [error, setError] = useState<string>()
@@ -64,6 +66,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
       setSessionId(undefined)
       setApproval(undefined)
       setWritesOverride(undefined)
+      setPick({})
       setCustomPrompt(null)
       setBrowsing(false)
       setError(undefined)
@@ -88,6 +91,9 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
       sessionId: pv.mode === 'new' ? undefined : (sessionId ?? (pv.mode === 'resume' ? pv.boundSession?.id : undefined)),
       approval: pv.approval,
       writes: pv.writes,
+      // model / effort only apply to a session this launch opens, and only when the device's catalogue offered them
+      ...(pv.mode === 'new' && live && pick.model ? { model: pick.model } : {}),
+      ...(pv.mode === 'new' && live && pick.effort ? { effort: pick.effort } : {}),
       prompt: promptText.trim(),
       startedBy,
     }).finally(() => setBusy(false))
@@ -114,7 +120,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           <span className="tl-label">{t('todoLaunch.agent')}</span>
           <div className="tl-agents" role="group" aria-label={t('todoLaunch.agent')}>
             {pv.candidates.map((c) => (
-              <button key={c.agent.id} type="button" className="tl-agent" aria-pressed={pv.agent?.id === c.agent.id} disabled={c.excluded} onClick={() => { setAgentId(c.agent.id); setCwd(undefined); setSessionId(undefined); setMode(undefined) }}>
+              <button key={c.agent.id} type="button" className="tl-agent" aria-pressed={pv.agent?.id === c.agent.id} disabled={c.excluded} onClick={() => { setAgentId(c.agent.id); setCwd(undefined); setSessionId(undefined); setMode(undefined); setPick({}) }}>
                 <AgentTile agent={c.agent} size="sm" />
                 <span className="tl-agent-main">
                   <span className="tl-agent-name">{c.agent.name}{c.agent.id === best ? ` · ${t('todoLaunch.recommended')}` : ''}</span>
@@ -140,6 +146,12 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
               <Button type="button" icon={FolderOpen} disabled={!deviceId} onClick={() => setBrowsing(true)}>{t('todoLaunch.dir.browse')}</Button>
             </div>
             {pv.cwdSuggestions.length > 0 && <div className="tl-dirs">{pv.cwdSuggestions.map((d) => <button key={d} type="button" className="tl-dir" onClick={() => setCwd(d)}>{d}</button>)}</div>}
+          </div>
+        )}
+
+        {live && pv.mode === 'new' && pv.agent && deviceId && (
+          <div className="tl-row">
+            <ModelEffortPicker idPrefix="tl-pick" agentId={pv.agent.id} deviceId={deviceId} value={pick} onChange={setPick} disabled={busy} />
           </div>
         )}
 

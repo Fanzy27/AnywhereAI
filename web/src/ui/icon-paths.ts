@@ -55,6 +55,8 @@ export const ICON_PATHS = {
   lock: `<rect x="5.2" y="10.4" width="13.6" height="9.6" rx="2.4"/><path d="M8.4 10.4V8a3.6 3.6 0 0 1 7.2 0v2.4"/>`,
   info: `<circle cx="12" cy="12" r="8.2"/><path d="M12 11v5"/>${DOT(12, 8, 1)}`,
   warn: `<path d="M10.6 5.2a1.6 1.6 0 0 1 2.8 0l6.6 11.6a1.6 1.6 0 0 1-1.4 2.4H5.4A1.6 1.6 0 0 1 4 16.8z"/><path d="M12 9.6v3.6"/>${DOT(12, 16.2, 1)}`,
+  /** Circle + exclamation: "this session ran into a problem" (session-row error mark). */
+  alert: `<circle cx="12" cy="12" r="8.2"/><path d="M12 8.1v4.8"/>${DOT(12, 16.1, 1)}`,
 } as const
 
 export type IconName = keyof typeof ICON_PATHS

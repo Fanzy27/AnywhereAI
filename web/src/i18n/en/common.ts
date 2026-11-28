@@ -62,4 +62,10 @@ export default {
   "shell.forward": "Forward",
   "shell.reminderSoon": "Starts in 15 minutes",
   "shell.reminderDue": "Due today",
+  "pick.model": "Model",
+  "pick.effort": "Reasoning effort",
+  "pick.default": "Default",
+  "pick.loading": "Reading the models on this device…",
+  "pick.unavailable": "This agent did not publish a model list; it will use its own default",
+  "pick.offline": "The device is offline, so its models cannot be read; the default will be used",
 } as Record<string, string>

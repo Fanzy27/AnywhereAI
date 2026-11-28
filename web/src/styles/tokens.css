@@ -1,31 +1,39 @@
-/* Design tokens — Alabaster Atelier (素纸极简).
- * Warm paper chrome (#F7F7F5) + open pure white canvas (#FFFFFF) + crisp charcoal ink (#1C1C1A).
- * Color restraint law: 95% neutral paper & ink; terracotta (#D97757) is reserved for true urgency
- * (blocking approvals, live NOW line, active attention dots); muted violet (#6D5CA8) is a thin mark
- * for AI-authored edits only — never a decorative rainbow pill wall. */
+/* Design tokens — Orca-calibrated typography & crisp ink on clean neutral paper.
+ * Font family: Geist Variable + system PingFang SC / SF Pro.
+ * Ink hierarchy (matching Orca): #0A0A0A primary foreground, #262626 chat prose, #525252 secondary,
+ * #696969 muted metadata. Surfaces: #FFFFFF canvas, #F5F5F5 sidebar, #EAEAEA active row, #E5E5E5 border. */
+@font-face {
+  font-family: "Geist";
+  src: url("../assets/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   /* AnywhereAI brand tile (app icon): deep ink with warm ivory ribbon mark */
-  --brand-ink: #1c1c1a; --brand-ivory: #f5efe6;
+  --brand-ink: #171717; --brand-ivory: #f5efe6;
   color-scheme: light;
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-  --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --mono: "SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace;
 
-  /* neutrals (Alabaster Atelier warm paper + pure white canvas) */
-  --bg: #f7f7f5;
+  /* neutrals (Orca-matched crisp neutral paper & high-legibility ink) */
+  --bg: #f5f5f5;
   --surface: #ffffff;
-  --surface-2: #f4f4f1;
-  --surface-3: #ecebe6;
-  --line: rgba(28, 28, 26, 0.085);
-  --line-strong: rgba(28, 28, 26, 0.15);
-  --text: #242422;
-  --text-2: #5e5d59;
-  --text-3: #8c8b85;
+  --surface-2: #f5f5f5;
+  --surface-3: #eaeaea;
+  --line: #e5e5e5;
+  --line-strong: #d4d4d4;
+  --text: #0a0a0a;
+  --text-2: #404040;
+  --text-3: #696969;
+  --chat-ink: #141414;
 
-  /* primary action = crisp charcoal ink (single high-contrast CTA per screen) */
-  --accent: #1c1c1a;
-  --accent-hover: #333330;
-  --accent-soft: #ecebe6;
-  --on-accent: #ffffff;
+  /* primary action = Orca crisp dark primary (#171717 / #fafafa) */
+  --accent: #171717;
+  --accent-hover: #2b2b2b;
+  --accent-soft: #eaeaea;
+  --on-accent: #fafafa;
 
   /* warm terracotta signal (reserved for blocking alerts, NOW line, active status pulse) */
   --terra: #d97757;
@@ -33,31 +41,32 @@
   --terra-ink: #b35739;
 
   /* semantic (restrained, whisper-soft tints — never neon or loud) */
-  --ok: #2c6e49;      --ok-soft: #eef5f0;
-  --warn: #94631f;    --warn-soft: #f6f0e4;
-  --danger: #b43c35;  --danger-soft: #f8eceb;  --on-danger: #ffffff;
-  --agent: #6d5ca8;   --agent-soft: #f2effa;   /* AI mark: written/proposed by an agent */
-  --info: #3a647a;    --info-soft: #ebf1f4;
+  --ok: #266b44;      --ok-soft: #edf5f0;
+  --warn: #8f5f1d;    --warn-soft: #f6f0e4;
+  --danger: #b8322b;  --danger-soft: #f9eceb;  --on-danger: #ffffff;
+  --agent: #6855a6;   --agent-soft: #f2effa;   /* AI mark: written/proposed by an agent */
+  --info: #346078;    --info-soft: #ebf1f4;
+  --unread: #79aee8;  /* session-list unread dot: light blue, quiet but findable */
 
   /* functional paper diff tints */
-  --diff-add-bg: #f0f6f1;
-  --diff-add-text: #245439;
+  --diff-add-bg: #eef6f0;
+  --diff-add-text: #1f5435;
   --diff-del-bg: #faf0ef;
-  --diff-del-text: #8f342f;
+  --diff-del-text: #8f2f2a;
 
   /* spacing (4px grid) */
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px;
 
   /* shape */
   --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 11px; --shadow-1: var(--shadow-card);
-  --r-control: 8px; --r-card: 12px; --r-sheet: 18px; --r-pill: 999px;
+  --r-control: 7px; --r-card: 12px; --r-sheet: 18px; --r-pill: 999px;
 
-  /* type scale (Alabaster Atelier editorial studio density — crisp, light, never bloated) */
-  --fs-xs: 11px; --fs-sm: 12.5px; --fs-md: 13.5px; --fs-lg: 15px; --fs-xl: 18px; --fs-2xl: 22px;
+  /* type scale (Orca exact scale: 11px meta · 12px sub · 13px sidebar/list · 14px body/chat) */
+  --fs-xs: 11px; --fs-sm: 12px; --fs-ui: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 18px; --fs-2xl: 22px;
 
-  /* elevation (whisper-quiet paper shadows) */
-  --shadow-card: 0 1px 2px rgba(28, 28, 26, 0.035), 0 2px 6px rgba(28, 28, 26, 0.02);
-  --shadow-float: 0 10px 28px rgba(28, 28, 26, 0.10), 0 2px 6px rgba(28, 28, 26, 0.04);
+  /* elevation */
+  --shadow-card: 0 1px 2px rgba(10, 10, 10, 0.04), 0 2px 6px rgba(10, 10, 10, 0.02);
+  --shadow-float: 0 10px 28px rgba(10, 10, 10, 0.12), 0 2px 6px rgba(10, 10, 10, 0.05);
 
   /* motion */
   --ease: cubic-bezier(.2, .7, .2, 1);
@@ -74,21 +83,22 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --brand-ink: #f0efe9; --brand-ivory: #181816;
-  --bg: #141413;
-  --surface: #1b1b19;
-  --surface-2: #21211e;
-  --surface-3: #2a2a26;
-  --line: rgba(255, 255, 250, 0.085);
-  --line-strong: rgba(255, 255, 250, 0.15);
-  --text: #eae9e4;
-  --text-2: #a6a59e;
-  --text-3: #7f7e78;
+  --brand-ink: #f0f0f0; --brand-ivory: #171717;
+  --bg: #141414;
+  --surface: #1a1a1a;
+  --surface-2: #242424;
+  --surface-3: #2e2e2e;
+  --line: rgba(255, 255, 255, 0.10);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --text: #f0f0f0;
+  --text-2: #c2c2c2;
+  --text-3: #a3a3a3;
+  --chat-ink: color-mix(in srgb, #f0f0f0 90%, #1a1a1a);
 
-  --accent: #eeede8;
+  --accent: #f0f0f0;
   --accent-hover: #ffffff;
-  --accent-soft: #2c2c28;
-  --on-accent: #161614;
+  --accent-soft: #2e2e2e;
+  --on-accent: #171717;
 
   --terra: #e08364;
   --terra-soft: rgba(224, 131, 100, 0.16);
@@ -99,6 +109,7 @@
   --danger: #e2857e;  --danger-soft: rgba(226, 133, 126, 0.14);  --on-danger: #1a0909;
   --agent: #b5a7df;   --agent-soft: rgba(181, 167, 223, 0.14);
   --info: #89b5c9;    --info-soft: rgba(137, 181, 201, 0.13);
+  --unread: #86b6ef;
 
   --diff-add-bg: rgba(127, 196, 152, 0.12);
   --diff-add-text: #8fd1a6;

@@ -41,6 +41,7 @@ export const ERROR_REGISTRY = {
   E_AGENT_UNAVAILABLE: spec(503, true, 'design', 'Agent exists but cannot take work now.'),
   E_NO_ENGINE_REF: spec(409, false, 'design', 'Session has no engine session id, so it cannot be resumed.'),
   E_SESSION_BOUND_ELSEWHERE: spec(409, false, 'design', 'Engine session already controlled by another session.'),
+  E_SESSION_ARCHIVED: spec(409, false, 'design', 'Session was archived (an ended worker conversation); it cannot receive more input. Never reroute to a permanent conversation.'),
   E_PRIVATE: spec(403, false, 'design', 'Target is private; only head metadata is readable.'),
   E_BUDGET: spec(429, false, 'design', 'Budget exhausted; ask the user or defer.'),
   E_WAITING_LOOP: spec(409, false, 'design', 'Target is waiting on this caller\'s result; do not message it.'),

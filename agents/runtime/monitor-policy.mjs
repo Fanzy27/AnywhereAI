@@ -5,9 +5,25 @@
 //   1) `tools.restrict({ allow })`: hides every mutating/exec global tool from the model's visible tool declarations
 //      while leaving the monitor bot's own scoped `mcp__anywhere__*` tools intact;
 //   2) `setSandboxMode(session, 'read-only')`: pins the DSH session sandbox policy to read-only;
-//   3) `tools/pre-execute`: hard-denies any tool call outside the native read allowlist and `mcp__anywhere__*` prefix.
+//   3) `tools/pre-execute`: hard-denies any tool call outside the native read allowlist and `MONITOR_MCP_TOOLS`.
+// Keep MONITOR_MCP_TOOLS in sync with the core's `MONITOR_BOT_TOOLS` (worker.ts) and the monitor contract in
+// `platform-prompt.mjs` / `ops/provision-monitor.mjs` whenever the monitor surface changes.
 
 export const MONITOR_MCP_TOOL = 'mcp__anywhere__source_window_get'
+
+/**
+ * The platform MCP tools the monitor bot may be granted. `source_windows_list` and the widened `source_query`
+ * (multi-source + cursor paging) are its "full information" read surface: a window is the delivery boundary, not
+ * the access boundary. Only these names pass the pre-execute guard; core's per-agent tool policy is the same list.
+ */
+export const MONITOR_MCP_TOOLS = new Set([
+  'mcp__anywhere__source_window_get',
+  'mcp__anywhere__source_query',
+  'mcp__anywhere__source_windows_list',
+  'mcp__anywhere__candidate_write',
+  'mcp__anywhere__window_skip',
+  'mcp__anywhere__notify_anywhere',
+])
 
 /** Native DSH read/search tools the monitor bot may use to inspect the local Vault. */
 export const MONITOR_NATIVE_READ_TOOLS = new Set([
@@ -30,7 +46,7 @@ export const MONITOR_DENY_REASON =
 export function isMonitorToolAllowed(name) {
   if (typeof name !== 'string' || name === '') return false
   if (MONITOR_NATIVE_READ_TOOLS.has(name)) return true
-  if (name.startsWith('mcp__anywhere__')) return true
+  if (MONITOR_MCP_TOOLS.has(name)) return true
   return false
 }
 

@@ -39,6 +39,7 @@ export default {
   "chat.list.label": "会话列表",
   "chat.list.none": "还没有会话",
   "chat.sessions.all": "全部会话",
+  "chat.sessions.pinned": "置顶",
   "chat.new.button": "新建会话",
   "chat.empty.agent.title": "{name} 还没有会话",
   "chat.empty.choose.title": "选一个 Agent 开始对话",

@@ -119,7 +119,7 @@ export function ClawbotQrCard({
       )}
 
       {phase === 'loading' && (
-        <p className="muted">{t('sources.simple.testingBtn')}</p>
+        <p className="muted">{t('sources.clawbot.preparing')}</p>
       )}
 
       {(phase === 'wait' || phase === 'scaned') && qrDataUrl && (

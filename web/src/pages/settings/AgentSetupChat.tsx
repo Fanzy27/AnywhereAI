@@ -8,6 +8,7 @@
 import { useEffect, useState } from 'react'
 import { KeyRound, Loader2, MessageSquare, Network, Wrench } from 'lucide-react'
 import { Bot, Check, Copy, Globe, Server, AiMark } from '../../ui/icons'
+import { copyText } from '../../lib/clipboard'
 import { Button, Pill, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
@@ -156,12 +157,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
 
   const copyPromptForAgent = async (errContext?: string) => {
     const prompt = buildExternalAgentPrompt(lang, { host, user, keyPath, domain, error: errContext })
-    try {
-      await navigator.clipboard?.writeText(prompt)
-      toast(t('serverSetup.agentHero.copied'), { tone: 'ok' })
-    } catch {
-      toast(t('live.err.E_INTERNAL'), { tone: 'danger' })
-    }
+    if (await copyText(prompt)) toast(t('serverSetup.agentHero.copied'), { tone: 'ok' })
+    else toast(t('live.err.E_INTERNAL'), { tone: 'danger' })
   }
 
   const start = async () => {
@@ -366,8 +363,8 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
               <div className="settings-hint">{t('serverSetup.computerCode')}：<code>{card.deviceCode}</code></div>
               <div className="settings-hint">{t('serverSetup.mobileCode')}：<code>{card.clientCode}</code></div>
               <div className="row gap-2 wrap">
-                <Button size="sm" icon={Copy} onClick={() => { void navigator.clipboard?.writeText(`${card.url}|${card.deviceCode}`); toast(t('serverSetup.copied'), { tone: 'ok' }) }}>{t('serverSetup.copy')}</Button>
-                <Button size="sm" variant="ghost" icon={Copy} onClick={() => { void navigator.clipboard?.writeText(`${card.url}|${card.clientCode}`); toast(t('serverSetup.copied'), { tone: 'ok' }) }}>{t('serverSetup.copyMobile')}</Button>
+                <Button size="sm" icon={Copy} onClick={() => { void copyText(`${card.url}|${card.deviceCode}`).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' })) }}>{t('serverSetup.copy')}</Button>
+                <Button size="sm" variant="ghost" icon={Copy} onClick={() => { void copyText(`${card.url}|${card.clientCode}`).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' })) }}>{t('serverSetup.copyMobile')}</Button>
                 {connected && <Button size="sm" variant="ghost" icon={Check} disabled>{t('serverSetup.connected')}</Button>}
               </div>
               <span className="settings-hint">{t('serverSetup.after')}</span>

@@ -142,6 +142,11 @@ run ln -sfn "$CORE_DIR" "$ROOT/current"
 
 # ── 4. Owner credentials (no hand-copied admin token) ───────────────────────────────────────────────────────
 ENV_FILE="$STATE_DIR/core.env"
+# Public origin for OAuth callbacks: a desktop client loads its UI from a random loopback port, so the hub
+# needs its own stable address or every one-click sign-in would point at an unregistrable callback URL.
+if [ -n "$DOMAIN" ]; then OAUTH_PUBLIC_URL="https://$DOMAIN"
+elif [ -n "$PUBLIC_URL" ]; then OAUTH_PUBLIC_URL="$PUBLIC_URL"
+else OAUTH_PUBLIC_URL=""; fi
 if [ ! -f "$ENV_FILE" ]; then
   ADMIN_TOKEN="aa-admin-$(openssl rand -hex 32 2>/dev/null || od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
   if [ "$DRY_RUN" = 1 ]; then say "DRY: write $ENV_FILE with a generated owner token"
@@ -155,8 +160,13 @@ AA_LOG_LEVEL=info
 AA_ADMIN_TOKEN=$ADMIN_TOKEN
 PLAYWRIGHT_BROWSERS_PATH=$DATA_DIR/browser/browsers
 ENV
+    if [ -n "$OAUTH_PUBLIC_URL" ]; then printf 'AA_PUBLIC_URL=%s\n' "$OAUTH_PUBLIC_URL" >> "$ENV_FILE"; fi
     chmod 600 "$ENV_FILE"
   fi
+elif [ -n "$OAUTH_PUBLIC_URL" ] && ! grep -q '^AA_PUBLIC_URL=' "$ENV_FILE"; then
+  # Existing installs: add the public origin once so one-click sign-in callbacks stay stable.
+  if [ "$DRY_RUN" = 1 ]; then say "DRY: append AA_PUBLIC_URL=$OAUTH_PUBLIC_URL to $ENV_FILE"
+  else printf 'AA_PUBLIC_URL=%s\n' "$OAUTH_PUBLIC_URL" >> "$ENV_FILE"; fi
 fi
 
 # ── 5. systemd: core ────────────────────────────────────────────────────────────────────────────────────────

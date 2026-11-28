@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, ensureBotTools, ensureMonitorBot, makeCreateBot, planBotAgentSync, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, makeCreateBot, planBotAgentSync, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot } from '../runtime/bot-host.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
 
 /** Fresh per-test DS-Bot state view: the Chief plus two user Bots (one with an earlier part). */
 const bots = () => [
@@ -199,5 +201,92 @@ test('ensureMonitorBot creates 监控员 once, reuses it on restart, and fetches
   })
   assert.equal(second.monitorAgentId, 'bot-mon-1')
   assert.equal(calls.filter(c => c.endpoint === 'create-bot').length, createCountBefore)
+})
+
+// ── worker sessions (monitor worker round) ─────────────────────────────────────────────────────────────────────
+test('a worker open selects the monitor Bot and starts an isolated native session with the platform tools mounted on it', async () => {
+  const list = [
+    { id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' },
+    { id: 'bot-mon', name: MONITOR_BOT_NAME, role: DEFAULT_BOT_ROLE, sessionId: 'main-native' },
+    { id: 'bot-1', name: 'Researcher', role: DEFAULT_BOT_ROLE, sessionId: 'sess-1' },
+  ]
+  assert.equal(selectMonitorWorkerBot({ bots: list, botId: 'bot-mon' })?.id, 'bot-mon', 'an explicit botId wins')
+  assert.equal(selectMonitorWorkerBot({ bots: list, monitorAgentId: 'bot-mon' })?.id, 'bot-mon', 'the configured monitor id is next')
+  assert.equal(selectMonitorWorkerBot({ bots: list })?.id, 'bot-mon', 'the built-in 监控员 Bot is the fallback')
+  assert.equal(selectMonitorWorkerBot({ bots: list, monitorName: 'Nope' }), undefined, 'no monitor Bot => no worker session')
+  assert.equal(selectMonitorWorkerBot({ bots: list, botId: 'missing-bot', monitorAgentId: 'missing-mon' })?.id, 'bot-mon', 'unknown ids fall back to the built-in 监控员 Bot')
+  // An explicit botId that names a live Bot is honoured (the hub already restricts worker opens to server-bots).
+  assert.equal(selectMonitorWorkerBot({ bots: list, botId: 'bot-1', monitorName: 'Nope' })?.id, 'bot-1')
+
+  const created: any[] = [], renames: any[] = [], mounts: any[] = []
+  const controller = {
+    async create(request: any) { created.push(request); return { sessionId: 'native-worker-1' } },
+    async resolveAgent(id: string) { return { agent: { id, session: { id } } } },
+  }
+  const sessionTitle = { rename(session: any, title: string) { renames.push({ session, title }) } }
+  const config = { transport: 'streamable-http', serverName: 'anywhere' }
+  const out = await createMonitorWorkerSession({
+    controller, sessionTitle, bot: { id: 'bot-mon', sessionId: 'main-native' }, title: '监控窗口 12345678', cwd: '/tmp/ws',
+    mcpClient: {}, config, requiredTool: MONITOR_MCP_TOOL,
+    mountTools: async (deps: any) => { mounts.push(deps); return { agent: { ctx: {} } } },
+  })
+  assert.deepEqual(created, [{ cwd: '/tmp/ws' }], 'the isolated native session is created in the window cwd')
+  assert.deepEqual(renames.map((r) => r.title), ['监控窗口 12345678'], 'the window title is applied (best effort)')
+  assert.equal(mounts.length, 1)
+  assert.equal(mounts[0].bot.sessionId, 'native-worker-1', 'the platform tools mount on the NEW native session, not the permanent one')
+  assert.equal(mounts[0].config, config)
+  assert.equal(mounts[0].requiredTool, MONITOR_MCP_TOOL)
+  assert.equal(out.sessionId, 'native-worker-1'); assert.equal(out.botId, 'bot-mon'); assert.ok(out.agent)
+})
+
+test('a worker session provisions its restricted monitor token first and never runs without it', async () => {
+  const mounts: any[] = [], provisioned: string[] = [], archived: string[] = []
+  const controller = { async create() { return { sessionId: 'native-w2' } }, async resolveAgent() { return { agent: { session: {} } } } }
+  const base = {
+    controller, sessionTitle: undefined, bot: { id: 'bot-mon', sessionId: 'main-native' }, title: 't', cwd: '/tmp/ws',
+    mcpClient: {}, requiredTool: MONITOR_MCP_TOOL, mountTools: async (deps: any) => { mounts.push(deps); return { agent: {} } },
+    workspaceRegistry: { async archiveSession(id: string) { archived.push(id) } },
+  }
+  const out = await createMonitorWorkerSession({
+    ...base, config: undefined,
+    provisionToken: async (agentId: string) => { provisioned.push(agentId); return { transport: 'streamable-http', headers: { authorization: 'Bearer aat_monitor' } } },
+  })
+  assert.deepEqual(provisioned, ['bot-mon'], 'the host mints the monitor token when it booted without one')
+  assert.equal(mounts[0].config.headers.authorization, 'Bearer aat_monitor')
+  assert.equal(out.sessionId, 'native-w2')
+
+  // No config and no token => E_DSH_MONITOR_POLICY, and the half-created native session is archived, not orphaned.
+  await assert.rejects(
+    createMonitorWorkerSession({ ...base, config: undefined, provisionToken: async () => undefined }),
+    (e: any) => e.code === 'E_DSH_MONITOR_POLICY',
+  )
+  assert.deepEqual(archived, ['native-w2'], 'a session that cannot get its monitor tools is archived')
+})
+
+test('stopping a pinned worker archives its native session and leaves a closed E_SESSION_ARCHIVED tombstone', async () => {
+  const archived: string[] = []
+  const registry = { async archiveSession(id: string, opts: any) { archived.push(`${id}:${String(opts?.stopActivity)}`) } }
+  const pinned = { sessionId: 'native-w3', botId: 'bot-mon', pinned: true }
+  await closePinnedWorkerSession({ held: pinned, workspaceRegistry: registry, controller: { async cancel() { throw new Error('archive succeeded; the fallback must not run') } } })
+  assert.deepEqual(archived, ['native-w3:true'], 'the native session is archived with stopActivity')
+  // Archive failure degrades to stopping the activity only; the permanent conversation is never touched.
+  const cancelled: string[] = []
+  await closePinnedWorkerSession({
+    held: pinned, workspaceRegistry: { async archiveSession() { throw new Error('archive failed') } },
+    controller: { async cancel(p: any) { cancelled.push(p.sessionId) } },
+  })
+  assert.deepEqual(cancelled, ['native-w3'])
+  await closePinnedWorkerSession({ held: { sessionId: 'main-native', botId: 'bot-mon' }, workspaceRegistry: registry, controller: { async cancel() {} } })
+  assert.deepEqual(archived, ['native-w3:true'], 'a non-pinned binding (the Bot permanent conversation) is never archived here')
+
+  // The tombstone keeps the archived native id (so late sends fail explicitly) and the set is bounded.
+  const bindings = new Map<string, any>()
+  bindings.set('ses_main', { sessionId: 'main-native', botId: 'bot-mon' })
+  rememberClosedBinding(bindings, 'ses_w1', pinned)
+  assert.deepEqual(bindings.get('ses_w1'), { sessionId: 'native-w3', botId: 'bot-mon', pinned: true, closed: true })
+  for (let i = 0; i < 600; i++) rememberClosedBinding(bindings, `ses_c${String(i)}`, { sessionId: `n${String(i)}`, botId: 'bot-mon', pinned: true })
+  assert.ok(bindings.size <= 512, 'the tombstone set is capped')
+  assert.ok(bindings.has('ses_main'), 'active bindings are never evicted')
+  assert.ok(bindings.has('ses_c599'), 'the newest tombstone is kept')
 })
 

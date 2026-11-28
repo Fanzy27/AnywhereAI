@@ -104,7 +104,7 @@ export class ProactiveScheduler {
     const staleLimit = now - 7 * 86_400_000
     const rows = (await this.db.query<{ id: string; title: string | null; privacy: string; last_at: number }>(
       `SELECT id,title,privacy,last_at FROM sessions
-        WHERE state='waiting_user' AND kind='normal' AND agent_id <> 'chief'
+        WHERE state='waiting_user' AND kind='normal' AND agent_id <> 'chief' AND worker=false
           AND last_at < $1 AND last_at > $2
         LIMIT 20`, [cutoff, staleLimit])).rows
     for (const r of rows) {

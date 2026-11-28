@@ -38,6 +38,12 @@ export const SessionMetaSchema = looseObject({
   privacy: SessionPrivacySchema.optional(),
   kind: SessionKindSchema.optional(),
   parentSessionId: Id.optional(),
+  /**
+   * An EXTRA, non-permanent conversation of a single-session Bot (the monitor worker round): `true` = a worker
+   * session opened in its own engine context. It is never the Bot's permanent conversation, is hidden from ordinary
+   * session lists, and is the one single-session exception that may be archived.
+   */
+  worker: z.boolean().optional(),
   createdAt: EpochMs.optional(),
   /** Last activity (epoch ms); drives ordering. */
   lastAt: EpochMs.optional(),

@@ -17,10 +17,11 @@
  * Pure helpers (diff rows, confidence tiers, proposal target summary, policy presets, window parsing) are checked by
  * scripts/live-api.mjs; the hook is inert without a hub (demo mode never renders fake extraction data).
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { ApiError, isApiError } from './client'
 import { hubClient } from './index'
 import { useHub } from './hub'
+import { clientStream } from './clientStream'
 
 // ── mirrored protocol types ───────────────────────────────────────────────────────────────────────────────
 export type CandidateKind = 'doc_patch' | 'todo' | 'task'
@@ -85,6 +86,9 @@ export interface ProposalTarget {
   cwd?: string
   permission?: PermissionMode
   title?: string
+  /** new session: model / reasoning effort chosen from the device catalogue (absent = the agent's default) */
+  model?: string
+  effort?: string
 }
 export interface ProposalBudget { tokens?: number; minutes?: number }
 export interface Proposal {
@@ -103,6 +107,7 @@ export interface Proposal {
   taskId?: string
   resultSummary?: string
   rejectionReason?: string
+  decisionNote?: string
   evidence?: EvidenceRef[]
   createdAt: number
   updatedAt: number
@@ -179,6 +184,10 @@ export interface SourceWindow {
   lastError?: string
   firstOccurredAt?: number
   lastOccurredAt?: number
+  /** Set when the window ran in its own monitor session (worker sessions); absent on older hubs. */
+  sessionId?: string
+  /** true once that worker session has been archived (the window is finished either way; the id is still copyable). */
+  sessionArchived?: boolean
 }
 
 export interface CandidateQuery { status?: CandidateStatus; kind?: CandidateKind; source?: string; limit?: number }
@@ -186,10 +195,16 @@ export interface ExtractionInboxData { candidates: Candidate[]; proposals: Propo
 
 export interface CandidateDecisionBody { action: 'approve' | 'reject'; reason?: string; payload?: unknown; expectedTitle?: string }
 export interface CandidateDecisionResult { ok: boolean; candidateId?: string; changesetId?: string; diff?: CandidateDiff; candidate?: Candidate }
-export interface ProposalDecisionBody { action: 'approve' | 'reject' | 'defer'; acceptance?: 'user' | 'auto'; message?: string; reason?: string }
+export interface ProposalDecisionBody {
+  action: 'approve' | 'reject' | 'defer'; acceptance?: 'user' | 'auto'; message?: string; reason?: string
+  /** the user's reply: appended to what the executing agent receives (approve) or kept as the reason (reject / defer) */
+  note?: string
+  /** approve, new-session proposals: model / effort picked from the device catalogue */
+  model?: string; effort?: string
+}
 /** `ok:false` + `code` = approved but dispatch failed (worker retries); the proposal is still approved. */
 export interface ProposalDecisionResult { ok: boolean; proposal: Proposal | null; code?: string }
-export interface AcceptanceDecisionBody { action: 'accept' | 'reject'; reason?: string }
+export interface AcceptanceDecisionBody { action: 'accept' | 'reject'; reason?: string; note?: string }
 
 // ── runtime guards ─────────────────────────────────────────────────────────────────────────────────────────
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
@@ -355,6 +370,8 @@ function parseProposalTarget(raw: unknown): ProposalTarget | undefined {
     ...(str(raw.cwd) ? { cwd: str(raw.cwd) as string } : {}),
     ...(permission ? { permission } : {}),
     ...(str(raw.title) ? { title: str(raw.title) as string } : {}),
+    ...(str(raw.model) ? { model: str(raw.model) as string } : {}),
+    ...(str(raw.effort) ? { effort: str(raw.effort) as string } : {}),
   }
 }
 
@@ -388,6 +405,7 @@ export function parseProposal(raw: unknown): Proposal | undefined {
     ...(str(raw.taskId) ? { taskId: str(raw.taskId) as string } : {}),
     ...(str(raw.resultSummary) ? { resultSummary: str(raw.resultSummary) as string } : {}),
     ...(str(raw.rejectionReason) ? { rejectionReason: str(raw.rejectionReason) as string } : {}),
+    ...(str(raw.decisionNote) ? { decisionNote: str(raw.decisionNote) as string } : {}),
     ...(evidence.length > 0 ? { evidence } : {}),
     createdAt: num(raw.createdAt) ?? 0,
     updatedAt: num(raw.updatedAt) ?? 0,
@@ -525,6 +543,10 @@ export function parseWindows(raw: unknown): SourceWindow[] {
     const subjectId = str(it.subjectId) ?? str(it.subject_id)
     const subjectKind = str(it.subjectKind) ?? str(it.subject_kind)
     const lastError = str(it.lastError) ?? str(it.last_error)
+    // Worker session link (optional: an older hub answers neither field).
+    const sessionId = str(it.sessionId) ?? str(it.session_id)
+    const archivedRaw = it.sessionArchived ?? it.session_archived
+    const sessionArchived = archivedRaw === true ? true : archivedRaw === false ? false : undefined
     out.push({
       id, sourceId,
       eventCount: num(it.eventCount) ?? num(it.event_count) ?? 0,
@@ -538,6 +560,8 @@ export function parseWindows(raw: unknown): SourceWindow[] {
       ...(lastError ? { lastError } : {}),
       ...(first !== undefined ? { firstOccurredAt: first } : {}),
       ...(last !== undefined ? { lastOccurredAt: last } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(sessionArchived !== undefined ? { sessionArchived } : {}),
     })
   }
   return out
@@ -586,6 +610,8 @@ export interface ProposalTargetView {
   cwd?: string
   permission?: PermissionMode
   title?: string
+  model?: string
+  effort?: string
 }
 /** "Reuse this session" vs "new session on device/agent" — the one thing the approval is about (design §6.0). */
 export function proposalTargetView(target: ProposalTarget): ProposalTargetView {
@@ -599,6 +625,8 @@ export function proposalTargetView(target: ProposalTarget): ProposalTargetView {
     ...(target.cwd ? { cwd: target.cwd } : {}),
     ...(target.permission ? { permission: target.permission } : {}),
     ...(target.title ? { title: target.title } : {}),
+    ...(target.model ? { model: target.model } : {}),
+    ...(target.effort ? { effort: target.effort } : {}),
   }
 }
 
@@ -744,8 +772,10 @@ export async function retryWindow(id: string): Promise<boolean> {
   return isObj(raw) && raw.ok === true
 }
 
-// ── live inbox hook (inert without a hub: demo mode stays mock-only) ─────────────────────────────────────
+// ── live inbox store (inert without a hub: demo mode stays mock-only) ─────────────────────────────────
+/** Fallback reconciler only: the hub pushes `inbox_changed` the moment a candidate / proposal / acceptance is created or decided. */
 export const EXTRACTION_POLL_MS = 30_000
+const PUSH_DEBOUNCE_MS = 150
 const EMPTY_INBOX = (): ExtractionInboxData => ({ candidates: [], proposals: [], acceptances: [] })
 
 export interface LiveExtractionInbox {
@@ -756,42 +786,128 @@ export interface LiveExtractionInbox {
   count: number
 }
 
-/** Extraction queue for the inbox page. Polls every 30 s while a hub is configured; manual `refresh()` after decisions. */
+interface ExtSnapshot { data: ExtractionInboxData; loading: boolean; error: ApiError | null }
+
+/** Reuse the previous object for every row that did not change, so unchanged cards are not re-rendered by a refetch. */
+function reuseRows<T extends { id: string }>(prev: readonly T[], next: readonly T[]): readonly T[] {
+  const byId = new Map(prev.map((x) => [x.id, x]))
+  let same = prev.length === next.length
+  const out = next.map((n, i) => {
+    const p = byId.get(n.id)
+    const keep = p !== undefined && JSON.stringify(p) === JSON.stringify(n) ? p : n
+    if (same && prev[i] !== keep) same = false
+    return keep
+  })
+  return same ? prev : out
+}
+
+/**
+ * ONE shared store behind every `useExtractionInbox()` caller (the shell's badge/notifications and the inbox page).
+ * Refetches are silent: `loading` is only true for the very first load, and a response that changed nothing keeps the
+ * previous snapshot object, so a push or a poll never makes the list flash or re-render.
+ */
+class ExtractionStore {
+  private snap: ExtSnapshot = { data: EMPTY_INBOX(), loading: false, error: null }
+  private readonly subs = new Set<() => void>()
+  private refs = 0
+  private key = ''
+  private teardown: (() => void) | null = null
+  private inflight: Promise<void> | null = null
+  private again = false
+  private everLoaded = false
+  private pushTimer: number | null = null
+  private lastAt = 0
+
+  getSnapshot = (): ExtSnapshot => this.snap
+  subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
+  private set(next: ExtSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  /** Start (or re-key) the store for a hub. Returns the release function. */
+  acquire(key: string): () => void {
+    this.refs++
+    if (this.key !== key) { this.stop(); this.key = key; this.start() }
+    else if (this.teardown === null) this.start()
+    return () => { this.refs--; if (this.refs <= 0) { this.refs = 0; this.stop(); this.key = '' } }
+  }
+
+  private start(): void {
+    this.everLoaded = false
+    this.set({ data: EMPTY_INBOX(), loading: true, error: null })
+    void this.load()
+    const poll = window.setInterval(() => { void this.load() }, EXTRACTION_POLL_MS)
+    const onVisible = (): void => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > EXTRACTION_POLL_MS / 2) this.schedule() }
+    document.addEventListener('visibilitychange', onVisible)
+    const stream = clientStream()
+    let last = stream.state
+    const offPush = stream.subscribeInbox(() => this.schedule())
+    // the mux has no replay: whatever happened while it was down or paused is only recoverable by refetching on reconnect
+    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    this.teardown = () => {
+      window.clearInterval(poll)
+      document.removeEventListener('visibilitychange', onVisible)
+      offPush(); offState()
+      if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
+    }
+  }
+
+  private stop(): void {
+    this.teardown?.(); this.teardown = null
+    this.inflight = null; this.again = false
+    if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || this.snap.loading || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, error: null })
+  }
+
+  private schedule(): void {
+    if (this.pushTimer !== null) return
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load() }, PUSH_DEBOUNCE_MS)
+  }
+
+  /** Silent refetch; overlapping requests collapse into one trailing rerun so the newest server state always wins. */
+  load = async (): Promise<void> => {
+    if (this.key === '') return
+    if (this.inflight) { this.again = true; return this.inflight }
+    const key = this.key
+    const run = (async () => {
+      try {
+        const next = await listExtractionInbox()
+        if (this.key !== key) return
+        const prev = this.snap
+        const data: ExtractionInboxData = {
+          candidates: reuseRows(prev.data.candidates, next.candidates) as Candidate[],
+          proposals: reuseRows(prev.data.proposals, next.proposals) as Proposal[],
+          acceptances: reuseRows(prev.data.acceptances, next.acceptances) as Acceptance[],
+        }
+        const unchanged = data.candidates === prev.data.candidates && data.proposals === prev.data.proposals && data.acceptances === prev.data.acceptances
+        this.everLoaded = true; this.lastAt = Date.now()
+        if (!unchanged || prev.loading || prev.error) this.set({ data: unchanged ? prev.data : data, loading: false, error: null })
+      } catch (e) {
+        if (this.key !== key) return
+        const err = isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable')
+        // a failed background refresh keeps what is on screen; the error is only surfaced when there is nothing to show yet
+        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
+      }
+    })()
+    this.inflight = run
+    await run
+    this.inflight = null
+    if (this.again) { this.again = false; await this.load() }
+  }
+}
+
+const extractionStore = new ExtractionStore()
+
+/** Number of items waiting on the user in the extraction pipeline (shell badge + notifications use this too). */
 export function useExtractionInbox(): LiveExtractionInbox {
   const hub = useHub()
-  const on = hub !== null
-  const [data, setData] = useState<ExtractionInboxData>(EMPTY_INBOX)
-  const [loading, setLoading] = useState(on)
-  const [error, setError] = useState<ApiError | null>(null)
-  const alive = useRef(true)
-  const hubRef = useRef(hub); hubRef.current = hub
-  const lastAt = useRef(0)
-
-  const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
-    if (!hubRef.current) return
-    if (!opts.silent) setLoading(true)
-    try {
-      const next = await listExtractionInbox()
-      if (!alive.current) return
-      setData(next); setError(null); lastAt.current = Date.now()
-    } catch (e) {
-      if (!alive.current) return
-      setError(isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
-    } finally {
-      if (alive.current && !opts.silent) setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    alive.current = true
-    if (!on) { setData(EMPTY_INBOX()); setError(null); setLoading(false); return () => { alive.current = false } }
-    setLoading(true)
-    void load()
-    const id = window.setInterval(() => { void load({ silent: true }) }, EXTRACTION_POLL_MS)
-    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - lastAt.current > EXTRACTION_POLL_MS) void load({ silent: true }) }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => { alive.current = false; window.clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
-  }, [on, load, hub?.url, hub?.token])
-
-  return { data, loading, error, refresh: load, count: extractionPendingCount(data) }
+  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  useEffect(() => (key ? extractionStore.acquire(key) : undefined), [key])
+  const snap = useSyncExternalStore(extractionStore.subscribe, extractionStore.getSnapshot)
+  const refresh = useCallback(() => extractionStore.load(), [])
+  const live = key !== ''
+  return {
+    data: live ? snap.data : EMPTY_INBOX(),
+    loading: live ? snap.loading : false,
+    error: live ? snap.error : null,
+    refresh,
+    count: live ? extractionPendingCount(snap.data) : 0,
+  }
 }

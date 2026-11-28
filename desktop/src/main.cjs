@@ -3,7 +3,7 @@
 // It is also the window chrome: the OS title bar is hidden and the web UI draws one continuous drag strip at the top
 // (macOS traffic lights / Windows-Linux caption buttons blend into it — see docs/shell-cache-titlebar.md).
 // Later it also hosts the device node (tools the Super Agent can call on this computer) — see design doc §3.2.
-const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, globalShortcut, ipcMain, nativeImage, screen, shell, session, dialog, safeStorage, clipboard } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
@@ -163,6 +163,8 @@ ipcMain.on('aa:badge', (_e, n) => {
   tray?.setToolTip(count ? `AnywhereAI · ${count}` : 'AnywhereAI')
 })
 ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
+// Copy buttons fall back to this when the renderer's async clipboard API is unavailable.
+ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 20000) clipboard.writeText(text) } catch { /* ignore */ } })
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
 const setup = createSetupRuntime({ app, safeStorage, webIndex: WEB_INDEX, getManager: () => deviceIpc.manager() })
 const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
@@ -216,7 +218,9 @@ app.whenReady().then(async () => {
   uiOrigin = await setup.startGateway()
   await setup.status().catch(() => undefined)
   // Deny every permission request except notifications; the UI never needs camera/mic/geo from the shell.
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'notifications'))
+  // Notifications are the only requested permission the UI needs; clipboard writes are granted separately so
+  // copy buttons work inside the shell (Electron asks for clipboard-sanitized-write, not notifications).
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'notifications' || permission === 'clipboard-sanitized-write'))
   // Tight CSP for the packaged (file://) UI: only own files, inline styles (React style props), data: images.
   if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: { ...d.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:"] } }))
   buildMenu(); createWindow(); createTray()

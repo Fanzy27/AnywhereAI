@@ -287,22 +287,54 @@ async function syncSlackRest(
     const chId = channelIdOf(target.id)
     const oldest = cursors[target.id] || defaultOldest
     try {
-      const data = await slackApi<{ ok?: boolean; error?: string; messages?: SlackMessage[] }>(
-        apiBase,
-        token,
-        'conversations.history',
-        { channel: chId, oldest, limit: '50', inclusive: 'false' },
-        'GET',
-        ctx.signal,
-        ctx.fetchFn,
-      )
+      // conversations.history returns newest-first and caps one page at 50 messages, so a single call
+      // silently drops everything older in a busy window. Page backwards with `latest` until has_more
+      // is false, then emit in chronological order.
+      const collected: SlackMessage[] = []
+      let latest: string | undefined
+      let truncated = false
+      for (let page = 0; page < 10; page++) {
+        const params: Record<string, string> = { channel: chId, oldest, limit: '50', inclusive: 'false' }
+        if (latest) params.latest = latest
+        const data = await slackApi<{ ok?: boolean; error?: string; messages?: SlackMessage[]; has_more?: boolean }>(
+          apiBase,
+          token,
+          'conversations.history',
+          params,
+          'GET',
+          ctx.signal,
+          ctx.fetchFn,
+        )
+        const batch = data.messages ?? []
+        collected.push(...batch)
+        if (!data.has_more || batch.length === 0) break
+        const batchMin = batch.reduce((min, m) => {
+          const n = Number(m.ts)
+          return Number.isFinite(n) && n < min ? n : min
+        }, Number.POSITIVE_INFINITY)
+        if (!Number.isFinite(batchMin)) break
+        latest = String(batchMin)
+        if (page === 9) truncated = true
+      }
+      const seen = new Set<string>()
+      const msgs = collected
+        .filter((m) => {
+          const key = String(m.ts)
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        .sort((a, b) => Number(a.ts) - Number(b.ts))
       let maxTs = Number(oldest) || 0
-      const msgs = [...(data.messages ?? [])].reverse()
       for (const m of msgs) {
         const ev = formatSlackEvent(chId, m, target, users)
         if (ev) events.push(ev)
         const n = Number(m.ts)
         if (Number.isFinite(n) && n > maxTs) maxTs = n
+      }
+      if (truncated) {
+        // Extremely busy channel: stop at the page cap but do not advance past the unread tail.
+        ctx.log.warn({ sourceId: ctx.sourceId, subjectId: target.id, pages: 10, fetched: msgs.length }, 'slack history reached pagination cap')
       }
       if (maxTs > 0) cursors[target.id] = String(maxTs)
     } catch (err) {

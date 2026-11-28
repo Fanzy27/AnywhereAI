@@ -44,6 +44,8 @@ export const SessionOpenParamsSchema = looseObject({
   startedBy: z.enum(['you', 'chief', 'device']).optional(),
   /** From `node.agent.catalog`; absent = the engine default. */
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
+  /** Open one extra worker conversation for a `server-bot` agent (its own engine context, not the Bot's permanent one). */
+  worker: z.boolean().optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
 

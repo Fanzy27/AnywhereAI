@@ -1,0 +1,5 @@
+.mep { display: flex; gap: var(--s3); flex-wrap: wrap; }
+.mep-field { display: flex; flex-direction: column; gap: var(--s1); flex: 1 1 180px; min-width: 0; }
+.mep-label { font-size: var(--fs-xs); color: var(--text-3); }
+.mep-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.mep-note { font-size: var(--fs-sm); color: var(--text-3); }

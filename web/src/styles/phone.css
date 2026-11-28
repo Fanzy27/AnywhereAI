@@ -9,14 +9,14 @@
   --ph-top: calc(var(--ph-bar) + var(--safe-top));
   --ph-bottom: calc(var(--ph-tab) + var(--safe-bottom) + 16px);
   --ph-frost: color-mix(in srgb, var(--bg) 86%, transparent);
-  --ph-hair: rgba(28, 28, 26, .11);
+  --ph-hair: rgba(10, 10, 10, .12);
   --ph-cell: var(--surface);
-  --ph-sep: rgba(28, 28, 26, .085);
-  --ph-fill: rgba(28, 28, 26, .07);
-  --ph-gray: #84837d;
+  --ph-sep: rgba(10, 10, 10, .09);
+  --ph-fill: rgba(10, 10, 10, .06);
+  --ph-gray: #696969;
   --ph-ease: cubic-bezier(.32, .72, 0, 1);
 }
-:root[data-theme="dark"] { --ph-hair: rgba(255, 255, 250, .11); --ph-sep: rgba(255, 255, 250, .085); --ph-fill: rgba(255, 255, 250, .1); --ph-gray: #8d8c85; }
+:root[data-theme="dark"] { --ph-hair: rgba(255, 255, 255, .12); --ph-sep: rgba(255, 255, 255, .09); --ph-fill: rgba(255, 255, 255, .1); --ph-gray: #a3a3a3; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ph-hair: rgba(255, 255, 250, .11); --ph-sep: rgba(255, 255, 250, .085); --ph-fill: rgba(255, 255, 250, .1); } }
 
 /* ---------- shell ---------- */
@@ -68,8 +68,8 @@ html { touch-action: manipulation; }
 .app-phone .phone-bar .strip-action:active { opacity: .45; background: none; }
 .app-phone .phone-bar .strip-action svg { width: 22px; height: 22px; }
 
-/* large title — refined Alabaster editorial scale (matches 24px mobile preview) */
-.phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: 400; letter-spacing: -.022em; color: var(--text); }
+/* large title — crisp mobile header */
+.phone-large-title { margin: 0; padding: 2px 18px 6px; font-size: 24px; line-height: 1.18; font-weight: 600; letter-spacing: -.022em; color: var(--text); }
 
 /* floating frosted-glass Alabaster capsule 5-tab dock (sleek 50px height, 18px icons) */
 .app-phone > .tabbar {
@@ -161,8 +161,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .page-slot[data-page="today"] .page { padding-top: 0; }
 .app-phone .wb-head { flex-direction: row; align-items: flex-end; justify-content: space-between; gap: 10px; margin: 0 2px 4px; }
 .app-phone .wb-head-left { display: flex; flex-direction: column-reverse; gap: 2px; }
-.app-phone .wb-title { font-size: 24px; line-height: 1.18; font-weight: 400; letter-spacing: -.022em; }
-.app-phone .wb-date { margin: 0; font-size: 11.5px; font-weight: 400; color: var(--ph-gray); letter-spacing: .01em; }
+.app-phone .wb-title { font-size: 24px; line-height: 1.18; font-weight: 600; letter-spacing: -.022em; }
+.app-phone .wb-date { margin: 0; font-size: 12px; font-weight: 400; color: var(--ph-gray); letter-spacing: .01em; }
 .app-phone .wb-pill-btn, .app-phone .wb-pill-plain { min-height: 28px; }
 .app-phone .wb-pill-blocking { padding: 0 10px; font-size: 11.5px; background: var(--surface); }
 .app-phone .wb-grid { gap: 12px; }

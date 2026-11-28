@@ -151,20 +151,23 @@ try {
   const page = await ctx.newPage(), errors = []
   page.on('pageerror', (e) => errors.push(e.message))
 
-  await check('device agents show their computer instead of a transient idle flag', async () => {
+  await check('device agents live under their computer heading instead of a duplicated device chip', async () => {
     await page.goto(base + '/#/chat')
+    await page.locator('.chat-list').waitFor({ timeout: 10000 })
+    // Non-bot agents live under their device heading and are collapsed by default: open the device first.
+    const devHead = page.locator('.chat-device-head', { hasText: 'QA Mac' }).first()
+    await devHead.waitFor({ timeout: 10000 })
+    if ((await devHead.getAttribute('aria-expanded')) !== 'true') await devHead.click()
+    await page.waitForTimeout(200)
     const claude = page.locator('.chat-agent-row', { hasText: 'Claude Code' }).first()
     await claude.waitFor({ timeout: 10000 })
-    const chip = claude.locator('.chat-agent-device').first()
-    await chip.waitFor({ timeout: 10000 })
-    const deviceLabel = (await chip.innerText()).trim()
-    assert.ok(deviceLabel.length > 0, 'the device chip must name the computer')
-    // Presence must be explicit next to the device identity (online / intermittent / offline).
-    assert.equal(await chip.locator('.dot-online, .dot-offline, .dot-intermittent').count(), 1, 'the device chip needs a presence dot: ' + deviceLabel)
-    assert.ok(/Online|Offline|Intermittent|在线|离线|间歇/.test(deviceLabel), 'the presence label must be visible: ' + deviceLabel)
-    const rowText = await claude.innerText()
-    assert.ok(!/\bIdle\b/.test(rowText), 'a multi-session device agent must not show a transient Idle flag: ' + rowText)
-    assert.ok(rowText.includes(deviceLabel), 'the device identity must replace the state label: ' + rowText)
+    // The computer identity lives once, on the heading; the row carries the live presence label and no stale "ready".
+    const headText = (await devHead.innerText()).trim()
+    assert.ok(headText.includes('QA Mac'), 'the device heading names the computer: ' + headText)
+    assert.equal(await claude.locator('.chat-agent-device').count(), 0, 'the row must not repeat the device chip')
+    const rowText = (await claude.innerText()).trim()
+    assert.ok(rowText.length > 0, 'the agent row shows a presence label')
+    assert.ok(!/\bready\b/i.test(rowText), 'raw engine state must not leak into the row: ' + rowText)
     // Device-hosted server agents (Super Agent) may carry a host chip too; pure server rows keep their state.
     const chief = page.locator('.chat-agent-row', { hasText: 'QA Chief' }).first()
     const chiefRows = await page.locator('.chat-agent-row').count()
@@ -462,7 +465,8 @@ try {
   await check('workspace button: device-local list, folder browser, in-place switch', async () => {
     await page.goto(base + '/#/chat')
     await page.locator('.chat-list').waitFor({ timeout: 10000 })
-    await page.locator('.chat-session-row', { hasText: 'QA history' }).first().click()
+    const qaRow = page.locator('.chat-session-row', { hasText: 'QA history' }).first()
+    await qaRow.click()
     await page.locator('.chat-conv[aria-label*="QA history"]').waitFor({ timeout: 10000 })
     const bar = page.locator('.aa-workspace-bar').first()
     await bar.waitFor({ timeout: 5000 })
@@ -530,33 +534,73 @@ try {
     assert.equal(await renamed.getByLabel('Unpin session').count(), 1, 'pinned row offers unpin')
   })
 
-  await check('session rows show status instead of time: spinner running, mark interrupted, time idle', async () => {
+  await check('pinned sessions get their own collapsible heading; headings use the session-title type', async () => {
+    await page.goto(base + '/#/chat')
+    await page.locator('.chat-list').waitFor({ timeout: 10000 })
+    const pinnedSection = page.locator('.chat-pinned-section')
+    await pinnedSection.waitFor({ timeout: 5000 })
+    const pinnedToggle = pinnedSection.locator('.chat-section-toggle')
+    assert.ok((await pinnedToggle.innerText()).includes('Pinned'), 'pinned heading: ' + (await pinnedToggle.innerText()))
+    assert.equal(await pinnedSection.locator('.chat-session-item').count(), 1, 'the pinned conversation lives in its own section')
+    assert.equal(await page.locator('.chat-all-section .chat-session-item[data-pinned]').count(), 0, 'pinned rows leave the grouped list')
+    // headings must use exactly the session-title typography (they used to be smaller and bolder)
+    const typeOf = (sel) => page.evaluate((q) => { const el = document.querySelector(q); if (!el) return null; const c = getComputedStyle(el); return [c.fontSize, c.fontWeight, c.fontFamily] }, sel)
+    const titleType = await typeOf('.chat-session-title')
+    assert.deepEqual(await typeOf('.chat-section-title'), titleType, 'section heading type matches the session title')
+    // both sections collapse and come back
+    await pinnedToggle.click()
+    await waitFor(async () => (await pinnedSection.locator('.chat-session-item').count()) === 0, 'pinned section collapsed')
+    await pinnedToggle.click()
+    await waitFor(async () => (await pinnedSection.locator('.chat-session-item').count()) === 1, 'pinned section expanded')
+    const allToggle = page.locator('.chat-all-section .chat-section-toggle')
+    const rowsBefore = await page.locator('.chat-session-item').count()
+    await allToggle.click()
+    await waitFor(async () => (await page.locator('.chat-session-item').count()) < rowsBefore, 'all sessions collapsed')
+    await allToggle.click()
+    await waitFor(async () => (await page.locator('.chat-session-item').count()) === rowsBefore, 'all sessions expanded')
+    // grouped headings keep the same type
+    await page.getByLabel('Session list options').click()
+    await page.locator('.chat-view-menu').getByRole('menuitemradio', { name: 'By agent', exact: true }).click()
+    await waitFor(async () => (await page.locator('.chat-group-label').count()) > 0, 'agent headings')
+    assert.deepEqual(await typeOf('.chat-group-label'), titleType, 'group heading type matches the session title')
+    await page.getByLabel('Session list options').click()
+    await page.locator('.chat-view-menu').getByRole('menuitemradio', { name: 'All', exact: true }).click()
+    await page.locator('.chat-list').waitFor({ timeout: 5000 })
+  })
+
+  await check('session rows put the state mark on the left and keep the time fixed on the right', async () => {
     await page.goto(base + '/#/chat')
     await page.locator('.chat-list').waitFor({ timeout: 10000 })
     const runRow = page.locator('.chat-session-item[data-session="ses_running"]')
     await runRow.waitFor({ timeout: 10000 })
-    assert.equal(await runRow.locator('.chat-session-status').getAttribute('data-status'), 'running', 'running row')
-    assert.equal(await runRow.locator('.cx-spin').count(), 1, 'running row has a spinner')
+    assert.equal(await runRow.locator('.chat-session-state').getAttribute('data-status'), 'running', 'running row')
+    assert.equal(await runRow.locator('.chat-session-state .cx-spin').count(), 1, 'running row has a spinner')
     const intRow = page.locator('.chat-session-item[data-session="ses_interrupted"]')
-    assert.equal(await intRow.locator('.chat-session-status').getAttribute('data-status'), 'interrupted', 'aborted row')
-    assert.equal(await intRow.locator('.chat-session-status').getAttribute('aria-label'), null)
+    assert.equal(await intRow.locator('.chat-session-state').getAttribute('data-status'), 'interrupted', 'aborted row')
+    assert.equal(await intRow.locator('.chat-session-state').getAttribute('aria-label'), null)
     assert.equal(await intRow.getByLabel('Interrupted').count(), 1, 'aborted row shows the interrupted mark')
     const idleRow = page.locator('.chat-session-item[data-session="ses_qa"]')
-    assert.equal(await idleRow.locator('.chat-session-status').getAttribute('data-status'), 'time', 'idle row keeps the time')
+    assert.equal(await idleRow.locator('.chat-session-state').getAttribute('data-status'), 'idle', 'idle row shows the grey dot')
+    assert.equal(await idleRow.locator('.chat-session-state .chat-state-idle').count(), 1, 'grey idle dot present')
     const t = idleRow.locator('.chat-session-time')
     await t.waitFor({ timeout: 5000 })
     assert.ok((await t.innerText()).trim().length > 0, 'time text present')
     const timeBox = await t.boundingBox(); const rowBox = await idleRow.boundingBox()
     assert.ok(timeBox && rowBox && timeBox.x + timeBox.width > rowBox.x + rowBox.width - 24, 'time sits at the far right of the row')
+    const stateBox = await idleRow.locator('.chat-session-state').boundingBox()
+    assert.ok(stateBox && rowBox && stateBox.x < rowBox.x + 14, 'state mark sits at the far left of the row')
     const titleBox = await idleRow.locator('.chat-session-title').boundingBox()
     assert.ok(titleBox && timeBox && Math.abs((titleBox.y + titleBox.height / 2) - (timeBox.y + timeBox.height / 2)) <= 2, 'time and title share one vertical center')
-    // hover replaces the status with the three actions and hides the time
+    // hover only reveals the three actions over the title tail; the time must not move or hide
     await idleRow.hover()
     await page.waitForTimeout(150)
     assert.equal(await idleRow.locator('.chat-session-actions button').count(), 3)
     const actionsStyle = await idleRow.locator('.chat-session-actions').evaluate((el) => { const s = getComputedStyle(el); return { image: s.backgroundImage, color: s.backgroundColor } })
     assert.ok(actionsStyle.image.includes('linear-gradient'), 'actions fade in with a gradient: ' + actionsStyle.image.slice(0, 80))
     assert.ok(actionsStyle.color === 'rgba(0, 0, 0, 0)' || actionsStyle.color === 'transparent', 'no solid panel behind the buttons: ' + actionsStyle.color)
+    assert.equal(await t.evaluate((el) => getComputedStyle(el).opacity), '1', 'the time stays visible while hovering')
+    const timeDuringHover = await t.boundingBox()
+    assert.ok(timeDuringHover && timeBox && Math.abs(timeDuringHover.x - timeBox.x) < 1, 'hovering does not move the time')
   })
 
   await check('row actions only on hover; both panes drag and remember their width', async () => {
@@ -581,7 +625,8 @@ try {
     const listAfter = (await page.locator('.chat-list').boundingBox()).width
     assert.ok(listAfter > listBefore + 40, 'list drag widened the pane (' + listBefore + ' → ' + listAfter + ')')
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('aa.chat-layout.v1') || '{}'))
-    assert.ok(saved.listW >= 300, 'width persisted: ' + JSON.stringify(saved))
+    // The stored width must match what the drag produced (the default list width is 224px now, so no absolute floor).
+    assert.ok(Math.abs(saved.listW - listAfter) <= 1, 'width persisted: ' + JSON.stringify(saved) + ' vs ' + listAfter)
     // right pane drag: open the inspector, then drag its left edge to the left (wider)
     if ((await page.locator('[data-testid="inspector"]').count()) === 0) await page.getByLabel('Inspector').first().click()
     await page.locator('[data-testid="inspector"]').waitFor({ timeout: 5000 })
@@ -596,7 +641,7 @@ try {
     const insAfter = (await page.locator('[data-testid="inspector"]').boundingBox()).width
     assert.ok(insAfter > insBefore + 40, 'inspector drag widened the pane (' + insBefore + ' → ' + insAfter + ')')
     const saved2 = await page.evaluate(() => JSON.parse(localStorage.getItem('aa.chat-layout.v1') || '{}'))
-    assert.ok(saved2.inspectorW >= 420, 'inspector width persisted: ' + JSON.stringify(saved2))
+    assert.ok(Math.abs(saved2.inspectorW - insAfter) <= 1, 'inspector width persisted: ' + JSON.stringify(saved2) + ' vs ' + insAfter)
   })
 
   await check('compact session rows: no agent icon/name, and a truncated title marquees on hover', async () => {
@@ -640,7 +685,17 @@ try {
     await openMenu()
     await page.locator('.chat-view-menu').getByRole('menuitemradio', { name: 'By agent', exact: true }).click()
     await waitFor(async () => (await page.locator('.chat-group-title').count()) > 0, 'agent group headings')
-    assert.ok((await page.locator('.chat-group-toggle svg').count()) >= 1, 'group header has an icon + chevron')
+    assert.ok((await page.locator('.chat-group-toggle .chat-agent-icon, .chat-group-toggle .aa-icon-folder').count()) >= 1, 'the heading leads with its own mark (no disclosure chevron)')
+    assert.equal(await page.locator('.chat-group-toggle .aa-icon-chevronRight, .chat-group-toggle .aa-icon-chevronDown').count(), 0, 'no chevron at the start of a heading')
+    assert.ok((await page.locator('.chat-group-device').count()) >= 1, 'by-agent headings carry the device on the right')
+    assert.ok((await page.locator('.chat-group-device').first().innerText()).includes('QA Mac'), 'the device name is rendered next to its agent')
+    // the session title starts on the same x as the heading's own text (agent name), not on the icon
+    const alignProbe = await page.evaluate(() => {
+      const label = document.querySelector('.chat-group-label')?.getBoundingClientRect()
+      const title = document.querySelector('.chat-session-item[data-session="ses_qa"] .chat-session-title')?.getBoundingClientRect()
+      return { label: Math.round(label?.x ?? -1), title: Math.round(title?.x ?? -2) }
+    })
+    assert.ok(Math.abs(alignProbe.label - alignProbe.title) <= 1, 'session title aligns with the heading text: ' + JSON.stringify(alignProbe))
     const rowsBefore = await page.locator('.chat-session-item').count()
     const firstToggle = page.locator('.chat-group-toggle').first()
     await firstToggle.click()
@@ -650,10 +705,18 @@ try {
     await firstToggle.click()
     await waitFor(async () => (await firstToggle.getAttribute('aria-expanded')) === 'true', 'group expanded')
     assert.equal(await page.locator('.chat-session-item').count(), rowsBefore, 'expanding restores the rows')
-    // group by workspace
+    // group by workspace: the heading leads with a folder mark
     await openMenu()
     await page.locator('.chat-view-menu').getByRole('menuitemradio', { name: 'By workspace', exact: true }).click()
     await waitFor(async () => (await page.locator('.chat-group-title').count()) > 0, 'workspace group headings')
+    assert.ok((await page.locator('.chat-group-toggle .aa-icon-folder').count()) >= 1, 'workspace headings lead with a folder')
+    // by-workspace: same alignment between the directory name and its sessions' titles
+    const wsAlign = await page.evaluate(() => {
+      const label = document.querySelector('.chat-group-label')?.getBoundingClientRect()
+      const title = document.querySelector('.chat-session-item .chat-session-title')?.getBoundingClientRect()
+      return { label: Math.round(label?.x ?? -1), title: Math.round(title?.x ?? -2) }
+    })
+    assert.ok(Math.abs(wsAlign.label - wsAlign.title) <= 1, 'workspace session titles align with the directory name: ' + JSON.stringify(wsAlign))
     // back to defaults (all / active) and verify persistence across reload
     await openMenu()
     await page.locator('.chat-view-menu').getByRole('menuitemradio', { name: 'All', exact: true }).click()

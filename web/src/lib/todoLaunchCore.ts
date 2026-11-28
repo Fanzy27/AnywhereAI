@@ -14,6 +14,9 @@ export interface LaunchOptions {
   deviceId?: string
   cwd?: string
   writes?: boolean
+  /** new sessions only: model / reasoning effort picked from the device catalogue (absent = the agent's default) */
+  model?: string
+  effort?: string
   mode?: TodoLaunchMode
   sessionId?: string                       // resume / attach target
   approval?: TodoApproval

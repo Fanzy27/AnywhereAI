@@ -471,26 +471,25 @@
 }
 
 /* ==========================================================================
- * 6. Cursor-Matched Crisp Typography, Markdown, Code Pills & Sidebar Link Controls
+ * 6. Orca-Matched Crisp Typography, Markdown, Code Pills & Sidebar Link Controls
  * ========================================================================== */
 .page.chat .chat-msgs {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Noto Sans SC", sans-serif;
+  font-family: var(--font);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 .page.chat .chat-msg-agent .chat-text {
-  font-size: 13.5px;
-  line-height: 1.66;
-  letter-spacing: 0.004em;
-  color: var(--text);
+  font-size: 14px;
+  line-height: 1.62;
+  letter-spacing: 0.008em;
+  color: var(--chat-ink, var(--text));
 }
 :root[data-theme="dark"] .page.chat .chat-msg-agent .chat-text {
-  color: var(--text);
+  color: var(--chat-ink, var(--text));
 }
 .page.chat .cx-assistant-body strong,
 .page.chat .cx-assistant-body b {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text);
 }
 :root[data-theme="dark"] .page.chat .cx-assistant-body strong,

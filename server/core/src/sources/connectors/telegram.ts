@@ -184,6 +184,13 @@ async function tgCall<T>(
   if (res.status === 401 || res.status === 404) {
     throw new ProtocolError('E_CONNECTOR_AUTH', 'Invalid Telegram Bot Token')
   }
+  if (res.status === 409) {
+    // getUpdates conflicts with an active webhook (e.g. the bot is also used by another tool).
+    throw new ProtocolError(
+      'E_CONNECTOR_CONFIG',
+      'This bot still has a webhook set, so long-polling cannot start. Remove it with the Bot API deleteWebhook, or use another bot.',
+    )
+  }
   if (!res.ok) {
     throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Telegram API HTTP ${res.status}`)
   }
@@ -191,6 +198,12 @@ async function tgCall<T>(
   if (!data.ok) {
     if (data.error_code === 401 || data.error_code === 404) {
       throw new ProtocolError('E_CONNECTOR_AUTH', data.description || 'Invalid Telegram Bot Token')
+    }
+    if (data.error_code === 409 && /webhook/i.test(data.description ?? '')) {
+      throw new ProtocolError(
+        'E_CONNECTOR_CONFIG',
+        'This bot still has a webhook set, so long-polling cannot start. Remove it with the Bot API deleteWebhook, or use another bot.',
+      )
     }
     throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.description || 'Telegram API error')
   }

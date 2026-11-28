@@ -336,7 +336,7 @@ CREATE TABLE acceptances (
 - **名字（2026-11-22 定）**：显示名 **`监控员`**（英文 `Monitor`），id `ag_monitor`，role `monitor`，列表里与 `Anywhere` 一样带 `BOT` 标记。直接用「监控 Agent」的直白说法，不另起花名。
 - **构建方式（用户要求：基于 Super Agent 的同源新 Agent）**：与 `Anywhere` 共用同一套底座——同一个 DS-Bot 运行时、同一条平台 MCP 挂载路径（`ensureBotTools`）、同一套会话/事件/审批/预算体系；差异只在三处：**工具清单**、**系统提示词**、**会话策略**（只用自己的窗口会话，不接用户对话）。不另写宿主，也不复制一份 MCP 服务器。
 - **模型**：与其它 Bot 一样可按会话切换（`catalog`/`configure` 已支持），默认 `deepseek-v4.1-flash`，允许用户改成更便宜的模型；「设置 › 信息源 › 分析」里显示当前模型与日用量估算。
-- **形态**：`server-bot`（`kind:'server-bot'`，Bot 体系已支持），每台服务器一个；只有一条永久会话，但**不往会话里灌原始消息**——它的工作单元是窗口，用工具取数，避免上下文无限增长（`continuous-source-monitoring.md` §监控 Agent 调度）。
+- **形态**：`server-bot`（`kind:'server-bot'`，Bot 体系已支持），每台服务器一个。主会话只处理异常/跨窗事务；**每个窗口在独立的 worker 会话里处理**（2026-11-28 起：平台会话 `worker=true`、独立 DSH 原生会话、完成即归档、并行度可配），Agent 不依赖单一会话的无限增长上下文；工具新增 `source_windows_list`、`source_query` 跨源+游标翻页，详见 [monitor-worker-sessions-2026-11-28.md](monitor-worker-sessions-2026-11-28.md)。
 - **工具清单**（与 Anywhere 的差别，2026-11-22 用户要求：不需要操控其他 Agent 的工具，但要能向 Anywhere 传信息）：
 
 | 允许 | 用途 |

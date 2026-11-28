@@ -294,3 +294,19 @@ test('synchronous vault-observation with requestId replies over channel.send wit
   assert.equal(drafts.filter((d) => d.kind === 'notice' && (d as any).code === 'E_DSH_DOC_VALIDATION').length, 0, 'synchronous in-turn retry must not flash red banner')
   await a.dispose()
 })
+
+test('a worker open forwards worker:true to the DSH host; every other open stays unchanged', async () => {
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}), onMessage() { return () => {} },
+    async request(method: string, params: any) { calls.push({ method, params }); if (method === 'open') return { engineRef: 'native:' + params.platformSessionId }; return true },
+    async dispose() {},
+  }
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief' })
+  await a.open({ sessionId: 'worker-1', cwd: '/tmp/w', worker: true })
+  await a.open({ sessionId: 'plain-1', cwd: '/tmp/p' })
+  const opens = calls.filter((c) => c.method === 'open')
+  assert.equal(opens[0]!.params.worker, true, 'the worker flag reaches the host (it creates the isolated native session)')
+  assert.equal('worker' in opens[1]!.params, false, 'a normal open carries no worker flag')
+  await a.dispose()
+})

@@ -81,6 +81,16 @@ export async function registerSourceRoutes(
     return `${proto}://${host}`
   }
 
+  /** True for origins that can only be reached on this machine (never registrable as an OAuth redirect). */
+  const isLoopbackOrigin = (origin: string): boolean => {
+    try {
+      const host = new URL(origin).hostname
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+    } catch {
+      return false
+    }
+  }
+
   const oauthProviderOf = (req: FastifyRequest): OAuthProviderId => {
     const raw = (req.params as { provider?: string } | undefined)?.provider ?? ''
     if (!isOAuthProviderId(raw)) {
@@ -113,12 +123,16 @@ export async function registerSourceRoutes(
         clientSecret: z.string().trim().min(1).max(500).optional(),
         botToken: z.string().trim().min(1).max(500).optional(),
         extraConfig: z.record(z.string().max(64), z.unknown()).optional(),
+        // The UI origin is a hint for the displayed callback URL (a desktop shell loads the UI from
+        // loopback, so the request's own origin would be wrong). It is never persisted.
+        origin: z.string().url().max(300).optional(),
       }).strict(),
       req.body,
     )
-    await mgr.oauthApps.save(provider, body)
+    const { origin: originHint, ...appInput } = body
+    await mgr.oauthApps.save(provider, appInput)
     await hub.auth.audit(p, 'source.oauth_app.update', 'oauth_app', provider, {})
-    const origin = requestOrigin(req)
+    const origin = requestOrigin(req, originHint)
     const apps = await mgr.oauthApps.listStatuses(origin)
     return { app: apps.find((a) => a.provider === provider)! }
   })
@@ -141,8 +155,17 @@ export async function registerSourceRoutes(
       }).strict().default({}),
       req.body ?? {},
     )
+    const origin = requestOrigin(req, body.origin)
+    // A desktop shell serves its UI from a random loopback port: that origin can never be registered
+    // as an OAuth redirect URL, so refuse with an actionable message instead of a dead callback.
+    if (!hub.cfg.AA_PUBLIC_URL && origin !== requestOrigin(req) && isLoopbackOrigin(origin)) {
+      throw new ProtocolError(
+        'E_CONNECTOR_CONFIG',
+        '登录回调需要一个固定公网地址：请让服务器管理员在 core.env 中设置 AA_PUBLIC_URL（例如 https://你的域名）后重启中枢，或在浏览器里直接打开中枢地址再登录。',
+      )
+    }
     return mgr.startOAuth(provider, {
-      origin: requestOrigin(req, body.origin),
+      origin,
       sourceId: body.sourceId,
     })
   })

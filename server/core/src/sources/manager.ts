@@ -313,7 +313,8 @@ export class SourceConnectorManager {
       return { loginId: res.loginId, status: res.status }
     }
     const creds = res.credentials
-    const accountLabel = creds.botId || creds.userId || 'WeChat ClawBot'
+    // The openid / bot id are opaque to the user: show the channel name, not the identifier.
+    const accountLabel = '微信 ClawBot'
 
     if (attachSourceId) {
       // Re-authenticate an existing WeChat ClawBot source without exposing token to the browser.

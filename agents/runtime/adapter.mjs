@@ -190,7 +190,7 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       // Prevent a newly started native user/message from duplicating the input
       // already acknowledged by the IPC send call. Automation remains visible.
       let held
-      try { held=await channel.request('open',{platformSessionId:s.sessionId,cwd:opts.cwd,engineRef:opts.engineRef,mode:opts.mode,role,title:opts.title,...(opts.model?{model:opts.model}:{}),...(opts.effort?{effort:opts.effort}:{}),...botParam}) } catch(error) { sessions.delete(s.sessionId);throw error }
+      try { held=await channel.request('open',{platformSessionId:s.sessionId,cwd:opts.cwd,engineRef:opts.engineRef,mode:opts.mode,role,title:opts.title,...(opts.model?{model:opts.model}:{}),...(opts.effort?{effort:opts.effort}:{}),...(opts.worker===true?{worker:true}:{}),...botParam}) } catch(error) { sessions.delete(s.sessionId);throw error }
       if(opts.model)applied.model=opts.model
       if(opts.effort)applied.effort=opts.effort
       s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)

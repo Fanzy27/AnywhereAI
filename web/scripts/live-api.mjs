@@ -1211,4 +1211,29 @@ await ok('monitor: monitorTone reflects configured/bot.online and isMonitorAgent
   assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_2', deviceId: 'dev_1', kind: 'server-bot', name: '研究员' }, 'bot_1'), false)
 })
 
+// ── approval inbox: extraction items notify once, proposals carry notes / model / effort ──
+await ok('extraction notifications: proposals, acceptances and document candidates are announced once; task candidates are not (they wait on Anywhere)', async () => {
+  const data = {
+    candidates: [{ id: 'c1', kind: 'doc_patch', status: 'pending', title: '补一条记录' }, { id: 'c2', kind: 'task', status: 'pending', title: '给 Anywhere 的任务' }],
+    proposals: [{ id: 'p1', title: '整理周报' }],
+    acceptances: [{ id: 'a1', summary: '周报已写好' }],
+  }
+  const fresh = PN.newExtractionItems({}, data)
+  assert.deepEqual(fresh.map((x) => x.key), ['ext:prop:p1', 'ext:acc:a1', 'ext:cand:c1'])
+  assert.deepEqual(PN.newExtractionItems({ 'ext:prop:p1': 1, 'ext:acc:a1': 1, 'ext:cand:c1': 1 }, data), [], 'announced items never repeat')
+  const t = (k, p = {}) => `${k}|${JSON.stringify(p)}`
+  assert.match(PN.extNotification(t, [fresh[0]]).body, /inbox\.notify\.ext\.body/)
+  assert.match(PN.extNotification(t, fresh).body, /inbox\.notify\.ext\.more.*"n":3/)
+})
+
+await ok('parseProposal keeps the decision note and the model / effort chosen for the new session', async () => {
+  const p = X.parseProposal({ id: 'p1', title: 't', status: 'pending', target: { mode: 'new', agentId: 'claude', deviceId: 'd1', model: 'fast', effort: 'high' }, decisionNote: '先别做', message: 'm', doneWhen: [], sideEffects: [], risk: 'low', createdAt: 1, updatedAt: 1 })
+  assert.equal(p.decisionNote, '先别做')
+  assert.equal(p.target.model, 'fast'); assert.equal(p.target.effort, 'high')
+  const v = X.proposalTargetView(p.target)
+  assert.equal(v.model, 'fast'); assert.equal(v.effort, 'high')
+  const bare = X.parseProposal({ id: 'p2', title: 't', status: 'pending', target: { mode: 'new' }, message: 'm', doneWhen: [], sideEffects: [], risk: 'low' })
+  assert.equal(bare.target.model, undefined, 'no model is invented')
+})
+
 console.log(`\n${n} checks passed`)

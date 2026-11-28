@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { KeyRound } from 'lucide-react'
 import { Check, Copy, Plug } from '../../ui/icons'
+import { copyText } from '../../lib/clipboard'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { ENGINES, mockDetect, type DetectState } from '../../lib/agentAdapter'
@@ -16,7 +17,7 @@ export function ConnectAgent({ open, onClose, onUse }: { open: boolean; onClose:
   const [rescanning, setRescanning] = useState(false)
   const [tick, setTick] = useState(0)
   const rescan = () => { setRescanning(true); window.setTimeout(() => { setRescanning(false); setTick((n) => n + 1) }, 600) }
-  const copy = (cmd: string) => { void navigator.clipboard?.writeText(cmd).then(() => toast(t('cx.copied'))).catch(() => undefined) }
+  const copy = (cmd: string) => { void copyText(cmd).then((ok) => toast(t(ok ? 'cx.copied' : 'sources.copyFailed'))) }
   return (
     <Overlay open={open} onClose={onClose} title={t('cx.connect.title')} wide>
       <div className="stack gap-4" data-scan={tick}>

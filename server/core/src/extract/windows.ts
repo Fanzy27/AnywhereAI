@@ -12,6 +12,10 @@ export interface WindowRow {
   first_occurred_at: number | null; last_occurred_at: number | null
   closed_reason: string; state: string; attempts: number; next_attempt_at: number | null
   last_error: string | null; closed_at: number; processed_at: number | null
+  /** The independent monitor session that processed this window (0035); null when the legacy single-session mode ran it. */
+  session_id?: string | null
+  /** true once that session has been archived on the device (sweep retries while it is false). */
+  session_archived?: boolean
 }
 export interface EventRow { id: number; external_id: string; subject_id: string | null; subject_kind: string | null; kind: string; occurred_at: number; received_at: number; actor: string; conversation: string; title: string; text: string }
 

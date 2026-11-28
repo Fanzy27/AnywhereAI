@@ -30,7 +30,10 @@ export interface MonitorData {
   queue: { pendingWindows: number; processingWindows: number }
   lastProcessedAt?: number
   lastError?: string
-  today: { candidates: Record<string, number>; tokens: number }
+  /** `windows` = windows finished today; absent on hubs that do not expose per-window worker sessions yet. */
+  today: { candidates: Record<string, number>; tokens: number; windows?: number }
+  /** Per-window worker sessions: `active` = windows currently being processed in their own session. Optional until the hub ships it. */
+  workerSessions?: { active?: number }
   recentWindows: MonitorWindow[]
   recentCandidates: MonitorCandidate[]
 }
@@ -53,6 +56,7 @@ export function monitorTodayCandidates(m: MonitorData | null): number {
 }
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+const optionalNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 
 export function parseMonitor(raw: unknown): MonitorData {
   if (typeof raw !== 'object' || raw === null) throw new ApiError('E_VALIDATION', 'malformed monitor response')
@@ -71,6 +75,10 @@ export function parseMonitor(raw: unknown): MonitorData {
   const queue = typeof r['queue'] === 'object' && r['queue'] !== null ? (r['queue'] as Record<string, unknown>) : {}
   const today = typeof r['today'] === 'object' && r['today'] !== null ? (r['today'] as Record<string, unknown>) : {}
   const cand = typeof today['candidates'] === 'object' && today['candidates'] !== null ? (today['candidates'] as Record<string, unknown>) : {}
+  // Optional (hub may not expose worker sessions yet): keep the key absent instead of guessing 0, so the card can show "—".
+  const todayWindows = optionalNum(today['windows'])
+  const workerSessionsRaw = typeof r['workerSessions'] === 'object' && r['workerSessions'] !== null ? (r['workerSessions'] as Record<string, unknown>) : null
+  const workerSessions = workerSessionsRaw === null ? undefined : { active: optionalNum(workerSessionsRaw['active']) ?? 0 }
   const recentWindows = Array.isArray(r['recentWindows']) ? r['recentWindows'].flatMap((w): MonitorWindow[] => {
     if (typeof w !== 'object' || w === null) return []
     const o = w as Record<string, unknown>
@@ -94,7 +102,11 @@ export function parseMonitor(raw: unknown): MonitorData {
     queue: { pendingWindows: num(queue['pendingWindows']), processingWindows: num(queue['processingWindows']) },
     ...(typeof r['lastProcessedAt'] === 'number' ? { lastProcessedAt: r['lastProcessedAt'] } : {}),
     ...(typeof r['lastError'] === 'string' ? { lastError: r['lastError'] } : {}),
-    today: { candidates: Object.fromEntries(Object.entries(cand).map(([k, v]) => [k, num(v)])), tokens: num(today['tokens']) },
+    today: {
+      candidates: Object.fromEntries(Object.entries(cand).map(([k, v]) => [k, num(v)])), tokens: num(today['tokens']),
+      ...(todayWindows !== undefined ? { windows: todayWindows } : {}),
+    },
+    ...(workerSessions !== undefined ? { workerSessions } : {}),
     recentWindows, recentCandidates,
   }
 }

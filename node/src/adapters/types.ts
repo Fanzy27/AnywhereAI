@@ -80,6 +80,11 @@ export interface OpenOptions {
   system?: string | undefined
   /** Display name for engines that keep one natively (DSH bot name, `--name`). Empty = engine default. */
   title?: string | undefined
+  /**
+   * Open one EXTRA worker conversation of this agent (monitor worker round): the engine starts a separate native
+   * session with its own context instead of binding the agent's permanent conversation. `server-bot` agents only.
+   */
+  worker?: boolean | undefined
 }
 
 export interface AnswerInput {

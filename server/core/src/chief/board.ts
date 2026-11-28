@@ -50,7 +50,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
             e.query_summary, e.reply_summary, e.outcome
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
-      WHERE s.kind = 'normal' AND s.state <> 'archived' ORDER BY s.last_at DESC, s.id LIMIT 300`)).rows
+      WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived' ORDER BY s.last_at DESC, s.id LIMIT 300`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string }>(
     `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
   // Durable delivery summaries survive the in-memory wake feed's restart gap.

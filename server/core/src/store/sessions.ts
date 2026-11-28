@@ -30,10 +30,12 @@ export interface StoreConfig { catchupMaxEvents: number; now?: () => number }
 
 export interface AppendResult { lastSeq: number; accepted: number; duplicates: number }
 
-export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined }
+export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined
+  /** Worker sessions are extra conversations: they never appear in an ordinary list unless explicitly asked for. */
+  includeWorker?: boolean | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason`
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason`
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -102,10 +104,10 @@ export class SessionStore {
         const src: TitleSource = incomingSource ?? (engineTitle !== undefined ? 'engine' : 'default')
         const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
         await c.query(
-          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16)`,
+          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, worker)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17)`,
           [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
-            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t])
+            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t, m.worker === true])
       } else {
         const archived = cur.state === 'archived' || m.state === 'archived'
         const curSource: TitleSource = cur.title_source ?? 'default'
@@ -116,9 +118,9 @@ export class SessionStore {
         const titleSource: TitleSource = incomingSource === 'user' ? 'user' : adopt ? (incomingSource === 'auto' ? 'auto' : 'engine') : curSource
         await c.query(
           `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), engine_ref=COALESCE($6,engine_ref), task_id=COALESCE($7,task_id), privacy=$8,
-                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12) WHERE id=$1`,
+                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12), worker=worker OR $13 WHERE id=$1`,
           [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, m.privacy ?? cur.privacy,
-            m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at])
+            m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at, m.worker === true])
       }
       if(m.noProject!==undefined)await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1',[m.id,m.noProject])
       if(m.permissionMode)await c.query('UPDATE sessions SET permission_mode=$2 WHERE id=$1',[m.id,m.permissionMode])
@@ -175,6 +177,9 @@ export class SessionStore {
     if (f.agentId) add('agent_id = ?', f.agentId)
     if (f.state) add('state = ?', f.state)
     if (!f.includeHidden) where.push(`kind = 'normal'`)
+    // A worker session is an extra, short-lived conversation of a Bot; ordinary lists never include one (the UI
+    // filters the monitor agent anyway, and the API must not expose it either).
+    if (!f.includeWorker) where.push('worker = false')
     if (f.before !== undefined) add('last_at < ?', f.before)
     v.push(f.limit + 1)
     const rows = (await this.db.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY last_at DESC, id LIMIT $${v.length}`, v)).rows

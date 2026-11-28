@@ -18,6 +18,8 @@ import {
   type SourceSubject,
 } from '../../lib/api/sources'
 import { Button, EmptyState, Overlay, ConfirmDialog, cx } from '../../ui'
+import { displayLabel } from '../../lib/labels'
+import { copyText } from '../../lib/clipboard'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
 import { MonitorCard } from '../../features/extraction/MonitorCard'
 import { scopeImport } from './importScope'
@@ -533,7 +535,7 @@ function SourceDetails({
             <span className={'source-state is-' + source.state}>
               {t('sources.state.' + source.state)}
             </span>
-            {source.accountLabel && <span className="muted">· {source.accountLabel}</span>}
+            {source.accountLabel && <span className="muted">· {displayLabel(source.accountLabel)}</span>}
           </p>
         </div>
         <div className="sources-header-actions">
@@ -673,7 +675,7 @@ function SourceDetails({
                         setDirty(true)
                       }}
                     >
-                      {s.label} · {t('sources.subject.' + s.kind)}
+                      {displayLabel(s.label)} · {t('sources.subject.' + s.kind)}
                     </Button>
                   ))}
               </section>
@@ -866,7 +868,7 @@ function SourceDetails({
                   .filter((v) => v.enabled)
                   .map((v) => (
                     <option key={v.id} value={v.id}>
-                      {v.label}
+                      {displayLabel(v.label)}
                     </option>
                   ))}
               </select>
@@ -1057,10 +1059,7 @@ function CredentialDialog({
     2,
   )
   const copy = () =>
-    void navigator.clipboard
-      .writeText(config)
-      .then(() => toast(t('sources.copied')))
-      .catch(() => toast(t('sources.copyFailed')))
+    void copyText(config).then((ok) => toast(t(ok ? 'sources.copied' : 'sources.copyFailed')))
   const download = () => {
     const url = URL.createObjectURL(
       new Blob([config], { type: 'application/json' }),

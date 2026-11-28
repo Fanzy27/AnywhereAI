@@ -33,7 +33,7 @@ const ProposalQ = z.object({ status: z.string().max(40).optional(), limit: Limit
 const PolicyBody = z.object({ preset: z.enum(['conservative', 'daily', 'hands_off']).optional(), defaultLevel: z.enum(['off', 'approve', 'auto_append', 'auto_all']).optional(), rules: z.array(z.unknown()).max(50).optional(), dailyCap: z.coerce.number().int().min(0).max(1000).optional() })
 const DecideCandidateBody = CandidateDecision
 const DecideProposalBody = ProposalDecision
-const DecideAcceptanceBody = z.object({ action: z.enum(['accept', 'reject']), reason: z.string().max(2000).optional() })
+const DecideAcceptanceBody = z.object({ action: z.enum(['accept', 'reject']), reason: z.string().max(2000).optional(), note: z.string().max(2000).optional() })
 
 export interface ExtractRouteDeps {
   hub: Hub
@@ -148,17 +148,34 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   })
 
   // ── windows ─────────────────────────────────────────────────────────────────────────────────────────────
-  app.get('/api/v1/windows', async (req) => {
-    await client(req)
-    const q = parse(WindowQ, req.query)
+  /** Window rows with the worker-session link (`sessionId`/`sessionArchived`, absent on pre-0035 data). */
+  const windowsOf = async (q: { source?: string | undefined; state?: 'closed' | 'processing' | 'done' | 'skipped' | 'failed' | undefined; limit: number }): Promise<Record<string, unknown>[]> => {
     const args: unknown[] = []
     const where: string[] = []
     if (q.source !== undefined) { args.push(q.source); where.push(`source_id=$${String(args.length)}`) }
     if (q.state !== undefined) { args.push(q.state); where.push(`state=$${String(args.length)}`) }
     args.push(q.limit)
-    const windows = (await hub.db.query<{ id: string; source_id: string; subject_id: string | null; from_event_id: number; to_event_id: number; event_count: number; state: string; attempts: number; closed_reason: string; closed_at: number; processed_at: number | null; last_error: string | null }>(
-      `SELECT id, source_id, subject_id, from_event_id, to_event_id, event_count, state, attempts, closed_reason, closed_at, processed_at, last_error FROM source_windows ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY closed_at DESC LIMIT $${String(args.length)}`, args)).rows
-    return { windows: windows.map((w) => ({ id: w.id, sourceId: w.source_id, subjectId: w.subject_id ?? undefined, fromEventId: w.from_event_id, toEventId: w.to_event_id, eventCount: w.event_count, state: w.state, attempts: w.attempts, closedReason: w.closed_reason, closedAt: w.closed_at, processedAt: w.processed_at ?? undefined, lastError: w.last_error ?? undefined })) }
+    const rows = (await hub.db.query<{ id: string; source_id: string; subject_id: string | null; from_event_id: number; to_event_id: number; event_count: number; state: string; attempts: number; closed_reason: string; closed_at: number; processed_at: number | null; last_error: string | null; session_id: string | null; session_archived: boolean }>(
+      `SELECT id, source_id, subject_id, from_event_id, to_event_id, event_count, state, attempts, closed_reason, closed_at, processed_at, last_error, session_id, session_archived FROM source_windows ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY closed_at DESC LIMIT $${String(args.length)}`, args)).rows
+    return rows.map((w) => ({
+      id: w.id, sourceId: w.source_id, subjectId: w.subject_id ?? undefined, fromEventId: w.from_event_id, toEventId: w.to_event_id, eventCount: w.event_count,
+      state: w.state, attempts: w.attempts, closedReason: w.closed_reason, closedAt: w.closed_at, processedAt: w.processed_at ?? undefined, lastError: w.last_error ?? undefined,
+      ...(w.session_id !== null && w.session_id !== undefined ? { sessionId: w.session_id } : {}), sessionArchived: w.session_archived === true,
+    }))
+  }
+
+  app.get('/api/v1/windows', async (req) => {
+    await client(req)
+    return { windows: await windowsOf(parse(WindowQ, req.query)) }
+  })
+
+  /** The same list scoped to one source (source-detail "最近的窗口" view). */
+  app.get('/api/v1/sources/:id/windows', async (req) => {
+    await client(req)
+    const id = parse(z.object({ id: z.string().max(120) }), req.params).id
+    await sourceIdOf(id)
+    const q = parse(WindowQ, req.query)
+    return { windows: await windowsOf({ ...q, source: id }) }
   })
 
   app.post('/api/v1/windows/:id/retry', async (req) => {
@@ -302,6 +319,12 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const today: Record<string, number> = { doc_patch: 0, todo: 0, task: 0 }
     for (const c of counts) today[c.kind] = Number(c.n)
     const tokens = (await hub.db.query<{ n: string }>(`SELECT COALESCE(sum(tokens_in+tokens_out),0)::text AS n FROM extraction_runs WHERE started_at >= $1`, [dayStart.getTime()])).rows[0]
+    /** today's finished windows (done + skipped) — the "自动整理" card shows this next to the candidate counts */
+    const doneWindows = (await hub.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM source_windows WHERE state IN ('done','skipped') AND processed_at >= $1`, [dayStart.getTime()])).rows[0]
+    /** windows currently handled in their own worker session (context isolation) */
+    const activeWorkerSessions = (await hub.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM source_windows WHERE state='processing' AND session_id IS NOT NULL`)).rows[0]
     const recentWindows = (await hub.db.query<{ id: string; source_id: string; name: string | null; subject_label: string | null; event_count: number; state: string; closed_at: number; closed_reason: string }>(
       `SELECT w.id, w.source_id, s.name, e.subject_label, w.event_count, w.state, w.closed_at, w.closed_reason
          FROM source_windows w LEFT JOIN information_sources s ON s.id=w.source_id
@@ -315,7 +338,8 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       model: bot?.model ?? cfg.AA_LLM_MODEL, bot,
       queue: { pendingWindows: Number(queue?.pending ?? 0), processingWindows: Number(queue?.processing ?? 0) },
       lastProcessedAt: last?.at ?? undefined, lastError: lastError?.error_code ?? undefined,
-      today: { candidates: today, tokens: Number(tokens?.n ?? 0) },
+      today: { candidates: today, tokens: Number(tokens?.n ?? 0), windows: Number(doneWindows?.n ?? 0) },
+      workerSessions: { active: Number(activeWorkerSessions?.n ?? 0) },
       recentWindows: recentWindows.map((w) => ({ id: w.id, sourceId: w.source_id, sourceName: w.name ?? undefined, subjectLabel: w.subject_label ?? undefined, eventCount: w.event_count, state: w.state, closedAt: w.closed_at, closedReason: w.closed_reason })),
       recentCandidates: recentCandidates.map((c) => ({ id: c.id, kind: c.kind, title: c.title, status: c.status, createdAt: c.created_at })),
     }

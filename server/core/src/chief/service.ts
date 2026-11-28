@@ -131,7 +131,7 @@ export class ChiefService {
     try {
       // Presence is persisted by the Hub (`device_presence`) and read on demand; it is deliberately not a Chief wake event.
       if (online) {
-        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' ORDER BY id", [deviceId])).rows
+        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false ORDER BY id", [deviceId])).rows
         for (const session of sessions) {
           if (!this.hub.isOnline(deviceId)) break
           try { await this.digest.pullFromDevice(session.id) }
@@ -146,7 +146,7 @@ export class ChiefService {
     const cutoff = this.now() - this.cfg.AA_CHIEF_STUCK_MIN * 60_000
     const rows = (await this.hub.db.query<{ id: string; device_id: string | null; title: string; privacy: string; last_at: number }>(
       `SELECT id, device_id, title, privacy, last_at FROM sessions
-        WHERE state='running' AND kind='normal' AND agent_id <> 'chief' AND last_at < $1 LIMIT 200`, [cutoff])).rows
+        WHERE state='running' AND kind='normal' AND agent_id <> 'chief' AND worker=false AND last_at < $1 LIMIT 200`, [cutoff])).rows
     let n = 0
     for (const r of rows) {
       if (r.device_id !== null && !this.hub.isOnline(r.device_id)) continue

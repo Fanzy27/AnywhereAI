@@ -702,6 +702,7 @@ export function SourceSetupModal({
                       provider={activeOAuthProvider}
                       appStatus={appStatus}
                       onAppUpdated={onOAuthAppUpdated}
+                      onBackToMethods={hasMethodStep ? () => setStepIdx(0) : undefined}
                       onCompleted={(payload) => {
                         setOAuthClaim(payload)
                         if (payload.subjects.length > 0) {
@@ -1147,6 +1148,8 @@ export function SourceSetupModal({
                 kind={kind}
                 compact
               />
+
+              <p className="sources-calm-note">{t('sources.wizard.lookbackNote')}</p>
 
               <label className="sources-checkbox-row sources-analysis-opt">
                 <input

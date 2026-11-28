@@ -7,11 +7,13 @@
  *   with one-click copyable Redirect URI and developer console link.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CheckCircle2, ExternalLink, LogIn, Settings2 } from 'lucide-react'
+import { ArrowLeft, CheckCircle2, ExternalLink, LogIn, Settings2 } from 'lucide-react'
 import { Copy, RefreshCw } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
+import { openExternal } from '../../lib/native'
+import { copyText } from '../../lib/clipboard'
 import {
   sourcesApi,
   type OAuthAppStatus,
@@ -35,6 +37,42 @@ const PROVIDER_FALLBACK_LABELS: Record<OAuthProviderId, { zh: string; en: string
   discord: { zh: 'Discord', en: 'Discord' },
 }
 
+/** A sign-in that was started but not yet confirmed (survives page navigations, expires with the server). */
+interface PendingOAuthSignIn {
+  provider: string
+  sourceId?: string
+  sessionId: string
+  authorizeUrl: string
+  startedAt: number
+  openedBrowser: boolean
+}
+
+const PENDING_KEY = 'aa.oauth.pending'
+const PENDING_TTL_MS = 15 * 60_000
+
+function readPendingSignIn(): PendingOAuthSignIn | null {
+  try {
+    const raw = localStorage.getItem(PENDING_KEY)
+    if (!raw) return null
+    const p = JSON.parse(raw) as PendingOAuthSignIn
+    if (!p?.sessionId || !p.provider || !p.startedAt || Date.now() - p.startedAt > PENDING_TTL_MS) {
+      localStorage.removeItem(PENDING_KEY)
+      return null
+    }
+    return p
+  } catch {
+    return null
+  }
+}
+
+function savePendingSignIn(p: PendingOAuthSignIn): void {
+  try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)) } catch { /* storage full/private mode */ }
+}
+
+function clearPendingSignIn(): void {
+  try { localStorage.removeItem(PENDING_KEY) } catch { /* ignore */ }
+}
+
 export interface OAuthCompletedPayload {
   claimToken?: string
   reconnected?: boolean
@@ -49,12 +87,15 @@ export function OAuthConnectCard({
   sourceId,
   onAppUpdated,
   onCompleted,
+  onBackToMethods,
 }: {
   provider: OAuthProviderId
   appStatus?: OAuthAppStatus
   sourceId?: string
   onAppUpdated?: (updated: OAuthAppStatus) => void
   onCompleted(payload: OAuthCompletedPayload): void
+  /** Present when the wizard has a method step: lets the user fall back to a no-config method. */
+  onBackToMethods?: () => void
 }) {
   const t = useT()
   const lang = useLang()
@@ -66,6 +107,9 @@ export function OAuthConnectCard({
   const [accountLabel, setAccountLabel] = useState('')
   const [subjectCount, setSubjectCount] = useState(0)
   const [errDetail, setErrDetail] = useState('')
+  // The desktop shell opens external links in the system browser and denies popups; this remembers
+  // that the sign-in page was handed over there, so the copy matches what the user actually sees.
+  const [openedBrowser, setOpenedBrowser] = useState(false)
 
   // One-time hub OAuth app config inputs
   const [clientId, setClientId] = useState(appStatus?.clientId ?? '')
@@ -78,6 +122,11 @@ export function OAuthConnectCard({
   const timerRef = useRef<number | null>(null)
   const popupRef = useRef<Window | null>(null)
   const aliveRef = useRef(true)
+  // The wizard re-renders on unrelated page activity; keeping the callback in a ref means the polling loop
+  // never depends on a fresh prop identity (that used to tear the timer down mid-sign-in).
+  const onCompletedRef = useRef(onCompleted)
+  onCompletedRef.current = onCompleted
+  const pollOnceRef = useRef<(sid: string) => Promise<void>>(async () => {})
 
   const clearPoll = useCallback(() => {
     if (timerRef.current !== null) {
@@ -113,6 +162,7 @@ export function OAuthConnectCard({
     setPhase('idle')
     setAuthorizeUrl('')
     setErrDetail('')
+    setOpenedBrowser(false)
   }, [provider, clearPoll])
 
   const pollOnce = useCallback(
@@ -123,13 +173,14 @@ export function OAuthConnectCard({
         if (!aliveRef.current || sessionIdRef.current !== sid) return
         if (res.status === 'completed') {
           clearPoll()
+          clearPendingSignIn()
           const label = res.accountLabel || provider
           const subjects = res.subjects ?? []
           setAccountLabel(label)
           setSubjectCount(subjects.length)
           setPhase('completed')
           try { popupRef.current?.close() } catch { /* cross-origin close ignored */ }
-          onCompleted({
+          onCompletedRef.current({
             claimToken: res.claimToken,
             reconnected: res.reconnected,
             accountLabel: label,
@@ -140,41 +191,86 @@ export function OAuthConnectCard({
         }
         if (res.status === 'error') {
           clearPoll()
+          clearPendingSignIn()
           setErrDetail(res.errorMessage || res.errorCode || 'E_CONNECTOR_AUTH')
           setPhase('error')
           return
         }
         if (res.status === 'expired') {
           clearPoll()
+          clearPendingSignIn()
           setPhase('expired')
           return
         }
-        timerRef.current = window.setTimeout(() => void pollOnce(sid), 1200)
+        timerRef.current = window.setTimeout(() => { void pollOnceRef.current(sid) }, 1200)
       } catch (e) {
         if (!aliveRef.current) return
         setErrDetail(isApiError(e) ? e.code : 'E_NETWORK')
-        setPhase('error')
+        const pending = readPendingSignIn()
+        if (pending?.sessionId === sid) {
+          // A blip (sleep, network switch, hub restart) must not kill the sign-in: keep polling until it expires.
+          timerRef.current = window.setTimeout(() => { void pollOnceRef.current(sid) }, 3000)
+        } else {
+          setPhase('error')
+        }
       }
     },
-    [clearPoll, onCompleted, provider],
+    [clearPoll, provider],
   )
+  pollOnceRef.current = pollOnce
 
   useEffect(() => {
     aliveRef.current = true
-    const onMessage = (ev: MessageEvent) => {
-      const d = ev.data as { type?: string; sessionId?: string } | null
-      if (d?.type === 'anywhereai:oauth' && d.sessionId && d.sessionId === sessionIdRef.current) {
-        clearPoll()
-        void pollOnce(d.sessionId)
-      }
-    }
-    window.addEventListener('message', onMessage)
     return () => {
       aliveRef.current = false
       clearPoll()
+    }
+  }, [clearPoll])
+
+  // Reset transient state when the provider switches (e.g. Feishu CN <-> Lark Global).
+  useEffect(() => {
+    clearPoll()
+    sessionIdRef.current = null
+    setPhase('idle')
+    setAuthorizeUrl('')
+    setErrDetail('')
+    setOpenedBrowser(false)
+  }, [provider, clearPoll])
+
+  // Resume a sign-in that was started before this card mounted (page navigation / app restart).
+  useEffect(() => {
+    const pending = readPendingSignIn()
+    if (!pending || pending.provider !== provider || (pending.sourceId ?? '') !== (sourceId ?? '')) return
+    sessionIdRef.current = pending.sessionId
+    setAuthorizeUrl(pending.authorizeUrl)
+    setOpenedBrowser(pending.openedBrowser)
+    setPhase('waiting')
+    timerRef.current = window.setTimeout(() => { void pollOnceRef.current(pending.sessionId) }, 300)
+    return () => clearPoll()
+  }, [provider, sourceId, clearPoll])
+
+  // The browser tab comes back into focus after the user authorises: check immediately instead of waiting.
+  useEffect(() => {
+    const pollIfPending = () => {
+      const sid = sessionIdRef.current
+      if (!sid) return
+      clearPoll()
+      void pollOnceRef.current(sid)
+    }
+    const onVisible = () => { if (document.visibilityState === 'visible') pollIfPending() }
+    const onMessage = (ev: MessageEvent) => {
+      const d = ev.data as { type?: string; sessionId?: string } | null
+      if (d?.type === 'anywhereai:oauth' && d.sessionId && d.sessionId === sessionIdRef.current) pollIfPending()
+    }
+    window.addEventListener('focus', pollIfPending)
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('message', onMessage)
+    return () => {
+      window.removeEventListener('focus', pollIfPending)
+      document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('message', onMessage)
     }
-  }, [clearPoll, pollOnce])
+  }, [clearPoll])
 
   const startPopup = async () => {
     clearPoll()
@@ -201,11 +297,26 @@ export function OAuthConnectCard({
       sessionIdRef.current = started.sessionId
       setAuthorizeUrl(started.authorizeUrl)
       setPhase('waiting')
-      if (popup && !popup.closed) {
+      const blocked = !popup || popup.closed
+      if (!blocked) {
         popup.location.href = started.authorizeUrl
         popup.focus()
+      } else {
+        // Electron shells deny window.open and route external links to the system browser.
+        // Hand the page over there directly so the primary button never looks dead.
+        setOpenedBrowser(true)
+        openExternal(started.authorizeUrl)
       }
-      timerRef.current = window.setTimeout(() => void pollOnce(started.sessionId), 1000)
+      // Remember the sign-in so navigating away (or closing the browser tab first) does not lose the result.
+      savePendingSignIn({
+        provider,
+        ...(sourceId ? { sourceId } : {}),
+        sessionId: started.sessionId,
+        authorizeUrl: started.authorizeUrl,
+        startedAt: Date.now(),
+        openedBrowser: blocked,
+      })
+      timerRef.current = window.setTimeout(() => { void pollOnceRef.current(started.sessionId) }, 1000)
     } catch (e) {
       try { popup?.close() } catch { /* ignore */ }
       if (!aliveRef.current) return
@@ -240,10 +351,7 @@ export function OAuthConnectCard({
 
   const copyRedirect = () => {
     if (!status?.redirectUri) return
-    void navigator.clipboard
-      .writeText(status.redirectUri)
-      .then(() => toast(t('sources.copied')))
-      .catch(() => toast(t('sources.copyFailed')))
+    void copyText(status.redirectUri).then((ok) => toast(t(ok ? 'sources.copied' : 'sources.copyFailed')))
   }
 
   const fallbackLabel = PROVIDER_FALLBACK_LABELS[provider]
@@ -251,6 +359,8 @@ export function OAuthConnectCard({
     (lang === 'zh' ? status?.labelZh : status?.labelEn) ||
     (lang === 'zh' ? fallbackLabel.zh : fallbackLabel.en)
   const configured = Boolean(status?.configured)
+  // A loopback callback can never be registered with the identity provider; warn instead of pretending.
+  const redirectIsLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|$)/.test(status?.redirectUri ?? '')
 
   const renderConfigForm = () => (
     <div className="sources-oauth-config">
@@ -265,6 +375,10 @@ export function OAuthConnectCard({
                 {t('sources.oauth.copyRedirect')}
               </Button>
             </div>
+            <p className="sources-calm-note">{t('sources.oauth.redirectHint')}</p>
+            {redirectIsLoopback && (
+              <p className="sources-warn-note">{t('sources.oauth.localRedirectWarn')}</p>
+            )}
           </div>
           <a
             className="sources-oauth-console-link"
@@ -355,7 +469,8 @@ export function OAuthConnectCard({
 
           {phase === 'waiting' && (
             <div className="sources-oauth-waiting">
-              <p>{t('sources.oauth.waiting')}</p>
+              <p>{t(openedBrowser ? 'sources.oauth.waitingBrowser' : 'sources.oauth.waiting')}</p>
+              {errDetail && <p className="sources-warn-note">{t('sources.oauth.retrying', { detail: errDetail })}</p>}
               <div className="sources-oauth-wait-actions">
                 {authorizeUrl && (
                   <a
@@ -423,7 +538,15 @@ export function OAuthConnectCard({
               <p>{t('sources.oauth.notConfiguredHint')}</p>
             </div>
           </div>
-          {renderConfigForm()}
+          {onBackToMethods && (
+            <button type="button" className="sources-link-btn" onClick={onBackToMethods}>
+              <ArrowLeft size={13} /> {t('sources.oauth.useSimpler')}
+            </button>
+          )}
+          <details className="sources-collapse">
+            <summary>{t('sources.oauth.advancedConfig')}</summary>
+            <div className="sources-collapse-body">{renderConfigForm()}</div>
+          </details>
           {errDetail && (
             <div className="sources-error" role="alert">
               {t('sources.error', { code: errDetail })}

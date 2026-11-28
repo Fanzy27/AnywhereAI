@@ -178,7 +178,8 @@ export class ClawbotLoginStore {
           suggestedTarget: {
             id: subjectId,
             kind: 'person',
-            label: userId && userId !== 'owner' ? `微信 ClawBot (${userId.slice(0, 12)})` : '微信 ClawBot 对话',
+            // Never surface the raw WeChat openid (ilink_user_id) — it is opaque to the user.
+            label: '微信 ClawBot 对话',
           },
         }
       }
@@ -264,7 +265,8 @@ export function parseClawbotMessages(msgs: ILinkMessage[]): {
     if (!text) continue
     const fromId = str(m.from_user_id) || str(m.session_id) || 'direct'
     const subjectId = `wechat:clawbot:${fromId}`
-    const label = fromId === 'direct' ? '微信 ClawBot 对话' : `微信 ClawBot (${fromId.slice(0, 16)})`
+    // The openid is an internal identifier: keep it inside subjectId, never in the display label.
+    const label = '微信 ClawBot 对话'
     const subject: SourceSubject = { id: subjectId, kind: 'person', label }
     subjectMap.set(subjectId, subject)
     const idSeed = m.message_id != null
@@ -356,10 +358,11 @@ export const wechatClawbotConnector: CloudConnector = {
       }
     }
     const targetId = `wechat:clawbot:${userId || botId || 'direct'}`
-    const label = userId ? `微信 ClawBot (${userId.slice(0, 12)})` : '微信 ClawBot 对话'
+    // ClawBot has no display name of its own; the openid / bot id are internal and must not leak into labels.
+    const label = '微信 ClawBot 对话'
     return {
       ok: true,
-      accountLabel: botId || userId || 'WeChat ClawBot',
+      accountLabel: '微信 ClawBot',
       subjects: [{ id: targetId, kind: 'person', label }],
     }
   },

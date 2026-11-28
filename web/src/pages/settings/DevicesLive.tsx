@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { ShieldOff } from 'lucide-react'
 import { Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
+import { copyText } from '../../lib/clipboard'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, QrCode, StatusLabel } from '../../ui'
 import { useT, useLang } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -116,7 +117,7 @@ function PairLive({ open, onClose, initialRole }: { open: boolean; onClose: () =
     catch (e) { setErr(errText(t, isApiError(e) ? e.code : 'E_NETWORK')) } finally { setBusy(false) }
   }
   const copy = (value: string) => {
-    void navigator.clipboard?.writeText(value).then(() => toast(t('serverSetup.copied'), { tone: 'ok' })).catch(() => undefined)
+    void copyText(value).then((ok) => toast(t(ok ? 'serverSetup.copied' : 'sources.copyFailed'), { tone: ok ? 'ok' : 'danger' }))
   }
   const left = code ? Math.max(0, Math.round((code.expiresAt - now) / 1000)) : 0
   return (

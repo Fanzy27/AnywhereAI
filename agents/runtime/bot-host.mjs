@@ -277,3 +277,104 @@ export function runBotAgentSync({ agents, bots, addAgent, renameAgent, chiefName
   for (const change of rename) renameAgent(change.agent, change.name)
   return true
 }
+
+// ── worker sessions (monitor worker round) ─────────────────────────────────────────────────────────────────────
+/**
+ * The monitor Bot a worker-session request addresses: the caller's explicit `botId` first, then the configured monitor
+ * agent id, then the built-in 监控员 Bot. Undefined = the runtime has no monitor Bot, so no worker session can exist.
+ */
+export function selectMonitorWorkerBot({ bots, botId, monitorAgentId, monitorName = MONITOR_BOT_NAME, defaultRole = DEFAULT_BOT_ROLE } = {}) {
+  const list = botList(bots)
+  const byId = (id) => (typeof id === 'string' && id !== '' ? list.find(bot => bot.id === id) : undefined)
+  return byId(botId) ?? byId(monitorAgentId) ?? list.find(bot => bot.name === monitorName && bot.role === defaultRole)
+}
+
+/**
+ * Create one EXTRA native session for the monitor Bot and mount its read-only platform tools on it (monitor worker
+ * round). The native session is the isolated context a source window is processed in — it is never the Bot's permanent
+ * conversation. Steps: create the session, name it (best effort), obtain the restricted monitor MCP config when the
+ * host has none, then mount the platform tools whose read-only prefix the caller locks afterwards.
+ *
+ * Throws `E_DSH_MONITOR_POLICY` when no restricted monitor MCP configuration exists (a worker session must never run
+ * without its source_* tools); the half-created native session is archived best-effort first.
+ *
+ * @returns {Promise<{sessionId: string, botId?: string, agent?: object}>}
+ */
+export async function createMonitorWorkerSession({ controller, sessionTitle, bot, title, cwd, mcpClient, config, requiredTool, provisionToken, mountTools, workspaceRegistry } = {}) {
+  if (controller === undefined || controller === null || typeof controller.create !== 'function') {
+    throw Object.assign(new Error('the runtime has no session controller'), { code: 'E_DSH_SESSION_CONTROLLER' })
+  }
+  const created = await controller.create({ cwd: cwd ?? process.cwd() })
+  const sessionId = created?.sessionId
+  if (typeof sessionId !== 'string' || sessionId === '') {
+    throw Object.assign(new Error('the runtime created no session'), { code: 'E_DSH_SESSION_NOT_CREATED' })
+  }
+  // A rename failure only costs the display title: the window identity is the platform session id.
+  if (typeof title === 'string' && title !== '' && sessionTitle !== undefined && typeof sessionTitle.rename === 'function') {
+    try {
+      const resolved = typeof controller.resolveAgent === 'function' ? await controller.resolveAgent(sessionId) : undefined
+      const session = resolved?.agent?.session
+      if (session !== undefined && session !== null) sessionTitle.rename(session, title)
+    } catch { /* best effort */ }
+  }
+  let monitorConfig = config
+  if (monitorConfig === undefined && typeof provisionToken === 'function') {
+    const agentId = typeof bot?.id === 'string' ? bot.id : ''
+    if (agentId !== '') monitorConfig = await provisionToken(agentId)
+  }
+  if (monitorConfig === undefined) {
+    await archiveQuietly(workspaceRegistry, sessionId)
+    throw Object.assign(new Error('E_DSH_MONITOR_POLICY'), { code: 'E_DSH_MONITOR_POLICY' })
+  }
+  try {
+    // `ensureBotTools` resolves the agent by `bot.sessionId`; naming the NEW native session is what mounts the
+    // restricted `mcp__anywhere__*` tool set on this conversation instead of on the Bot's permanent one.
+    const mounted = await mountTools({ sessionController: controller, mcpClient, bot: { ...(bot ?? {}), sessionId }, config: monitorConfig, requiredTool })
+    return { sessionId, ...(typeof bot?.id === 'string' && bot.id !== '' ? { botId: bot.id } : {}), ...(mounted?.agent !== undefined ? { agent: mounted.agent } : {}) }
+  } catch (error) {
+    await archiveQuietly(workspaceRegistry, sessionId)
+    throw error
+  }
+}
+
+/** Best-effort archive of a half-created native session; never masks the caller's own failure. */
+async function archiveQuietly(workspaceRegistry, sessionId) {
+  if (workspaceRegistry === undefined || typeof workspaceRegistry.archiveSession !== 'function') return
+  try { await workspaceRegistry.archiveSession(sessionId, { stopActivity: true }) } catch { /* best effort */ }
+}
+
+/**
+ * Archive the native session behind one pinned worker binding (the host `stop` path). Archiving stops the window's
+ * running work; when the archive call is unavailable/fails the activity is stopped instead, and the caller always
+ * closes the binding afterwards. The Bot's permanent conversation is never touched.
+ */
+export async function closePinnedWorkerSession({ held, workspaceRegistry, controller } = {}) {
+  if (held === undefined || held === null || held.pinned !== true) return { archived: false, closed: false }
+  const sessionId = typeof held.sessionId === 'string' && held.sessionId !== '' ? held.sessionId : undefined
+  if (sessionId === undefined) return { archived: false, closed: true }
+  if (workspaceRegistry !== undefined && typeof workspaceRegistry.archiveSession === 'function') {
+    try {
+      await workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
+      return { archived: true, closed: true }
+    } catch { /* fall through to stopping the activity only */ }
+  }
+  if (controller !== undefined && controller !== null && typeof controller.cancel === 'function') {
+    try { await controller.cancel({ sessionId }) } catch { /* the binding is closed either way */ }
+  }
+  return { archived: false, closed: true }
+}
+
+/**
+ * Replace one stopped worker binding with a closed tombstone and bound the tombstone set. A tombstone keeps the
+ * archived native session id so a late delivery to the stopped platform session fails with `E_SESSION_ARCHIVED`
+ * instead of falling back to the Bot's permanent conversation (`nativeFor`'s chief fallback).
+ */
+export function rememberClosedBinding(bindings, platformSessionId, held, maxClosed = 512) {
+  bindings.set(platformSessionId, { ...held, closed: true })
+  if (bindings.size <= maxClosed) return
+  for (const [id, binding] of bindings) {
+    if (id === platformSessionId || binding?.closed !== true) continue
+    bindings.delete(id)
+    if (bindings.size <= maxClosed) return
+  }
+}

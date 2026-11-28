@@ -39,6 +39,7 @@ export default {
   "chat.list.label": "Conversations",
   "chat.list.none": "No sessions yet",
   "chat.sessions.all": "All sessions",
+  "chat.sessions.pinned": "Pinned",
   "chat.new.button": "New session",
   "chat.empty.agent.title": "No sessions with {name} yet",
   "chat.empty.choose.title": "Choose an agent to start a conversation",

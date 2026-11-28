@@ -2,20 +2,20 @@
 .app-compact { grid-template-columns: var(--sidebar-w-compact) 1fr; }
 .app-phone { display: flex; flex-direction: column; grid-template-columns: none; grid-template-rows: none; }
 
-/* sidebar (Alabaster Atelier slim 50px icon-only warm paper rail — seamlessly merged with sub-panels) */
-.sidebar { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3) var(--s2); border-right: 1px solid rgba(28, 28, 26, 0.06); background: var(--bg); overflow: auto; }
+/* sidebar (Orca-matched #f5f5f5 rail + crisp #0a0a0a active/hover ink) */
+.sidebar { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3) var(--s2); border-right: 1px solid var(--line); background: var(--bg); overflow: auto; }
 .app-compact .sidebar { align-items: center; padding: 12px 0 12px; gap: 4px; }
-.brand { display: flex; align-items: center; gap: var(--s2); padding: 2px 0 8px; font-weight: 400; font-size: var(--fs-lg); letter-spacing: -.015em; }
+.brand { display: flex; align-items: center; gap: var(--s2); padding: 2px 0 8px; font-weight: 500; font-size: var(--fs-lg); letter-spacing: -.015em; }
 .brand-mark { width: 26px; height: 26px; border-radius: 8px; color: var(--text); background: var(--surface-3); border: 1px solid var(--line-strong); display: inline-flex; align-items: center; justify-content: center; box-shadow: none; }
-.capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); }
-.capture-cta:hover { background: var(--surface-3); color: var(--text); }
+.capture-cta { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); }
+.capture-cta:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
 .side-nav { display: flex; flex-direction: column; gap: 3px; width: 100%; align-items: center; }
-.side-sep { height: 1px; width: 22px; background: var(--line-strong); margin: 5px auto; }
-.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-3); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); width: 100%; }
-.app-compact .side-item { justify-content: center; padding: 0; width: 34px; height: 34px; min-height: 34px; border-radius: 9px; }
-.app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.75; }
-.side-item:hover { background: var(--surface-3); color: var(--text); }
-.side-item.active { background: var(--surface-3); color: var(--text); font-weight: 400; }
+.side-sep { height: 1px; width: 22px; background: var(--line); margin: 5px auto; }
+.side-item { display: flex; align-items: center; gap: var(--s3); min-height: 34px; padding: 0 var(--s3); border-radius: 8px; color: var(--text-2); font-size: var(--fs-ui); font-weight: 400; transition: background var(--t-micro), color var(--t-micro); width: 100%; }
+.app-compact .side-item { justify-content: center; padding: 0; width: 34px; height: 34px; min-height: 34px; border-radius: 8px; }
+.app-compact .side-item svg { width: 17px; height: 17px; stroke-width: 1.8; }
+.side-item:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
+.side-item.active { background: var(--surface-3); color: var(--text); font-weight: 500; }
 .side-hint { font-size: 11px; color: var(--text-3); opacity: 0; transition: opacity var(--t-micro); }
 .side-item:hover .side-hint { opacity: 1; }
 .cmdk { display: flex; align-items: center; gap: var(--s3); min-height: 36px; padding: 0 var(--s3); border-radius: 10px; color: var(--text-2); }
@@ -95,7 +95,7 @@
 }
 /* Anything clickable has to opt out of the drag region or it cannot be clicked at all. */
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
-.topstrip .strip-title { font-size: var(--fs-md); font-weight: 400; letter-spacing: -.005em; color: var(--text); min-width: 0; }
+.topstrip .strip-title { font-size: var(--fs-ui); font-weight: 500; letter-spacing: -.005em; color: var(--text); min-width: 0; }
 .topstrip .strip-actions {
   display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; height: 100%;
 }

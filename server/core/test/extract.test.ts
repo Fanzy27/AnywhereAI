@@ -8,14 +8,16 @@ import { makeEnv, nodeHello, stopShared, type Env } from './helpers.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { commit } from '../src/docs/commit.ts'
 import { getDoc } from '../src/docs/query.ts'
-import { buildWindows, claimWindow, completeWindow, windowEvents } from '../src/extract/windows.ts'
+import { buildWindows, claimWindow, completeWindow, windowEvents, type WindowRow } from '../src/extract/windows.ts'
 import { insertCandidates, applyCandidate } from '../src/extract/candidates.ts'
 import { loadStructure, vaultOverviewText, buildVaultOverview } from '../src/extract/structure.ts'
 import { loadPolicy, savePolicy } from '../src/extract/policy.ts'
-import { ExtractionWorker } from '../src/extract/worker.ts'
+import { ExtractionWorker, MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
+import { previousWindowBrief, sweepWindowSessions, type WorkerSessionDeps } from '../src/extract/worker-session.ts'
 import { sweepAcceptances, proposalHash } from '../src/proposals/service.ts'
 import { LlmClient } from '../src/extract/llm.ts'
 import { createRootLogger } from '../src/util/logger.ts'
+import { ProtocolError } from '@anywhereai/protocol'
 
 let env: Env
 let svc: SourcesService
@@ -342,7 +344,8 @@ test('analysis status endpoint reflects configuration and pending windows', asyn
   assert.equal(policy.body.policy.defaultLevel, 'approve')
 })
 
-const BOT_TOOLS = ['source_window_get', 'source_query', 'candidate_write', 'window_skip', 'notify_anywhere']
+// Keep the tool expectation derived from the production constant so it cannot drift when the monitor surface changes.
+const BOT_TOOLS: readonly string[] = [...MONITOR_BOT_TOOLS]
 
 const agentToken = async (agentId: string): Promise<string> => {
   const code = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true, agentId })
@@ -812,4 +815,257 @@ test('task_candidate hands off to Anywhere: context-first wake, candidate_resolv
   assert.equal(wakeStatus, 'dropped')
 })
 
+// ── worker sessions (per-window isolated monitor sessions) ──────────────────────────────────────────────────
 
+type OpenSessionFile = Parameters<Env['hub']['openSession']>[0] & { worker?: boolean }
+
+interface BotHarness {
+  env: Env
+  deviceId: string
+  svc: SourcesService
+  /** inputs handed to hub.openSession */
+  opened: OpenSessionFile[]
+  delivered: { sessionId: string; text: string; clientMessageId: string | undefined }[]
+  archived: string[]
+  /** deliver() waits until this many deliveries are in flight (proves the windows were processed in parallel) */
+  parallelBarrier: number
+  maxInFlight: number
+  /** the next delivery fails as if the device went offline (isolated failure handling) */
+  deliverOffline: boolean
+  /** archiveSession() fails as if the device went offline (sweep must retry later, never throw) */
+  archiveOffline: boolean
+  close(): Promise<void>
+}
+
+/** Bot-mode env with an online `server-bot` monitor and a scripted hub: no real runtime/device is involved. */
+const botHarness = async (over: Record<string, string> = {}): Promise<BotHarness> => {
+  const local = await mkdtemp(join(tmpdir(), 'aa-extract-ws-'))
+  const e = await makeEnv({ AA_DATA_DIR: join(local, 'data'), AA_MONITOR_MODE: 'bot', AA_MONITOR_AGENT_ID: 'ag_monitor', ...over })
+  const paired = await e.pairDevice('monitor-host')
+  await e.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-host', 1, [
+    { id: 'ag_monitor', name: '监控员', kind: 'server-bot', state: 'idle', model: 'deepseek-v4.1-flash' },
+  ]) as never)
+  const h: BotHarness = {
+    env: e, deviceId: paired.deviceId, svc: new SourcesService(e.db),
+    opened: [], delivered: [], archived: [], parallelBarrier: 0, maxInFlight: 0, deliverOffline: false, archiveOffline: false,
+    close: async () => undefined,
+  }
+  const hub = e.hub as unknown as Record<string, unknown>
+  const origIsOnline = e.hub.isOnline.bind(e.hub)
+  const origOpen = e.hub.openSession.bind(e.hub)
+  const origDeliver = e.hub.deliver.bind(e.hub)
+  const origArchive = e.hub.archiveSession.bind(e.hub)
+  let gateRelease!: () => void
+  const gate = new Promise<void>((r) => { gateRelease = r })
+  let arrived = 0, inFlight = 0
+  hub['isOnline'] = (id: string) => id === paired.deviceId || origIsOnline(id)
+  hub['openSession'] = async (input: OpenSessionFile) => {
+    h.opened.push(input)
+    return { session: { id: `ses_win_${String(h.opened.length)}` } }
+  }
+  hub['deliver'] = async (sessionId: string, body: { text: string; clientMessageId?: string | undefined }) => {
+    if (h.deliverOffline) { h.deliverOffline = false; throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected') }
+    h.delivered.push({ sessionId, text: body.text, clientMessageId: body.clientMessageId })
+    inFlight++; h.maxInFlight = Math.max(h.maxInFlight, inFlight)
+    if (h.parallelBarrier > 0) {
+      arrived++
+      if (arrived >= h.parallelBarrier) gateRelease()
+      await Promise.race([gate, new Promise((r) => setTimeout(r, 500))])
+    }
+    inFlight--
+    return {}
+  }
+  hub['archiveSession'] = async (id: string) => {
+    if (h.archiveOffline) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected')
+    h.archived.push(id)
+    return { archived: true }
+  }
+  h.close = async () => {
+    hub['isOnline'] = origIsOnline; hub['openSession'] = origOpen; hub['deliver'] = origDeliver; hub['archiveSession'] = origArchive
+    await e.close()
+    await rm(local, { recursive: true, force: true })
+  }
+  return h
+}
+
+const workerOfEnv = (e: Env, now: number): ExtractionWorker =>
+  new ExtractionWorker({ db: e.db, log: createRootLogger({ level: 'silent' }), cfg: e.cfg, hub: e.hub, tasks: e.core.chief.tasks, now: () => now })
+const sessionDepsOf = (e: Env): WorkerSessionDeps => ({ db: e.db, hub: e.hub, log: createRootLogger({ level: 'silent' }), cfg: e.cfg })
+
+/** One monitored source on a fresh env: ingest the given events under the single monitored subject `g1`. */
+const botSource = async (svc: SourcesService, name: string, events: { externalId: string; occurredAt: string; text: string }[]): Promise<string> => {
+  const created = await svc.create({ kind: 'wechat', name, cloudAnalysis: true, monitoring: { mode: 'selected', targets: [{ id: 'g1', kind: 'group', label: '项目群', enabled: true, note: '关注交付' }] } })
+  await svc.ingest(created.source.id, { events: events.map((ev) => ({
+    externalId: ev.externalId, occurredAt: ev.occurredAt, kind: 'message', actor: '张三', conversation: '项目群', text: ev.text,
+    subject: { id: 'g1', kind: 'group', label: '项目群' },
+  })) })
+  return created.source.id
+}
+
+test('previousWindowBrief: watermark + candidate titles of the previous done window; 无 for a first window or another subject', async () => {
+  const src = await makeSource('上窗简报来源')
+  await ingest(src.token, [
+    { externalId: 'brief1', occurredAt: new Date(T0).toISOString(), text: '先记录一下背景' },
+    { externalId: 'brief2', occurredAt: new Date(T0 + 45 * 60_000).toISOString(), text: '第二个窗口的进展' },
+  ])
+  const builtAt = T0 + 24 * 3600_000
+  await buildWindows(env.db, { idleMinutes: 10 }, builtAt)
+  const wins = (await env.db.query<WindowRow>(`SELECT * FROM source_windows WHERE source_id=$1 ORDER BY from_event_id`, [src.id])).rows
+  assert.equal(wins.length, 2)
+  const first = wins[0]!
+  const second = wins[1]!
+  // nothing processed yet → no previous window
+  assert.deepEqual(await previousWindowBrief(env.db, second), { watermark: '无', summary: '无' })
+  await completeWindow(env.db, first.id, 'done', {}, builtAt)
+  const events = await windowEvents(env.db, first)
+  const structure = await loadStructure(env.db, {})
+  const draftFor = (title: string) => ({
+    kind: 'doc_patch' as const, title, confidence: 0.9,
+    evidence: [{ sourceId: src.id, externalId: events[0]!.external_id, quote: '先记录一下背景' }],
+    target: { path: 'knowledge/monitor', section: '## 记录', base_revision: 0 },
+    patch: { op: 'append' as const, text: `- ${title}（来源：项目群）` }, why: '',
+  })
+  const inserted = await insertCandidates({ db: env.db, sourceId: src.id, windowId: first.id, sourceKind: 'wechat', events, structure }, [draftFor('上窗候选一'), draftFor('上窗候选二')])
+  assert.equal(inserted.inserted.length, 2, JSON.stringify(inserted.reasons))
+  const brief = await previousWindowBrief(env.db, second)
+  assert.match(brief.watermark, new RegExp(`event #${String(first.to_event_id)}`))
+  assert.match(brief.summary, /1\. 上窗候选一/)
+  assert.match(brief.summary, /2\. 上窗候选二/)
+  // a different subject of the same source has no previous window
+  const otherSubject = { ...second, id: 'win_other_subject', subject_id: 'another-subject' }
+  assert.deepEqual(await previousWindowBrief(env.db, otherSubject), { watermark: '无', summary: '无' })
+})
+
+test('worker sessions: two windows claim in parallel, each gets an isolated read-only session + brief delivery, API exposes the link, sweep archives idempotently', async () => {
+  const h = await botHarness({ AA_MONITOR_WORKER_CONCURRENCY: '2' })
+  try {
+    const srcId = await botSource(h.svc, '并行窗口来源', [
+      { externalId: 'par1', occurredAt: new Date(T0).toISOString(), text: '第一个窗口：接口评审改到周四' },
+      { externalId: 'par2', occurredAt: new Date(T0 + 45 * 60_000).toISOString(), text: '第二个窗口：发布清单已更新' },
+    ])
+    const now = T0 + 24 * 3600_000
+    await buildWindows(h.env.db, { idleMinutes: 10 }, now)
+    const worker = workerOfEnv(h.env, now)
+    h.parallelBarrier = 2
+    const run = await worker.runOnce()
+    assert.equal(run.windows, 2, JSON.stringify(run))
+    assert.equal(run.errors, 0, JSON.stringify(run))
+    assert.equal(h.maxInFlight, 2, 'both window deliveries must be in flight at the same time (parallel processing)')
+
+    // one isolated session per window: worker=true, read-only, chief-started, titled after the window
+    assert.equal(h.opened.length, 2)
+    for (const o of h.opened) {
+      assert.equal(o.worker, true)
+      assert.equal(o.mode, 'new')
+      assert.equal(o.agentId, 'ag_monitor')
+      assert.equal(o.deviceId, h.deviceId)
+      assert.equal(o.engineRef, 'ag_monitor')
+      assert.equal(o.permissionMode, 'read')
+      assert.equal(o.writes, false)
+      assert.equal(o.startedBy, 'chief')
+      assert.match(String(o.title), /^监控窗口 .{8}$/)
+    }
+    const openedSessionIds = [1, 2].map((n) => `ses_win_${String(n)}`)
+    assert.deepEqual(h.delivered.map((d) => d.sessionId).sort(), [...openedSessionIds].sort())
+    for (const d of h.delivered) {
+      assert.match(d.text, /【独立窗口会话】/)
+      assert.match(d.text, /上一个窗口/)
+      assert.match(d.text, /已处理水位：无/)
+      assert.match(d.text, /source_query \/ source_windows_list/)
+      assert.match(d.text, /监控对象「项目群」/)
+      assert.equal(d.clientMessageId?.startsWith('window:'), true)
+    }
+
+    // windows are linked to their own sessions and stay processing until the monitor bot completes them
+    const rows = (await h.env.db.query<WindowRow>(`SELECT * FROM source_windows WHERE source_id=$1 ORDER BY from_event_id`, [srcId])).rows
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows.map((r) => r.state), ['processing', 'processing'])
+    assert.deepEqual(rows.map((r) => r.session_archived), [false, false])
+    assert.deepEqual(rows.map((r) => r.session_id).sort(), [...openedSessionIds].sort())
+
+    // HTTP: /windows (and the /sources/:id/windows alias) carry the link; /monitor reports the active worker sessions
+    const list = await h.env.http('GET', `/api/v1/windows?source=${srcId}`)
+    assert.equal(list.status, 200, JSON.stringify(list.body))
+    const apiRows = (list.body as { windows: { id: string; sessionId?: string; sessionArchived?: boolean }[] }).windows
+    assert.equal(apiRows.length, 2)
+    assert.deepEqual(apiRows.map((r) => r.sessionId).sort(), [...openedSessionIds].sort())
+    assert.deepEqual(apiRows.map((r) => r.sessionArchived), [false, false])
+    const alias = await h.env.http('GET', `/api/v1/sources/${srcId}/windows`)
+    assert.equal(alias.status, 200, JSON.stringify(alias.body))
+    assert.equal((alias.body as { windows: unknown[] }).windows.length, 2)
+    const mon1 = await h.env.http('GET', '/api/v1/monitor')
+    assert.equal(mon1.status, 200, JSON.stringify(mon1.body))
+    assert.equal((mon1.body as { workerSessions: { active: number } }).workerSessions.active, 2)
+    assert.equal(typeof (mon1.body as { today: { windows: unknown } }).today.windows, 'number')
+
+    // done → sweep archives both sessions exactly once (idempotent), then the monitor shows no active worker session
+    const doneAt = now + 60_000
+    for (const r of rows) await completeWindow(h.env.db, r.id, 'done', {}, doneAt)
+    const deps = sessionDepsOf(h.env)
+    assert.equal(await sweepWindowSessions(deps, doneAt), 2)
+    assert.deepEqual([...h.archived].sort(), [...openedSessionIds].sort())
+    assert.deepEqual((await h.env.db.query<{ session_archived: boolean }>(`SELECT session_archived FROM source_windows WHERE source_id=$1`, [srcId])).rows.map((r) => r.session_archived), [true, true])
+    assert.equal(await sweepWindowSessions(deps, doneAt), 0, 'the sweep is idempotent')
+    const mon2 = await h.env.http('GET', '/api/v1/monitor')
+    assert.equal((mon2.body as { workerSessions: { active: number } }).workerSessions.active, 0)
+
+    // offline archive failure: the sweep reports 0, keeps the flag false, never throws, and retries next tick
+    const winA = rows[0]!
+    const winB = rows[1]!
+    await h.env.db.query(`UPDATE source_windows SET session_archived=false, state='failed' WHERE id=$1`, [winA.id])
+    h.archiveOffline = true
+    assert.equal(await sweepWindowSessions(deps, doneAt), 0)
+    assert.equal((await h.env.db.query<{ session_archived: boolean }>(`SELECT session_archived FROM source_windows WHERE id=$1`, [winA.id])).rows[0]?.session_archived, false)
+    h.archiveOffline = false
+    assert.equal(await sweepWindowSessions(deps, doneAt), 1)
+    assert.equal((await h.env.db.query<{ session_archived: boolean }>(`SELECT session_archived FROM source_windows WHERE id=$1`, [winA.id])).rows[0]?.session_archived, true)
+    // stale retry leftovers (closed older than AA_MONITOR_WORKER_ARCHIVE_MIN) are archived as well
+    await h.env.db.query(`UPDATE source_windows SET state='closed', session_archived=false, session_id='ses_stale_retry', closed_at=$2 WHERE id=$1`, [winB.id, doneAt - 11 * 60_000])
+    assert.equal(await sweepWindowSessions(deps, doneAt), 1)
+    assert.equal((await h.env.db.query<{ session_archived: boolean }>(`SELECT session_archived FROM source_windows WHERE id=$1`, [winB.id])).rows[0]?.session_archived, true)
+    await h.env.db.query(`UPDATE source_windows SET state='done' WHERE id=$1`, [winB.id])
+
+    // one isolated failure: the window goes back to the queue with a retry deadline and that attempt's session is archived
+    await h.svc.ingest(srcId, { events: [{ externalId: 'par3', occurredAt: new Date(T0 + 90 * 60_000).toISOString(), kind: 'message', actor: '张三', conversation: '项目群', text: '第三个窗口：投递会失败', subject: { id: 'g1', kind: 'group', label: '项目群' } }] })
+    await buildWindows(h.env.db, { idleMinutes: 10 }, now + 2 * 3600_000)
+    h.deliverOffline = true
+    const failRun = await worker.runOnce()
+    assert.equal(failRun.windows, 1, JSON.stringify(failRun))
+    assert.equal(failRun.errors, 1, JSON.stringify(failRun))
+    const third = (await h.env.db.query<WindowRow>(`SELECT * FROM source_windows WHERE source_id=$1 ORDER BY from_event_id DESC LIMIT 1`, [srcId])).rows[0]!
+    assert.equal(third.state, 'closed')
+    assert.ok(third.next_attempt_at !== null && third.next_attempt_at > now && third.next_attempt_at <= now + 11 * 60_000)
+    assert.match(third.last_error ?? '', /投递给监控员失败/)
+    assert.equal(third.session_archived, true, 'the failed attempt session is archived')
+    assert.equal(h.opened.length, 3)
+    assert.equal(h.archived.includes('ses_win_3'), true)
+  } finally {
+    await h.close()
+  }
+})
+
+test('AA_MONITOR_WORKER_SESSIONS=false falls back to the monitor bot main conversation (no worker session, no window link)', async () => {
+  const h = await botHarness({ AA_MONITOR_WORKER_SESSIONS: 'false' })
+  try {
+    const srcId = await botSource(h.svc, '回退来源', [
+      { externalId: 'fb1', occurredAt: new Date(T0).toISOString(), text: '回退模式下的窗口' },
+    ])
+    const now = T0 + 24 * 3600_000
+    await buildWindows(h.env.db, { idleMinutes: 10 }, now)
+    const run = await workerOfEnv(h.env, now).runOnce()
+    assert.equal(run.windows, 1, JSON.stringify(run))
+    assert.equal(run.errors, 0, JSON.stringify(run))
+    assert.equal(h.opened.length, 1)
+    assert.equal(h.opened[0]!.worker, undefined, 'the legacy path must not request a worker session')
+    assert.equal(h.opened[0]!.title, '监控员')
+    assert.equal(h.delivered.length, 1)
+    assert.equal(h.delivered[0]!.sessionId, 'ses_win_1')
+    assert.doesNotMatch(h.delivered[0]!.text, /【独立窗口会话】/)
+    assert.doesNotMatch(h.delivered[0]!.text, /上一个窗口/)
+    const win = (await h.env.db.query<WindowRow>(`SELECT * FROM source_windows WHERE source_id=$1`, [srcId])).rows[0]!
+    assert.equal(win.session_id ?? null, null, 'legacy delivery does not link a window session')
+    assert.deepEqual(h.archived, [], 'no window-session sweep runs when the feature is off')
+  } finally {
+    await h.close()
+  }
+})

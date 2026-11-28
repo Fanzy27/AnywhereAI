@@ -1,6 +1,8 @@
 /**
  * The monitor's status card, shown in the Sources screen only (never in Chat).
- * It answers: is the monitor configured, is it running (built-in worker or the 监控员 bot), what is it doing now.
+ * It answers: is the monitor configured, is it running (built-in worker or the 监控员 bot), when did it last
+ * digest something. Per-window records deliberately do NOT live here — each source's own Analysis tab already
+ * lists its windows, and repeating them here leaked internal ids (e.g. a raw WeChat openid) into the overview.
  */
 import type { ReactElement } from 'react'
 import { useLang, useT } from '../../lib/i18n'
@@ -14,6 +16,9 @@ export function MonitorCard(): ReactElement {
   const m = monitor.data
   const tone = monitorTone(m)
   const today = monitorTodayCandidates(m)
+  // Hub-owned, optional: absent until per-window worker sessions ship, then rendered honestly ("—" instead of a fake 0).
+  const todayWindows = m?.today.windows
+  const activeSessions = m?.workerSessions?.active ?? 0
   return (
     <Card as="section" className={cxMonitor('sources-monitor', tone)} aria-label={t('sources.monitor.title')}>
       <div className="sources-monitor-head">
@@ -38,23 +43,17 @@ export function MonitorCard(): ReactElement {
         <div><dt>{t('sources.monitor.queue')}</dt><dd>{m ? m.queue.pendingWindows : '—'}{m && m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}</dd></div>
         <div><dt>{t('sources.monitor.today')}</dt><dd>{m ? today : '—'}</dd></div>
         <div><dt>{t('sources.monitor.tokens')}</dt><dd>{m ? m.today.tokens : '—'}</dd></div>
+        <div><dt>{t('sources.monitor.windows')}</dt><dd>{m ? (todayWindows ?? '—') : '—'}</dd></div>
       </dl>
+      {activeSessions > 0 ? (
+        <p className="sources-monitor-last">{t('sources.monitor.workerSessions', { n: activeSessions })}</p>
+      ) : null}
       {m?.lastError !== undefined ? <p className="sources-monitor-warn">{t('sources.monitor.lastError', { code: m.lastError })}</p> : null}
-      {m !== null && m.recentWindows.length > 0 ? (
-        <ul className="sources-monitor-list">
-          {m.recentWindows.slice(0, 3).map((w) => (
-            <li key={w.id}>
-              <span className="sources-monitor-list-main">{w.sourceName ?? w.sourceId}{w.subjectLabel ? ` · ${w.subjectLabel}` : ''}</span>
-              <span className="sources-monitor-list-meta">
-                {t('sources.monitor.window', { n: w.eventCount, state: t(`sources.monitor.state.${w.state}`) })}
-                {w.closedAt > 0 ? ` · ${relTime(new Date(w.closedAt).toISOString(), lang)}` : ''}
-              </span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className="sources-monitor-empty">{t('sources.monitor.empty')}</p>
-      )}
+      {m !== null && m.lastProcessedAt !== undefined ? (
+        <p className="sources-monitor-last">
+          {t('sources.monitor.lastRun', { time: relTime(new Date(m.lastProcessedAt).toISOString(), lang) })}
+        </p>
+      ) : null}
       <p className="sources-monitor-note">{t('sources.monitor.note')}</p>
     </Card>
   )

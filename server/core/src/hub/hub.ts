@@ -46,6 +46,8 @@ export interface OpenSessionInput {
   deviceId: string; agentId: string; mode: 'new' | 'resume' | 'attach'; cwd?: string | undefined; title?: string | undefined; writes?: boolean | undefined
   noProject?: boolean | undefined; permissionMode?: 'read'|'write'|'full'|undefined; taskId?: string | undefined; engineRef?: string | undefined; sessionId?: string | undefined; startedBy?: 'you' | 'chief' | 'device' | undefined
   model?: string | undefined; effort?: string | undefined
+  /** Open an EXTRA worker conversation instead of the single-session Bot's permanent one (monitor worker round). */
+  worker?: boolean | undefined
 }
 
 /** Mutable attributes of `PATCH /api/v1/sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default. */
@@ -292,6 +294,9 @@ export class Hub {
       agentId: s.agent_id, mode: s.engine_ref ? 'resume' : 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
       ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
+      // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
+      // window content into the monitor bot's main chat.
+      ...(s.worker === true ? { worker: true } : {}),
     })
     await this.store.upsertSession(deviceId, { ...res.session, writes: res.session.writes ?? s.writes, permissionMode: res.session.permissionMode ?? permissionMode })
   }
@@ -325,7 +330,12 @@ export class Hub {
         }
       }
     }
-    if(isSingleSessionKind(decl.kind)){
+    // A worker session is an EXTRA conversation, so it must never be single-session: it is allowed for `server-bot`
+    // agents (the built-in monitor bot) only, and skips the "one permanent conversation" branch below.
+    if (input.worker === true && decl.kind !== 'server-bot') {
+      throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: input.agentId, kind: decl.kind })
+    }
+    if(isSingleSessionKind(decl.kind) && input.worker !== true){
       // One permanent conversation per single-session agent (chief `super`, every user-created `server-bot`): return the
       // existing row, but make sure the device still has it (its state file may have been lost); re-open it when it is
       // gone so a fresh/renamed device can still be talked to without manual repair (bugfix-contract §3.5, bot §4.3).
@@ -362,9 +372,10 @@ export class Hub {
         ...(input.cwd ? { cwd: input.cwd } : {}), ...(input.title ? { title: input.title } : {}), ...(input.taskId ? { taskId: input.taskId } : {}),
         ...(input.engineRef ? { engineRef: input.engineRef } : {}), startedBy: input.startedBy ?? 'you',
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
+        ...(input.worker === true ? { worker: true } : {}),
       })
       if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
-      const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.engineRef && !res.session.engineRef ? { engineRef: input.engineRef } : {}), ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}),
+      const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(input.engineRef && !res.session.engineRef ? { engineRef: input.engineRef } : {}), ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}),
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.title ? { titleSource: 'user' as const } : {}) }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
       return { session: await this.store.upsertSession(input.deviceId, meta, mirror) }
@@ -589,8 +600,9 @@ export class Hub {
   // ── bots (2026-11-22 bot round) ──────────────────────────────────────────────────────────────────────────────
   /** The unarchived conversation of a single-session agent (chief / Bot), when it has one. */
   private async singleSessionRow(deviceId: string, agentId: string): Promise<string | undefined> {
+    // A worker session is an extra conversation, never the single-session agent's permanent one.
     return (await this.db.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND kind='normal' AND state<>'archived' ORDER BY created_at, id LIMIT 1`,
+      `SELECT id FROM sessions WHERE device_id=$1 AND agent_id=$2 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY created_at, id LIMIT 1`,
       [deviceId, agentId])).rows[0]?.id
   }
 
@@ -681,7 +693,7 @@ export class Hub {
   async listBots(): Promise<Array<{ agent: AgentDecl & { deviceId: string; deviceName: string; deviceOnline: boolean }; sessionId?: string }>> {
     const conversations = new Map<string, string>()
     for (const s of (await this.db.query<{ device_id: string; agent_id: string; id: string }>(
-      `SELECT DISTINCT ON (device_id, agent_id) device_id, agent_id, id FROM sessions WHERE kind='normal' AND state<>'archived' ORDER BY device_id, agent_id, created_at, id`)).rows) {
+      `SELECT DISTINCT ON (device_id, agent_id) device_id, agent_id, id FROM sessions WHERE kind='normal' AND worker=false AND state<>'archived' ORDER BY device_id, agent_id, created_at, id`)).rows) {
       conversations.set(`${s.device_id}\u0000${s.agent_id}`, s.id)
     }
     const out: Array<{ agent: AgentDecl & { deviceId: string; deviceName: string; deviceOnline: boolean }; sessionId?: string }> = []
@@ -732,7 +744,8 @@ export class Hub {
     const dev=s.device_id?await this.auth.getDevice(s.device_id):undefined
     const decl=(dev?.node_hello as NodeHello|undefined)?.agents.find(a=>a.id===s.agent_id)
     // A Bot (like the chief) has ONE permanent conversation: archiving it would strand the agent (bot-feature §4.3).
-    if(decl!==undefined&&isSingleSessionKind(decl.kind))throw new ProtocolError('E_FORBIDDEN','Bot has one permanent conversation')
+    // The one exception is a worker session: it is an extra conversation and MUST be archivable when its window ends.
+    if(decl!==undefined&&isSingleSessionKind(decl.kind)&&s.worker!==true)throw new ProtocolError('E_FORBIDDEN','Bot has one permanent conversation')
     if (s.state === 'archived') return { archived: true }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     const r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })

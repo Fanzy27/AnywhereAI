@@ -66,3 +66,4 @@ export const Lock = make('lock', 'Lock')
 export const Info = make('info', 'Info')
 export const AlertTriangle = make('warn', 'AlertTriangle')
 export const TriangleAlert = AlertTriangle
+export const AlertCircle = make('alert', 'AlertCircle')

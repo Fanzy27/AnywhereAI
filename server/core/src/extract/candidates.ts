@@ -20,6 +20,7 @@ import { decide, findSimilarDocs, similarTodoLines, similarity, type SimilarDocH
 import { pickTodoDoc, zoneOf, type DocStructure } from './structure.ts'
 import type { EventRow } from './windows.ts'
 import { forbiddenTarget } from './policy.ts'
+import { inboxBus } from './inbox-bus.ts'
 
 export interface CandidateRow {
   id: string; source_id: string; window_id: string | null; kind: CandidateKind; title: string; payload: Record<string, unknown>
@@ -221,6 +222,7 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
     if (row === undefined) { skipped++; alreadyStored++; continue }
     inserted.push(viewOf(row))
   }
+  if (inserted.length > 0) inboxBus.emit()
   return { inserted, skipped, needsReview, alreadyStored, reasons }
 }
 
@@ -338,6 +340,7 @@ export async function markCandidate(db: Db, id: string, o: { status: string; by:
   await db.query(
     `UPDATE candidates SET status=$2, decided_by=$3, decided_at=$4, decision_reason=$5, applied_changeset_id=COALESCE($6, applied_changeset_id), proposal_id=COALESCE($7, proposal_id) WHERE id=$1`,
     [id, o.status, o.by, now, o.reason === undefined ? null : o.reason.slice(0, 2000), o.changesetId ?? null, o.proposalId ?? null])
+  inboxBus.emit()
 }
 
 /** Dedupe decision for one payload (used by the API when the user edits a card before approving). */

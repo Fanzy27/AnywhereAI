@@ -5,6 +5,7 @@
 import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Activity, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
+import { copyText } from '../../lib/clipboard'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
@@ -340,7 +341,7 @@ export const AssistantMsg = memo(function AssistantMsg({
           <button
             type="button"
             className="cx-act"
-            onClick={() => { void navigator.clipboard?.writeText(n.text); toast(t('cx.copied')) }}
+            onClick={() => { void copyText(n.text).then((ok) => toast(t(ok ? 'cx.copied' : 'sources.copyFailed'))) }}
             aria-label={t('cx.copy')}
             title={t('cx.copy')}
           >

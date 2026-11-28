@@ -67,6 +67,14 @@ export const ConfigSchema = z.object({
   AA_MONITOR_AGENT_ID: z.string().min(1).max(200).default('ag_monitor'),
   /** a window handed to the bot must be completed within this many minutes, else it is requeued */
   AA_MONITOR_BOT_TIMEOUT_MIN: int(15, 2, 240),
+  /** worker sessions: every window runs in its OWN isolated monitor conversation (context isolation), archived when done.
+   *  false = the legacy behaviour: every window goes to the monitor bot's one permanent conversation. */
+  AA_MONITOR_WORKER_SESSIONS: bool.default(true),
+  /** max windows processed in parallel per tick when worker sessions are on (each is an independent session) */
+  AA_MONITOR_WORKER_CONCURRENCY: int(2, 1, 5),
+  /** finished windows' worker sessions are archived after this many minutes (terminal windows archive immediately;
+   *  this age also covers retry leftovers that went back to `closed`) */
+  AA_MONITOR_WORKER_ARCHIVE_MIN: int(10, 1, 1_440),
   /** who turns a task candidate into a concrete proposal: 'anywhere' = wake Anywhere and let it write the proposal (default);
    *  'worker' = Core calls the model directly (no wake, used when no Chief runtime is configured) */
   AA_MONITOR_ASSESS: z.enum(['anywhere', 'worker']).default('anywhere'),

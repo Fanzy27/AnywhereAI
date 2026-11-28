@@ -355,6 +355,31 @@ function chatIdFromSubjectId(subjectId: string): string | null {
   return null
 }
 
+/** Turn a Feishu API failure into an actionable connector error (permission / bot-ability hints included). */
+async function feishuApiFailure(res: { status: number; json(): Promise<unknown> }, what: string): Promise<ProtocolError> {
+  let code: number | undefined
+  let msg = ''
+  try {
+    const body = (await res.json()) as { code?: number; msg?: string }
+    if (typeof body?.code === 'number') code = body.code
+    if (typeof body?.msg === 'string') msg = body.msg
+  } catch { /* non-JSON body */ }
+  if (code === 230006) {
+    return new ProtocolError('E_CONNECTOR_CONFIG', '飞书应用没有开启机器人能力：请在开放平台 → 应用能力 添加「机器人」，创建版本并发布后再试')
+  }
+  if (code === 230027) {
+    return new ProtocolError('E_CONNECTOR_CONFIG', '飞书缺少读取群聊消息的权限：请在开放平台 → 权限管理 →「用户身份权限」开通「以用户身份获取群聊消息」(im:message.group_msg:get_as_user)，创建版本并发布，然后在 App 里点「重新登录」重新授权')
+  }
+  if (code === 230002) {
+    return new ProtocolError('E_CONNECTOR_CONFIG', '应用机器人不在目标群里：以用户身份读取时通常不会出现；若出现请把应用机器人拉进该群')
+  }
+  if (res.status === 401 || res.status === 403) {
+    return new ProtocolError('E_CONNECTOR_AUTH', `Feishu ${what} unauthorized (HTTP ${res.status}${code ? ` / ${code}` : ''})`)
+  }
+  const detail = [code ? `code ${code}` : '', msg].filter(Boolean).join(': ')
+  return new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu ${what} HTTP ${res.status}${detail ? ` (${detail})` : ''}`)
+}
+
 async function pullChatMessages(
   baseUrl: string,
   token: string,
@@ -365,50 +390,58 @@ async function pullChatMessages(
 ): Promise<{ events: NormalizedEvent[]; maxSec: string | undefined }> {
   const chatId = chatIdFromSubjectId(subject.id)
   if (!chatId) return { events: [], maxSec: startSec }
-  const q = new URLSearchParams({
-    container_id_type: 'chat',
-    container_id: chatId,
-    page_size: '50',
-    sort_type: 'ByCreateTimeAsc',
-  })
-  if (startSec) q.set('start_time', startSec)
-  const res = await fetchFn(`${baseUrl}/open-apis/im/v1/messages?${q}`, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal: fetchSignal(signal, 15_000),
-  })
-  if (res.status === 401 || res.status === 403) {
-    throw new ProtocolError('E_CONNECTOR_AUTH', 'Feishu message read unauthorized')
-  }
-  if (!res.ok) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', `Feishu messages HTTP ${res.status}`)
-  }
-  const data = (await res.json()) as {
-    code?: number
-    msg?: string
-    data?: { items?: FeishuMsgItem[] }
-  }
-  if (data.code !== 0) {
-    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu messages error ${data.code}`)
-  }
   const events: NormalizedEvent[] = []
   let maxMs = startSec ? Number(startSec) * 1000 : 0
-  for (const m of data.data?.items ?? []) {
-    if (m.deleted) continue
-    const text = extractFeishuMessageText(m.msg_type, m.body?.content)
-    if (!text) continue
-    const ms = Number(m.create_time)
-    const ts = Number.isFinite(ms) && ms > 0 ? ms : Date.now()
-    if (ts > maxMs) maxMs = ts
-    events.push({
-      externalId: `feishu:${m.message_id}`,
-      occurredAt: toIsoMs(ts),
-      kind: 'message',
-      actor: str(m.sender?.id) || str(m.sender?.sender_type, 'member'),
-      conversation: subject.label,
-      title: '',
-      text,
-      subject,
+  let pageToken = ''
+  for (let page = 0; page < 5; page++) {
+    const q = new URLSearchParams({
+      container_id_type: 'chat',
+      container_id: chatId,
+      page_size: '50',
+      sort_type: 'ByCreateTimeAsc',
     })
+    if (startSec) q.set('start_time', startSec)
+    // The history API expects a bounded window; without end_time some tenants reject the ascending query.
+    q.set('end_time', String(Math.floor(Date.now() / 1000) + 60))
+    if (pageToken) q.set('page_token', pageToken)
+    const res = await fetchFn(`${baseUrl}/open-apis/im/v1/messages?${q}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: fetchSignal(signal, 15_000),
+    })
+    if (res.status === 401 || res.status === 403) {
+      throw await feishuApiFailure(res, 'message read')
+    }
+    if (!res.ok) {
+      throw await feishuApiFailure(res, 'messages')
+    }
+    const data = (await res.json()) as {
+      code?: number
+      msg?: string
+      data?: { items?: FeishuMsgItem[]; has_more?: boolean; page_token?: string }
+    }
+    if (data.code !== 0) {
+      throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', data.msg || `Feishu messages error ${data.code}`)
+    }
+    for (const m of data.data?.items ?? []) {
+      if (m.deleted) continue
+      const text = extractFeishuMessageText(m.msg_type, m.body?.content)
+      if (!text) continue
+      const ms = Number(m.create_time)
+      const ts = Number.isFinite(ms) && ms > 0 ? ms : Date.now()
+      if (ts > maxMs) maxMs = ts
+      events.push({
+        externalId: `feishu:${m.message_id}`,
+        occurredAt: toIsoMs(ts),
+        kind: 'message',
+        actor: str(m.sender?.id) || str(m.sender?.sender_type, 'member'),
+        conversation: subject.label,
+        title: '',
+        text,
+        subject,
+      })
+    }
+    if (!data.data?.has_more || !data.data.page_token) break
+    pageToken = data.data.page_token
   }
   const nextSec = maxMs > 0 ? String(Math.floor(maxMs / 1000)) : startSec
   return { events, maxSec: nextSec }
@@ -580,6 +613,7 @@ async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyn
   const cursors: Record<string, string> = { ...(fresh.state.cursors ?? {}) }
   const defaultStartSec = String(Math.floor((Date.now() - 24 * 3600_000) / 1000))
   const allEvents: NormalizedEvent[] = []
+  const failures: unknown[] = []
 
   for (const target of enabledTargets) {
     if (ctx.signal.aborted) break
@@ -589,8 +623,16 @@ async function runFeishuRestSync(ctx: ConnectorRuntimeCtx): Promise<ConnectorSyn
       if (pulled.maxSec) cursors[target.id] = pulled.maxSec
     } catch (err) {
       if (err instanceof ProtocolError && err.code === 'E_CONNECTOR_AUTH') throw err
+      failures.push(err)
       ctx.log.warn({ sourceId: ctx.sourceId, subjectId: target.id, err: safeErrMsg(err) }, 'feishu chat pull skipped')
     }
+  }
+  // Every chat failed (typically missing group-message permission or no bot in the chat): report it instead of
+  // silently staying "connected" with zero messages.
+  if (enabledTargets.length > 0 && failures.length === enabledTargets.length) {
+    const first = failures[0]
+    if (first instanceof ProtocolError) throw first
+    throw new ProtocolError('E_CONNECTOR_UNAVAILABLE', safeErrMsg(first))
   }
 
   return {
@@ -678,7 +720,8 @@ export const feishuConnector: CloudConnector = {
           return
         }
         const msg = safeErrMsg(err)
-        await ctx.heartbeat('error', 'E_CONNECTOR_UNAVAILABLE', msg)
+        const code = err instanceof ProtocolError ? err.code : 'E_CONNECTOR_UNAVAILABLE'
+        await ctx.heartbeat('error', code, msg)
         await ctx.setStatus('error', msg)
         await sleepAbortable(backoffMs, ctx.signal)
         backoffMs = Math.min(backoffMs * 2, 30_000)

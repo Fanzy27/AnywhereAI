@@ -4,6 +4,7 @@
  */
 import type { TFn } from './i18n'
 import { inboxItemKey, type InboxPending } from './api/inbox'
+import { candidateCardsOf, type ExtractionInboxData } from './api/extraction'
 
 export const SEEN_KEY = 'aa.pending.seen'
 export type SeenMap = Record<string, number>
@@ -31,5 +32,28 @@ export function notificationFor(t: TFn, items: readonly InboxPending[]): { title
   const body = items.length > 1
     ? t('inbox.notify.more', { n: items.length, first: who })
     : t('inbox.notify.body', { title: who, asks: asks.slice(0, 180) })
+  return { title, body }
+}
+
+/** One thing in the extraction queue that is waiting on the user (proposal / delivery acceptance / document or todo candidate). */
+export interface ExtNotice { key: string; kind: 'proposal' | 'acceptance' | 'candidate'; title: string }
+
+/** Extraction items the user has never been told about. Task candidates are excluded: they wait on Anywhere, not on the user. */
+export function newExtractionItems(seen: SeenMap, data: ExtractionInboxData): ExtNotice[] {
+  const out: ExtNotice[] = []
+  for (const p of data.proposals) out.push({ key: `ext:prop:${p.id}`, kind: 'proposal', title: p.title })
+  for (const a of data.acceptances) out.push({ key: `ext:acc:${a.id}`, kind: 'acceptance', title: (a.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) })
+  for (const c of candidateCardsOf(data)) out.push({ key: `ext:cand:${c.id}`, kind: 'candidate', title: c.title })
+  return out.filter((n) => seen[n.key] === undefined)
+}
+
+export function extNotification(t: TFn, items: readonly ExtNotice[]): { title: string; body: string } {
+  const first = items[0]
+  const title = t('inbox.notify.ext.title')
+  if (!first) return { title, body: '' }
+  const label = t(`inbox.notify.ext.${first.kind}`)
+  const body = items.length > 1
+    ? t('inbox.notify.ext.more', { n: items.length, first: first.title || label })
+    : t('inbox.notify.ext.body', { kind: label, title: first.title })
   return { title, body }
 }

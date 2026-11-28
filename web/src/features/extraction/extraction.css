@@ -1,17 +1,17 @@
 /* Extraction cards (inbox) — Alabaster Atelier: calm warm paper quotes, whisper sage/rose diff, zero rainbow pills. */
 .ext-section { display: flex; flex-direction: column; gap: var(--s6); }
 .ext-section-head { display: flex; flex-direction: column; gap: var(--s1); padding-top: var(--s4); border-top: 1px solid var(--line); }
-.ext-section-head h2 { font-size: var(--fs-lg); font-weight: 400; }
+.ext-section-head h2 { font-size: var(--fs-lg); font-weight: 500; color: var(--text); }
 .ext-sub { margin: 0; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.6; }
 .ext-group { display: flex; flex-direction: column; gap: var(--s3); }
-.ext-group-h { display: flex; align-items: baseline; gap: var(--s2); font-size: var(--fs-md); font-weight: 400; }
+.ext-group-h { display: flex; align-items: baseline; gap: var(--s2); font-size: var(--fs-md); font-weight: 500; color: var(--text); }
 .ext-group-list { display: flex; flex-direction: column; gap: var(--s3); }
 .ext-card { display: flex; flex-direction: column; gap: var(--s3); }
 .ext-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
 .ext-kind { color: var(--text-2); font-weight: 400; }
 .ext-time { margin-left: auto; font-variant-numeric: tabular-nums; }
 .ext-low { padding: 0 7px; border-radius: var(--r-pill); border: 1px solid var(--line-strong); background: var(--bg); color: var(--text-2); font-weight: 400; }
-.ext-title { font-size: var(--fs-lg); line-height: 1.38; font-weight: 400; overflow-wrap: anywhere; letter-spacing: -.012em; }
+.ext-title { font-size: var(--fs-lg); line-height: 1.38; font-weight: 500; color: var(--text); overflow-wrap: anywhere; letter-spacing: -.012em; }
 .ext-target { margin: 0; font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
 .ext-target-line { margin: 2px 0 0; font-size: var(--fs-sm); color: var(--text); overflow-wrap: anywhere; }
 .ext-line { margin: 0; font-size: var(--fs-sm); color: var(--text); }
@@ -105,3 +105,5 @@
   .sources-analysis-stats { grid-template-columns: 1fr 1fr; }
   .sources-analysis-presets { grid-template-columns: 1fr; }
 }
+
+.ext-note { display: flex; flex-direction: column; gap: var(--s2); }

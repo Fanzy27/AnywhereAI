@@ -10,8 +10,9 @@
  * attachments (steps / writes / receipts are single grey lines). The only card on this screen is an actionable proposal.
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { copyText } from '../../lib/clipboard'
 import { ArrowLeft, Circle, CornerDownRight, Cpu, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, Send, Square, Undo2 } from 'lucide-react'
-import { AlertTriangle, Archive, Bot, Check, ChevronDown, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
+import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
 import type { Agent, ChatMsg, Session } from '../../data/types'
@@ -570,11 +571,14 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   const [filterMode, setFilterMode] = useState<'all' | 'active' | 'archived'>(() => viewPref().filter)
   const [viewMenu, setViewMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  // The two top sections (pinned / all sessions) collapse independently and remember it.
+  const [sectionsOpen, setSectionsOpen] = useState<{ pinned: boolean; all: boolean }>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-sections-open.v1') || '{}'); return { pinned: v?.pinned !== false, all: v?.all !== false } } catch { return { pinned: true, all: true } } })
   // Non-bot agents are grouped by device and collapsed by default; store only expanded device keys.
   const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-agent-devices-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => { try { localStorage.setItem('aa.chat-list-view.v1', JSON.stringify({ group: groupMode, filter: filterMode })) } catch { /* storage blocked */ } }, [groupMode, filterMode])
   useEffect(() => { try { localStorage.setItem('aa.chat-list-collapsed.v1', JSON.stringify(collapsedGroups)) } catch { /* storage blocked */ } }, [collapsedGroups])
+  useEffect(() => { try { localStorage.setItem('aa.chat-sections-open.v1', JSON.stringify(sectionsOpen)) } catch { /* storage blocked */ } }, [sectionsOpen])
   useEffect(() => { try { localStorage.setItem('aa.chat-agent-devices-expanded.v1', JSON.stringify(expandedDevices)) } catch { /* storage blocked */ } }, [expandedDevices])
   useEffect(() => {
     if (!viewMenu) return
@@ -603,33 +607,45 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   const filtered = sessions.filter((session) => filterMode === 'all' ? true : filterMode === 'active' ? session.state !== 'archived' : session.state === 'archived')
   // Bots have exactly one conversation each; they belong to the agent rows above, not to the global session list (§6.3).
   const listedSessions = chatListSessions(filtered, agents)
-  const byPinned = (items: Session[]) => [...items].sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || b.lastAt.localeCompare(a.lastAt))
+  const byRecent = (items: Session[]) => [...items].sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+  // Pinned sessions move out of the grouped list into their own section at the top.
+  const pinnedSessions = byRecent(listedSessions.filter((session) => pinned.has(session.id)))
+  const restSessions = listedSessions.filter((session) => !pinned.has(session.id))
   const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? t('chat.group.unknownAgent')
   const workspaceName = (cwd?: string) => cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd : t('chat.group.noWorkspace')
-  interface SessionGroup { key: string; label: string; items: Session[] }
+  // An agent lives on exactly one device; the session headings show that device on the right so agents of the same machine stay together.
+  const deviceOfAgent = (agent: Agent) => (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
+  const deviceKeyOf = (agent: Agent) => deviceOfAgent(agent)?.id ?? agent.deviceId ?? '__other__'
+  const deviceNameOf = (agent: Agent): string | undefined => deviceOfAgent(agent)?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : undefined)
+  interface SessionGroup { key: string; label: string; items: Session[]; agent?: Agent; deviceKey?: string; deviceName?: string }
   let groups: SessionGroup[] = []
   if (groupMode === 'agent') {
     const seen = new Set<string>()
+    const entries: { agent: Agent; items: Session[] }[] = []
     for (const agent of agents) {
-      const items = listedSessions.filter((session) => session.agentId === agent.id)
+      const items = restSessions.filter((session) => session.agentId === agent.id)
       if (items.length === 0) continue
       seen.add(agent.id)
-      groups.push({ key: 'a:' + agent.id, label: agent.name, items: byPinned(items) })
+      entries.push({ agent, items: byRecent(items) })
     }
-    const leftovers = listedSessions.filter((session) => !seen.has(session.agentId))
-    if (leftovers.length > 0) groups.push({ key: 'a:?', label: t('chat.group.unknownAgent'), items: byPinned(leftovers) })
+    // Same-device agents are adjacent (device order from the store, then the agent order); the icon + name lead each heading.
+    const deviceRank = (agent: Agent) => { const index = devices.findIndex((d) => d.id === deviceKeyOf(agent)); return index < 0 ? devices.length : index }
+    entries.sort((a, b) => deviceRank(a.agent) - deviceRank(b.agent))
+    groups = entries.map(({ agent, items }) => ({ key: 'a:' + agent.id, label: agent.name, items, agent, deviceKey: deviceKeyOf(agent), deviceName: deviceNameOf(agent) }))
+    const leftovers = restSessions.filter((session) => !seen.has(session.agentId))
+    if (leftovers.length > 0) groups.push({ key: 'a:?', label: t('chat.group.unknownAgent'), items: byRecent(leftovers) })
   } else if (groupMode === 'workspace') {
     const map = new Map<string, Session[]>()
-    for (const session of listedSessions) {
+    for (const session of restSessions) {
       const key = session.cwd ?? ''
       const bucket = map.get(key)
       if (bucket) bucket.push(session)
       else map.set(key, [session])
     }
-    groups = [...map.entries()].map(([cwd, items]) => ({ key: 'w:' + cwd, label: workspaceName(cwd || undefined), items: byPinned(items) }))
+    groups = [...map.entries()].map(([cwd, items]) => ({ key: 'w:' + cwd, label: workspaceName(cwd || undefined), items: byRecent(items) }))
       .sort((a, b) => (b.items[0]?.lastAt ?? '').localeCompare(a.items[0]?.lastAt ?? ''))
   } else {
-    groups = [{ key: 'all', label: '', items: byPinned(listedSessions) }]
+    groups = [{ key: 'all', label: '', items: byRecent(restSessions) }]
   }
   // Agent rows still show the latest conversation of each agent; archived ones do not count.
   const visibleSessions = sessions.filter((session) => session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))
@@ -652,19 +668,69 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
     inner.style.removeProperty('--maq-dur')
   }
   const copyId = (id: string) => {
-    const write = navigator.clipboard?.writeText(id)
-    if (write === undefined) { toast(id); return }
-    void write.then(() => toast(t('chat.copyId.done'))).catch(() => toast(id))
+    void copyText(id).then((ok) => toast(ok ? t('chat.copyId.done') : id))
   }
-  const totalShown = groups.reduce((n, group) => n + group.items.length, 0)
+  // One row renderer feeds both the pinned section and the grouped list (the pinned mark lives on the section, not the title).
+  const renderSessionRow = (session: Session, grouped: boolean) => {
+    const agent = agents.find((item) => item.id === session.agentId)
+    const isPinned = pinned.has(session.id)
+    const canFork = agent?.fork === 'native'
+    const runningNow = session.state === 'running'
+    const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
+    const statusKind: 'running' | 'interrupted' | 'unread' | 'idle' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'idle'
+    return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
+      onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
+      {editingId === session.id ? (
+        <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); const v = editText.trim(); if (!v) return; onRename(session.id, v); setEditingId(null) }}>
+          <input className="input" autoFocus value={editText} aria-label={t('chat.rename.title')} placeholder={t('chat.new.namePh')}
+            onChange={(e) => setEditText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Escape') setEditingId(null) }}
+            onBlur={() => setEditingId(null)} />
+        </form>
+      ) : (
+        <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
+          title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
+          {/* Left: the state mark (grey dot idle · spinner running · light-blue dot unread · red exclamation on failure). Right: the time, always. */}
+          <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
+            {statusKind === 'running'
+              ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
+              : statusKind === 'interrupted'
+                ? <AlertCircle size={13} aria-label={t('chat.interrupted')} />
+                : statusKind === 'unread'
+                  ? <span className="chat-state-unread" role="img" aria-label={t('cx.unread')} />
+                  : <span className="chat-state-idle" aria-hidden />}
+          </span>
+          {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
+          <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+          <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+        </button>
+      )}
+      {editingId !== session.id && (
+        <div className="chat-session-actions" role="group" aria-label={t('chat.actions')}>
+          <button type="button" className="chat-session-act" aria-label={isPinned ? t('chat.pin.off') : t('chat.pin.on')} title={isPinned ? t('chat.pin.off') : t('chat.pin.on')} aria-pressed={isPinned} onClick={() => onPin(session.id)}><Pin size={14} aria-hidden /></button>
+          <button type="button" className="chat-session-act" aria-label={t('chat.menu.archive')} title={t('chat.menu.archive')} onClick={() => onArchive(session.id)}><Archive size={14} aria-hidden /></button>
+          <button type="button" className="chat-session-act" aria-label={t('common.more')} title={t('common.more')} aria-expanded={menuFor === session.id} onClick={() => setMenuFor(menuFor === session.id ? null : session.id)}><MoreHorizontal size={14} aria-hidden /></button>
+        </div>
+      )}
+      {menuFor === session.id && (
+        <div className="chat-session-menu" role="menu">
+          <button role="menuitem" onClick={() => { setMenuFor(null); setEditingId(session.id); setEditText(isUntitled(session.title) ? '' : session.title) }}>{t('chat.menu.rename')}</button>
+          <button role="menuitem" disabled={!canFork} title={canFork ? undefined : t('chat.fork.unsupported')}
+            onClick={() => { if (!canFork) return; setMenuFor(null); onFork(session, agent) }}><GitFork size={13} aria-hidden />{t('chat.fork.action')}</button>
+          <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
+        </div>
+      )}
+    </li>
+  }
+  const allCount = groups.reduce((n, group) => n + group.items.length, 0)
   // Top-level Bots stay immediately visible; non-bot agents are grouped under their device and collapsed by default.
   const botAgents = agents.filter((agent) => isBot(agent))
   const deviceAgents = agents.filter((agent) => !isBot(agent))
   const deviceGroupMap = new Map<string, { key: string; name: string; device: (typeof devices)[number] | undefined; agents: Agent[] }>()
   for (const agent of deviceAgents) {
-    const device = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
-    const key = device?.id ?? agent.deviceId ?? '__other__'
-    const name = device?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : t('chat.agents.otherDevice'))
+    const device = deviceOfAgent(agent)
+    const key = deviceKeyOf(agent)
+    const name = deviceNameOf(agent) ?? t('chat.agents.otherDevice')
     const existing = deviceGroupMap.get(key)
     if (existing) existing.agents.push(agent)
     else deviceGroupMap.set(key, { key, name, device, agents: [agent] })
@@ -736,8 +802,30 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
         </div>
       </section>
       <section className="chat-session-section" aria-label={t('chat.sessions.all')}>
-        <div className="chat-list-heading">
-          <h3>{t('chat.sessions.all')}</h3><span>{totalShown}</span>
+        <div className={cx('chat-sessions-scroll', scrollbarVisible && 'is-scrollbar-visible')} onMouseEnter={showScrollbar} onMouseLeave={hideScrollbar}>
+          {pinnedSessions.length > 0 && (
+            <section className="chat-pinned-section" aria-label={t('chat.sessions.pinned')}>
+              <div className="chat-list-heading">
+                <button type="button" className="chat-section-toggle" aria-expanded={sectionsOpen.pinned}
+                  data-collapsed={!sectionsOpen.pinned || undefined}
+                  onClick={() => setSectionsOpen((current) => ({ ...current, pinned: !current.pinned }))}>
+                  <span className="chat-agent-icon" aria-hidden><Pin size={13} strokeWidth={1.65} /></span>
+                  <span className="chat-section-title">{t('chat.sessions.pinned')}</span>
+                  <span className="chat-section-count">{pinnedSessions.length}</span>
+                </button>
+              </div>
+              {sectionsOpen.pinned && <ul className="chat-sessions-all is-pinned-list">{pinnedSessions.map((session) => renderSessionRow(session, false))}</ul>}
+            </section>
+          )}
+          <section className="chat-all-section" aria-label={t('chat.sessions.all')}>
+            <div className="chat-list-heading">
+              <button type="button" className="chat-section-toggle" aria-expanded={sectionsOpen.all}
+                data-collapsed={!sectionsOpen.all || undefined}
+                onClick={() => setSectionsOpen((current) => ({ ...current, all: !current.all }))}>
+                <span className="chat-agent-icon" aria-hidden><List size={13} strokeWidth={1.65} /></span>
+                <span className="chat-section-title">{t('chat.sessions.all')}</span>
+                <span className="chat-section-count">{allCount}</span>
+              </button>
           <div className="chat-view-wrap" ref={viewMenuRef}>
             <IconButton icon={MoreHorizontal} size={16} label={t('chat.list.options')} aria-expanded={viewMenu} onClick={() => setViewMenu((v) => !v)} />
             {viewMenu && (
@@ -770,72 +858,30 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
               </div>
             )}
           </div>
+            </div>
+            {sectionsOpen.all && (
+              <ul className="chat-sessions-all">
+                {groups.map((group, index) => (
+                  <Fragment key={group.key}>
+                    {group.label !== '' && <li className={cx('chat-group-title', index > 0 && group.deviceKey && group.deviceKey !== groups[index - 1]?.deviceKey && 'is-device-start')} role="presentation">
+                      <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
+                        data-collapsed={collapsedGroups[group.key] === true || undefined}
+                        onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
+                        {group.agent ? <AgentIcon agent={group.agent} /> : <span className="chat-agent-icon" aria-hidden><Folder size={13} strokeWidth={1.65} /></span>}
+                        <span className="chat-group-label">{group.label}</span>
+                        {group.deviceName
+                          ? <span className="chat-group-device" title={group.deviceName}>{group.deviceName}</span>
+                          : <span className="chat-group-count">{group.items.length}</span>}
+                      </button>
+                    </li>}
+                    {(collapsedGroups[group.key] !== true || group.label === '') && group.items.map((session) => renderSessionRow(session, group.label !== ''))}
+                  </Fragment>
+                ))}
+                {allCount === 0 && pinnedSessions.length === 0 && <li className="chat-none">{t('chat.list.none')}</li>}
+              </ul>
+            )}
+          </section>
         </div>
-        <ul className={cx('chat-sessions-all', scrollbarVisible && 'is-scrollbar-visible')} onMouseEnter={showScrollbar} onMouseLeave={hideScrollbar}>
-          {groups.map((group) => (
-            <Fragment key={group.key}>
-              {group.label !== '' && <li className="chat-group-title" role="presentation">
-                <button type="button" className="chat-group-toggle" aria-expanded={collapsedGroups[group.key] !== true}
-                  onClick={() => setCollapsedGroups((current) => ({ ...current, [group.key]: current[group.key] !== true }))}>
-                  {collapsedGroups[group.key] === true ? <ChevronRight size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
-                  {groupMode === 'agent' ? <Bot size={13} aria-hidden /> : <Folder size={13} aria-hidden />}
-                  <span className="chat-group-label">{group.label}</span>
-                  <span className="chat-group-count">{group.items.length}</span>
-                </button>
-              </li>}
-              {(collapsedGroups[group.key] !== true || group.label === '') && group.items.map((session) => {
-            const agent = agents.find((item) => item.id === session.agentId)
-            const isPinned = pinned.has(session.id)
-            const canFork = agent?.fork === 'native'
-            const runningNow = session.state === 'running'
-            const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
-            const statusKind: 'running' | 'interrupted' | 'unread' | 'time' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'time'
-            return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', group.label !== '' && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
-              onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
-              {editingId === session.id ? (
-                <form className="chat-session-rename" onSubmit={(e) => { e.preventDefault(); const v = editText.trim(); if (!v) return; onRename(session.id, v); setEditingId(null) }}>
-                  <input className="input" autoFocus value={editText} aria-label={t('chat.rename.title')} placeholder={t('chat.new.namePh')}
-                    onChange={(e) => setEditText(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Escape') setEditingId(null) }}
-                    onBlur={() => setEditingId(null)} />
-                </form>
-              ) : (
-                <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
-                  title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
-                  {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
-                  <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}>{isPinned && <Pin size={11} className="chat-session-pinmark" aria-hidden />}<span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
-                  <span className={cx('chat-session-status', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : fullDate(session.lastAt, lang)}>
-                    {statusKind === 'running'
-                      ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
-                      : statusKind === 'interrupted'
-                        ? <AlertTriangle size={13} aria-label={t('chat.interrupted')} />
-                        : statusKind === 'unread'
-                          ? <span className="chat-unread" role="img" aria-label={t('cx.unread')} />
-                          : <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>}
-                  </span>
-                </button>
-              )}
-              {editingId !== session.id && (
-                <div className="chat-session-actions" role="group" aria-label={t('chat.actions')}>
-                  <button type="button" className="chat-session-act" aria-label={isPinned ? t('chat.pin.off') : t('chat.pin.on')} title={isPinned ? t('chat.pin.off') : t('chat.pin.on')} aria-pressed={isPinned} onClick={() => onPin(session.id)}><Pin size={14} aria-hidden /></button>
-                  <button type="button" className="chat-session-act" aria-label={t('chat.menu.archive')} title={t('chat.menu.archive')} onClick={() => onArchive(session.id)}><Archive size={14} aria-hidden /></button>
-                  <button type="button" className="chat-session-act" aria-label={t('common.more')} title={t('common.more')} aria-expanded={menuFor === session.id} onClick={() => setMenuFor(menuFor === session.id ? null : session.id)}><MoreHorizontal size={14} aria-hidden /></button>
-                </div>
-              )}
-              {menuFor === session.id && (
-                <div className="chat-session-menu" role="menu">
-                  <button role="menuitem" onClick={() => { setMenuFor(null); setEditingId(session.id); setEditText(isUntitled(session.title) ? '' : session.title) }}>{t('chat.menu.rename')}</button>
-                  <button role="menuitem" disabled={!canFork} title={canFork ? undefined : t('chat.fork.unsupported')}
-                    onClick={() => { if (!canFork) return; setMenuFor(null); onFork(session, agent) }}><GitFork size={13} aria-hidden />{t('chat.fork.action')}</button>
-                  <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
-                </div>
-              )}
-            </li>
-          })}
-            </Fragment>
-          ))}
-          {totalShown === 0 && <li className="chat-none">{t('chat.list.none')}</li>}
-        </ul>
       </section>
     </nav>
   )

@@ -59,7 +59,7 @@
 .ph-session-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ph-session-l1 { display: flex; align-items: baseline; gap: 8px; }
 .ph-session-l1 b { flex: 1; min-width: 0; font-size: 14px; line-height: 1.32; font-weight: 400; letter-spacing: -.01em; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ph-session-l1 b.is-unread { font-weight: 400; color: var(--text); }
+.ph-session-l1 b.is-unread { font-weight: 600; color: var(--text); }
 .ph-session-l1 time { flex: none; font-size: 11.5px; color: var(--ph-gray); font-variant-numeric: tabular-nums; }
 .ph-session-l2 { display: flex; align-items: center; gap: 8px; }
 .ph-session-preview { flex: 1; min-width: 0; font-size: 12.5px; line-height: 1.38; color: var(--ph-gray); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
@@ -80,7 +80,7 @@
 .ph-conv-bar { position: relative; z-index: 4; flex: none; display: grid; grid-template-columns: minmax(84px, 1fr) minmax(0, auto) minmax(84px, 1fr); align-items: center; gap: 4px;
   height: var(--ph-top); padding: var(--safe-top) 6px 0 8px; background: var(--ph-frost); -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%); border-bottom: .5px solid var(--ph-hair); }
 .ph-conv-title { min-width: 0; max-width: 58vw; display: flex; flex-direction: column; align-items: center; text-align: center; line-height: 1.2; }
-.ph-conv-title b { max-width: 100%; font-size: 15.5px; font-weight: 400; letter-spacing: -.01em; color: var(--text); }
+.ph-conv-title b { max-width: 100%; font-size: 15.5px; font-weight: 500; letter-spacing: -.01em; color: var(--text); }
 .ph-conv-title > span { max-width: 100%; margin-top: 1px; font-size: 12px; color: var(--ph-gray); }
 .ph-conv-end { display: flex; justify-content: flex-end; }
 .ph-icon-btn { width: var(--tap); height: var(--tap); display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; color: var(--accent); }
@@ -163,22 +163,22 @@
 .ph-banner-icon.is-approval { background: var(--warn-soft); color: var(--warn); }
 .ph-banner-icon.is-question { background: var(--agent-soft); color: var(--agent); }
 .ph-banner-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.ph-banner-copy b { font-size: 15px; font-weight: 400; color: var(--text); }
+.ph-banner-copy b { font-size: 15px; font-weight: 500; color: var(--text); }
 .ph-banner-copy span { font-size: 13px; color: var(--ph-gray); }
-.ph-banner-go { flex: none; height: 34px; padding: 0 16px; border-radius: 999px; display: inline-flex; align-items: center; background: #efece5; border: 1px solid rgba(24, 23, 21, 0.20); color: var(--text); font-size: 14px; font-weight: 400; }
-:root[data-theme="dark"] .ph-banner-go { background: rgba(242, 241, 237, 0.10); border-color: rgba(242, 241, 237, 0.24); }
+.ph-banner-go { flex: none; height: 34px; padding: 0 16px; border-radius: 999px; display: inline-flex; align-items: center; background: var(--accent); border: 1px solid transparent; color: var(--on-accent); font-size: 14px; font-weight: 500; }
+:root[data-theme="dark"] .ph-banner-go { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 .ph-decision-sheet .cx-decision, .ph-decision-sheet > * { box-shadow: none !important; border: 0 !important; background: transparent !important; padding-left: 0 !important; padding-right: 0 !important; }
 .ph-decision-sheet button.btn, .ph-decision-sheet .cx-dp-actions button, .ph-decision-sheet [role="radio"], .ph-decision-sheet [role="checkbox"] { min-height: 48px; font-size: 16px; }
-.ph-decision-sheet .cx-decision-title { font-size: 20px; line-height: 1.32; font-weight: 400; letter-spacing: -.015em; margin: 0 0 8px; }
+.ph-decision-sheet .cx-decision-title { font-size: 20px; line-height: 1.32; font-weight: 600; letter-spacing: -.015em; margin: 0 0 8px; }
 .ph-decision-sheet .cx-decision-detail { font-size: 15px; line-height: 1.5; color: var(--text-2); }
 .ph-decision-sheet .cx-decision-choices { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
 .ph-decision-sheet .cx-choice { width: 100%; min-height: 52px; padding: 12px 16px; border-radius: 14px; background: var(--ph-cell); border: 0; font-size: 16px; font-weight: 400; text-align: left; }
-.ph-decision-sheet .cx-decision-approval .cx-choice:first-child { justify-content: center; text-align: center; background: #efece5; border: 1px solid rgba(24, 23, 21, 0.20); color: var(--text); font-weight: 400; font-size: 16px; }
-:root[data-theme="dark"] .ph-decision-sheet .cx-decision-approval .cx-choice:first-child { background: rgba(242, 241, 237, 0.10); border-color: rgba(242, 241, 237, 0.24); }
+.ph-decision-sheet .cx-decision-approval .cx-choice:first-child { justify-content: center; text-align: center; background: var(--accent); border: 1px solid transparent; color: var(--on-accent); font-weight: 500; font-size: 16px; }
+:root[data-theme="dark"] .ph-decision-sheet .cx-decision-approval .cx-choice:first-child { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 .ph-decision-sheet .cx-choice.is-deny { color: var(--danger); justify-content: center; text-align: center; }
 .ph-decision-sheet .cx-choice.is-selected { box-shadow: inset 0 0 0 1.5px var(--line-strong); }
-.ph-decision-sheet .cx-decision-send { min-height: 50px; width: 100%; border-radius: 14px; background: #efece5; border: 1px solid rgba(24, 23, 21, 0.20); color: var(--text); font-size: 16px; font-weight: 400; }
-:root[data-theme="dark"] .ph-decision-sheet .cx-decision-send { background: rgba(242, 241, 237, 0.10); border-color: rgba(242, 241, 237, 0.24); }
+.ph-decision-sheet .cx-decision-send { min-height: 50px; width: 100%; border-radius: 14px; background: var(--accent); border: 1px solid transparent; color: var(--on-accent); font-size: 16px; font-weight: 500; }
+:root[data-theme="dark"] .ph-decision-sheet .cx-decision-send { background: var(--accent); border-color: transparent; color: var(--on-accent); }
 .ph-decision-sheet .cx-decision-foot { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
 /* plan mode as an iOS switch */
 .ph-opt-control .cx-toggle { position: relative; width: 51px; min-height: 31px !important; height: 31px; padding: 0 !important; border-radius: 999px; border: 0 !important; font-size: 0 !important; color: transparent; background: var(--ph-fill) !important; transition: background .2s; }

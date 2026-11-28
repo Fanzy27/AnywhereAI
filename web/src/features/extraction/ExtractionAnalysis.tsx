@@ -5,8 +5,9 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Play } from 'lucide-react'
-import { RefreshCw } from '../../ui/icons'
+import { Copy, RefreshCw } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
+import { copyText } from '../../lib/clipboard'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
 import { Button, ConfirmDialog, Skeleton, cx } from '../../ui'
@@ -115,6 +116,16 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
     } finally {
       setRetrying(null)
     }
+  }
+
+  /**
+   * Worker sessions are monitor-only conversations: the chat page filters the monitor and its sessions out of the
+   * session list and resolves `#/chat/<id>` against that list, so a link would land on "no conversation selected".
+   * Degrade honestly: copy the session id (it can be correlated with the hub / device logs) instead of a dead link.
+   */
+  const copyWindowSession = async (sessionId: string): Promise<void> => {
+    const ok = await copyText(sessionId)
+    toast(ok ? t('sources.analysis.windows.sessionCopied') : t('sources.analysis.windows.sessionCopyFailed'), { tone: ok ? 'ok' : 'danger' })
   }
 
   const currentPreset = status ? policyPresetOf(status.policy) : undefined
@@ -235,21 +246,35 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
           <p className="ext-faint">{t('sources.analysis.windows.empty')}</p>
         ) : (
           <ol className="sources-window-list">
-            {windows.slice(0, 5).map((w) => (
-              <li key={w.id}>
-                <div className="row gap-2 wrap">
-                  <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
-                  <span className="faint">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
-                  <time className="faint">{fmtTime(w.closedAt)}</time>
-                  {w.state === 'failed' && (
-                    <Button size="sm" variant="ghost" disabled={retrying !== null} onClick={() => void retry(w.id)}>
-                      {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
-                    </Button>
-                  )}
-                </div>
-                {w.lastError && <p className="ext-error">{w.lastError}</p>}
-              </li>
-            ))}
+            {windows.slice(0, 5).map((w) => {
+              const sid = w.sessionId
+              return (
+                <li key={w.id}>
+                  <div className="row gap-2 wrap">
+                    <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
+                    <span className="faint">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
+                    {sid && (
+                      <span className="sources-window-session">
+                        {t(w.sessionArchived === true ? 'sources.analysis.windows.sessionArchived' : 'sources.analysis.windows.session')}
+                      </span>
+                    )}
+                    <time className="faint">{fmtTime(w.closedAt)}</time>
+                    {w.state === 'failed' && (
+                      <Button size="sm" variant="ghost" disabled={retrying !== null} onClick={() => void retry(w.id)}>
+                        {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
+                      </Button>
+                    )}
+                    {sid && (
+                      <Button size="sm" variant="ghost" icon={Copy} aria-label={t('sources.analysis.windows.copySession')}
+                        onClick={() => void copyWindowSession(sid)}>
+                        {t('sources.analysis.windows.copySession')}
+                      </Button>
+                    )}
+                  </div>
+                  {w.lastError && <p className="ext-error">{w.lastError}</p>}
+                </li>
+              )
+            })}
           </ol>
         )}
         {windowError && <p className="sources-error" role="alert">{windowError}</p>}

@@ -31,6 +31,7 @@ import type { ChiefService } from '../chief/service.ts'
 import { registerChiefRoutes } from '../chief/routes.ts'
 import { registerSourceRoutes } from '../sources/routes.ts'
 import { registerExtractRoutes } from '../extract/routes.ts'
+import { inboxBus } from '../extract/inbox-bus.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 
@@ -616,6 +617,10 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
    * No replay: a (re)connecting client refreshes the sessions it has open with their snapshot; `reset` frames carry no
    * session id in the protocol, so they are not forwarded here (clients refetch snapshots on reconnect anyway).
    */
+  // Candidates / proposals / acceptances are written outside any session timeline; this is how the shell hears about them at once.
+  const offInbox = inboxBus.subscribe(() => hub.fanout.publishGlobal({ type: 'inbox_changed', at: Date.now() }))
+  app.addHook('onClose', async () => { offInbox() })
+
   app.get('/api/v1/client/events', async (req, reply) => {
     await clientAuth(req)
     reply.hijack()

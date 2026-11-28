@@ -196,6 +196,13 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
     [filteredEntries, selectedKey],
   )
 
+  // Pin whatever the detail pane is showing. Without this the pane follows "the first entry", so a request that arrives while you
+  // are reading (now within a fraction of a second, because the hub pushes it) would swap the card under you and drop what you typed.
+  // Once the pinned entry is decided it disappears from the list and the pane falls back to the first remaining one, which is pinned in turn.
+  useEffect(() => {
+    if (activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
+  }, [activeEntry, selectedKey])
+
   // J / K rapid keyboard navigation on desktop live triage
   useEffect(() => {
     if (!desktop || !onActive || filteredEntries.length === 0) return

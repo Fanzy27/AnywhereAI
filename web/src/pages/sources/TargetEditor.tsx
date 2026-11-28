@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { Plus } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
+import { displayLabel } from '../../lib/labels'
 import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
 import { Button, cx } from '../../ui'
 
@@ -84,7 +85,7 @@ export function TargetEditor({
                     onChange={(e) => change(i, { enabled: e.target.checked })}
                   />
                   <span>
-                    <strong>{v.label}</strong>
+                    <strong>{displayLabel(v.label)}</strong>
                     <small>{t('sources.subject.' + v.kind)}</small>
                   </span>
                 </label>

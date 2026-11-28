@@ -205,3 +205,75 @@ test('DELETE refuses the built-in chief and non-Bot agents', async () => {
   const cliBot = await env.http('DELETE', `/api/v1/bots/agent-x?deviceId=${plain.deviceId}`)
   assert.equal(cliBot.status, 400, JSON.stringify(cliBot.body)); assert.equal(cliBot.body.error.code, 'E_VALIDATION')
 })
+
+// ── worker sessions (monitor worker round, contract §A) ─────────────────────────────────────────────────────────
+test('worker sessions: a server-bot can own an EXTRA read-only conversation; lists and the permanent conversation ignore it', async () => {
+  host.nextBotId = 'worker-bot'
+  const created = await env.http('POST', '/api/v1/bots', { body: { name: 'Worker Owner' } })
+  assert.equal(created.status, 201, JSON.stringify(created.body))
+  const mainSessionId = created.body.session.id as string
+  const opened = await env.hub.openSession({
+    deviceId: host.deviceId, agentId: 'worker-bot', mode: 'new', engineRef: 'worker-bot', worker: true,
+    permissionMode: 'read', writes: false, startedBy: 'chief', title: '监控窗口 12345678',
+  })
+  const workerId = opened.session.id
+  assert.notEqual(workerId, mainSessionId, 'a worker session is an EXTRA conversation, not the permanent one')
+  assert.equal(opened.session.worker, true, 'the returned meta carries worker:true')
+  assert.equal(opened.session.writes, false); assert.equal(opened.session.permissionMode, 'read'); assert.equal(opened.session.title, '监控窗口 12345678')
+  // the device was asked for a worker session and a read-only one never touches the write lease
+  const workerOpen = host.opens.find((o: any) => o.sessionId === workerId)!
+  assert.equal(workerOpen.worker, true, 'node.session.open carries worker:true')
+  assert.deepEqual(host.leases, [])
+  const row = (await env.db.query<{ worker: boolean }>(`SELECT worker FROM sessions WHERE id=$1`, [workerId])).rows[0]!
+  assert.equal(row.worker, true, 'the worker flag is persisted on the sessions row')
+  // the ordinary session list never exposes the worker session
+  const list = await env.http('GET', '/api/v1/sessions', { query: { agentId: 'worker-bot' } })
+  assert.equal(list.status, 200, JSON.stringify(list.body))
+  assert.deepEqual(list.body.sessions.map((s: any) => s.id), [mainSessionId])
+  // Single-session lookups still resolve to the permanent conversation, never to the worker row
+  const bots = await env.http('GET', '/api/v1/bots')
+  assert.equal(bots.body.bots.find((b: any) => b.agent.id === 'worker-bot').sessionId, mainSessionId)
+  const ensure = await env.hub.openSession({ deviceId: host.deviceId, agentId: 'worker-bot', mode: 'new' })
+  assert.equal(ensure.session.id, mainSessionId, 'the single-session ensure returns the permanent conversation')
+  // The one single-session exception: the WORKER session may be archived (its window ended)...
+  const archived = await env.hub.archiveSession(workerId)
+  assert.equal(archived.archived, true)
+  assert.equal((await env.db.query<{ state: string }>(`SELECT state FROM sessions WHERE id=$1`, [workerId])).rows[0]?.state, 'archived')
+  // ...while the Bot's permanent conversation still refuses archival
+  await assert.rejects(env.hub.archiveSession(mainSessionId), (e: any) => e.code === 'E_FORBIDDEN')
+  // worker sessions are server-bot only: the Chief (super) and CLI agents are rejected before any device call
+  const opensBefore = host.opens.length
+  await assert.rejects(env.hub.openSession({ deviceId: host.deviceId, agentId: 'chief', mode: 'new', worker: true }), (e: any) => e.code === 'E_VALIDATION')
+  assert.equal(host.opens.length, opensBefore, 'a rejected worker open never reaches the device')
+})
+
+test('ensureDeviceSession reopens a lost worker session AS a worker, never as the Bot permanent conversation', async () => {
+  host.nextBotId = 'worker-bot-2'
+  const created = await env.http('POST', '/api/v1/bots', { body: { name: 'Worker Owner 2' } })
+  assert.equal(created.status, 201, JSON.stringify(created.body))
+  const agentId = created.body.agent.id as string
+  const mainSessionId = created.body.session.id as string
+  const opened = await env.hub.openSession({
+    deviceId: host.deviceId, agentId, mode: 'new', engineRef: agentId, worker: true,
+    permissionMode: 'read', writes: false, startedBy: 'chief', title: '监控窗口 abcdef12',
+  })
+  const workerId = opened.session.id
+  // The runtime restarted and lost the session: it is gone from node.session.list and the first send says so.
+  host.sessions.delete(workerId)
+  let sends = 0
+  host.device.handlers.set('node.session.send', (p: any) => {
+    sends += 1
+    if (sends === 1) throw Object.assign(new Error('unknown session'), { code: 'E_SESSION_NOT_FOUND' })
+    return { sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false }
+  })
+  const opensBefore = host.opens.length
+  try {
+    const delivered = await env.hub.deliver(workerId, { text: '处理窗口', when: 'now', clientMessageId: 'window:abcdef12' })
+    assert.equal(delivered.delivery, 'landed', 'the delivery succeeds after the repair open')
+    assert.equal(sends, 2, 'the send is retried exactly once')
+    const repair = host.opens.slice(opensBefore).find((o: any) => o.sessionId === workerId)
+    assert.ok(repair, 'the lost worker session is re-opened')
+    assert.equal(repair.worker, true, 'the repair path preserves worker:true')
+    assert.notEqual(mainSessionId, workerId)
+  } finally { host.device.handlers.delete('node.session.send') }
+})

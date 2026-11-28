@@ -8,6 +8,8 @@ export interface SessionRow {
   title_source?: TitleSource; model?: string | null; effort?: string | null
   no_project?: boolean; permission_mode?: 'read'|'write'|'full'; state: SessionState; started_by: 'you' | 'chief' | 'device'; writes: boolean; task_id: string | null; queued_count: number
   privacy: 'normal' | 'private' | 'sensitive'; kind: 'normal' | 'ask-fork'; parent_session_id: string | null
+  /** An EXTRA conversation of a single-session Bot (monitor worker round); never its permanent one. */
+  worker?: boolean
   turn_count: number; turn_active: boolean; last_seq: number; reset_seq: number; last_source: EventSource | null
   pending_requests: string[]; queue: unknown[]; queue_revision: number; created_at: number; last_at: number
   /** Subquery column: latest turn_ended reason (not a real sessions column). */
@@ -26,6 +28,7 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (r.parent_session_id !== null) m.parentSessionId = r.parent_session_id
   if (r.model !== null && r.model !== undefined) m.model = r.model
   if (r.effort !== null && r.effort !== undefined) m.effort = r.effort
+  if (r.worker === true) m.worker = true
   if (r.last_turn_reason === 'done' || r.last_turn_reason === 'cancelled' || r.last_turn_reason === 'error' || r.last_turn_reason === 'overflow') m.lastTurnReason = r.last_turn_reason
   return m
 }

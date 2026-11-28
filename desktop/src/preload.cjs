@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('aaNative', {
   onCapture: (cb) => sub('aa:capture', cb),
   onNavigate: (cb) => sub('aa:navigate', cb),
   openExternal: (url) => ipcRenderer.send('aa:open-external', String(url)),
+  writeClipboard: (text) => ipcRenderer.send('aa:clipboard-write', String(text).slice(0, 20000)),
 })
 
 // Device node + storage (additive; separate globals so the aaNative allow-list is unchanged). Each call maps to ONE fixed channel;

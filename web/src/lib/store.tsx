@@ -511,6 +511,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const sessionId = target?.id ?? (await openLiveSession({
         deviceId: agent.deviceId, agentId: agent.id, title: todoSessionTitle(todo),
         ...(pv.cwd ? { cwd: pv.cwd } : {}), permissionMode: pv.writes ? 'write' : 'read', writes: pv.writes,
+        ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}),
       })).id
       if (!(mode === 'attach' && o.sendContext === false)) {
         const inputId = crypto.randomUUID()

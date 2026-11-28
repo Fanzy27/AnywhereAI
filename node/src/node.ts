@@ -100,7 +100,7 @@ function cleanSessionTitle(raw: unknown): string | undefined {
 /** Accumulates one turn for the digest ledger: the query, the FINAL reply (text after the last top-level tool call), timings. */
 interface TurnCapture { query: string; origin: string | undefined; startedAt: number; reply: string; afterTool: boolean }
 
-const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt })
+const persistedShape = (r: Rec) => ({ id: r.meta.id, agentId: r.meta.agentId, cwd: r.meta.cwd, noProject:r.meta.noProject, engineRef: r.meta.engineRef, title: r.meta.title, titleSource: r.meta.titleSource, model: r.meta.model, effort: r.meta.effort, writes: r.meta.writes, permissionMode: r.meta.permissionMode, state: r.meta.state, startedBy: r.meta.startedBy, lastAt: r.meta.lastAt, worker: r.meta.worker })
 const WorkspaceState = z.object({ permissionMode: z.enum(['read', 'write', 'full']), recentProjects: z.array(z.string().min(1).max(4096)).max(20) })
 /** One browse level never materializes more directories than the protocol's `WorkspaceBrowseResultSchema` allows. */
 const WORKSPACE_BROWSE_LIMIT = 2_000
@@ -483,7 +483,7 @@ export class DeviceNode {
       const agent = this.o.agents.find((a) => a.id === p.agentId)
       if (agent === undefined || p.state === 'archived') continue
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id)) continue
-      this.recs.set(p.id, this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(p.lastAt ? { lastAt: p.lastAt } : {}) }, agent))
+      this.recs.set(p.id, this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent))
     }
   }
   private newRec(meta: SessionMeta, agent: AgentEntry): Rec {
@@ -509,6 +509,9 @@ export class DeviceNode {
       ...(r.meta.model !== undefined ? { model: r.meta.model } : {}),
       ...(r.meta.effort !== undefined ? { effort: r.meta.effort } : {}),
       ...(r.meta.title !== undefined && r.meta.title !== '' ? { title: r.meta.title } : {}),
+      // A worker conversation MUST be reopened as a worker: the runtime would otherwise bind it to the agent's
+      // permanent conversation, mixing the window content into the monitor bot's main chat.
+      ...(r.meta.worker === true ? { worker: true } : {}),
       system: `Shared Markdown document library: ${JSON.stringify(this.o.locations.vault.path)}. Use native file/search/edit tools to maintain .md files. Read root and target directory AGENTS.md first. When adding a todo with background, steps, or acceptance criteria, also create a companion detail note (<todo-doc>/<slug>.md, type: note) and link it on the task line via [[<todo-doc>/<slug>|详情]]. Changes are validated and synchronized by AnywhereAI; protected guides/system documents require user approval. Do not bypass validation or approval.`,
     })
     r.session = s
@@ -847,6 +850,9 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.open', (async (p: ParamsOf<'node.session.open'>) => {
       const agent = this.agent(p.agentId)
+      // A worker conversation is an EXTRA conversation, so only a Bot (`server-bot`) may own one; the hub enforces the
+      // same rule, but the device refuses a bypass instead of silently opening a second Chief/CLI session.
+      if (p.worker === true && agent.kind !== 'server-bot') throw new ProtocolError('E_VALIDATION', 'worker sessions are only available to a server-bot agent', { agentId: p.agentId, kind: agent.kind } as never)
       if (p.mode !== 'new' && p.engineRef === undefined && p.sessionId === undefined) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engineRef or sessionId')
       const existing = p.sessionId !== undefined ? this.recs.get(p.sessionId) : undefined
       const id = p.sessionId ?? `s_${randomUUID()}`
@@ -866,11 +872,13 @@ export class DeviceNode {
         title: p.title ?? '', titleSource: p.title !== undefined && p.title !== '' ? 'user' : 'default',
         cwd, ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy ?? 'you', writes: p.writes,
         ...(p.taskId ? { taskId: p.taskId } : {}), ...(p.model !== undefined ? { model: p.model } : {}), ...(p.effort !== undefined ? { effort: p.effort } : {}),
+        ...(p.worker === true ? { worker: true } : {}),
         createdAt: Date.now(), lastAt: Date.now(),
       }
       if (p.title !== undefined) { meta.title = p.title; meta.titleSource = p.title === '' ? 'default' : 'user' }
       if (p.model !== undefined) meta.model = p.model
       if (p.effort !== undefined) meta.effort = p.effort
+      if (p.worker === true) meta.worker = true
       meta.writes = p.writes
       meta.permissionMode = permissionMode
       meta.noProject = p.noProject ?? existing?.meta.noProject ?? false
@@ -894,11 +902,17 @@ export class DeviceNode {
     }) as never)
     L.handle('node.session.send', (async (p: ParamsOf<'node.session.send'>) => {
       const r = this.rec(p.sessionId)
-      const s = await this.ensureOpen(r)
-      const d = await r.queue.deliver({ text: p.text, when: p.when, inputId: p.inputId, ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}), ...(p.origin ? { origin: p.origin } : {}) }, s)
-      this.pushQueue(r)
-      if (d.landed === 'queue') this.scheduleQueueFlush(r)
-      return { sessionId: p.sessionId, inputId: p.inputId, landed: d.landed, queued: d.landed === 'queue', ...(d.code ? { code: d.code } : {}), ...(d.reason ? { reason: d.reason } : {}) }
+      try {
+        const s = await this.ensureOpen(r)
+        const d = await r.queue.deliver({ text: p.text, when: p.when, inputId: p.inputId, ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}), ...(p.origin ? { origin: p.origin } : {}) }, s)
+        this.pushQueue(r)
+        if (d.landed === 'queue') this.scheduleQueueFlush(r)
+        return { sessionId: p.sessionId, inputId: p.inputId, landed: d.landed, queued: d.landed === 'queue', ...(d.code ? { code: d.code } : {}), ...(d.reason ? { reason: d.reason } : {}) }
+      } catch (e) {
+        // A runtime-side stable code (e.g. E_SESSION_ARCHIVED for a stopped worker session) must reach the hub
+        // instead of collapsing to E_INTERNAL; unknown failures stay E_INTERNAL.
+        throw this.subagentFailure(e, 'session send failed')
+      }
     }) as never)
     L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => { const r = this.rec(p.sessionId); const ok = r.queue.withdraw(p.inputId); this.pushQueue(r); return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }) } }) as never)
     L.handle('node.session.answer', (async (p: ParamsOf<'node.session.answer'>) => {

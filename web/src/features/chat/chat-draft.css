@@ -3,7 +3,7 @@
 .chat-draft-body { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: stretch; width: 100%; max-width: 720px; margin: 0 auto; padding: 0 var(--s4) 8vh; gap: var(--s4); }
 .chat-draft-hero { display: flex; flex-direction: column; align-items: center; gap: var(--s2); text-align: center; }
 .chat-draft-icon { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); color: var(--text-2); }
-.chat-draft-hero h1 { margin: 0; font-size: var(--fs-xl, 20px); font-weight: 400; color: var(--text); letter-spacing: -.018em; }
+.chat-draft-hero h1 { margin: 0; font-size: var(--fs-xl, 18px); font-weight: 500; color: var(--text); letter-spacing: -.018em; }
 .chat-draft-hero p { margin: 0; font-size: var(--fs-sm); color: var(--text-2); max-width: 46ch; }
 .chat-draft .chat-composer { position: static; padding: 0; background: transparent; border: 0; }
 .chat-draft-note { margin: 0; text-align: center; font-size: var(--fs-xs, 12px); color: var(--text-faint); }

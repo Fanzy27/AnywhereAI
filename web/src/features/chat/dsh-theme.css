@@ -610,74 +610,74 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
      the same increment. */
   --dsh-code-font-delta: calc(var(--dsh-code-font-size, 11px) - 11px);
 
-  --dsw-font-markdown-h1: 500 calc(20px + var(--dsh-content-font-delta)) / calc(28px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h1: 600 calc(20px + var(--dsh-content-font-delta)) / calc(28px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h1-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h1-font-weight: 500;
+  --dsw-font-markdown-h1-font-weight: 600;
   --dsw-font-markdown-h1-line-height: calc(28px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h1-font-size: calc(20px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h1-font-style: normal;
 
-  --dsw-font-markdown-h2: 500 calc(18px + var(--dsh-content-font-delta)) / calc(26px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h2: 600 calc(18px + var(--dsh-content-font-delta)) / calc(26px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h2-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h2-font-weight: 500;
+  --dsw-font-markdown-h2-font-weight: 600;
   --dsw-font-markdown-h2-line-height: calc(26px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h2-font-size: calc(18px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h2-font-style: normal;
 
-  --dsw-font-markdown-h3: 500 calc(16px + var(--dsh-content-font-delta)) / calc(24px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h3: 600 calc(16px + var(--dsh-content-font-delta)) / calc(24px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h3-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h3-font-weight: 500;
+  --dsw-font-markdown-h3-font-weight: 600;
   --dsw-font-markdown-h3-line-height: calc(24px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h3-font-size: calc(16px + var(--dsh-content-font-delta));
   --dsw-font-markdown-h3-font-style: normal;
 
-  --dsw-font-markdown-h4: 500 var(--dsh-content-font-size, 13.5px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-h4: 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-h4-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-h4-font-weight: 500;
+  --dsw-font-markdown-h4-font-weight: 600;
   --dsw-font-markdown-h4-line-height: calc(22px + var(--dsh-content-font-delta));
-  --dsw-font-markdown-h4-font-size: var(--dsh-content-font-size, 13.5px);
+  --dsw-font-markdown-h4-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-h4-font-style: normal;
 
-  --dsw-font-markdown-base: var(--dsh-content-font-size, 13.5px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base: var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-font-family: var(--dsw-font-family);
   --dsw-font-markdown-base-font-weight: 400;
   --dsw-font-markdown-base-line-height: calc(22px + var(--dsh-content-font-delta));
-  --dsw-font-markdown-base-font-size: var(--dsh-content-font-size, 13.5px);
+  --dsw-font-markdown-base-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-font-style: normal;
 
-  --dsw-font-markdown-base-strong: 500 var(--dsh-content-font-size, 13.5px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-strong: 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-strong-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-strong-font-weight: 500;
+  --dsw-font-markdown-base-strong-font-weight: 600;
   --dsw-font-markdown-base-strong-line-height: calc(22px + var(--dsh-content-font-delta));
-  --dsw-font-markdown-base-strong-font-size: var(--dsh-content-font-size, 13.5px);
+  --dsw-font-markdown-base-strong-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-strong-font-style: normal;
 
-  --dsw-font-markdown-base-italic: italic var(--dsh-content-font-size, 13.5px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-italic: italic var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-italic-font-family: var(--dsw-font-family);
   --dsw-font-markdown-base-italic-font-weight: 400;
   --dsw-font-markdown-base-italic-line-height: calc(22px + var(--dsh-content-font-delta));
-  --dsw-font-markdown-base-italic-font-size: var(--dsh-content-font-size, 13.5px);
+  --dsw-font-markdown-base-italic-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-italic-font-style: italic;
 
-  --dsw-font-markdown-base-strong-italic: italic 500 var(--dsh-content-font-size, 13.5px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
+  --dsw-font-markdown-base-strong-italic: italic 600 var(--dsh-content-font-size, 14px) / calc(22px + var(--dsh-content-font-delta)) var(--dsw-font-family);
   --dsw-font-markdown-base-strong-italic-font-family: var(--dsw-font-family);
-  --dsw-font-markdown-base-strong-italic-font-weight: 500;
+  --dsw-font-markdown-base-strong-italic-font-weight: 600;
   --dsw-font-markdown-base-strong-italic-line-height: calc(22px + var(--dsh-content-font-delta));
-  --dsw-font-markdown-base-strong-italic-font-size: var(--dsh-content-font-size, 13.5px);
+  --dsw-font-markdown-base-strong-italic-font-size: var(--dsh-content-font-size, 14px);
   --dsw-font-markdown-base-strong-italic-font-style: italic;
 
-  --dsw-font-markdown-table: var(--dsh-content-font-size-secondary, 12.5px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
+  --dsw-font-markdown-table: var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
   --dsw-font-markdown-table-font-family: var(--dsw-font-family);
   --dsw-font-markdown-table-font-weight: 400;
   --dsw-font-markdown-table-line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
-  --dsw-font-markdown-table-font-size: var(--dsh-content-font-size-secondary, 12.5px);
+  --dsw-font-markdown-table-font-size: var(--dsh-content-font-size-secondary, 13px);
   --dsw-font-markdown-table-font-style: normal;
 
-  --dsw-font-markdown-table-head: 500 var(--dsh-content-font-size-secondary, 12.5px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
+  --dsw-font-markdown-table-head: 500 var(--dsh-content-font-size-secondary, 13px)/calc(20px + var(--dsh-content-font-delta-secondary, 0px)) var(--dsw-font-family);
   --dsw-font-markdown-table-head-font-family: var(--dsw-font-family);
   --dsw-font-markdown-table-head-font-weight: 500;
   --dsw-font-markdown-table-head-line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
-  --dsw-font-markdown-table-head-font-size: var(--dsh-content-font-size-secondary, 12.5px);
+  --dsw-font-markdown-table-head-font-size: var(--dsh-content-font-size-secondary, 13px);
   --dsw-font-markdown-table-head-font-style: normal;
 
   --dsw-font-markdown-small: 12px/20px var(--dsw-font-family);
@@ -765,32 +765,32 @@ html[data-platform='darwin'] :root[data-theme="dark"] {
   --dsw-font-base-strong-16-font-size: 16px;
   --dsw-font-base-strong-16-font-style: normal;
 
-  --dsw-font-s-14: 13.5px/22px var(--dsw-font-family);
+  --dsw-font-s-14: 14px/22px var(--dsw-font-family);
   --dsw-font-s-14-font-family: var(--dsw-font-family);
   --dsw-font-s-14-font-weight: 400;
   --dsw-font-s-14-line-height: 22px;
-  --dsw-font-s-14-font-size: 13.5px;
+  --dsw-font-s-14-font-size: 14px;
   --dsw-font-s-14-font-style: normal;
 
-  --dsw-font-s-strong-14: 400 13.5px/22px var(--dsw-font-family);
+  --dsw-font-s-strong-14: 500 14px/22px var(--dsw-font-family);
   --dsw-font-s-strong-14-font-family: var(--dsw-font-family);
-  --dsw-font-s-strong-14-font-weight: 400;
+  --dsw-font-s-strong-14-font-weight: 500;
   --dsw-font-s-strong-14-line-height: 22px;
-  --dsw-font-s-strong-14-font-size: 13.5px;
+  --dsw-font-s-strong-14-font-size: 14px;
   --dsw-font-s-strong-14-font-style: normal;
 
-  --dsw-font-xs-13: 12.5px/20px var(--dsw-font-family);
+  --dsw-font-xs-13: 13px/20px var(--dsw-font-family);
   --dsw-font-xs-13-font-family: var(--dsw-font-family);
   --dsw-font-xs-13-font-weight: 400;
   --dsw-font-xs-13-line-height: 20px;
-  --dsw-font-xs-13-font-size: 12.5px;
+  --dsw-font-xs-13-font-size: 13px;
   --dsw-font-xs-13-font-style: normal;
 
-  --dsw-font-xs-strong-13: 400 12.5px/20px var(--dsw-font-family);
+  --dsw-font-xs-strong-13: 500 13px/20px var(--dsw-font-family);
   --dsw-font-xs-strong-13-font-family: var(--dsw-font-family);
-  --dsw-font-xs-strong-13-font-weight: 400;
+  --dsw-font-xs-strong-13-font-weight: 500;
   --dsw-font-xs-strong-13-line-height: 20px;
-  --dsw-font-xs-strong-13-font-size: 12.5px;
+  --dsw-font-xs-strong-13-font-size: 13px;
   --dsw-font-xs-strong-13-font-style: normal;
 
   --dsw-font-xxs-12: 12px/18px var(--dsw-font-family);

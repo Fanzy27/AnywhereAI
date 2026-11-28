@@ -61,5 +61,11 @@ export default {
   "shell.back": "后退",
   "shell.forward": "前进",
   "shell.reminderSoon": "15 分钟后开始",
-  "shell.reminderDue": "今天到期"
+  "shell.reminderDue": "今天到期",
+  "pick.model": "模型",
+  "pick.effort": "思考强度",
+  "pick.default": "默认",
+  "pick.loading": "正在读取这台机器上的模型…",
+  "pick.unavailable": "这个 Agent 没有公布可选模型，将使用它自己的默认配置",
+  "pick.offline": "设备离线，读不到可选模型，将使用默认配置",
 } as Record<string, string>

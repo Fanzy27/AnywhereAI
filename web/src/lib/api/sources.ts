@@ -287,7 +287,11 @@ export const sourcesApi = {
   ) =>
     hubClient.put<{ app: OAuthAppStatus }>(
       '/api/v1/sources/oauth/apps/' + encodeURIComponent(provider),
-      input,
+      {
+        ...input,
+        // Keep the displayed callback URL in sync with the UI origin (the PUT response echoes it).
+        ...(typeof window !== 'undefined' ? { origin: window.location.origin } : {}),
+      },
     ),
   deleteOAuthApp: (provider: OAuthProviderId) =>
     hubClient.delete<{ ok: true }>(

@@ -20,6 +20,7 @@ import {
   type Proposal, type ProposalDecisionBody,
 } from '../../lib/api/extraction'
 import { errText } from '../live/errors'
+import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
 
 export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData; refresh: () => Promise<void> }) {
@@ -264,8 +265,10 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   const [error, setError] = useState<string | null>(null)
   const [dispatchFail, setDispatchFail] = useState<string | null>(null)
   const [rejecting, setRejecting] = useState(false)
-  const [reason, setReason] = useState('')
+  const [note, setNote] = useState('')
+  const [pick, setPick] = useState<ModelEffortValue>({ ...(proposal.target.model ? { model: proposal.target.model } : {}), ...(proposal.target.effort ? { effort: proposal.target.effort } : {}) })
   const view = proposalTargetView(proposal.target)
+  const canPick = proposal.target.mode === 'new' && !!proposal.target.agentId && !!proposal.target.deviceId
   const edited = message !== proposal.message
   const messageEmpty = edited && message.trim() === ''
   const autoAllowed = canAutoAccept(proposal.sideEffects)
@@ -286,6 +289,10 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         action: 'approve',
         acceptance: autoAccept ? 'auto' : 'user',
         ...(edited ? { message } : {}),
+        ...(note.trim() ? { note: note.trim() } : {}),
+        // only what the user changed away from the proposal; the hub re-checks it against the device catalogue
+        ...(canPick && pick.model !== proposal.target.model ? { model: pick.model } : {}),
+        ...(canPick && pick.effort !== proposal.target.effort ? { effort: pick.effort } : {}),
       }
       const r = await decideProposal(proposal.id, body)
       if (!r.ok) {
@@ -301,7 +308,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
     if (busy) return
     setBusy(action); setError(null)
     try {
-      await decideProposal(proposal.id, { action, ...(action === 'reject' && reason.trim() ? { reason: reason.trim() } : {}) })
+      await decideProposal(proposal.id, { action, ...(note.trim() ? { note: note.trim() } : {}) })
       toast(t(action === 'reject' ? 'inbox.extract.proposal.rejected' : 'inbox.extract.proposal.deferred'), { tone: 'ok' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -331,6 +338,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
             {view.title ?? ''}{view.title && view.permission ? ' · ' : ''}{view.permission ? t(`inbox.extract.proposal.permission.${view.permission}`) : ''}
           </p>
         )}
+        {canPick && !dispatchFail && <ModelEffortPicker idPrefix={`ext-prop-${proposal.id}`} agentId={proposal.target.agentId} deviceId={proposal.target.deviceId} value={pick} onChange={setPick} disabled={busy !== null} />}
       </div>
 
       <div className="ext-block">
@@ -395,6 +403,15 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
 
       {error && <p className="ext-error" role="alert">{t('inbox.extract.proposal.error', { error: errText(t, error) })}</p>}
 
+      {!dispatchFail && (
+        <div className="ext-note">
+          <label className="field-label" htmlFor={`ext-prop-note-${proposal.id}`}>{t(rejecting ? 'inbox.extract.note.rejectLabel' : 'inbox.extract.note.proposalLabel')}</label>
+          <textarea id={`ext-prop-note-${proposal.id}`} className="input ext-reason" rows={2} maxLength={2000}
+            placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.proposalPlaceholder')}
+            value={note} disabled={busy !== null} onChange={(e) => setNote(e.target.value)} />
+        </div>
+      )}
+
       {dispatchFail ? (
         <div className="ext-block">
           <p className="ext-warn" role="status">{t('inbox.extract.proposal.dispatchFailed', { code: dispatchFail })}</p>
@@ -403,14 +420,9 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
           </div>
         </div>
       ) : rejecting ? (
-        <div className="ext-ignore">
-          <label className="field-label" htmlFor={`ext-prop-reason-${proposal.id}`}>{t('inbox.extract.proposal.rejectReason')}</label>
-          <textarea id={`ext-prop-reason-${proposal.id}`} className="input ext-reason" rows={2} maxLength={2000}
-            value={reason} onChange={(e) => setReason(e.target.value)} />
-          <div className="ext-actions">
-            <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.proposal.rejectConfirm')}</Button>
-            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setRejecting(false); setReason('') }}>{t('common.cancel')}</Button>
-          </div>
+        <div className="ext-actions">
+          <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.proposal.rejectConfirm')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(false)}>{t('common.cancel')}</Button>
         </div>
       ) : (
         <div className="ext-actions">
@@ -434,7 +446,7 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
   const { toast } = useStore()
   const [expanded, setExpanded] = useState(false)
   const [rejecting, setRejecting] = useState(false)
-  const [reason, setReason] = useState('')
+  const [note, setNote] = useState('')
   const [busy, setBusy] = useState<'accept' | 'reject' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const summary = acceptance.summary ?? ''
@@ -445,7 +457,7 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
     if (busy) return
     setBusy(action); setError(null)
     try {
-      await decideAcceptance(acceptance.id, { action, ...(action === 'reject' && reason.trim() ? { reason: reason.trim() } : {}) })
+      await decideAcceptance(acceptance.id, { action, ...(note.trim() ? { note: note.trim() } : {}) })
       toast(t(action === 'accept' ? 'inbox.extract.acceptance.accepted' : 'inbox.extract.acceptance.rejected'), { tone: 'ok' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
@@ -470,15 +482,16 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
         )}
       </div>
       {error && <p className="ext-error" role="alert">{t('inbox.extract.acceptance.error', { error: errText(t, error) })}</p>}
+      <div className="ext-note">
+        <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>{t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}</label>
+        <textarea id={`ext-acc-note-${acceptance.id}`} className="input ext-reason" rows={2} maxLength={2000}
+          placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')}
+          value={note} disabled={busy !== null} onChange={(e) => setNote(e.target.value)} />
+      </div>
       {rejecting ? (
-        <div className="ext-ignore">
-          <label className="field-label" htmlFor={`ext-acc-reason-${acceptance.id}`}>{t('inbox.extract.acceptance.rejectReason')}</label>
-          <textarea id={`ext-acc-reason-${acceptance.id}`} className="input ext-reason" rows={2} maxLength={2000}
-            value={reason} onChange={(e) => setReason(e.target.value)} />
-          <div className="ext-actions">
-            <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.acceptance.rejectConfirm')}</Button>
-            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setRejecting(false); setReason('') }}>{t('common.cancel')}</Button>
-          </div>
+        <div className="ext-actions">
+          <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.acceptance.rejectConfirm')}</Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(false)}>{t('common.cancel')}</Button>
         </div>
       ) : (
         <div className="ext-actions">

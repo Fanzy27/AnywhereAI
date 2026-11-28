@@ -10,7 +10,7 @@ import * as bridge from '@anywhereai/agents'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, bareModel as bareModelOf, ensureBotTools as mountBotTools, ensureMonitorBot, makeCreateBot, provisionMonitorBotToken, resolveOpenBot, selectBot } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, makeCreateBot, provisionMonitorBotToken, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import { providerConfig } from './provider.mjs'
@@ -158,7 +158,7 @@ if (role === 'agent') {
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
       }
     }
-    for(const [platformSessionId,held] of bindings){const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
+    for(const [platformSessionId,held] of bindings){if(held.pinned)continue;const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
     const fresh=new Map(pendingFromState(state).map(r=>[r.requestId,r]))
     for(const r of fresh.values())if(!requests.has(r.requestId))emit({type:'request-open',id:r.sessionId,request:r.body})
     for(const [id,r]of requests)if(!fresh.has(id))emit({type:'request-closed',id:r.sessionId,requestId:id})
@@ -196,7 +196,44 @@ if (role === 'agent') {
     if(message?.type!=='request'||stopping)return
     try{
       let value;const p=message.params??{}
+      // A stopped pinned worker session keeps a closed tombstone; every command on it must fail explicitly instead of
+      // falling back to the Bot's permanent conversation (`stop` stays idempotent so a repeated stop is harmless).
+      const heldBinding=typeof p.platformSessionId==='string'?bindings.get(p.platformSessionId):undefined
+      if(heldBinding?.closed===true&&message.method!=='stop')throw Object.assign(new Error('E_SESSION_ARCHIVED'),{code:'E_SESSION_ARCHIVED'})
       if(message.method==='open'||message.method==='bind'){
+        if(message.method==='open'&&p.worker===true){
+          // Worker session (monitor worker round): an EXTRA native session with its own context, its own restricted
+          // monitor tools and a pinned binding. The Bot's permanent conversation is never opened or touched.
+          const workerState=await api('state',{locale:'zh'})
+          const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:p.botId,monitorAgentId})
+          if(workerBot===undefined)throw Object.assign(new Error('E_DSH_MONITOR_BOT'),{code:'E_DSH_MONITOR_BOT'})
+          const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
+            controller:ctx.get('sessionController'),
+            sessionTitle:ctx.get('sessionTitle'),
+            bot:workerBot,
+            title:p.title,
+            cwd:p.cwd,
+            mcpClient,
+            config:monitorMcpConfig,
+            requiredTool:MONITOR_MCP_TOOL,
+            mountTools:mountBotTools,
+            workspaceRegistry:ctx.get('workspaceRegistry'),
+            // The host may boot without a restricted monitor token: mint one now (best effort) and keep it for later.
+            provisionToken:async agentId=>{
+              const fetched=await provisionMonitorBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId})
+              if(fetched===undefined)return undefined
+              monitorToken=fetched
+              monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}
+              return monitorMcpConfig
+            },
+          })
+          // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
+          enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+          bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
+          if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
+          value={engineRef:workerSessionId,botId:workerBot.id}
+          await refresh()
+        }else{
         // A Bot named by the caller (botId, else engineRef matching id/sessionId/parts) binds to that
         // Bot; everything else keeps the existing Chief / device-Agent semantics.
         const unboundNew=bindings.size>0&&!bindings.has(p.platformSessionId)
@@ -209,6 +246,7 @@ if (role === 'agent') {
         // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
         await pinBotTools(bot)
         value={engineRef:sessionId,botId:bot.id};await refresh()
+        }
       }else if(message.method==='models'){
         // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
         // whether a switch is possible without a restart (it is: DS-Bot applies it to the Bot's next part).
@@ -259,7 +297,18 @@ if (role === 'agent') {
         const r=requests.get(p.requestId)
         if(!r||r.sessionId!==nativeFor(p.platformSessionId))value=false
         else{value=r.body.requestKind==='question'?await api('answer-question',{sessionId:r.sessionId,questionId:r.requestId,answer:questionAnswer(r,p.input)}):await api('approval-answer',{id:r.requestId,choice:p.input?.decision==='deny'?'reject':'allow'});requests.delete(r.requestId)}
-      }else if(message.method==='stop')value=await api('stop-chat',{botId:bindings.get(p.platformSessionId)?.botId??chief.id})
+      }else if(message.method==='stop'){
+        const held=bindings.get(p.platformSessionId)
+        if(held?.pinned===true){
+          // A pinned worker binding: archive THIS native session (stopping its window work) and keep a closed
+          // tombstone. The monitor Bot's permanent conversation is never stopped.
+          if(held.closed!==true){
+            await closePinnedWorkerSession({held,workspaceRegistry:ctx.get('workspaceRegistry'),controller:ctx.get('sessionController')})
+            rememberClosedBinding(bindings,p.platformSessionId,held)
+          }
+          value={archived:true,closed:true}
+        }else value=await api('stop-chat',{botId:held?.botId??chief.id})
+      }
       else if(message.method==='state')value=await refresh()
       // ── subagents (right-hand inspector panel, 2026-11-22 contract §1) ──────────────────────────────────────
       // The catalog is the pinned DSH subagent service's durable descendant walk. The service is optional in a profile:

@@ -22,7 +22,8 @@ import { useLiveMode } from './api'
 declare global { interface Window { aaPendingSeen?: { get(): string | null; set(value: string): boolean } } }
 import { inboxItemKey, useLiveInbox } from './api/inbox'
 import { installLiveIngest } from '../features/live/liveIngest'
-import { newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
+import { useExtractionInbox } from './api/extraction'
+import { extNotification, newExtractionItems, newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
 
 export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
 export type { SeenMap } from './pendingNotifyPlan'
@@ -52,6 +53,8 @@ function saveSeen(seen: SeenMap): void {
 export function usePendingNotifications(): number {
   const live = useLiveMode()
   const inbox = useLiveInbox()
+  // Proposals / acceptances / candidates share one store with the inbox page: one push-driven fetch feeds the badge, the toast and the list.
+  const ext = useExtractionInbox()
   const t = useT()
   const seen = useRef<SeenMap | null>(null)
 
@@ -78,7 +81,19 @@ export function usePendingNotifications(): number {
     }
   }, [live, inbox.loading, inbox.data, t])
 
-  const count = live ? inbox.count : 0
+  useEffect(() => {
+    if (!live || ext.loading || ext.error) return
+    const now = Date.now()
+    seen.current ??= loadSeen()
+    const fresh = newExtractionItems(seen.current, ext.data)
+    if (fresh.length === 0) return
+    const { title, body } = extNotification(t, fresh)
+    void notifyNow(title, body)
+    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(fresh.map((n) => [n.key, now])) }, now)
+    saveSeen(seen.current)
+  }, [live, ext.loading, ext.error, ext.data, t])
+
+  const count = live ? inbox.count + ext.count : 0
   useEffect(() => { if (live) setBadge(count) }, [live, count])
   return count
 }

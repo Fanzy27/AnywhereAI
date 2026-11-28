@@ -88,7 +88,7 @@ button.today-pill-plain:hover { color: var(--text); text-decoration: underline; 
 .wb-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; margin-bottom: var(--s4); }
 .wb-head-left { min-width: 0; }
 .wb-head-right { display: flex; align-items: center; gap: var(--s2); flex-shrink: 0; }
-.wb-title { font-size: var(--fs-2xl); line-height: 1.2; letter-spacing: -.022em; font-weight: 400; }
+.wb-title { font-size: var(--fs-2xl); line-height: 1.2; letter-spacing: -.022em; font-weight: 500; color: var(--text); }
 .wb-date  { color: var(--text-3); font-size: var(--fs-sm); margin-top: 2px; }
 
 /* Pill button in header */
@@ -161,7 +161,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-inbox-row { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); min-height: 36px; cursor: pointer; border-radius: 7px; transition: background var(--t-micro); }
 .wb-inbox-row:last-child { border-bottom: none; }
 .wb-inbox-row:hover { background: var(--surface-2); }
-.wb-inbox-title { font-size: var(--fs-sm); font-weight: 400; }
+.wb-inbox-title { font-size: var(--fs-ui); font-weight: 400; color: var(--text); }
 .wb-inbox-why   { font-size: var(--fs-xs); color: var(--text-2); }
 
 /* Agents widget (clean compact roster: status + name + subtle inline stop on row 1, doing text indented on row 2) */
@@ -169,7 +169,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-agent-row { display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 6px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .wb-agent-row:last-child { border-bottom: none; }
 .wb-agent-row > .status { order: 1; }
-.wb-agent-name { order: 2; font-weight: 400; font-size: var(--fs-sm); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-agent-name { order: 2; font-weight: 400; font-size: var(--fs-ui); color: var(--text); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-agent-row > .icon-btn { order: 3; margin-left: auto; width: 22px; height: 22px; min-width: 22px; min-height: 22px; opacity: .38; }
 .wb-agent-row:hover > .icon-btn, .wb-agent-row:focus-within > .icon-btn { opacity: 1; }
 .wb-agent-doing { order: 4; font-size: var(--fs-xs); color: var(--text-3); width: 100%; padding-left: 14px; line-height: 1.45; }
@@ -179,7 +179,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-proj-row { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 7px; transition: background var(--t-micro); min-height: 36px; justify-content: center; }
 .wb-proj-row:hover { background: var(--surface-2); }
 .wb-proj-list li:last-child .wb-proj-row { border-bottom: none; }
-.wb-proj-title { font-weight: 400; font-size: var(--fs-sm); }
+.wb-proj-title { font-weight: 400; font-size: var(--fs-ui); color: var(--text); }
 .wb-proj-next  { font-size: var(--fs-xs); color: var(--text-2); display: flex; gap: var(--s2); }
 .wb-proj-next > .faint { flex: none; white-space: nowrap; }
 

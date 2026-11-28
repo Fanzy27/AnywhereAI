@@ -1,0 +1,341 @@
+/**
+ * Monitor "full information" read tools (worker-session contract §C). Own work.
+ * Covers: source_query multi-source search + event-id cursor paging, source_window_get back-reading processed
+ * windows (done/skipped/failed), and the new source_windows_list filters/pagination/sessionId. Read-only: a
+ * monitor token only ever sees its granted policy tools.
+ */
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { makeEnv, nodeHello, stopShared, ADMIN, type Env } from './helpers.ts'
+import { SourcesService } from '../src/sources/service.ts'
+import { buildWindows, claimWindow, completeWindow } from '../src/extract/windows.ts'
+
+let env: Env
+let svc: SourcesService
+let temp = ''
+const T0 = Date.parse('2026-11-20T10:00:00+08:00')
+
+/** The monitor's read surface after the contract change: `source_windows_list` is grantable next to the old tools. */
+const BOT_TOOLS = ['source_window_get', 'source_query', 'source_windows_list', 'candidate_write', 'window_skip', 'notify_anywhere']
+
+before(async () => {
+  temp = await mkdtemp(join(tmpdir(), 'aa-monitor-tools-'))
+  env = await makeEnv({ AA_DATA_DIR: join(temp, 'data') })
+  svc = new SourcesService(env.db)
+})
+after(async () => {
+  if (env) await env.close()
+  await stopShared()
+  if (temp !== '') await rm(temp, { recursive: true, force: true })
+})
+
+const iso = (ms: number): string => new Date(ms).toISOString()
+
+interface TestSource { id: string; targets: string[] }
+
+/** One source with `subjectCount` monitored subjects — each subject becomes its own window on the next build. */
+const makeSource = async (name: string, subjectCount = 1): Promise<TestSource> => {
+  const slug = name.replace(/[^A-Za-z0-9]/g, '')
+  const targets = Array.from({ length: subjectCount }, (_, i) => `wechat:group:${slug}-${String(i + 1)}`)
+  const created = await svc.create({
+    kind: 'wechat', name, cloudAnalysis: true,
+    monitoring: { mode: 'selected', targets: targets.map((id, i) => ({ id, kind: 'group' as const, label: `${name} 群 ${String(i + 1)}`, enabled: true, note: i === 0 ? '关注交付时间' : '' })) },
+  })
+  return { id: created.source.id, targets }
+}
+
+const ingest = async (src: TestSource, rows: { externalId: string; at: number; text: string; subject?: number }[]): Promise<void> => {
+  const r = await svc.ingest(src.id, {
+    events: rows.map((e) => {
+      const subject = src.targets[e.subject ?? 0] as string
+      return { externalId: e.externalId, occurredAt: iso(e.at), kind: 'message', actor: '张三', conversation: '项目群', text: e.text, subject: { id: subject, kind: 'group', label: '项目群' } }
+    }),
+  })
+  assert.equal(r.filtered, 0, 'test events must pass the monitoring filter')
+  assert.equal(r.accepted, rows.length)
+}
+
+const agentToken = async (agentId: string): Promise<string> => {
+  const code = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true, agentId })
+  const r = await env.auth.pair({
+    protocolVersions: ['1.0'], pairingCode: code.pairingCode,
+    device: { id: 'local-bot', name: 'bot', platform: 'linux', os: { name: 'linux' }, app: { name: 't', version: '0' } },
+    client: { kind: 'node', version: '0' },
+  }, '127.0.0.1')
+  return r.deviceToken
+}
+
+const mcp = async (token: string, body: unknown): Promise<{ status: number; body: any }> => env.http('POST', '/api/v1/mcp', { token, body: { jsonrpc: '2.0', id: 1, ...(body as object) } })
+
+const callTool = async (token: string, name: string, args: Record<string, unknown>): Promise<Record<string, any>> => {
+  const r = await mcp(token, { method: 'tools/call', params: { name, arguments: args } })
+  assert.equal(r.status, 200, JSON.stringify(r.body))
+  return r.body.result.structuredContent as Record<string, any>
+}
+
+/** Push windows left by earlier tests out of the claim queue, so claimWindow() only returns this test's windows. */
+const isolateWindows = async (sourceId: string): Promise<void> => {
+  await env.db.query(`UPDATE source_windows SET state='done' WHERE source_id <> $1 AND state IN ('closed','processing')`, [sourceId])
+}
+
+const hasWindowSessionColumn = async (): Promise<boolean> =>
+  ((await env.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='source_windows' AND column_name='session_id'`)).rows[0]?.n ?? 0) > 0
+
+let monitorToken = ''
+
+test('monitor policy surface: source_windows_list is grantable as a read tool; ungranted tools stay hidden', async () => {
+  monitorToken = await agentToken('bot_monitor_tools')
+  for (const tool of BOT_TOOLS) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_monitor_tools',$1,true,$2)`, [tool, Date.now()])
+  }
+  const list = await mcp(monitorToken, { method: 'tools/list' })
+  assert.equal(list.status, 200, JSON.stringify(list.body))
+  const tools = list.body.result.tools as { name: string; description: string }[]
+  assert.deepEqual(tools.map((t) => t.name).sort(), [...BOT_TOOLS].sort())
+  const windowsTool = tools.find((t) => t.name === 'source_windows_list')
+  assert.ok(windowsTool !== undefined, 'source_windows_list must be visible to the monitor')
+  assert.match(windowsTool!.description, /\[permission: read\]/)
+  // fail closed: a tool that is not granted is neither listed nor callable
+  const query = tools.find((t) => t.name === 'source_query')
+  assert.match(query?.description ?? '', /\[permission: read\]/)
+  const denied = await callTool(monitorToken, 'device_call', { tool: 'fs.read', args: {} })
+  assert.equal(denied['ok'], false)
+  assert.equal(denied['code'], 'E_TOOL_NOT_DECLARED')
+})
+
+test('source_query: cross-source search, filters, and event-id cursor paging', async () => {
+  const a = await makeSource('多源A')
+  const b = await makeSource('多源B')
+  await ingest(a, [
+    { externalId: 'a1', at: T0, text: 'alpha 第一条' },
+    { externalId: 'a2', at: T0 + 60_000, text: 'alpha 第二条' },
+    { externalId: 'a3', at: T0 + 120_000, text: 'alpha 第三条' },
+  ])
+  await ingest(b, [
+    { externalId: 'b1', at: T0 + 180_000, text: 'beta 来自另一个来源' },
+    { externalId: 'b2', at: T0 + 240_000, text: 'beta 第二条' },
+  ])
+
+  // single source keeps the old shape: newest first, no per-event `source` field, no nextCursor on a full page
+  const one = await callTool(monitorToken, 'source_query', { source: a.id, limit: 10 })
+  assert.equal(one['ok'], true, JSON.stringify(one))
+  assert.deepEqual((one['events'] as { id: string }[]).map((e) => e.id), ['a3', 'a2', 'a1'])
+  assert.equal((one['events'] as { source?: string }[])[0]?.source, undefined)
+  assert.equal(one['nextCursor'], undefined)
+
+  // cross-source: both sources in one result, every event says which source it came from
+  const both = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], limit: 10 })
+  assert.equal(both['ok'], true, JSON.stringify(both))
+  const bothEvents = both['events'] as { id: string; source?: string; text: string }[]
+  assert.deepEqual(bothEvents.map((e) => e.id), ['b2', 'b1', 'a3', 'a2', 'a1'])
+  assert.deepEqual([...new Set(bothEvents.map((e) => e.source))].sort(), [a.id, b.id].sort())
+
+  // existing filters keep working across sources
+  const q = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], q: 'beta' })
+  assert.deepEqual((q['events'] as { id: string }[]).map((e) => e.id), ['b2', 'b1'])
+  const since = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], since: iso(T0 + 150_000) })
+  assert.deepEqual((since['events'] as { id: string }[]).map((e) => e.id), ['b2', 'b1'])
+  const bySubject = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], subject: b.targets[0] })
+  assert.deepEqual((bySubject['events'] as { id: string }[]).map((e) => e.id), ['b2', 'b1'])
+
+  // cursor paging: page 1 newest, then strictly older pages using nextCursor; pages are disjoint and complete
+  const p1 = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], limit: 2 })
+  assert.deepEqual((p1['events'] as { id: string }[]).map((e) => e.id), ['b2', 'b1'])
+  assert.equal(typeof p1['nextCursor'], 'number')
+  const p2 = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], limit: 2, cursor: p1['nextCursor'] })
+  assert.deepEqual((p2['events'] as { id: string }[]).map((e) => e.id), ['a3', 'a2'])
+  assert.equal(typeof p2['nextCursor'], 'number')
+  const p3 = await callTool(monitorToken, 'source_query', { sources: [a.id, b.id], limit: 2, cursor: p2['nextCursor'] })
+  assert.deepEqual((p3['events'] as { id: string }[]).map((e) => e.id), ['a1'])
+  assert.equal(p3['nextCursor'], undefined)
+  const seen = [...(p1['events'] as { id: string }[]), ...(p2['events'] as { id: string }[]), ...(p3['events'] as { id: string }[])].map((e) => e.id)
+  assert.equal(new Set(seen).size, seen.length, 'pages must not overlap')
+  assert.deepEqual(seen, ['b2', 'b1', 'a3', 'a2', 'a1'])
+
+  // result-cap safety: a page of long event bodies is trimmed to stay under the tool-result cap, but the cursor
+  // still walks every event exactly once (paging must not silently skip text that capResult trimmed away)
+  const big = await makeSource('长文本源')
+  await ingest(big, Array.from({ length: 12 }, (_, i) => ({ externalId: `big${String(i)}`, at: T0 + i * 1_000, text: `#${String(i)} ` + 'x'.repeat(1_200) })))
+  const walked: string[] = []
+  let cursor: number | undefined
+  for (let i = 0; i < 30; i++) {
+    const page = await callTool(monitorToken, 'source_query', { source: big.id, limit: 20, ...(cursor !== undefined ? { cursor } : {}) })
+    assert.equal(page['ok'], true, JSON.stringify(page))
+    walked.push(...(page['events'] as { id: string }[]).map((e) => e.id))
+    cursor = page['nextCursor'] as number | undefined
+    if (cursor === undefined) break
+  }
+  assert.deepEqual([...walked].sort(), Array.from({ length: 12 }, (_, i) => `big${String(i)}`).sort(), `cursor paging must return every event once, got ${String(walked.length)}`)
+
+  // bounded + validated: exactly one of source/sources, ≤20 sources, limit ≤200
+  const bothArgs = await callTool(monitorToken, 'source_query', { source: a.id, sources: [b.id] })
+  assert.equal(bothArgs['ok'], false)
+  assert.equal(bothArgs['code'], 'E_VALIDATION')
+  const neither = await callTool(monitorToken, 'source_query', {})
+  assert.equal(neither['code'], 'E_VALIDATION')
+  const tooManySources = await callTool(monitorToken, 'source_query', { sources: Array.from({ length: 21 }, (_, i) => `src_${String(i)}`) })
+  assert.equal(tooManySources['code'], 'E_VALIDATION')
+  const tooManyRows = await callTool(monitorToken, 'source_query', { source: a.id, limit: 201 })
+  assert.equal(tooManyRows['code'], 'E_VALIDATION')
+})
+
+test('source_window_get: processed windows (done / skipped / failed) stay readable, read-only', async () => {
+  const c = await makeSource('窗口回看', 3)
+  for (let i = 0; i < 3; i++) {
+    await ingest(c, [{ externalId: `cw${String(i + 1)}`, at: T0 + i * 60_000, text: `回看窗口 ${String(i + 1)} 的原文`, subject: i }])
+  }
+  await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3_600_000)
+  await isolateWindows(c.id)
+  const claimed: string[] = []
+  for (let i = 0; i < 3; i++) {
+    const w = await claimWindow(env.db, T0 + 3_600_000)
+    assert.ok(w !== undefined, 'expected a window to claim')
+    claimed.push(w!.id)
+  }
+
+  // processing windows remain readable (existing behaviour)
+  const processing = await callTool(monitorToken, 'source_window_get', { window: claimed[0] })
+  assert.equal(processing['ok'], true, JSON.stringify(processing))
+  assert.equal((processing['window'] as { state: string }).state, 'processing')
+  assert.equal((processing['events'] as unknown[]).length, 1)
+
+  await completeWindow(env.db, claimed[0] as string, 'done')
+  await completeWindow(env.db, claimed[1] as string, 'skipped')
+  await completeWindow(env.db, claimed[2] as string, 'failed', { error: '模型调用超时' })
+
+  const done = await callTool(monitorToken, 'source_window_get', { window: claimed[0] })
+  assert.equal(done['ok'], true, JSON.stringify(done))
+  assert.equal((done['window'] as { state: string }).state, 'done')
+  assert.equal((done['events'] as { text: string }[]).length, 1)
+  assert.match((done['events'] as { text: string }[])[0]!.text, /回看窗口/)
+
+  const skipped = await callTool(monitorToken, 'source_window_get', { window: claimed[1] })
+  assert.equal(skipped['ok'], true, JSON.stringify(skipped))
+  assert.equal((skipped['window'] as { state: string }).state, 'skipped')
+
+  const failed = await callTool(monitorToken, 'source_window_get', { window: claimed[2] })
+  assert.equal(failed['ok'], true, JSON.stringify(failed))
+  assert.equal((failed['window'] as { state: string }).state, 'failed')
+  assert.match(String((failed['window'] as { last_error: string | null }).last_error), /超时/)
+
+  // strictly read-only: state / processed_at unchanged by the back-read
+  const row = (await env.db.query<{ state: string; processed_at: number | null }>(`SELECT state, processed_at FROM source_windows WHERE id=$1`, [claimed[0]])).rows[0]
+  assert.equal(row?.state, 'done')
+  assert.equal(typeof row?.processed_at, 'number')
+
+  const missing = await callTool(monitorToken, 'source_window_get', { window: 'win_missing' })
+  assert.equal(missing['code'], 'E_NOT_FOUND')
+})
+
+test('source_windows_list: lists processed + pending windows, filters by state/since and pages by cursor', async () => {
+  const d = await makeSource('窗口列表', 3)
+  for (let i = 0; i < 3; i++) {
+    await ingest(d, [{ externalId: `dw${String(i + 1)}`, at: T0 + i * 60_000, text: `列表窗口 ${String(i + 1)}`, subject: i }])
+  }
+  await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3_600_000)
+  const ids = (await env.db.query<{ id: string }>(`SELECT id FROM source_windows WHERE source_id=$1 ORDER BY id`, [d.id])).rows.map((r) => r.id)
+  assert.equal(ids.length, 3)
+  await completeWindow(env.db, ids[0] as string, 'done')
+  await completeWindow(env.db, ids[1] as string, 'skipped')
+  await completeWindow(env.db, ids[2] as string, 'failed', { error: '处理失败示例' })
+
+  const all = await callTool(monitorToken, 'source_windows_list', { source: d.id })
+  assert.equal(all['ok'], true, JSON.stringify(all))
+  const windows = all['windows'] as Record<string, unknown>[]
+  assert.equal(windows.length, 3)
+  for (const w of windows) {
+    assert.equal(typeof w['id'], 'string')
+    assert.equal(w['source'], d.id)
+    assert.equal(typeof w['events'], 'number')
+    assert.equal(typeof w['state'], 'string')
+    assert.equal(typeof w['closedReason'], 'string')
+    assert.equal(typeof w['closedAt'], 'string')
+    assert.ok(w['first'] === null || typeof w['first'] === 'string')
+    assert.ok(w['last'] === null || typeof w['last'] === 'string')
+    assert.ok(w['sessionId'] === undefined || typeof w['sessionId'] === 'string')
+  }
+  assert.deepEqual(windows.map((w) => w['state']).sort(), ['done', 'failed', 'skipped'])
+
+  // state / since filters
+  const doneOnly = await callTool(monitorToken, 'source_windows_list', { source: d.id, state: 'done' })
+  assert.deepEqual((doneOnly['windows'] as { id: string }[]).map((w) => w.id), [ids[0]])
+  const sinceFuture = await callTool(monitorToken, 'source_windows_list', { source: d.id, since: iso(T0 + 9_999_999_999) })
+  assert.equal((sinceFuture['windows'] as unknown[]).length, 0)
+  const sincePast = await callTool(monitorToken, 'source_windows_list', { source: d.id, since: iso(T0) })
+  assert.equal((sincePast['windows'] as unknown[]).length, 3)
+
+  // cursor = offset from the previous page; pages are disjoint and cover every window once
+  const page1 = await callTool(monitorToken, 'source_windows_list', { source: d.id, limit: 2 })
+  assert.equal((page1['windows'] as unknown[]).length, 2)
+  assert.equal(typeof page1['nextCursor'], 'number')
+  const page2 = await callTool(monitorToken, 'source_windows_list', { source: d.id, limit: 2, cursor: page1['nextCursor'] })
+  assert.equal((page2['windows'] as unknown[]).length, 1)
+  assert.equal(page2['nextCursor'], undefined)
+  const pageIds = [...(page1['windows'] as { id: string }[]), ...(page2['windows'] as { id: string }[])].map((w) => w.id)
+  assert.equal(new Set(pageIds).size, 3, 'pages must not overlap')
+  assert.deepEqual([...pageIds].sort(), [...ids].sort())
+
+  // bounded + validated filters are structured errors, never crashes
+  const badState = await callTool(monitorToken, 'source_windows_list', { source: d.id, state: 'bogus' })
+  assert.equal(badState['ok'], false)
+  assert.equal(badState['code'], 'E_VALIDATION')
+  const badLimit = await callTool(monitorToken, 'source_windows_list', { source: d.id, limit: 51 })
+  assert.equal(badLimit['code'], 'E_VALIDATION')
+
+  // sessionId surfaces once the worker-session column exists (migration by teammate B); on an older DB it is absent
+  if (await hasWindowSessionColumn()) {
+    await env.db.query(`UPDATE source_windows SET session_id=$2 WHERE id=$1`, [ids[0], 'ses_window_done'])
+    const withSession = await callTool(monitorToken, 'source_windows_list', { source: d.id, state: 'done' })
+    assert.equal((withSession['windows'] as { sessionId?: string }[])[0]?.sessionId, 'ses_window_done')
+    await env.db.query(`UPDATE source_windows SET session_id=NULL WHERE id=$1`, [ids[0]])
+  } else {
+    assert.ok(windows.every((w) => w['sessionId'] === undefined))
+  }
+})
+
+test('chief session pickers ignore a monitor Bot’s worker sessions (window conversations, not its main one)', async () => {
+  const paired = await env.pairDevice('monitor-worker-scope')
+  const agent = 'ag_monitor_scoped'
+  await env.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-worker-scope', 1, [{
+    id: agent, name: '监控员', kind: 'server-bot', state: 'idle', engine: { runtime: 'claude' },
+    capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+  }]) as never)
+  const now = Date.now()
+  // The main conversation is older; a worker window conversation is the newest session for this exact device+agent.
+  await env.db.query(
+    `INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, privacy, kind, created_at, last_at, worker)
+     VALUES ($1,$2,$3,'监控员主会话','idle','device','normal','normal',$4,$5,false), ($6,$2,$3,'监控窗口 abcd1234','idle','chief','normal','normal',$4,$7,true)`,
+    ['ses_mon_main', agent, paired.deviceId, now - 60_000, now - 30_000, 'ses_mon_window', now],
+  )
+  // agent_ask with only an agent id selects the newest session: it must be the main one, never the window session.
+  const asked = await callTool(ADMIN, 'agent_ask', { agent, mode: 'digest', question: '最近做了什么' })
+  assert.equal(asked['ok'], true, JSON.stringify(asked))
+  assert.equal(asked['session_id'], 'ses_mon_main')
+  // agent_sessions (an ordinary conversation list) hides worker sessions.
+  const listed = await callTool(ADMIN, 'agent_sessions', { agent })
+  assert.equal(listed['ok'], true, JSON.stringify(listed))
+  assert.deepEqual((listed['sessions'] as { id: string }[]).map((s) => s.id), ['ses_mon_main'])
+  // agent_list session counts also exclude worker conversations.
+  const agents = await callTool(ADMIN, 'agent_list', { agent, include_models: false })
+  assert.equal(agents['ok'], true, JSON.stringify(agents))
+  const listedAgent = (agents['agents'] as { id: string; sessions: number; active_sessions: number }[]).find((a) => a.id === agent)
+  assert.equal(listedAgent?.sessions, 1)
+  assert.equal(listedAgent?.active_sessions, 0)
+
+  // Worker sessions are not valid Chief dispatch/ask targets: their context belongs to the monitor worker service,
+  // which fills it only through hub.deliver (see the worker-session contract §A). Lifecycle tools stay allowed.
+  const sent = await callTool(ADMIN, 'agent_send', { session: 'ses_mon_window', message: 'ping', request_id: 'req-worker-guard' })
+  assert.equal(sent['ok'], false)
+  assert.equal(sent['code'], 'E_VALIDATION')
+  assert.equal((sent['details'] as { reason?: string }).reason, 'worker_session')
+  const askedWorker = await callTool(ADMIN, 'agent_ask', { session: 'ses_mon_window', question: '窗口原文', mode: 'digest' })
+  assert.equal(askedWorker['ok'], false)
+  assert.equal(askedWorker['code'], 'E_VALIDATION')
+  assert.equal((askedWorker['details'] as { reason?: string }).reason, 'worker_session')
+  // The main conversation stays readable through the same explicit-session path.
+  const askedMain = await callTool(ADMIN, 'agent_ask', { session: 'ses_mon_main', question: '主会话最近做了什么', mode: 'digest' })
+  assert.equal(askedMain['ok'], true, JSON.stringify(askedMain))
+})

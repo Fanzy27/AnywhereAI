@@ -14,5 +14,7 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('snapshot_required'), reason: z.string().max(200), asOfSeq: Seq }),
   looseObject({ type: z.literal('closing'), reason: z.string().max(200) }),
   looseObject({ type: z.literal('device_presence'), deviceId: Id, online: z.boolean(), revision: Seq.optional(), at: z.number().int().optional() }),
+  /** Something that waits on the user (candidate / proposal / acceptance) was created or decided: clients refetch their inbox lists. Carries no payload on purpose. */
+  looseObject({ type: z.literal('inbox_changed'), at: z.number().int().optional() }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

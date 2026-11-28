@@ -29,6 +29,7 @@ interface ElectronBridge {
   onCapture(cb: () => void): () => void
   onNavigate(cb: (hash: string) => void): () => void
   openExternal(url: string): void
+  writeClipboard?(text: string): void
 }
 interface CapacitorGlobal {
   isNativePlatform?: () => boolean
@@ -109,6 +110,12 @@ export async function scheduleReminders(list: Reminder[]): Promise<number> {
 export const onNativeCapture = (cb: () => void) => window.aaNative?.onCapture(cb) ?? (() => {})
 export const onNativeNavigate = (cb: (hash: string) => void) => window.aaNative?.onNavigate(cb) ?? (() => {})
 export function openExternal(url: string) { if (window.aaNative) window.aaNative.openExternal(url); else window.open(url, '_blank', 'noopener') }
+
+/** Copy text through the shell bridge when present (the renderer clipboard API can be unavailable). */
+export function writeClipboard(text: string): boolean {
+  try { if (window.aaNative?.writeClipboard) { window.aaNative.writeClipboard(text); return true } } catch { /* fall through */ }
+  return false
+}
 
 /** Mobile: status-bar text colour follows the theme (dark UI → light icons). */
 /**
