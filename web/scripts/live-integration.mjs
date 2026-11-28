@@ -14,7 +14,7 @@ const load = async (rel) => {
   const out = await build({ entryPoints: [fileURLToPath(new URL(rel, import.meta.url))], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent' })
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
-const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts'), ATT = await load('../src/lib/api/attachments.ts')
+const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts'), ATT = await load('../src/lib/api/attachments.ts'), AUT = await load('../src/lib/api/autonomy.ts'), EXT = await load('../src/lib/api/extraction.ts')
 const proto = await P.loadProtocol()
 const Nav = await load('../../packages/docs/src/navDoc.ts')
 
@@ -247,6 +247,30 @@ try {
   } finally {
     await new Promise((r) => pushServer.close(r))
   }
+
+  // Iteration 3: autonomy summary, device/agent chief-tier endpoints (with full vs read scope), and extraction inbox confirmations
+  const autSum = await AUT.fetchAutonomySummary(7, web)
+  assert.equal(autSum.windowDays, 7)
+  assert.equal(autSum.calibration.approvalRate, null)
+  const fakeAutDev = autSum.devices.find((d) => d.deviceId === fake.id)
+  assert.ok(fakeAutDev && fakeAutDev.agents.some((a) => a.agentId === 'agent-1'))
+  await assert.rejects(AUT.updateDeviceChiefTier(fake.id, 'act', webRo), (e) => e.code === 'E_FORBIDDEN')
+  const devTierRes = await AUT.updateDeviceChiefTier(fake.id, 'act', adminClient)
+  assert.equal(devTierRes.tier, 'act')
+  const agTierRes = await AUT.updateAgentDeviceTier(fake.id, 'agent-1', 'read', adminClient)
+  assert.equal(agTierRes.tier, 'read')
+  assert.equal(agTierRes.inherited, false)
+  const autAfter = await AUT.fetchAutonomySummary(7, web)
+  const fakeAutAfter = autAfter.devices.find((d) => d.deviceId === fake.id)
+  assert.equal(fakeAutAfter.chiefTier, 'act')
+  assert.equal(fakeAutAfter.agents.find((a) => a.agentId === 'agent-1')?.tier, 'read')
+  assert.equal(fakeAutAfter.agents.find((a) => a.agentId === 'agent-1')?.inherited, false)
+  await AUT.updateAgentDeviceTier(fake.id, 'agent-1', null, adminClient)
+  const autInherited = await AUT.fetchAutonomySummary(7, web)
+  assert.equal(autInherited.devices.find((d) => d.deviceId === fake.id)?.agents.find((a) => a.agentId === 'agent-1')?.inherited, true)
+  const extInbox = EXT.parseExtractionInbox(await web.get('/api/v1/extraction/inbox'))
+  assert.ok(Array.isArray(extInbox.confirmations))
+  ok('Iteration 3: autonomy/summary + per-device/agent chief-tier + E_FORBIDDEN + extraction/inbox confirmations')
 
   ws.close()
   console.log(`\n${n} integration checks passed`)

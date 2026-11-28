@@ -11,6 +11,10 @@ import {
   ProtocolError, LIMITS, Id, tierAtLeast, isRetryable, TaskStateSchema, type AgentDecl, type PermissionTier, type AgentToolError, type JsonValue, type AskMode, type DeliverWhen,
   type ToolDecl, type ErrorCode,
 } from '@anywhereai/protocol'
+import {
+  parseTodos, applyTodoPatch, TODO_STATES, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm,
+  type PackId, type ResetScope, type TodoItem, type TodoState,
+} from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
 import type { Db } from '../db/pool.ts'
 import type { Config } from '../config.ts'
@@ -37,6 +41,10 @@ import { newId } from '../util/ids.ts'
 import { forbiddenTarget, loadPolicy, resolveLevel, autoAppliedToday } from '../extract/policy.ts'
 import { emitTaskCandidate } from '../extract/notify.ts'
 import { timelineSink } from '../docs/timeline.ts'
+import { commit, SYSTEM_SESSION } from '../docs/commit.ts'
+import { ApprovalStore } from '../docs/approvals.ts'
+import { getDoc } from '../docs/query.ts'
+import { requestSessionConfirmation } from './confirmations.ts'
 
 import type { BrowserService } from '../browser/service.ts'
 export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined }
@@ -240,14 +248,14 @@ export class ToolRouter {
       t('agent_transcript', 'Bounded view of a session: per turn the query and FINAL reply text from the digest ledger. For full raw turns, char_offset paging, tool call outputs, or cross-session search, use session_outline / session_read / session_grep. Hub database only.', 'read',
         z.object({ session: Id, tail: z.number().int().min(1).max(50).optional(), turns: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional(), around: z.number().int().min(0).optional(),
           grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(24_000).default(12_000) }), (c, a) => this.agentTranscript(c, a), DRILLDOWN_CAP),
-      t('agent_stop', 'Stop the running turn of a session you started. Sessions started by the user need their confirmation (not available): ask the user.', 'act',
+      t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
       t('session_open', 'Open a new or resumed session on a device (writes=true takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models.', 'act',
         z.object({ ...ModelPick, agent: Id, device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().default(false), task: Id.optional(),
           mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
       t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
         z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
-      t('session_archive', 'Archive a session you started.', 'act', z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
+      t('session_archive', 'Archive a session. Sessions started by Chief/worker archive immediately; user-started sessions create a confirmation card in the user inbox.', 'act', z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
       t('task_create', 'Create a task (queued).', 'act',
         z.object({ title: z.string().min(1).max(500), goal: z.string().max(20_000).default(''), done_when: z.array(z.string().max(2_000)).max(50).default([]), agent: Id.optional(), device: Id.optional(), request_id: RequestId.optional() }), (c, a) => this.taskCreate(c, a)),
       t('task_update', "Update a task (state, progress, result, add_session). 'done' only through task_accept.", 'act',
@@ -664,6 +672,62 @@ export class ToolRouter {
             needsUserDecision: a['needs_user_decision'] as string[],
           })
         }),
+
+      // ── starter packs (read-only diff + dry-run/confirmed atomic reset) ──────────────────────────────────
+      t('pack_list', 'List available starter packs and identify the current pack in the Vault.', 'read',
+        z.object({ lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packListCall(c, a)),
+      t('pack_diff', 'Diff current Vault documents against a starter pack (missing / modified / same). User-created docs are ignored.', 'read',
+        z.object({ pack: z.string().min(1).max(40).optional(), lang: z.enum(['zh', 'en']).default('zh') }), (c, a) => this.packDiffCall(c, a)),
+      t('pack_reset', 'Restore starter pack documents (home, guides, or all-pack-docs). Dry-run unless confirm=true; returns undo_id on commit.', 'act',
+        z.object({
+          scope: z.enum(['home', 'guides', 'all-pack-docs']),
+          pack: z.string().min(1).max(40).optional(),
+          overwrite_starter: z.boolean().default(false),
+          confirm: z.boolean().default(false),
+          lang: z.enum(['zh', 'en']).default('zh'),
+          request_id: RequestId.optional(),
+        }), (c, a) => this.packResetCall(c, a)),
+
+      // ── markdown todo lifecycle & session binding ─────────────────────────────────────────────────────────
+      t('todo_list', 'List Markdown todos across Vault documents with filters (state, done, project, doc_path, q, due_before, due_after).', 'read',
+        z.object({
+          state: z.enum(TODO_STATES as [string, ...string[]]).optional(),
+          done: z.boolean().optional(),
+          project: z.string().max(200).optional(),
+          doc_path: z.string().max(400).optional(),
+          q: z.string().max(200).optional(),
+          due_before: z.string().max(20).optional(),
+          due_after: z.string().max(20).optional(),
+          limit: z.number().int().min(1).max(100).default(50),
+        }), (c, a) => this.todoListCall(c, a)),
+      t('todo_launch', 'Launch an agent session for a Markdown todo, deliver its prompt, bind a platform task, and patch the todo line to running.', 'act',
+        z.object({
+          todo_id: z.string().min(1).max(100),
+          doc_path: z.string().max(400).optional(),
+          agent: Id.optional(),
+          device: Id.optional(),
+          cwd: z.string().min(1).max(4096).optional(),
+          writes: z.boolean().default(true),
+          mode: z.enum(['new', 'resume', 'attach']).optional(),
+          session: Id.optional(),
+          message: z.string().max(20_000).optional(),
+          ...ModelPick,
+          request_id: RequestId.optional(),
+        }), (c, a) => this.todoLaunchCall(c, a)),
+      t('todo_mark', 'Update a Markdown todo state/blocked_reason/result. Agents cannot mark a todo done (use state="review").', 'act',
+        z.object({
+          todo_id: z.string().min(1).max(100),
+          doc_path: z.string().max(400).optional(),
+          state: z.enum(['open', 'ready', 'review', 'blocked', 'done', 'cancelled']),
+          reason: z.string().max(2_000).optional(),
+          result: z.string().max(4_000).optional(),
+        }), (c, a) => this.todoMarkCall(c, a)),
+      t('todo_unbind', 'Unbind a Markdown todo from its active session and downgrade active state to ready without stopping the session.', 'act',
+        z.object({
+          todo_id: z.string().min(1).max(100),
+          doc_path: z.string().max(400).optional(),
+          session_id: Id.optional(),
+        }), (c, a) => this.todoUnbindCall(c, a)),
     ]
   }
 
@@ -725,14 +789,21 @@ export class ToolRouter {
     if (this.calls.size > 1_000) for (const [k, v] of this.calls) if (v.every((x) => x <= t - 60_000)) this.calls.delete(k)
   }
 
-  async tierOf(deviceId: string): Promise<PermissionTier> {
+  async tierOf(deviceId: string, agentId?: string): Promise<PermissionTier> {
+    if (agentId !== undefined) {
+      const ov = await this.d.hub.db.query<{ tier: PermissionTier }>(
+        `SELECT tier FROM agent_device_tiers WHERE device_id=$1 AND agent_id=$2`,
+        [deviceId, agentId],
+      )
+      if (ov.rows[0]?.tier !== undefined) return ov.rows[0].tier
+    }
     const r = await this.d.hub.db.query<{ tier: PermissionTier }>(`SELECT tier FROM device_agent_tier WHERE device_id=$1`, [deviceId])
     return r.rows[0]?.tier ?? this.d.cfg.AA_CHIEF_DEFAULT_TIER
   }
-  private async needTier(deviceId: string | null, need: PermissionTier, what: string): Promise<void> {
+  private async needTier(deviceId: string | null, need: PermissionTier, what: string, agentId?: string): Promise<void> {
     if (!deviceId) return
-    const have = await this.tierOf(deviceId)
-    if (!tierAtLeast(have, need)) throw new ProtocolError('E_FORBIDDEN', `the user has granted the Chief "${have}" on this device; ${what} needs "${need}"`, { deviceId, tier: have, required: need })
+    const have = await this.tierOf(deviceId, agentId)
+    if (!tierAtLeast(have, need)) throw new ProtocolError('E_FORBIDDEN', `the user has granted the Chief "${have}" on this device; ${what} needs "${need}"`, { deviceId, ...(agentId !== undefined ? { agentId } : {}), tier: have, required: need })
   }
 
   private async devices(): Promise<DevRow[]> {
@@ -808,10 +879,10 @@ export class ToolRouter {
       if (a.device && dev.id !== a.device) continue
       const online = this.hub.isOnline(dev.id)
       if (!online && !a.include_offline) continue
-      if (!tierAtLeast(await this.tierOf(dev.id), 'read')) continue
       for (const d of dev.node_hello?.agents ?? []) {
         if (a.agent && d.id !== a.agent) continue
         if (a.kind && d.kind !== a.kind) continue
+        if (!tierAtLeast(await this.tierOf(dev.id, d.id), 'read')) continue
         const state = online ? d.state : 'offline'
         if (a.state && state !== a.state) continue
         const n = counts.get(`${dev.id}|${d.id}`)
@@ -842,7 +913,7 @@ export class ToolRouter {
 
   private async agentSessions(c: Ctx, a: { agent: string; device?: string; active?: boolean; cwd?: string; task?: string; limit: number }): Promise<Record<string, unknown>> {
     const { dev } = await this.resolveAgent(a.agent, a.device)
-    await this.needTier(dev.id, 'read', 'listing sessions')
+    await this.needTier(dev.id, 'read', 'listing sessions', a.agent)
     // worker sessions are short-lived window conversations; ordinary lists never include them
     const w = [`s.device_id = $1`, `s.agent_id = $2`, `s.kind = 'normal'`, `s.worker = false`]; const args: unknown[] = [dev.id, a.agent]
     if (a.active === true) w.push(`s.state IN ('running','waiting_user','queued')`); else if (a.active === false) w.push(`s.state = 'idle'`); else w.push(`s.state <> 'archived'`)
@@ -863,14 +934,14 @@ export class ToolRouter {
   private async agentDigest(c: Ctx, a: { session?: string; agent?: string; device?: string; cwd?: string; task?: string; topic?: string; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; since?: number; limit: number; detail: 'head' | 'entries' | 'full' }): Promise<Record<string, unknown>> {
     if (a.session) {
       const s = await this.session(a.session)
-      await this.needTier(s.device_id, 'read', 'reading the digest')
+      await this.needTier(s.device_id, 'read', 'reading the digest', s.agent_id)
       if (s.privacy === 'private' && a.detail === 'full') throw new ProtocolError('E_PRIVATE', 'detail=full is not available for a private session', { sessionId: s.id })
     }
     const res = await this.d.digest.query({ session: a.session, agent: a.agent, device: a.device, cwd: a.cwd, task: a.task, q: a.topic, state: a.state, since: a.since, limit: a.limit, detail: a.detail })
     const devs = new Map((await this.devices()).map((d) => [d.id, d]))
     const items: DigestItem[] = []
     for (const it of res.items) {
-      if (it.head.deviceId && !tierAtLeast(await this.tierOf(it.head.deviceId), 'read')) continue
+      if (it.head.deviceId && !tierAtLeast(await this.tierOf(it.head.deviceId, it.head.agentId), 'read')) continue
       items.push(it)
     }
     void c
@@ -882,7 +953,7 @@ export class ToolRouter {
 
   private async sessionOutlineCall(c: Ctx, a: { session: string; offset_turn: number; limit: number }): Promise<Record<string, unknown>> {
     const s = await this.session(a.session)
-    await this.needTier(s.device_id, 'read', 'reading session outline')
+    await this.needTier(s.device_id, 'read', 'reading session outline', s.agent_id)
     this.noPrivate(s, 'session_outline')
     void c
     return sessionOutline(this.hub.db, s, { offsetTurn: a.offset_turn, limit: a.limit })
@@ -894,7 +965,7 @@ export class ToolRouter {
     include_tools: boolean; include_reasoning: boolean; include_subagents: boolean
   }): Promise<Record<string, unknown>> {
     const s = await this.session(a.session)
-    await this.needTier(s.device_id, 'read', 'reading session content')
+    await this.needTier(s.device_id, 'read', 'reading session content', s.agent_id)
     this.noPrivate(s, 'session_read')
     void c
     return sessionRead(this.hub.db, s, {
@@ -919,16 +990,17 @@ export class ToolRouter {
   }): Promise<Record<string, unknown>> {
     if (a.session) {
       const s = await this.session(a.session)
-      await this.needTier(s.device_id, 'read', 'searching session content')
+      await this.needTier(s.device_id, 'read', 'searching session content', s.agent_id)
       this.noPrivate(s, 'session_grep')
     }
     const tierCache = new Map<string, boolean>()
-    const canReadDevice = async (deviceId: string | null): Promise<boolean> => {
+    const canReadDevice = async (deviceId: string | null, agentId?: string): Promise<boolean> => {
       if (!deviceId) return true
-      const cached = tierCache.get(deviceId)
+      const cacheKey = `${deviceId}\u0000${agentId ?? ''}`
+      const cached = tierCache.get(cacheKey)
       if (cached !== undefined) return cached
-      const ok = tierAtLeast(await this.tierOf(deviceId), 'read')
-      tierCache.set(deviceId, ok)
+      const ok = tierAtLeast(await this.tierOf(deviceId, agentId), 'read')
+      tierCache.set(cacheKey, ok)
       return ok
     }
     void c
@@ -955,7 +1027,7 @@ export class ToolRouter {
 
   private async agentTranscript(c: Ctx, a: { session: string; tail?: number; turns?: [number, number]; around?: number; grep?: string; include_tools: boolean; max_chars: number }): Promise<Record<string, unknown>> {
     const s = await this.session(a.session)
-    await this.needTier(s.device_id, 'read', 'reading a transcript')
+    await this.needTier(s.device_id, 'read', 'reading a transcript', s.agent_id)
     this.noPrivate(s, 'agent_transcript')
     const w = [`session_id = $1`]; const args: unknown[] = [s.id]
     if (a.turns) { args.push(a.turns[0], a.turns[1]); w.push(`turn BETWEEN $2 AND $3`) }
@@ -1073,9 +1145,9 @@ export class ToolRouter {
         dev = r.dev; decl = r.decl; agentId = a.agent
       }
       const deviceId = sess?.device_id ?? dev?.id ?? null
-      await this.needTier(deviceId, 'act', 'dispatching work')
+      await this.needTier(deviceId, 'act', 'dispatching work', agentId)
       if (sess) this.noPrivate(sess, 'agent_send')
-      if (a.writes) await this.needTier(deviceId, 'act', 'a write session')
+      if (a.writes) await this.needTier(deviceId, 'act', 'a write session', agentId)
       // 2) task
       let task: Awaited<ReturnType<TaskService['get']>>
       if (a.task) {
@@ -1173,7 +1245,7 @@ export class ToolRouter {
       }
       this.rejectWorkerSession(sess, 'agent_ask')
       const dev = await this.deviceOf(sess.device_id)
-      await this.needTier(sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking')
+      await this.needTier(sess.device_id, a.allow_tools ? 'act' : 'read', a.allow_tools ? 'asking with tools' : 'asking', sess.agent_id)
       this.noPrivate(sess, 'agent_ask')
       // budget (durable: counted from the ledger)
       const asked = (await this.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM message_ledger WHERE actor=$1 AND tool='agent_ask' AND kind='intent' AND at > $2`, [c.actor, this.now() - 3_600_000])).rows[0]?.n ?? 0
@@ -1259,16 +1331,43 @@ export class ToolRouter {
   }
 
   // ── lifecycle tools ───────────────────────────────────────────────────────────────────────────────────────
-  /** Sessions the user started are theirs: the Chief may stop/archive only what it started itself (no confirmation channel exists yet). */
-  private ownedByChief(s: SessionRow, what: string): void {
-    if (s.started_by !== 'chief') throw new ProtocolError('E_FORBIDDEN', `${what} of a session the user started needs the user's confirmation; ask the user`, { sessionId: s.id, startedBy: s.started_by })
+  private async requestConfirmation(c: Ctx, s: SessionRow, action: 'agent_stop' | 'session_archive', reason: string, dropQueue: boolean): Promise<Record<string, unknown>> {
+    const confirmation = await requestSessionConfirmation(
+      this.hub.db,
+      { sessionId: s.id, action, reason, dropQueue, requestedBy: c.actor },
+      this.now(),
+    )
+    const isNormal = s.privacy === 'normal'
+    const actionLabel = action === 'agent_stop' ? '停止' : '归档'
+    const title = isNormal ? `待你确认：${actionLabel}会话「${s.title || s.id}」` : `待你确认：${actionLabel}隐私会话`
+    const body = isNormal
+      ? `Anywhere 请求${actionLabel}你发起的会话${reason ? `（原因：${reason}）` : ''}，请前往收件箱确认。`
+      : `Anywhere 请求${actionLabel}一个隐私会话，请前往收件箱确认。`
+    await this.hub.notifications?.create({
+      kind: 'approval_waiting',
+      title: title.slice(0, 200),
+      body: body.slice(0, 500),
+      ref: confirmation.id,
+      priority: 85,
+      agentId: 'chief',
+    }).catch(() => undefined)
+    return {
+      ok: true,
+      confirmation_required: true,
+      confirmation_id: confirmation.id,
+      status: 'pending',
+      session_id: s.id,
+      action,
+    }
   }
 
   private async agentStop(c: Ctx, a: { session: string; reason: string; drop_queue: boolean; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
       const s = await this.session(a.session)
-      await this.needTier(s.device_id, 'act', 'stopping a session')
-      this.ownedByChief(s, 'stopping')
+      await this.needTier(s.device_id, 'act', 'stopping a session', s.agent_id)
+      if (s.started_by !== 'chief' && s.worker !== true) {
+        return this.requestConfirmation(c, s, 'agent_stop', a.reason, a.drop_queue)
+      }
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_stop', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
       const intent = await this.d.ledger.intent(lc, a.reason, { drop_queue: a.drop_queue })
       try {
@@ -1282,7 +1381,7 @@ export class ToolRouter {
   private async sessionOpen(c: Ctx, a: { agent: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes: boolean; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
       const { dev, decl } = await this.resolveAgent(a.agent, a.device)
-      await this.needTier(dev.id, 'act', 'opening a session')
+      await this.needTier(dev.id, 'act', 'opening a session', a.agent)
       if (decl.state === 'unavailable' || decl.state === 'needs_login') throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
       if (a.mode !== 'new' && !a.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engine_ref')
       if (a.task) { const t = await this.d.tasks.get(a.task); if (!t) throw new ProtocolError('E_NOT_FOUND', 'task not found'); if (TERMINAL.has(t.state)) throw new ProtocolError('E_TODO_CLOSED', `task is ${t.state}`) }
@@ -1311,7 +1410,7 @@ export class ToolRouter {
     return this.idem(c, a.request_id, a, async () => {
       const s = await this.session(a.session)
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-      await this.needTier(s.device_id, 'act', 'resuming a session')
+      await this.needTier(s.device_id, 'act', 'resuming a session', s.agent_id)
       this.noPrivate(s, 'session_resume')
       if (!s.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'the session has no engine session id, so it cannot be resumed')
       if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
@@ -1329,8 +1428,10 @@ export class ToolRouter {
   private async sessionArchive(c: Ctx, a: { session: string; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
       const s = await this.session(a.session)
-      await this.needTier(s.device_id, 'act', 'archiving a session')
-      this.ownedByChief(s, 'archiving')
+      await this.needTier(s.device_id, 'act', 'archiving a session', s.agent_id)
+      if (s.started_by !== 'chief' && s.worker !== true) {
+        return this.requestConfirmation(c, s, 'session_archive', '归档会话', false)
+      }
       const lc: LedgerCtx = { actor: c.actor, tool: 'session_archive', sessionId: s.id, agentId: s.agent_id, deviceId: s.device_id ?? undefined, requestId: a.request_id }
       const intent = await this.d.ledger.intent(lc, `archive ${s.id}`)
       try {
@@ -1382,6 +1483,431 @@ export class ToolRouter {
     const { task, from } = await this.d.tasks.accept(a.task, a.evidence, a.result)
     this.d.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted`, ...(task.result ? { replySummary: task.result.slice(0, 1000) } : {}) })
     return { task: snake(task) as JsonValue, from_state: from }
+  }
+
+  // ── starter packs ─────────────────────────────────────────────────────────────────────────────────────────
+  private async loadVaultDocsMap(): Promise<{ bodies: Record<string, string>; revisions: Map<string, number> }> {
+    const rows = (await this.hub.db.query<{ path: string; body: string; revision: number }>(`SELECT path, body, revision FROM documents`)).rows
+    const bodies: Record<string, string> = {}
+    const revisions = new Map<string, number>()
+    for (const r of rows) {
+      bodies[r.path] = r.body
+      revisions.set(r.path, r.revision)
+    }
+    return { bodies, revisions }
+  }
+
+  private inferCurrentPack(docs: Readonly<Record<string, string | undefined>>): PackId {
+    const norm = (s: string | undefined): string => (s ?? '').replace(/\r\n?/g, '\n').replace(/\s+$/, '')
+    const home = norm(docs['system/home'])
+    if (home) {
+      for (const id of PACK_IDS) {
+        const p = packById(id)
+        if (p && (home === norm(p.home.zh) || home === norm(p.home.en))) return id
+      }
+    }
+    if (docs['courses/timetable'] !== undefined || docs['courses/assignments'] !== undefined) return 'student'
+    if (docs['knowledge/reading-list'] !== undefined) return 'researcher'
+    if (docs['knowledge/runbook'] !== undefined) return 'developer'
+    return 'general'
+  }
+
+  private async packListCall(c: Ctx, a: { lang: 'zh' | 'en' }): Promise<Record<string, unknown>> {
+    void c
+    const { bodies } = await this.loadVaultDocsMap()
+    const current = this.inferCurrentPack(bodies)
+    return { current, packs: packList(a.lang, current) }
+  }
+
+  private async packDiffCall(c: Ctx, a: { pack?: string; lang: 'zh' | 'en' }): Promise<Record<string, unknown>> {
+    void c
+    const { bodies } = await this.loadVaultDocsMap()
+    const targetPack = a.pack ?? this.inferCurrentPack(bodies)
+    if (!packById(targetPack)) throw new ProtocolError('E_PACK_UNKNOWN', `unknown starter pack: ${targetPack}`, { pack: targetPack, known: [...PACK_IDS] })
+    return { pack: targetPack, lang: a.lang, entries: diffAgainstPack(targetPack, bodies, a.lang) }
+  }
+
+  private async packResetCall(c: Ctx, a: {
+    scope: ResetScope
+    pack?: string
+    overwrite_starter: boolean
+    confirm: boolean
+    lang: 'zh' | 'en'
+    request_id?: string
+  }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const { bodies, revisions } = await this.loadVaultDocsMap()
+      const currentPack = this.inferCurrentPack(bodies)
+      const targetPack = a.pack ?? currentPack
+      if (!packById(targetPack)) throw new ProtocolError('E_PACK_UNKNOWN', `unknown starter pack: ${targetPack}`, { pack: targetPack, known: [...PACK_IDS] })
+      if (targetPack !== currentPack && a.scope !== 'all-pack-docs') {
+        throw new ProtocolError('E_PACK_SCOPE', `switching from "${currentPack}" to "${targetPack}" requires scope="all-pack-docs"`, { current: currentPack, target: targetPack, scope: a.scope })
+      }
+      const plan = resetPlan(targetPack, a.scope, bodies, a.lang, { overwriteStarter: a.overwrite_starter })
+      if (!a.confirm) {
+        return {
+          dry_run: true,
+          pack: targetPack,
+          scope: a.scope,
+          writes: plan.writes.map(({ path, kind, status, added, removed }) => ({ path, kind, status, added, removed })),
+          unchanged: plan.unchanged,
+          kept_starter: plan.keptStarter,
+          needs_confirm: needsConfirm(plan),
+        }
+      }
+      if (plan.writes.length === 0) {
+        return { ok: true, pack: targetPack, scope: a.scope, written: [], unchanged: plan.unchanged, kept_starter: plan.keptStarter }
+      }
+      const approvals = new ApprovalStore(this.now)
+      const { token } = approvals.mint(SYSTEM_SESSION, plan.writes.map((w) => ({ path: w.path, body: w.body })))
+      const res = await commit({
+        session: SYSTEM_SESSION,
+        lang: a.lang,
+        source: 'human',
+        description: `pack_reset ${targetPack} ${a.scope}`,
+        approvalToken: token,
+        writes: plan.writes.map((w) => ({ path: w.path, body: w.body, base_revision: revisions.get(w.path) ?? 0 })),
+      }, {
+        db: this.hub.db,
+        approvals,
+        emit: timelineSink(this.hub.store),
+        ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
+        now: this.now,
+      })
+      if (!res.ok) {
+        throw new ProtocolError(res.code as ErrorCode, `pack_reset commit failed: ${res.code}`, { issues: res.issues as unknown as JsonValue })
+      }
+      return {
+        ok: true,
+        pack: targetPack,
+        scope: a.scope,
+        written: plan.writes.map((w) => w.path),
+        unchanged: plan.unchanged,
+        kept_starter: plan.keptStarter,
+        ...(res.changeset_id ? { undo_id: res.changeset_id } : {}),
+      }
+    })
+  }
+
+  // ── markdown todo lifecycle & session binding ─────────────────────────────────────────────────────────────
+  private async locateTodo(todoId: string, docPath?: string): Promise<{ doc: { path: string; body: string; lang: 'zh' | 'en'; revision: number }; todo: TodoItem }> {
+    if (docPath !== undefined) {
+      const doc = await getDoc(this.hub.db, docPath)
+      if (!doc) throw new ProtocolError('E_TODO_NOT_FOUND', `todo document "${docPath}" not found`, { todoId, docPath })
+      const hit = parseTodos(doc.path, doc.body).find((t) => t.id === todoId)
+      if (!hit) throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todoId}" not found in "${docPath}"`, { todoId, docPath })
+      return { doc: { path: doc.path, body: doc.body, lang: doc.lang, revision: doc.revision }, todo: hit }
+    }
+    const rows = (await this.hub.db.query<{ path: string; body: string; lang: 'zh' | 'en'; revision: number }>(
+      `SELECT path, body, lang, revision FROM documents WHERE body LIKE '%- [%' ORDER BY updated_at DESC, path LIMIT 500`,
+    )).rows
+    for (const r of rows) {
+      const hit = parseTodos(r.path, r.body).find((t) => t.id === todoId)
+      if (hit) return { doc: r, todo: hit }
+    }
+    throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todoId}" not found in vault documents`, { todoId })
+  }
+
+  private async todoListCall(c: Ctx, a: {
+    state?: TodoState
+    done?: boolean
+    project?: string
+    doc_path?: string
+    q?: string
+    due_before?: string
+    due_after?: string
+    limit: number
+  }): Promise<Record<string, unknown>> {
+    void c
+    const rows = a.doc_path !== undefined
+      ? (await (async () => { const d = await getDoc(this.hub.db, a.doc_path!); return d ? [{ path: d.path, body: d.body }] : [] })())
+      : (await this.hub.db.query<{ path: string; body: string }>(
+          `SELECT path, body FROM documents WHERE body LIKE '%- [%' ORDER BY updated_at DESC, path LIMIT 500`,
+        )).rows
+    const needleQ = a.q?.trim().toLowerCase()
+    const needleProj = a.project?.trim().toLowerCase()
+    const out: Record<string, unknown>[] = []
+    for (const r of rows) {
+      const defaultProject = r.path.startsWith('projects/') ? r.path.split('/').slice(1).join('/').replace(/\/(log|decisions)$/, '') : undefined
+      for (const t of parseTodos(r.path, r.body, defaultProject ? { defaultProject } : {})) {
+        const effState = t.state ?? (t.done ? 'done' : 'open')
+        if (a.state !== undefined && effState !== a.state) continue
+        if (a.done !== undefined && t.done !== a.done) continue
+        if (needleProj && (t.project ?? '').toLowerCase() !== needleProj && !r.path.toLowerCase().startsWith(`projects/${needleProj}`)) continue
+        if (needleQ && !t.text.toLowerCase().includes(needleQ) && !(t.notes ?? '').toLowerCase().includes(needleQ)) continue
+        if (a.due_before !== undefined && (!t.due || t.due > a.due_before)) continue
+        if (a.due_after !== undefined && (!t.due || t.due < a.due_after)) continue
+        out.push({
+          id: t.id,
+          doc_path: r.path,
+          line: t.doc?.line ?? null,
+          text: t.text,
+          done: t.done,
+          state: effState,
+          ...(t.due ? { due: t.due } : {}),
+          ...(t.priority ? { priority: t.priority } : {}),
+          ...(t.project ? { project: t.project } : {}),
+          ...(t.sensitive ? { sensitive: true } : {}),
+          ...(t.detailDoc ? { detail_doc: t.detailDoc } : {}),
+          ...(t.activeSessionId ? { active_session_id: t.activeSessionId } : {}),
+          ...(t.taskId ? { task_id: t.taskId } : {}),
+          ...(t.sessionIds?.length ? { session_ids: t.sessionIds } : {}),
+          ...(t.blockedReason ? { blocked_reason: t.blockedReason } : {}),
+          ...(t.resultSummary ? { result_summary: t.resultSummary } : {}),
+        })
+        if (out.length >= a.limit) return { todos: out }
+      }
+    }
+    return { todos: out }
+  }
+
+  private async todoLaunchCall(c: Ctx, a: {
+    todo_id: string
+    doc_path?: string
+    agent?: string
+    device?: string
+    cwd?: string
+    writes: boolean
+    mode?: 'new' | 'resume' | 'attach'
+    session?: string
+    message?: string
+    model?: string
+    effort?: string
+    request_id?: string
+  }): Promise<Record<string, unknown>> {
+    return this.idem(c, a.request_id, a, async () => {
+      const { doc, todo } = await this.locateTodo(a.todo_id, a.doc_path)
+      if (todo.done || todo.state === 'done' || todo.state === 'cancelled') {
+        throw new ProtocolError('E_TODO_CLOSED', `todo is ${todo.done ? 'done' : todo.state}`, { todoId: todo.id })
+      }
+      const mode = a.mode ?? todo.launch?.mode ?? 'new'
+      if (todo.activeSessionId && mode !== 'attach') {
+        const activeRow = (await this.hub.db.query<{ id: string; state: string }>(`SELECT id, state FROM sessions WHERE id=$1`, [todo.activeSessionId])).rows[0]
+        if (activeRow && activeRow.state !== 'archived') {
+          throw new ProtocolError('E_ALREADY_LAUNCHED', 'todo already has an active bound session', { todoId: todo.id, sessionId: activeRow.id })
+        }
+      }
+
+      let dev: DevRow
+      let decl: AgentDecl | undefined
+      let agentId: string
+      let sessionId: string
+      let resumeEngineRef: string | undefined
+
+      if (mode === 'attach') {
+        const targetId = a.session ?? todo.launch?.sessionId ?? todo.activeSessionId
+        if (!targetId) throw new ProtocolError('E_VALIDATION', 'session is required when mode="attach"')
+        const s = await this.session(targetId)
+        if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'target session is archived')
+        this.rejectWorkerSession(s, 'todo_launch')
+        this.noPrivate(s, 'todo_launch')
+        const foundDev = await this.deviceOf(s.device_id)
+        if (!foundDev) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+        dev = foundDev
+        agentId = s.agent_id
+        decl = this.declOf(dev, agentId)
+        sessionId = s.id
+      } else {
+        let resumeTarget: SessionRow | undefined
+        if (mode === 'resume') {
+          const targetId = a.session ?? todo.launch?.sessionId ?? todo.activeSessionId
+          if (targetId) {
+            resumeTarget = await this.session(targetId)
+            if (!resumeTarget.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'target session has no engine_ref to resume')
+            resumeEngineRef = resumeTarget.engine_ref
+          }
+        }
+        const agentPick = a.agent ?? resumeTarget?.agent_id ?? todo.launch?.agentId
+        const devicePick = a.device ?? resumeTarget?.device_id ?? todo.launch?.deviceId
+        if (!agentPick) throw new ProtocolError('E_VALIDATION', 'agent is required to launch a todo')
+        const resolved = await this.resolveAgent(agentPick, devicePick)
+        dev = resolved.dev
+        decl = resolved.decl
+        agentId = decl.id
+        if (decl.state === 'unavailable' || decl.state === 'needs_login') {
+          throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
+        }
+        sessionId = ''
+      }
+
+      if (todo.sensitive === true && (decl?.kind === 'server-bot' || decl?.kind === 'super')) {
+        throw new ProtocolError('E_FORBIDDEN', 'sensitive todos cannot be launched on server agents; choose a local device agent', { todoId: todo.id, agentId })
+      }
+      await this.needTier(dev.id, 'act', 'launching a todo', agentId)
+
+      let pick: { model?: string; effort?: string } = {}
+      if (a.model !== undefined || a.effort !== undefined) {
+        if (mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only when opening a new session')
+        pick = await resolveModelEffort(this.hub, dev.id, agentId, a.model, a.effort)
+      }
+
+      const task = await this.d.tasks.create(c.actor, {
+        title: todo.text,
+        goal: todo.notes ?? todo.text,
+        doneWhen: todo.acceptance ?? [],
+        agentId,
+        deviceId: dev.id,
+        origin: 'chief',
+      })
+
+      if (mode !== 'attach') {
+        const cwd = a.cwd ?? todo.launch?.cwd
+        const writes = a.writes ?? todo.launch?.writes ?? true
+        const opened = await this.hub.openSession({
+          deviceId: dev.id,
+          agentId,
+          mode: mode === 'resume' ? 'resume' : 'new',
+          ...(cwd ? { cwd } : {}),
+          title: `☑ ${todo.text}`.slice(0, 40),
+          writes,
+          taskId: task.id,
+          ...(resumeEngineRef ? { engineRef: resumeEngineRef } : {}),
+          ...pick,
+          startedBy: 'chief',
+        })
+        sessionId = opened.session.id
+      } else {
+        await this.hub.db.query(`UPDATE sessions SET task_id = COALESCE(task_id, $2) WHERE id = $1`, [sessionId, task.id])
+      }
+
+      const defaultPromptParts = [
+        `请完成以下待办（来自 ${doc.path}，id=${todo.id}）：`,
+        `- 任务：${todo.text}`,
+        ...(todo.detailDoc ? [`- 详细说明文档：[[${todo.detailDoc}]]`] : []),
+        ...(todo.notes ? [`- 背景与补充：\n${todo.notes}`] : []),
+        ...(todo.acceptance?.length ? [`- 验收标准：\n${todo.acceptance.map((x) => `  - ${x}`).join('\n')}`] : []),
+        ...(todo.links?.length ? [`- 关联文档：${todo.links.map((l) => `[[${l}]]`).join(' ')}`] : []),
+      ]
+      const promptText = a.message?.trim() ? a.message : defaultPromptParts.join('\n')
+      const cmid = a.request_id
+        ? 'chief:todo:' + createHash('sha256').update(c.actor + '\0' + a.request_id).digest('hex').slice(0, 36)
+        : undefined
+      const delivered = await this.hub.deliver(sessionId, {
+        text: promptText,
+        when: 'now',
+        ...(cmid ? { clientMessageId: cmid } : {}),
+        origin: { kind: 'automation', source: 'chief' },
+      })
+      if (delivered.landed === 'rejected') {
+        throw new ProtocolError('E_INPUT_REJECTED', delivered.reason ?? 'runtime refused todo prompt', { code: delivered.code ?? null })
+      }
+      await this.d.tasks.bindSession(task.id, sessionId)
+
+      const nextSessionIds = [...new Set([...(todo.sessionIds ?? []), sessionId])]
+      const nextBody = applyTodoPatch(
+        doc.body,
+        todo.id,
+        { state: 'running', taskId: task.id, activeSessionId: sessionId, sessionIds: nextSessionIds },
+        { docPath: doc.path, lang: doc.lang },
+      )
+      const committed = await commit({
+        session: SYSTEM_SESSION,
+        lang: doc.lang,
+        source: 'human',
+        description: `todo_launch ${todo.id}`,
+        writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
+      }, {
+        db: this.hub.db,
+        emit: timelineSink(this.hub.store),
+        ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
+        now: this.now,
+      })
+      if (!committed.ok) {
+        throw new ProtocolError(committed.code as ErrorCode, `todo_launch failed to update ${doc.path}: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
+      }
+
+      return {
+        ok: true,
+        todo_id: todo.id,
+        doc_path: doc.path,
+        session_id: sessionId,
+        task_id: task.id,
+        queued: delivered.queued,
+        landed: delivered.landed,
+        ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
+      }
+    })
+  }
+
+  private async todoMarkCall(c: Ctx, a: {
+    todo_id: string
+    doc_path?: string
+    state: 'open' | 'ready' | 'review' | 'blocked' | 'done' | 'cancelled'
+    reason?: string
+    result?: string
+  }): Promise<Record<string, unknown>> {
+    void c
+    if (a.state === 'done') {
+      throw new ProtocolError('E_FORBIDDEN', 'agents cannot mark a todo done; use state="review"')
+    }
+    const { doc, todo } = await this.locateTodo(a.todo_id, a.doc_path)
+    const patch: Partial<TodoItem> = {
+      state: a.state,
+      blockedReason: a.state === 'blocked' ? (a.reason ?? todo.blockedReason ?? 'blocked') : undefined,
+      ...(a.result !== undefined ? { resultSummary: a.result } : {}),
+      ...(a.state === 'cancelled' ? { activeSessionId: undefined } : {}),
+    }
+    const nextBody = applyTodoPatch(doc.body, todo.id, patch, { docPath: doc.path, lang: doc.lang })
+    const committed = await commit({
+      session: SYSTEM_SESSION,
+      lang: doc.lang,
+      source: 'human',
+      description: `todo_mark ${todo.id} -> ${a.state}`,
+      writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
+    }, {
+      db: this.hub.db,
+      emit: timelineSink(this.hub.store),
+      ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
+      now: this.now,
+    })
+    if (!committed.ok) {
+      throw new ProtocolError(committed.code as ErrorCode, `todo_mark commit failed: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
+    }
+    return {
+      ok: true,
+      todo_id: todo.id,
+      doc_path: doc.path,
+      state: a.state,
+      ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
+    }
+  }
+
+  private async todoUnbindCall(c: Ctx, a: { todo_id: string; doc_path?: string; session_id?: string }): Promise<Record<string, unknown>> {
+    void c
+    const { doc, todo } = await this.locateTodo(a.todo_id, a.doc_path)
+    if (a.session_id !== undefined && todo.activeSessionId && todo.activeSessionId !== a.session_id) {
+      throw new ProtocolError('E_CONFLICT', 'todo is bound to a different session', { todoId: todo.id, activeSessionId: todo.activeSessionId })
+    }
+    const curState = todo.state ?? (todo.done ? 'done' : 'open')
+    const nextState: TodoState = curState === 'launching' || curState === 'running' || curState === 'waiting_user' ? 'ready' : curState
+    const nextBody = applyTodoPatch(
+      doc.body,
+      todo.id,
+      { activeSessionId: undefined, state: nextState },
+      { docPath: doc.path, lang: doc.lang },
+    )
+    const committed = await commit({
+      session: SYSTEM_SESSION,
+      lang: doc.lang,
+      source: 'human',
+      description: `todo_unbind ${todo.id}`,
+      writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
+    }, {
+      db: this.hub.db,
+      emit: timelineSink(this.hub.store),
+      ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
+      now: this.now,
+    })
+    if (!committed.ok) {
+      throw new ProtocolError(committed.code as ErrorCode, `todo_unbind commit failed: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
+    }
+    return {
+      ok: true,
+      todo_id: todo.id,
+      doc_path: doc.path,
+      state: nextState,
+      ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
+    }
   }
 }
 

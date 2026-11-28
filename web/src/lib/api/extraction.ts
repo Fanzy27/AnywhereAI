@@ -141,7 +141,7 @@ export interface PolicyRule {
   threshold: number
   dailyCap: number
 }
-export interface ExtractionPolicy { sourceId: string; defaultLevel: PolicyLevel; rules: PolicyRule[]; updatedAt?: number }
+export interface ExtractionPolicy { sourceId: string; defaultLevel: PolicyLevel; rules: PolicyRule[]; dailyCap?: number; updatedAt?: number }
 export interface PolicyUpdateInput { preset?: PolicyPreset; defaultLevel?: PolicyLevel; rules?: PolicyRule[]; dailyCap?: number }
 
 export interface SourceAnalysis {
@@ -191,7 +191,31 @@ export interface SourceWindow {
 }
 
 export interface CandidateQuery { status?: CandidateStatus; kind?: CandidateKind; source?: string; limit?: number }
-export interface ExtractionInboxData { candidates: Candidate[]; proposals: Proposal[]; acceptances: Acceptance[] }
+export type ConfirmationAction = 'agent_stop' | 'session_archive'
+export type ConfirmationStatus = 'pending' | 'approved' | 'rejected' | 'expired'
+export interface SessionConfirmation {
+  id: string
+  sessionId: string
+  action: ConfirmationAction
+  reason: string
+  dropQueue: boolean
+  requestedBy: string
+  status: ConfirmationStatus
+  decisionReason?: string
+  createdAt: number
+  decidedAt?: number
+  decidedBy?: string
+  sessionTitle: string
+  sessionState: string
+  privacy: 'normal' | 'private' | 'sensitive'
+  agentId: string
+  deviceId: string | null
+  deviceName?: string
+}
+export interface ExtractionInboxData { candidates: Candidate[]; proposals: Proposal[]; acceptances: Acceptance[]; confirmations?: SessionConfirmation[] }
+
+export interface ConfirmationDecisionBody { action: 'approve' | 'reject'; reason?: string }
+export interface ConfirmationDecisionResult { ok: boolean; confirmation?: SessionConfirmation; code?: string }
 
 export interface CandidateDecisionBody { action: 'approve' | 'reject'; reason?: string; payload?: unknown; expectedTitle?: string }
 export interface CandidateDecisionResult { ok: boolean; candidateId?: string; changesetId?: string; diff?: CandidateDiff; candidate?: Candidate }
@@ -439,10 +463,54 @@ function parseAcceptanceList(raw: unknown): Acceptance[] {
   return list.flatMap((x) => parseAcceptance(x) ?? [])
 }
 
-/** `{candidates, proposals, acceptances}` → typed lists (malformed rows dropped). */
+const confirmActionOf = (v: unknown): ConfirmationAction | undefined =>
+  v === 'agent_stop' || v === 'session_archive' ? v : undefined
+const confirmStatusOf = (v: unknown): ConfirmationStatus =>
+  v === 'approved' || v === 'rejected' || v === 'expired' ? v : 'pending'
+const privacyOf = (v: unknown): 'normal' | 'private' | 'sensitive' =>
+  v === 'private' || v === 'sensitive' ? v : 'normal'
+
+export function parseConfirmation(raw: unknown): SessionConfirmation | undefined {
+  if (!isObj(raw)) return undefined
+  const id = str(raw.id), sessionId = str(raw.sessionId), action = confirmActionOf(raw.action)
+  if (!id || !sessionId || !action) return undefined
+  const privacy = privacyOf(raw.privacy)
+  const rawTitle = typeof raw.sessionTitle === 'string' ? raw.sessionTitle : ''
+  return {
+    id,
+    sessionId,
+    action,
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    dropQueue: raw.dropQueue === true,
+    requestedBy: str(raw.requestedBy) ?? 'chief',
+    status: confirmStatusOf(raw.status),
+    ...(str(raw.decisionReason) ? { decisionReason: str(raw.decisionReason) as string } : {}),
+    createdAt: num(raw.createdAt) ?? 0,
+    ...(num(raw.decidedAt) !== undefined ? { decidedAt: num(raw.decidedAt) as number } : {}),
+    ...(str(raw.decidedBy) ? { decidedBy: str(raw.decidedBy) as string } : {}),
+    sessionTitle: privacy === 'normal' ? rawTitle : '',
+    sessionState: str(raw.sessionState) ?? 'idle',
+    privacy,
+    agentId: str(raw.agentId) ?? '',
+    deviceId: str(raw.deviceId) ?? null,
+    ...(str(raw.deviceName) ? { deviceName: str(raw.deviceName) as string } : {}),
+  }
+}
+
+function parseConfirmationList(raw: unknown): SessionConfirmation[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.confirmations) ? raw.confirmations : []
+  return list.flatMap((x) => parseConfirmation(x) ?? [])
+}
+
+/** `{candidates, proposals, acceptances, confirmations}` → typed lists (malformed rows dropped). */
 export function parseExtractionInbox(raw: unknown): ExtractionInboxData {
-  if (!isObj(raw)) return { candidates: [], proposals: [], acceptances: [] }
-  return { candidates: parseCandidateList(raw.candidates), proposals: parseProposalList(raw.proposals), acceptances: parseAcceptanceList(raw.acceptances) }
+  if (!isObj(raw)) return { candidates: [], proposals: [], acceptances: [], confirmations: [] }
+  return {
+    candidates: parseCandidateList(raw.candidates),
+    proposals: parseProposalList(raw.proposals),
+    acceptances: parseAcceptanceList(raw.acceptances),
+    confirmations: parseConfirmationList(raw.confirmations),
+  }
 }
 
 function parseDiff(raw: unknown): CandidateDiff {
@@ -495,10 +563,12 @@ function parsePolicyRule(raw: unknown): PolicyRule | undefined {
 
 export function parsePolicy(raw: unknown, sourceId: string): ExtractionPolicy {
   const o = isObj(raw) ? raw : {}
+  const cap = num(o.dailyCap)
   return {
     sourceId: str(o.sourceId) ?? sourceId,
     defaultLevel: policyLevelOf(o.defaultLevel) ?? 'approve',
     rules: arr(o.rules).flatMap((x) => parsePolicyRule(x) ?? []),
+    ...(cap !== undefined ? { dailyCap: cap } : {}),
     ...(num(o.updatedAt) !== undefined ? { updatedAt: num(o.updatedAt) as number } : {}),
   }
 }
@@ -667,7 +737,7 @@ export const taskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data
 /** Task candidates whose assessment failed (`needs_review`): need the user to Retry or Ignore. */
 export const failedTaskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'needs_review')
 export const extractionPendingCount = (data: ExtractionInboxData): number =>
-  candidateCardsOf(data).length + taskCandidatesOf(data).length + failedTaskCandidatesOf(data).length + data.proposals.length + data.acceptances.length
+  candidateCardsOf(data).length + taskCandidatesOf(data).length + failedTaskCandidatesOf(data).length + data.proposals.length + data.acceptances.length + (data.confirmations?.length ?? 0)
 
 /** ApiError code (or E_NETWORK for a transport failure) — the same convention the live pages use. */
 export const errorCodeOf = (e: unknown): string => (isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.message) ? e.message : 'E_NETWORK')
@@ -740,6 +810,18 @@ export async function decideAcceptance(id: string, body: AcceptanceDecisionBody)
   return isObj(raw) && raw.ok === true
 }
 
+/** Approve or reject a Chief request to stop or archive a user-started session. */
+export async function decideSessionConfirmation(id: string, body: ConfirmationDecisionBody): Promise<ConfirmationDecisionResult> {
+  const raw = await hubClient.post<unknown>(`/api/v1/session-confirmations/${seg(id)}/decide`, body)
+  if (!isObj(raw)) throw decisionError('session confirmation')
+  const confirmation = parseConfirmation(raw.confirmation)
+  return {
+    ok: raw.ok === true,
+    ...(confirmation ? { confirmation } : {}),
+    ...(str(raw.code) ? { code: str(raw.code) as string } : {}),
+  }
+}
+
 export async function getAnalysis(sourceId: string): Promise<SourceAnalysis> {
   const raw = await hubClient.get<unknown>(`/api/v1/sources/${seg(sourceId)}/analysis`)
   return parseAnalysis(raw, sourceId)
@@ -783,7 +865,7 @@ export async function retryWindow(id: string): Promise<boolean> {
 /** Fallback reconciler only: the hub pushes `inbox_changed` the moment a candidate / proposal / acceptance is created or decided. */
 export const EXTRACTION_POLL_MS = 30_000
 const PUSH_DEBOUNCE_MS = 150
-const EMPTY_INBOX = (): ExtractionInboxData => ({ candidates: [], proposals: [], acceptances: [] })
+const EMPTY_INBOX = (): ExtractionInboxData => ({ candidates: [], proposals: [], acceptances: [], confirmations: [] })
 
 export interface LiveExtractionInbox {
   data: ExtractionInboxData
@@ -860,7 +942,7 @@ class ExtractionStore {
   private stop(): void {
     this.teardown?.(); this.teardown = null
     this.inflight = null; this.again = false
-    if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || this.snap.loading || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, error: null })
+    if (this.snap.data.candidates.length || this.snap.data.proposals.length || this.snap.data.acceptances.length || (this.snap.data.confirmations?.length ?? 0) || this.snap.loading || this.snap.error) this.set({ data: EMPTY_INBOX(), loading: false, error: null })
   }
 
   private schedule(): void {
@@ -882,8 +964,9 @@ class ExtractionStore {
           candidates: reuseRows(prev.data.candidates, next.candidates) as Candidate[],
           proposals: reuseRows(prev.data.proposals, next.proposals) as Proposal[],
           acceptances: reuseRows(prev.data.acceptances, next.acceptances) as Acceptance[],
+          confirmations: reuseRows(prev.data.confirmations ?? [], next.confirmations ?? []) as SessionConfirmation[],
         }
-        const unchanged = data.candidates === prev.data.candidates && data.proposals === prev.data.proposals && data.acceptances === prev.data.acceptances
+        const unchanged = data.candidates === prev.data.candidates && data.proposals === prev.data.proposals && data.acceptances === prev.data.acceptances && data.confirmations === (prev.data.confirmations ?? [])
         this.everLoaded = true; this.lastAt = Date.now()
         if (!unchanged || prev.loading || prev.error) this.set({ data: unchanged ? prev.data : data, loading: false, error: null })
       } catch (e) {

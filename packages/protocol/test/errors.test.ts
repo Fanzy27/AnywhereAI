@@ -29,6 +29,19 @@ test('codes are stable English constants, statuses are valid HTTP errors', () =>
 test('design-doc codes from super-agent-tools §8 are present', () => {
   for (const c of ['E_PRIVATE', 'E_BUDGET', 'E_WAITING_LOOP', 'E_TODO_CLOSED', 'E_ASK_TIMEOUT', 'E_INPUT_REJECTED', 'E_SESSION_NOT_FOUND', 'E_NO_AGENT', 'E_AGENT_UNAVAILABLE', 'E_NO_ENGINE_REF', 'E_SESSION_BOUND_ELSEWHERE']) assert.ok(isKnownErrorCode(c), c)
 })
+test('iteration 3 pack and todo error codes have expected HTTP status and retryable=false', () => {
+  const cases = {
+    E_PACK_UNKNOWN: 404,
+    E_PACK_SCOPE: 400,
+    E_TODO_NOT_FOUND: 404,
+    E_ALREADY_LAUNCHED: 409,
+  } as const
+  for (const [code, http] of Object.entries(cases)) {
+    assert.ok(isKnownErrorCode(code), code)
+    assert.equal(httpStatusOf(code), http, `${code} http`)
+    assert.equal(isRetryable(code), false, `${code} retryable`)
+  }
+})
 test('unknown code (newer peer) parses and is treated conservatively', () => {
   const e = ErrorObjectSchema.parse({ code: 'E_FUTURE_THING', message: 'x', extra: 1 })
   assert.equal(e.code, 'E_FUTURE_THING'); assert.equal((e as Record<string, unknown>).extra, 1)

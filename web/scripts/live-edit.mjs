@@ -56,6 +56,44 @@ ok('three-way merge: edits on different lines both apply; the same line conflict
   assert.equal(L.merge3(base, 'a\nb\nc\nd\ne', 'a\nb\nc\nd\nf'), null)   // both appended: order unknown
   assert.equal(L.merge3(base, 'a\nB\nc\nd', 'a\nb\nc\nd\nz'), 'a\nB\nc\nd\nz')
 })
+ok('multi-hunk merge3: disjoint multi-hunk edits, convergent identical hunks, and overlap/insert conflicts', () => {
+  const base = 'L1\nL2\nL3\nL4\nL5\nL6'
+  // mine edits L2 & L5, theirs edits L3 in between (interleaved disjoint hunks)
+  assert.equal(
+    L.merge3(base, 'L1\nM2\nL3\nL4\nM5\nL6', 'L1\nL2\nT3\nL4\nL5\nL6'),
+    'L1\nM2\nT3\nL4\nM5\nL6',
+  )
+  // both sides insert and delete in disjoint regions
+  assert.equal(
+    L.merge3(base, 'L1\nM_ins\nL2\nL3\nL4\nL5', 'L1\nL2\nL3\nT4\nL5\nL6\nT_end'),
+    'L1\nM_ins\nL2\nL3\nT4\nL5\nT_end',
+  )
+  // convergent identical hunk on L2 + disjoint edit on L5
+  assert.equal(
+    L.merge3(base, 'L1\nSAME\nL3\nL4\nM5\nL6', 'L1\nSAME\nL3\nL4\nL5\nL6'),
+    'L1\nSAME\nL3\nL4\nM5\nL6',
+  )
+  // convergent identical insertion at same line + disjoint edit
+  assert.equal(
+    L.merge3(base, 'L1\nINS\nL2\nL3\nL4\nL5\nL6', 'L1\nINS\nL2\nL3\nT4\nL5\nL6'),
+    'L1\nINS\nL2\nL3\nT4\nL5\nL6',
+  )
+  // differing insertions at exact same line -> null
+  assert.equal(
+    L.merge3(base, 'L1\nINS_M\nL2\nL3\nL4\nL5\nL6', 'L1\nINS_T\nL2\nL3\nL4\nL5\nL6'),
+    null,
+  )
+  // overlapping multi-line replacement vs inner insertion -> null
+  assert.equal(
+    L.merge3(base, 'L1\nL2\nINS\nL3\nL4\nL5\nL6', 'L1\nREPLACED_23\nL4\nL5\nL6'),
+    null,
+  )
+  // one overlapping hunk among multiple disjoint hunks still returns null
+  assert.equal(
+    L.merge3(base, 'L1\nM2\nL3\nL4\nM5\nL6', 'L1\nT2\nL3\nL4\nL5\nL6'),
+    null,
+  )
+})
 ok('relocate finds the block nearest to where it was', () => {
   assert.equal(L.relocate(['x', 'p', 'y', 'p'], ['p'], 3), 3)
   assert.equal(L.relocate(['new', 'x', 'p'], ['p'], 1), 2)

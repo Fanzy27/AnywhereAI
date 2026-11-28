@@ -77,22 +77,67 @@ export function attachmentBlobPath(rootDir: string, sha256: string): string {
   return join(rootDir, sha256.slice(0, 2), sha256)
 }
 
-export async function purgeExpiredAttachments(db: Db, dataDir: string, now = Date.now()): Promise<number> {
-  const rootDir = join(dataDir, 'attachments')
-  const del = await db.query<{ sha256: string }>(
-    `DELETE FROM attachments WHERE expires_at IS NOT NULL AND expires_at < $1 RETURNING sha256`,
-    [now],
-  )
-  const count = del.rowCount ?? 0
-  if (count === 0) return 0
-  const uniqueHashes = [...new Set(del.rows.map((r) => r.sha256))]
-  for (const sha of uniqueHashes) {
-    const stillUsed = await db.query(`SELECT 1 FROM attachments WHERE sha256=$1 LIMIT 1`, [sha])
-    if ((stillUsed.rowCount ?? 0) === 0) {
-      await unlink(attachmentBlobPath(rootDir, sha)).catch(() => undefined)
+const ATTACHMENT_LOCK_NS = 727_009
+const shaQueues = new Map<string, Promise<unknown>>()
+
+function withShaLock<T>(sha256: string, fn: () => Promise<T>): Promise<T> {
+  const prev = shaQueues.get(sha256) ?? Promise.resolve()
+  const run = prev.catch(() => undefined).then(fn)
+  const settled = run.then(() => undefined, () => undefined)
+  shaQueues.set(sha256, settled)
+  void settled.finally(() => {
+    if (shaQueues.get(sha256) === settled) shaQueues.delete(sha256)
+  })
+  return run
+}
+
+async function ensureBlobOnDisk(dest: string, data: Buffer): Promise<void> {
+  let haveBlob = false
+  try {
+    const st = await stat(dest)
+    haveBlob = st.isFile() && st.size === data.length
+  } catch { /* write below */ }
+  if (!haveBlob) {
+    await mkdir(dirname(dest), { recursive: true })
+    const tmp = `${dest}.tmp-${randomBytes(6).toString('hex')}`
+    try {
+      await writeFile(tmp, data, { mode: 0o600 })
+      await rename(tmp, dest)
+    } catch (e) {
+      await unlink(tmp).catch(() => undefined)
+      throw e
     }
   }
-  return count
+}
+
+export async function purgeExpiredAttachments(db: Db, dataDir: string, now = Date.now()): Promise<number> {
+  const rootDir = join(dataDir, 'attachments')
+  return db.tx(async (tx) => {
+    const expired = (await tx.query<{ sha256: string }>(
+      `SELECT DISTINCT sha256 FROM attachments WHERE expires_at IS NOT NULL AND expires_at < $1 ORDER BY sha256`,
+      [now],
+    )).rows
+    if (expired.length === 0) return 0
+    for (const { sha256 } of expired) {
+      await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+    }
+    const del = await tx.query<{ sha256: string }>(
+      `DELETE FROM attachments WHERE expires_at IS NOT NULL AND expires_at < $1 RETURNING sha256`,
+      [now],
+    )
+    const count = del.rowCount ?? 0
+    if (count === 0) return 0
+    const uniqueHashes = [...new Set(del.rows.map((r) => r.sha256))].sort()
+    for (const sha of uniqueHashes) {
+      await withShaLock(sha, async () => {
+        const stillUsed = await tx.query(`SELECT 1 FROM attachments WHERE sha256=$1 LIMIT 1`, [sha])
+        if ((stillUsed.rowCount ?? 0) === 0) {
+          await unlink(attachmentBlobPath(rootDir, sha)).catch(() => undefined)
+        }
+      })
+    }
+    return count
+  })
 }
 
 export class AttachmentStore {
@@ -142,39 +187,32 @@ export class AttachmentStore {
     const name = sanitizeAttachmentName(input.name)
     const sha256 = createHash('sha256').update(input.data).digest('hex')
     const dest = this.blobPath(sha256)
-
-    let haveBlob = false
-    try {
-      const st = await stat(dest)
-      haveBlob = st.isFile() && st.size === input.data.length
-    } catch { /* write below */ }
-
-    if (!haveBlob) {
-      await mkdir(dirname(dest), { recursive: true })
-      const tmp = `${dest}.tmp-${randomBytes(6).toString('hex')}`
-      try {
-        await writeFile(tmp, input.data, { mode: 0o600 })
-        await rename(tmp, dest)
-      } catch (e) {
-        await unlink(tmp).catch(() => undefined)
-        throw e
-      }
-    }
-
-    let boundSessionId: string | null = null
-    if (input.sessionId) {
-      const s = await this.db.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
-      if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
-    }
-
     const id = newId('att')
     const now = this.now()
     const expiresAt = now + this.cfg.AA_RAW_RETENTION_DAYS * 86_400_000
-    await this.db.query(
-      `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [id, sha256, name, kind, mediaType, input.data.length, boundSessionId, input.createdBy ?? null, now, expiresAt],
-    )
+
+    await this.db.tx(async (tx) => {
+      await tx.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [ATTACHMENT_LOCK_NS, sha256])
+      await withShaLock(sha256, async () => {
+        await ensureBlobOnDisk(dest, input.data)
+
+        let boundSessionId: string | null = null
+        if (input.sessionId) {
+          const s = await tx.query(`SELECT 1 FROM sessions WHERE id=$1`, [input.sessionId])
+          if ((s.rowCount ?? 0) > 0) boundSessionId = input.sessionId
+        }
+
+        await tx.query(
+          `INSERT INTO attachments(id, sha256, name, kind, media_type, size_bytes, session_id, created_by, created_at, expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [id, sha256, name, kind, mediaType, input.data.length, boundSessionId, input.createdBy ?? null, now, expiresAt],
+        )
+
+        if (!this.blobExists(sha256)) {
+          await ensureBlobOnDisk(dest, input.data)
+        }
+      })
+    })
 
     return {
       id,

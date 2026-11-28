@@ -30,6 +30,7 @@ const ATT = await load('../src/lib/api/attachments.ts')
 const JOIN = await load('../src/lib/api/join.ts')
 const WP = await load('../src/lib/webPush.ts')
 const SP = await load('../src/features/chat/sessionPreview.ts')
+const AUT = await load('../src/lib/api/autonomy.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -657,7 +658,7 @@ await ok('extraction: inbox payload is read through kind guards; malformed rows 
   assert.deepEqual([doc.target.path, doc.target.base_revision, doc.patch.op, doc.patch.text, doc.why], ['knowledge/a', 2, 'append', '- x', 'w'])
   assert.equal(X.todoPayloadOf(inbox.candidates[0].payload), undefined)
   assert.equal(X.docPatchPayloadOf({ target: {} }), undefined)
-  assert.deepEqual(X.parseExtractionInbox(null), { candidates: [], proposals: [], acceptances: [] })
+  assert.deepEqual(X.parseExtractionInbox(null), { candidates: [], proposals: [], acceptances: [], confirmations: [] })
 })
 await ok('extraction: E_ANALYSIS_UNAVAILABLE messages map to a concrete cause for the source page', () => {
   assert.equal(X.analysisUnavailableReason('source is paused'), 'paused')
@@ -1509,6 +1510,59 @@ await ok('Iteration 2: extractConnectCodeFromUrl + isWebPushSupported + VAPID ke
   const b64 = WP.arrayBufferToBase64Url(raw.buffer)
   const back = WP.urlBase64ToUint8Array(b64)
   assert.deepEqual([...back], [...raw])
+})
+
+await ok('Iteration 3: autonomy summary parser & API helpers + confirmation cards + privacy masking', async () => {
+  const empty = AUT.parseAutonomySummary(null)
+  assert.equal(empty.windowDays, 7)
+  assert.equal(empty.calibration.reviewedTotal, 0)
+  assert.equal(empty.calibration.approvalRate, null)
+  assert.deepEqual(empty.sources, [])
+  assert.deepEqual(empty.devices, [])
+
+  const parsed = AUT.parseAutonomySummary({
+    windowDays: 7,
+    calibration: { reviewedTotal: 4, approvedCount: 3, approvalRate: 75, autoAppliedCount: 2, autoUndoneCount: 1, acceptancesAccepted: 1, acceptancesRejected: 0 },
+    sources: [{ sourceId: 'src_1', name: 'Email', kind: 'imap', paused: false, cloudAnalysis: true, policy: { sourceId: 'src_1', defaultLevel: 'approve', rules: [{ zone: 'journal', level: 'auto_append', threshold: 0.85, dailyCap: 15 }], dailyCap: 15 } }],
+    devices: [{ deviceId: 'dev_1', name: 'MacBook', platform: 'macos', online: true, chiefTier: 'read', agents: [{ agentId: 'claude', name: 'Claude', kind: 'cli', tier: 'act', inherited: false }] }],
+  })
+  assert.equal(parsed.calibration.approvalRate, 75)
+  assert.equal(parsed.sources[0].policy.dailyCap, 15)
+  assert.equal(parsed.devices[0].agents[0].tier, 'act')
+  assert.equal(parsed.devices[0].agents[0].inherited, false)
+
+  const reqs = []
+  const fakeClient = {
+    get: async (path, o) => { reqs.push(['GET', path, o]); return { windowDays: 7, calibration: { reviewedTotal: 0, approvedCount: 0, approvalRate: null, autoAppliedCount: 0, autoUndoneCount: 0, acceptancesAccepted: 0, acceptancesRejected: 0 }, sources: [], devices: [] } },
+    request: async (m, path, o) => { reqs.push([m, path, o]); return { policy: { sourceId: 'src_1', defaultLevel: 'auto_all', rules: [] } } },
+    put: async (path, body) => { reqs.push(['PUT', path, body]); return { deviceId: 'dev_1', agentId: 'claude', tier: body.tier ?? 'read', inherited: body.tier === null } },
+  }
+  const sum = await AUT.fetchAutonomySummary(7, fakeClient)
+  assert.equal(sum.calibration.approvalRate, null)
+  const pol = await AUT.updateSourcePolicy('src_1', { preset: 'hands_off', dailyCap: 30 }, fakeClient)
+  assert.equal(pol.dailyCap, 30)
+  await AUT.updateDeviceChiefTier('dev_1', 'act', fakeClient)
+  const agRes = await AUT.updateAgentDeviceTier('dev_1', 'claude', null, fakeClient)
+  assert.equal(agRes.inherited, true)
+  assert.equal(reqs[0][0], 'GET')
+  assert.equal(reqs[1][1], '/api/v1/sources/src_1/policy')
+  assert.equal(reqs[2][1], '/api/v1/devices/dev_1/chief-tier')
+  assert.equal(reqs[3][1], '/api/v1/devices/dev_1/agents/claude/chief-tier')
+
+  const inboxWithConf = X.parseExtractionInbox({
+    candidates: [],
+    proposals: [],
+    acceptances: [],
+    confirmations: [
+      { id: 'sac_1', sessionId: 'se_1', action: 'agent_stop', reason: 'stuck', dropQueue: true, requestedBy: 'chief', status: 'pending', createdAt: 1000, sessionTitle: 'My Session', sessionState: 'running', privacy: 'normal', agentId: 'claude', deviceId: 'dev_1', deviceName: 'Mac' },
+      { id: 'sac_2', sessionId: 'se_2', action: 'session_archive', reason: 'done', dropQueue: false, requestedBy: 'chief', status: 'pending', createdAt: 1001, sessionTitle: 'SECRET TITLE', sessionState: 'idle', privacy: 'private', agentId: 'codex', deviceId: 'dev_1' },
+      { id: 'sac_bad', sessionId: 'se_3', action: 'invalid' },
+    ],
+  })
+  assert.equal(inboxWithConf.confirmations.length, 2)
+  assert.equal(inboxWithConf.confirmations[0].sessionTitle, 'My Session')
+  assert.equal(inboxWithConf.confirmations[1].sessionTitle, '', 'non-normal privacy masks sessionTitle')
+  assert.equal(X.extractionPendingCount(inboxWithConf), 2)
 })
 
 console.log(`\n${n} checks passed`)

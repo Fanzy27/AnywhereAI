@@ -13,26 +13,28 @@ import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { Button, Card, Skeleton, cx } from '../../ui'
 import {
-  canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal,
+  canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
   visibleDedupeHits,
   type Acceptance, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
-  type Proposal, type ProposalDecisionBody,
+  type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
+import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
 
-export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData; refresh: () => Promise<void> }) {
+export function ExtractionSection({ data, refresh, onOpenSession }: { data: ExtractionInboxData; refresh: () => Promise<void>; onOpenSession?: (sessionId: string) => void }) {
   const t = useT()
   const candidates = candidateCardsOf(data)
   const taskCandidates = taskCandidatesOf(data)
   const failedTaskCandidates = failedTaskCandidatesOf(data)
+  const confirmations = data.confirmations ?? []
   // An approved proposal whose dispatch failed leaves the pending list (status=approved) but must keep its explanation:
   // remember it here so the poll cannot make the failure disappear silently.
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const lingering = dispatchNotices.filter((n) => !data.proposals.some((p) => p.id === n.id))
-  const count = candidates.length + taskCandidates.length + failedTaskCandidates.length + data.proposals.length + data.acceptances.length
+  const count = candidates.length + taskCandidates.length + failedTaskCandidates.length + data.proposals.length + data.acceptances.length + confirmations.length
   if (count === 0 && lingering.length === 0) return null
   const ackNotice = (id: string): void => {
     setDispatchNotices((list) => list.filter((n) => n.id !== id))
@@ -50,6 +52,15 @@ export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData
         </div>
         <p className="ext-sub">{t('inbox.extract.sub')}</p>
       </div>
+      {confirmations.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.confirmations')} count={confirmations.length}>
+          {confirmations.map((c) => (
+            <div key={c.id} id={`live-inbox-conf:${c.id}`} tabIndex={-1}>
+              <SessionConfirmCard confirmation={c} onChanged={refresh} onOpenSession={onOpenSession} />
+            </div>
+          ))}
+        </ExtGroup>
+      )}
       {candidates.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.candidates')} count={candidates.length}>
           {candidates.map((c) => <div key={c.id} id={`live-inbox-cand:${c.id}`} tabIndex={-1}><CandidateCard candidate={c} onChanged={refresh} /></div>)}
@@ -604,6 +615,124 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
             {busy === 'accept' ? t('common.loading') : t('inbox.extract.acceptance.accept')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.acceptance.reject')}</Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+/* ---------------- Chief request to stop or archive a user-started session ---------------- */
+export function SessionConfirmCard({
+  confirmation,
+  onChanged,
+  onOpenSession,
+  emphasized,
+}: {
+  confirmation: SessionConfirmation
+  onChanged: () => Promise<void>
+  onOpenSession?: (sessionId: string) => void
+  emphasized?: boolean
+}) {
+  const t = useT(), lang = useLang()
+  const { toast, agents } = useStore()
+  const [busy, setBusy] = useState<'approve' | 'reject' | null>(null)
+  const [rejecting, setRejecting] = useState(false)
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const actionLabel = t(confirmation.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive')
+  const safeTitle = confirmation.privacy !== 'normal'
+    ? t('inbox.extract.confirm.privateTitle')
+    : confirmation.sessionTitle.trim() || t('inbox.live.untitled')
+  const uiAgentKey = confirmation.deviceId ? `${confirmation.deviceId}:${confirmation.agentId}` : confirmation.agentId
+  const agentName = agents.find((a) => a.id === uiAgentKey || a.id === confirmation.agentId)?.name ?? (confirmation.agentId || '—')
+  const deviceName = confirmation.deviceName ?? confirmation.deviceId ?? t('inbox.extract.confirm.unknownDevice')
+
+  const decide = async (action: 'approve' | 'reject'): Promise<void> => {
+    if (busy) return
+    setBusy(action)
+    setError(null)
+    try {
+      const r = await decideSessionConfirmation(confirmation.id, {
+        action,
+        ...(action === 'reject' && reason.trim() ? { reason: reason.trim() } : {}),
+      })
+      if (!r.ok) {
+        const code = r.code ?? 'E_CONFLICT'
+        setError(code)
+        toast(t('inbox.extract.confirm.error', { error: errText(t, code) }), { tone: 'danger' })
+        return
+      }
+      toast(
+        t(
+          action === 'reject'
+            ? 'inbox.extract.confirm.rejected'
+            : confirmation.action === 'agent_stop'
+              ? 'inbox.extract.confirm.approvedStop'
+              : 'inbox.extract.confirm.approvedArchive',
+        ),
+        { tone: 'ok' },
+      )
+      await onChanged()
+    } catch (e) {
+      const code = isApiError(e) ? e.code : errorCodeOf(e)
+      setError(code)
+      toast(t('inbox.extract.confirm.error', { error: errText(t, code) }), { tone: 'danger' })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <Card as="article" className="ext-card" aria-label={safeTitle} data-testid={`session-confirm-card-${confirmation.id}`}>
+      <div className="ext-meta">
+        <span className="ext-kind">{actionLabel}</span>
+        {confirmation.dropQueue && <span className="ext-low">{t('inbox.extract.confirm.dropQueue')}</span>}
+        <span className="ext-time">{relTime(new Date(confirmation.createdAt).toISOString(), lang)}</span>
+      </div>
+      <h3 className="ext-title">{safeTitle}</h3>
+      <p className="ext-target-line">{t('inbox.extract.confirm.agentDevice', { agent: agentName, device: deviceName })}</p>
+      {confirmation.reason.trim() !== '' && (
+        <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{confirmation.reason}</p>
+      )}
+      {error && <p className="ext-error" role="alert">{t('inbox.extract.confirm.error', { error: errText(t, error) })}</p>}
+      {rejecting ? (
+        <div className="ext-ignore">
+          <label className="field-label" htmlFor={`ext-conf-reason-${confirmation.id}`}>{t('inbox.extract.confirm.rejectReason')}</label>
+          <textarea
+            id={`ext-conf-reason-${confirmation.id}`}
+            className="input ext-reason"
+            rows={2}
+            maxLength={500}
+            placeholder={t('inbox.extract.confirm.rejectPlaceholder')}
+            value={reason}
+            disabled={busy !== null}
+            onChange={(e) => setReason(e.target.value)}
+          />
+          <div className="ext-actions">
+            <Button size="sm" disabled={busy !== null} onClick={() => void decide('reject')}>
+              {busy === 'reject' ? t('common.loading') : t('inbox.extract.confirm.rejectConfirm')}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setRejecting(false); setReason('') }}>
+              {t('common.cancel')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="ext-actions">
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void decide('approve')}>
+            {busy === 'approve'
+              ? t('common.loading')
+              : t(confirmation.action === 'agent_stop' ? 'inbox.extract.confirm.approveStop' : 'inbox.extract.confirm.approveArchive')}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>
+            {t('inbox.extract.confirm.reject')}
+          </Button>
+          {onOpenSession && (
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => onOpenSession(confirmation.sessionId)}>
+              {t('inbox.live.openSession')}
+            </Button>
+          )}
         </div>
       )}
     </Card>

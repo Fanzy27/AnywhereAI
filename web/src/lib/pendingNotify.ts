@@ -86,10 +86,29 @@ export function usePendingNotifications(): number {
     const now = Date.now()
     seen.current ??= loadSeen()
     const fresh = newExtractionItems(seen.current, ext.data)
-    if (fresh.length === 0) return
-    const { title, body } = extNotification(t, fresh)
-    void notifyNow(title, body)
-    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(fresh.map((n) => [n.key, now])) }, now)
+    const freshConfs = (ext.data.confirmations ?? [])
+      .filter((c) => seen.current![`ext:conf:${c.id}`] === undefined)
+      .map((c) => ({
+        key: `ext:conf:${c.id}`,
+        title: c.privacy === 'normal' ? (c.sessionTitle.trim() || t('inbox.live.untitled')) : t('inbox.extract.confirm.privateTitle'),
+        label: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
+      }))
+    if (fresh.length === 0 && freshConfs.length === 0) return
+    if (fresh.length > 0) {
+      const { title, body } = extNotification(t, fresh)
+      void notifyNow(title, body)
+    }
+    if (freshConfs.length > 0) {
+      const first = freshConfs[0]!
+      const total = freshConfs.length
+      const title = t('inbox.notify.ext.title')
+      const body = total > 1
+        ? t('inbox.notify.ext.more', { n: total, first: first.title || first.label })
+        : t('inbox.notify.ext.body', { kind: first.label, title: first.title })
+      void notifyNow(title, body)
+    }
+    const keys = [...fresh.map((n) => n.key), ...freshConfs.map((n) => n.key)]
+    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(keys.map((k) => [k, now])) }, now)
     saveSeen(seen.current)
   }, [live, ext.loading, ext.error, ext.data, t])
 

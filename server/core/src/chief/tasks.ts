@@ -82,10 +82,14 @@ export class TaskService {
   }
 
   /** A session ended a turn: running -> review (done outcome) / failed. Returns the change, if any. */
-  async onSessionTurn(sessionId: string, outcome: string): Promise<{ task: ReturnType<typeof rowToTask>; from: TaskState } | undefined> {
+  async onSessionTurn(sessionId: string, outcome: string, resultSummary?: string): Promise<{ task: ReturnType<typeof rowToTask>; from: TaskState } | undefined> {
     const to: TaskState = outcome === 'failed' ? 'failed' : outcome === 'done' ? 'review' : 'waiting_user'
+    const fallback = outcome === 'done' && typeof resultSummary === 'string' && resultSummary.trim() !== ''
+      ? scrubText(resultSummary).text.slice(0, 20_000)
+      : null
     const r = await this.db.query<TaskRow>(
-      `UPDATE tasks SET state=$2, updated_at=$3 WHERE state='running' AND (session_ids ? $1 OR id = (SELECT task_id FROM sessions WHERE id=$1)) RETURNING ${COLS}`, [sessionId, to, this.now()])
+      `UPDATE tasks SET state=$2, result=COALESCE(result, $4), updated_at=$3 WHERE state='running' AND (session_ids ? $1 OR id = (SELECT task_id FROM sessions WHERE id=$1)) RETURNING ${COLS}`,
+      [sessionId, to, this.now(), fallback])
     return r.rows[0] ? { task: rowToTask(r.rows[0]), from: 'running' } : undefined
   }
 

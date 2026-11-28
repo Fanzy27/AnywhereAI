@@ -108,7 +108,7 @@ export class ChiefService {
           summary: `${e.agentId} finished a turn (${e.outcome})${priv ? '' : e.querySummary ? `: ${e.querySummary}` : ''}`.slice(0, 1_000),
           ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { turn: e.turn, outcome: e.outcome, startedBy: e.startedBy, privacy: e.privacy } })
         this.stuck.delete(e.sessionId)
-        const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome)
+        const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined)
         if (ch) this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
       } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onEntry failed') }
     })()

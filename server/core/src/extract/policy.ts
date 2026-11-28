@@ -12,11 +12,17 @@ export interface ResolvedPolicy { level: 'off' | 'approve' | 'auto_append' | 'au
 
 const DEFAULT: ResolvedPolicy = { level: 'approve', threshold: 0.8, dailyCap: 20 }
 
-export async function loadPolicy(db: Db, sourceId: string): Promise<ExtractionPolicy> {
+export async function loadPolicy(db: Db, sourceId: string): Promise<ExtractionPolicy & { dailyCap: number }> {
   const row = (await db.query<{ default_level: string; rules: PolicyRule[]; daily_cap: number; updated_at: number }>(
     `SELECT default_level, rules, daily_cap, updated_at FROM extraction_policies WHERE source_id=$1`, [sourceId])).rows[0]
-  if (!row) return { sourceId, defaultLevel: 'approve', rules: [], updatedAt: undefined }
-  return { sourceId, defaultLevel: parseLevel(row.default_level), rules: Array.isArray(row.rules) ? row.rules : [], updatedAt: row.updated_at }
+  if (!row) return { sourceId, defaultLevel: 'approve', rules: [], dailyCap: 20, updatedAt: undefined }
+  return {
+    sourceId,
+    defaultLevel: parseLevel(row.default_level),
+    rules: Array.isArray(row.rules) ? row.rules : [],
+    dailyCap: typeof row.daily_cap === 'number' ? row.daily_cap : 20,
+    updatedAt: row.updated_at,
+  }
 }
 
 const parseLevel = (v: string): 'off' | 'approve' | 'auto_append' | 'auto_all' => (PolicyLevel.safeParse(v).success ? (v as ResolvedPolicy['level']) : 'approve')
@@ -33,11 +39,12 @@ export interface CandidateFacts { kind: CandidateKind; zone: string; confidence:
 
 /** Resolve the effective level for one candidate. Auto levels fall back to `approve` when a guard fails. */
 export function resolveLevel(policy: ExtractionPolicy, facts: CandidateFacts, autoCountToday: number): ResolvedPolicy {
-  if (policy.defaultLevel === 'off') return { ...DEFAULT, level: 'off' }
+  const policyCap = typeof policy.dailyCap === 'number' ? policy.dailyCap : 20
+  if (policy.defaultLevel === 'off') return { ...DEFAULT, dailyCap: policyCap, level: 'off' }
   const rule = matchingRule(policy, facts.kind, facts.zone)
   const level = rule?.level ?? policy.defaultLevel
   const threshold = rule?.threshold ?? 0.8
-  const dailyCap = rule?.dailyCap ?? 20
+  const dailyCap = Math.min(policyCap, rule?.dailyCap ?? policyCap)
   if (level === 'off') return { level: 'off', threshold, dailyCap, ...(rule ? { rule } : {}) }
   if (level === 'approve') return { level, threshold, dailyCap, ...(rule ? { rule } : {}) }
   // hard exceptions that can never auto-apply
@@ -69,25 +76,26 @@ export function forbiddenTarget(path: string): string | undefined {
 }
 
 /** Shipped presets (design §12.2). */
-export function presetRules(preset: 'conservative' | 'daily' | 'hands_off'): { defaultLevel: 'off' | 'approve' | 'auto_append' | 'auto_all'; rules: PolicyRule[]; dailyCap: number } {
+export function presetRules(preset: 'conservative' | 'daily' | 'hands_off', dailyCap = 20): { defaultLevel: 'off' | 'approve' | 'auto_append' | 'auto_all'; rules: PolicyRule[]; dailyCap: number } {
+  const cap = Math.max(0, Math.min(1000, Math.round(dailyCap)))
   if (preset === 'daily') {
     return {
       defaultLevel: 'approve',
-      dailyCap: 20,
-      rules: (['journal', 'knowledge', 'inbox'] as const).map((zone) => ({ zone, level: 'auto_append', threshold: 0.85, dailyCap: 20 })),
+      dailyCap: cap,
+      rules: (['journal', 'knowledge', 'inbox'] as const).map((zone) => ({ zone, level: 'auto_append', threshold: 0.85, dailyCap: cap })),
     }
   }
   if (preset === 'hands_off') {
-    return { defaultLevel: 'auto_all', dailyCap: 20, rules: [{ zone: 'any', level: 'auto_all', threshold: 0.9, dailyCap: 20 }] }
+    return { defaultLevel: 'auto_all', dailyCap: cap, rules: [{ zone: 'any', level: 'auto_all', threshold: 0.9, dailyCap: cap }] }
   }
-  return { defaultLevel: 'approve', dailyCap: 20, rules: [] }
+  return { defaultLevel: 'approve', dailyCap: cap, rules: [] }
 }
 
-export async function savePolicy(db: Db, sourceId: string, input: { defaultLevel?: string | undefined; rules?: unknown[] | undefined; dailyCap?: number | undefined; preset?: 'conservative' | 'daily' | 'hands_off' | undefined }, now = Date.now()): Promise<ExtractionPolicy> {
-  const base = input.preset !== undefined ? presetRules(input.preset) : undefined
+export async function savePolicy(db: Db, sourceId: string, input: { defaultLevel?: string | undefined; rules?: unknown[] | undefined; dailyCap?: number | undefined; preset?: 'conservative' | 'daily' | 'hands_off' | undefined }, now = Date.now()): Promise<ExtractionPolicy & { dailyCap: number }> {
+  const dailyCap = Math.max(0, Math.min(1000, input.dailyCap ?? 20))
+  const base = input.preset !== undefined ? presetRules(input.preset, dailyCap) : undefined
   const defaultLevel = parseLevel(String(input.defaultLevel ?? base?.defaultLevel ?? 'approve'))
   const rules = (input.rules ?? base?.rules ?? []) as PolicyRule[]
-  const dailyCap = Math.max(0, Math.min(1000, input.dailyCap ?? base?.dailyCap ?? 20))
   await db.query(
     `INSERT INTO extraction_policies(source_id, default_level, rules, daily_cap, updated_at) VALUES ($1,$2,$3::jsonb,$4,$5)
      ON CONFLICT (source_id) DO UPDATE SET default_level=EXCLUDED.default_level, rules=EXCLUDED.rules, daily_cap=EXCLUDED.daily_cap, updated_at=EXCLUDED.updated_at`,

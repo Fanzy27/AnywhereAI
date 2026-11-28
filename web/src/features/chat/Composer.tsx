@@ -9,6 +9,7 @@ import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type Permi
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
 import { compressImageIfNeeded, uploadAttachment } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
+import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, cx } from '../../ui'
@@ -71,6 +72,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const draftRef = useRef(draft)
   draftRef.current = draft
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
+  const uploadControllers = useRef(new Map<string, AbortController>())
   const isLiveUpload = liveUpload ?? Boolean(runtime)
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
   const set = (p: Partial<Draft>) => onDraft({ ...draftRef.current, ...p })
@@ -127,6 +129,10 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     try { r.start() } catch { setRecording(false) }
   }
   useEffect(() => () => rec.current?.stop(), [])
+  useEffect(() => () => {
+    for (const ac of uploadControllers.current.values()) ac.abort()
+    uploadControllers.current.clear()
+  }, [])
   useEffect(() => setSlashIdx(0), [text])
 
   const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
@@ -141,6 +147,9 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const runLiveUpload = async (localId: string) => {
     const entry = rawBlobs.current.get(localId)
     if (!entry) return
+    uploadControllers.current.get(localId)?.abort()
+    const ac = new AbortController()
+    uploadControllers.current.set(localId, ac)
     patchAttachment(localId, { status: 'uploading', progress: 0, error: undefined })
     try {
       let blob = entry.blob
@@ -148,6 +157,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
       let uploadName = entry.name
       if (entry.kind === 'image' && entry.isFile) {
         const compressed = await compressImageIfNeeded(entry.isFile)
+        if (ac.signal.aborted) return
         blob = compressed.blob
         mediaType = compressed.mediaType
         uploadName = compressed.name
@@ -158,9 +168,10 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
         kind: entry.kind,
         mediaType,
         sessionId,
+        signal: ac.signal,
         onProgress: (pct) => patchAttachment(localId, { progress: pct }),
       })
-      if (!draftRef.current.attachments.some((x) => x.id === localId)) return
+      if (ac.signal.aborted || !draftRef.current.attachments.some((x) => x.id === localId)) return
       rawBlobs.current.delete(localId)
       patchAttachment(localId, {
         id: uploaded.id,
@@ -173,9 +184,13 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
         error: undefined,
       })
     } catch (e) {
+      if (ac.signal.aborted || (isApiError(e) && e.code === 'E_ABORTED')) return
+      if (!draftRef.current.attachments.some((x) => x.id === localId)) return
       const msg = isApiError(e) ? errText(t, e.code) : t('cx.att.uploadFailed')
       patchAttachment(localId, { status: 'error', error: msg })
       toast(msg, { tone: 'danger' })
+    } finally {
+      if (uploadControllers.current.get(localId) === ac) uploadControllers.current.delete(localId)
     }
   }
 
@@ -232,11 +247,15 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     if (cur.attachments.length >= MAX_ATTACHMENTS) { toast(t('cx.att.tooMany', { max: MAX_ATTACHMENTS }), { tone: 'danger' }); return }
     const id = aid()
     const name = t('cx.att.pasted', { n: s.length })
+    const blob = new Blob([s], { type: 'text/plain;charset=utf-8' })
+    if (blob.size > ATTACHMENT_LIMITS.maxPasteBytes) {
+      toast(t('cx.att.tooBig', { name }), { tone: 'danger' })
+      return
+    }
     if (!isLiveUpload) {
       onDraft({ ...cur, attachments: [...cur.attachments, { id, name, kind: 'paste', size: s.length, content: s }] })
       return
     }
-    const blob = new Blob([s], { type: 'text/plain;charset=utf-8' })
     rawBlobs.current.set(id, { blob, kind: 'paste', name, mediaType: 'text/plain' })
     const nextDraft: Draft = {
       ...cur,
@@ -248,6 +267,8 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   }
 
   const removeAttachment = (att: UserAttachment) => {
+    uploadControllers.current.get(att.id)?.abort()
+    uploadControllers.current.delete(att.id)
     rawBlobs.current.delete(att.id)
     if (att.preview && att.preview.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
       URL.revokeObjectURL(att.preview)

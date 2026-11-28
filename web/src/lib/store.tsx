@@ -852,10 +852,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     () => (live ? deriveLiveAgents(liveAgents.data, liveSessions.data, mergedLiveTasks) : []),
     [live, liveAgents.data, liveSessions.data, mergedLiveTasks],
   )
-  const mergedLiveInbox = useMemo(
-    () => (live ? mapLiveInbox(liveInbox.data, liveExtraction.data) : []),
-    [live, liveInbox.data, liveExtraction.data],
-  )
+  const mergedLiveInbox = useMemo(() => {
+    if (!live) return []
+    const base = mapLiveInbox(liveInbox.data, liveExtraction.data)
+    const confs = (liveExtraction.data.confirmations ?? []).map((c): InboxItem => {
+      const at = new Date(c.createdAt || 0).toISOString()
+      const uiAgent = c.deviceId && c.agentId ? `${c.deviceId}:${c.agentId}` : c.agentId
+      const safeTitle = c.privacy === 'normal'
+        ? (c.sessionTitle.trim() || tr('inbox.live.untitled'))
+        : tr('inbox.extract.confirm.privateTitle')
+      const actionLabel = tr(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive')
+      return {
+        id: `conf:${c.id}`,
+        kind: 'confirm',
+        urgency: 'blocking',
+        title: `${actionLabel} · ${safeTitle}`,
+        why: c.reason || actionLabel,
+        impact: [],
+        external: false,
+        reversible: false,
+        confidence: 'sure',
+        source: { source: c.deviceName ?? c.agentId ?? 'chief', at, quote: c.reason || '' },
+        createdAt: at,
+        agentId: uiAgent,
+      }
+    })
+    return [...confs, ...base]
+  }, [live, liveInbox.data, liveExtraction.data, tr])
   const value: Store = useMemo(() => ({
     ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,

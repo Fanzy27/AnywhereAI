@@ -882,8 +882,8 @@ export interface SessionGrepOpts {
   contextChars?: number | undefined
   limit?: number | undefined
   cursor?: number | undefined
-  /** Optional device permission check (returns true if caller has >= read tier on deviceId). */
-  canReadDevice?: ((deviceId: string | null) => Promise<boolean>) | undefined
+  /** Optional device/agent permission check (returns true if caller has >= read tier on deviceId/agentId). */
+  canReadDevice?: ((deviceId: string | null, agentId?: string) => Promise<boolean>) | undefined
   /** Byte budget for `matches` array so cursor pagination never skips entries under capResult. */
   pageBudgetBytes?: number | undefined
 }
@@ -1009,7 +1009,7 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
 
   const allowedCandidates: typeof candidates = []
   for (const s of candidates) {
-    if (opts.canReadDevice && !(await opts.canReadDevice(s.device_id))) continue
+    if (opts.canReadDevice && !(await opts.canReadDevice(s.device_id, s.agent_id))) continue
     allowedCandidates.push(s)
   }
 

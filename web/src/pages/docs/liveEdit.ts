@@ -37,28 +37,122 @@ export function remapTails(prev: string[], tails: string[], next: string[]): str
 
 /** One contiguous changed region of `a` → `b`, in `a`'s line coordinates. */
 interface Hunk { start: number; end: number; repl: string[] }
-function hunk(a: string[], b: string[]): Hunk | null {
+
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+/** Line-level Myers diff producing disjoint hunks in `a`'s line coordinates. */
+export function diffHunks(a: string[], b: string[]): Hunk[] {
   let p = 0
   while (p < a.length && p < b.length && a[p] === b[p]) p++
-  if (p === a.length && p === b.length) return null
   let s = 0
   while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++
-  return { start: p, end: a.length - s, repl: b.slice(p, b.length - s) }
+  const A = a.slice(p, a.length - s)
+  const B = b.slice(p, b.length - s)
+  const N = A.length
+  const M = B.length
+  if (N === 0 && M === 0) return []
+  if (N === 0 || M === 0) return [{ start: p, end: a.length - s, repl: B }]
+
+  const max = N + M
+  const v = new Int32Array(2 * max + 1)
+  const trace: Int32Array[] = []
+  let found = false
+  for (let d = 0; d <= max; d++) {
+    trace.push(v.slice())
+    for (let k = -d; k <= d; k += 2) {
+      let x = (k === -d || (k !== d && v[k - 1 + max] < v[k + 1 + max]))
+        ? v[k + 1 + max]
+        : v[k - 1 + max] + 1
+      let y = x - k
+      while (x < N && y < M && A[x] === B[y]) { x++; y++ }
+      v[k + max] = x
+      if (x >= N && y >= M) { found = true; break }
+    }
+    if (found) break
+  }
+
+  // Backtrack to recover matching (x, y) pairs along diagonals
+  const matches: [number, number][] = []
+  let x = N, y = M
+  for (let d = trace.length - 1; d >= 0; d--) {
+    const vd = trace[d]
+    const k = x - y
+    const prevK = (k === -d || (k !== d && vd[k - 1 + max] < vd[k + 1 + max])) ? k + 1 : k - 1
+    const prevX = vd[prevK + max]
+    const prevY = prevX - prevK
+    while (x > prevX && y > prevY) {
+      x--; y--
+      matches.push([x, y])
+    }
+    if (d === 0) break
+    x = prevX; y = prevY
+  }
+  matches.reverse()
+  matches.push([N, M])
+
+  const hunks: Hunk[] = []
+  let cx = 0, cy = 0
+  for (const [mx, my] of matches) {
+    if (cx < mx || cy < my) {
+      hunks.push({ start: p + cx, end: p + mx, repl: B.slice(cy, my) })
+    }
+    cx = mx + 1
+    cy = my + 1
+  }
+  return hunks
 }
-/** Line-based three-way merge for "I was typing while another device saved". Each side's change is reduced to one region; when the
- *  two regions don't overlap both apply, otherwise the result is null and the caller raises the normal conflict prompt. */
+
+/** Line-based multi-hunk three-way merge for "I was typing while another device saved". Disjoint hunks and identical convergent
+ *  hunks apply cleanly; overlapping edits or differing insertions at the exact same line return null (conflict prompt). */
 export function merge3(base: string, mine: string, theirs: string): string | null {
   if (mine === base) return theirs
   if (theirs === base || theirs === mine) return mine
   const B = base.split('\n')
-  const m = hunk(B, mine.split('\n')), t = hunk(B, theirs.split('\n'))
-  if (!m) return theirs
-  if (!t) return mine
-  const apply = (first: Hunk, second: Hunk) => [...B.slice(0, first.start), ...first.repl, ...B.slice(first.end, second.start), ...second.repl, ...B.slice(second.end)].join('\n')
-  if (m.start === m.end && t.start === t.end && m.start === t.start) return null   // both inserted at the same place: order unknown
-  if (m.end <= t.start) return apply(m, t)
-  if (t.end <= m.start) return apply(t, m)
-  return null
+  const mHunks = diffHunks(B, mine.split('\n'))
+  const tHunks = diffHunks(B, theirs.split('\n'))
+  if (!mHunks.length) return theirs
+  if (!tHunks.length) return mine
+
+  const out: string[] = []
+  let pos = 0
+  let i = 0, j = 0
+  while (i < mHunks.length && j < tHunks.length) {
+    const m = mHunks[i]!
+    const t = tHunks[j]!
+    if (m.start === t.start && m.end === t.end && sameLines(m.repl, t.repl)) {
+      out.push(...B.slice(pos, m.start), ...m.repl)
+      pos = m.end
+      i++; j++
+    } else if (m.start === m.end && t.start === t.end && m.start === t.start) {
+      return null
+    } else if (m.end <= t.start) {
+      out.push(...B.slice(pos, m.start), ...m.repl)
+      pos = m.end
+      i++
+    } else if (t.end <= m.start) {
+      out.push(...B.slice(pos, t.start), ...t.repl)
+      pos = t.end
+      j++
+    } else {
+      return null
+    }
+  }
+  while (i < mHunks.length) {
+    const m = mHunks[i++]!
+    out.push(...B.slice(pos, m.start), ...m.repl)
+    pos = m.end
+  }
+  while (j < tHunks.length) {
+    const t = tHunks[j++]!
+    out.push(...B.slice(pos, t.start), ...t.repl)
+    pos = t.end
+  }
+  out.push(...B.slice(pos))
+  return out.join('\n')
 }
 
 /** Where `seg` (consecutive lines) sits in `lines`, choosing the match nearest to `near`; -1 when it is gone. */

@@ -15,6 +15,11 @@ import { buildChiefBoard } from './board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
 import { MONITOR_BOT_TOOLS } from '../extract/worker.ts'
 import { REPORTER_BOT_TOOLS } from '../reports/runner.ts'
+import {
+  getSessionConfirmationRow,
+  listSessionConfirmations,
+  markSessionConfirmation,
+} from './confirmations.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -27,7 +32,17 @@ const LedgerQ = z.object({ session: Id.optional(), actor: z.string().max(200).op
   since: z.coerce.number().int().min(0).optional(), before: z.coerce.number().int().min(0).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) })
 const EventsQ = z.object({ after: z.coerce.number().int().min(0).optional(), kinds: z.string().max(300).optional(), wait: Bool.optional() })
 const TierBody = z.object({ tier: PermissionTierSchema })
+const NullableTierBody = z.object({ tier: PermissionTierSchema.nullable() })
 const IdParam = z.object({ id: Id })
+const AgentTierParam = z.object({ id: Id, agentId: Id })
+const ConfirmationListQ = z.object({
+  status: z.enum(['pending', 'approved', 'rejected', 'expired', 'all']).default('pending'),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+})
+const DecideConfirmationBody = z.object({
+  action: z.enum(['approve', 'reject']),
+  reason: z.string().max(2_000).optional(),
+})
 
 export interface ChiefRouteDeps { hub: Hub; chief: ChiefService; rest: RateLimiter }
 
@@ -91,6 +106,88 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await userAuth(req)
     const { id } = parse(IdParam, req.params)
     return { deviceId: id, tier: await chief.router.tierOf(id) }
+  })
+  app.get('/api/v1/devices/:id/agent-tiers', async (req) => {
+    await userAuth(req)
+    const { id } = parse(IdParam, req.params)
+    if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    const defaultTier = await chief.router.tierOf(id)
+    const rows = (await hub.db.query<{ agent_id: string; tier: string; updated_at: number }>(
+      `SELECT agent_id, tier, updated_at FROM agent_device_tiers WHERE device_id=$1 ORDER BY agent_id`,
+      [id],
+    )).rows
+    return {
+      deviceId: id,
+      defaultTier,
+      agentTiers: rows.map((r) => ({ agentId: r.agent_id, tier: r.tier, updatedAt: Number(r.updated_at) })),
+    }
+  })
+  app.put('/api/v1/devices/:id/agents/:agentId/chief-tier', async (req) => {
+    const p = await userAuth(req, 'full')
+    const { id, agentId } = parse(AgentTierParam, req.params)
+    const b = parse(NullableTierBody, req.body)
+    if (!(await hub.auth.getDevice(id))) throw new ProtocolError('E_NOT_FOUND', 'device not found')
+    if (b.tier === null) {
+      await hub.db.query(`DELETE FROM agent_device_tiers WHERE device_id=$1 AND agent_id=$2`, [id, agentId])
+      const effective = await chief.router.tierOf(id)
+      await hub.auth.audit(p, 'chief.agent_tier', 'device', id, { agentId, tier: null })
+      return { deviceId: id, agentId, tier: effective, inherited: true }
+    }
+    await hub.db.query(
+      `INSERT INTO agent_device_tiers(device_id, agent_id, tier, updated_at, updated_by) VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (device_id, agent_id) DO UPDATE SET tier=EXCLUDED.tier, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by`,
+      [id, agentId, b.tier, Date.now(), p.kind === 'token' ? p.deviceId : 'admin'],
+    )
+    await hub.auth.audit(p, 'chief.agent_tier', 'device', id, { agentId, tier: b.tier })
+    return { deviceId: id, agentId, tier: b.tier, inherited: false }
+  })
+
+  // ── user confirmations for Chief stop/archive on user-started sessions ─────────────────────────────────
+  app.get('/api/v1/session-confirmations', async (req) => {
+    await userAuth(req)
+    const q = parse(ConfirmationListQ, req.query ?? {})
+    return { confirmations: await listSessionConfirmations(hub.db, { status: q.status, limit: q.limit }) }
+  })
+  app.post('/api/v1/session-confirmations/:id/decide', async (req) => {
+    const p = await userAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(DecideConfirmationBody, req.body ?? {})
+    const row = await getSessionConfirmationRow(hub.db, id)
+    if (!row) throw new ProtocolError('E_NOT_FOUND', 'confirmation not found')
+    if (row.status !== 'pending') throw new ProtocolError('E_CONFLICT', `confirmation is already ${row.status}`)
+    const actor = p.kind === 'token' ? p.tokenId : 'admin'
+    if (b.action === 'reject') {
+      const updated = await markSessionConfirmation(hub.db, id, { status: 'rejected', decisionReason: b.reason, decidedBy: actor })
+      if (!updated) throw new ProtocolError('E_CONFLICT', 'confirmation is no longer pending')
+      await hub.auth.audit(p, 'session.confirmation_reject', 'session', row.session_id, { confirmationId: id, action: row.action })
+      chief.events.emit({
+        kind: 'confirmation_decided',
+        sessionId: row.session_id,
+        ...(updated.deviceId ? { deviceId: updated.deviceId } : {}),
+        summary: `user rejected ${row.action} on session ${row.session_id}`,
+        details: { confirmationId: id, action: row.action, decision: 'rejected', ...(b.reason ? { reason: b.reason } : {}) },
+      })
+      return { ok: true, confirmation: updated }
+    }
+    let result: Awaited<ReturnType<typeof hub.stopSession>> | Awaited<ReturnType<typeof hub.archiveSession>>
+    if (row.action === 'agent_stop') {
+      result = await hub.stopSession(row.session_id, row.drop_queue, row.reason || 'user confirmed stop')
+    } else {
+      const arch = await hub.archiveSession(row.session_id)
+      if (!arch.archived) throw new ProtocolError('E_CONFLICT', 'device declined session archive')
+      result = arch
+    }
+    const updated = await markSessionConfirmation(hub.db, id, { status: 'approved', decisionReason: b.reason, decidedBy: actor })
+    if (!updated) throw new ProtocolError('E_CONFLICT', 'confirmation is no longer pending')
+    await hub.auth.audit(p, 'session.confirmation_approve', 'session', row.session_id, { confirmationId: id, action: row.action })
+    chief.events.emit({
+      kind: 'confirmation_decided',
+      sessionId: row.session_id,
+      ...(updated.deviceId ? { deviceId: updated.deviceId } : {}),
+      summary: `user approved ${row.action} on session ${row.session_id}`,
+      details: { confirmationId: id, action: row.action, decision: 'approved', ...(b.reason ? { reason: b.reason } : {}) },
+    })
+    return { ok: true, confirmation: updated, result }
   })
 
   // ── Chief runtime ───────────────────────────────────────────────────────────────────────────────────────
@@ -211,11 +308,22 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         }
         case 'reminder_due': body = [str('title'), str('body')].filter(Boolean).join(' · ') || '有一条定时提醒已到期。'; break
         case 'calendar_soon': {
-          const title = str('title') ?? '日程'
+          const evTitle = str('title') ?? '日程'
           const start = str('start')?.slice(11, 16)
           const mins = num('minutes')
           const loc = str('location')
-          body = `${title}${start ? `（${start}` + (mins !== undefined ? `，约 ${mins} 分钟后` : '') + '）' : ''}${loc ? ` · ${loc}` : ''}`
+          const proj = str('project')
+          const people = Array.isArray(p['people']) ? (p['people'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+          const linked = Array.isArray(p['linkedDocs']) ? (p['linkedDocs'] as Array<Record<string, unknown>>) : []
+          const primary = linked[0]
+          const primaryTitle = primary && typeof primary['title'] === 'string' && primary['title'].trim() !== '' ? primary['title'].trim() : undefined
+          const primarySummary = primary && typeof primary['summary'] === 'string' && primary['summary'].trim() !== '' ? primary['summary'].trim() : undefined
+          const ctxParts = [
+            proj ? `项目：${proj}` : '',
+            people.length > 0 ? `参与：${people.join('、')}` : '',
+            primarySummary ? `${primaryTitle ? primaryTitle + ' — ' : ''}${primarySummary}` : '',
+          ].filter(Boolean)
+          body = `${evTitle}${start ? `（${start}` + (mins !== undefined ? `，约 ${mins} 分钟后` : '') + '）' : ''}${loc ? ` · ${loc}` : ''}${ctxParts.length > 0 ? `｜${ctxParts.join(' · ')}` : ''}`
           break
         }
         case 'todo_due': {
@@ -239,11 +347,19 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         }
       }
       const reminderId = wake.kind === 'reminder_due' && typeof wake.payload['reminderId'] === 'string' ? wake.payload['reminderId'] : undefined
+      let notifRef: string | undefined = typeof wake.payload['sessionId'] === 'string' ? wake.payload['sessionId'] : undefined
+      if (wake.kind === 'calendar_soon') {
+        const linked = Array.isArray(wake.payload['linkedDocs']) ? (wake.payload['linkedDocs'] as Array<Record<string, unknown>>) : []
+        const linkedPath = typeof linked[0]?.['path'] === 'string' ? linked[0]['path'] : undefined
+        const evPath = typeof wake.payload['path'] === 'string' ? wake.payload['path'] : undefined
+        if (linkedPath) notifRef = `doc:${linkedPath}`
+        else if (evPath) notifRef = `doc:${evPath}`
+      }
       await hub.notifications.create({
         kind: wake.kind,
         title,
         body: body.slice(0, 240),
-        ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}),
+        ...(notifRef !== undefined ? { ref: notifRef } : {}),
         ...(reminderId !== undefined ? { dedupeKey: `push:rem:${reminderId}` } : {}),
         priority: wake.priority,
         agentId: 'chief',

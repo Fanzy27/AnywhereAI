@@ -4,7 +4,7 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, Palette, type LucideIcon } from 'lucide-react'
+import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Smartphone, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Badge, cx } from '../../ui'
@@ -14,6 +14,7 @@ import { useBreakpoint } from '../../lib/router'
 import { useNotificationUnread } from '../../lib/notificationsPush'
 import './settings.css'
 import { Notifications } from './Notifications'
+import { Autonomy } from './Autonomy'
 import { Devices } from './Devices'
 import { DevicesLive } from './DevicesLive'
 import { Server } from './Server'
@@ -31,18 +32,18 @@ import { usePrefs, applyFontSize, getPrefs } from './prefs'
 import { APP_VERSION } from './data'
 import { WORKBENCH_PATH, defaultWorkbenchText, parseWorkbench } from '../../lib/workbenchDoc'
 
-type SectionId = 'server' | 'devices' | 'agents' | 'notifications' | 'daily' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
+type SectionId = 'server' | 'devices' | 'agents' | 'notifications' | 'autonomy' | 'daily' | 'sources' | 'home' | 'appearance' | 'data' | 'about'
 
 const GROUPS: { id: string; items: { id: SectionId; icon: LucideIcon }[] }[] = [
   { id: 'connect', items: [{ id: 'server', icon: Cloud }, { id: 'devices', icon: Smartphone }, { id: 'agents', icon: Bot }] },
-  { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'daily', icon: CalendarClock }, { id: 'sources', icon: Radio }] },
+  { id: 'control', items: [{ id: 'notifications', icon: Bell }, { id: 'autonomy', icon: ShieldCheck }, { id: 'daily', icon: CalendarClock }, { id: 'sources', icon: Radio }] },
   { id: 'app', items: [{ id: 'home', icon: LayoutDashboard }, { id: 'appearance', icon: Palette }, { id: 'data', icon: Database }, { id: 'about', icon: Info }] },
 ]
 
 /** Phone tile colours (iOS Settings style). */
 const TILE: Record<SectionId, string> = {
   server: 't-blue', devices: 't-green', agents: 't-teal',
-  notifications: 't-orange', daily: 't-violet', sources: 't-teal',
+  notifications: 't-orange', autonomy: 't-indigo', daily: 't-violet', sources: 't-teal',
   home: 't-blue', appearance: 't-gray', data: 't-slate', about: 't-gray',
 }
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
@@ -51,6 +52,7 @@ const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   devices: (go) => <DevicesSection go={go} />,
   agents: (go) => <Agents go={go} />,
   notifications: (go) => <Notifications go={go} />,
+  autonomy: (go) => <Autonomy go={go} />,
   daily: (go) => <DailyDigestSettings go={go} />,
   sources: () => <Sources />,
   home: (go) => <Home go={go} />,
@@ -72,6 +74,7 @@ function useSummaries(): Record<SectionId, string> {
     devices: hubOn ? t('settings.sum.devices', { n: devices.length, m: devices.filter((d) => d.state === 'online').length }) : t('live.server.sum.off'),
     agents: hubOn ? t('settings.sum.agents', { n: agents.length }) : t('live.server.sum.off'),
     notifications: hubOn ? t('settings.sum.notificationsLive') : t('settings.sum.notificationsOff'),
+    autonomy: hubOn ? t('settings.sum.autonomyLive') : t('live.server.sum.off'),
     daily: t('settings.sum.daily'),
     sources: !hubOn ? t('live.server.sum.off') : bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
     home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),

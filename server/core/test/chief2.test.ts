@@ -165,12 +165,15 @@ test('agent_send: task linkage binds the session (queued->running), new session 
   assert.equal(code, 'E_BUDGET')
 })
 
-test('agent_stop / session_archive only for sessions the Chief started; session_open / session_resume (engine_ref single controller)', async () => {
+test('agent_stop / session_archive stop Chief-started sessions immediately and request user confirmation for user-started sessions; session_open / session_resume', async () => {
   handlers['node.session.open'] = (p) => ({ session: { id: p.sessionId, agentId: p.agentId, title: 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd, engineRef: p.engineRef ?? 'eng-' + p.sessionId.slice(-6) }, engineRef: p.engineRef })
   handlers['node.session.stop'] = () => ({ stopped: true, droppedInputs: 1 }); handlers['node.session.archive'] = () => ({ archived: true })
   const userS = await sess('plain', { startedBy: 'you' })
-  const st = await call('agent_stop', { session: userS, reason: 'because' }); assert.equal(st.ok, false); assert.equal(st.code, 'E_FORBIDDEN')
-  assert.equal((await call('session_archive', { session: userS })).code, 'E_FORBIDDEN')
+  const st = await call('agent_stop', { session: userS, reason: 'because' })
+  assert.equal(st.ok, true); assert.equal(st.confirmation_required, true); assert.equal(st.status, 'pending'); assert.equal(st.action, 'agent_stop')
+  const ar = await call('session_archive', { session: userS })
+  assert.equal(ar.ok, true); assert.equal(ar.confirmation_required, true); assert.equal(ar.status, 'pending'); assert.equal(ar.action, 'session_archive')
+  assert.notEqual((await env.db.query(`SELECT state FROM sessions WHERE id=$1`, [userS])).rows[0]!.state, 'archived')
   const o = await call('session_open', { agent: 'plain', device: devId, cwd: '/w/o', title: 'mine', request_id: 'so-1' })
   assert.equal(o.ok, true); assert.ok(o.engine_ref)
   const own = o.session_id

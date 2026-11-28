@@ -129,6 +129,16 @@
 }
 .settings-lock-note { color: var(--text-2); }
 .settings-suggest { display: flex; align-items: center; gap: var(--s3); padding: var(--s1) 0 var(--s1) var(--s3); box-shadow: inset 2px 0 0 var(--agent); color: var(--text); font-size: var(--fs-sm); flex-wrap: wrap; }
+.settings-auto-source-row { align-items: flex-start; flex-wrap: wrap; }
+.settings-auto-source-ctls { display: flex; flex-direction: column; gap: var(--s2); align-items: flex-end; flex: 0 1 360px; min-width: 0; }
+.settings-auto-source-ctls .settings-rg { width: 100%; }
+.settings-auto-cap { display: flex; align-items: center; gap: var(--s2); }
+.settings-cap-input { width: 84px; flex: none; }
+.settings-auto-dev-head { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
+@container (max-width: 640px) {
+  .settings-auto-source-ctls { flex: none; width: 100%; align-items: stretch; }
+  .settings-auto-cap { justify-content: space-between; }
+}
 
 /* devices / providers */
 /* expandable device / provider rows: one line between rows, no frames */

@@ -76,6 +76,10 @@ export const ERROR_REGISTRY = {
   E_CONNECTOR_UNAVAILABLE: spec(503, true, 'own', 'The external source platform or local third-party tool is unreachable.'),
   E_CONNECTOR_AUTH: spec(401, false, 'own', 'Source connector credentials are invalid or expired; re-authenticate.'),
   E_CONNECTOR_CONFIG: spec(400, false, 'own', 'Source connector configuration is missing or invalid.'),
+  E_PACK_UNKNOWN: spec(404, false, 'own', 'Unknown starter pack id.'),
+  E_PACK_SCOPE: spec(400, false, 'own', 'Invalid pack reset scope or pack switch outside all-pack-docs.'),
+  E_TODO_NOT_FOUND: spec(404, false, 'own', 'Todo item not found in vault documents.'),
+  E_ALREADY_LAUNCHED: spec(409, false, 'own', 'Todo already has an active bound session.'),
 } as const satisfies Record<string, ErrorSpec>
 
 export type ErrorCode = keyof typeof ERROR_REGISTRY

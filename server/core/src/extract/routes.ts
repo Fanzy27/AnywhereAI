@@ -24,6 +24,8 @@ import { listProposals, getProposalRow, proposalView, decideProposal, listAccept
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
 import { inboxBus } from './inbox-bus.ts'
 import { emitTaskCandidate } from './notify.ts'
+import { buildAutonomySummary } from './autonomy.ts'
+import { listSessionConfirmations } from '../chief/confirmations.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { CandidateDraft } from '@anywhereai/protocol'
@@ -385,7 +387,15 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
     await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) })
     const acceptances = await listAcceptances(hub.db, { status: 'pending', limit: 50 })
-    return { candidates, proposals, acceptances }
+    const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
+    return { candidates, proposals, acceptances, confirmations }
+  })
+
+  // ── autonomy summary (calibration + per-source policy + agent×device permission matrix) ───────────────
+  app.get('/api/v1/autonomy/summary', async (req) => {
+    await client(req)
+    const q = parse(z.object({ days: z.coerce.number().int().min(1).max(90).default(7) }), req.query ?? {})
+    return buildAutonomySummary(hub.db, hub, hub.cfg, q.days)
   })
 
 }

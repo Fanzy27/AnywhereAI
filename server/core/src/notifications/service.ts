@@ -13,11 +13,12 @@ const PUSH_NOTIFICATION_KINDS = new Set([
 ])
 
 function mapPushNotification(n: CreateNotification): { kind: WebPushKind; url: string } {
+  const docUrl = n.ref?.startsWith('doc:') ? `#/docs/${encodeURIComponent(n.ref.slice(4))}` : undefined
   if (n.kind === 'task_review') return { kind: 'task_review', url: '#/inbox' }
-  if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/today' }
-  if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: '#/today' }
+  if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: docUrl ?? (n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/today') }
+  if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: docUrl ?? '#/today' }
   if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/inbox' }
-  return { kind: 'notice', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/settings/notifications' }
+  return { kind: 'notice', url: docUrl ?? (n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/settings/notifications') }
 }
 
 export class Notifications {

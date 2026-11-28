@@ -1,62 +1,460 @@
-import { Lock } from '../../ui/icons'
-import { Button, Card, Pill, Progress, SectionHeader } from '../../ui'
+/**
+ * Settings > Autonomy: honest server-backed source extraction policies, Agent × Device permission matrix,
+ * and 7-day calibration. No local-only autonomy stub or hardcoded percentages.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Cloud, RefreshCw, ShieldCheck } from 'lucide-react'
+import type { PageProps } from '../../App'
+import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
-import { setPrefs, usePrefs, type Autonomy as A } from './prefs'
-import { RadioGroup, Saved } from './shared'
+import { useStore } from '../../lib/store'
+import { useLiveMode } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { errorCodeOf, policyPresetOf, type PolicyPreset } from '../../lib/api/extraction'
+import {
+  fetchAutonomySummary,
+  updateAgentDeviceTier,
+  updateDeviceChiefTier,
+  updateSourcePolicy,
+  type AutonomySource,
+  type AutonomySummary,
+  type PermissionTier,
+} from '../../lib/api/autonomy'
+import { errText } from '../../features/live/errors'
 
-const ADJUSTABLE = ['tidy', 'nextstep', 'event', 'draft', 'script'] as const
-const LOCKED = ['send', 'spend', 'delete', 'control'] as const
+const PRESETS: readonly PolicyPreset[] = ['conservative', 'daily', 'hands_off']
+const TIERS: readonly PermissionTier[] = ['none', 'read', 'act']
 
-export function Autonomy() {
+export function Autonomy({ go }: { go?: PageProps['go'] }) {
   const t = useT()
-  const p = usePrefs()
-  const set = (k: string, v: A) => setPrefs({ autonomy: { ...p.autonomy, [k]: v } }, `auto-${k}`)
-  const opts: { value: A; label: string }[] = [
-    { value: 'ask', label: t('settings.auto.ask') }, { value: 'auto', label: t('settings.auto.auto') }, { value: 'notify', label: t('settings.auto.notify') },
-  ]
+  const { toast } = useStore()
+  const live = useLiveMode()
+
+  const [summary, setSummary] = useState<AutonomySummary | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [pendingHandsOff, setPendingHandsOff] = useState<AutonomySource | null>(null)
+  const [capDrafts, setCapDrafts] = useState<Record<string, string>>({})
+  const [forbiddenHint, setForbiddenHint] = useState(false)
+  const alive = useRef(true)
+
+  const load = useCallback(async () => {
+    if (!live) {
+      setSummary(null)
+      setError(null)
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    setError(null)
+    try {
+      const data = await fetchAutonomySummary(7)
+      if (!alive.current) return
+      setSummary(data)
+      setCapDrafts(Object.fromEntries(data.sources.map((s) => [s.sourceId, String(s.policy.dailyCap)])))
+    } catch (e) {
+      if (!alive.current) return
+      setError(errorCodeOf(e))
+    } finally {
+      if (alive.current) setLoading(false)
+    }
+  }, [live])
+
+  useEffect(() => {
+    alive.current = true
+    void load()
+    return () => { alive.current = false }
+  }, [load])
+
+  const saveSourcePreset = async (src: AutonomySource, preset: PolicyPreset) => {
+    if (busyKey) return
+    setBusyKey(`src:${src.sourceId}`)
+    try {
+      const updated = await updateSourcePolicy(src.sourceId, { preset, dailyCap: src.policy.dailyCap })
+      setSummary((prev) => prev
+        ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
+        : prev)
+      setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(updated.dailyCap) }))
+      toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
+    } catch (e) {
+      toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    } finally {
+      setBusyKey(null)
+      setPendingHandsOff(null)
+    }
+  }
+
+  const commitDailyCap = async (src: AutonomySource) => {
+    const raw = (capDrafts[src.sourceId] ?? '').trim()
+    if (!raw) {
+      setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
+      return
+    }
+    const parsed = Math.round(Number(raw))
+    if (!Number.isFinite(parsed)) {
+      setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
+      return
+    }
+    const cap = Math.min(500, Math.max(0, parsed))
+    setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(cap) }))
+    if (cap === src.policy.dailyCap || busyKey) return
+    setBusyKey(`cap:${src.sourceId}`)
+    try {
+      const updated = await updateSourcePolicy(src.sourceId, {
+        defaultLevel: src.policy.defaultLevel,
+        rules: src.policy.rules.map((r) => ({ ...r, dailyCap: cap })),
+        dailyCap: cap,
+      })
+      setSummary((prev) => prev
+        ? { ...prev, sources: prev.sources.map((s) => (s.sourceId === src.sourceId ? { ...s, policy: updated } : s)) }
+        : prev)
+      toast(t('settings.auto.sources.capSaved'), { tone: 'ok' })
+    } catch (e) {
+      setCapDrafts((prev) => ({ ...prev, [src.sourceId]: String(src.policy.dailyCap) }))
+      toast(t('sources.analysis.policy.saveFailed', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const setDeviceTier = async (deviceId: string, tier: PermissionTier) => {
+    if (busyKey) return
+    setBusyKey(`dev:${deviceId}`)
+    setForbiddenHint(false)
+    try {
+      const res = await updateDeviceChiefTier(deviceId, tier)
+      setSummary((prev) => prev
+        ? {
+            ...prev,
+            devices: prev.devices.map((d) =>
+              d.deviceId !== deviceId
+                ? d
+                : {
+                    ...d,
+                    chiefTier: res.tier,
+                    agents: d.agents.map((a) => (a.inherited ? { ...a, tier: res.tier } : a)),
+                  },
+            ),
+          }
+        : prev)
+      toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
+    } catch (e) {
+      const code = errorCodeOf(e)
+      if (code === 'E_FORBIDDEN' || (isApiError(e) && e.status === 403)) {
+        setForbiddenHint(true)
+        toast(t('settings.auto.matrix.forbidden'), { tone: 'danger' })
+      } else {
+        toast(t('settings.auto.matrix.saveFailed', { error: errText(t, code) }), { tone: 'danger' })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const setAgentTier = async (deviceId: string, agentId: string, pick: PermissionTier | 'inherit') => {
+    if (busyKey) return
+    setBusyKey(`ag:${deviceId}:${agentId}`)
+    setForbiddenHint(false)
+    try {
+      const res = await updateAgentDeviceTier(deviceId, agentId, pick === 'inherit' ? null : pick)
+      setSummary((prev) => prev
+        ? {
+            ...prev,
+            devices: prev.devices.map((d) =>
+              d.deviceId !== deviceId
+                ? d
+                : {
+                    ...d,
+                    agents: d.agents.map((a) =>
+                      a.agentId !== agentId ? a : { ...a, tier: res.tier, inherited: res.inherited },
+                    ),
+                  },
+            ),
+          }
+        : prev)
+      toast(t('settings.auto.matrix.saved'), { tone: 'ok' })
+    } catch (e) {
+      const code = errorCodeOf(e)
+      if (code === 'E_FORBIDDEN' || (isApiError(e) && e.status === 403)) {
+        setForbiddenHint(true)
+        toast(t('settings.auto.matrix.forbidden'), { tone: 'danger' })
+      } else {
+        toast(t('settings.auto.matrix.saveFailed', { error: errText(t, code) }), { tone: 'danger' })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  if (!live) {
+    return (
+      <div className="settings-stack">
+        <div className="settings-banner" data-testid="autonomy-offline-banner">
+          <div className="grow stack gap-1">
+            <strong>{t('settings.auto.offline.title')}</strong>
+            <p className="settings-hint">{t('settings.auto.offline.body')}</p>
+          </div>
+          {go && (
+            <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>
+              {t('settings.notif.offline.action')}
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (loading && !summary) {
+    return (
+      <div className="settings-stack" role="status" aria-label={t('common.loading')}>
+        <Card className="settings-card">
+          <Skeleton w="40%" h={18} />
+          <Skeleton w="100%" h={48} />
+          <Skeleton w="100%" h={48} />
+        </Card>
+      </div>
+    )
+  }
+
+  if (error && !summary) {
+    return (
+      <div className="settings-stack">
+        <div className="settings-banner" role="alert">
+          <div className="grow stack gap-1">
+            <strong>{t('settings.sec.autonomy')}</strong>
+            <p className="settings-err">{t('settings.auto.loadFailed', { error: errText(t, error) })}</p>
+          </div>
+          <Button size="sm" icon={RefreshCw} onClick={() => void load()}>{t('live.server.browser.refresh')}</Button>
+        </div>
+      </div>
+    )
+  }
+
+  const cal = summary?.calibration
+  const days = summary?.windowDays ?? 7
+
   return (
     <div className="settings-stack">
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.auto.adjustable')} sub={t('settings.auto.adjustable.sub')} />
-        <ul className="settings-auto-list">
-          {ADJUSTABLE.map((k) => (
-            <li key={k} className="settings-auto-row">
-              <div className="settings-auto-text">
-                <div className="settings-row-label"><span>{t(`settings.auto.kind.${k}`)}</span><Saved id={`auto-${k}`} /></div>
-                <div className="settings-hint">{t(`settings.auto.kind.${k}.hint`)}</div>
-              </div>
-              <RadioGroup name={`auto-${k}`} label={t(`settings.auto.kind.${k}`)} value={p.autonomy[k] ?? 'ask'} options={opts} onChange={(v) => set(k, v)} />
-            </li>
-          ))}
-        </ul>
-        {p.autonomy.tidy === 'ask' && (
-          <div className="settings-suggest">
-            <span className="grow">{t('settings.auto.suggest')}</span>
-            <Button size="sm" onClick={() => set('tidy', 'auto')}>{t('settings.auto.suggest.action')}</Button>
+      {/* (a) Source Extraction Autonomy */}
+      <Card className="settings-card" data-testid="autonomy-sources">
+        <SectionHeader
+          title={t('settings.auto.sources.title')}
+          sub={t('settings.auto.sources.sub')}
+          action={
+            <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void load()}>
+              {t('live.server.browser.refresh')}
+            </Button>
+          }
+        />
+        {!summary || summary.sources.length === 0 ? (
+          <div className="settings-panel">
+            <EmptyState
+              icon={ShieldCheck}
+              title={t('settings.auto.sources.empty')}
+              action={go ? <Button size="sm" onClick={() => go('sources')}>{t('settings.auto.sources.go')}</Button> : undefined}
+            />
+          </div>
+        ) : (
+          <ul className="settings-auto-list">
+            {summary.sources.map((src) => {
+              const preset = policyPresetOf(src.policy)
+              const busySrc = busyKey === `src:${src.sourceId}` || busyKey === `cap:${src.sourceId}`
+              return (
+                <li key={src.sourceId} className="settings-auto-row settings-auto-source-row" data-source-id={src.sourceId}>
+                  <div className="settings-auto-text">
+                    <div className="settings-row-label">
+                      <strong>{src.name}</strong>
+                      <Pill>{src.kind}</Pill>
+                      {src.paused && <Pill tone="warn">{t('settings.auto.sources.paused')}</Pill>}
+                      {!src.cloudAnalysis && <Pill>{t('settings.auto.sources.cloudOff')}</Pill>}
+                    </div>
+                    <div className="settings-hint">
+                      {preset
+                        ? t(`sources.analysis.policy.${preset === 'hands_off' ? 'handsOffHint' : `${preset}Hint`}`)
+                        : t('settings.auto.sources.custom')}
+                    </div>
+                  </div>
+                  <div className="settings-auto-source-ctls">
+                    <div className="settings-rg" role="group" aria-label={src.name}>
+                      {PRESETS.map((p) => {
+                        const checked = preset === p
+                        return (
+                          <label key={p} className={cx(checked && 'is-checked')}>
+                            <input
+                              type="radio"
+                              name={`auto-src-${src.sourceId}`}
+                              checked={checked}
+                              disabled={busySrc}
+                              onChange={() => {
+                                if (p === 'hands_off') setPendingHandsOff(src)
+                                else void saveSourcePreset(src, p)
+                              }}
+                            />
+                            <span>{t(`sources.analysis.policy.${p}`)}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                    <label className="settings-auto-cap">
+                      <span className="settings-hint">{t('settings.auto.sources.cap')}</span>
+                      <input
+                        className="input num settings-cap-input"
+                        type="number"
+                        min={0}
+                        max={500}
+                        aria-label={`${src.name} · ${t('settings.auto.sources.cap')}`}
+                        value={capDrafts[src.sourceId] ?? String(src.policy.dailyCap)}
+                        disabled={busySrc}
+                        onChange={(e) => setCapDrafts((prev) => ({ ...prev, [src.sourceId]: e.target.value }))}
+                        onBlur={() => void commitDailyCap(src)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void commitDailyCap(src)
+                            ;(e.target as HTMLInputElement).blur()
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </Card>
+
+      {/* (b) Agent × Device Permission Matrix */}
+      <Card className="settings-card" data-testid="autonomy-matrix">
+        <SectionHeader title={t('settings.auto.matrix.title')} sub={t('settings.auto.matrix.sub')} />
+        {forbiddenHint && (
+          <div className="settings-banner" role="alert">
+            <p className="settings-err">{t('settings.auto.matrix.forbidden')}</p>
+          </div>
+        )}
+        {!summary || summary.devices.length === 0 ? (
+          <p className="settings-hint">{t('settings.auto.matrix.empty')}</p>
+        ) : (
+          <div className="stack gap-4">
+            {summary.devices.map((dev) => {
+              const devBusy = busyKey === `dev:${dev.deviceId}`
+              return (
+                <div key={dev.deviceId} className="settings-panel stack gap-3" data-device-id={dev.deviceId}>
+                  <div className="settings-auto-dev-head">
+                    <DeviceTile platform={dev.platform as 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'} size="sm" />
+                    <div className="grow stack gap-1" style={{ minWidth: 0 }}>
+                      <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                        <strong>{dev.name}</strong>
+                        <Pill tone={dev.online ? 'ok' : undefined}>
+                          {t(dev.online ? 'settings.auto.matrix.online' : 'settings.auto.matrix.offline')}
+                        </Pill>
+                      </div>
+                    </div>
+                    <label className="row gap-2" style={{ alignItems: 'center' }}>
+                      <span className="settings-hint">{t('settings.auto.matrix.defaultTier')}</span>
+                      <select
+                        className="select"
+                        aria-label={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
+                        value={dev.chiefTier}
+                        disabled={devBusy}
+                        onChange={(e) => void setDeviceTier(dev.deviceId, e.target.value as PermissionTier)}
+                      >
+                        {TIERS.map((tier) => (
+                          <option key={tier} value={tier}>{t(`settings.auto.matrix.${tier}`)}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {dev.agents.length === 0 ? (
+                    <p className="settings-hint">{t('settings.auto.matrix.noAgents')}</p>
+                  ) : (
+                    <ul className="settings-auto-list">
+                      {dev.agents.map((ag) => {
+                        const agBusy = busyKey === `ag:${dev.deviceId}:${ag.agentId}`
+                        const selectVal: PermissionTier | 'inherit' = ag.inherited ? 'inherit' : ag.tier
+                        return (
+                          <li key={ag.agentId} className="settings-auto-row" data-agent-id={ag.agentId}>
+                            <div className="settings-auto-text">
+                              <div className="settings-row-label">
+                                <span>{ag.name}</span>
+                                <Pill>{ag.kind}</Pill>
+                                <Pill tone={ag.inherited ? undefined : 'accent'}>
+                                  {t(ag.inherited ? 'settings.auto.matrix.inheritedTag' : 'settings.auto.matrix.overrideTag')}
+                                </Pill>
+                              </div>
+                            </div>
+                            <div className="settings-row-ctl">
+                              <select
+                                className="select"
+                                aria-label={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
+                                value={selectVal}
+                                disabled={agBusy}
+                                onChange={(e) => void setAgentTier(dev.deviceId, ag.agentId, e.target.value as PermissionTier | 'inherit')}
+                              >
+                                <option value="inherit">
+                                  {t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) })}
+                                </option>
+                                {TIERS.map((tier) => (
+                                  <option key={tier} value={tier}>{t(`settings.auto.matrix.${tier}`)}</option>
+                                ))}
+                              </select>
+                            </div>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
       </Card>
 
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.auto.locked')} sub={<span className="settings-lock-note">{t('settings.auto.locked.note')}</span>} />
-        <ul className="settings-auto-list">
-          {LOCKED.map((k) => (
-            <li key={k} className="settings-auto-row">
-              <div className="settings-auto-text">
-                <div className="settings-row-label"><span>{t(`settings.auto.kind.${k}`)}</span></div>
-                <div className="settings-hint">{t(`settings.auto.kind.${k}.hint`)}</div>
-              </div>
-              <Pill icon={Lock}>{t('settings.auto.lockedValue')}</Pill>
-            </li>
-          ))}
-        </ul>
+      {/* (c) 7-Day Calibration */}
+      <Card className="settings-card" flat data-testid="autonomy-calibration">
+        <div className="eyebrow">{t('settings.auto.calib.title')}</div>
+        {!cal || cal.approvalRate === null || cal.reviewedTotal === 0 ? (
+          <div className="stack gap-2">
+            <p className="settings-hint">{t('settings.auto.calib.empty', { days })}</p>
+            {cal && cal.autoAppliedCount > 0 && (
+              <p className="settings-hint">
+                {t('settings.auto.calib.autoOnly', { days, auto: cal.autoAppliedCount, undone: cal.autoUndoneCount })}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="stack gap-2">
+            <p>
+              {t('settings.auto.calib.body', {
+                rate: cal.approvalRate,
+                auto: cal.autoAppliedCount,
+                undone: cal.autoUndoneCount,
+              })}
+            </p>
+            <Progress value={cal.approvalRate / 100} tone="ok" />
+            <p className="settings-hint">
+              {t('settings.auto.calib.detail', {
+                approved: cal.approvedCount,
+                total: cal.reviewedTotal,
+                accOk: cal.acceptancesAccepted,
+                accNo: cal.acceptancesRejected,
+              })}
+            </p>
+          </div>
+        )}
       </Card>
 
-      <Card className="settings-card" flat>
-        <div className="eyebrow">{t('settings.auto.calib.title')}</div>
-        <p>{t('settings.auto.calib.body', { rate: 94, auto: 12, undone: 0 })}</p>
-        <Progress value={0.94} tone="ok" />
-      </Card>
+      <ConfirmDialog
+        open={pendingHandsOff !== null}
+        title={t('sources.analysis.policy.confirmTitle')}
+        body={t('sources.analysis.policy.confirmBody')}
+        confirmLabel={t('sources.analysis.policy.confirmCta')}
+        onClose={() => setPendingHandsOff(null)}
+        onConfirm={() => { if (pendingHandsOff) void saveSourcePreset(pendingHandsOff, 'hands_off') }}
+      />
     </div>
   )
 }

@@ -245,6 +245,7 @@ export const ExtractionPolicySchema = looseObject({
   /** applies when no rule matches; 'approve' keeps the shipped default */
   defaultLevel: PolicyLevel,
   rules: z.array(PolicyRule).max(50),
+  dailyCap: z.number().int().min(0).max(1000).optional(),
   updatedAt: EpochMs.optional(),
 })
 export type ExtractionPolicy = z.infer<typeof ExtractionPolicySchema>

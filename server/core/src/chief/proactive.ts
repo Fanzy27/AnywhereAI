@@ -1,5 +1,5 @@
 /** Core-side proactive scheduler (P0-3): scans reminders and due/overdue Markdown todos, enqueues durable wakes. */
-import { parseTodos, parseEvents } from '@anywhereai/docs'
+import { parseTodos, parseEvents, type CalEvent } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { ChiefWakes } from './wakes.ts'
@@ -10,6 +10,157 @@ import type { Rules } from './rules.ts'
 import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
+import { fmValue } from '../docs/module.ts'
+
+export interface LinkedCalendarDoc {
+  path: string
+  kind: 'project' | 'person' | 'doc'
+  title: string
+  summary?: string
+  nextStep?: string
+  openTodos?: string[]
+}
+
+const stripFm = (body: string): string => {
+  if (!body.startsWith('---')) return body
+  const end = body.indexOf('\n---', 3)
+  if (end < 0) return body
+  const nl = body.indexOf('\n', end + 4)
+  return nl < 0 ? '' : body.slice(nl + 1)
+}
+
+const cleanBrief = (raw: string, max = 120): string => {
+  const s = raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return s.length <= max ? s : s.slice(0, max - 1) + '…'
+}
+
+const docTitle = (path: string, body: string): string => {
+  const h1 = /^#\s+(.+)$/m.exec(body)?.[1]?.trim()
+  if (h1) return cleanBrief(h1, 80)
+  const fm = fmValue(body, 'title')
+  if (fm) return cleanBrief(fm, 80)
+  return path.split('/').pop() ?? path
+}
+
+const docSummary = (body: string): string | undefined => {
+  for (const k of ['summary', 'description', 'goal', 'role', 'focus']) {
+    const v = fmValue(body, k)
+    if (v) {
+      const c = cleanBrief(v, 120)
+      if (c) return c
+    }
+  }
+  const content = stripFm(body)
+  let inFence = false
+  for (const raw of content.split(/\r?\n/)) {
+    const t = raw.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence || !t || t.startsWith('#') || t.startsWith('---') || t.startsWith('|') || t.startsWith('<!--')) continue
+    if (/^[-*]\s+\[[ xX]\]\s+/.test(t)) continue
+    const c = cleanBrief(t.replace(/^>\s*/, '').replace(/^[-*]\s+/, ''), 120)
+    if (c.length >= 4) return c
+  }
+  return undefined
+}
+
+const docNextStep = (body: string): string | undefined => {
+  const content = stripFm(body)
+  let inNext = false
+  let inFence = false
+  for (const raw of content.split(/\r?\n/)) {
+    const t = raw.trim()
+    if (/^`{3,}/.test(t)) { inFence = !inFence; continue }
+    if (inFence) continue
+    const hm = /^##\s+(.+)$/.exec(t)
+    if (hm) {
+      const h = cleanBrief(hm[1] ?? '', 40).toLowerCase()
+      inNext = h === '下一步' || h === 'next steps' || h === '当前下一步'
+      continue
+    }
+    if (!inNext || !t || t.startsWith('#') || t.startsWith('<!--') || t.startsWith('---')) continue
+    const c = cleanBrief(t.replace(/^[-*+]\s*(\[[ xX]\]\s*)?/, '').replace(/^\d+[.)、]\s*/, '').replace(/^>\s*/, ''), 120)
+    if (c.length >= 2) return c
+  }
+  return undefined
+}
+
+function resolveCalendarLinkedDocs(ev: CalEvent, docs: Array<{ path: string; body: string }>): LinkedCalendarDoc[] {
+  const matched = new Map<string, { path: string; body: string; kind: 'project' | 'person' | 'doc' }>()
+  const addDoc = (d: { path: string; body: string }, kind: 'project' | 'person' | 'doc') => {
+    if (matched.size >= 4 || matched.has(d.path)) return
+    matched.set(d.path, { ...d, kind })
+  }
+
+  const wikilinks = [...ev.title.matchAll(/\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g)].map((m) => m[1]!.trim())
+
+  if (ev.project) {
+    const needle = ev.project.trim().toLowerCase()
+    const exact = docs.find((d) => d.path === `projects/${ev.project!.trim()}` || d.path.toLowerCase() === needle)
+    if (exact) addDoc(exact, 'project')
+    else {
+      const hit = docs.find((d) => {
+        if (!d.path.startsWith('projects/')) return false
+        const slug = (d.path.split('/').pop() ?? '').toLowerCase()
+        const t = docTitle(d.path, d.body).toLowerCase()
+        const s = (fmValue(d.body, 'summary') ?? '').toLowerCase()
+        return slug === needle || t === needle || t.includes(needle) || s.includes(needle)
+      })
+      if (hit) addDoc(hit, 'project')
+    }
+  }
+  for (const wl of wikilinks) {
+    if (wl.startsWith('projects/')) {
+      const hit = docs.find((d) => d.path === wl)
+      if (hit) addDoc(hit, 'project')
+    }
+  }
+
+  for (const person of ev.people ?? []) {
+    const needle = person.trim().toLowerCase()
+    if (!needle) continue
+    const exact = docs.find((d) => d.path === `people/${person.trim()}` || d.path.toLowerCase() === `people/${needle}`)
+    if (exact) addDoc(exact, 'person')
+    else {
+      const hit = docs.find((d) => {
+        if (!d.path.startsWith('people/')) return false
+        const slug = (d.path.split('/').pop() ?? '').toLowerCase()
+        const t = docTitle(d.path, d.body).toLowerCase()
+        return slug === needle || t === needle || t.includes(needle)
+      })
+      if (hit) addDoc(hit, 'person')
+    }
+  }
+  for (const wl of wikilinks) {
+    if (wl.startsWith('people/')) {
+      const hit = docs.find((d) => d.path === wl)
+      if (hit) addDoc(hit, 'person')
+    }
+  }
+
+  const out: LinkedCalendarDoc[] = []
+  for (const m of matched.values()) {
+    const title = docTitle(m.path, m.body)
+    const summary = docSummary(m.body)
+    const nextStep = m.kind === 'project' ? docNextStep(m.body) : undefined
+    const openTodos = parseTodos(m.path, m.body).filter((t) => !t.done).slice(0, 3).map((t) => cleanBrief(t.text, 100))
+    out.push({
+      path: m.path,
+      kind: m.kind,
+      title,
+      ...(summary ? { summary } : {}),
+      ...(nextStep ? { nextStep } : {}),
+      ...(openTodos.length > 0 ? { openTodos } : {}),
+    })
+  }
+  return out
+}
 
 export class ProactiveScheduler {
   private timer: ReturnType<typeof setInterval> | undefined
@@ -212,6 +363,7 @@ export class ProactiveScheduler {
     const now = this.now()
     const rows = (await this.db.query<{ path: string; body: string }>(
       `SELECT path, body FROM documents WHERE body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%' ORDER BY updated_at DESC LIMIT 300`)).rows
+    let contextDocs: Array<{ path: string; body: string }> | undefined
     for (const d of rows) {
       for (const ev of parseEvents(d.path, d.body)) {
         if (ev.status === 'cancelled') continue
@@ -222,12 +374,34 @@ export class ProactiveScheduler {
         const minutes = Math.round((start - now) / 60_000)
         const lead = Math.max(1, settings?.kinds['calendar_soon']?.leadMin ?? 15)
         if (minutes < 0 || minutes > lead) continue
+        if (contextDocs === undefined) {
+          contextDocs = (await this.db.query<{ path: string; body: string }>(
+            `SELECT path, body FROM documents WHERE path LIKE 'projects/%' OR path LIKE 'people/%' ORDER BY updated_at DESC LIMIT 300`,
+          )).rows
+        }
+        const linkedDocs = resolveCalendarLinkedDocs(ev, contextDocs)
+        const peopleStr = ev.people && ev.people.length > 0 ? `｜参与人 ${ev.people.join('、')}` : ''
+        const contextLines = linkedDocs.map((ld) =>
+          `- [[${ld.path}|${ld.title}]]${ld.summary ? `：${ld.summary}` : ''}${ld.nextStep ? `｜下一步：${ld.nextStep}` : ''}${ld.openTodos?.length ? `｜待办：${ld.openTodos.join('；')}` : ''}`,
+        )
+        const contextBlock = contextLines.length > 0 ? `\n相关背景：\n${contextLines.join('\n')}` : ''
         await this.wakes.enqueue({
           kind: 'calendar_soon', priority: 82, hidden: true,
           dedupeKey: `calendar:${d.path}:${ev.id}:${ev.start}`,
           expiresAt: start + 5 * 60_000,
-          text: `日程即将开始：${ev.title}｜时间 ${ev.start.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project ? `｜相关项目 ${ev.project}` : ''}（还有约 ${minutes} 分钟）。请用简洁友好的一句话提醒用户做好准备，不要在回复中暴露内部路径或编号。`,
-          payload: { path: d.path, eventId: ev.id, title: ev.title, start: ev.start, location: ev.location ?? null, minutes, timezone: tz },
+          text: `日程即将开始：${ev.title}｜时间 ${ev.start.slice(11, 16)}${ev.location ? `｜地点 ${ev.location}` : ''}${ev.project ? `｜相关项目 ${ev.project}` : ''}${peopleStr}（还有约 ${minutes} 分钟）。${contextBlock}\n请用简洁友好的一两句话提醒用户做好准备（可带出相关项目/人物重点与 [[路径|标题]] 链接），不要暴露裸文件路径或内部编号。`,
+          payload: {
+            path: d.path,
+            eventId: ev.id,
+            title: ev.title,
+            start: ev.start,
+            location: ev.location ?? null,
+            minutes,
+            timezone: tz,
+            project: ev.project ?? null,
+            people: ev.people ?? [],
+            linkedDocs,
+          },
         })
       }
     }

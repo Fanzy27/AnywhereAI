@@ -19,10 +19,10 @@ import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
   candidateCardsOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
-  type Acceptance, type Candidate, type Proposal,
+  type Acceptance, type Candidate, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
-import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
-import { useLiveAgents } from '../../features/live/useLive'
+import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
+import { useLiveAgents, useLiveSessions } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
 import { DecisionPanel, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -49,6 +49,7 @@ export default function Page({ param, go }: PageProps) {
 type ReviewNotif = { id: number; title: string; body: string; ref: string | null }
 type LiveEntry =
   | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; item: InboxPending }
+  | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; confirmation: SessionConfirmation }
   | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; review: ReviewNotif }
   | { key: string; group: 'candidates'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; candidate: Candidate }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; proposal: Proposal }
@@ -65,6 +66,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
   const agents = useLiveAgents()
+  const liveSessions = useLiveSessions()
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
@@ -95,9 +97,11 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const failedTaskCandidates = useMemo(() => failedTaskCandidatesOf(ext.data), [ext.data])
   const taskCandidates = useMemo(() => taskCandidatesOf(ext.data), [ext.data])
   const lingering = useMemo(() => dispatchNotices.filter((n) => !ext.data.proposals.some((p) => p.id === n.id)), [dispatchNotices, ext.data.proposals])
+  const confirmations = ext.data.confirmations ?? []
   const extCount = extractionPendingCount(ext.data)
   const total = items.length + extCount + reviews.length
   const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh()]) }
+  const refreshExtAndSessions = async (): Promise<void> => { await Promise.all([ext.refresh(), liveSessions.refresh()]) }
 
   const agentLabel = (i: InboxPending): string => {
     const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
@@ -124,6 +128,23 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         title: item.title?.trim() || t('inbox.live.untitled'),
         time: relTime(new Date(item.askedAt).toISOString(), lang),
         item,
+      })
+    }
+    for (const c of confirmations) {
+      const ui = c.deviceId ? `${c.deviceId}:${c.agentId}` : c.agentId
+      const agName = agents.data.find((a) => a.id === ui || a.id === c.agentId)?.name ?? (c.agentId || '—')
+      const safeTitle = c.privacy !== 'normal'
+        ? t('inbox.extract.confirm.privateTitle')
+        : c.sessionTitle.trim() || t('inbox.live.untitled')
+      out.push({
+        key: `conf:${c.id}`,
+        group: 'decisions',
+        blocking: true,
+        kindLabel: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
+        meta: agName,
+        title: safeTitle,
+        time: relTime(new Date(c.createdAt).toISOString(), lang),
+        confirmation: c,
       })
     }
     for (const r of reviews) {
@@ -198,7 +219,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
+  }, [items, confirmations, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
 
   const filteredEntries = useMemo(
     () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
@@ -227,6 +248,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     const match = allEntries.find((e) =>
       e.key === param
       || ('item' in e && (e.item.requestId === param || inboxItemKey(e.item) === param))
+      || ('confirmation' in e && e.confirmation.id === param)
       || ('candidate' in e && e.candidate.id === param)
       || ('proposal' in e && e.proposal.id === param)
       || ('acceptance' in e && e.acceptance.id === param),
@@ -286,7 +308,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   if (desktop && !loadingNow && !emptyNow) {
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
       { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
-      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length },
+      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + confirmations.length },
       { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
       { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: ext.data.acceptances.length + reviews.length },
@@ -364,6 +386,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
             ) : 'item' in activeEntry ? (
               card(activeEntry.item)
+            ) : 'confirmation' in activeEntry ? (
+              <SessionConfirmCard key={activeEntry.confirmation.id} confirmation={activeEntry.confirmation} onChanged={refreshExtAndSessions} onOpenSession={(sid) => go('chat', sid)} emphasized />
             ) : 'review' in activeEntry ? (
               <Card>
                 <div className="stack gap-3">
@@ -455,7 +479,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   {items.map((it) => <div key={inboxItemKey(it)} id={`live-inbox-dec:${inboxItemKey(it)}`} tabIndex={-1}>{card(it)}</div>)}
                 </section>
               )}
-              {extCount > 0 && <ExtractionSection data={ext.data} refresh={ext.refresh} />}
+              {extCount > 0 && <ExtractionSection data={ext.data} refresh={refreshExtAndSessions} onOpenSession={(sid) => go('chat', sid)} />}
             </div>}
     </div>
   )

@@ -176,6 +176,16 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   const pre = useMemo(() => parseLines(lines, start, active ? active.from : Infinity), [lines, start, active])
   const post = useMemo(() => (active ? parseLines(lines, active.from + active.len, Infinity) : []), [lines, active])
   const units = useMemo(() => [...unitsOf(pre), ...unitsOf(post)], [pre, post])
+  const bodyEmptyBelowH1 = useMemo(() => {
+    let seenH1 = false
+    for (let i = start; i < lines.length; i++) {
+      const l = lines[i]!.trim()
+      if (!l) continue
+      if (!seenH1 && /^#\s*/.test(l)) { seenH1 = true; continue }
+      return false
+    }
+    return true
+  }, [lines, start])
 
   /** Start editing source lines [from, to]. `caret`: offset into the visible text, or 'end'. */
   const open = useCallback((from: number, to: number, kind: string, caret: number | 'end' = 'end', created?: Active['created']) => {
@@ -208,6 +218,19 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
     }
     return { at: a.from, shift: 0 }
   }, [setAct, change, flush])
+
+  // Keep active block editor clean when toggling between live preview and source mode.
+  const prevSource = useRef(source)
+  useEffect(() => {
+    if (prevSource.current === source) return
+    prevSource.current = source
+    if (source) {
+      if (activeRef.current) close()
+      else flush()
+    } else {
+      flush()
+    }
+  }, [source, close, flush])
 
   /** Replace the active editor's visible text. */
   const edit = useCallback((value: string, caret?: number) => {
@@ -462,16 +485,6 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
 
   const hooks = readOnly ? undefined : { onToggleTask: toggleTask }
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
-  const bodyEmptyBelowH1 = useMemo(() => {
-    let seenH1 = false
-    for (let i = start; i < lines.length; i++) {
-      const l = lines[i]!.trim()
-      if (!l) continue
-      if (!seenH1 && /^#\s*/.test(l)) { seenH1 = true; continue }
-      return false
-    }
-    return true
-  }, [lines, start])
   return (
     <div className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly')} ref={rootRef}>
       {statusEl}
