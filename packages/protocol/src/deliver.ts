@@ -67,4 +67,29 @@ export type SessionQueueState = z.infer<typeof SessionQueueStateSchema>
 
 /** Withdraw a held input (OAR `withdraw`): accepted only if not yet sent. */
 export const WithdrawParamsSchema = looseObject({ sessionId: Id, inputId: Uuid })
-export const WithdrawResultSchema = looseObject({ withdrawn: z.boolean(), code: z.string().max(60).optional() })
+export const WithdrawResultSchema = looseObject({
+  withdrawn: z.boolean(),
+  code: z.string().max(60).optional(),
+  queue: SessionQueueStateSchema.optional(),
+})
+
+/** Edit a still-queued input's text (`node.session.queue_edit`): accepted only while still queued. */
+export const QueueEditParamsSchema = looseObject({ sessionId: Id, inputId: Uuid, text: LongText.min(1) })
+export type QueueEditParams = z.infer<typeof QueueEditParamsSchema>
+export const QueueEditResultSchema = looseObject({
+  updated: z.boolean(),
+  code: z.string().max(60).optional(),
+  queue: SessionQueueStateSchema.optional(),
+})
+export type QueueEditResult = z.infer<typeof QueueEditResultSchema>
+
+/** Immediately promote a still-queued input (`node.session.queue_steer`): prompt if idle, else steer if supported. */
+export const QueueSteerParamsSchema = looseObject({ sessionId: Id, inputId: Uuid })
+export type QueueSteerParams = z.infer<typeof QueueSteerParamsSchema>
+export const QueueSteerResultSchema = looseObject({
+  steered: z.boolean(),
+  landed: z.enum(['prompt', 'steer']).optional(),
+  code: z.string().max(60).optional(),
+  queue: SessionQueueStateSchema.optional(),
+})
+export type QueueSteerResult = z.infer<typeof QueueSteerResultSchema>

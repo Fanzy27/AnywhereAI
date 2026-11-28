@@ -816,11 +816,11 @@ try {
     await page.getByText('Waiting on you').first().waitFor({ timeout: 10000 })
     const card = page.locator('text=Run deploy.sh').first()
     await card.waitFor({ timeout: 5000 })
-    const body = await page.locator('.page-narrow').last().innerText()
+    const body = await page.locator('.page-slot[data-page="inbox"][data-active="on"]').innerText()
     assert.ok(body.includes('Deploy prep'), 'inbox item must name its session: ' + body.slice(0, 400))
     await page.getByRole('button', { name: 'Allow once' }).first().click()
     await waitFor(() => answers.some((a) => a.requestId === 'rq-qa-1'), 'device received the answer')
-    await waitFor(async () => !(await page.locator('.page-narrow').last().innerText()).includes('Run deploy.sh'), 'answered item leaves the inbox')
+    await waitFor(async () => !(await page.locator('.page-slot[data-page="inbox"][data-active="on"]').innerText()).includes('Run deploy.sh'), 'answered item leaves the inbox')
     // The user must see that the answer reached the agent (the old flow silently hid the card).
     await page.getByText('Answered and sent to the agent').first().waitFor({ timeout: 5000 })
     assert.deepEqual(errors, [])
@@ -903,7 +903,7 @@ try {
     const row = page.locator('.chat-agent-row', { hasText: 'Helper Bot' }).first()
     await row.waitFor({ timeout: 10000 })
     assert.equal(await row.locator('.chat-bot-badge').count(), 1, 'the agent row needs the BOT badge')
-    const listText = await page.locator('.chat-sessions-all').innerText()
+    const listText = await page.locator('.chat-all-section .chat-sessions-all').innerText()
     assert.ok(!listText.includes('Helper Bot'), 'a Bot conversation must stay out of the session list: ' + listText.slice(0, 300))
     const permission = await conv.innerText()
     assert.ok(!permission.includes('Platform tools · granted per device'), 'the bot permission sentence must not be shown in the composer: ' + permission.slice(0, 600))
@@ -927,8 +927,8 @@ try {
         status: async () => ({ ok: true, value: { mode: 'remote', deviceId: 'dev-local' } }),
         scanAgents: async () => ({ ok: true, value: [
           { id: 'claude', name: 'Claude Code', installed: true, selected: true, readiness: 'ready', version: '2.1.330' },
-          { id: 'codex', name: 'Codex', installed: true, selected: false, readiness: 'ready', version: '0.171.0' },
-          { id: 'dsh', name: 'DSH', installed: false, selected: false, readiness: 'unavailable' },
+          { id: 'opencode', name: 'OpenCode', installed: true, selected: false, readiness: 'ready', version: '1.0.0' },
+          { id: 'codex', name: 'Codex', installed: false, selected: false, readiness: 'unavailable' },
         ] }),
         enableAgents: async (input) => { calls.push(input); return { ok: true, value: {} } },
         disconnectAgent: async () => ({ ok: true, value: {} }),
@@ -944,16 +944,16 @@ try {
     assert.equal(await rows.count(), 3, 'only this machine’s scanned agents')
     const texts = (await rows.allInnerTexts()).map((x) => x.replace(/\n/g, ' '))
     assert.ok(texts.some((x) => x.includes('Claude Code') && x.includes('Connected')), 'connected agent is marked: ' + JSON.stringify(texts))
-    assert.ok(texts.some((x) => x.includes('Codex') && x.includes('Not connected')), 'unconnected agent is marked: ' + JSON.stringify(texts))
-    assert.ok(texts.some((x) => x.includes('DSH') && x.includes('Not installed')), 'absent agent is marked: ' + JSON.stringify(texts))
+    assert.ok(texts.some((x) => x.includes('OpenCode') && x.includes('Not connected')), 'unconnected agent is marked: ' + JSON.stringify(texts))
+    assert.ok(texts.some((x) => x.includes('Codex') && x.includes('Not installed')), 'absent agent is marked: ' + JSON.stringify(texts))
+    const opencode = page.locator('.chat-bot-agent', { hasText: 'OpenCode' }).first()
+    assert.equal(await opencode.locator('input[type="checkbox"]').isChecked(), true, 'unconnected installed agents start ticked')
     const codex = page.locator('.chat-bot-agent', { hasText: 'Codex' }).first()
-    assert.equal(await codex.locator('input[type="checkbox"]').isChecked(), true, 'unconnected installed agents start ticked')
-    const dsh = page.locator('.chat-bot-agent', { hasText: 'DSH' }).first()
-    assert.equal(await dsh.locator('input[type="checkbox"]').isDisabled(), true, 'an absent agent cannot be selected')
+    assert.equal(await codex.locator('input[type="checkbox"]').isDisabled(), true, 'an absent agent cannot be selected')
     await page.getByRole('button', { name: /Connect selected/ }).click()
     await waitFor(async () => (await page.evaluate(() => window.__aaEnableCalls?.length ?? 0)) === 1, 'enableAgents called')
     const sent = await page.evaluate(() => window.__aaEnableCalls[0])
-    assert.deepEqual(sent.ids.sort(), ['claude', 'codex'], 'keeps connected agents and adds the ticked one: ' + JSON.stringify(sent))
+    assert.deepEqual(sent.ids.sort(), ['claude', 'opencode'], 'keeps connected agents and adds the ticked one: ' + JSON.stringify(sent))
     await page.evaluate(() => { delete window.aaSetup })
   })
 

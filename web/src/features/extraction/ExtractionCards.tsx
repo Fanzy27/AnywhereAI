@@ -14,7 +14,7 @@ import { relTime } from '../../lib/format'
 import { Button, Card, Skeleton, cx } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal,
-  diffRows, docPatchPayloadOf, errorCodeOf, getCandidate, proposalTargetView, sideEffectTone, shortId, taskCandidatesOf, todoPayloadOf,
+  diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
   visibleDedupeHits,
   type Acceptance, type Candidate, type CandidateDetail, type CandidateDiff, type ExtractionInboxData,
   type Proposal, type ProposalDecisionBody,
@@ -27,11 +27,12 @@ export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData
   const t = useT()
   const candidates = candidateCardsOf(data)
   const taskCandidates = taskCandidatesOf(data)
+  const failedTaskCandidates = failedTaskCandidatesOf(data)
   // An approved proposal whose dispatch failed leaves the pending list (status=approved) but must keep its explanation:
   // remember it here so the poll cannot make the failure disappear silently.
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const lingering = dispatchNotices.filter((n) => !data.proposals.some((p) => p.id === n.id))
-  const count = candidates.length + taskCandidates.length + data.proposals.length + data.acceptances.length
+  const count = candidates.length + taskCandidates.length + failedTaskCandidates.length + data.proposals.length + data.acceptances.length
   if (count === 0 && lingering.length === 0) return null
   const ackNotice = (id: string): void => {
     setDispatchNotices((list) => list.filter((n) => n.id !== id))
@@ -51,7 +52,12 @@ export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData
       </div>
       {candidates.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.candidates')} count={candidates.length}>
-          {candidates.map((c) => <CandidateCard key={c.id} candidate={c} onChanged={refresh} />)}
+          {candidates.map((c) => <div key={c.id} id={`live-inbox-cand:${c.id}`} tabIndex={-1}><CandidateCard candidate={c} onChanged={refresh} /></div>)}
+        </ExtGroup>
+      )}
+      {failedTaskCandidates.length > 0 && (
+        <ExtGroup title={t('inbox.extract.group.failedTasks')} count={failedTaskCandidates.length}>
+          {failedTaskCandidates.map((c) => <div key={c.id} id={`live-inbox-cand:${c.id}`} tabIndex={-1}><FailedTaskCandidateCard candidate={c} onChanged={refresh} /></div>)}
         </ExtGroup>
       )}
       {taskCandidates.length > 0 && (
@@ -65,7 +71,7 @@ export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData
       )}
       {(data.proposals.length > 0 || lingering.length > 0) && (
         <ExtGroup title={t('inbox.extract.group.proposals')} count={data.proposals.length + lingering.length}>
-          {data.proposals.map((p) => <TaskProposalCard key={p.id} proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} />)}
+          {data.proposals.map((p) => <div key={p.id} id={`live-inbox-prop:${p.id}`} tabIndex={-1}><TaskProposalCard proposal={p} onChanged={refresh} onDispatchFailed={noteDispatchFailure} /></div>)}
           {lingering.map((n) => (
             <Card as="article" key={n.id} className="ext-card" aria-label={n.title}>
               <div className="ext-meta"><span className="ext-kind">{t('inbox.extract.group.proposals')}</span></div>
@@ -80,7 +86,7 @@ export function ExtractionSection({ data, refresh }: { data: ExtractionInboxData
       )}
       {data.acceptances.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.acceptances')} count={data.acceptances.length}>
-          {data.acceptances.map((a) => <AcceptanceCard key={a.id} acceptance={a} onChanged={refresh} />)}
+          {data.acceptances.map((a) => <div key={a.id} id={`live-inbox-acc:${a.id}`} tabIndex={-1}><AcceptanceCard acceptance={a} onChanged={refresh} /></div>)}
         </ExtGroup>
       )}
     </section>
@@ -103,7 +109,7 @@ export function CandidateCard({ candidate, onChanged, emphasized }: { candidate:
   const [detail, setDetail] = useState<CandidateDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(true)
   const [detailError, setDetailError] = useState<string | null>(null)
-  const [busy, setBusy] = useState<'approve' | 'reject' | null>(null)
+  const [busy, setBusy] = useState<'approve' | 'reject' | 'retry' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [ignoring, setIgnoring] = useState(false)
   const [reason, setReason] = useState('')
@@ -150,6 +156,15 @@ export function CandidateCard({ candidate, onChanged, emphasized }: { candidate:
       const body = { action: 'reject' as const, ...(reason.trim() ? { reason: reason.trim() } : {}) }
       await decideCandidate(candidate.id, body)
       toast(t('inbox.extract.candidate.ignored'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+  const retry = async (): Promise<void> => {
+    if (busy) return
+    setBusy('retry'); setError(null)
+    try {
+      await retryCandidate(candidate.id)
+      toast(t('inbox.extract.candidate.retried'), { tone: 'ok' })
       await onChanged()
     } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
   }
@@ -215,6 +230,13 @@ export function CandidateCard({ candidate, onChanged, emphasized }: { candidate:
                 </>
               : <p className="ext-faint">{t('inbox.extract.candidate.previewUnavailable')}</p>}
 
+      {candidate.status === 'needs_review' && (
+        <p className="ext-warn" role="status">
+          {candidate.decisionReason
+            ? t('inbox.extract.candidate.needsReviewReason', { reason: candidate.decisionReason })
+            : t('inbox.extract.candidate.needsReview')}
+        </p>
+      )}
       {error && <p className="ext-error" role="alert">{t('inbox.extract.candidate.error', { error: errText(t, error) })}</p>}
 
       {ignoring ? (
@@ -230,8 +252,91 @@ export function CandidateCard({ candidate, onChanged, emphasized }: { candidate:
         </div>
       ) : (
         <div className="ext-actions">
-          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
+          {candidate.status === 'needs_review' && (
+            <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void retry()}>
+              {busy === 'retry' ? t('common.loading') : t('inbox.extract.retry')}
+            </Button>
+          )}
+          <Button size="sm" variant={emphasized && candidate.status !== 'needs_review' ? 'primary' : 'secondary'} disabled={busy !== null || !payloadKnown} onClick={() => void approve()}>
             {busy === 'approve' ? t('common.loading') : t('inbox.extract.candidate.approve')}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setIgnoring(true)}>{t('inbox.extract.candidate.ignore')}</Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
+/* ---------------- failed task candidate (`kind === 'task' && status === 'needs_review'`) ---------------- */
+export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { candidate: Candidate; onChanged: () => Promise<void>; emphasized?: boolean }) {
+  const t = useT(), lang = useLang()
+  const { toast } = useStore()
+  const [busy, setBusy] = useState<'retry' | 'reject' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [ignoring, setIgnoring] = useState(false)
+  const [reason, setReason] = useState('')
+  const task = taskPayloadOf(candidate.payload)
+  const quote = candidate.evidence[0]?.quote
+  const occurredAt = candidate.evidence[0]?.occurredAt
+
+  const retry = async (): Promise<void> => {
+    if (busy) return
+    setBusy('retry'); setError(null)
+    try {
+      await retryCandidate(candidate.id)
+      toast(t('inbox.extract.candidate.retried'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+  const reject = async (): Promise<void> => {
+    if (busy) return
+    setBusy('reject'); setError(null)
+    try {
+      await decideCandidate(candidate.id, { action: 'reject', ...(reason.trim() ? { reason: reason.trim() } : {}) })
+      toast(t('inbox.extract.candidate.ignored'), { tone: 'ok' })
+      await onChanged()
+    } catch (e) { setError(errorCodeOf(e)) } finally { setBusy(null) }
+  }
+
+  return (
+    <Card as="article" className="ext-card" aria-label={candidate.title}>
+      <div className="ext-meta">
+        <span className="ext-kind">{t('inbox.extract.kind.task')}</span>
+        <span>{t('inbox.extract.candidate.source', { source: shortId(candidate.sourceId) })}</span>
+        <span className="ext-time">{relTime(new Date(candidate.createdAt).toISOString(), lang)}</span>
+      </div>
+      <h3 className="ext-title">{candidate.title}</h3>
+      {task?.goal && <p className="ext-why">{t('inbox.extract.proposal.goal')}：{task.goal}</p>}
+      {task?.why && <p className="ext-why">{t('inbox.extract.candidate.why')}：{task.why}</p>}
+      {quote && (
+        <blockquote className="ext-quote">
+          <Quote size={13} aria-hidden />
+          <span>“{quote.length > 180 ? `${quote.slice(0, 180)}…` : quote}”
+            {occurredAt && <span className="faint"> — {relTime(occurredAt, lang)}</span>}
+          </span>
+        </blockquote>
+      )}
+      <p className="ext-warn" role="status">
+        {candidate.decisionReason
+          ? t('inbox.extract.candidate.needsReviewReason', { reason: candidate.decisionReason })
+          : t('inbox.extract.candidate.needsReview')}
+      </p>
+      {error && <p className="ext-error" role="alert">{t('inbox.extract.candidate.error', { error: errText(t, error) })}</p>}
+      {ignoring ? (
+        <div className="ext-ignore">
+          <label className="field-label" htmlFor={`ext-reason-${candidate.id}`}>{t('inbox.extract.candidate.ignoreReason')}</label>
+          <textarea id={`ext-reason-${candidate.id}`} className="input ext-reason" rows={2} maxLength={2000}
+            placeholder={t('inbox.extract.candidate.ignoreReasonPlaceholder')}
+            value={reason} onChange={(e) => setReason(e.target.value)} />
+          <div className="ext-actions">
+            <Button size="sm" disabled={busy !== null} onClick={() => void reject()}>{busy === 'reject' ? t('common.loading') : t('inbox.extract.candidate.ignoreConfirm')}</Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => { setIgnoring(false); setReason('') }}>{t('common.cancel')}</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="ext-actions">
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null} onClick={() => void retry()}>
+            {busy === 'retry' ? t('common.loading') : t('inbox.extract.retry')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setIgnoring(true)}>{t('inbox.extract.candidate.ignore')}</Button>
         </div>

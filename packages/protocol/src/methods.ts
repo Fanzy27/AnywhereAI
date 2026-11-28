@@ -9,7 +9,10 @@ import { looseObject, Id, Seq, EpochMs, Json, JsonObject, LongText } from './com
 import { NodeHelloSchema } from './node-hello.ts'
 import { SessionMetaSchema } from './session.ts'
 import { SessionEventDraftSchema } from './events.ts'
-import { SessionQueueStateSchema, DeliverParamsSchema, DeliverResultSchema, WithdrawParamsSchema, WithdrawResultSchema } from './deliver.ts'
+import {
+  SessionQueueStateSchema, DeliverParamsSchema, DeliverResultSchema, WithdrawParamsSchema, WithdrawResultSchema,
+  QueueEditParamsSchema, QueueEditResultSchema, QueueSteerParamsSchema, QueueSteerResultSchema,
+} from './deliver.ts'
 import { LeaseAcquireParamsSchema, LeaseAcquireResultSchema, LeaseReleaseParamsSchema, LeaseReleaseResultSchema } from './lease.ts'
 import { DigestPullParamsSchema, DigestPullResultSchema, DigestPushParamsSchema } from './digest.ts'
 import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParamsSchema, SubagentPromptResultSchema } from './subagent.ts'
@@ -266,6 +269,8 @@ export const METHODS = {
   'node.session.open': m('hub_to_device', SessionOpenParamsSchema, SessionOpenResultSchema, 'device', true),
   'node.session.send': m('hub_to_device', DeliverParamsSchema, DeliverResultSchema, 'device', true),
   'node.session.withdraw': m('hub_to_device', WithdrawParamsSchema, WithdrawResultSchema, 'device', true),
+  'node.session.queue_edit': m('hub_to_device', QueueEditParamsSchema, QueueEditResultSchema, 'device', true),
+  'node.session.queue_steer': m('hub_to_device', QueueSteerParamsSchema, QueueSteerResultSchema, 'device', true),
   'node.session.answer': m('hub_to_device', SessionAnswerParamsSchema, SessionAnswerResultSchema, 'device', true),
   'node.session.stop': m('hub_to_device', SessionStopParamsSchema, SessionStopResultSchema, 'device', true),
   'node.session.archive': m('hub_to_device', SessionArchiveParamsSchema, SessionArchiveResultSchema, 'device', true),

@@ -33,6 +33,9 @@ export interface Agent {
   docScope: { read: string; write: string }
   /** Native fork support reported by the device (`none` = the fork menu entry explains why it is unavailable). */
   fork?: 'native' | 'snapshot' | 'none'
+  /** Runtime capabilities declared in `node.hello` (`compact` / `steer`). */
+  compact?: boolean
+  steer?: boolean
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'

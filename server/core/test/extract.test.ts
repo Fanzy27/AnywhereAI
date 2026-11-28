@@ -1138,9 +1138,9 @@ test('doc_patch create=true writes patch content into schema-valid new docs and 
 
 test('task_candidate wakes defer while Chief is running (no duplicate turn) and never push raw prompts to user_notifications', async () => {
   const local = await mkdtemp(join(tmpdir(), 'aa-extract-wake-'))
-  const wEnv = await makeEnv({ AA_DATA_DIR: join(local, 'data') })
+  const now = Date.parse('2026-11-28T14:00:00+08:00')
+  const wEnv = await makeEnv({ AA_DATA_DIR: join(local, 'data') }, { chiefNow: () => now })
   try {
-    const now = Date.parse('2026-11-28T14:00:00+08:00')
     const wSrc = new SourcesService(wEnv.db)
     const created = await wSrc.create({ kind: 'feishu', name: '实习群', cloudAnalysis: true, monitoring: { mode: 'selected', targets: [{ id: 'g_intern', kind: 'group', label: '这个实习能去吗', enabled: true, note: '' }] } })
     await wSrc.ingest(created.source.id, { events: [
@@ -1165,7 +1165,7 @@ test('task_candidate wakes defer while Chief is running (no duplicate turn) and 
     await new Promise((r) => setTimeout(r, 30))
 
     // Chief starts running Turn 1 -> second wake must NOT be claimed while Chief is running!
-    await wEnv.db.query(`INSERT INTO sessions(id,agent_id,state,kind,title,privacy,created_at,last_at) VALUES('ses_chief_busy','chief','running','normal','Anywhere','normal',$1,$1)`, [Date.now()])
+    await wEnv.db.query(`INSERT INTO sessions(id,agent_id,state,kind,title,privacy,created_at,last_at) VALUES('ses_chief_busy','chief','running','normal','Anywhere','normal',$1,$1)`, [now])
     const midTurnClaim = await wEnv.core.chief.wakes.claim()
     assert.equal(midTurnClaim, undefined, 'task_candidate wake must defer while Chief is actively running a turn')
 
@@ -1177,8 +1177,8 @@ test('task_candidate wakes defer while Chief is running (no duplicate turn) and 
     assert.equal(wake2?.status, 'dropped', 'resolving a candidate immediately drops its pending wake')
 
     // Chief becomes idle and claims cand1's wake -> acking it must NOT leak a raw prompt into user_notifications
-    await wEnv.db.query(`UPDATE sessions SET state='idle', last_at=$1 WHERE id='ses_chief_busy'`, [Date.now() - 120_000])
-    await wEnv.db.query(`UPDATE chief_wakes SET available_at=$1 WHERE dedupe_key=$2`, [Date.now() - 1_000, `task_candidate:${cand1!.id}`])
+    await wEnv.db.query(`UPDATE sessions SET state='idle', last_at=$1 WHERE id='ses_chief_busy'`, [now - 120_000])
+    await wEnv.db.query(`UPDATE chief_wakes SET available_at=$1 WHERE dedupe_key=$2`, [now - 1_000, `task_candidate:${cand1!.id}`])
     const claimed1 = await wEnv.core.chief.wakes.claim()
     assert.ok(claimed1)
     assert.equal(claimed1!.payload['candidateId'], cand1!.id)

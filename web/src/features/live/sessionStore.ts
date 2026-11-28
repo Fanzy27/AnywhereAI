@@ -391,6 +391,7 @@ export function storeSetMeta(hub: string, sid: string, meta: SessionMeta): void 
 
 export function storeSetQueue(hub: string, sid: string, queue: SessionQueueState): void {
   const entry = storeEnsure(hub, sid)
+  if (entry.queue && queue.revision < entry.queue.revision) return
   entry.queue = queue
   notify(hub, sid)
 }

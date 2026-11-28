@@ -10,9 +10,9 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-11-28
-- **阶段**：**Phase 0 差距审计、基线实测与自治项目大脑（`docs/autonomous-journal.md`）建立**：① **全面盘点与路线图**：对照 `AnywhereAI_平台方案_v1.3.html`、`AGENTS.md` 与 `docs/` 完成 P1/P2/P3 差距审计与 4 类用户画像痛点池，制定 Iterations 1–6+ 演进路线（含每 3–5 轮一次的陌生人冷启动全链路审计）；② **隔离环境基线实测**：完成 root/`web`/`desktop`/`mobile` `npm ci`（`agents` 无 lockfile 用 `npm install --no-package-lock`）及 root/`web`/`agents` 构建，实测隔离环境全包单测、前端校验与 typecheck，探测白名单测试服 `root@<your-server>` 连通（`ALIYUN_OK`）；③ **交接账本对账**：消除 `§3.2b–e` 过期「未提交」标记，核正 `pullFromDevice`、`review-week`/`review-month` 与 `window.aaSecrets` 3 项已落地声明。
-- **一句话**：完成接管后 Phase 0 现状审计、隔离环境基线度量与 `docs/autonomous-journal.md` 初始化，对齐 `AGENTS.md` 后准备进入 Iteration 1（打通实时模式首页/急停/队列与 QA 漂移修复）。
+- **最后更新**：2026-11-29
+- **阶段**：**Iteration 1 完成（实时模式首页/急停/队列/收件箱重试全链路打通 + QA 漂移与基线红灯清零）**：① **首页与控制台实时闭环**：新增 `GET /api/v1/tasks`、`useLiveTasks`、`useExtractionInbox`，打通 `Today` 状态胶囊、`WidgetInbox`、`WidgetAgents`、`WidgetRunning` 实时数据；新增 `POST /api/v1/sessions/stop-all` 与 `POST /api/v1/agents/:id/stop`，`stopAgent`/`stopSession`/`stopAll`/`putTask` 接入真实 Hub 接口（含部分失败诚实 danger toast），清除 `Console` 演示假任务；② **对话队列与防呆收口**：新增 `node.session.queue_edit` / `queue_steer` 及 Hub 队列 `PATCH`/`DELETE`/`POST .../steer`，`QueueDock` 单条编辑/删除不误杀运行中回合，桌面/手机 `Composer` 补齐 `when: 'after_turn'` 排队入口并修正 `Steer` 标签，拦截字面 `/compact` 原文泄露，按打开与设备在线状态门控后台 `/catalog`/`/subagents`/`/files` 请求；③ **收件箱重试与 QA/基线修复**：放开 `task` 失败候选 `needs_review` Retry 入口与 `LiveInbox` 深链防抢焦点；修复 `desktop/scripts/smoke.mjs`（`writeClipboard` + 多实例测试隔离）、`phone.css` ≥44px 触控热区、`e2e/mobile-ux-qa.mjs`、`e2e/bugfix-browser-qa.mjs` 及 3 项基线单测红灯（`chief/tools.ts` 预算压缩、`sources/manager.ts` 空监视竞赛、`ask-digest.test.ts` 截断阈值）。
+- **一句话**：Iteration 1 通过两轮 Reviewer（`APPROVE`）、Forensic Auditor（`CLEAN`）与独立 4 类画像真实浏览器模拟用户端到端验收（`17/17 PASS`，`0` 报错/`0` 4xx/5xx），全量构建与回归全绿，完成本地提交并进入阿里云测试服部署核验与 Iteration 2。
 
 ## 2. 仓库结构
 
@@ -35,36 +35,36 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
-| 协议包 | ✅ | 154 测试 |
+| 协议包 | ✅ | 197 测试（含队列 edit/steer 契约 `queue-control.test.ts`） |
 | 文档共享包 | ✅ | 100 测试（含子项目层级/待办继承/空目录合并）；前端脚本全通（27/31/38✓/51/35） |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket、read/write/full |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者补发；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
 | 中枢：文档写入管线 `commit()` | ✅ | 五层校验、变更集、撤销、指南已读、审批令牌、`doc_written` 进时间线、中文分词（nodejieba，可回退） |
 | 中枢：答案接口 | ✅ | `POST /sessions/:id/answers`，幂等、`E_OUTCOME_UNKNOWN` 不自动重试 |
-| 中枢测试总数 | ✅ | 150 |
+| 中枢测试总数 | ✅ | 314（含 `stop-all` / `agents/:id/stop` / `tasks` / `queue` RPC / `candidates/:id/retry` 契约，基线 `chief2` 与 `link` 竞赛已修复全绿） |
 | 回合回收（设备运行时重启） | ✅ | `node.hello.meta.bootId` + 离线重连对账：新 bootId 时把 running/waiting 会话 `turn_ended{aborted}` + 取消 pending + notice；同 bootId 不动；core 228、node 102P+1S、e2e 40 |
-| 设备节点 | ✅ | 48 测试；假 CLI 端到端；Codex 适配器已对照**真实 codex 0.167 的协议类型**校正并有夹具；设备端 `ask`/`transcript`/`digest_pull` 与 fork 能力探测；离线摘要账本 |
-| 桌面 IPC | ✅ | smoke 21/21 |
+| 设备节点 | ✅ | 145P+1S（`dsh-host` 跳过）；假 CLI 端到端；Codex 适配器已对照**真实 codex 0.167 的协议类型**校正并有夹具；设备端 `ask`/`transcript`/`digest_pull`/`queue_edit`/`queue_steer` 与 fork 能力探测；离线摘要账本 |
+| 桌面 IPC | ✅ | smoke 23/23（含 `writeClipboard` 与隔离多实例测试支持） |
 | 摘要簿业务逻辑 | ✅ | 每轮仅存最终回复、脱敏、隐私标记、可插拔摘要器、中英检索、新鲜度；`pullFromDevice` 已实现并在设备重连 `onDevice(deviceId, true)` 时自动触发（`chief/service.ts:137`） |
 | 总管工具（中枢侧 MCP：15 个工具、账本、看板、唤醒事件、`agent_ask` 降级阶梯） | ✅ | 手写 MCP（未引官方 SDK）；`agent_ask` 对目标会话零接触有测试；未连真实 MCP 客户端 |
-| 总管桥接插件 `anywhere-bridge`（dsh 侧，`agents/`） | ✅ | 21 测试；对 dsh/ds-bot 集成点逐条标 CONFIRMED/WRONG/UNVERIFIED（见 `agents/INTEGRATION.md`）；设计里 4 个 ds-bot 补丁实际都不需要；演示用 mock 模型，未接真实模型 |
-| 摄入、推送、调度、飞书/CalDAV | ⬜ | P2+ |
+| 总管桥接插件 `anywhere-bridge`（dsh 侧，`agents/`） | ✅ | 107 测试；对 dsh/ds-bot 集成点逐条标 CONFIRMED/WRONG/UNVERIFIED（见 `agents/INTEGRATION.md`）；设计里 4 个 ds-bot 补丁实际都不需要；演示用 mock 模型，未接真实模型 |
+| 摄入、推送、调度、飞书/CalDAV | ⬜ | P2+（VAPID Web Push 纳入 Iteration 2） |
 | 真 fork（Claude/Codex） | ✅ | Claude 用持久 JSONL 克隆到新 UUID（等效 `--fork-session` 新身份），Codex `thread/fork`；均走 hub fork + 历史克隆；Claude 已真实 hub fork 验证 |
 | 子智能体树渲染 | ✅ | 工具行下可折叠分组，运行中展开；不让子智能体结束根回合 |
 
 ### 3.2 前端
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制 |
+| 首页（块结构文档 `system/home`，手机 `system/home.mobile`） | ✅ | 只读；设置里「首页」入口让 Agent 定制；Iteration 1 打通实时状态胶囊、`WidgetInbox`、`WidgetAgents`、`WidgetRunning`（`useLiveTasks` + `useExtractionInbox` + `useLiveInbox`） |
 | 文档就地编辑（实时预览，`web/src/pages/docs/LiveDoc.tsx`） | ✅ | 点块即编辑（标题/段落/列表/待办/引用/表格/代码），待办在渲染态直接勾选，`<!-- todo/event/agent -->` 机器注释在编辑框里隐藏、保存时原样放回；800 ms 防抖保存，保存不丢光标；远端改动与本地未保存内容按行三方合并，同一行冲突交给 docSync 冲突弹窗；可切「查看源码」整篇编辑；系统区只读。`live-edit` 9 项、`docs-live-edit-qa` 20/20（桌面、390px 触屏、真实中枢）。未做：跨块选择、跨块撤销 |
 | 文档系统（子项目嵌套、真实目录、飞书风格侧边栏、原子移动与大纲） | ✅ | 2026-11-28 全面重构：项目树单一事实源（最多 3 层子项目、`tasks project=self` 子树聚合、首页「项目推进」仅显示顶层项目）、项目/研究解耦（`projects/` vs `knowledge/papers/`）、后端 `document_folders`/`document_redirects` 与 `POST /api/v1/docs/move`（单事务重写全库双链+一键撤销）、1:1 真实目录飞书风格侧边栏（缩放/折叠/悬停 `+`/`...`/行内重命名与新建目录/拖拽移动排序）、一键就地新建 + 无打扰就地模板栏 + 首次编辑标题自动可读命名、项目子项目栏与右侧大纲/信息双页签 |
 | 待办/日程 Markdown 化 | ✅ | |
 | 预设包（4 套）、`AGENTS.md` 常驻指南、`customize-docs`/`docs-structure`/`restore-pack` skill | ✅ | |
-| 对话页（事件模型、输入框、斜杠/@/语音、内置 Agent 选模型） | ✅ | 演示模式；实时模式只接了读和发 |
-| 实时模式（设置 › 服务器/设备、SSE、文档写透、冲突弹窗、重试） | ✅ | 集成测试 17 项（真实内嵌库中枢）；默认演示模式不变 |
-| 审批/提问 dock 在实时模式 | ✅ | 幂等键、结果未知须换新键、快照未知类型降级为通用卡；真实中枢目视未做 |
-| 附件 | 🟡 | 实时模式下禁用并说明原因；等对象存储接口 |
-| 手机端 iOS 改版（2026-11-25） | 🟡 | 底部标签：首页/收件箱/对话/文档/更多；大标题、磨砂栏、分组列表；会话页全屏推入（无标签栏）、左边缘右滑返回；输入框 16px + 设置面板；提问/审批为浮动提示 + 底部面板；`visualViewport` 键盘适配；mobile-ux-qa 27/27（375/390）、bugfix QA 25/25。iOS 工程已改用 SPM；原生 App 在 iPhone 17（iOS 26.5）模拟器复核通过（截图 `docs/frontend/mobile-redesign/ios-sim/`）；未测完整软键盘高度和真机 |
+| 对话页（事件模型、输入框、斜杠/@/语音、内置 Agent 选模型） | ✅ | 演示与实时模式均已打通：QueueDock 单条编辑/撤回/Steer（不误杀运行中回合）、Composer `after_turn` 排队按钮与 `Alt+Enter`、`/compact` 忙碌/不支持拦截 |
+| 实时模式（设置 › 服务器/设备、SSE、文档写透、冲突弹窗、重试） | ✅ | `live-api` 110/110、`live-integration` 23/23、`bugfix-browser-qa` 28/28、4 画像模拟用户 E2E 17/17；急停（`stopAgent`/`stopAll`）与 Inbox 失败候选「重试」全通；默认演示模式不变 |
+| 审批/提问 dock 在实时模式 | ✅ | 幂等键、结果未知须换新键、快照未知类型降级为通用卡；`LiveInbox` 深链防轮询劫持；4 画像 E2E 验证 |
+| 附件 | 🟡 | 实时模式下禁用并说明原因；等对象存储接口（计划 Iteration 2） |
+| 手机端 iOS 改版（2026-11-25） | 🟡 | 底部标签：首页/收件箱/对话/文档/更多；大标题、磨砂栏、分组列表；会话页全屏推入（无标签栏）、左边缘右滑返回；输入框 16px + 设置面板；提问/审批为浮动提示 + 底部面板；`visualViewport` 键盘适配；Iteration 1 恢复胶囊底栏与操作 ≥44px 热区 + `44×44px` 排队按钮，`mobile-ux-qa` 41/41（375/390）、`bugfix-browser-qa` 28/28。iOS 工程已改用 SPM；原生 App 在 iPhone 17（iOS 26.5）模拟器复核通过（截图 `docs/frontend/mobile-redesign/ios-sim/`）；未测完整软键盘高度和真机，待同步 `mobile/` 资源（Iteration 2） |
 | 品牌与图标（2026-11-26） | 🟡 | 新 logo（丝带 A + i 点）已替换 Web/桌面/iOS/Android 图标，`scripts/make-brand-icons.py` 由母版生成；40 个自有线条图标（`ui/icons.tsx`），星星图标已全部去掉；接入的 Agent、平台、信息源、Obsidian 用各自品牌标志。未验证 Android 自适应图标裁切和打包后的 .icns |
 | 右侧检查器（Orca 右侧工作台） | ✅ | 纯 Orca 右侧边栏（彻底移除 DSH `dsh-sidebar.cjs` / `DshSidebar.tsx` / `StartTab.tsx` 与双顶栏冲突）；顶部单一活动栏（文件/改动/子智能体/终端/浏览器）；Orca 多级懒加载文件树 + 名称过滤/隐藏文件开关/A·M 会话状态标 + 内联文件预览；Orca 子智能体卡片流/嵌套竖轨 + 详情下拉切换器 + Continuable 续聊；QA 13/13 与浅/深色 2x Retina 截图复核 |
 | 素纸极简（Alabaster Atelier）全端 UI 与轻量化排版（2026-11-28） | ✅ | 暖素纸/纯白/暖炭黑双主题 Token、桌面 `56px` 侧轨 + 手机悬浮磨砂胶囊底栏、会话列表 `224px` 左对齐 + `12.5px` 轻墨分层、全站 UI 控件统一 `font-weight: 400` 去加粗；桌面+移动 Retina 实拍核验与构建脚本全通 |
@@ -122,8 +122,8 @@
 | 审批附带回复 | ✅ | 审批卡（收件箱 / 会话内 / 手机抽屉同一组件）加「回复（可选）」；`POST /answers` 新增 `message`。Claude CLI/SDK 拒绝时作为原生拒绝理由，Codex 旧版 `denied{rejection}` 写进 rejection；其余情况中枢在审批后把回复作为该会话下一条用户消息发送（按答复幂等键去重，失败不回滚审批，返回 `reply: native/message/failed`）。原生送达的回复记录在 `app_resolved.message`，会话里显示「你的回复：…」。顺带修收件箱答复状态按 `requestId` 单独计键导致不同会话同号请求互相串状态。core answers 21/21（新增 3）、node 133（132 通过 + 1 跳过）、`e2e/approval-reply-qa.mjs` 6/6 |
 
 ### 3.3 待办清单（按优先级）
-1. **接线与实时闭环**：把 `anywhere-bridge` 接到真实中枢的 `/api/v1/mcp`、`/chief/board`、`/chief/events` 并用真实 MCP 客户端联调；补齐实时模式首页 `Today`/`WidgetInbox`/`WidgetRunning`、`Console`/急停、`QueueDock` 单条编辑/删除、Inbox 失败候选重试（详见 `docs/autonomous-journal.md` Iteration 1）。
-2. **端到端冒烟**：设备节点（假 CLI）＋中枢＋前端；必须真实触发一次 `system/nav` 审批弹窗（目前仅代码审阅）。
+1. **接线与实时闭环**：实时模式首页 `Today`/`WidgetInbox`/`WidgetRunning`、`Console`/急停、`QueueDock` 单条编辑/删除/Steer 与 Composer 队列、`Inbox` 失败候选重试已于 Iteration 1 闭环；仍待把 `anywhere-bridge` 接到真实中枢 `/api/v1/mcp` 用真实 MCP 客户端联调，并推进 Iteration 2（VAPID Web Push 后台推送、实时模式附件闭环、移动端会话预览/暗黑模式/`mobile/` 资源同步）。
+2. **端到端冒烟**：设备节点（假 CLI）＋中枢＋前端已由 Iteration 1 4 画像真浏览器 E2E（17/17）验证；仍待真实触发一次 `system/nav` 审批弹窗及真实模型驱动 `worker=true` 监控会话全链路验收。
 3. （已完成）子智能体分组渲染与重连 `digest_pull` 自动触发（`chief/service.ts:137`）。
 4. 桌面钥匙串与多端凭据：`window.aaSecrets` 已基于 Electron `safeStorage` 在 `desktop/src/{main,preload,setup}.cjs` 落地；Web/PWA/Mobile 令牌仍存 `localStorage`。
 5. `packages/docs` 补 `W_SHARD_PATH` 警告通道（`review-week`/`review-month` 类型已落地于 `validate.ts`/`docSchemas.ts`）；`fts_tokens` 回填脚本。
@@ -133,7 +133,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-28 | （本次） | **Phase 0 差距审计、基线实测与项目大脑 `docs/autonomous-journal.md` 初始化**：① 新增 `docs/autonomous-journal.md`，对照 `AnywhereAI_平台方案_v1.3.html`、`AGENTS.md` 与 `docs/` 系统梳理 P1/P2/P3 差距、4 类用户画像痛点池、Iterations 1–6+ 战略路线图（含每 3–5 轮陌生人冷启动审计）及 Iteration 1 行动单。② 在隔离临时环境实测基线：`npm ci`（root 352 包 / `web` 217 包 / `desktop` 387 包 / `mobile` 101 包；`agents` 因无 lockfile 用 `npm install --no-package-lock` 补装 3 包）、`npm run build`（root / `web` `index-DYw19Tnv.js` / `agents`）全通；`docs` 100/100、`protocol` 194/194、`core` 308/311（确定性失败 `chief2:191`/`link:72` + 并发偶发 `link:63`）、`node` 141P+1F+1S（`ask-digest:160`）、`agents` 107/107、`web` `check:i18n`(15)/`check:guides`(38)/`check:presets`(51)/`chat-engine`(6/6)/`tsc --noEmit` 全通；记录 root/`agents` 既有测试文件 typecheck 报错；确认无残留 test/postgres 进程。③ 探测白名单阿里云测试服 `<your-server>`：`root@<your-server>` 免密 SSH 连通（`ALIYUN_OK`），`anywhereai@` 拒签。④ 同步对账 `AGENTS.md`：`§3.2b–e` 去除过期「未提交」标记并核正 `pullFromDevice` 自动触发、`review-week`/`review-month`、`window.aaSecrets` 三处状态。 |
+| 2026-11-29 | （本次） | **Iteration 1 完成（实时模式首页/急停/队列/收件箱重试闭环 + QA 漂移与基线红灯清零）**：① **首页与控制台实时打通**：Core 新增 `GET /api/v1/tasks`、`POST /api/v1/sessions/stop-all`、`POST /api/v1/agents/:id/stop`（`server/core/src/{http/server,hub/hub}.ts`）；前端 `useLiveTasks`/`useExtractionInbox`/`store.tsx` 消除 `live` 模式下硬编码空 `[]` 与 `Console` 演示 `extraTasks`，`Today` 胶囊/`WidgetInbox`/`WidgetAgents`/`WidgetRunning` 与真实中枢同步，`stopAgent`/`stopSession`/`stopAll`/`putTask` 接入真实停止接口并在部分失败时弹出诚实 `danger` 提示（`toast.stopPartial`）。② **对话队列无损控制与防呆收口**：协议/Node/Core 补齐 `node.session.queue_edit`、`node.session.queue_steer`、`WithdrawResult.queue` 与 `PATCH`/`DELETE`/`POST .../steer`（`packages/protocol/src/{deliver,methods}.ts`、`node/src/{queue,node}.ts`）；`QueueDock` 单条删除不再调用 `ls.stop(true)` 误杀运行中回合、内联编辑保留 >200 字符完整原文且未改失焦不请求、`Composer` 补齐 `when: 'after_turn'` 排队入口（桌面 `.cx-queue-submit` + `Alt+Enter` / 手机 `44×44px` `.ph-queue-btn`）并修正 `Steer` 标签、拦截字面 `/compact` 防止作为普通对话发送；按开启与设备在线状态门控 `BotCreate`/`DraftSession`/`Conversation`/`useInspector` 后台 RPC（消除静默 `404`/`503` 控制台错误，同时保留在线真实报错）。③ **Inbox 重试与 QA/基线修复**：放开 `task` 失败候选 `needs_review` 重试（`extract/routes.ts`、`ExtractionCards.tsx`、`inbox/index.tsx`），修复 `LiveInbox` 深链 `param` 在 12s 轮询时抢焦点；修复 `desktop/scripts/smoke.mjs`（`writeClipboard` + `AA_ALLOW_MULTI_INSTANCE=1`）、`phone.css` ≥44px 热区、`e2e/{mobile-ux-qa,bugfix-browser-qa}.mjs` 及 3 项基线测试失败（`chief/tools.ts` 压缩边界、`sources/manager.ts` `skipIfEmpty`、`ask-digest.test.ts` 阈值）。④ **验证（Node 24 隔离环境，两轮 Reviewer `APPROVE` / Auditor `CLEAN` / 4 画像模拟用户 E2E `17/17 PASS`，`0` pageerror / `0` console.error / `0` 404/503）**：`docs` 100/100、`protocol` 197/197、`core` 314/314、`node` 145P+1S、`agents` 107/107、`web` `tsc`/i18n(15)/guides/presets(51)/unit(6/6)/`vite build`/`live-api`(110/110)/`live-integration`(23/23)、`desktop/smoke` 23/23、`mobile-ux-qa` 41/41、`bugfix-browser-qa` 28/28；同步更新 `docs/autonomous-journal.md` §6（含 Iteration 2 行动单）。 |
+| 2026-11-28 | `4889791` | **Phase 0 差距审计、基线实测与项目大脑 `docs/autonomous-journal.md` 初始化**：① 新增 `docs/autonomous-journal.md`，对照 `AnywhereAI_平台方案_v1.3.html`、`AGENTS.md` 与 `docs/` 系统梳理 P1/P2/P3 差距、4 类用户画像痛点池、Iterations 1–6+ 战略路线图（含每 3–5 轮陌生人冷启动审计）及 Iteration 1 行动单。② 在隔离临时环境实测基线：`npm ci`（root 352 包 / `web` 217 包 / `desktop` 387 包 / `mobile` 101 包；`agents` 因无 lockfile 用 `npm install --no-package-lock` 补装 3 包）、`npm run build`（root / `web` `index-DYw19Tnv.js` / `agents`）全通；`docs` 100/100、`protocol` 194/194、`core` 308/311（确定性失败 `chief2:191`/`link:72` + 并发偶发 `link:63`）、`node` 141P+1F+1S（`ask-digest:160`）、`agents` 107/107、`web` `check:i18n`(15)/`check:guides`(38)/`check:presets`(51)/`chat-engine`(6/6)/`tsc --noEmit` 全通；记录 root/`agents` 既有测试文件 typecheck 报错；确认无残留 test/postgres 进程。③ 探测白名单阿里云测试服 `<your-server>`：`root@<your-server>` 免密 SSH 连通（`ALIYUN_OK`），`anywhereai@` 拒签。④ 同步对账 `AGENTS.md`：`§3.2b–e` 去除过期「未提交」标记并核正 `pullFromDevice` 自动触发、`review-week`/`review-month`、`window.aaSecrets` 三处状态。 |
 | 2026-11-28 | `0ab1c78` | **原生会话导入互通 + SSH 远程中继 + 22 种 ACP 扩展 + 品牌图标/引导/外观升级**：① **原生会话互通（`protocol`/`core`/`node`/`web`）**：新增 `node/src/discovery/{transcript-import,native-sync,codex-desktop-sync}.ts`、`packages/protocol/src/methods.ts` 与 `server/core/src/hub/hub.ts` 外部会话发现/全量导入/幂等重导/增量同步/标题回写，Codex 桌面 rollout/SQLite 双向镜像（不动 `config.toml`/`auth.json`），前端新增 `ImportSession.tsx` 入口。② **SSH 远程中继（`node/src/remote/` + `desktop` + `core`）**：实现严格非端口转发合规的 `SshTransport` 与 `SshRelayManager`，支持远端探活与 Claude/Codex/ACP 执行、`GET /api/v1/devices` 暴露 `ssh-relay` 元数据，前端 `DevicesLive.tsx` 与 `desktop/src/setup.cjs` 接入管理。③ **ACP 适配器扩展（`node/src/adapters/{acp,acp-dialects,registry}.ts`）**：内置规格扩至 22 种（新增 `gemini`/`antigravity`/`mimo`/`claude-acp`/`codex-acp` 等），支持自定义 ACP 校验、会话前目录、权限模式、`listSessions`/`loadHistory` 与 `askSide` 分叉。④ **品牌与前端升级**：更新桌面/托盘/Android/iOS/Web 品牌图标，新增 `BotAvatar.tsx`、`lookControls.tsx`，升级 `Onboarding.tsx`/`MobileOnboarding.tsx`/`Appearance.tsx`/`Agents.tsx` 与双语 i18n。**验证**：`npm run build` 全通、`protocol` 194/194、`node` 新增 `acp-expanded`/`session-interop`/`ssh-relay` 10/10、`core` `session-interop-and-relay` 2/2、`web` `check:i18n` 15/15 + `tsc -b && vite build`（`index-DYw19Tnv.js`）全通。 |
 | 2026-11-28 | `faa644d` | **文档系统架构与飞书风格体验全面重构 + 定期汇报独立 Worker 会话 + 设置/对话/SSH 配置优化 + Android 2.8**：① **文档层级与项目/研究解耦（`@anywhereai/docs`/`core`/`web`/`agents`）**：`docTree.ts` 新增 `buildProjectTree`、`isTopLevelProject`、`projectAncestorsOf`、`nearestProjectOf`、`MAX_PROJECT_NESTING=3` 并支持同名文件夹与所有者文档合并；`docSchemas.ts` 新增 `DocRole`；`mdIndex.ts` 自动为待办派生 `projectPath`/`projectAncestors`；首页 `WidgetProjects` 严格只显示顶层活跃/暂停项目并汇总子树待办与子项目数，`WidgetPinned` 改为读取 frontmatter `pinned: true`；`QueryBlock` 支持 `tasks project=self`/`scope=direct|subtree`；预设包、指南与 `platform-prompt.mjs` 统一「活跃课题与实验 → `projects/`，外部文献与复用知识 → `knowledge/papers/`」，`memory.ts` Vault Atlas 递归缩进渲染子项目。② **真实空目录持久化与原子移动/双链重写（`0037_doc_folders_and_redirects.sql`）**：新增 `docs/{folders,move}.ts` 与 `GET/POST/DELETE /api/v1/docs/folders`、`POST /api/v1/docs/move`（单事务+单 changeset 移动文档/子目录、重写全库 `[[wikilink]]`/`![[embed]]`、写 `document_redirects`、支持一键 `revert` 撤销），打通 `sync.ts` SSE `folders` 推送、`vault.ts` 磁盘双向镜像与 `node/src/vault-replica.ts`。③ **飞书风格侧边栏与极简就地新建**：`navDoc.ts` 默认保留全部真实顶级目录；`pages/docs/{index,parts,LiveDoc,docs.css}` 移除 `@vault` 与 `localStorage` 伪文档层、底部锚定 `memory`/`system`、`AGENTS.md` 收进 `...` 菜单与目录页头部；支持可拖拽缩放/折叠（`⌘\`）、缩进引导线、展开态持久化、自动定位/全部折叠、悬停 `+`/`...`、行内重命名与新建目录、拖拽移动排序、首页置顶与复制双链；移除繁琐新建弹窗，点击 `+` 直接在选中目录下创建空白 `.md` 并选中 H1（首次编辑自动按可读 UTF-8 文件名就地重命名），正文为空时展示就地模板栏（套用绝不改目录）；新增项目子项目栏与右侧大纲/信息双页签。④ **定期汇报独立 Worker 会话（`0038_periodic_report_workers.sql`）**：新增 `server/core/src/reports/{runner,prompts}.ts`、`digest/{compress,session-explorer}.ts`、`agents/runtime/reporter-policy.mjs` 与 `web/src/features/reports/ReportWorkerDrawer.tsx`，内置受保护「报告员」与 `session_outline`/`session_read`/`session_grep` 只读探索工具，支持早/晚/日报同日复用与周/月报独立运行。⑤ **桌面/对话/设置精调与移动打包**：新增 `desktop/src/ssh-config.cjs` 自动读取本机 SSH 配置、优化 `OrcaTranscript`/`sessionStore`/设置页与推送通知；Android 客户端升级至 `2.8`（`versionCode 19`）。**验证**：`@anywhereai/docs` 100/100、`@anywhereai/protocol` 全通、`@anywhereai/core` 核心回归（`docs`/`docs-folders-move`/`document-sync`/`memory-atlas`/`migrations`/`vault`/`reports`/`session-explorer`/`digest`/`auth`/`extract`/`setup`）95/95、`@anywhereai/node` 132P+1S、`agents` 全通、`web` `check:i18n`/`check:guides`/`check:presets`(51/51)/`docs-ui`/`nav-doc`(35/35)/`live-api`(108/108)/`chat-readability`/`tsc -b && vite build` 全通。 |
 |---|---|---|

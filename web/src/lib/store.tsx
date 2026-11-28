@@ -16,9 +16,13 @@ import { setStatusBarDark } from './native'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
+import { useLiveInbox } from './api/inbox'
+import { useExtractionInbox } from './api/extraction'
+import { deriveLiveAgents, mapLiveInbox, mergeLiveTasks, wireAgentId } from './api/mappers'
 import { withBodyNodes, withFolderNodes } from './allFiles'
 import { rewriteWikilinks } from '../pages/docs/userDocs'
-import { openLiveSession, useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources } from '../features/live/useLive'
+import { openLiveSession, useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources, useLiveTasks } from '../features/live/useLive'
+import { errText } from '../features/live/errors'
 import { hubClient } from './api'
 import { isApiError } from './api/client'
 
@@ -171,7 +175,8 @@ const initialAccent = (): AccentId => {
 export function StoreProvider({ children }: { children: ReactNode }) {
   const hub = useHub(), live = Boolean(hub)
   const liveRef = useRef(live); liveRef.current = live
-  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveSources = useLiveSources()
+  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveSources = useLiveSources(), liveTasks = useLiveTasks(), liveInbox = useLiveInbox(), liveExtraction = useExtractionInbox()
+  const liveAgentsRef = useRef(liveAgents.data); liveAgentsRef.current = liveAgents.data
   const clockNow = () => liveRef.current ? new Date() : NOW
   const emptyData = (): Mock => ({devices:[],agents:[],tasks:[],inbox:[],events:[],todos:[],settled:[],docs:[],sources:[],chat:[],sessions:[]})
   const [lang, setLangState] = useState<Lang>(initialLang)
@@ -505,8 +510,44 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs([todoEdit(todo, { done, state: done ? 'done' : todo.sessionIds?.length ? 'ready' : 'open' })])
   }, [liveIndex, editDocs, todoEdit])
   const undoSettled = useCallback((id: string) => { settledUndos.current.get(id)?.(); setData((d) => ({ ...d, settled: d.settled.map((s) => (s.id === id ? { ...s, undone: true } : s)) })); toast(tr('toast.undone')) }, [toast, tr])
-  const stopAgent = useCallback((id: string) => { setData((d) => ({ ...d, agents: d.agents.map((a) => (a.id === id && a.state !== 'offline' ? { ...a, state: 'idle', doing: undefined } : a)), sessions: d.sessions.map((s) => s.agentId === id && s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => task.agentId === id && ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) })); toast(tr('toast.stopped')) }, [toast, tr])
+  const stopAgent = useCallback((id: string) => {
+    if (liveRef.current) {
+      const ag = liveAgentsRef.current.find((a) => a.id === id)
+      const deviceId = ag?.deviceId ?? (id.includes(':') ? id.slice(0, id.indexOf(':')) : undefined)
+      const wireId = deviceId ? wireAgentId(deviceId, id) : id
+      void hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
+        `/api/v1/agents/${encodeURIComponent(wireId)}/stop`,
+        { ...(deviceId ? { deviceId } : {}), dropQueue: true },
+      ).then((r) => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        if (r?.failed?.length) {
+          const reason = errText(tr, r.failed[0].code)
+          toast(r.stoppedSessions ? tr('toast.stopPartial', { stopped: r.stoppedSessions, failed: r.failed.length, reason }) : reason, { tone: 'danger' })
+        } else {
+          toast(tr('toast.stopped'), { tone: 'ok' })
+        }
+      }).catch((e) => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        toast(errText(tr, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      })
+      return
+    }
+    setData((d) => ({ ...d, agents: d.agents.map((a) => (a.id === id && a.state !== 'offline' ? { ...a, state: 'idle', doing: undefined } : a)), sessions: d.sessions.map((s) => s.agentId === id && s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => task.agentId === id && ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) }))
+    toast(tr('toast.stopped'))
+  }, [liveSessions, liveTasks, liveInbox, toast, tr])
   const stopSession = useCallback((id: string) => {
+    if (liveRef.current) {
+      void hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue: true })
+        .then(() => {
+          void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+          toast(tr('toast.stopped'), { tone: 'ok' })
+        })
+        .catch((e) => {
+          void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+          toast(errText(tr, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+        })
+      return
+    }
     setData((d) => {
       const target = d.sessions.find((session) => session.id === id)
       const sessions = d.sessions.map((session) => session.id === id ? { ...session, state: 'idle' as const, queued: 0 } : session)
@@ -514,8 +555,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return { ...d, sessions, agents: d.agents.map((agent) => agent.id === target?.agentId && !stillBusy && agent.state !== 'offline' ? { ...agent, state: 'idle', doing: undefined } : agent), tasks: d.tasks.map((task) => task.id === target?.taskId && ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) }
     })
     toast(tr('toast.stopped'))
-  }, [toast, tr])
-  const stopAll = useCallback(() => { setData((d) => ({ ...d, agents: d.agents.map((a) => (a.state === 'offline' ? a : { ...a, state: 'idle', doing: undefined })), sessions: d.sessions.map((s) => s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) })); toast(tr('toast.stoppedAll')) }, [toast, tr])
+  }, [liveSessions, liveTasks, liveInbox, toast, tr])
+  const stopAll = useCallback(() => {
+    if (liveRef.current) {
+      void hubClient.post<{ stoppedSessions?: number; failed?: { sessionId: string; code: string }[] }>(
+        '/api/v1/sessions/stop-all',
+        { dropQueue: true },
+      ).then((r) => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        if (r?.failed?.length) {
+          const reason = errText(tr, r.failed[0].code)
+          toast(r.stoppedSessions ? tr('toast.stopPartial', { stopped: r.stoppedSessions, failed: r.failed.length, reason }) : reason, { tone: 'danger' })
+        } else {
+          toast(tr('toast.stoppedAll'), { tone: 'ok' })
+        }
+      }).catch((e) => {
+        void Promise.all([liveSessions.refresh(), liveTasks.refresh(), liveInbox.refresh()])
+        toast(errText(tr, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      })
+      return
+    }
+    setData((d) => ({ ...d, agents: d.agents.map((a) => (a.state === 'offline' ? a : { ...a, state: 'idle', doing: undefined })), sessions: d.sessions.map((s) => s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) }))
+    toast(tr('toast.stoppedAll'))
+  }, [liveSessions, liveTasks, liveInbox, toast, tr])
   /** New todo → a task line. Destination: the project's doc when `project` names an existing project doc, else `inbox/tasks` (created if absent). Returns the undo. */
   const createTodo = useCallback((todo: TodoItem): (() => void) | null => {
     const proj = (todo.projectPath || todo.project)
@@ -762,13 +824,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const withBodies = withBodyNodes(base, Object.keys(documentBodies), (p) => documentBodies[p] ?? (del.has(p) ? undefined : BODIES[lang][p]), lang)
     return withFolderNodes(withBodies, folders)
   }, [live, data.docs, documentBodies, folders, deletedDemo, lang])
+  const mergedLiveTasks = useMemo(
+    () => (live ? mergeLiveTasks(liveTasks.data, liveSessions.data, liveAgents.data) : []),
+    [live, liveTasks.data, liveSessions.data, liveAgents.data],
+  )
+  const derivedLiveAgents = useMemo(
+    () => (live ? deriveLiveAgents(liveAgents.data, liveSessions.data, mergedLiveTasks) : []),
+    [live, liveAgents.data, liveSessions.data, mergedLiveTasks],
+  )
+  const mergedLiveInbox = useMemo(
+    () => (live ? mapLiveInbox(liveInbox.data, liveExtraction.data) : []),
+    [live, liveInbox.data, liveExtraction.data],
+  )
   const value: Store = useMemo(() => ({
-    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds,
+    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

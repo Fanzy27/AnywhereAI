@@ -4,8 +4,8 @@
  * Language: large titles, frosted bars that content scrolls under, inset grouped lists, 44pt targets, 16px inputs.
  * ========================================================================== */
 :root {
-  --ph-bar: 42px;
-  --ph-tab: 50px;
+  --ph-bar: 44px;
+  --ph-tab: 54px;
   --ph-top: calc(var(--ph-bar) + var(--safe-top));
   --ph-bottom: calc(var(--ph-tab) + var(--safe-bottom) + 16px);
   --ph-frost: color-mix(in srgb, var(--bg) 86%, transparent);
@@ -62,7 +62,7 @@ html { touch-action: manipulation; }
 .app-phone .phone-bar.show-title .strip-title { opacity: 1; transform: none; }
 .app-phone .phone-bar .strip-title-slot:not(:empty) + .strip-title { display: none; }
 .app-phone .phone-bar .strip-title-slot:empty { display: none; }
-.phone-back { display: inline-flex; align-items: center; height: var(--ph-bar); padding-right: 6px; margin-left: -4px; color: var(--accent); font-size: 17px; letter-spacing: -.01em; white-space: nowrap; }
+.phone-back { display: inline-flex; align-items: center; height: var(--ph-bar); min-height: var(--tap); padding-right: 6px; margin-left: -4px; color: var(--accent); font-size: 17px; letter-spacing: -.01em; white-space: nowrap; }
 .phone-back:active { opacity: .45; }
 .app-phone .phone-bar .strip-action { width: var(--tap); height: var(--tap); min-width: var(--tap); min-height: var(--tap); border-radius: 50%; color: var(--accent); background: none; }
 .app-phone .phone-bar .strip-action:active { opacity: .45; background: none; }
@@ -85,7 +85,7 @@ html { touch-action: manipulation; }
   background: color-mix(in srgb, var(--surface-2) 92%, transparent);
   box-shadow: 0 10px 28px rgba(0, 0, 0, .48), 0 1px 3px rgba(0, 0, 0, .28);
 }
-.app-phone .tab { min-height: 40px; height: 100%; gap: 2px; padding: 0; border-radius: 999px; font-size: 9.5px; font-weight: 400; letter-spacing: .01em; color: var(--ph-gray); transition: background .14s var(--ph-ease), color .14s; }
+.app-phone .tab { min-height: 44px; height: 100%; gap: 2px; padding: 0; border-radius: 999px; font-size: 9.5px; font-weight: 400; letter-spacing: .01em; color: var(--ph-gray); transition: background .14s var(--ph-ease), color .14s; }
 .app-phone .tab.active { color: var(--text); font-weight: 400; background: var(--surface-2); }
 .app-phone .tab:active .tab-ic { transform: scale(.9); }
 .app-phone .tab-ic { transition: transform .12s var(--ph-ease); }
@@ -171,8 +171,8 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .wb-widget { gap: 2px; padding: 8px 14px 10px; border: .5px solid var(--ph-sep) !important; border-radius: 14px !important; background: var(--ph-cell) !important; box-shadow: none; }
 .app-phone .wb-widget > .section-h { min-height: 30px; margin: 0 -4px 2px 0; }
 .app-phone .wb-widget > .section-h h3 { font-size: 12.5px; font-weight: 400; color: var(--text-2); letter-spacing: .01em; }
-.app-phone .wb-link { min-width: 32px; justify-content: flex-end; color: var(--ph-gray); font-size: 12px; }
-.app-phone .wb-sch-row { grid-template-columns: 44px 8px 1fr; min-height: 36px; border-radius: 0; }
+.app-phone .wb-link { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: flex-end; color: var(--ph-gray); font-size: 12px; }
+.app-phone .wb-sch-row { grid-template-columns: 44px 8px 1fr; min-height: 44px; border-radius: 0; }
 .app-phone .wb-sch-row:active { background: var(--surface-3); }
 .app-phone .wb-sch-time { font-size: 12.5px; text-align: left; color: var(--ph-gray); }
 .app-phone .wb-sch-title { font-size: 13.5px; font-weight: 400; }
@@ -188,7 +188,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 
 /* ---------- Inbox (mobile: crisp compact filter bar + light editorial approval cards) ---------- */
 .app-phone .inbox-filter .seg { display: flex; width: 100%; padding: 2px; gap: 2px; border-radius: 9px; background: var(--ph-fill); border: 0; }
-.app-phone .inbox-filter .seg button { flex: 1; min-width: 0; min-height: 30px; padding: 0 4px; border-radius: 7px; font-size: 12px; font-weight: 400; color: var(--text-2); }
+.app-phone .inbox-filter .seg button { flex: 1; min-width: 0; min-height: 44px; padding: 0 4px; border-radius: 7px; font-size: 12px; font-weight: 400; color: var(--text-2); }
 .app-phone .inbox-filter .seg button[aria-selected="true"], .app-phone .inbox-filter .seg button[aria-pressed="true"] { font-weight: 400; color: var(--text); box-shadow: 0 1px 2px rgba(28, 28, 26, .08); }
 .app-phone .page-slot[data-page="inbox"] .card { border: .5px solid var(--ph-sep); border-radius: 14px; }
 .app-phone .inbox-group { font-size: 11.5px; font-weight: 400; color: var(--ph-gray); letter-spacing: .02em; padding: 0 2px; }
@@ -197,8 +197,9 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .pc-tile { display: inline-flex; margin-right: 2px; }
 .app-phone .pc-tile .tile { width: 20px; height: 20px; border-radius: 6px; background: var(--agent-soft); color: var(--agent); }
 .app-phone .pc-tile .tile svg { width: 12px; height: 12px; stroke-width: 2; }
+.app-phone .pc .btn { min-height: 44px; min-width: 44px; }
 .app-phone .pc-actions { flex-wrap: nowrap; align-items: center; gap: 4px; margin-top: 2px; }
-.app-phone .pc-actions .btn { flex: none; min-height: 34px; padding: 0 10px; gap: 4px; border-radius: 9px; font-size: 12.5px; font-weight: 400; white-space: nowrap; }
+.app-phone .pc-actions .btn { flex: none; min-height: 44px; padding: 0 10px; gap: 4px; border-radius: 9px; font-size: 12.5px; font-weight: 400; white-space: nowrap; }
 .app-phone .pc-actions .btn[data-primary] { padding: 0 14px 0 12px; margin-right: 2px; font-weight: 400; }
 .app-phone .pc-actions .btn-ghost { color: var(--text-2); }
 .app-phone .pc-actions .btn svg { width: 14px; height: 14px; stroke-width: 1.9; }
@@ -254,7 +255,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .app-phone .page-slot[data-page="today"] .wb-head { margin: 8px 2px 0; gap: 8px; }
 .app-phone .wb-grid, .app-phone .wb-col, .app-phone .wb-main-col, .app-phone .wb-side-col { gap: 12px; }
 .app-phone .wb-widget { padding: 8px 14px 10px; }
-.app-phone .wb-sch-row { min-height: 36px; }
+.app-phone .wb-sch-row { min-height: 44px; }
 .app-phone .wb-todo-row { padding: 7px 0; row-gap: 3px; min-height: 38px; }
 .app-phone .wb-todo-add { margin-bottom: 4px; }
 /* list rows inside a Home card: square ends (a rounded row with a bottom rule drew a curved, card-like edge) and the

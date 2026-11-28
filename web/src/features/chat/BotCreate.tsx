@@ -53,8 +53,9 @@ export function BotCreate({ open, onClose, go, onCreated }: {
 
   // The built-in Bot (super) is the device that runs every created Bot: its device is where the model catalogue lives.
   // Contract §6.1 pins this to the built-in Bot's catalogue; with no hub the hook is inert (no request, no seats).
-  const chiefDeviceId = agents.data.find((agent) => agent.kind === 'super')?.deviceId ?? null
-  const catalog = useAgentCatalog('chief', chiefDeviceId)
+  const chiefAgent = agents.data.find((agent) => agent.kind === 'super')
+  const chiefDeviceId = chiefAgent && chiefAgent.state !== 'offline' ? (chiefAgent.deviceId ?? null) : null
+  const catalog = useAgentCatalog(open && chiefDeviceId ? 'chief' : undefined, open && chiefDeviceId ? chiefDeviceId : null)
   const models = catalog.data?.models ?? []
   const efforts = useMemo(() => effortsOf(catalog.data, model || undefined), [catalog.data, model])
 

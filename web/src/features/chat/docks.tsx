@@ -59,7 +59,19 @@ export function QueueDock({ items, canSteer, onEdit, onRemove, onSteer }: { item
           <CornerDownRight size={14} aria-hidden className="faint" />
           {editing === q.id
             ? <input className="input cx-queue-edit" autoFocus value={val} aria-label={t('cx.queue.edit')} onChange={(e) => setVal(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { onEdit(q.id, val.trim() || q.text); setEditing(null) } if (e.key === 'Escape') setEditing(null) }} onBlur={() => { onEdit(q.id, val.trim() || q.text); setEditing(null) }} />
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    const next = val.trim()
+                    if (next && next !== q.text) onEdit(q.id, next)
+                    setEditing(null)
+                  }
+                  if (e.key === 'Escape') setEditing(null)
+                }}
+                onBlur={() => {
+                  const next = val.trim()
+                  if (next && next !== q.text) onEdit(q.id, next)
+                  setEditing(null)
+                }} />
             : <span className="clamp-1 grow" title={q.text}>{q.text}</span>}
           <span className="cx-queue-tag">{t('chat.queued.short')}</span>
           {canSteer && <button type="button" className="cx-queue-btn" onClick={() => onSteer(q.id)}>{t('cx.queue.steer')}</button>}

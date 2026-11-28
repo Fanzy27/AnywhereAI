@@ -34,8 +34,11 @@ let quitting = false
 let overlayTheme = { color: '#f6f5f3', symbolColor: '#1f2328' }
 
 // ---------- single instance ----------
-if (!app.requestSingleInstanceLock()) { app.quit() } else {
-  app.on('second-instance', () => showWindow())
+const allowMultiInstance = process.env.AA_ALLOW_MULTI_INSTANCE === '1' && Boolean(process.env.AA_SHELL_DATA)
+if (!allowMultiInstance) {
+  if (!app.requestSingleInstanceLock()) { app.quit() } else {
+    app.on('second-instance', () => showWindow())
+  }
 }
 
 // ---------- window state (remember size/position/full-screen) ----------

@@ -1036,7 +1036,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
   /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
-  const { toast, online } = useStore()
+  const { toast, online, devices } = useStore()
+  const agentDeviceOffline = agent.state === 'offline' || (!!agent.deviceId && devices.find((d) => d.id === agent.deviceId)?.state === 'offline')
+  const deviceOnline = online && !agentDeviceOffline
   const tl = useTodoLaunch()
   const patchSession = useSessionPatch()
   const sid = session.id
@@ -1073,7 +1075,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const lastTurnNumber = useMemo(() => Math.max(0, ...Object.keys(tr.turns).map((k) => Number(k))), [tr.turns])
   // Right-hand inspector (contract §2): subagent catalog + files the agent opened. Enabled in demo mode too — the
   // pure derivation works on whatever events this conversation has; the hub API calls are inert without a hub.
-  const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, cwd: ls.meta?.cwd ?? session.cwd })
+  const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, deviceOnline, cwd: ls.meta?.cwd ?? session.cwd })
   // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
   const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
   // Detect the echoed user message synchronously during render (never a post-paint effect) so the optimistic bubble
@@ -1138,7 +1140,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   )
   const extBusy = !running && liveState === 'running' && !isBot(agent)
   const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
-  const supportsLiveSteer = bareAgentId === 'claude' || bareAgentId === 'codex' || bareAgentId === 'dsh'
+  const supportsLiveSteer = agent.steer !== undefined ? agent.steer : (bareAgentId === 'claude' || bareAgentId === 'codex')
+  const isBusy = running || extBusy || showPendingHeader
+  const canLiveCompact = agent.compact === true && !running && !showPendingHeader
   const queue = liveOn
     ? (ls.queue?.items ?? []).map((item) => ({
         id: item.inputId,
@@ -1168,17 +1172,17 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     ? { used: tr.usage!.used!, window: tr.usage!.window ?? window_, real: true }
     : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
-  const catalog = useAgentCatalog(liveOn && agent.deviceId ? agent.id : undefined, agent.deviceId)
+  const catalog = useAgentCatalog(liveOn && agent.deviceId && deviceOnline ? agent.id : undefined, agent.deviceId)
   const liveModelValue = ls.meta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
   const liveEffortValue = ls.meta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
-  const catalogNote = catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
+  const catalogNote = !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
   const configureSession = (patch: { model?: string; effort?: string }) => {
     if (catalog.data && !catalog.data.canSwitch) { toast(t('cx.model.nextSession')); return }
     void patchSession(sid, patch)
       .then(() => { void catalog.refresh(); onSessionsChanged() })
       .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
   }
-  const offline = agent.state === 'offline'
+  const offline = agentDeviceOffline
   // The workspace control reads and writes the AGENT's device only: no device / offline / a running turn keeps it disabled,
   // and the trigger explains why instead of silently doing nothing.
   const workspaceDisabled = running || offline || !online || !agent.deviceId
@@ -1240,7 +1244,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
-  const send = (text: string, attachments: UserAttachment[]) => {
+  const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
     const body = quote + (text || attachments.map((a) => a.name).join(', '))
     if (replyTo) setReplyTo(null)
@@ -1249,7 +1253,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
     if (liveOn) {
       const sentAt = Date.now()
-      const markOptimistic = !running
+      const markOptimistic = !running && !showPendingHeader && when !== 'after_turn'
       if (markOptimistic) {
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
         // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
@@ -1267,7 +1271,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         })
       }
       // attachments are not part of the hub message API yet (InputAttachment needs a blob ref): text only
-      ls.send(body).then((r) => {
+      ls.send(body, when ?? 'now').then((r) => {
         if (r.landed === 'queue') {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('chat.queued.toast'))
@@ -1286,6 +1290,29 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
   }
   const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
+  const editQueuedItem = (id: string, text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    if (liveOn) {
+      void ls.editQueued(id, trimmed).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    } else {
+      runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text: trimmed } : x)))
+    }
+  }
+  const removeQueuedItem = (id: string) => {
+    if (liveOn) {
+      void ls.withdrawQueued(id).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    } else {
+      runs.setQueue(sid, (q) => q.filter((x) => x.id !== id))
+    }
+  }
+  const steerQueuedItem = (id: string) => {
+    if (liveOn) {
+      void ls.steerQueued(id).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+    } else if (!runs.steer(sid, id)) {
+      toast(t('cx.queue.noSteer'))
+    }
+  }
 
   const composer = (
     <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
@@ -1293,8 +1320,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
-      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={running || extBusy} canSteer={running && cli && (!liveOn || supportsLiveSteer)} disabled={!online} notes={notes}
-      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact' && !liveOn) runs.compact(sid); else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+      onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
+      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) send('/compact', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
       allowNew={!isBotAgent}
       permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
         onChange={(mode) => { void patchSession(sid, { permissionMode: mode }).then(onSessionsChanged).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) }} /> : undefined}
@@ -1327,14 +1354,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       {pending.length > 0 ? (
         <>
           <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
-            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
-            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
-            onSteer={(id) => {
-              if (liveOn) {
-                const item = queue.find((x) => x.id === id)
-                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
-            }} />
+            onEdit={editQueuedItem}
+            onRemove={removeQueuedItem}
+            onSteer={steerQueuedItem} />
           {/* DSH parity: the decision panel takes the composer seat (same place, same width) instead of a timeline card. */}
           <PendingDecisions items={pending} handlers={decisionHandlers} collapsed={folded} sheet={phone}
             onToggle={(next) => setFoldedDecision(phone ? (!next && decisionHead ? 'open:' + decisionHead : null) : next && decisionHead ? decisionHead : null)} />
@@ -1351,14 +1373,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         <div className="chat-bottom-dock">
           <OrcaDockedTaskList nodes={viewNodes} running={running} />
           <QueueDock items={queue} canSteer={running && cli && (!liveOn || supportsLiveSteer)}
-            onEdit={(id, text) => { if (!liveOn) runs.setQueue(sid, (q) => q.map((x) => (x.id === id ? { ...x, text } : x))) }}
-            onRemove={(id) => { if (liveOn) { void ls.stop(true).catch(() => undefined) } else runs.setQueue(sid, (q) => q.filter((x) => x.id !== id)) }}
-            onSteer={(id) => {
-              if (liveOn) {
-                const item = queue.find((x) => x.id === id)
-                if (item) void ls.send(item.text, 'now').catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
-              } else if (!runs.steer(sid, id)) toast(t('cx.queue.noSteer'))
-            }} />
+            onEdit={editQueuedItem}
+            onRemove={removeQueuedItem}
+            onSteer={steerQueuedItem} />
           {composer}
         </div>
       )}

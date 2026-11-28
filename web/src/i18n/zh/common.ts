@@ -57,6 +57,7 @@ export default {
   "toast.undone": "已撤销这次写入",
   "toast.stopped": "已停止",
   "toast.stoppedAll": "已停止所有 Agent",
+  "toast.stopPartial": "已停止 {stopped} 个会话，另有 {failed} 个停止失败（{reason}）",
   "toast.captured": "已记下，放进收件箱待办",
   "shell.back": "后退",
   "shell.forward": "前进",

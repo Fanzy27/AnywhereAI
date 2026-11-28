@@ -11,7 +11,7 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -44,6 +44,12 @@ const MessageBody = z.object({
   attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
+const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
+const AgentStopQuery = z.object({ deviceId: Id.optional() })
+const AgentStopBody = z.object({ deviceId: Id.optional(), dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
+const QueueItemParam = z.object({ id: Id, inputId: z.uuid() })
+const QueueEditBody = z.object({ text: LongText.min(1) })
+const TasksQuery = z.object({ state: TaskStateSchema.optional(), open: z.enum(['true', 'false']).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) })
 /** `POST /sessions/:id/subagents/:childId/messages` (inspector panel, 2026-11-22 contract §1): one human continuation. */
 const SubagentMessageBody = z.object({ text: LongText.min(1), delivery: z.enum(['queue', 'steer']).default('queue'), clientMessageId: Id.optional() })
 /** Client-minted identities are only used as the durable DSH `requestId` when they are real UUIDs; otherwise the device mints one. */
@@ -578,12 +584,51 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     void reply.status(202)
     return r
   })
+  app.delete('/api/v1/sessions/:id/queue/:inputId', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id, inputId } = parse(QueueItemParam, req.params)
+    const r = await hub.withdrawQueuedInput(id, inputId)
+    await hub.auth.audit(p, 'session.queue_withdraw', 'session', id, { inputId })
+    return r
+  })
+  app.patch('/api/v1/sessions/:id/queue/:inputId', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id, inputId } = parse(QueueItemParam, req.params)
+    const b = parse(QueueEditBody, req.body ?? {})
+    const r = await hub.editQueuedInput(id, inputId, b.text)
+    await hub.auth.audit(p, 'session.queue_edit', 'session', id, { inputId, textChars: b.text.length })
+    return r
+  })
+  app.post('/api/v1/sessions/:id/queue/:inputId/steer', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id, inputId } = parse(QueueItemParam, req.params)
+    const r = await hub.steerQueuedInput(id, inputId)
+    await hub.auth.audit(p, 'session.queue_steer', 'session', id, { inputId, ...(r.landed ? { landed: r.landed } : {}) })
+    return r
+  })
   app.post('/api/v1/sessions', async (req, reply) => {
     const p = await clientAuth(req, 'write')
     const b = parse(OpenBody, req.body)
     const r = await hub.openSession({ ...b, startedBy: 'you' })
     await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: b.deviceId, writes: b.writes })
     void reply.status(201)
+    return r
+  })
+  app.post('/api/v1/sessions/stop-all', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const b = parse(EmergencyStopBody, req.body ?? {})
+    const r = await hub.stopAllSessions({ dropQueue: b.dropQueue, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
+    await hub.auth.audit(p, 'session.stop_all', 'session', null, { stoppedSessions: r.stoppedSessions, failed: r.failed.length, droppedInputs: r.droppedInputs, dropQueue: b.dropQueue, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
+    return r
+  })
+  app.post('/api/v1/agents/:id/stop', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const q = parse(AgentStopQuery, req.query ?? {})
+    const b = parse(AgentStopBody, req.body ?? {})
+    const deviceId = b.deviceId ?? q.deviceId
+    const r = await hub.stopAgentSessions(id, { ...(deviceId !== undefined ? { deviceId } : {}), dropQueue: b.dropQueue, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
+    await hub.auth.audit(p, 'agent.stop', 'agent', id, { ...(deviceId !== undefined ? { deviceId } : {}), stoppedSessions: r.stoppedSessions, failed: r.failed.length, droppedInputs: r.droppedInputs, dropQueue: b.dropQueue, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
     return r
   })
   app.post('/api/v1/sessions/:id/stop', async (req) => {
@@ -727,6 +772,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
   await registerSourceRoutes(app, hub, hub.sources)
   const taskStore = tasks ?? chief?.tasks
+  app.get('/api/v1/tasks', async (req) => {
+    await clientAuth(req)
+    const q = parse(TasksQuery, req.query ?? {})
+    const list = taskStore
+      ? await taskStore.list({
+          ...(q.state !== undefined ? { state: q.state } : {}),
+          ...(q.open !== undefined ? { open: q.open === 'true' } : {}),
+          limit: q.limit,
+        })
+      : []
+    return { tasks: list }
+  })
   // User decision on a Super-Agent acceptance card (inbox card created by the Chief's review_request tool).
   app.post('/api/v1/tasks/:id/review', async (req) => {
     await clientAuth(req, 'write')

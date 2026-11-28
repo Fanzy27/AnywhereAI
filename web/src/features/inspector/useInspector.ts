@@ -134,9 +134,10 @@ const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
 
 interface FileReadResult { text: string; bytes: number; truncated: boolean }
 
-export function useInspector(options: { sessionId?: string; events: AgentEvent[]; enabled?: boolean; cwd?: string }): InspectorStore {
+export function useInspector(options: { sessionId?: string; events: AgentEvent[]; enabled?: boolean; deviceOnline?: boolean; cwd?: string }): InspectorStore {
   const { sessionId, events } = options
   const enabled = options.enabled !== false
+  const deviceOnline = options.deviceOnline !== false
   const hub = useHub()
   const wide = useWide()
   const [stored] = useState<StoredState>(readStored)
@@ -175,7 +176,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   const clickable = useMemo(() => fileTargets(events), [events])
 
   const refresh = useCallback(async () => {
-    if (!enabled || !sessionId || !hub) { setSupported(null); return }
+    if (!enabled || !deviceOnline || !sessionId || !hub) { setSupported(null); return }
     const seq = ++requestSeq.current
     setLoading(true)
     try {
@@ -193,7 +194,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     } finally {
       if (seq === requestSeq.current) setLoading(false)
     }
-  }, [enabled, sessionId, hub])
+  }, [enabled, deviceOnline, sessionId, hub])
 
   // Session switch: reset per-conversation state.
   useEffect(() => {
@@ -213,17 +214,20 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     setApiEntries([])
     setSupported(null)
     setError(null)
-    if (!enabled || !sessionId || !hub) return
+  }, [enabled, sessionId, hub])
+
+  useEffect(() => {
+    if (!enabled || !deviceOnline || !sessionId || !hub) return
     void refresh()
-  }, [enabled, sessionId, hub, refresh])
+  }, [enabled, deviceOnline, sessionId, hub, refresh])
 
   const signature = useMemo(() => eventSignature(events), [events])
   useEffect(() => {
-    if (!enabled || !sessionId || !hub) return
+    if (!enabled || !deviceOnline || !sessionId || !hub) return
     if (hydratedFor.current !== sessionId) { hydratedFor.current = sessionId; return }
     const timer = window.setTimeout(() => { void refresh() }, SUBAGENT_REFRESH_MS)
     return () => window.clearTimeout(timer)
-  }, [signature, enabled, sessionId, hub, refresh])
+  }, [signature, enabled, deviceOnline, sessionId, hub, refresh])
 
   // A subagent appearing live after load switches the right sidebar to Subagents.
   useEffect(() => {
@@ -239,13 +243,13 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   }, [subagents, enabled])
 
   const fetchFile = useCallback(async (path: string): Promise<FileReadResult | undefined> => {
-    if (!sessionId || !hub) return undefined
+    if (!sessionId || !hub || !deviceOnline) return undefined
     try {
       return await hubClient.get<FileReadResult>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/files`, { query: { path } })
     } catch {
       return undefined
     }
-  }, [sessionId, hub])
+  }, [sessionId, hub, deviceOnline])
 
   const showFile = useCallback((path: string, source: FileSource, fallback?: string, description?: string) => {
     const at = Date.now()
@@ -361,7 +365,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   }, [])
 
   const listDirectory = useCallback(async (path: string): Promise<DirListResult> => {
-    if (!sessionId || !hub || !path.trim()) return { ok: false, error: 'E_DEVICE_OFFLINE' }
+    if (!sessionId || !hub || !deviceOnline || !path.trim()) return { ok: false, error: 'E_DEVICE_OFFLINE' }
     try {
       const result = await hubClient.get<{ path: string; entries: DirEntry[]; truncated: boolean }>(
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/files/list`,
@@ -376,7 +380,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     } catch (e) {
       return { ok: false, error: isApiError(e) ? e.code : 'E_NETWORK' }
     }
-  }, [sessionId, hub])
+  }, [sessionId, hub, deviceOnline])
 
   return {
     visible: enabled && wide && !hidden,

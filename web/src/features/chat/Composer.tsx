@@ -1,6 +1,6 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Square } from 'lucide-react'
+import { ListPlus, Square } from 'lucide-react'
 import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
@@ -25,11 +25,11 @@ type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
 
-export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
+export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
   name: string; cli: boolean; engineId?: string; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
-  busy: boolean; canSteer: boolean; disabled: boolean; notes: string[]
-  onSend: (text: string, attachments: UserAttachment[]) => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
+  busy: boolean; canSteer: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
+  onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
   /** When set, the attachment button, drag-drop and paste-of-files are disabled with this string as the tooltip/reason. Long paste→card is not affected. */
   attachDisabled?: string
@@ -70,11 +70,13 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   // Selecting “reply” puts the caret straight back in the composer; Backspace can then drop the quote immediately.
   useEffect(() => { if (quote) ta.current?.focus() }, [quote?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const allowCompact = canCompact ?? !runtime
   const slash = useMemo<Entry[]>(() => {
     if (!text.startsWith('/')) return []
     const q = text.slice(1).toLowerCase()
     const all: Entry[] = [
-      ...(!runtime ? [{ key: 'plan', labelKey: 'cx.cmd.plan', run: () => onPrefs({ plan: !prefs.plan }) }, { key: 'compact', labelKey: 'cx.cmd.compact', run: () => onCommand('compact') }] : []),
+      ...(!runtime ? [{ key: 'plan', labelKey: 'cx.cmd.plan', run: () => onPrefs({ plan: !prefs.plan }) }] : []),
+      ...(allowCompact ? [{ key: 'compact', labelKey: 'cx.cmd.compact', run: () => onCommand('compact') }] : []),
       { key: 'stop', labelKey: 'cx.cmd.stop', run: () => onCommand('stop') },
       ...(allowNew ? [{ key: 'new', labelKey: 'cx.cmd.new', run: () => onCommand('new') }] : []),
     ]
@@ -86,7 +88,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       if (cli) for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
     }
     return all.filter((c) => c.key.startsWith(q))
-  }, [text, cli, engine, prefs.plan, prefs.permission, lang, runtime, allowNew]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [text, cli, engine, prefs.plan, prefs.permission, lang, runtime, allowCompact, allowNew]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: agents and recent sessions; inserts a plain "@name " reference.
   const mention = useMemo(() => {
@@ -129,11 +131,22 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   }
 
   const run = (e: Entry) => { set({ text: '' }); e.run() }
-  const submit = () => {
+  const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
+  const submit = (when?: 'now' | 'after_turn') => {
     const v = text.trim()
+    if (isLiteralCompact(v) && !disabled) {
+      if (!allowCompact) {
+        toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'))
+        return
+      }
+      set({ text: '' })
+      onCommand('compact')
+      return
+    }
     if (slash.length && !disabled) { run(slash[slashIdx] ?? slash[0]); return }
     if ((!v && !attachments.length) || disabled) return
-    onSend(v, attachments); onDraft({ text: '', attachments: [] })
+    onSend(v, attachments, when ?? (busy && !canSteer ? 'after_turn' : undefined))
+    onDraft({ text: '', attachments: [] })
   }
   const canSend = !disabled && (!!text.trim() || attachments.length > 0)
 
@@ -199,7 +212,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       usage={desktopUsage}
       onSelectModel={runtime ? (id) => onConfigure?.({ model: id }) : (id) => onPrefs({ model: id })}
       onSelectEffort={runtime ? (id) => onConfigure?.({ effort: id }) : (id) => onPrefs({ effort: id as Effort })}
-      onCompact={!runtime ? () => onCommand('compact') : undefined}
+      onCompact={allowCompact ? () => onCommand('compact') : undefined}
     />
   )
 
@@ -236,6 +249,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
             }
             if (e.key === 'Backspace' && quote && text === '' && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) { e.preventDefault(); quote.onClear(); return }
             if (e.key === 'Escape' && slash.length) { set({ text: '' }); return }
+            if (e.key === 'Enter' && e.altKey && !e.shiftKey && busy && canSteer) { e.preventDefault(); submit('after_turn'); return }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit() }
           }} />
   )
@@ -273,8 +287,13 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
               <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
                 <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
               </button>
-              {busy && !canSend ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
-                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? t('cx.queue.add') : t('chat.send')} onClick={submit}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
+              {busy && canSteer && canSend && !slash.length && (
+                <button type="button" className="ph-queue-btn" aria-label={t('cx.queue.add')} title={t('cx.queue.addHint')} onClick={() => submit('after_turn')}>
+                  <span><ListPlus size={18} strokeWidth={2} aria-hidden /></span>
+                </button>
+              )}
+              {busy && !canSend && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
+                : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.add')) : t('chat.send')} title={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.addHint')) : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
                 : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
                 : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}
             </div>
@@ -324,7 +343,13 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           {!runtime && SR && <IconButton icon={Mic} label={recording ? t('cx.voice.stop') : t('cx.voice.start')} className={cx(recording && 'is-recording')} onClick={toggleVoice} disabled={disabled} />}
           {desktopPopover}
           {busy && <IconButton className="chat-submit" icon={Square} label={t('chat.stop')} onClick={onStop} />}
-          {(!busy || canSend) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? (canSteer ? t('cx.queue.steer') : t('cx.queue.add')) : t('chat.send')} disabled={!canSend && !slash.length} onClick={submit} title={busy && canSteer ? t('cx.queue.steer') : t('chat.enterHint')} />}
+          {busy && canSteer && !slash.length && (
+            <button type="button" className={cx('cx-queue-submit', canSend && 'is-ready')} aria-label={t('cx.queue.add')} title={t('cx.queue.addHint')} disabled={!canSend} onClick={() => submit('after_turn')}>
+              <ListPlus size={13} strokeWidth={2} aria-hidden />
+              <span>{t('cx.queue.short')}</span>
+            </button>
+          )}
+          {(!busy || canSend || canSteer) && <IconButton className={cx('chat-submit', canSend && 'is-ready')} icon={ArrowUp} label={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.add')) : t('chat.send')} disabled={!canSend && !slash.length} onClick={() => submit()} title={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.addHint')) : t('chat.enterHint')} />}
         </div>
       </div>
       {confirm}

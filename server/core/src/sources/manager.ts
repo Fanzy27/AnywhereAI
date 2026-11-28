@@ -102,7 +102,7 @@ export class SourceConnectorManager {
     this.stopped = false
     this.unsubscribeOnline = this.hub.onOnlineChange((deviceId, online) => {
       if (online) {
-        void this.pushDeviceWatches(deviceId).catch((err) => {
+        void this.pushDeviceWatches(deviceId, { skipIfEmpty: true }).catch((err) => {
           this.log.warn({ deviceId, err: safeErrMsg(err) }, 'failed to push local source watches on device online')
         })
       }
@@ -115,7 +115,7 @@ export class SourceConnectorManager {
       }
       // Push watches to any devices already online at startup.
       for (const devId of this.hub.onlineDevices) {
-        void this.pushDeviceWatches(devId).catch(() => {})
+        void this.pushDeviceWatches(devId, { skipIfEmpty: true }).catch(() => {})
       }
     }
   }
@@ -783,9 +783,10 @@ export class SourceConnectorManager {
   }
 
   // ── Device-bound local source coordination ──────────────────────────────────────────────────────
-  async pushDeviceWatches(deviceId: string): Promise<number> {
+  async pushDeviceWatches(deviceId: string, opts?: { skipIfEmpty?: boolean }): Promise<number> {
     if (!this.hub.isOnline(deviceId)) return 0
     const rows = await this.service.listByDevice(deviceId)
+    if (opts?.skipIfEmpty && rows.length === 0) return 0
     const specs: LocalSourceWatchSpec[] = rows.map((row) => {
       const secret = this.service.decryptSecret(row)
       const state = row.connector_state ?? {}

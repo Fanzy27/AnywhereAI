@@ -5,14 +5,17 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'aa-smoke-')))
-const require = createRequire(process.env.PW_PATH || '/tmp/pwtest/')
-const { _electron: electron } = require('playwright')
+const pwTarget = process.env.PW_PATH || (process.env.AA_BROWSER_TOOLS_MANIFEST && existsSync(process.env.AA_BROWSER_TOOLS_MANIFEST) ? process.env.AA_BROWSER_TOOLS_MANIFEST : existsSync('/tmp/aa-browser-tools/package.json') ? '/tmp/aa-browser-tools/package.json' : '/tmp/pwtest/')
+const require = createRequire(pwTarget)
+let pw
+try { pw = require('playwright') } catch { pw = require('playwright-core') }
+const { _electron: electron } = pw
 const results = []
 const ok = (n, c, x = '') => { results.push(!!c); console.log(`${c ? '✓' : '✗'} ${n}${x ? '  — ' + x : ''}`) }
 
 if (!existsSync(new URL('../../web/dist/index.html', import.meta.url).pathname)) { console.error('build the web app first: npm run web'); process.exit(2) }
 const executablePath = createRequire(import.meta.url)('electron') // path to the electron binary from this package
-const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox','--user-data-dir='+join(tmp,'shell')], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', HOME:join(tmp,'isolated-home'),CLAUDE_CONFIG_DIR:join(tmp,'claude'),CODEX_HOME:join(tmp,'codex'),DSH_HOME:join(tmp,'dsh'),AA_SHELL_DATA:join(tmp,'shell'),AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
+const app = await electron.launch({ executablePath, args: [new URL('../', import.meta.url).pathname, '--no-sandbox','--user-data-dir='+join(tmp,'shell')], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1', AA_ALLOW_MULTI_INSTANCE: '1', HOME:join(tmp,'isolated-home'),CLAUDE_CONFIG_DIR:join(tmp,'claude'),CODEX_HOME:join(tmp,'codex'),DSH_HOME:join(tmp,'dsh'),AA_SHELL_DATA:join(tmp,'shell'),AA_HOME: join(tmp, 'home'), AA_VAULT: join(tmp, 'vault'), AA_WORKSPACE: join(tmp, 'ws') } })
 try {
   const page = await app.firstWindow()
   await page.waitForSelector('.onb', {timeout:20000})
@@ -24,7 +27,7 @@ try {
 
   const info = await page.evaluate(() => ({ bridge: typeof window.aaNative, keys: window.aaNative ? Object.keys(window.aaNative).sort() : [], node: typeof require, proc: typeof process, plat: window.aaNative?.platform, ver: window.aaNative?.version }))
   ok('preload bridge exposed', info.bridge === 'object', info.keys.join(','))
-  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['isFullscreen', 'notify', 'onCapture', 'onFullscreen', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'setTitleBarOverlay', 'titleBar', 'toggleMaximize', 'version']))
+  ok('bridge surface is exactly the allow-list', JSON.stringify(info.keys) === JSON.stringify(['isFullscreen', 'notify', 'onCapture', 'onFullscreen', 'onNavigate', 'openExternal', 'platform', 'setBadge', 'setTitleBarOverlay', 'titleBar', 'toggleMaximize', 'version', 'writeClipboard']))
   ok('no Node in the page (nodeIntegration off, isolated)', info.node === 'undefined' && info.proc === 'undefined')
   const browserBridge = await page.evaluate(async () => ({ keys: Object.keys(window.aaBrowser ?? {}).sort(), invalid: await window.aaBrowser?.open({ id: 'smoke_browser', url: 'javascript:alert(1)' }) }))
   ok('workspace browser bridge exposes only fixed methods', browserBridge.keys.join() === 'action,close,layout,navigate,onEvent,open,state')

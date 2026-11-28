@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { mkdtempSync, realpathSync, mkdirSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { LIMITS } from '@anywhereai/protocol'
 import { DeviceNode } from '../src/node.ts'
 import { createCodexAdapter } from '../src/adapters/codex.ts'
 import { createClaudeAdapter } from '../src/adapters/claude.ts'
@@ -160,9 +161,11 @@ test('digest: turns that finish while the hub is away are still recorded (queued
 test('digest ledger: cap keeps newest entries, replies clipped with replyTruncated, torn last line tolerated', () => {
   const dir = tmp(); const file = join(dir, 'digest.jsonl')
   const l = new DigestLedger({ file, maxEntries: 3 })
-  for (let i = 0; i < 5; i++) l.record({ sessionId: 'S', query: `q${String(i)}`, reply: i === 4 ? 'x'.repeat(5_000) : `r${String(i)}`, outcome: 'done' })
+  const overCap = LIMITS.digest.replyText + 1_000
+  for (let i = 0; i < 5; i++) l.record({ sessionId: 'S', query: `q${String(i)}`, reply: i === 3 ? 'y'.repeat(5_000) : i === 4 ? 'x'.repeat(overCap) : `r${String(i)}`, outcome: 'done' })
   assert.deepEqual(l.pull(0).entries.map((e) => e.turn), [2, 3, 4])
-  assert.equal(l.pull(0).entries[2]!.replyTruncated, true); assert.equal(l.pull(0).entries[2]!.replyLen, 5_000); assert.ok(l.pull(0).entries[2]!.replyText.length <= 4_000)
+  assert.equal(l.pull(0).entries[1]!.replyTruncated, false); assert.equal(l.pull(0).entries[1]!.replyLen, 5_000)
+  assert.equal(l.pull(0).entries[2]!.replyTruncated, true); assert.equal(l.pull(0).entries[2]!.replyLen, overCap); assert.ok(l.pull(0).entries[2]!.replyText.length <= LIMITS.digest.replyText)
   writeFileSync(file, readFileSync(file, 'utf8') + '{"sessionId":"S","turn":9,"seq')
   const r = new DigestLedger({ file, maxEntries: 3 })
   assert.equal(r.pull(0).entries.length, 3); assert.equal(r.turnCount('S'), 5)

@@ -22,6 +22,8 @@ import { loadPolicy, savePolicy } from './policy.ts'
 import type { SourceRow } from '../sources/types.ts'
 import { listProposals, getProposalRow, proposalView, decideProposal, listAcceptances, decideAcceptance, sweepAcceptances } from '../proposals/service.ts'
 import { type ExtractionWorker, resolveMonitorBot } from './worker.ts'
+import { inboxBus } from './inbox-bus.ts'
+import { emitTaskCandidate } from './notify.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import type { ChiefEvents } from '../chief/events.ts'
 import { CandidateDraft } from '@anywhereai/protocol'
@@ -149,7 +151,14 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
     if (row.status !== 'needs_review') throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
     await hub.db.query(`UPDATE candidates SET status='pending', decided_by=NULL, decided_at=NULL, decision_reason=NULL WHERE id=$1`, [id])
-    return { ok: true }
+    const updated = (await getCandidate(hub.db, id)) as NonNullable<Awaited<ReturnType<typeof getCandidate>>>
+    const candidate = viewOf(updated)
+    inboxBus.emit()
+    if (updated.kind === 'task' && hub.cfg.AA_MONITOR_ASSESS === 'anywhere' && d.events) {
+      const src = (await hub.db.query<{ name: string }>(`SELECT name FROM information_sources WHERE id=$1`, [updated.source_id])).rows[0]
+      emitTaskCandidate(d.events, candidate, src?.name)
+    }
+    return { ok: true, candidate }
   })
 
   // ── windows ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -372,7 +381,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   // ── unified pending list for the inbox page ────────────────────────────────────────────────────────────
   app.get('/api/v1/extraction/inbox', async (req) => {
     await client(req)
-    const candidates = [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 })).filter((c) => c.kind !== 'task')]
+    const candidates = [...(await listCandidates(hub.db, { status: 'pending', limit: 100 })), ...(await listCandidates(hub.db, { status: 'needs_review', limit: 50 }))]
     const proposals = await listProposals(hub.db, { status: 'pending', limit: 50 })
     await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) })
     const acceptances = await listAcceptances(hub.db, { status: 'pending', limit: 50 })

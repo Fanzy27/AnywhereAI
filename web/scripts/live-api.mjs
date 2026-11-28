@@ -1290,4 +1290,82 @@ await ok('sessionStore.applySnapshot never truncates newer live SSE events or do
   SS.__resetStore()
 })
 
+// ── Iteration 1 contracts: task/agent/inbox parity, queue revision guard, failed task candidate retry ──
+await ok('mappers: parseTasks + mergeLiveTasks + deriveLiveAgents + mapLiveInbox + capabilities', () => {
+  const ag = M.mapAgent({
+    id: 'claude', deviceId: 'd1', deviceName: 'Mac', deviceOnline: true, kind: 'cli',
+    state: 'ready', engine: { runtime: 'claude', model: 'sonnet' },
+    capabilities: { fork: 'native', compact: true, steer: true },
+  })
+  assert.equal(ag.compact, true)
+  assert.equal(ag.steer, true)
+  assert.equal(ag.state, 'idle')
+
+  const tasks = M.parseTasks({
+    tasks: [
+      { id: 'tk_1', title: 'Core task', goal: 'g', state: 'running', agentId: 'claude', deviceId: 'd1', startedAt: '2026-11-28T00:00:00.000Z', doneWhen: ['ok'], sessionIds: ['s_1'] },
+      { id: 'bad', title: '', state: 'running' },
+      { id: 'bad_state', title: 'x', state: 'bogus' },
+    ],
+  })
+  assert.equal(tasks.length, 1)
+  assert.equal(tasks[0].agentId, 'd1:claude')
+
+  const sessions = [
+    { id: 's_1', agentId: 'd1:claude', title: 'Covered session', state: 'running', startedBy: 'you', writes: true, lastAt: '2026-11-28T00:01:00.000Z' },
+    { id: 's_2', agentId: 'd1:claude', title: 'Ad-hoc chat', state: 'waiting_user', startedBy: 'you', writes: false, lastAt: '2026-11-28T00:02:00.000Z', pendingCount: 1 },
+  ]
+  const merged = M.mergeLiveTasks(tasks, sessions, [ag])
+  assert.equal(merged.length, 2, 'covered session s_1 is not duplicated; active ad-hoc session s_2 is merged')
+  assert.equal(merged[1].id, 's_2')
+  assert.equal(merged[1].state, 'waiting_user')
+
+  const derived = M.deriveLiveAgents([ag], sessions, merged)
+  assert.equal(derived[0].state, 'waiting_user')
+  assert.equal(derived[0].doing, 'Ad-hoc chat')
+
+  const extData = {
+    candidates: [
+      { id: 'c1', sourceId: 'src1', kind: 'doc_patch', title: 'Doc update', confidence: 0.9, evidence: [], payload: {}, status: 'pending', createdAt: 1000 },
+      { id: 'c2', sourceId: 'src1', kind: 'task', title: 'Failed task', confidence: 0.8, evidence: [], payload: {}, status: 'needs_review', decisionReason: 'timeout', createdAt: 2000 },
+      { id: 'c3', sourceId: 'src1', kind: 'task', title: 'Pending task', confidence: 0.8, evidence: [], payload: {}, status: 'pending', createdAt: 3000 },
+    ],
+    proposals: [
+      { id: 'p1', title: 'High risk prop', goal: 'g', doneWhen: [], target: { mode: 'new', deviceId: 'd1', agentId: 'claude' }, message: 'm', sideEffects: [], risk: 'high', contentHash: 'h', status: 'pending', createdAt: 4000, updatedAt: 4000 },
+    ],
+    acceptances: [
+      { id: 'a1', proposalId: 'p0', status: 'pending', summary: 'Check result', createdAt: 5000 },
+    ],
+  }
+  assert.deepEqual(X.failedTaskCandidatesOf(extData).map((c) => c.id), ['c2'])
+  assert.equal(X.extractionPendingCount(extData), 5)
+
+  const liveInboxItems = M.mapLiveInbox(
+    [{ sessionId: 's_2', agentId: 'claude', deviceId: 'd1', requestId: 'r1', kind: 'approval', action: 'Run bash', askedAt: 6000, title: 'Ad-hoc chat' }],
+    extData,
+  )
+  assert.equal(liveInboxItems.length, 5)
+  assert.equal(liveInboxItems[0].id, 'dec:s_2:r1')
+  assert.equal(liveInboxItems[0].urgency, 'blocking')
+  assert.equal(liveInboxItems.find((i) => i.id === 'prop:p1')?.urgency, 'blocking')
+  assert.equal(liveInboxItems.find((i) => i.id === 'cand:c2')?.urgency, 'blocking')
+  assert.equal(liveInboxItems.find((i) => i.id === 'cand:c1')?.urgency, 'pending')
+  assert.equal(liveInboxItems.find((i) => i.id === 'acc:a1')?.urgency, 'pending')
+})
+
+await ok('sessionStore.storeSetQueue drops stale revisions and retryCandidate hits /retry', async () => {
+  SS.__resetStore()
+  const hk = 'h-queue-rev'
+  const sid = 's-queue-rev'
+  SS.storeEnsure(hk, sid)
+  SS.storeSetQueue(hk, sid, { revision: 3, items: [{ inputId: 'u3', preview: 'third', when: 'now', enqueuedAt: 3 }] })
+  assert.equal(SS.storeView(hk, sid)?.queue?.revision, 3)
+  SS.storeSetQueue(hk, sid, { revision: 2, items: [{ inputId: 'u2', preview: 'stale', when: 'now', enqueuedAt: 2 }] })
+  assert.equal(SS.storeView(hk, sid)?.queue?.revision, 3, 'older revision must be ignored')
+  assert.deepEqual(SS.storeView(hk, sid)?.queue?.items.map((x) => x.inputId), ['u3'])
+  SS.storeSetQueue(hk, sid, { revision: 4, items: [] })
+  assert.equal(SS.storeView(hk, sid)?.queue?.revision, 4)
+  SS.__resetStore()
+})
+
 console.log(`\n${n} checks passed`)

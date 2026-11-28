@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { type LucideIcon } from 'lucide-react'
+import { Activity, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Settings, Radio } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
@@ -22,6 +22,7 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'calendar', icon: CalendarDays, primary: true },
   { id: 'docs', icon: FileText, primary: true },
   { id: 'sources', icon: Radio, primary: false },
+  { id: 'console', icon: Activity, primary: false },
   { id: 'settings', icon: Settings, primary: false },
 ]
 

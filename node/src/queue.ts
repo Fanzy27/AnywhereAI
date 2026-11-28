@@ -42,6 +42,18 @@ export class SessionQueue {
     return true
   }
 
+  get(inputId: string): QueueEntry | undefined {
+    return this.items.find((i) => i.inputId === inputId)
+  }
+
+  update(inputId: string, text: string): boolean {
+    const item = this.items.find((i) => i.inputId === inputId)
+    if (item === undefined) return false
+    item.text = text
+    this.revision++
+    return true
+  }
+
   drain(): QueueEntry | undefined { return this.items.shift() }
   peek(): QueueEntry | undefined { return this.items[0] }
   size(): number { return this.items.length }

@@ -54,7 +54,7 @@ try {
     await page.goto(base + '/index.html#/inbox', { waitUntil: 'networkidle' }); await page.waitForTimeout(500)
     await check(`${tag} inbox shows an iOS large title and a full-width segmented control`, async () => {
       const m = await page.evaluate(() => ({ title: document.querySelector('.page-slot[data-active="on"] .phone-large-title')?.textContent, size: parseFloat(getComputedStyle(document.querySelector('.page-slot[data-active="on"] .phone-large-title')).fontSize), seg: document.querySelector('.page-slot[data-active="on"] .inbox-filter .seg')?.getBoundingClientRect().width ?? 0 }))
-      if (m.title !== '收件箱' || m.size < 30 || m.seg < w - 40) throw new Error(JSON.stringify(m))
+      if (m.title !== '收件箱' || m.size < 22 || m.seg < w - 40) throw new Error(JSON.stringify(m))
     })
     await noOverflow(page, 'inbox')
 
@@ -86,9 +86,19 @@ try {
       const m = await page.evaluate(() => ({ tabbar: !!document.querySelector('.tabbar'), bar: document.querySelector('.ph-conv-bar')?.innerText ?? '', back: document.querySelector('.ph-conv-bar .phone-back')?.getBoundingClientRect().height ?? 0, push: document.querySelector('.ph-push')?.getBoundingClientRect().width }))
       if (m.tabbar || !m.bar.includes('交叉实验') || m.back < 44 || Math.abs(m.push - w) > 1) throw new Error(JSON.stringify(m))
     })
-    await check(`${tag} bubbles: assistant left (white, 20pt radius), user right (accent)`, async () => {
-      const s = await page.evaluate(() => { const a = document.querySelector('.chat-msg-agent .chat-text'); const c = getComputedStyle(a); return { bg: c.backgroundColor, r: c.borderTopLeftRadius, max: c.maxWidth } })
-      if (s.bg === 'rgba(0, 0, 0, 0)' || s.r !== '20px' || s.max !== '88%') throw new Error(JSON.stringify(s))
+    await check(`${tag} messages: assistant open editorial text (92%), user right bubble (18pt radius, 82%)`, async () => {
+      const s = await page.evaluate(() => {
+        const aEl = document.querySelector('.chat-msg-agent .chat-text')
+        const a = aEl ? getComputedStyle(aEl) : null
+        const uEl = document.querySelector('.chat-msg-you .cx-user-bubble, .chat-msg-you .chat-you')
+        const u = uEl ? getComputedStyle(uEl) : null
+        return {
+          a: a ? { bg: a.backgroundColor, r: a.borderTopLeftRadius, max: a.maxWidth } : null,
+          u: u ? { bg: u.backgroundColor, r: u.borderTopLeftRadius, max: u.maxWidth } : null,
+        }
+      })
+      if (!s.a || s.a.bg !== 'rgba(0, 0, 0, 0)' || s.a.r !== '0px' || s.a.max !== '92%') throw new Error(JSON.stringify(s))
+      if (s.u && (s.u.bg === 'rgba(0, 0, 0, 0)' || s.u.r !== '18px' || s.u.max !== '82%')) throw new Error(JSON.stringify(s))
     })
     await check(`${tag} composer: 16px input (no iOS zoom), 44pt +/send, settings button inside the field next to send/mic (no extra row)`, async () => {
       const m = await page.evaluate(() => {

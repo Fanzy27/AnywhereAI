@@ -1,0 +1,65 @@
+import { describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  METHODS,
+  QueueEditParamsSchema,
+  QueueEditResultSchema,
+  QueueSteerParamsSchema,
+  QueueSteerResultSchema,
+  parseRequest,
+  parseResult,
+} from '../src/index.ts'
+
+const UUID_1 = '11111111-1111-4111-8111-111111111111'
+
+describe('queue edit / steer protocol contracts', () => {
+  test('METHODS registers node.session.queue_edit and node.session.queue_steer as hub_to_device side-effecting RPCs', () => {
+    for (const m of ['node.session.queue_edit', 'node.session.queue_steer'] as const) {
+      assert.equal(METHODS[m].direction, 'hub_to_device', m)
+      assert.equal(METHODS[m].auth, 'device', m)
+      assert.equal(METHODS[m].sideEffects, true, m)
+    }
+    assert.equal(METHODS['node.session.queue_edit'].params, QueueEditParamsSchema)
+    assert.equal(METHODS['node.session.queue_edit'].result, QueueEditResultSchema)
+    assert.equal(METHODS['node.session.queue_steer'].params, QueueSteerParamsSchema)
+    assert.equal(METHODS['node.session.queue_steer'].result, QueueSteerResultSchema)
+  })
+
+  test('queue_edit params validate sessionId, UUID inputId, and non-empty text', () => {
+    const ok = parseRequest(
+      { type: 'request', id: 'q1', method: 'node.session.queue_edit', params: { sessionId: 'ses_1', inputId: UUID_1, text: 'updated text' } },
+      'hub_to_device',
+    )
+    assert.ok(ok.ok)
+
+    const empty = parseRequest(
+      { type: 'request', id: 'q2', method: 'node.session.queue_edit', params: { sessionId: 'ses_1', inputId: UUID_1, text: '' } },
+      'hub_to_device',
+    )
+    assert.ok(!empty.ok && empty.error.code === 'E_VALIDATION')
+
+    const badUuid = parseRequest(
+      { type: 'request', id: 'q3', method: 'node.session.queue_edit', params: { sessionId: 'ses_1', inputId: 'not-uuid', text: 'hi' } },
+      'hub_to_device',
+    )
+    assert.ok(!badUuid.ok && badUuid.error.code === 'E_VALIDATION')
+  })
+
+  test('queue_steer params and result schemas validate landed and optional queue snapshot', () => {
+    const reqOk = parseRequest(
+      { type: 'request', id: 's1', method: 'node.session.queue_steer', params: { sessionId: 'ses_1', inputId: UUID_1 } },
+      'hub_to_device',
+    )
+    assert.ok(reqOk.ok)
+
+    const resOk = parseResult('node.session.queue_steer', {
+      steered: true,
+      landed: 'steer',
+      queue: { sessionId: 'ses_1', revision: 4, items: [] },
+    })
+    assert.ok(resOk.ok)
+
+    const resBad = parseResult('node.session.queue_steer', { steered: true, landed: 'invalid' })
+    assert.ok(!resBad.ok)
+  })
+})

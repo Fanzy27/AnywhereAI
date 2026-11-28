@@ -14,6 +14,7 @@ import { Check, ChevronDown, MessageCircle, Info, Server, X } from '../../ui/ico
 import './console.css'
 import type { PageProps } from '../../App'
 import type { Agent, Device, Task, TaskState, Tier } from '../../data/types'
+import { useLiveMode } from '../../lib/api'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
@@ -32,6 +33,7 @@ const canStop = (a: Agent) => a.state === 'working' || a.state === 'waiting_user
 
 export default function Page({ param, go }: PageProps) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
+  const live = useLiveMode()
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
   const t = useT()
   const bp = useBreakpoint()
@@ -40,10 +42,13 @@ export default function Page({ param, go }: PageProps) {
   const [confirm, setConfirm] = useState(false)
   const [reassign, setReassign] = useState<string | null>(null)
 
-  const allTasks = useMemo(() => [...tasks, ...extraTasks(lang).filter((task) => !tasks.some((current) => current.id === task.id))], [tasks, lang])
+  const allTasks = useMemo(
+    () => (live ? tasks : [...tasks, ...extraTasks(lang).filter((task) => !tasks.some((current) => current.id === task.id))]),
+    [live, tasks, lang],
+  )
   const selAgent = agents.find((a) => a.id === sel)
   const desktop = bp === 'desktop'
-  const activeN = agents.filter(isActive).length
+  const activeN = agents.filter(isActive).length || (live ? allTasks.filter((tk) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(tk.state)).length : 0)
 
   useEffect(() => {
     if (!sel || !desktop || !onActive) return
@@ -79,7 +84,7 @@ export default function Page({ param, go }: PageProps) {
             devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
               : <EmptyState icon={Server} title={t('console.dev.empty.title')} body={t('console.dev.empty.body')} />
           ) : (
-            <TaskBoard tasks={allTasks} go={go}
+            <TaskBoard tasks={allTasks} go={go} live={live}
               onRetry={(x) => patchTask(x.id, { state: 'queued' }, t('console.task.retried', { name: nameOf(x.agentId) }))}
               onReassign={(x) => setReassign(x.id)}
               onManual={(x) => patchTask(x.id, { state: 'manual' }, t('console.task.manualDone'))} />
@@ -163,9 +168,10 @@ const TIERS: Tier[] = ['read', 'act', 'control', 'never']
 
 function AgentDetail({ agent: a, onClose, go, onPause, panel }: { agent: Agent; onClose: () => void; go: PageProps['go']; onPause: () => void; panel: boolean }) {
   const { devices } = useStore()
+  const live = useLiveMode()
   const t = useT(); const lang = useLang()
   const dev = devices.find((d) => d.id === a.deviceId)
-  const steps = (activity(lang)[a.id] ?? []).slice(0, 5)
+  const steps = live ? [] : (activity(lang)[a.id] ?? []).slice(0, 5)
   const counts = dev ? TIERS.map((k) => ({ k, n: dev.tools.filter((x) => x.tier === k).length })).filter((x) => x.n) : []
   const body = (
     <div className="stack gap-5 console-detail">
@@ -247,7 +253,7 @@ const GROUPS: { id: string; states: TState[] }[] = [
 ]
 const stateDot: Record<TState, 'working' | 'warn' | 'danger' | 'ok' | 'offline'> = { running: 'working', paused: 'offline', waiting_user: 'warn', waiting_device: 'warn', review: 'warn', failed: 'danger', manual: 'offline', queued: 'offline', done: 'ok', cancelled: 'offline' }
 
-function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[]; go: PageProps['go']; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
+function TaskBoard({ tasks, go, live, onRetry, onReassign, onManual }: { tasks: BTask[]; go: PageProps['go']; live: boolean; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
   const t = useT()
   if (!tasks.length) return <EmptyState icon={ListChecks} title={t('console.task.empty.title')} body={t('console.task.empty.body')} action={<Button onClick={() => go('chat')}>{t('console.task.empty.cta')}</Button>} />
   return (
@@ -258,7 +264,7 @@ function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[
         return (
           <section key={g.id} aria-label={t(`console.group.${g.id}`)}>
             <SectionHeader title={t(`console.group.${g.id}`)} sub={items.length} />
-            <ul className="console-list">{items.map((x) => <TaskRow key={x.id} task={x} onRetry={onRetry} onReassign={onReassign} onManual={onManual} />)}</ul>
+            <ul className="console-list">{items.map((x) => <TaskRow key={x.id} task={x} live={live} onRetry={onRetry} onReassign={onReassign} onManual={onManual} />)}</ul>
           </section>
         )
       })}
@@ -266,13 +272,13 @@ function TaskBoard({ tasks, go, onRetry, onReassign, onManual }: { tasks: BTask[
   )
 }
 
-function TaskRow({ task: x, onRetry, onReassign, onManual }: { task: BTask; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
+function TaskRow({ task: x, live, onRetry, onReassign, onManual }: { task: BTask; live: boolean; onRetry: (t: BTask) => void; onReassign: (t: BTask) => void; onManual: (t: BTask) => void }) {
   const { agents, devices } = useStore()
   const t = useT(); const lang = useLang()
   const [open, setOpen] = useState(false)
   const agent = agents.find((a) => a.id === x.agentId)
   const dev = devices.find((d) => d.id === x.deviceId)
-  const future = new Date(x.startedAt).getTime() > NOW.getTime()
+  const future = new Date(x.startedAt).getTime() > (live ? Date.now() : NOW.getTime())
   return (
     <li className={cx('console-task', x.state === 'failed' && 'console-task-failed')}>
       <article className="stack gap-2" aria-label={x.title}>
@@ -293,14 +299,14 @@ function TaskRow({ task: x, onRetry, onReassign, onManual }: { task: BTask; onRe
             {open && <ul className="console-criteria">{x.doneWhen.map((c, i) => <li key={i}>{x.state === 'done' ? <Check size={14} aria-hidden /> : <Circle size={14} aria-hidden />}<span>{c}</span></li>)}</ul>}
           </div>
         )}
-        {x.state === 'failed' && (
+        {!live && x.state === 'failed' && (
           <div className="row gap-2 wrap" role="group" aria-label={t('console.task.failedOptions')}>
             <Button size="sm" onClick={() => onRetry(x)}>{t('common.retry')}</Button>
             <Button size="sm" variant="ghost" onClick={() => onReassign(x)}>{t('console.task.reassign')}</Button>
             <Button size="sm" variant="ghost" onClick={() => onManual(x)}>{t('console.task.manual')}</Button>
           </div>
         )}
-        {x.state === 'paused' && <div><Button size="sm" onClick={() => onRetry(x)}>{t('console.task.resume')}</Button></div>}
+        {!live && x.state === 'paused' && <div><Button size="sm" onClick={() => onRetry(x)}>{t('console.task.resume')}</Button></div>}
       </article>
     </li>
   )

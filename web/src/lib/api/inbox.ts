@@ -11,11 +11,11 @@
  *    the moment the hub acks (the timeline event is the authority, but this screen is not the transcript).
  * Pure helpers are unit-tested by scripts/live-api.mjs.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AgentQuestion, ApprovalOption } from '../agentEvents'
 import { ApiError, isApiError } from './client'
 import { hubClient } from './index'
-import { hubKey, useHub } from './hub'
+import { useHub } from './hub'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from './answers'
 import { clientStream } from './clientStream'
 
@@ -130,66 +130,125 @@ export interface LiveInbox {
   count: number
 }
 
-/**
- * Live-mode pending list. Polls every 12 s while the tab is visible, plus manual `refresh()`.
- * Inert in demo mode (no hub): empty list, no error, no fetch.
- */
-export function useLiveInbox(): LiveInbox {
-  const hub = useHub()
-  const on = hub !== null
-  const [data, setData] = useState<InboxPending[]>([])
-  const [loading, setLoading] = useState(on)
-  const [error, setError] = useState<ApiError | null>(null)
-  const alive = useRef(true)
-  const hubRef = useRef(hub); hubRef.current = hub
-  const lastAt = useRef(0)
+interface InboxSnapshot { data: InboxPending[]; loading: boolean; error: ApiError | null }
+const EMPTY_LIVE_INBOX: InboxPending[] = []
 
-  const load = useCallback(async (opts: { silent?: boolean } = {}): Promise<void> => {
-    if (!hubRef.current) return
-    if (!opts.silent) setLoading(true)
-    try {
-      const r = await hubClient.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
-      if (!alive.current) return
-      setData(parseInbox(r)); setError(null); lastAt.current = Date.now()
-    } catch (e) {
-      if (!alive.current) return
-      setError(asErr(e))
-    } finally {
-      if (alive.current && !opts.silent) setLoading(false)
-    }
-  }, [])
+function reuseInboxRows(prev: readonly InboxPending[], next: readonly InboxPending[]): InboxPending[] {
+  const byKey = new Map(prev.map((x) => [inboxItemKey(x), x]))
+  let same = prev.length === next.length
+  const out = next.map((n, i) => {
+    const p = byKey.get(inboxItemKey(n))
+    const keep = p !== undefined && JSON.stringify(p) === JSON.stringify(n) ? p : n
+    if (same && prev[i] !== keep) same = false
+    return keep
+  })
+  return same ? (prev as InboxPending[]) : out
+}
 
-  useEffect(() => {
-    alive.current = true
-    if (!on) { setData([]); setError(null); setLoading(false); return () => { alive.current = false } }
-    setLoading(true)
-    void load()
+class LiveInboxStore {
+  private snap: InboxSnapshot = { data: EMPTY_LIVE_INBOX, loading: false, error: null }
+  private readonly subs = new Set<() => void>()
+  private refs = 0
+  private key = ''
+  private teardown: (() => void) | null = null
+  private inflight: Promise<void> | null = null
+  private again = false
+  private everLoaded = false
+  private pushTimer: number | null = null
+  private lastAt = 0
+
+  getSnapshot = (): InboxSnapshot => this.snap
+  subscribe = (fn: () => void): (() => void) => { this.subs.add(fn); return () => { this.subs.delete(fn) } }
+  private set(next: InboxSnapshot): void { this.snap = next; for (const fn of [...this.subs]) fn() }
+
+  acquire(key: string): () => void {
+    this.refs++
+    if (this.key !== key) { this.stop(); this.key = key; this.start() }
+    else if (this.teardown === null) this.start()
+    return () => { this.refs--; if (this.refs <= 0) { this.refs = 0; this.stop(); this.key = '' } }
+  }
+
+  private start(): void {
+    this.everLoaded = false
+    this.set({ data: EMPTY_LIVE_INBOX, loading: true, error: null })
+    void this.load()
     // Poll even when the window is hidden: a pending request is exactly when a reminder must fire (the desktop shell also
     // disables Chromium's background timer throttling for this reason). Coming back to the window refreshes immediately.
-    const id = window.setInterval(() => { void load({ silent: true }) }, INBOX_POLL_MS)
-    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - lastAt.current > INBOX_POLL_MS) void load({ silent: true }) }
+    const poll = window.setInterval(() => { void this.load({ silent: true }) }, INBOX_POLL_MS)
+    const onVisible = () => { if (document.visibilityState !== 'hidden' && Date.now() - this.lastAt > INBOX_POLL_MS) void this.load({ silent: true }) }
     document.addEventListener('visibilitychange', onVisible)
     // The badge must not wait for the 12 s poll: the global mux already carries every session event, so a request being
     // raised/resolved anywhere triggers one immediate (debounced) refetch. Polling stays as a fallback/reconciler.
-    let due: number | null = null
-    const offFrames = clientStream().subscribe((frame) => {
+    const stream = clientStream()
+    let last = stream.state
+    const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
       if (m.type !== 'event') return
       const k = m.event.kind
       if (k !== 'app_request' && k !== 'app_resolved' && k !== 'app_answered' && k !== 'app_request_cancelled') return
-      if (due !== null) return
-      due = window.setTimeout(() => { due = null; void load({ silent: true }) }, 120)
+      this.schedule()
     })
-    return () => {
-      alive.current = false
-      window.clearInterval(id)
+    const offState = stream.onState((st) => { if (st === 'live' && last !== 'live') this.schedule(); last = st })
+    this.teardown = () => {
+      window.clearInterval(poll)
       document.removeEventListener('visibilitychange', onVisible)
-      offFrames()
-      if (due !== null) window.clearTimeout(due)
+      offFrames(); offState()
+      if (this.pushTimer !== null) { window.clearTimeout(this.pushTimer); this.pushTimer = null }
     }
-  }, [on, load, hub?.url, hub?.token])
+  }
 
-  return { data, loading, error, refresh: load, count: data.length }
+  private stop(): void {
+    this.teardown?.(); this.teardown = null
+    this.inflight = null; this.again = false
+    if (this.snap.data.length || this.snap.loading || this.snap.error) this.set({ data: EMPTY_LIVE_INBOX, loading: false, error: null })
+  }
+
+  private schedule(): void {
+    if (this.pushTimer !== null) return
+    this.pushTimer = window.setTimeout(() => { this.pushTimer = null; void this.load({ silent: true }) }, 120)
+  }
+
+  load = async (opts: { silent?: boolean } = {}): Promise<void> => {
+    if (this.key === '') return
+    if (this.inflight) { this.again = true; return this.inflight }
+    const key = this.key
+    if (!opts.silent && !this.everLoaded && !this.snap.loading) this.set({ ...this.snap, loading: true })
+    const run = (async () => {
+      try {
+        const r = await hubClient.get<unknown>(`/api/v1/inbox?limit=${INBOX_LIMIT}`)
+        if (this.key !== key) return
+        const next = reuseInboxRows(this.snap.data, parseInbox(r))
+        const unchanged = next === this.snap.data
+        this.everLoaded = true; this.lastAt = Date.now()
+        if (!unchanged || this.snap.loading || this.snap.error) this.set({ data: unchanged ? this.snap.data : next, loading: false, error: null })
+      } catch (e) {
+        if (this.key !== key) return
+        const err = asErr(e)
+        if (!this.everLoaded || this.snap.error?.code !== err.code) this.set({ ...this.snap, loading: false, error: err })
+      }
+    })()
+    this.inflight = run
+    await run
+    this.inflight = null
+    if (this.again) { this.again = false; await this.load({ silent: true }) }
+  }
+}
+
+const liveInboxStore = new LiveInboxStore()
+
+/**
+ * Shared live-mode pending list (`useSyncExternalStore`, so Shell / StoreProvider / LiveInbox share one poll & SSE trigger).
+ * Inert in demo mode (no hub): empty list, no error, no fetch.
+ */
+export function useLiveInbox(): LiveInbox {
+  const hub = useHub()
+  const key = hub ? `${hub.url}\u0000${hub.token}` : ''
+  useEffect(() => (key ? liveInboxStore.acquire(key) : undefined), [key])
+  const snap = useSyncExternalStore(liveInboxStore.subscribe, liveInboxStore.getSnapshot)
+  const refresh = useCallback(() => liveInboxStore.load(), [])
+  const live = key !== ''
+  const data = live ? snap.data : EMPTY_LIVE_INBOX
+  return { data, loading: live ? snap.loading : false, error: live ? snap.error : null, refresh, count: data.length }
 }
 
 /* ---------------- answering from the inbox ---------------- */

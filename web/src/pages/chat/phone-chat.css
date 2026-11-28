@@ -69,7 +69,7 @@
 .ph-sessions:empty { display: none; }
 .ph-sessions > li { position: relative; }
 .ph-sessions > li + li::before { content: ""; position: absolute; top: 0; left: 60px; right: 0; height: .5px; background: var(--ph-sep); }
-.ph-session { display: flex; align-items: flex-start; gap: 11px; width: 100%; min-height: 58px; padding: 10px 14px; text-align: left; background: none; }
+.ph-session { display: flex; align-items: flex-start; gap: 11px; width: 100%; min-height: 66px; padding: 10px 14px; text-align: left; background: none; }
 .ph-session:active { background: var(--surface-3); }
 .ph-session-icon { flex: none; width: 34px; height: 34px; margin-top: 1px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
 .ph-session-icon svg { width: 16px; height: 16px; }
@@ -158,6 +158,9 @@
 .ph-send.is-voice > span { background: none; color: var(--text-2); }
 .ph-send.is-voice.is-recording > span { background: var(--danger); color: #fff; }
 .ph-send.is-stop > span { background: var(--text); }
+.ph-queue-btn { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--text); }
+.ph-queue-btn > span { width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--surface-2); border: .5px solid var(--ph-hair); transition: transform .12s var(--ph-ease), background-color .12s; }
+.ph-queue-btn:active > span { transform: scale(.9); background: var(--surface-3); }
 .app-phone .ph-composer .cx-reply-quote { margin: 8px 8px 0 !important; border-radius: 14px; }
 .app-phone .ph-composer .cx-att-row { padding: 8px 10px 0; }
 

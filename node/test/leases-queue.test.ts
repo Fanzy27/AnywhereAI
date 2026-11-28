@@ -121,3 +121,17 @@ test('delivery origin reaches the adapter prompt (a Chief-sent message keeps who
   // A human message keeps its own provenance too (the UI labels it "you").
   await q.deliver({ text: '我自己说的', when: 'now', inputId: '33333333-3333-4333-8333-333333333333', origin: { kind: 'user' } }, makeSession())
 })
+
+test('queue: get and update modify queued text and increment revision; missing id returns false', async () => {
+  const q = new SessionQueue()
+  const busy = makeSession({ state: 'running' })
+  const id = '66666666-6666-4666-8666-000000000001'
+  await q.deliver({ text: 'initial text', when: 'after_turn', inputId: id }, busy)
+  const revBefore = q.rev()
+  assert.equal(q.get(id)?.text, 'initial text')
+  assert.equal(q.update(id, 'edited text'), true)
+  assert.equal(q.get(id)?.text, 'edited text')
+  assert.equal(q.rev(), revBefore + 1)
+  assert.equal(q.update('77777777-7777-4777-8777-000000000001', 'nope'), false)
+  assert.equal(q.get('77777777-7777-4777-8777-000000000001'), undefined)
+})

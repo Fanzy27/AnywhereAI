@@ -12,11 +12,11 @@ import { hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
-import { mapAgent, mapDevice, mapSession, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession } from '../../lib/api/mappers'
+import { mapAgent, mapDevice, mapSession, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
 import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
-import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeView, subscribeSession } from './sessionStore'
+import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_MS = 12_000
 function useInterval(fn: () => void, ms: number, on: boolean) {
@@ -56,7 +56,35 @@ export function useLiveAgents(): LiveList<Agent> {
 }
 export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>('sessions', '/api/v1/sessions?limit=100', (r) => r.sessions.filter(visibleSession))
+  const hub = useHub()
+  useEffect(() => {
+    if (!hub) return
+    let due: number | null = null
+    const off = clientStream().subscribe((frame) => {
+      const m = frame.msg
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (due !== null) return
+      due = window.setTimeout(() => { due = null; void l.refresh() }, 300)
+    })
+    return () => { off(); if (due !== null) window.clearTimeout(due) }
+  }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
+}
+export function useLiveTasks(): LiveList<MappedTask> {
+  const l = useLiveList<{ tasks: unknown[] }, MappedTask>('tasks', '/api/v1/tasks?limit=100', (r) => parseTasks(r))
+  const hub = useHub()
+  useEffect(() => {
+    if (!hub) return
+    let due: number | null = null
+    const off = clientStream().subscribe((frame) => {
+      const m = frame.msg
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended'))) return
+      if (due !== null) return
+      due = window.setTimeout(() => { due = null; void l.refresh() }, 300)
+    })
+    return () => { off(); if (due !== null) window.clearTimeout(due) }
+  }, [hub, l.refresh])
+  return l
 }
 /** Home/settings show the same real metadata as the Sources page; no connector simulations. */
 export function useLiveSources(): LiveList<Source> {
@@ -83,6 +111,9 @@ export interface LiveSession {
   loading: boolean
   error: ApiError | null
   send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt') => Promise<DeliverResult>
+  withdrawQueued: (inputId: string) => Promise<void>
+  editQueued: (inputId: string, text: string) => Promise<void>
+  steerQueued: (inputId: string) => Promise<void>
   stop: (dropQueue?: boolean) => Promise<void>
   archive: () => Promise<void>
   retry: () => void
@@ -204,6 +235,36 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     const inputId = crypto.randomUUID()
     return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, { text, when, inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
   }, [id])
+  const withdrawQueued = useCallback(async (inputId: string) => {
+    if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
+    const r = await hubClient.delete<{ ok?: boolean; withdrawn?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`)
+    if (!hk) return
+    if (r?.queue) storeSetQueue(hk, id, r.queue)
+    else {
+      const cur = storeGet(hk, id)?.queue
+      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
+    }
+  }, [hk, id])
+  const editQueued = useCallback(async (inputId: string, text: string) => {
+    if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
+    const r = await hubClient.patch<{ ok?: boolean; updated?: boolean; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}`, { text })
+    if (!hk) return
+    if (r?.queue) storeSetQueue(hk, id, r.queue)
+    else {
+      const cur = storeGet(hk, id)?.queue
+      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.map((x) => (x.inputId === inputId ? { ...x, preview: text.slice(0, 200) } : x)) })
+    }
+  }, [hk, id])
+  const steerQueued = useCallback(async (inputId: string) => {
+    if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
+    const r = await hubClient.post<{ ok?: boolean; steered?: boolean; landed?: 'prompt' | 'steer'; inputId?: string; queue?: SessionQueueState }>(`/api/v1/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(inputId)}/steer`, {})
+    if (!hk) return
+    if (r?.queue) storeSetQueue(hk, id, r.queue)
+    else {
+      const cur = storeGet(hk, id)?.queue
+      if (cur) storeSetQueue(hk, id, { ...cur, items: cur.items.filter((x) => x.inputId !== inputId) })
+    }
+  }, [hk, id])
   const stop = useCallback(async (dropQueue = false) => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, { dropQueue }) }, [id])
   const archive = useCallback(async () => { if (id) await hubClient.post(`/api/v1/sessions/${encodeURIComponent(id)}/archive`, {}) }, [id])
 
@@ -247,7 +308,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,
     loadOlder,
-    send, stop, archive, retry, answers,
+    send, withdrawQueued, editQueued, steerQueued, stop, archive, retry, answers,
   }
 }
 export type { ConnState }

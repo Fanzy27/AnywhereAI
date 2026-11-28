@@ -4,7 +4,7 @@
  * `#/settings/onboarding` renders the first-run wizard as a full-screen layer.
  */
 import { useEffect, type ReactNode } from 'react'
-import { CalendarClock, Cloud, Database, LayoutDashboard, Palette, type LucideIcon } from 'lucide-react'
+import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, Palette, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Smartphone, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Badge, cx } from '../../ui'
@@ -128,6 +128,7 @@ export default function Page({ param, go }: PageProps) {
           <ul className="ph-group has-tiles">
             {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
             {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
+            {row('console', Activity, 't-orange', t('nav.console'), () => go('console'))}
           </ul>
           {phoneGroups.map((g) => (
             <section key={g.id} aria-labelledby={`settings-g-${g.id}`}>

@@ -6,7 +6,7 @@
  *  - Mobile / Tablet: clean single-column stacked flow with thumb-friendly actions and bottom-sheet editing.
  */
 import './inbox.css'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Keyboard } from 'lucide-react'
 import { ChevronDown, Inbox as InboxIcon, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
@@ -18,10 +18,10 @@ import { useActivePage } from '../../lib/active'
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
-  candidateCardsOf, extractionPendingCount, shortId, taskCandidatesOf, useExtractionInbox,
+  candidateCardsOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
   type Acceptance, type Candidate, type Proposal,
 } from '../../lib/api/extraction'
-import { AcceptanceCard, CandidateCard, ExtractionSection, TaskProposalCard } from '../../features/extraction/ExtractionCards'
+import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { useLiveAgents } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
@@ -43,7 +43,7 @@ const matches = (f: Filter, i: InboxItem) =>
   : i.kind === 'suggestion' || i.kind === 'question'
 
 export default function Page({ param, go }: PageProps) {
-  return useLiveMode() ? <LiveInbox go={go} /> : <DemoPage param={param} go={go} />
+  return useLiveMode() ? <LiveInbox param={param} go={go} /> : <DemoPage param={param} go={go} />
 }
 
 type ReviewNotif = { id: number; title: string; body: string; ref: string | null }
@@ -56,7 +56,7 @@ type LiveEntry =
   | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; acceptance: Acceptance }
 
 /** Live mode: everything waiting on you across all sessions + sources, answerable here. */
-function LiveInbox({ go }: { go: PageProps['go'] }) {
+function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const onActive = useActivePage()
   const t = useT(), lang = useLang()
   const bp = useBreakpoint()
@@ -92,6 +92,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
   }
   const items = useMemo(() => inbox.data.filter((i) => !done.has(inboxItemKey(i))), [inbox.data, done])
   const candidates = useMemo(() => candidateCardsOf(ext.data), [ext.data])
+  const failedTaskCandidates = useMemo(() => failedTaskCandidatesOf(ext.data), [ext.data])
   const taskCandidates = useMemo(() => taskCandidatesOf(ext.data), [ext.data])
   const lingering = useMemo(() => dispatchNotices.filter((n) => !ext.data.proposals.some((p) => p.id === n.id)), [dispatchNotices, ext.data.proposals])
   const extCount = extractionPendingCount(ext.data)
@@ -140,8 +141,20 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
       out.push({
         key: `cand:${c.id}`,
         group: 'candidates',
-        blocking: false,
+        blocking: c.status === 'needs_review',
         kindLabel: t(`inbox.extract.kind.${c.kind}`),
+        meta: shortId(c.sourceId),
+        title: c.title,
+        time: relTime(new Date(c.createdAt).toISOString(), lang),
+        candidate: c,
+      })
+    }
+    for (const c of failedTaskCandidates) {
+      out.push({
+        key: `cand:${c.id}`,
+        group: 'candidates',
+        blocking: true,
+        kindLabel: t('inbox.extract.kind.task'),
         meta: shortId(c.sourceId),
         title: c.title,
         time: relTime(new Date(c.createdAt).toISOString(), lang),
@@ -185,7 +198,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, reviews, candidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
+  }, [items, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
 
   const filteredEntries = useMemo(
     () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
@@ -202,6 +215,32 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
   useEffect(() => {
     if (activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
   }, [activeEntry, selectedKey])
+
+  // Focus & scroll target item at most once per `param` navigation (e.g. from Home WidgetInbox `go('inbox', item.id)`)
+  const appliedParamRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!onActive || !param) {
+      appliedParamRef.current = null
+      return
+    }
+    if (appliedParamRef.current === param || allEntries.length === 0) return
+    const match = allEntries.find((e) =>
+      e.key === param
+      || ('item' in e && (e.item.requestId === param || inboxItemKey(e.item) === param))
+      || ('candidate' in e && e.candidate.id === param)
+      || ('proposal' in e && e.proposal.id === param)
+      || ('acceptance' in e && e.acceptance.id === param),
+    )
+    if (!match) return
+    appliedParamRef.current = param
+    setFilter((f) => (f === 'all' || f === match.group ? f : 'all'))
+    setSelectedKey(match.key)
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`live-inbox-${match.key}`)
+      el?.scrollIntoView({ block: 'center' })
+      el?.focus({ preventScroll: true })
+    })
+  }, [onActive, param, allEntries])
 
   // J / K rapid keyboard navigation on desktop live triage
   useEffect(() => {
@@ -248,7 +287,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
       { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
       { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length },
-      { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length },
+      { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
       { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: ext.data.acceptances.length + reviews.length },
     ]
@@ -293,7 +332,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
             ) : filteredEntries.map((entry) => {
               const selected = activeEntry?.key === entry.key
               return (
-                <button key={entry.key} type="button" role="option" aria-selected={selected}
+                <button key={entry.key} id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
                   className={cx('inbox-qrow', selected && 'is-sel')}
                   onClick={() => setSelectedKey(entry.key)}>
                   <div className="inbox-qrow-top">
@@ -338,7 +377,9 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
                 </div>
               </Card>
             ) : 'candidate' in activeEntry ? (
-              <CandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
+              activeEntry.candidate.kind === 'task'
+                ? <FailedTaskCandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
+                : <CandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
             ) : 'proposal' in activeEntry ? (
               <TaskProposalCard key={activeEntry.proposal.id} proposal={activeEntry.proposal} onChanged={ext.refresh} onDispatchFailed={noteDispatchFailure} emphasized />
             ) : 'dispatchNotice' in activeEntry ? (
@@ -411,7 +452,7 @@ function LiveInbox({ go }: { go: PageProps['go'] }) {
               {items.length > 0 && (
                 <section className="stack gap-3" aria-label={t('inbox.live.section.decisions')}>
                   <h2 className="inbox-group"><span>{t('inbox.live.section.decisions')}</span><span className="inbox-count">{items.length}</span></h2>
-                  {items.map(card)}
+                  {items.map((it) => <div key={inboxItemKey(it)} id={`live-inbox-dec:${inboxItemKey(it)}`} tabIndex={-1}>{card(it)}</div>)}
                 </section>
               )}
               {extCount > 0 && <ExtractionSection data={ext.data} refresh={ext.refresh} />}

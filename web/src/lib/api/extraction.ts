@@ -664,8 +664,10 @@ export function analysisUnavailableReason(message: string | undefined): Analysis
 export const candidateCardsOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind !== 'task')
 /** Task candidates are handed to Anywhere (wake event); the inbox only shows that they are waiting for its proposal. */
 export const taskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'pending')
+/** Task candidates whose assessment failed (`needs_review`): need the user to Retry or Ignore. */
+export const failedTaskCandidatesOf = (data: ExtractionInboxData): Candidate[] => data.candidates.filter((c) => c.kind === 'task' && c.status === 'needs_review')
 export const extractionPendingCount = (data: ExtractionInboxData): number =>
-  candidateCardsOf(data).length + taskCandidatesOf(data).length + data.proposals.length + data.acceptances.length
+  candidateCardsOf(data).length + taskCandidatesOf(data).length + failedTaskCandidatesOf(data).length + data.proposals.length + data.acceptances.length
 
 /** ApiError code (or E_NETWORK for a transport failure) — the same convention the live pages use. */
 export const errorCodeOf = (e: unknown): string => (isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z0-9_]+$/.test(e.message) ? e.message : 'E_NETWORK')
@@ -708,6 +710,11 @@ export async function decideCandidate(id: string, body: CandidateDecisionBody): 
     ...(diff !== undefined && (diff.added.length > 0 || diff.removed.length > 0) ? { diff } : {}),
     ...(candidate ? { candidate } : {}),
   }
+}
+
+export async function retryCandidate(id: string): Promise<boolean> {
+  const raw = await hubClient.post<unknown>(`/api/v1/candidates/${seg(id)}/retry`, {})
+  return isObj(raw) && raw.ok === true
 }
 
 export async function getProposal(id: string): Promise<ProposalDetail> {

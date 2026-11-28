@@ -967,21 +967,21 @@ export class ToolRouter {
     let budget = a.max_chars; let truncated = false
     const turns: Record<string, unknown>[] = []
     for (let i = 0; i < rows.length; i++) {
+      if (budget <= 0) { truncated = true; break }
       const r = rows[i]!
       const leftTurns = rows.length - i
-      const fairShare = Math.max(400, Math.floor(budget / leftTurns))
-      const qCap = Math.min(4_000, Math.max(200, Math.floor(fairShare * 0.35)))
+      const fairShare = Math.min(budget, Math.max(1, Math.floor(budget / leftTurns)))
+      const qCap = Math.min(4_000, Math.floor(fairShare * 0.35))
       const rawQ = r.query_text ?? ''
-      const q = rawQ.length <= qCap ? rawQ : compressText(rawQ, qCap, 0.3)
-      const left = Math.max(200, fairShare - q.length)
+      const q = rawQ.length <= qCap ? rawQ : (qCap > 0 ? compressText(rawQ, qCap, 0.3) : '')
+      const left = Math.max(0, fairShare - q.length)
       const rawR = r.reply_text ?? ''
       let reply = rawR
-      if (reply.length > left) { reply = compressText(reply, left, 0.45); truncated = true }
+      if (reply.length > left) { reply = left > 0 ? compressText(reply, left, 0.45) : ''; truncated = true }
       if (q.length < rawQ.length) truncated = true
       budget = Math.max(0, budget - q.length - reply.length)
       turns.push({ turn: r.turn, origin: r.query_origin, query: q, query_len: rawQ.length, reply, reply_truncated: r.reply_truncated || reply.length < rawR.length, reply_len: r.reply_len, outcome: r.outcome, ended_at: r.ended_at, redacted: r.redacted,
         ...(a.include_tools ? { tools_used: r.tools_used, files_touched: r.files_touched } : {}) })
-      if (budget <= 0 && i < rows.length - 1) { truncated = true; break }
     }
     const head = await this.d.digest.forSession(s.id, { limit: 1 })
     void c

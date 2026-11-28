@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, type SessionMeta, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -945,6 +945,108 @@ export class Hub {
       if (await this.releaseOnDevice(s.device_id, sessionId, 'session_ended')) await this.store.releaseWrites(sessionId, 'session_ended')
     }
     return r
+  }
+
+  /** Emergency stop across all active normal sessions and active tasks. */
+  async stopAllSessions(opts: { dropQueue?: boolean; reason?: string } = {}): Promise<{ stoppedSessions: number; stoppedIds: string[]; failed: { sessionId: string; code: string }[]; droppedInputs: number }> {
+    const dropQueue = opts.dropQueue ?? true
+    const rows = (await this.db.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE kind='normal' AND state<>'archived' AND (state IN ('running','waiting_user','queued') OR queued_count > 0) ORDER BY last_at DESC`,
+    )).rows
+    const results = await Promise.allSettled(rows.map((r) => this.stopSession(r.id, dropQueue, opts.reason)))
+    const stoppedIds: string[] = []
+    const failed: { sessionId: string; code: string }[] = []
+    let droppedInputs = 0
+    results.forEach((res, idx) => {
+      const sid = rows[idx]!.id
+      if (res.status === 'fulfilled') {
+        stoppedIds.push(sid)
+        droppedInputs += res.value.droppedInputs
+      } else {
+        const code = res.reason instanceof ProtocolError ? res.reason.code : 'E_INTERNAL'
+        failed.push({ sessionId: sid, code })
+      }
+    })
+    await this.db.query(
+      `UPDATE tasks SET state='paused', updated_at=$1 WHERE state IN ('running','queued','waiting_user','waiting_device')`,
+      [Date.now()],
+    )
+    return { stoppedSessions: stoppedIds.length, stoppedIds, failed, droppedInputs }
+  }
+
+  /** Emergency stop for one agent (optionally scoped to one device) and its active tasks. */
+  async stopAgentSessions(agentId: string, opts: { deviceId?: string; dropQueue?: boolean; reason?: string } = {}): Promise<{ stoppedSessions: number; stoppedIds: string[]; failed: { sessionId: string; code: string }[]; droppedInputs: number }> {
+    const dropQueue = opts.dropQueue ?? true
+    const args: unknown[] = [agentId]
+    const where: string[] = [`kind='normal'`, `state<>'archived'`, `agent_id=$1`, `(state IN ('running','waiting_user','queued') OR queued_count > 0)`]
+    if (opts.deviceId !== undefined) {
+      args.push(opts.deviceId)
+      where.push(`device_id=$${String(args.length)}`)
+    }
+    const rows = (await this.db.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE ${where.join(' AND ')} ORDER BY last_at DESC`,
+      args,
+    )).rows
+    const results = await Promise.allSettled(rows.map((r) => this.stopSession(r.id, dropQueue, opts.reason)))
+    const stoppedIds: string[] = []
+    const failed: { sessionId: string; code: string }[] = []
+    let droppedInputs = 0
+    results.forEach((res, idx) => {
+      const sid = rows[idx]!.id
+      if (res.status === 'fulfilled') {
+        stoppedIds.push(sid)
+        droppedInputs += res.value.droppedInputs
+      } else {
+        const code = res.reason instanceof ProtocolError ? res.reason.code : 'E_INTERNAL'
+        failed.push({ sessionId: sid, code })
+      }
+    })
+    const allMatchingSessionIds = rows.map((r) => r.id)
+    await this.db.query(
+      `UPDATE tasks SET state='paused', updated_at=$1
+        WHERE state IN ('running','queued','waiting_user','waiting_device')
+          AND ((agent_id=$2 AND ($3::text IS NULL OR device_id=$3))
+               OR (cardinality($4::text[]) > 0 AND session_ids ?| $4::text[]))`,
+      [Date.now(), agentId, opts.deviceId ?? null, allMatchingSessionIds],
+    )
+    return { stoppedSessions: stoppedIds.length, stoppedIds, failed, droppedInputs }
+  }
+
+  /** Withdraw one queued input without disturbing the running turn. */
+  async withdrawQueuedInput(sessionId: string, inputId: string): Promise<{ ok: true; withdrawn: true; inputId: string; queue?: SessionQueueState }> {
+    const s = await this.store.require(sessionId)
+    if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    const r = await this.callDevice(s.device_id, 'node.session.withdraw', { sessionId, inputId })
+    if (!r.withdrawn) throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
+    const queue = (r as { queue?: SessionQueueState }).queue
+    if (queue) await this.store.setQueue(s.device_id, queue).catch(() => false)
+    return { ok: true, withdrawn: true, inputId, ...(queue ? { queue } : {}) }
+  }
+
+  /** Edit one still-queued input's text on the device. */
+  async editQueuedInput(sessionId: string, inputId: string, text: string): Promise<{ ok: true; updated: true; inputId: string; queue?: SessionQueueState }> {
+    const s = await this.store.require(sessionId)
+    if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    const r = await this.callDevice(s.device_id, 'node.session.queue_edit', { sessionId, inputId, text })
+    if (!r.updated) throw new ProtocolError('E_CONFLICT', 'queued message is no longer pending', { code: r.code ?? 'not_queued' })
+    if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
+    return { ok: true, updated: true, inputId, ...(r.queue ? { queue: r.queue } : {}) }
+  }
+
+  /** Promote one still-queued input immediately via prompt (when idle) or steer (when running + capable). */
+  async steerQueuedInput(sessionId: string, inputId: string): Promise<{ ok: true; steered: true; landed?: 'prompt' | 'steer'; inputId: string; queue?: SessionQueueState }> {
+    const s = await this.store.require(sessionId)
+    if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
+    if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    const r = await this.callDevice(s.device_id, 'node.session.queue_steer', { sessionId, inputId })
+    if (!r.steered) throw new ProtocolError('E_CONFLICT', 'cannot steer queued message right now', { code: r.code ?? 'unsupported' })
+    if (r.queue) await this.store.setQueue(s.device_id, r.queue).catch(() => false)
+    return { ok: true, steered: true, ...(r.landed ? { landed: r.landed } : {}), inputId, ...(r.queue ? { queue: r.queue } : {}) }
   }
 
   /** Archive on the device first (it owns the process and the lease), then mark it archived in the hub. */

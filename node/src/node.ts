@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, type Dirent } from 'node:
 import { z } from 'zod'
 import {
   ProtocolError, nativeQuestionReply, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
-  type ParamsOf, type ResultOf, type AgentCatalog, type Presence, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
+  type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
 } from '@anywhereai/protocol'
 import { HubLink, type LinkState } from './link/client.ts'
 import { Outbox } from './link/outbox.ts'
@@ -998,12 +998,26 @@ export class DeviceNode {
     this.queueFlushTimers.set(r.meta.id, timer)
   }
 
+  private queueSnapshot(r: Rec): SessionQueueState {
+    return {
+      sessionId: r.meta.id,
+      revision: this.queueEpoch + r.queue.rev(),
+      items: r.queue.all().slice(0, QUEUE_LIMIT).map((q, position) => ({
+        inputId: q.inputId,
+        ...(q.clientMessageId ? { clientMessageId: q.clientMessageId } : {}),
+        status: 'queued',
+        position,
+        when: q.when,
+        ...(q.origin ? { origin: q.origin } : {}),
+        preview: q.text.slice(0, 200),
+        enqueuedAt: q.enqueuedAt,
+      })),
+    }
+  }
+
   private pushQueue(r: Rec): void {
     r.meta.queued = r.queue.size()
-    this.link.notify('core.queue.update', {
-      sessionId: r.meta.id, revision: this.queueEpoch + r.queue.rev(),
-      items: r.queue.all().slice(0, QUEUE_LIMIT).map((q, position) => ({ inputId: q.inputId, ...(q.clientMessageId ? { clientMessageId: q.clientMessageId } : {}), status: 'queued', position, when: q.when, preview: q.text.slice(0, 200), enqueuedAt: q.enqueuedAt })),
-    })
+    this.link.notify('core.queue.update', this.queueSnapshot(r))
   }
 
   // ── handlers ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1255,7 +1269,52 @@ export class DeviceNode {
         throw this.subagentFailure(e, 'session send failed')
       }
     }) as never)
-    L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => { const r = this.rec(p.sessionId); const ok = r.queue.withdraw(p.inputId); this.pushQueue(r); return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }) } }) as never)
+    L.handle('node.session.withdraw', ((p: ParamsOf<'node.session.withdraw'>) => {
+      const r = this.rec(p.sessionId)
+      const ok = r.queue.withdraw(p.inputId)
+      if (ok) this.pushQueue(r)
+      return { withdrawn: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
+    }) as never)
+    L.handle('node.session.queue_edit', ((p: ParamsOf<'node.session.queue_edit'>) => {
+      const r = this.rec(p.sessionId)
+      const ok = r.queue.update(p.inputId, p.text)
+      if (ok) this.pushQueue(r)
+      return { updated: ok, ...(ok ? {} : { code: 'not_queued' }), queue: this.queueSnapshot(r) }
+    }) as never)
+    L.handle('node.session.queue_steer', (async (p: ParamsOf<'node.session.queue_steer'>) => {
+      const r = this.rec(p.sessionId)
+      const initial = r.queue.get(p.inputId)
+      if (initial === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+      try {
+        const s = await this.ensureOpen(r)
+        const entry = r.queue.get(p.inputId)
+        if (entry === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
+        if (s.state() === 'idle') {
+          r.queue.withdraw(entry.inputId)
+          try {
+            await s.prompt(entry.inputId, entry.text, entry.origin)
+          } catch (err) {
+            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, when: entry.when, ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
+            this.pushQueue(r)
+            throw err
+          }
+          this.pushQueue(r)
+          return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
+        }
+        if (s.canSteer() && s.steer !== undefined) {
+          const ok = await s.steer(entry.inputId, entry.text, entry.origin)
+          if (ok) {
+            r.queue.withdraw(entry.inputId)
+            this.pushQueue(r)
+            return { steered: true, landed: 'steer', queue: this.queueSnapshot(r) }
+          }
+          return { steered: false, code: 'steer_rejected', queue: this.queueSnapshot(r) }
+        }
+        return { steered: false, code: 'unsupported', queue: this.queueSnapshot(r) }
+      } catch (e) {
+        throw this.subagentFailure(e, 'queue steer failed')
+      }
+    }) as never)
     L.handle('node.session.answer', (async (p: ParamsOf<'node.session.answer'>) => {
       const r = this.rec(p.sessionId)
       const denied = p.decision === 'deny' || p.optionId === 'deny'

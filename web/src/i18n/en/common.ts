@@ -57,6 +57,7 @@ export default {
   "toast.undone": "Write undone",
   "toast.stopped": "Stopped",
   "toast.stoppedAll": "All agents stopped",
+  "toast.stopPartial": "Stopped {stopped} session(s); {failed} failed ({reason})",
   "toast.captured": "Saved to your inbox tasks",
   "shell.back": "Back",
   "shell.forward": "Forward",

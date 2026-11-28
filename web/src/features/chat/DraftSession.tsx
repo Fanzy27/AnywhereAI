@@ -35,7 +35,7 @@ export function DraftSession({ agent, initialText, onStart }: {
   const { devices, toast, online } = useStore()
   const device = devices.find((d) => d.id === agent.deviceId)
   const deviceOnline = online && device?.state !== 'offline' && agent.state !== 'offline'
-  const catalog = useAgentCatalog(agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
+  const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
   const [draft, setDraft] = useState({ text: initialText ?? '', attachments: [] as never[] })
   const [cwd, setCwd] = useState<string | undefined>(undefined)
   const [mode, setMode] = useState<'read' | 'write' | 'full'>(agent.defaultPermission ?? 'write')
@@ -85,7 +85,7 @@ export function DraftSession({ agent, initialText, onStart }: {
           onStop={() => undefined}
           onCommand={() => undefined}
           catalog={catalog.data ? { ...catalog.data, loading: catalog.loading } : undefined}
-          catalogNote={catalog.error ? errText(t, catalog.error.code) : undefined}
+          catalogNote={!deviceOnline ? t('pick.offline') : catalog.error ? errText(t, catalog.error.code) : undefined}
           onConfigure={(patch) => { if (patch.model !== undefined) setModel(patch.model); if (patch.effort !== undefined) setEffort(patch.effort) }}
           runtime={{
             model: liveModel,
