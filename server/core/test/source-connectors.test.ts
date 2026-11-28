@@ -5,7 +5,7 @@
  */
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer, type Server } from 'node:http'
+import { createServer, type RequestListener, type Server } from 'node:http'
 import * as net from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -33,7 +33,7 @@ after(async () => {
   if (temp) await rm(temp, { recursive: true, force: true })
 })
 
-async function listenHttp(handler: Parameters<typeof createServer>[0]): Promise<{ server: Server; url: string; port: number }> {
+async function listenHttp(handler: RequestListener): Promise<{ server: Server; url: string; port: number }> {
   const server = createServer(handler)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port

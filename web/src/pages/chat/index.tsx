@@ -74,7 +74,7 @@ function readSavedChatState(): Partial<SavedChatState> {
 const NO_CHAT: ChatMsg[] = []
 
 export default function Page({ param, go }: PageProps) {
-  const { agents: demoAgents, sessions: demoSessions, chat: demoChat, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
+  const { agents: demoAgents, sessions: demoSessions, chat: demoChat, devices, lang, stopSession, toast, markResult: storeMarkResult } = useStore()
   const t = useT()
   const activePage = useActivePage()
   const liveOn = useLiveMode()
@@ -148,6 +148,7 @@ export default function Page({ param, go }: PageProps) {
   const [showNavigation, setShowNavigation] = useState(false)
   const panes = usePaneWidths()
   const [creating, setCreating] = useState(false)
+  const [unattachedAgent, setUnattachedAgent] = useState<Agent | null>(null)
   const [botOpen, setBotOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const archiving = useRef(false)
@@ -307,7 +308,14 @@ export default function Page({ param, go }: PageProps) {
       return
     }
     if (liveOn) {
+      if (!a.deviceId) {
+        setUnattachedAgent(a)
+        if (!phone) go('chat', a.id)
+        toast(t('live.chat.needDevice'))
+        return
+      }
       // Live: `+` opens the unsaved composer page. Nothing is created until the first message.
+      setUnattachedAgent(null)
       setShowNavigation(false)
       go('chat', draftParamOf(a.id))
       return
@@ -323,7 +331,15 @@ export default function Page({ param, go }: PageProps) {
     if (!liveOn) { const a = preset ?? agents.find((x) => x.id === o.agentId); if (a) createSession(a, o.title ?? '', o.cwd, o.permissionMode ? o.permissionMode !== 'read' : true, o.permissionMode, o.noProject); return }
     const agent = preset ?? agents.find((a) => a.id === o.agentId)
     const deviceId = o.deviceId ?? agent?.deviceId
-    if (!agent || !deviceId) { toast(t('live.chat.noDevice')); return }
+    if (!agent || !deviceId) {
+      if (agent) {
+        setUnattachedAgent(agent)
+        if (!phone) go('chat', agent.id)
+      }
+      toast(t('live.chat.needDevice'))
+      return
+    }
+    setUnattachedAgent(null)
     if (creating) return
     setCreating(true)
     const permissionMode = o.permissionMode
@@ -343,7 +359,11 @@ export default function Page({ param, go }: PageProps) {
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
    */
   const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => {
-    if (!a.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
+    if (!a.deviceId) {
+      setUnattachedAgent(a)
+      toast(t('live.chat.needDevice'), { tone: 'danger' })
+      return
+    }
     const sentAt = Date.now()
     const wireAttachments = attachments?.length ? toWireAttachments(attachments) : []
     // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
@@ -551,10 +571,15 @@ export default function Page({ param, go }: PageProps) {
     return (
       <div className={cx('page page-full chat chat-phone', inView && 'chat-in-view')}>
         <PhoneChatList agents={ordered} sessions={sessions} unread={unreadMap} previews={previews}
+          liveOn={liveOn}
+          noDeviceAgent={unattachedAgent}
+          onDismissNoDevice={() => setUnattachedAgent(null)}
+          onConnectDevices={() => go('settings', 'devices')}
+          onConnectServer={() => go('settings', 'server')}
           onAddBot={() => setBotOpen(true)}
           onNew={windowAgent ? () => quickNew(windowAgent) : undefined} newDisabled={creating}
-          onPick={(id) => go('chat', id)}
-          onPickAgent={(agent) => { if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
+          onPick={(id) => { setUnattachedAgent(null); go('chat', id) }}
+          onPickAgent={(agent) => { setUnattachedAgent(null); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
         {pushed && (
           <PhonePush pushKey={param ?? ''} onBack={() => go('chat')}>
             <PhoneConvBar title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''} agent={isDraft ? draftAgent : selAgent} onBack={() => go('chat')}
@@ -591,11 +616,50 @@ export default function Page({ param, go }: PageProps) {
           onArchive={(id) => void archiveSessionById(id)}
           onFork={(s, a) => void forkSession(s, a)}
           onHoverSession={(sid) => { if (liveOn && hub) prefetchSession(hubKey(hub), sid) }}
-          onPick={(id) => { setShowNavigation(false); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
+          onPick={(id) => { setShowNavigation(false); setUnattachedAgent(null); go('chat', id) }} onPickAgent={(agent) => { setShowNavigation(false); setUnattachedAgent(null); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
         {!phone && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.list')} onPointerDown={panes.startListDrag} />}
         </>
       )}
-      {!phone && !inView && <section className="chat-no-selection"><h2>{selectedAgentId ? t('chat.empty.agent.title', { name: ordered.find((agent) => agent.id === selectedAgentId)?.name ?? '' }) : t('chat.empty.choose.title')}</h2><p>{t('chat.empty.choose.body')}</p></section>}
+      {!phone && !inView && (() => {
+        const chosen = selectedAgentId ? ordered.find((agent) => agent.id === selectedAgentId) : undefined
+        const needsDevice = Boolean(liveOn && chosen && !chosen.deviceId)
+        if (ordered.length === 0) {
+          return (
+            <section className="chat-no-selection">
+              <h2>{t('live.chat.empty.noAgents.title')}</h2>
+              <p>{t('live.chat.empty.noAgents.body')}</p>
+              <div className="row gap-2 wrap" style={{ marginTop: 'var(--s2)' }}>
+                {liveOn ? (
+                  <>
+                    <Button variant="primary" size="sm" onClick={() => go('settings', 'devices')}>{t('live.chat.empty.connectDevice')}</Button>
+                    <Button variant="secondary" size="sm" onClick={() => go('settings', 'agents')}>{t('live.chat.empty.openSettings')}</Button>
+                  </>
+                ) : (
+                  <Button variant="primary" size="sm" onClick={() => go('settings', 'server')}>{t('live.chat.empty.connectServer')}</Button>
+                )}
+              </div>
+            </section>
+          )
+        }
+        if (needsDevice && chosen) {
+          return (
+            <section className="chat-no-selection">
+              <h2>{t('live.chat.needDevice.title')}</h2>
+              <p>{t('live.chat.needDevice.body', { name: chosen.name })}</p>
+              <div className="row gap-2 wrap" style={{ marginTop: 'var(--s2)' }}>
+                <Button variant="primary" size="sm" onClick={() => go('settings', 'devices')}>{t('live.chat.empty.connectDevice')}</Button>
+                <Button variant="secondary" size="sm" onClick={() => go('settings', 'server')}>{t('live.chat.empty.openSettings')}</Button>
+              </div>
+            </section>
+          )
+        }
+        return (
+          <section className="chat-no-selection">
+            <h2>{chosen ? t('chat.empty.agent.title', { name: chosen.name }) : t('chat.empty.choose.title')}</h2>
+            <p>{t('chat.empty.choose.body')}</p>
+          </section>
+        )
+      })()}
       {isDraft && draftAgent && (!phone || !showNavigation) && draftEl}
       {selected && selAgent && (!phone || !showNavigation) && convEl}
       {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}

@@ -11,7 +11,7 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -26,6 +26,7 @@ import { registerDocRoutes } from '../docs/routes.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
+import type { EmbeddingClient } from '../docs/embeddings.ts'
 import { requireScope } from '../auth/service.ts'
 import type { ChiefService } from '../chief/service.ts'
 import { registerChiefRoutes } from '../chief/routes.ts'
@@ -74,6 +75,7 @@ const OpenBody = z.object({
   /** Client-minted id (draft page): core validates the prefix/length so a client cannot pick an arbitrary row id. */
   sessionId: z.string().max(200).regex(/^ses_[A-Za-z0-9_-]{8,}$/).optional(),
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
+  privacy: SessionPrivacySchema.optional(),
 })
 /** `PATCH /sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default; an absent field is left alone. */
 const PatchSessionBody = z.object({
@@ -103,9 +105,10 @@ const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(
 
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
-  monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined }
+  monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
+  embedder?: EmbeddingClient | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -772,7 +775,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
   // document write pipeline (docs/): doc_written is appended to the writer session's timeline (durable seq, same path as every other event), so SSE
   // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
-  await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}) })
+  await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}), pgvectorEnabled: cfg.AA_PGVECTOR, ...(embedder ? { embedder } : {}) })
 
   await registerSourceRoutes(app, hub, hub.sources)
   const taskStore = tasks ?? chief?.tasks

@@ -54,7 +54,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
       path: 'people/start',
       body: ['---', 'type: person', `created: ${day}`, `summary: ${zh ? '角色与合作关系一句话。' : 'Role and relationship in one line.'}`, '---', `# ${zh ? '人物记录' : 'People'}`, '',
         `## ${zh ? '基本信息' : 'Basics'}`, '',
-        `## ${zh ? '最近互动' : 'Recent interactions'}`, '',
+        `## ${zh ? '最近互动' : 'Recent contact'}`, '',
         `## ${zh ? '关注与协作' : 'Interests & collaboration'}`, '',
         `## ${zh ? '待跟进' : 'Follow-ups'}`, ''].join('\n'),
     },

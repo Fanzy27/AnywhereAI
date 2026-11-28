@@ -72,14 +72,14 @@ test('sessions.last_turn_reason column updates on turn_ended and clears on reset
   await dev.upsertSession(sessionId)
   await dev.append(sessionId, [
     ev(sessionId, 'turn_started', 1),
-    { ...ev(sessionId, 'turn_ended', 2), outcome: { kind: 'completed' } },
+    ev(sessionId, 'turn_ended', 2, { outcome: { kind: 'completed' } }),
   ])
   let meta = await env.store.getMeta(sessionId)
   assert.equal(meta?.lastTurnReason, 'done')
 
   await dev.append(sessionId, [
     ev(sessionId, 'turn_started', 3),
-    { ...ev(sessionId, 'turn_ended', 4), outcome: { kind: 'failed', failure: 'input_too_large', reason: 'too big' } },
+    ev(sessionId, 'turn_ended', 4, { outcome: { kind: 'failed', failure: 'input_too_large', reason: 'too big' } }),
   ])
   meta = await env.store.getMeta(sessionId)
   assert.equal(meta?.lastTurnReason, 'overflow')

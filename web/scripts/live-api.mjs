@@ -2,6 +2,7 @@
 // Run: node scripts/live-api.mjs. Bundles the TS in memory with esbuild; nothing is written to disk.
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
+import { deflateRawSync } from 'node:zlib'
 
 const load = async (rel) => {
   const out = await build({ entryPoints: [new URL(rel, import.meta.url).pathname], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent', define: { 'import.meta.env': '{}' } })
@@ -31,6 +32,8 @@ const JOIN = await load('../src/lib/api/join.ts')
 const WP = await load('../src/lib/webPush.ts')
 const SP = await load('../src/features/chat/sessionPreview.ts')
 const AUT = await load('../src/lib/api/autonomy.ts')
+const ZIP = await load('../src/lib/zipReader.ts')
+const DB = await load('../src/lib/api/docBackend.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -1563,6 +1566,255 @@ await ok('Iteration 3: autonomy summary parser & API helpers + confirmation card
   assert.equal(inboxWithConf.confirmations[0].sessionTitle, 'My Session')
   assert.equal(inboxWithConf.confirmations[1].sessionTitle, '', 'non-normal privacy masks sessionTitle')
   assert.equal(X.extractionPendingCount(inboxWithConf), 2)
+})
+
+function buildTestZip(entries, opts = {}) {
+  const localChunks = []
+  const cdChunks = []
+  let offset = 0
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8')
+    const rawBuf = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data ?? '', 'utf8')
+    const method = e.method ?? 0
+    const flags = e.flags ?? 0x0800
+    const compBuf = method === 8 ? deflateRawSync(rawBuf) : rawBuf
+
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0)
+    lh.writeUInt16LE(20, 4)
+    lh.writeUInt16LE(flags, 6)
+    lh.writeUInt16LE(method, 8)
+    lh.writeUInt32LE(compBuf.length, 18)
+    lh.writeUInt32LE(rawBuf.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    lh.writeUInt16LE(0, 28)
+    localChunks.push(lh, nameBuf, compBuf)
+
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(flags, 8)
+    cd.writeUInt16LE(method, 10)
+    cd.writeUInt32LE(e.compOverride ?? compBuf.length, 20)
+    cd.writeUInt32LE(rawBuf.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt16LE(0, 30)
+    cd.writeUInt16LE(0, 32)
+    cd.writeUInt32LE(offset, 42)
+    cdChunks.push(cd, nameBuf)
+
+    offset += 30 + nameBuf.length + compBuf.length
+  }
+  const cdBuf = Buffer.concat(cdChunks)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(opts.entryCountOverride ?? entries.length, 8)
+  eocd.writeUInt16LE(opts.entryCountOverride ?? entries.length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...localChunks, cdBuf, eocd])
+}
+
+await ok('Iteration 4: zipReader parses store+deflate zips, filters ignored dirs, finds referenced attachments, and rejects encrypted/zip64/unsupported', async () => {
+  const zipBuf = buildTestZip([
+    { name: 'MyVault/.obsidian/app.json', data: '{}', method: 0 },
+    { name: 'MyVault/.git/HEAD', data: 'ref: refs/heads/main', method: 0 },
+    { name: 'MyVault/.trash/old.md', data: '# old', method: 0 },
+    { name: 'MyVault/node_modules/x/readme.md', data: '# pkg', method: 0 },
+    { name: 'MyVault/.DS_Store', data: 'junk', method: 0 },
+    { name: 'MyVault/Projects/Alpha.md', data: '# Alpha 项目\n\n![[diagram.png]]\n', method: 8 },
+    { name: 'MyVault/Tasks.base', data: 'filters:\n  and: []\n', method: 0 },
+    { name: 'MyVault/assets/diagram.png', data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), method: 8 },
+    { name: 'MyVault/assets/unused.pdf', data: '%PDF-1.4', method: 0 },
+  ])
+  const parsed = await ZIP.readZipVault(new Uint8Array(zipBuf))
+  assert.equal(parsed.ignoredCount, 5)
+  assert.deepEqual(parsed.textFiles.map((f) => f.path), ['Projects/Alpha.md', 'Tasks.base'])
+  assert.ok(parsed.textFiles[0].content.includes('Alpha 项目'))
+  assert.deepEqual(parsed.binaryFiles.map((f) => f.path), ['assets/diagram.png', 'assets/unused.pdf'])
+  const refs = ZIP.findReferencedAttachments(parsed.textFiles, parsed.binaryFiles)
+  assert.deepEqual(refs.map((r) => r.path), ['assets/diagram.png'])
+
+  const encZip = buildTestZip([{ name: 'secret.md', data: 'hi', flags: 0x0801 }])
+  await assert.rejects(ZIP.parseZip(new Uint8Array(encZip)), (e) => e instanceof ZIP.ZipError && e.code === 'E_ZIP_ENCRYPTED')
+
+  const zip64 = buildTestZip([{ name: 'big.md', data: 'hi' }], { entryCountOverride: 0xffff })
+  await assert.rejects(ZIP.parseZip(new Uint8Array(zip64)), (e) => e instanceof ZIP.ZipError && e.code === 'E_ZIP_ZIP64')
+
+  const badMethod = buildTestZip([{ name: 'bad.md', data: 'hi', method: 9 }])
+  await assert.rejects(ZIP.parseZip(new Uint8Array(badMethod)), (e) => e instanceof ZIP.ZipError && e.code === 'E_ZIP_UNSUPPORTED_METHOD')
+
+  await assert.rejects(ZIP.parseZip(new Uint8Array([1, 2, 3])), (e) => e instanceof ZIP.ZipError && e.code === 'E_ZIP_INVALID')
+})
+
+await ok('Iteration 4: docBackend hybrid search, safe snippet parsing, Obsidian preview/apply, and W_SHARD_PATH warnings', async () => {
+  const segs = DB.parseSnippetSegments('See <b>Alpha</b> and <script>alert(1)</script> here', 'alpha')
+  assert.deepEqual(segs, [
+    { text: 'See ', hit: false },
+    { text: 'Alpha', hit: true },
+    { text: ' and <script>alert(1)</script> here', hit: false },
+  ])
+  const plainSegs = DB.parseSnippetSegments('Hello Alpha world', 'alpha')
+  assert.deepEqual(plainSegs, [
+    { text: 'Hello ', hit: false },
+    { text: 'Alpha', hit: true },
+    { text: ' world', hit: false },
+  ])
+
+  const calls = []
+  const backend = DB.createHttpBackend(mk(async (url, init) => {
+    calls.push({ url: String(url), method: init.method, body: init.body ? JSON.parse(init.body) : undefined })
+    if (String(url).includes('/api/v1/docs-search')) {
+      return res(200, {
+        mode: 'hybrid',
+        hits: [{ path: 'projects/alpha', revision: 3, lang: 'en', rank: 0.016, score: 0.92, matchedBy: ['vector', 'fts'], snippet: '<b>Alpha</b> spec' }],
+      })
+    }
+    if (String(url).includes('/api/v1/docs/import/obsidian/preview')) {
+      return res(200, {
+        ok: true,
+        summary: { totalFiles: 2, mappedDocs: 2, calendarDocs: 0, unconvertedBases: 1, collisions: 0, invalidDocs: 1, warningCount: 1 },
+        items: [
+          { sourcePath: '_private/secret.md', targetPath: 'sealed/secret', mappedType: 'note', zone: 'sealed', action: 'create', warnings: [], issues: [] },
+          { sourcePath: 'Daily/2026-11-28.md', targetPath: 'journal/2026-11-28', mappedType: 'daily', zone: 'open', action: 'pending_fix', warnings: [{ code: 'W_SHARD_PATH', message: 'bad shard' }], issues: [{ code: 'E_FM_MISSING', message: 'missing fm' }] },
+        ],
+        unconvertedBases: [{ sourcePath: 'Tasks.base', reason: 'unsupported filter' }],
+      })
+    }
+    if (String(url).includes('/api/v1/docs/import/obsidian/apply')) {
+      return res(200, {
+        ok: true,
+        changeset_id: 'cs_obs_1',
+        imported: [{ sourcePath: '_private/secret.md', targetPath: 'sealed/secret', revision: 1, type: 'note', zone: 'sealed' }],
+        skipped: [],
+        unconvertedBases: [],
+        warnings: [],
+      })
+    }
+    if (String(url).includes('/api/v1/docs/commit')) {
+      return res(200, {
+        ok: true,
+        changeset_id: 'cs_warn_1',
+        revisions: [{ path: 'journal/2026-11-28', revision: 1 }],
+        warnings: [{
+          path: 'journal/2026-11-28',
+          warnings: [{
+            code: 'W_SHARD_PATH',
+            line: 1,
+            params: { path: 'journal/2026-11-28', expected: 'journal/2026/11/2026-11-28', kind: 'daily', legacy: 1 },
+            expected: 'sharded journal path "journal/2026/11/2026-11-28" (flat path is legacy)',
+            fix: 'Move to journal/2026/11/2026-11-28',
+          }],
+        }],
+      })
+    }
+    return res(404, { error: { code: 'E_NOT_FOUND', message: 'not found' } })
+  }, { retries: 0 }))
+
+  const searchRes = await backend.search('alpha', { limit: 15 })
+  assert.equal(searchRes.mode, 'hybrid')
+  assert.equal(searchRes.hits.length, 1)
+  assert.deepEqual(searchRes.hits[0].matchedBy, ['vector', 'fts'])
+  assert.ok(calls[0].url.includes('/api/v1/docs-search?q=alpha&limit=15'))
+
+  const prevRes = await backend.previewObsidian({
+    files: [{ path: '_private/secret.md', content: '# Secret' }],
+    options: { lang: 'en', attachmentMap: {} },
+    collisionStrategy: 'rename',
+  })
+  assert.equal(prevRes.items[0].sealed, true)
+  assert.equal(prevRes.items[1].action, 'pending_fix')
+  assert.equal(prevRes.unconvertedBases.length, 1)
+
+  const appRes = await backend.applyObsidian({
+    files: [{ path: '_private/secret.md', content: '# Secret' }],
+    options: { lang: 'en', attachmentMap: {} },
+    collisionStrategy: 'rename',
+  })
+  assert.equal(appRes.changesetId, 'cs_obs_1')
+  assert.equal(appRes.importedCount, 1)
+  assert.equal(appRes.sealedCount, 1)
+
+  const comRes = await backend.commit({ path: 'journal/2026-11-28', body: 'hi', lang: 'en' })
+  assert.equal(comRes.ok, true)
+  assert.equal(comRes.warnings?.[0]?.path, 'journal/2026-11-28')
+  const w0 = comRes.warnings?.[0]?.warnings[0]
+  assert.equal(w0?.code, 'W_SHARD_PATH')
+  // Verify LiveDoc's params.expected extraction logic against Core's real shardWarningOf payload
+  assert.equal(DB.isConcreteTargetPath(w0?.expected, 'journal/2026-11-28'), false)
+  const rawExpected = typeof w0?.params?.expected === 'string' ? w0.params.expected : w0?.expected
+  assert.equal(DB.isConcreteTargetPath(rawExpected, 'journal/2026-11-28'), true)
+  assert.equal(rawExpected?.trim().replace(/^\/+|\/+$/g, ''), 'journal/2026/11/2026-11-28')
+})
+
+await ok('Iteration 4: docSync applyCommitWarnings propagates W_SHARD_PATH without unsynced and dismissWarning clears it', async () => {
+  const warn = {
+    code: 'W_SHARD_PATH',
+    line: 1,
+    params: { path: 'journal/2026-11-28', expected: 'journal/2026/11/2026-11-28', kind: 'daily', legacy: 1 },
+    expected: 'sharded journal path "journal/2026/11/2026-11-28" (flat path is legacy)',
+    fix: 'Move to journal/2026/11/2026-11-28',
+  }
+  const w1 = DS.applyCommitWarnings({}, 'journal/2026-11-28', [{ path: 'journal/2026-11-28', warnings: [warn] }])
+  assert.equal(w1['journal/2026-11-28']?.[0]?.code, 'W_SHARD_PATH')
+  const w2 = DS.applyCommitWarnings(w1, 'journal/2026-11-28', undefined)
+  assert.equal(w2['journal/2026-11-28'], undefined)
+
+  // Also test full async push->settle->dismissWarning in a fresh isolated bundle with aaSecrets
+  const origWin = globalThis.window
+  const origFetch = globalThis.fetch
+  const mem = new Map()
+  try {
+    mem.set('aa.hub', JSON.stringify({ url: 'http://hub.test', token: 'sekret-tok' }))
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      aaSecrets: { get: (k) => mem.get(k) ?? null, set: (k, v) => mem.set(k, v), remove: (k) => mem.delete(k) },
+    }
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        ok: true,
+        changeset_id: 'cs_ds1',
+        revisions: [{ path: 'journal/2026-11-28', revision: 1 }],
+        warnings: [{ path: 'journal/2026-11-28', warnings: [warn] }],
+      }),
+    })
+    const out = await build({
+      entryPoints: [new URL('../src/features/live/docSync.ts', import.meta.url).pathname],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      platform: 'node',
+      logLevel: 'silent',
+      define: { 'import.meta.env': '{}' },
+      banner: { js: '/* fresh-docSync-test */' },
+    })
+    const DS2 = await import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+    DS2.docSync.reset()
+    let localBody = 'hello'
+    DS2.docSync.attach({
+      putLocal: (_p, b) => { if (b !== undefined) localBody = b },
+      bodyOf: () => localBody,
+      lang: () => 'en',
+      toast: () => {},
+      t: (k) => k,
+    })
+    DS2.docSync.push('journal/2026-11-28', 'hello')
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(DS2.docSync.state.unsynced, [])
+    assert.equal(DS2.docSync.state.issues, null)
+    assert.equal(DS2.docSync.state.warnings['journal/2026-11-28']?.[0]?.code, 'W_SHARD_PATH')
+    DS2.docSync.dismissWarning('journal/2026-11-28')
+    assert.equal(DS2.docSync.state.warnings['journal/2026-11-28'], undefined)
+    DS2.docSync.reset()
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWin
+  }
 })
 
 console.log(`\n${n} checks passed`)

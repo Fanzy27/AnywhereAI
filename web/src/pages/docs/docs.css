@@ -462,3 +462,37 @@ button.docs-live-status:hover { text-decoration: underline; }
 .docs-outline-l3 .docs-outline-btn { padding-left: 20px; }
 .docs-outline-l4 .docs-outline-btn { padding-left: 30px; font-size: 12px; color: var(--text-3); }
 .docs-h.is-flash { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 5px; transition: background .6s ease; }
+
+/* ---------- Hybrid search bar & degraded hint ---------- */
+.docs-search-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: var(--s2); }
+.docs-search-bar .docs-results-n { margin-bottom: 0; }
+.docs-search-busy { font-size: var(--fs-xs); }
+.docs-search-degraded { font-size: var(--fs-xs); margin: 0 0 var(--s3); }
+.docs-hit-tag { padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); font-family: var(--font); font-size: 10.5px; color: var(--text-2); }
+
+/* ---------- Non-blocking W_SHARD_PATH warning banner ---------- */
+.docs-shard-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: var(--s6) 0 var(--s3); padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--line)); border-radius: 10px; background: var(--warn-soft); color: var(--text); font-size: var(--fs-sm); }
+.docs-shard-banner-ic { color: var(--warn); flex: none; }
+.docs-shard-banner-body { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.docs-shard-banner-body strong { font-weight: 500; }
+.docs-shard-banner-body span { font-size: var(--fs-xs); color: var(--text-2); }
+.docs-shard-banner-x { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; color: var(--text-2); flex: none; }
+.docs-shard-banner-x:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+
+/* ---------- Obsidian Importer modal (shared with Workbench shortcut) ---------- */
+.obsidian-drop { display: flex; align-items: center; gap: var(--s3); padding: var(--s4); border: 1px dashed var(--line-strong); border-radius: var(--r-card); cursor: pointer; transition: border-color var(--t-micro), background var(--t-micro); }
+.obsidian-drop.is-dragging { border-color: var(--accent); background: var(--surface-2); }
+.obsidian-summary { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: var(--fs-sm); }
+.obsidian-summary p { margin: 0; }
+.obsidian-warn-box { padding: 10px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: var(--warn-soft); color: var(--text); font-size: var(--fs-sm); }
+.obsidian-warn-list { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-xs); }
+.obsidian-table-wrap { max-height: 44vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--surface); }
+.obsidian-table { width: 100%; border-collapse: collapse; }
+.obsidian-table th { text-align: left; color: var(--text-3); padding: 7px 8px; font-size: var(--fs-xs); }
+.obsidian-table td { padding: 7px 8px; border-top: 1px solid var(--line); font-size: var(--fs-xs); vertical-align: top; }
+.obsidian-path { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+.obsidian-issue-hint { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--danger); }
+.obsidian-done-card { padding: 12px 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line)); background: var(--ok-soft); }
+.obsidian-done-card svg { color: var(--ok); flex: none; }
+.obsidian-done-card p { margin: 0; }
+

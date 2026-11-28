@@ -27,23 +27,25 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  const offFolders=onFoldersChanged(hub.db,(folders)=>{for(const push of [...folderPushers])push(folders)})
  app.addHook('preClose',async()=>{offCommit();offFolders();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear()})
  const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
- const changes=async(after:number,limit:number)=>{
-  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1 ORDER BY seq LIMIT $2`,[after,limit])).rows
+ const isAgent=(p:Principal):boolean=>p.kind==='token'&&(p.role==='device'||p.agent===true)
+ const changes=async(after:number,limit:number,excludeSealed=false)=>{
+  const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1${excludeSealed?" AND path NOT LIKE 'sealed/%' AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.path = document_changes.path AND d.agent_access = 'none')":''} ORDER BY seq LIMIT $2`,[after,limit])).rows
   return {changes:rows,cursor:rows.at(-1)?.seq??after}
  }
  const maxSeq=async():Promise<number>=>(await hub.db.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
  app.get('/api/v1/docs/sync',async(req,reply)=>{
-  await authorize(req)
+  const p=await authorize(req)
+  const excludeSealed=isAgent(p)
   reply.header('cache-control','no-store')
   return hub.db.tx(async c=>{
    const watermark=(await c.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
-   const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents ORDER BY path COLLATE "C"`)).rows
+   const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents${excludeSealed?" WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%'":''} ORDER BY path COLLATE "C"`)).rows
    const folders=await listFolders(c)
    const redirects=await listRedirects(c)
    return{asOfSeq:watermark,docs,folders,redirects}
   },{isolation:'REPEATABLE READ',readOnly:true})
  })
- app.get('/api/v1/docs/changes',async(req,reply)=>{await authorize(req);reply.header('cache-control','no-store');const q=parse(qSchema,req.query);return changes(q.after,q.limit)})
+ app.get('/api/v1/docs/changes',async(req,reply)=>{const p=await authorize(req);reply.header('cache-control','no-store');const q=parse(qSchema,req.query);return changes(q.after,q.limit,isAgent(p))})
  app.post('/api/v1/docs/sync-ticket',async(req,reply)=>{const p=await authorize(req);reply.header('cache-control','no-store');tickets.sweep();return tickets.issue(p,'document-library')})
  app.get('/api/v1/docs/stream',async(req,reply)=>{
   rest.hit(req.ip)
@@ -84,7 +86,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
       if(!valid.rowCount){close();return}
      }
      while(!closed){
-      const result=await changes(cursor,200)
+      const result=await changes(cursor,200,isAgent(ticket.principal))
       for(const change of result.changes){
        if(closed)break
        if(!send(`id: ${change.seq}\nevent: change\ndata: ${JSON.stringify(change)}\n\n`))return

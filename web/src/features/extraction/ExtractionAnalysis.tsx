@@ -84,7 +84,10 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
     if (policyBusy) return
     setPolicyBusy(true); setPolicyError(null)
     try {
-      const policy = await putPolicy(sourceId, { preset })
+      const policy = await putPolicy(sourceId, {
+        preset,
+        ...(status?.policy.dailyCap !== undefined ? { dailyCap: status.policy.dailyCap } : {}),
+      })
       setStatus((s) => (s ? { ...s, policy } : s))
       toast(t('sources.analysis.policy.saved'), { tone: 'ok' })
     } catch (e) {

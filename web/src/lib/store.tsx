@@ -13,7 +13,7 @@ import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
 import { onNativeDeepLink, setStatusBarDark } from './native'
-import { extractConnectCodeFromUrl, setPendingConnectCode } from './api/join'
+import { extractConnectCodeFromUrl, setPendingConnectCode, stripConnectParamFromUrl } from './api/join'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
@@ -456,6 +456,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const code = extractConnectCodeFromUrl(rawUrl)
       if (!code) return
       setPendingConnectCode(code)
+      const cleaned = stripConnectParamFromUrl(window.location.href)
+      if (cleaned !== null && typeof window.history?.replaceState === 'function') {
+        window.history.replaceState(null, '', cleaned)
+      }
       if (getPrefs().onboardingDone && !window.location.hash.startsWith('#/settings/server')) {
         window.location.hash = '#/settings/server'
       }

@@ -10,7 +10,7 @@ import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { currentTime } from '../../lib/clock'
 import { relTime } from '../../lib/format'
-import { Button, cx } from '../../ui'
+import { BrandIcon, Button, cx } from '../../ui'
 import { typeIcon } from './parts'
 import type { Flat } from './parts'
 
@@ -21,7 +21,7 @@ export interface WorkbenchFolder {
   recent?: Flat
 }
 
-export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDoc, onNewFolder, onToday }: {
+export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDoc, onNewFolder, onToday, onImportObsidian }: {
   folders: WorkbenchFolder[]
   userFolders: WorkbenchFolder[]
   files: Flat[]
@@ -30,6 +30,7 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
   onNewDoc: () => void
   onNewFolder: () => void
   onToday: () => void
+  onImportObsidian?: () => void
 }) {
   const t = useT(); const lang = useLang()
   const docs = useMemo(() => files.filter((f) => f.node.type !== 'folder'), [files])
@@ -49,6 +50,12 @@ export function Workbench({ folders, userFolders, files, metaOf, onOpen, onNewDo
           <Button variant="primary" icon={Plus} onClick={onNewDoc}>{t('docs.create.doc')}</Button>
           <Button icon={FolderPlus} onClick={onNewFolder}>{t('docs.create.folder')}</Button>
           <Button icon={CalendarDays} onClick={onToday}>{t('docs.wb.today')}</Button>
+          {onImportObsidian && (
+            <Button onClick={onImportObsidian}>
+              <BrandIcon brand="obsidian" variant="mono" size={15} />
+              <span>{t('docs.wb.importObsidian')}</span>
+            </Button>
+          )}
         </div>
       </section>
 

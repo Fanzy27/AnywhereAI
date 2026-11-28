@@ -9,6 +9,7 @@ const load = async (rel) => {
 }
 const L = await load('../src/pages/docs/liveEdit.ts')
 const T = await load('../../packages/docs/src/mdTodos.ts')
+const LD = await load('../src/lib/api/docBackend.ts')
 
 let n = 0
 const ok = (name, fn) => { fn(); n++; console.log('✓ ' + name) }
@@ -121,5 +122,13 @@ ok('only issues the edit introduced block autosave', () => {
   const base = [{ code: 'E_SECTION_MISSING', params: { zh: '目标' } }]
   assert.deepEqual(L.newIssues(base, base), [])
   assert.equal(L.newIssues([...base, { code: 'E_TASK_FORMAT', params: { found: '- [ ]' } }], base).length, 1)
+})
+ok('isConcreteTargetPath rejects template placeholders and accepts concrete shard paths', () => {
+  assert.equal(LD.isConcreteTargetPath('journal/2026/11/2026-11-28', 'journal/2026-11-28'), true)
+  assert.equal(LD.isConcreteTargetPath('calendar/YYYY-MM', 'calendar/bad'), false)
+  assert.equal(LD.isConcreteTargetPath('journal/YYYY/YYYY-Www', 'journal/2026-W48'), false)
+  assert.equal(LD.isConcreteTargetPath('journal/2026/11/2026-11-28', 'journal/2026/11/2026-11-28'), false)
+  assert.equal(LD.isConcreteTargetPath('', 'journal/bad'), false)
+  assert.equal(LD.isConcreteTargetPath(undefined, 'journal/bad'), false)
 })
 console.log(`live-edit: ${n} checks passed`)

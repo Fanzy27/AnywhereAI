@@ -797,5 +797,21 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .settings-content .sources-monitor-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @container (max-width: 520px) { .settings-content .sources-monitor-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
+/* Obsidian Importer modal */
+.obsidian-drop { cursor: pointer; transition: border-color var(--t-micro), background var(--t-micro); }
+.obsidian-drop.is-dragging { border-color: var(--accent); background: var(--surface-2); }
+.obsidian-summary { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: var(--fs-sm); }
+.obsidian-summary p { margin: 0; }
+.obsidian-warn-box { padding: 10px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: var(--warn-soft); color: var(--text); font-size: var(--fs-sm); }
+.obsidian-warn-list { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-xs); }
+.obsidian-table-wrap { max-height: 44vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--surface); }
+.obsidian-table td, .obsidian-table th { padding: 7px 8px; font-size: var(--fs-xs); vertical-align: top; }
+.obsidian-path { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+.obsidian-issue-hint { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--danger); }
+.obsidian-done-card { padding: 12px 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line)); background: var(--ok-soft); }
+.obsidian-done-card svg { color: var(--ok); flex: none; }
+.obsidian-done-card p { margin: 0; }
+
+
 
 

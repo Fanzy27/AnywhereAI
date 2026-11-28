@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { MEMORY_PATH, extractCuratedMemoryText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
-import { searchDocs, type SearchHit } from '../docs/query.ts'
+import { searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
 
 export const TODO_SECTIONS = ['## 待办', '## Open tasks', '## Tasks'] as const
 const CORE_DIRS = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system'] as const
@@ -254,7 +254,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
   const limit = Math.min(Math.max(opts.limit ?? 400, 1), 2_000)
   const maxGuideChars = opts.maxGuideChars ?? 1_200
   const rows = (await q.query<{ path: string; revision: number; updated_at: number; head: string }>(
-    `SELECT path, revision, updated_at, left(body, 4000) AS head FROM documents ORDER BY updated_at DESC, path LIMIT $1`, [limit])).rows
+    `SELECT path, revision, updated_at, left(body, 4000) AS head FROM documents WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%' ORDER BY updated_at DESC, path LIMIT $1`, [limit])).rows
 
   const docs: StructureDoc[] = []
   const todoDocs: TodoDoc[] = []
@@ -550,10 +550,10 @@ export function structureText(s: DocStructure, maxChars = 4_000): string {
 }
 
 /** Keyword hits for target selection / dedupe. */
-export async function searchTargets(q: DocQ, text: string, o: { limit?: number; tokenize?: ((t: string) => string) | undefined } = {}): Promise<{ mode: 'fts' | 'substring'; hits: SearchHit[] }> {
+export async function searchTargets(q: DocQ, text: string, o: { limit?: number; tokenize?: ((t: string) => string) | undefined } = {}): Promise<SearchResult> {
   const clean = text.replace(/\s+/g, ' ').trim().slice(0, 200)
   if (clean === '') return { mode: 'substring', hits: [] }
-  return searchDocs(q, clean, { limit: o.limit ?? 8, ...(o.tokenize ? { tokenize: o.tokenize } : {}) })
+  return searchDocs(q, clean, { limit: o.limit ?? 8, mode: 'fts', excludeSealed: true, ...(o.tokenize ? { tokenize: o.tokenize } : {}) })
 }
 
 /** Pick the todo document for a candidate: project-scoped first, then the generic tasks document. */

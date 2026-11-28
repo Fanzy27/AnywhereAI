@@ -11,6 +11,7 @@ import { Hub } from './hub/hub.ts'
 import { buildServer } from './http/server.ts'
 import { Maintenance } from './maint/timers.ts'
 import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
+import { DocEmbedder, embeddingClientFromConfig, type EmbeddingClient } from './docs/embeddings.ts'
 import { ChiefService } from './chief/service.ts'
 import { MarkdownVault } from './docs/vault.ts'
 import { MemoryAtlasMaintainer } from './docs/memory.ts'
@@ -26,7 +27,7 @@ import { PeriodicReportRunner } from './reports/runner.ts'
 import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -36,7 +37,7 @@ export function printSetupToken(log: Log, raw: string): void {
 }
 
 /** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number } = {}): Promise<Core> {
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -59,6 +60,9 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await maint.runAll()
   maint.start()
   const tokenize = opts.tokenizer === false ? undefined : (opts.tokenizer ?? loadJiebaTokenizer(log))
+  const embedder = opts.embedder ?? embeddingClientFromConfig(cfg)
+  const docEmbedder = new DocEmbedder({ db, embedder, pgvectorEnabled: cfg.AA_PGVECTOR, log })
+  docEmbedder.start()
   const chief = new ChiefService({ hub, cfg, log, tokenize, summarizer: opts.summarizer, now: opts.chiefNow })
   hub.wakes = chief.wakes
   hub.proactivity = chief.proactivity
@@ -83,14 +87,14 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
   hub.sources = sources
-  const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks })
+  const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder })
   proactive.start()
   monitor.start()
   await sources.start()
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, reports, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas,
-    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
+    db, auth, store, hub, chief, monitor, reports, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
   }
 }

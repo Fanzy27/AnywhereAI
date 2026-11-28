@@ -12,6 +12,7 @@ const load = async (rel) => {
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
 const P = await load('../src/lib/presets.ts')
+const { setupDocuments } = await load('../src/lib/setupDocs.ts')
 const { GUIDES, GUIDE_PATHS } = await load('../src/pages/docs/guides.ts')
 const { validate } = await load('../src/pages/docs/validate.ts')
 const { parseWorkbench } = await load('../src/lib/workbenchDoc.ts')
@@ -47,6 +48,14 @@ for (const pack of P.PACKS) for (const lang of ['zh', 'en']) {
   })
   ok(`${tag}: every pack document passes the validator`, () => {
     for (const d of P.packDocs(pack.id, lang)) { const is = validate(d.body); assert.deepEqual(is.map((i) => `${i.code}@${i.line}`), [], d.path) }
+  })
+  ok(`${tag}: setupDocuments(DOC_TYPES) produces zero validation issues`, () => {
+    const docs = setupDocuments(pack.id, lang, new Date('2026-11-28T12:00:00Z'), ['project', 'daily', 'note', 'tasks', 'paper', 'person'])
+    assert.ok(docs.length >= 4)
+    for (const d of docs) {
+      const is = validate(d.body)
+      assert.deepEqual(is.map((i) => `${i.code}@${i.line}`), [], `${tag} ${d.path}`)
+    }
   })
   ok(`${tag}: embeds in home point at pack documents that have that section`, () => {
     const docs = Object.fromEntries(P.packDocs(pack.id, lang).map((d) => [d.path, d.body]))

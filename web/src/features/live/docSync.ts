@@ -14,7 +14,7 @@ import { getHub } from '../../lib/api/hub'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { isApiError } from '../../lib/api/client'
 import { errText } from './errors'
-import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, RemoteDoc } from '../../lib/api/docBackend'
+import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, PathWarnings, RemoteDoc } from '../../lib/api/docBackend'
 
 type Lang = 'zh' | 'en'
 
@@ -133,6 +133,8 @@ export interface DocSyncState {
   conflictErrors: Record<string, ConflictErrorInfo>
   /** how many conflicts are unresolved (shown in persistent banner) */
   unsyncedConflicts: string[]
+  /** non-blocking per-path validation warnings from commit() (e.g. W_SHARD_PATH) */
+  warnings: Record<string, DocIssue[]>
 }
 export interface DocSyncHost {
   putLocal: (path: string, body: string | undefined) => void
@@ -145,7 +147,7 @@ export interface DocSyncHost {
   t: (key: string, p?: Record<string, string | number>) => string
 }
 
-const empty = (): DocSyncState => ({ hydrated: false, unsynced: [], stale: null, issues: null, approval: null, conflicts: null, conflictErrors: {}, unsyncedConflicts: [] })
+const empty = (): DocSyncState => ({ hydrated: false, unsynced: [], stale: null, issues: null, approval: null, conflicts: null, conflictErrors: {}, unsyncedConflicts: [], warnings: {} })
 let state = empty()
 const subs = new Set<() => void>()
 const set = (p: Partial<DocSyncState>): void => {
@@ -178,12 +180,17 @@ export const docSync = {
     const accepted = new Set(docs.map(d => d.path))
     dropDrafts(accepted)
     const nextConflictErrors = { ...state.conflictErrors }
-    for (const p of accepted) delete nextConflictErrors[p]
+    const nextWarnings = { ...state.warnings }
+    for (const p of accepted) {
+      delete nextConflictErrors[p]
+      delete nextWarnings[p]
+    }
     set({
       unsynced: state.unsynced.filter(p => !accepted.has(p)),
       unsyncedConflicts: state.unsyncedConflicts.filter(p => !accepted.has(p)),
       conflicts: state.conflicts?.filter(d => !accepted.has(d.path)) ?? null,
       conflictErrors: nextConflictErrors,
+      warnings: nextWarnings,
     })
   },
   changesetOf: (path: string): string | undefined => changesets.get(path),
@@ -447,6 +454,8 @@ export const docSync = {
     dropDrafts([path])
     const nextConflictErrors = { ...state.conflictErrors }
     delete nextConflictErrors[path]
+    const nextWarnings = { ...state.warnings }
+    delete nextWarnings[path]
     set({
       stale: null,
       issues: null,
@@ -454,6 +463,7 @@ export const docSync = {
       unsyncedConflicts: state.unsyncedConflicts.filter((x) => x !== path),
       conflicts: state.conflicts?.filter((c) => c.path !== path) ?? null,
       conflictErrors: nextConflictErrors,
+      warnings: nextWarnings,
     })
     if (b.kind !== 'http' || !h) return
     try {
@@ -462,6 +472,12 @@ export const docSync = {
     } catch (e) { fail(path, e) }
   },
   dismiss(): void { set({ stale: null, issues: null }) },
+  dismissWarning(path: string): void {
+    if (!(path in state.warnings)) return
+    const nextWarnings = { ...state.warnings }
+    delete nextWarnings[path]
+    set({ warnings: nextWarnings })
+  },
 
   async revert(changesetId: string, path: string): Promise<boolean> {
     const b = docBackend(); const h = host
@@ -501,6 +517,12 @@ export const docSync = {
     if (b.kind !== 'http') return { ok: true, moved: [], movedFolders: [], updatedLinks: [], folders: [], local: true }
     const r = await b.move(from, to, kind)
     if (r.ok) {
+      const nextWarnings = { ...state.warnings }
+      let changed = false
+      for (const k of Object.keys(nextWarnings)) {
+        if (k === from || k.startsWith(from + '/')) { delete nextWarnings[k]; changed = true }
+      }
+      if (changed) set({ warnings: nextWarnings })
       host?.setFolders?.(r.folders)
       await docSync.hydrate()
     }
@@ -515,12 +537,29 @@ async function doCommit(b: DocBackend, path: string, body: string | null, lang: 
   } catch (e) { if (epoch === libraryEpoch) fail(path, e) }
 }
 
+/** Pure helper (testable in live-api.mjs): merge non-blocking commit warnings into the per-path warning map. */
+export function applyCommitWarnings(
+  prev: Record<string, DocIssue[]>,
+  path: string,
+  warnings?: PathWarnings[],
+): Record<string, DocIssue[]> {
+  const next = { ...prev }
+  delete next[path]
+  if (warnings?.length) {
+    for (const pw of warnings) {
+      if (pw.warnings.length) next[pw.path] = pw.warnings
+    }
+  }
+  return next
+}
+
 async function settle(b: DocBackend, path: string, body: string | null, lang: Lang, r: CommitOutcome, approved: boolean): Promise<void> {
   const h = host
   if (!h) return
   if (r.ok) {
     for (const x of r.revisions) { latest.set(x.path, x.revision); revisions.set(x.path, x.revision); if (x.path === path) remember(path, body, x.revision) }
     if (r.changesetId) changesets.set(path, r.changesetId)
+    const nextWarnings = applyCommitWarnings(state.warnings, path, r.warnings)
     if ((h.bodyOf(path) ?? null) === body) {
       dropDrafts([path])
       const nextConflictErrors = { ...state.conflictErrors }
@@ -530,7 +569,10 @@ async function settle(b: DocBackend, path: string, body: string | null, lang: La
         unsyncedConflicts: state.unsyncedConflicts.filter(x => x !== path),
         conflicts: state.conflicts?.filter(x => x.path !== path) ?? null,
         conflictErrors: nextConflictErrors,
+        warnings: nextWarnings,
       })
+    } else if (r.warnings?.length || path in state.warnings) {
+      set({ warnings: nextWarnings })
     }
     if (approved && r.changesetId) h.toast(h.t('live.doc.approved', { path }), { tone: 'ok', undo: () => { void docSync.revert(r.changesetId, path) } })
     return

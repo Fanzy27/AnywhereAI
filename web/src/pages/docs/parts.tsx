@@ -6,10 +6,10 @@ import type { DocNode } from '../../data/types'
 import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'
+import { Button, EmptyState, Kbd, Pill, Segmented, cx } from '../../ui'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
-import type { AgentAccess } from '../../lib/api/docBackend'
+import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../../lib/api/docBackend'
 import { useLiveMode } from '../../lib/api/hub'
 import { fetchReportWorkers, openWorkerDrawer, type ReportKind, type ReportWorkerSummary } from '../../lib/api/reports'
 import { validate, type Issue } from './validate'
@@ -17,7 +17,7 @@ import { validate, type Issue } from './validate'
 /* ---------- shared helpers ---------- */
 export interface Flat { node: DocNode; trail: DocNode[] }
 export const flatten = (nodes: DocNode[], trail: DocNode[] = []): Flat[] =>
-  nodes.filter((n) => n.zone !== 'sealed').flatMap((n) => [{ node: n, trail }, ...(n.children ? flatten(n.children, [...trail, n]) : [])])
+  nodes.flatMap((n) => [{ node: n, trail }, ...(n.children ? flatten(n.children, [...trail, n]) : [])])
 
 /** Store timestamps are local `YYYY-MM-DDTHH:mm:ss` strings (no zone). */
 export const parseStamp = (s?: string) => (s ? new Date(s) : undefined)
@@ -34,6 +34,7 @@ export function ZoneMark({ zone, size = 12 }: { zone: DocNode['zone']; size?: nu
   const t = useT()
   if (zone === 'personal') return <Lock size={size} className="docs-zone-ic" role="img" aria-label={t('docs.zone.personal')} />
   if (zone === 'system') return <Settings size={size} className="docs-zone-ic" role="img" aria-label={t('docs.zone.system')} />
+  if (zone === 'sealed') return <Lock size={size} className="docs-zone-ic" role="img" aria-label={t('docs.zone.sealed')} />
   return null
 }
 
@@ -366,23 +367,69 @@ export function ZoneGuide() {
 }
 
 /* ---------- search results ---------- */
-export interface Hit { path: string; title: string; type: string; zone: DocNode['zone']; inTitle: boolean; snippet?: { pre: string; hit: string; post: string }; line?: number }
-export function SearchResults({ q, hits, onOpen, onClear }: { q: string; hits: Hit[]; onOpen: (p: string) => void; onClear: () => void }) {
+export interface Hit {
+  path: string
+  title: string
+  type: string
+  zone: DocNode['zone']
+  inTitle: boolean
+  snippet?: { pre: string; hit: string; post: string }
+  rawSnippet?: string
+  line?: number
+  matchedBy?: ('vector' | 'fts' | 'substring')[]
+  score?: number
+}
+export function SearchResults({ q, hits, mode, degradedReason, loading, onOpen, onClear }: {
+  q: string
+  hits: Hit[]
+  mode?: DocSearchMode
+  degradedReason?: string
+  loading?: boolean
+  onOpen: (p: string) => void
+  onClear: () => void
+}) {
   const t = useT()
+  if (loading && !hits.length) {
+    return <p className="faint docs-results-n" role="status" aria-live="polite">{t('docs.search.searching')}</p>
+  }
   if (!hits.length) return <EmptyState icon={SearchX} title={t('docs.search.none', { q })} body={t('docs.search.noneBody')} action={<Button onClick={onClear}>{t('docs.search.clear')}</Button>} />
   const mark = (s: string) => { const i = s.toLowerCase().indexOf(q.trim().toLowerCase()); return i < 0 ? s : <>{s.slice(0, i)}<mark className="docs-mark">{s.slice(i, i + q.trim().length)}</mark>{s.slice(i + q.trim().length)}</> }
   return (
     <div className="docs-results">
-      <p className="faint docs-results-n" aria-live="polite">{t('docs.search.count', { n: hits.length, q })}</p>
+      <div className="docs-search-bar">
+        <p className="faint docs-results-n" aria-live="polite">{t('docs.search.count', { n: hits.length, q })}</p>
+        {mode && (
+          <Pill tone={mode === 'hybrid' ? 'accent' : undefined}>
+            {t(`docs.search.mode.${mode}`)}
+          </Pill>
+        )}
+        {loading && <span className="faint docs-search-busy">{t('docs.search.searching')}</span>}
+      </div>
+      {degradedReason && mode && mode !== 'hybrid' && (
+        <p className="faint docs-search-degraded">{t('docs.search.mode.degraded')}</p>
+      )}
       <div className="list docs-flat">
         {hits.map((h) => {
           const Ic = typeIcon(h.type)
+          const segments = h.rawSnippet ? parseSnippetSegments(h.rawSnippet, q) : null
           return (
             <button key={h.path} className="list-row docs-hit" onClick={() => onOpen(h.path)}>
               <span className="tile tile-md"><Ic size={18} strokeWidth={1.75} aria-hidden /></span>
-              <span className="grow"><span className="docs-row-t clamp-1">{mark(h.title)}<ZoneMark zone={h.zone} /></span>
-                {h.snippet && <span className="docs-snip clamp-2">{h.snippet.pre}<mark className="docs-mark">{h.snippet.hit}</mark>{h.snippet.post}</span>}
-                <span className="faint docs-hit-p">{h.path}{h.line ? ` · ${t('docs.line', { n: h.line })}` : ''}</span></span>
+              <span className="grow">
+                <span className="docs-row-t clamp-1">{mark(h.title)}<ZoneMark zone={h.zone} /></span>
+                {segments && segments.length > 0 ? (
+                  <span className="docs-snip clamp-2">
+                    {segments.map((seg, idx) => (seg.hit ? <mark key={idx} className="docs-mark">{seg.text}</mark> : <span key={idx}>{seg.text}</span>))}
+                  </span>
+                ) : h.snippet && (
+                  <span className="docs-snip clamp-2">{h.snippet.pre}<mark className="docs-mark">{h.snippet.hit}</mark>{h.snippet.post}</span>
+                )}
+                <span className="faint docs-hit-p row gap-2 wrap">
+                  <span>{h.path}{h.line ? ` · ${t('docs.line', { n: h.line })}` : ''}</span>
+                  {h.matchedBy?.includes('vector') && <span className="docs-hit-tag">{t('docs.search.matchVector')}</span>}
+                  {h.matchedBy?.includes('fts') && <span className="docs-hit-tag">{t('docs.search.matchFts')}</span>}
+                </span>
+              </span>
             </button>
           )
         })}

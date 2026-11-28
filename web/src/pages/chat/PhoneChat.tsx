@@ -13,7 +13,7 @@ import type { Agent, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { BotAvatar, BrandIcon, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
+import { BotAvatar, BrandIcon, Button, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
 import { chatListSessions, isBot } from '../../features/chat/botUi'
 import { sessionTitle } from '../../features/chat/sessionTitle'
 import { createPortal } from 'react-dom'
@@ -42,8 +42,10 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
 }
 
 /* ---------- list ---------- */
-export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPickAgent, onAddBot, onNew, newDisabled }: {
+export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDeviceAgent, onDismissNoDevice, onConnectDevices, onConnectServer, onPick, onPickAgent, onAddBot, onNew, newDisabled }: {
   agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; previews: Record<string, string>
+  liveOn?: boolean; noDeviceAgent?: Agent | null; onDismissNoDevice?: () => void
+  onConnectDevices?: () => void; onConnectServer?: () => void
   onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void
   /** "New conversation" on the large-title row (iOS Messages): there is no separate bar above the title. */
   onNew?: () => void; newDisabled?: boolean
@@ -91,6 +93,22 @@ export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPi
           <span className="ph-agent-name">{t('chat.ph.new')}</span>
         </button>
       </div>}
+      {noDeviceAgent && (
+        <div className="stack gap-2" role="status" style={{ padding: '12px 16px', margin: '0 16px 8px', borderRadius: 12, background: 'var(--bg-2)', border: '1px solid var(--line)' }}>
+          <div className="row between gap-2" style={{ alignItems: 'center' }}>
+            <strong style={{ fontSize: 13.5 }}>{t('live.chat.needDevice.title')}</strong>
+            {onDismissNoDevice && (
+              <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onDismissNoDevice}><X size={14} aria-hidden /></button>
+            )}
+          </div>
+          <p className="settings-hint" style={{ margin: 0 }}>{t('live.chat.needDevice.body', { name: noDeviceAgent.name })}</p>
+          <div>
+            <Button size="sm" variant="primary" onClick={() => { if (onConnectDevices) onConnectDevices(); else window.location.hash = '#/settings/devices' }}>
+              {t('live.chat.empty.connectDevice')}
+            </Button>
+          </div>
+        </div>
+      )}
       <ul className="ph-sessions">
         {rows.map((s) => {
           const a = agents.find((x) => x.id === s.agentId)
@@ -116,7 +134,24 @@ export function PhoneChatList({ agents, sessions, unread, previews, onPick, onPi
             </li>
           )
         })}
-        {rows.length === 0 && <li className="ph-none">{q ? t('chat.ph.noMatch') : t('chat.list.none')}</li>}
+        {rows.length === 0 && (
+          <li className="ph-none">
+            {q ? t('chat.ph.noMatch') : agents.length === 0 ? (
+              <div className="stack gap-2" style={{ alignItems: 'center' }}>
+                <strong style={{ color: 'var(--text)' }}>{t('live.chat.empty.noAgents.title')}</strong>
+                <span className="settings-hint">{t('live.chat.empty.noAgents.body')}</span>
+                <div className="row gap-2 wrap" style={{ justifyContent: 'center', marginTop: 4 }}>
+                  <Button size="sm" variant="primary" onClick={() => {
+                    if (liveOn) { if (onConnectDevices) onConnectDevices(); else window.location.hash = '#/settings/devices' }
+                    else { if (onConnectServer) onConnectServer(); else window.location.hash = '#/settings/server' }
+                  }}>
+                    {t(liveOn ? 'live.chat.empty.connectDevice' : 'live.chat.empty.connectServer')}
+                  </Button>
+                </div>
+              </div>
+            ) : t('chat.list.none')}
+          </li>
+        )}
       </ul>
     </nav>
   )

@@ -52,12 +52,14 @@ export type ParsedCommitInput = z.output<typeof CommitInputSchema>
 /** Structured validation error, same shape as @anywhereai/docs issues but with `expected` / `fix` always present. */
 export interface CommitIssue { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
 export interface PathIssues { path: string; issues: CommitIssue[] }
+export interface CommitWarning { code: string; line: number; params: Record<string, string | number>; expected: string; fix: string }
+export interface PathWarnings { path: string; warnings: CommitWarning[] }
 
 export type CommitFailCode = 'E_CONFLICT' | 'E_GUIDE_UNREAD' | 'E_CORE_LOCKED' | 'E_AGENT_ACCESS' | 'E_SHARD_PATH' | 'E_DOC_INVALID' | 'E_APPROVAL_REQUIRED' | 'E_DOC_NOT_FOUND'
 /** A commit that changed something. `unchanged` lists paths whose body was identical to the stored one (skipped: no revision, no event). */
-export interface CommitChanged { ok: true; changeset_id: string; revisions: { path: string; revision: number }[]; unchanged?: string[] }
+export interface CommitChanged { ok: true; changeset_id: string; revisions: { path: string; revision: number }[]; unchanged?: string[]; warnings?: PathWarnings[] }
 /** Every write was an identical body: nothing was written (no changeset, no revision, no event). */
-export interface CommitUnchanged { ok: true; changeset_id?: undefined; revisions: []; unchanged: string[] }
+export interface CommitUnchanged { ok: true; changeset_id?: undefined; revisions: []; unchanged: string[]; warnings?: PathWarnings[] }
 export type CommitOk = CommitChanged | CommitUnchanged
 export interface CommitFail { ok: false; code: CommitFailCode; issues: PathIssues[]; /** E_APPROVAL_REQUIRED: the paths that need an approvalToken */ approvalPaths?: string[] }
 export type CommitResult = CommitOk | CommitFail

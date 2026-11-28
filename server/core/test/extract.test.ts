@@ -531,7 +531,7 @@ test('rich Vault overview + GET /api/v1/chief/vault-overview (ETag/304) + handTo
     await ovEnv.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-host', 1, [
       { id: 'ag_monitor', name: '监控员', kind: 'server-bot', state: 'idle', model: 'deepseek-v4.1-flash' },
     ]) as never)
-    const ovSrcSvc = new SourcesService(ovEnv.db, ovEnv.core.hub.log)
+    const ovSrcSvc = new SourcesService(ovEnv.db)
     const createdSrc = await ovSrcSvc.create({
       kind: 'wechat', name: 'Apollo 项目群', cloudAnalysis: true,
       monitoring: { mode: 'selected', targets: [{ id: 'g1', kind: 'group', label: 'Apollo 核心群', note: '关注发布进度与阻塞' }] },
@@ -550,7 +550,7 @@ test('rich Vault overview + GET /api/v1/chief/vault-overview (ETag/304) + handTo
       return {} as never
     }
     try {
-      const worker = new ExtractionWorker({ db: ovEnv.db, log: createRootLogger('silent'), cfg: ovEnv.cfg, hub: ovEnv.hub, tasks: ovEnv.core.chief.tasks, now: () => T0 + 3600_000 })
+      const worker = new ExtractionWorker({ db: ovEnv.db, log: createRootLogger({ level: 'silent' }), cfg: ovEnv.cfg, hub: ovEnv.hub, tasks: ovEnv.core.chief.tasks, now: () => T0 + 3600_000 })
       const run = await worker.runOnce({ maxWindows: 1 })
       assert.equal(run.windows, 1)
       assert.equal(run.errors, 0)

@@ -13,8 +13,9 @@ import { useStore } from '../../lib/store'
 import { getHub, setHub, useHub, HubClient, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
-import { checkServer } from '../../lib/setup'
+import { checkServer, initializeDocuments } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
+import { docSync } from '../../features/live/docSync'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
 import { AccentSwatchPicker, DAILY_TIME_PRESETS, ThemeModePicker } from './lookControls'
 import './settings.css'
@@ -80,20 +81,29 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
   const finishAndEnter = async () => {
     if (busy) return
-    setBusy(true)
+    setError(''); setBusy(true)
     try {
       const target = activeHub ?? hub
-      if (target && dailyTouched) {
+      if (!target) throw new Error('E_CONNECTION_REQUIRED')
+      const checked = await checkServer(target)
+      if (dailyTouched) {
         const tz = localTimeZone()
-        await new HubClient({ hub: () => target, retries: 0 })
+        await new HubClient({ hub: () => checked.hub, retries: 0 })
           .request('PATCH', '/api/v1/daily-digest', { body: { enabled: dailyEnabled, localTime: dailyTime, timezone: tz } })
           .catch(() => undefined)
       }
+      if (checked.documents === 0) {
+        const r = await initializeDocuments(checked.hub, p.pack, lang, p.setup.documentTypes)
+        docSync.acceptCommitted(r.documents)
+      }
       setPrefs({
+        packApplied: true,
         onboardingDone: true,
         setup: { ...getPrefs().setup, version: 4, mode: 'remote', dailyEnabled, dailyTime },
       })
       go('today')
+    } catch (e) {
+      setError(isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'))
     } finally {
       setBusy(false)
     }
@@ -105,18 +115,22 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
     try {
       let hubConfig: HubConfig
       if (code.trim() !== '') {
-        const parsed = parseConnectionCode(code, getHub()?.url || undefined)
+        const fallbackUrl = (url.trim() && url.trim() !== '/' ? url.trim() : '')
+          || (getHub()?.url && getHub()?.url !== '/' ? getHub()!.url : '')
+          || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
+          || undefined
+        const parsed = parseConnectionCode(code, fallbackUrl)
         if (parsed === null) throw new Error('E_CONNECTION_CODE')
         const joined = await exchangeConnectionCode(parsed, { deviceName: name.trim() || undefined, appVersion: '1.1' })
         hubConfig = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
-        setHub(hubConfig)
       } else {
         const candidate = { url, token: token.trim() }
         if (!candidate.url || !candidate.token) throw new Error('E_VALIDATION')
         hubConfig = candidate
-        setHub(hubConfig)
       }
       const checked = await checkServer(hubConfig)
+      docSync.reset()
+      setHub(checked.hub)
       setActiveHub(checked.hub)
       toast(t('mobileSetup.connected'), { tone: 'ok' })
       await loadDailyFromHub(checked.hub)
@@ -128,7 +142,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
   const continueExisting = async () => {
     if (!hub || busy) return
-    setBusy(true)
+    setError(''); setBusy(true)
     try {
       setActiveHub(hub)
       await loadDailyFromHub(hub)
@@ -280,8 +294,13 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
                   : t('first.daily.scheduleOff')}
               </p>
             </div>
+            {error !== '' && (
+              <p className="settings-err" role="alert">
+                {t('mobileSetup.error', { code: errText(t, error) })}
+              </p>
+            )}
             <Button variant="primary" size="lg" block disabled={busy} onClick={() => void finishAndEnter()}>
-              {t('first.done.go')}
+              {busy ? t('first.busy') : t('first.done.go')}
             </Button>
           </>
         )}

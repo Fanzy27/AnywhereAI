@@ -84,6 +84,33 @@ export function extractConnectCodeFromUrl(rawUrl: string): string | null {
   return null
 }
 
+/** Remove consumed `connect` query param while preserving unrelated query params and hash. Returns relative URL or null if unchanged. */
+export function stripConnectParamFromUrl(rawUrl: string): string | null {
+  const s = String(rawUrl ?? '').trim()
+  if (!s || /^anywhereai:\/\//i.test(s)) return null
+  try {
+    const u = new URL(s, 'http://localhost')
+    let changed = false
+    if (u.searchParams.has('connect')) {
+      u.searchParams.delete('connect')
+      changed = true
+    }
+    const qIdx = u.hash.indexOf('?')
+    if (qIdx >= 0) {
+      const hp = new URLSearchParams(u.hash.slice(qIdx + 1))
+      if (hp.has('connect')) {
+        hp.delete('connect')
+        const qs = hp.toString()
+        u.hash = u.hash.slice(0, qIdx) + (qs ? `?${qs}` : '')
+        changed = true
+      }
+    }
+    return changed ? `${u.pathname}${u.search}${u.hash}` : null
+  } catch {
+    return null
+  }
+}
+
 let pendingConnectCode: string | null = null
 const connectListeners = new Set<(code: string) => void>()
 

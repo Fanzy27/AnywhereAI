@@ -90,6 +90,12 @@ export const ConfigSchema = z.object({
   AA_EXTRACT_TOKENS_PER_DAY: int(300_000, 0, 100_000_000),
   AA_EXTRACT_CANDIDATES_PER_DAY: int(500, 0, 100_000),
   AA_PGVECTOR: bool.default(false),
+  /** Optional OpenAI-compatible embedding provider for hybrid document search; falls back to AA_LLM_BASE_URL / AA_LLM_API_KEY when unset. */
+  AA_EMBED_URL: z.string().url().max(500).optional(),
+  AA_EMBED_API_KEY: z.string().min(1).max(1000).optional(),
+  AA_EMBED_MODEL: z.string().min(1).max(200).optional(),
+  AA_EMBED_TIMEOUT_MS: int(15_000, 500, 120_000),
+  AA_EMBED_DIMS: z.coerce.number().int().min(1).max(4096).optional(),
   AA_SETUP_MAX_FAILURES: int(5, 1, 100),
   AA_SETUP_LOCK_SEC: int(900, 10, 86_400),
   /** Optional static master key for source connector credential encryption (defaults to ${AA_DATA_DIR}/keys/source-secrets.key). */

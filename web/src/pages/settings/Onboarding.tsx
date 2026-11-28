@@ -16,7 +16,7 @@ import { PACKS, packById, packFolders } from '../../lib/presets'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
 import { getHub, setHub, HubClient, isApiError, type HubConfig } from '../../lib/api'
 import { checkServer, initializeDocuments, setupValue, type ScanAgent } from '../../lib/setup'
-import { parseConnectionCode, exchangeConnectionCode } from '../../lib/api/join'
+import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { AgentSetupChat } from './AgentSetupChat'
@@ -37,6 +37,12 @@ const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge })
 type StepId = 'welcome' | 'connect' | 'ai' | 'personalize'
 const DOC_TYPES = ['project', 'daily', 'note', 'tasks', 'paper', 'person'] as const
 const errorCode = (e: unknown) => isApiError(e) ? e.code : e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_SETUP_FAILED'
+const resolveConnectFallbackUrl = (candidateUrl?: string, origin?: string, protocol?: string): string | undefined => {
+  const trimmed = candidateUrl?.trim() ?? ''
+  if (trimmed && trimmed !== '/') return trimmed
+  if (protocol && protocol.startsWith('http') && origin) return origin
+  return undefined
+}
 const localTimeZone = () => {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' } catch { return 'Asia/Shanghai' }
 }
@@ -102,6 +108,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
 
   const root = useRef<HTMLDivElement>(null)
   const head = useRef<HTMLHeadingElement>(null)
+  const deepLinkConnectRef = useRef(false)
 
   const patch = (v: Partial<typeof p.setup>) => setPrefs({ setup: { ...getPrefs().setup, ...v } })
   const act = async (fn: () => Promise<void>) => {
@@ -110,10 +117,31 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
   }
   const move = (nextIdx: number) => {
     const clamped = Math.min(Math.max(0, nextIdx), total - 1)
+    if (stepId === 'ai' && clamped !== stepIdx && returnToServerSetup) setReturnToServerSetup(false)
     setStepIdx(clamped)
     patch({ version: 4, step: clamped + 1, mode, serverUrl })
     setError('')
   }
+
+  // Consume deep-link / `?connect=` code when landing on Onboarding during cold start
+  useEffect(() => {
+    const applyPendingCode = (nextCode: string) => {
+      deepLinkConnectRef.current = true
+      const connectIdx = steps.indexOf('connect')
+      setPaused(false)
+      setDone(false)
+      setMode('remote')
+      setAgentSetupOpen(false)
+      setJoinInput(nextCode)
+      setConnection(null)
+      setError('')
+      setStepIdx(connectIdx)
+      patch({ version: 4, step: connectIdx + 1, mode: 'remote', serverUrl })
+    }
+    const initial = consumePendingConnectCode()
+    if (initial) applyPendingCode(initial)
+    return subscribePendingConnectCode(applyPendingCode)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { head.current?.focus() }, [stepIdx, done, paused])
 
@@ -139,11 +167,13 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (bridge) {
         const status = await setupValue(bridge.status())
         if (!live) return
-        if (status.mode) { setMode(status.mode); patch({ mode: status.mode }) }
+        if (status.mode && !deepLinkConnectRef.current) { setMode(status.mode); patch({ mode: status.mode }) }
         if (status.hub) {
-          setHub(status.hub)
           const checked = await checkServer(status.hub)
-          if (live) setConnection(checked)
+          if (live) {
+            setHub(checked.hub)
+            setConnection(checked)
+          }
         }
         if (status.model?.configured) {
           const list = status.model.models?.length ? status.model.models : [status.model.model]
@@ -222,7 +252,12 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       if (!bridge) throw new Error('E_DESKTOP_REQUIRED')
       hub = (await setupValue(bridge.startLocal())).hub
     } else if (joinInput.trim() !== '') {
-      const parsed = parseConnectionCode(joinInput, serverUrl || (window.location.protocol.startsWith('http') ? window.location.origin : undefined))
+      const fallbackUrl = resolveConnectFallbackUrl(
+        serverUrl,
+        typeof window !== 'undefined' ? window.location.origin : undefined,
+        typeof window !== 'undefined' ? window.location.protocol : undefined,
+      )
+      const parsed = parseConnectionCode(joinInput, fallbackUrl)
       if (parsed === null) throw new Error('E_CONNECTION_CODE')
       if (bridge) {
         if (!bridge.joinRemote) throw new Error('E_DESKTOP_REQUIRED')
@@ -230,7 +265,6 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       } else {
         const joined = await exchangeConnectionCode(parsed, { deviceName: deviceName.trim() || undefined, appVersion: '0.1.0' })
         hub = { url: parsed.url, token: joined.clientToken ?? joined.deviceToken }
-        setHub(hub)
       }
     } else {
       const candidate = { url: serverUrl, token: token || getHub()?.token || '' }
@@ -239,6 +273,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
       else hub = candidate
     }
     const checked = await checkServer(hub)
+    docSync.reset()
     setHub(checked.hub)
     setConnection(checked)
     setToken(''); setCode(''); setJoinInput('')
@@ -254,7 +289,11 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     try {
       const status = await setupValue(bridge.status())
       if (status.mode) { setMode(status.mode); patch({ mode: status.mode }) }
-      if (status.hub) { setHub(status.hub); setConnection(await checkServer(status.hub)) }
+      if (status.hub) {
+        const checked = await checkServer(status.hub)
+        setHub(checked.hub)
+        setConnection(checked)
+      }
     } catch { /* non-fatal */ }
   }
 
@@ -1037,7 +1076,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                 </Button>
                 <div className="onb-sec">
                   {stepIdx > 0 ? (
-                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => move(stepIdx - 1)}>
+                    <Button variant="ghost" size="lg" icon={ArrowLeft} disabled={busy} onClick={() => { if (stepId === 'ai') setReturnToServerSetup(false); move(stepIdx - 1) }}>
                       {t('onboarding.back')}
                     </Button>
                   ) : (

@@ -7,7 +7,7 @@
 import type { ReactElement } from 'react'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Card } from '../../ui'
+import { Button, Card } from '../../ui'
 import { monitorTone, monitorTodayCandidates, useMonitor, type MonitorData } from '../../lib/api/monitor'
 
 export function MonitorCard(): ReactElement {
@@ -37,7 +37,16 @@ export function MonitorCard(): ReactElement {
         {m !== null && <>{' · '}{t('sources.monitor.model', { model: m.model || '—' })}</>}
       </p>
       {m !== null && (!m.enabled || !m.configured) ? (
-        <p className="sources-monitor-warn">{t(m.enabled ? 'sources.monitor.notConfigured' : 'sources.monitor.disabled')}</p>
+        <div className="sources-monitor-warn stack gap-2">
+          <p style={{ margin: 0 }}>{t(m.enabled ? 'sources.monitor.notConfigured' : 'sources.monitor.disabled')}</p>
+          {!m.configured && (
+            <div>
+              <Button size="sm" variant="secondary" onClick={() => { window.location.hash = '#/settings/agents' }}>
+                {t('live.monitor.configureAgent')}
+              </Button>
+            </div>
+          )}
+        </div>
       ) : null}
       <dl className="sources-monitor-stats">
         <div><dt>{t('sources.monitor.queue')}</dt><dd>{m ? m.queue.pendingWindows : '—'}{m && m.queue.processingWindows > 0 ? ` +${m.queue.processingWindows}` : ''}</dd></div>

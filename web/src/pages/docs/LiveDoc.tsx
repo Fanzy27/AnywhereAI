@@ -7,13 +7,16 @@
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
-import { AlertTriangle, Check } from '../../ui/icons'
+import { AlertTriangle, Check, X } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
-import { cx } from '../../ui'
+import { Button, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { bodyStart, MdBlocks, parseLines, type Block, type MdCtx } from './markdown'
 import { caretFromRendered, joinHidden, merge3, newIssues, relocate, remapTails, splitHidden, splitListItem, syntaxPrefix, toggleTaskLine } from './liveEdit'
 import { validate, type Issue } from './validate'
+
+import { isConcreteTargetPath } from '../../lib/api/docBackend'
+export { isConcreteTargetPath }
 
 export const DEBOUNCE_MS = 800
 /** Block kinds whose lines may carry machine comments that the textarea hides. Code is shown verbatim. */
@@ -70,7 +73,7 @@ function caretTop(ta: HTMLTextAreaElement): number {
   return top
 }
 
-export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, templateBar }: {
+export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, onMoveExpected, templateBar }: {
   path: string
   /** the stored body (store / hub) */
   body: string
@@ -85,6 +88,8 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   autoFocusTitle?: boolean
   /** Fired once an H1 title block finishes editing (blur / Enter / Escape) so newly created untitled docs can auto-rename. */
   onTitleCommit?: (title: string) => void
+  /** 1-click shard move handler invoked when W_SHARD_PATH provides a concrete target path. */
+  onMoveExpected?: (targetPath: string) => Promise<void> | void
   /** Unobtrusive in-place template bar shown below H1 while the body below H1 is empty. */
   templateBar?: ReactNode
 }) {
@@ -93,6 +98,7 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   const [active, setActive] = useState<Active | null>(null)
   const [status, setStatus] = useState<Status>('saved')
   const [issues, setIssues] = useState<Issue[]>([])
+  const [movingWarning, setMovingWarning] = useState(false)
   const [kb, setKb] = useState(0)
   const draftRef = useRef(body)
   /** the last body known to be in the store — what our pending edit is relative to */
@@ -108,6 +114,7 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   const sync = useSyncExternalStore(docSync.subscribe, () => docSync.state)
   const conflict = live && !!sync.conflicts?.some((c) => c.path === path)
   const unsynced = live && sync.unsynced.includes(path)
+  const warnings = live ? (sync.warnings[path] ?? []) : []
   /** a write that did not reach the hub and is not retrying (failed, or a conflict set aside with "handle later") */
   const stuck = unsynced && !conflict && status === 'saved' && !docSync.inFlight(path)
 
@@ -466,11 +473,49 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
       ))}
     </ol>
   )
+  const warningBanner = warnings.length > 0 && (() => {
+    const first = warnings[0]!
+    const rawExpected = typeof first.params?.expected === 'string' ? first.params.expected : first.expected
+    const target = isConcreteTargetPath(rawExpected, path) ? rawExpected.trim().replace(/^\/+|\/+$/g, '') : null
+    const detail = first.fix || first.expected || t('docs.shard.warningDetail')
+    const title = first.code === 'W_SHARD_PATH' ? t('docs.shard.warningTitle') : detail
+    return (
+      <div className="docs-shard-banner" role="status" aria-live="polite" data-testid="shard-warning-banner">
+        <AlertTriangle size={15} className="docs-shard-banner-ic" aria-hidden />
+        <div className="docs-shard-banner-body">
+          <strong>{title}</strong>
+          {first.code === 'W_SHARD_PATH' && <span>{detail}</span>}
+        </div>
+        {target && !readOnly && onMoveExpected && (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={movingWarning}
+            onClick={() => {
+              setMovingWarning(true)
+              void Promise.resolve(onMoveExpected(target)).finally(() => setMovingWarning(false))
+            }}
+          >
+            {movingWarning ? t('docs.shard.moving') : t('docs.shard.moveAction', { path: target })}
+          </Button>
+        )}
+        <button
+          type="button"
+          className="docs-shard-banner-x"
+          aria-label={t('common.close')}
+          onClick={() => docSync.dismissWarning(path)}
+        >
+          <X size={14} aria-hidden />
+        </button>
+      </div>
+    )
+  })()
 
   if (source && !readOnly) {
     return (
       <div className="docs-live is-source" ref={rootRef}>
         {statusEl}
+        {warningBanner}
         {issueList}
         <textarea ref={taRef} className="docs-live-src" value={draft} spellCheck={false} aria-label={t('docs.ed.label')}
           onChange={(e) => { change(e.target.value); requestAnimationFrame(autosize) }}
@@ -488,6 +533,7 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoF
   return (
     <div className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly')} ref={rootRef}>
       {statusEl}
+      {warningBanner}
       {issueList}
       <div className="docs-md" onMouseDown={onMouseDown}>
         <MdBlocks blocks={pre} ctx={ctx} live={hooks} />

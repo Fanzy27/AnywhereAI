@@ -29,6 +29,7 @@
     "./validate": { "types": "./dist/validate.d.ts", "default": "./dist/validate.js" },
     "./docSchemas": { "types": "./dist/docSchemas.d.ts", "default": "./dist/docSchemas.js" },
     "./presets": { "types": "./dist/presets.d.ts", "default": "./dist/presets.js" },
+    "./obsidian": { "types": "./dist/obsidian.d.ts", "default": "./dist/obsidian.js" },
     "./package.json": "./package.json"
   },
   "scripts": {

@@ -1,7 +1,8 @@
 import { useLiveMode } from '../../lib/api/hub'
-import { hubClient } from '../../lib/api'
-import type { AgentAccess } from '../../lib/api/docBackend'
+import { docBackend, hubClient } from '../../lib/api'
+import type { AgentAccess, DocSearchMode } from '../../lib/api/docBackend'
 import { docSync } from '../../features/live/docSync'
+import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 /**
  * 文档 / Docs
  * Feishu-style document sidebar aligned 1:1 with the real Vault directory tree,
@@ -182,6 +183,9 @@ export default function Page({ param, go }: PageProps) {
   const fileRows = useMemo(() => allFileRows(docsShaped, navV), [docsShaped, navV])
 
   const [q, setQ] = useState('')
+  const [remoteSearch, setRemoteSearch] = useState<{ q: string; hits: Hit[]; mode: DocSearchMode; degradedReason?: string } | null>(null)
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [obsidianImportOpen, setObsidianImportOpen] = useState(false)
   const [metaEdits, setMetaEdits] = useState<Record<string, Meta>>({})
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [editing, setEditing] = useState<string | null>(null)
@@ -277,7 +281,7 @@ export default function Page({ param, go }: PageProps) {
 
   const resolve = useCallback((target: string) => {
     const lc = target.toLowerCase()
-    const f = byPath.get(resolveRedirect(target)) ?? files.find((x) => x.node.title.toLowerCase() === lc)
+    const f = byPath.get(target) ?? byPath.get(resolveRedirect(target)) ?? files.find((x) => x.node.title.toLowerCase() === lc)
     return f && f.node.type !== 'folder' ? { path: f.node.path, title: f.node.title } : null
   }, [byPath, files, resolveRedirect])
 
@@ -316,7 +320,7 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- current route ---------- */
   const area: DocumentArea | undefined = ['projects', 'knowledge', 'life', 'journal', 'inbox'].includes(param?.slice(1) ?? '') && param?.startsWith('@') ? param.slice(1) as DocumentArea : undefined
   const showAll = param === '@all'
-  const resolvedParam = param && !area && !showAll ? resolveRedirect(param) : undefined
+  const resolvedParam = param && !area && !showAll ? (byPath.has(param) ? param : resolveRedirect(param)) : undefined
   const cur = resolvedParam ? byPath.get(resolvedParam) : undefined
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
@@ -712,7 +716,7 @@ export default function Page({ param, go }: PageProps) {
     return files.filter((f) => f.node.path !== cur.node.path && [...bodyOf(f).matchAll(/\[\[([^\]|]+)/g)].some((m) => resolve(m[1].trim())?.path === cur.node.path))
   }, [cur, files, bodyOf, resolve])
 
-  const hits = useMemo<Hit[]>(() => {
+  const localHits = useMemo<Hit[]>(() => {
     const s = q.trim().toLowerCase(); if (!s) return []
     const out: (Hit & { score: number })[] = []
     for (const f of visibleFiles) {
@@ -728,6 +732,53 @@ export default function Page({ param, go }: PageProps) {
     }
     return out.sort((a, b) => b.score - a.score)
   }, [q, visibleFiles, bodyOf])
+
+  useEffect(() => {
+    const trimmed = q.trim()
+    if (!live || trimmed.length < 2) {
+      setRemoteSearch(null)
+      setSearchLoading(false)
+      return
+    }
+    const ctl = new AbortController()
+    setSearchLoading(true)
+    const timer = setTimeout(() => {
+      void docBackend().search(trimmed, { limit: 30, signal: ctl.signal })
+        .then((res) => {
+          if (ctl.signal.aborted) return
+          const mapped: Hit[] = res.hits.map((h) => {
+            const node = byPath.get(h.path)?.node
+            const title = node?.title ?? h.title ?? baseNameOf(h.path)
+            const zone: DocNode['zone'] = node?.zone ?? (h.path.startsWith('sealed/') ? 'sealed' : h.path.startsWith('system/') ? 'system' : 'open')
+            return {
+              path: h.path,
+              title,
+              type: node?.type ?? 'note',
+              zone,
+              inTitle: title.toLowerCase().includes(trimmed.toLowerCase()),
+              rawSnippet: h.snippet,
+              matchedBy: h.matchedBy,
+              score: h.score ?? h.rank,
+            }
+          })
+          setRemoteSearch({ q: trimmed, hits: mapped, mode: res.mode, ...(res.degradedReason ? { degradedReason: res.degradedReason } : {}) })
+        })
+        .catch(() => {
+          if (!ctl.signal.aborted) setRemoteSearch(null)
+        })
+        .finally(() => {
+          if (!ctl.signal.aborted) setSearchLoading(false)
+        })
+    }, 200)
+    return () => {
+      clearTimeout(timer)
+      ctl.abort()
+    }
+  }, [live, q, byPath])
+
+  const trimmedQ = q.trim()
+  const activeRemote = live && trimmedQ.length >= 2 && remoteSearch?.q === trimmedQ ? remoteSearch : null
+  const hits = activeRemote ? activeRemote.hits : localHits
 
   /* ---------- writes (undoable) ---------- */
   const writeBody = (f: Flat, next: string, msg: string, by: Meta['by'] = 'human') => {
@@ -832,7 +883,8 @@ export default function Page({ param, go }: PageProps) {
 
   const homeView = (
     <Workbench folders={workbenchFolders} userFolders={workbenchUserFolders} files={visibleFiles} metaOf={metaOf}
-      onOpen={openDoc} onNewDoc={() => createDocIn(activeCreateDir())} onNewFolder={() => startNewFolder('')} onToday={() => openDaily()} />
+      onOpen={openDoc} onNewDoc={() => createDocIn(activeCreateDir())} onNewFolder={() => startNewFolder('')} onToday={() => openDaily()}
+      onImportObsidian={() => setObsidianImportOpen(true)} />
   )
 
   const areaView = area && (
@@ -849,7 +901,7 @@ export default function Page({ param, go }: PageProps) {
   const folderView = cur && !isDoc && (() => {
     const dir = cur.node
     const guidePath = `${dir.path}/AGENTS.md`
-    const children = (dir.children ?? []).filter((c) => c.zone !== 'sealed' && !isGuidePath(c.path))
+    const children = (dir.children ?? []).filter((c) => !isGuidePath(c.path))
     const canWriteHere = dir.zone !== 'system' && dir.path !== 'system' && !dir.path.startsWith('system/') && dir.path !== 'calendar' && !dir.virtual
     return (
       <div className="docs-folder-page">
@@ -946,6 +998,20 @@ export default function Page({ param, go }: PageProps) {
     )
   }
 
+  const handleMoveExpectedShard = useCallback(async (fromPath: string, targetPath: string) => {
+    const res = await moveDoc(fromPath, targetPath, 'doc')
+    if (res.ok) {
+      docSync.dismissWarning(fromPath)
+      toast(t('docs.shard.moved', { path: targetPath }), {
+        tone: 'ok',
+        ...(res.changesetId ? { undo: () => { void docSync.revert(res.changesetId!, '') } } : {}),
+      })
+      go('docs', targetPath)
+    } else {
+      toast(t('docs.shard.moveFailed', { reason: res.message ?? res.code ?? 'error' }), { tone: 'danger' })
+    }
+  }, [go, moveDoc, t, toast])
+
   const docView = (f: Flat) => (
     <article className="docs-article" aria-label={titleOf(f.node)}>
       {docMeta(f)}
@@ -961,6 +1027,7 @@ export default function Page({ param, go }: PageProps) {
         source={sourceMode}
         autoFocusTitle={justCreatedPath === f.node.path}
         onTitleCommit={(title) => { void handleTitleCommit(f.node.path, title) }}
+        onMoveExpected={(target) => handleMoveExpectedShard(f.node.path, target)}
         templateBar={templateBarFor(f)}
         onSave={(next) => saveLive(f, next)}
       />
@@ -996,7 +1063,7 @@ export default function Page({ param, go }: PageProps) {
   )
 
   let center: ReactNode
-  if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
+  if (q.trim()) center = <div className="docs-pad"><SearchResults q={q} hits={hits} mode={activeRemote?.mode} degradedReason={activeRemote?.degradedReason} loading={searchLoading} onOpen={openDoc} onClear={() => { setQ(''); searchRef.current?.focus() }} /></div>
   else if (showAll) center = <div className="docs-pad"><AllFiles rows={visibleFileRows} onOpen={openDoc} onBack={home} onAsk={(dir) => { prefillDraft(CHIEF_SESSION, t('docs.all.prefill', { dir })); go('chat', CHIEF_SESSION) }} /></div>
   else if (area) center = <div className="docs-pad">{areaView}</div>
   else if (param && !cur) center = <NotFound path={param} onHome={home} />
@@ -1201,6 +1268,12 @@ export default function Page({ param, go }: PageProps) {
             onLaunched={(r) => go('chat', r.sessionId)}
           />
         )}
+        <ObsidianImportModal
+          open={obsidianImportOpen}
+          onClose={() => setObsidianImportOpen(false)}
+          onGoServer={() => go('settings', 'server')}
+          onGoDocs={() => go('docs')}
+        />
       </>
     )
   }

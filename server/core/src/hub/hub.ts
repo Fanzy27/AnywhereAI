@@ -47,6 +47,7 @@ export interface OpenSessionInput {
   deviceId: string; agentId: string; mode: 'new' | 'resume' | 'attach'; cwd?: string | undefined; title?: string | undefined; writes?: boolean | undefined
   noProject?: boolean | undefined; permissionMode?: 'read'|'write'|'full'|undefined; taskId?: string | undefined; engineRef?: string | undefined; sessionId?: string | undefined; startedBy?: 'you' | 'chief' | 'device' | undefined
   model?: string | undefined; effort?: string | undefined
+  privacy?: 'normal' | 'private' | 'sensitive' | undefined
   /** Open an EXTRA worker conversation instead of the single-session Bot's permanent one (monitor worker round). */
   worker?: boolean | undefined
 }
@@ -409,7 +410,7 @@ export class Hub {
       })
       if (res.session.id !== sessionId) throw new ProtocolError('E_INTERNAL', 'device opened a different session id than requested', { expected: sessionId })
       const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(input.engineRef && !res.session.engineRef ? { engineRef: input.engineRef } : {}), ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}),
-        ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.title ? { titleSource: 'user' as const } : {}) }
+        ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.privacy ? { privacy: input.privacy } : {}), ...(input.title ? { titleSource: 'user' as const } : {}) }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
       return { session: await this.store.upsertSession(input.deviceId, meta, mirror) }
     } catch (e) {

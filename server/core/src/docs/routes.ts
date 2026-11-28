@@ -26,13 +26,15 @@ import { syncMemoryAtlas } from './memory.ts'
 import { createFolder, deleteFolder, listFolders } from './folders.ts'
 import { movePath, type MoveFailCode } from './move.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
+import type { EmbeddingClient } from './embeddings.ts'
+import { applyObsidianImport, ObsidianApplyInputSchema, ObsidianPreviewInputSchema, previewObsidianImport } from './obsidian.ts'
 import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type CommitFail, type DocEventSink } from './types.ts'
 
 const Limit = z.coerce.number().int().min(1).max(200)
 const ListQuery = z.object({ prefix: z.string().max(200).optional(), lang: Lang.optional(), limit: Limit.default(50), after: z.string().max(512).optional() })
 const GetQuery = z.object({ revision: z.coerce.number().int().min(1).optional() })
 const RevQuery = z.object({ limit: Limit.default(50), before: z.coerce.number().int().min(1).optional(), includeBody: z.enum(['true', 'false']).optional() })
-const SearchQuery = z.object({ q: z.string().min(1).max(200), limit: Limit.default(20), prefix: z.string().max(200).optional(), lang: Lang.optional() })
+const SearchQuery = z.object({ q: z.string().min(1).max(200), limit: Limit.default(20), prefix: z.string().max(200).optional(), lang: Lang.optional(), mode: z.enum(['auto', 'hybrid', 'fts']).optional() })
 const PathParam = z.object({ path: DocPath })
 const RevertParam = z.object({ changeset_id: z.string().min(1).max(100) })
 const RevertBody = z.object({ session: SessionStr.default('ui') })
@@ -66,6 +68,8 @@ export interface DocRoutesDeps {
   emit?: DocEventSink
   approvals?: ApprovalStore
   tokenize?: (text: string) => string
+  pgvectorEnabled?: boolean
+  embedder?: EmbeddingClient
   /** per-principal write limit per minute; default cfg.AA_DOC_WRITES_PER_MIN */
   writesPerMin?: number
   /** clock for the write limiter (tests) */
@@ -88,6 +92,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     return { p, human: p.kind === 'admin' || p.role === 'client' }
   }
   const humanOnly = (human: boolean, what: string): void => { if (!human) throw new ProtocolError('E_FORBIDDEN', `${what} requires a client or admin token`) }
+  const isAgentToken = (p: Principal, human: boolean): boolean => !human || (p.kind === 'token' && p.agent === true)
   const parse = <T extends z.ZodType>(schema: T, data: unknown): z.infer<T> => {
     const r = schema.safeParse(data)
     if (!r.success) throw new ProtocolError('E_VALIDATION', 'invalid request', { issues: issuesOf(r.error) as unknown as JsonValue })
@@ -161,10 +166,44 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     return approvals.mint(b.session, b.items, b.ttlSeconds * 1000)
   })
 
+  // Scoped Obsidian importer plugin with 25 MiB body limit (registered before /api/v1/docs/*)
+  await app.register(async (scope) => {
+    scope.post('/api/v1/docs/import/obsidian/preview', { bodyLimit: 26_214_400 }, async (req) => {
+      const { p, human } = await auth(req)
+      humanOnly(human && !(p.kind === 'token' && p.agent === true), 'obsidian import')
+      const body = parse(ObsidianPreviewInputSchema, req.body ?? {})
+      return previewObsidianImport(d.hub.db, body)
+    })
+    scope.post('/api/v1/docs/import/obsidian/apply', { bodyLimit: 26_214_400 }, async (req, reply) => {
+      const { p, human } = await auth(req, { write: true, scope: 'write' })
+      humanOnly(human && !(p.kind === 'token' && p.agent === true), 'obsidian import')
+      const body = parse(ObsidianApplyInputSchema, req.body ?? {})
+      const result = await applyObsidianImport(body, deps)
+      if (!result.ok) void reply.status(FAIL_STATUS[result.code])
+      return result
+    })
+  })
+
+  const search = async (req: FastifyRequest): Promise<unknown> => {
+    const { p, human } = await auth(req)
+    const q = parse(SearchQuery, req.query)
+    return searchDocs(d.hub.db, q.q, {
+      ...q,
+      tokenize: d.tokenize,
+      pgvectorEnabled: d.pgvectorEnabled,
+      embedder: d.embedder,
+      excludeSealed: isAgentToken(p, human),
+    })
+  }
+  // Register /api/v1/docs/search BEFORE /api/v1/docs/* so it is not captured by the wildcard doc route.
+  app.get('/api/v1/docs/search', search)
+  app.get('/api/v1/docs-search', search)
+  app.get('/api/v1/search', search)
+
   app.get('/api/v1/docs', async (req) => {
-    await auth(req)
+    const { p, human } = await auth(req)
     const q = parse(ListQuery, req.query)
-    return listDocs(d.hub.db, q)
+    return listDocs(d.hub.db, { ...q, excludeSealed: isAgentToken(p, human) })
   })
 
   // Multi-segment wildcard: GET /api/v1/docs/* accepts paths like `projects/paper-a/log` directly,
@@ -173,11 +212,14 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   // whole remainder is a single URL-decoded token with no unencoded slashes, so both forms
   // are handled cleanly by keeping both routes.
   const handleDocGet = async (req: FastifyRequest, path: string): Promise<unknown> => {
-    await auth(req)
+    const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
     const q = parse(GetQuery, req.query)
     const doc = await getDoc(d.hub.db, docPath, q)
     if (!doc) throw new ProtocolError('E_DOC_NOT_FOUND', 'document not found')
+    if (isAgentToken(p, human) && (doc.agent_access === 'none' || doc.path.startsWith('sealed/'))) {
+      throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+    }
     return { doc }
   }
   // Wildcard route (new, multi-segment)
@@ -194,8 +236,13 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   // Revisions: served at /api/v1/docs/revisions/* to avoid trailing /revisions colliding with
   // the wildcard above. The legacy single-segment form /api/v1/docs/:path/revisions is also kept.
   const handleRevGet = async (req: FastifyRequest, path: string): Promise<unknown> => {
-    await auth(req)
+    const { p, human } = await auth(req)
     const docPath = decodePath(path, parse)
+    if (isAgentToken(p, human)) {
+      if (docPath.startsWith('sealed/')) throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+      const cur = await getDoc(d.hub.db, docPath)
+      if (cur?.agent_access === 'none') throw new ProtocolError('E_FORBIDDEN', 'document is sealed from agent access')
+    }
     const q = parse(RevQuery, req.query)
     return getRevisions(d.hub.db, docPath, { limit: q.limit, ...(q.before !== undefined ? { before: q.before } : {}), includeBody: q.includeBody === 'true' })
   }
@@ -207,13 +254,6 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const params = req.params as Record<string, string>
     return handleRevGet(req, params['path'] ?? '')
   })
-  const search = async (req: FastifyRequest): Promise<unknown> => {
-    await auth(req)
-    const q = parse(SearchQuery, req.query)
-    return searchDocs(d.hub.db, q.q, { ...q, tokenize: d.tokenize })
-  }
-  app.get('/api/v1/docs-search', search)
-  app.get('/api/v1/search', search)
   // Per-document agent write access. Query form avoids colliding with the docs wildcard routes.
   app.get('/api/v1/doc-access', async (req) => {
     await auth(req)

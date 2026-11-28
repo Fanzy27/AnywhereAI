@@ -75,6 +75,9 @@ await ok('board: snippets strip markup/frontmatter, open todos are counted, filt
   const metas = { a: { by: 'agent', ago: 10, agent: 'Anywhere' }, b: { by: 'human', ago: 5000 } }
   const cards = BM.buildBoardCards(files, (f) => bodies[f.node.path] ?? '', (f) => metas[f.node.path])
   assert.equal(cards.length, 2)
+  // sealed/system zones are excluded from board cards even when present in files
+  const withSealed = [...files, { node: { id: 's', path: 'sealed/secret', title: 'Secret', type: 'note', zone: 'sealed' }, trail: [] }]
+  assert.equal(BM.buildBoardCards(withSealed, () => '# Secret', () => ({ by: 'human', ago: 1 })).length, 2)
   assert.equal(cards.find((c) => c.path === 'a').status, 'active')
   assert.equal(cards.find((c) => c.path === 'a').openTodos, 1)
   assert.equal(cards.find((c) => c.path === 'a').folder, 'Projects')

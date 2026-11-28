@@ -17,7 +17,14 @@ export function normalizeExternalPath(p: string): string | null {
 }
 
 const titleOf = (path: string, body: string | undefined) => body?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()!
-const typeOf = (body: string | undefined) => body?.match(/^---\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note'
+const typeOf = (body: string | undefined) => body?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1] ?? 'note'
+const zoneOf = (path: string, body: string | undefined): DocNode['zone'] => {
+  if (path === 'sealed' || path.startsWith('sealed/')) return 'sealed'
+  if (path === 'system' || path.startsWith('system/')) return 'system'
+  const fmZone = body?.match(/^---\r?\n[\s\S]*?^zone:\s*(open|personal|system|sealed)\b/m)?.[1]
+  if (fmZone === 'sealed' || fmZone === 'personal' || fmZone === 'system' || fmZone === 'open') return fmZone
+  return 'open'
+}
 
 /**
  * Bodies that have no tree node (user notes, docs created by agents or by an external scan) get a node; missing folders are created.
@@ -38,13 +45,13 @@ export function withBodyNodes(docs: DocNode[], bodyPaths: readonly string[], bod
     if (have.has(path)) return
     const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
-    tree = insert(tree, { id: 'd_ext_' + path.replace(/[^\w]+/g, '_'), title: folderName(path), path, type: 'folder', zone: 'open' }, parent); have.add(path)
+    tree = insert(tree, { id: 'd_ext_' + path.replace(/[^\w]+/g, '_'), title: folderName(path), path, type: 'folder', zone: zoneOf(path, undefined) }, parent); have.add(path)
   }
   for (const p of want) {
     const parent = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
     const body = bodyOf(p)
-    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(body), zone: 'open', by: 'human' }, parent); have.add(p)
+    tree = insert(tree, { id: 'd_ext_' + p.replace(/[^\w]+/g, '_'), title: titleOf(p, body), path: p, type: typeOf(body), zone: zoneOf(p, body), by: 'human' }, parent); have.add(p)
   }
   void lang
   return tree
@@ -70,7 +77,7 @@ export function withFolderNodes(docs: DocNode[], folderPaths: readonly string[])
     const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
     if (parent) addFolder(parent)
     const name = path.split('/').pop()!
-    tree = insert(tree, { id: 'd_dir_' + path.replace(/[^\w]+/g, '_'), title: name, path, type: 'folder', zone: path === 'system' || path.startsWith('system/') ? 'system' : 'open', children: [] }, parent)
+    tree = insert(tree, { id: 'd_dir_' + path.replace(/[^\w]+/g, '_'), title: name, path, type: 'folder', zone: zoneOf(path, undefined), children: [] }, parent)
     have.add(path)
   }
   for (const p of want) addFolder(p)

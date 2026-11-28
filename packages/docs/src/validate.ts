@@ -10,13 +10,19 @@ import { validateEvents } from './mdEvents.ts'
 import type { MdIssueCode } from './mdCore.ts'
 import { fenceClose, fenceOpen } from './mdCore.ts'
 import { guideIssue, type GuideReceipt, type WriteSource } from './guides.ts'
+import { journalPathOf, monthPathOf, parseShardPath, shardOf, weekPathOf } from './shard.ts'
 
 export type IssueCode = WbIssueCode | NavIssueCode | MdIssueCode | 'E_GUIDE_UNREAD'
   | 'E_FM_MISSING' | 'E_FM_UNCLOSED' | 'E_FM_REQUIRED' | 'E_FM_TYPE'
   | 'E_DATE_FORMAT' | 'E_TASK_FORMAT' | 'E_SECTION_MISSING' | 'E_MARK_FORMAT' | 'E_QUERY_VERB' | 'E_FENCE_UNCLOSED'
 
+export type WarningCode = 'W_SHARD_PATH'
+
 /** `expected` / `fix` (English prose for agents) are present on structured errors; the page localizes by code (docs.err.<CODE>.*). */
 export interface Issue { code: IssueCode; line: number; params: Record<string, string | number>; expected?: string; fix?: string }
+
+/** Non-blocking validation warning (returned alongside `errors` by `validateDocument()` and on successful `commit()`). */
+export interface ValidationWarning { code: WarningCode; line: number; params: Record<string, string | number>; expected: string; fix: string }
 
 /** Who writes and what that session has read: enables the E_GUIDE_UNREAD rule (agent writes only). */
 export interface WriteCtx { path: string; source: WriteSource; receipts: readonly GuideReceipt[]; getBody: (path: string) => string | undefined
@@ -245,4 +251,137 @@ export function validate(body: string, write?: WriteCtx): Issue[] {
     })
   }
   return out.sort((a, b) => a.line - b.line)
+}
+
+function unquoteFmVal(raw: string | undefined): string {
+  if (!raw) return ''
+  const v = raw.replace(/\s+#.*$/, '').trim()
+  return v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'"))) ? v.slice(1, -1).trim() : v
+}
+
+/**
+ * Check `journal/`, `calendar/`, or user `_module.md` `shard:` layout. Pure; returns `null` when path matches or is non-sharded.
+ */
+export function shardWarningOf(
+  path: string,
+  body?: string,
+  opts?: { shard?: 'YYYY' | 'YYYY/MM' | 'none'; moduleDir?: string },
+): ValidationWarning | null {
+  const base = path.split('/').pop() ?? ''
+  if (base === 'AGENTS.md' || base === '_module.md') return null
+
+  const fm = body ? parseFrontmatter(body) : null
+  const fields = fm && !('unclosed' in fm) ? fm.fields : {}
+  const lineOf = fm && !('unclosed' in fm) ? fm.lineOf : {}
+  const created = unquoteFmVal(fields.created)
+  const docType = unquoteFmVal(fields.type)
+
+  if (path.startsWith('journal/')) {
+    const info = parseShardPath(path)
+    if (info !== null) {
+      if (info.ok) return null
+      return {
+        code: 'W_SHARD_PATH',
+        line: 1,
+        params: { path, expected: info.expected, kind: info.kind, legacy: info.legacy ? 1 : 0 },
+        expected: info.legacy
+          ? `sharded journal path "${info.expected}" (flat path is legacy)`
+          : `journal path following shard layout "${info.expected}"`,
+        fix: `move or rename this document to "${info.expected}"`,
+      }
+    }
+    if (/^\d{4}/.test(base)) {
+      const expected = 'journal/YYYY/MM/YYYY-MM-DD | journal/YYYY/YYYY-Www | journal/YYYY/YYYY-MM'
+      return {
+        code: 'W_SHARD_PATH',
+        line: 1,
+        params: { path, expected, kind: 'invalid', legacy: 0 },
+        expected: `journal path matching ${expected}`,
+        fix: 'rename or move the document into the standard journal/YYYY/MM/YYYY-MM-DD structure',
+      }
+    }
+    if (docType === 'daily' || docType === 'review-week' || docType === 'review-month') {
+      const expected = isRealDate(created)
+        ? (docType === 'daily' ? journalPathOf(created) : docType === 'review-week' ? weekPathOf(created) : monthPathOf(created))
+        : (docType === 'daily' ? 'journal/YYYY/MM/YYYY-MM-DD' : docType === 'review-week' ? 'journal/YYYY/YYYY-Www' : 'journal/YYYY/YYYY-MM')
+      return {
+        code: 'W_SHARD_PATH',
+        line: lineOf.created ?? lineOf.type ?? 1,
+        params: { path, expected, kind: docType === 'daily' ? 'daily' : docType === 'review-week' ? 'week' : 'month', legacy: 0 },
+        expected: `sharded ${docType} path "${expected}"`,
+        fix: `move this ${docType} note to "${expected}"`,
+      }
+    }
+    return null
+  }
+
+  if (path.startsWith('calendar/')) {
+    if (base === 'recurring') return null
+    if (/^calendar\/\d{4}-(0[1-9]|1[0-2])$/.test(path)) return null
+    const fmMonth = unquoteFmVal(fields.month)
+    const monthMatch = /^\d{4}-(0[1-9]|1[0-2])$/.test(fmMonth)
+      ? fmMonth
+      : /^\d{4}-(0[1-9]|1[0-2])/.test(created)
+        ? created.slice(0, 7)
+        : /^(\d{4}-(0[1-9]|1[0-2]))/.exec(base)?.[1]
+    const expected = monthMatch ? `calendar/${monthMatch}` : 'calendar/YYYY-MM'
+    return {
+      code: 'W_SHARD_PATH',
+      line: lineOf.month ?? lineOf.created ?? 1,
+      params: { path, expected, kind: 'calendar', legacy: 0 },
+      expected: `calendar month path "${expected}"`,
+      fix: `move this calendar document to "${expected}"`,
+    }
+  }
+
+  if ((opts?.shard === 'YYYY' || opts?.shard === 'YYYY/MM') && opts.moduleDir && path.startsWith(opts.moduleDir + '/')) {
+    const rel = path.slice(opts.moduleDir.length + 1)
+    const datePrefix = /^(\d{4})-(\d{2})-(\d{2})/.exec(base)
+    const dateStr = (datePrefix && isRealDate(datePrefix[0])) ? datePrefix[0] : (isRealDate(created) ? created : undefined)
+
+    if (opts.shard === 'YYYY') {
+      const m = /^(\d{4})\/(.+)$/.exec(rel)
+      const ok = !!m && (!datePrefix || m[1] === datePrefix[1])
+      if (ok) return null
+      const expected = dateStr ? shardOf(opts.moduleDir, dateStr, 'YYYY', base) : `${opts.moduleDir}/YYYY/${base}`
+      return {
+        code: 'W_SHARD_PATH',
+        line: 1,
+        params: { path, expected, kind: 'module', shard: 'YYYY' },
+        expected: `document under "${opts.moduleDir}/YYYY/..." matching shard: YYYY`,
+        fix: `move this document to "${expected}"`,
+      }
+    }
+
+    const m = /^(\d{4})\/(0[1-9]|1[0-2])\/(.+)$/.exec(rel)
+    const ok = !!m && (!datePrefix || (m[1] === datePrefix[1] && m[2] === datePrefix[2]))
+    if (ok) return null
+    const expected = dateStr ? shardOf(opts.moduleDir, dateStr, 'YYYY/MM', base) : `${opts.moduleDir}/YYYY/MM/${base}`
+    return {
+      code: 'W_SHARD_PATH',
+      line: 1,
+      params: { path, expected, kind: 'module', shard: 'YYYY/MM' },
+      expected: `document under "${opts.moduleDir}/YYYY/MM/..." matching shard: YYYY/MM`,
+      fix: `move this document to "${expected}"`,
+    }
+  }
+
+  return null
+}
+
+/** Composite non-breaking validator returning both blocking errors (`E_*`) and non-blocking warnings (`W_*`). */
+export function validateDocument(
+  body: string,
+  write?: WriteCtx & { shard?: 'YYYY' | 'YYYY/MM' | 'none'; moduleDir?: string },
+): { errors: Issue[]; warnings: ValidationWarning[] } {
+  const errors = validate(body, write)
+  const warnings: ValidationWarning[] = []
+  if (write?.path) {
+    const w = shardWarningOf(write.path, body, {
+      ...(write.shard !== undefined ? { shard: write.shard } : {}),
+      ...(write.moduleDir !== undefined ? { moduleDir: write.moduleDir } : {}),
+    })
+    if (w) warnings.push(w)
+  }
+  return { errors, warnings }
 }

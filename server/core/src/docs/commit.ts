@@ -7,7 +7,8 @@
  * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected (awaited) sink (docs/ does not import hub/).
  */
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
-import { requiredGuides, needsApproval, guideIssue, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
+import { requiredGuides, needsApproval, guideIssue, shardWarningOf, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
+import { z } from 'zod'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { newId, sha256hex } from '../util/ids.ts'
@@ -16,7 +17,7 @@ import { DELETED_HASH, type ApprovalNeed, type ApprovalVerifier } from './approv
 import { agentLockOf, coreRootOf, shardIssueOf } from './paths.ts'
 import { validateDocBody } from './validate.ts'
 import { checkAgainstModule, fmValue, isModulePath, loadModules, parseModule, uniqueClashes, type ModuleDef } from './module.ts'
-import { CommitInputSchema, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type DocEventSink, type DocWrittenEvent } from './types.ts'
+import { CommitInputSchema, DeleteSchema, Lang, SessionStr, WriteSchema, type AgentAccess, type CommitFail, type CommitFailCode, type CommitInput, type CommitIssue, type CommitResult, type CommitWarning, type DocEventSink, type DocWrittenEvent, type PathWarnings } from './types.ts'
 
 export interface DocDeps {
   db: Db
@@ -65,8 +66,35 @@ export async function currentOf(c: Tx, paths: string[]): Promise<{ cur: Map<stri
   return { cur, lastRev }
 }
 
-export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitResult> {
-  const parsed = CommitInputSchema.safeParse(raw)
+export const MAX_LARGE_BATCH = 5_000
+
+const LargeCommitInputSchema = z.object({
+  session: SessionStr,
+  sessionId: SessionStr.optional(),
+  lang: Lang,
+  source: z.enum(['human', 'agent', 'sync']).default('agent'),
+  writes: z.array(WriteSchema).max(MAX_LARGE_BATCH).default([]),
+  deletes: z.array(DeleteSchema).max(MAX_LARGE_BATCH).default([]),
+  description: z.string().max(500).default(''),
+  approvalToken: z.string().min(8).max(200).optional(),
+  docScope: z.array(z.string().min(1).max(200)).max(100).default([]),
+}).superRefine((v, ctx) => {
+  if (v.writes.length + v.deletes.length === 0) ctx.addIssue({ code: 'custom', message: 'a commit needs at least one write or delete' })
+  const seen = new Set<string>()
+  for (const p of [...v.writes.map((w) => w.path), ...v.deletes.map((d) => d.path)]) {
+    if (seen.has(p)) ctx.addIssue({ code: 'custom', message: `path appears more than once: ${p}` })
+    seen.add(p)
+  }
+})
+
+export interface CommitInternalOpts {
+  allowLargeBatch?: boolean
+  agentAccessByPath?: ReadonlyMap<string, AgentAccess>
+}
+
+export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: CommitInternalOpts): Promise<CommitResult> {
+  const schema = internalOpts?.allowLargeBatch ? LargeCommitInputSchema : CommitInputSchema
+  const parsed = schema.safeParse(raw)
   if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'invalid commit', { issues: issuesOf(parsed.error) as unknown as JsonValue })
   const input = parsed.data
   const now = (deps.now ?? Date.now)()
@@ -79,6 +107,8 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
     const { cur, lastRev } = await currentOf(c, touched)
     const found: Found[] = []
     const add = (path: string, stage: Stage, issue: CommitIssue): void => { found.push({ path, stage, issue }) }
+    const warningsByPath = new Map<string, CommitWarning[]>()
+    const addWarn = (path: string, w: CommitWarning): void => { warningsByPath.set(path, [...(warningsByPath.get(path) ?? []), w]) }
 
     // identical bodies are skipped (no G / C / X / M / P: nothing changes); the base_revision check B still applies
     const unchanged = input.writes.filter((w) => cur.get(w.path)?.body === w.body).map((w) => w.path)
@@ -134,22 +164,38 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
           fix: `write the document at "${sh.expected}"` })
       }
       for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
+    } else {
+      for (const w of input.writes) {
+        if (w.path.startsWith('journal/') || w.path.startsWith('calendar/')) {
+          const sw = shardWarningOf(w.path, w.body)
+          if (sw) addWarn(w.path, sw)
+        }
+      }
     }
 
-    // C2: per-document agent write access set in the docs inspector. Default open; 'read' and 'none' block agent writes.
+    // C2: per-document agent write access set in the docs inspector (and sealed/ zone). Default open; 'read' and 'none' block agent writes.
     if (untrustedAgent && effective.length > 0) {
       const acc = await c.query<{ path: string; agent_access: string }>('SELECT path, agent_access FROM documents WHERE path = ANY($1::text[])', [effective])
       const restricted = new Map(acc.rows.filter((r) => r.agent_access !== 'open').map((r) => [r.path, r.agent_access]))
       for (const p of effective) {
-        const a = restricted.get(p)
+        const a = restricted.get(p) ?? (p.startsWith('sealed/') ? 'none' : undefined)
         if (a !== undefined) add(p, 'C', { code: 'E_AGENT_ACCESS', line: 1, params: { path: p, access: a },
           expected: 'this document is open to agent writes', fix: 'ask the user to set “Agent 权限” to 开放 in the document sidebar' })
       }
     }
 
-    // X: `_module.md` field declarations. Validating tier only (hint tier is informational). Human + agent writes; `sync` writes only warn (spec §3.7) so they are not checked.
+    // X: `_module.md` field declarations. Validating tier only (hint tier is informational). Human + agent writes; `sync` writes only warn (spec §3.7) so they are not checked for blocking errors, though shard: warnings still apply.
+    const allDocsForMods = input.writes.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md')
+    const pendingForMods = { writes: new Map(changed.map((w) => [w.path, w.body])), deletes: new Set(input.deletes.map((d) => d.path)) }
+    const mods = allDocsForMods.length > 0 ? await loadModules(c, allDocsForMods.map((w) => w.path), pendingForMods) : new Map<string, ModuleDef | undefined>()
+    for (const w of allDocsForMods) {
+      const m = mods.get(w.path)
+      if (m && (m.shard === 'YYYY' || m.shard === 'YYYY/MM')) {
+        const sw = shardWarningOf(w.path, w.body, { shard: m.shard, moduleDir: m.dir })
+        if (sw) addWarn(w.path, sw)
+      }
+    }
     if (input.source !== 'sync') {
-      const pending = { writes: new Map(changed.map((w) => [w.path, w.body])), deletes: new Set(input.deletes.map((d) => d.path)) }
       for (const w of changed) if (isModulePath(w.path)) {
         const pm = parseModule(w.path, w.body)
         for (const e of pm.errors) add(w.path, 'X', e)
@@ -157,7 +203,6 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
           expected: 'a _module.md in a core directory only adds optional (hint-tier) fields', fix: 'remove `!`, values, min, max, int, unique and `## rules` from this file' })
       }
       const docs = changed.filter((w) => !isModulePath(w.path) && !w.path.endsWith('/AGENTS.md') && w.path !== 'AGENTS.md')
-      const mods = await loadModules(c, docs.map((w) => w.path), pending)
       const used = new Map<string, ModuleDef>()
       for (const w of docs) { const m = mods.get(w.path); if (m && m.tier === 'validating') used.set(m.path, m) }
       const clashes = new Map<string, Map<string, string>>()      // `${module}\0${field}` -> value -> existing path (outside this commit)
@@ -198,8 +243,9 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
       }
     }
 
+    const warnings: PathWarnings[] = [...warningsByPath].map(([path, warnings]) => ({ path, warnings }))
     if (found.length > 0) return fail(found, approvalPaths)
-    if (changed.length === 0 && input.deletes.length === 0) return { ok: true, unchanged, revisions: [] }
+    if (changed.length === 0 && input.deletes.length === 0) return { ok: true, unchanged, revisions: [], ...(warnings.length > 0 ? { warnings } : {}) }
 
     // ── write ──────────────────────────────────────────────────────────────────────────────────────────────
     const csId = newId('cs')
@@ -210,10 +256,18 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
       const prev = before?.revision ?? lastRev.get(w.path) ?? 0
       const rev = prev + 1
       const hash = sha256hex(w.body)
-      await c.query(
-        `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-         ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
-        [w.path, input.session, input.lang, rev, w.body, hash, deps.tokenize?.(w.body) ?? '', now])
+      const explicitAccess = internalOpts?.agentAccessByPath?.get(w.path)
+      if (explicitAccess !== undefined) {
+        await c.query(
+          `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at, agent_access) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)
+           ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at, agent_access = EXCLUDED.agent_access`,
+          [w.path, input.session, input.lang, rev, w.body, hash, deps.tokenize?.(w.body) ?? '', now, explicitAccess])
+      } else {
+        await c.query(
+          `INSERT INTO documents (path, session, lang, revision, body, body_hash, fts_tokens, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+           ON CONFLICT (path) DO UPDATE SET session = EXCLUDED.session, lang = EXCLUDED.lang, revision = EXCLUDED.revision, body = EXCLUDED.body, body_hash = EXCLUDED.body_hash, fts_tokens = EXCLUDED.fts_tokens, updated_at = EXCLUDED.updated_at`,
+          [w.path, input.session, input.lang, rev, w.body, hash, deps.tokenize?.(w.body) ?? '', now])
+      }
       await c.query(
         `INSERT INTO document_revisions (path, session, lang, revision, body, body_hash, prev_revision, change_type, changeset_id, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [w.path, input.session, input.lang, rev, w.body, hash, prev === 0 ? null : prev, before ? 'update' : 'create', csId, now])
@@ -231,7 +285,13 @@ export async function commit(raw: CommitInput, deps: DocDeps): Promise<CommitRes
       revisions.push({ path: d.path, revision: rev, change: 'delete' })
     }
     written = revisions
-    return { ok: true, changeset_id: csId, revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })), ...(unchanged.length > 0 ? { unchanged } : {}) }
+    return {
+      ok: true,
+      changeset_id: csId,
+      revisions: revisions.map((r) => ({ path: r.path, revision: r.revision })),
+      ...(unchanged.length > 0 ? { unchanged } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
   })
 
   if (out.ok && out.changeset_id !== undefined) await emitAll(deps, input.session, sid, out.changeset_id, written)

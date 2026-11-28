@@ -11,7 +11,7 @@ import { HubClient, isApiError } from '../../lib/api/client'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
 import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
-import { setupValue } from '../../lib/setup'
+import { checkServer, setupValue } from '../../lib/setup'
 import { AgentSetupChat } from './AgentSetupChat'
 
 type CheckState = { kind: 'idle' } | { kind: 'busy' } | { kind: 'ok'; devices: number } | { kind: 'fail'; code: string; step: 'health' | 'auth' }
@@ -24,11 +24,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const joinCodeRef = useRef<HTMLTextAreaElement | null>(null)
   const [joinName, setJoinName] = useState(() => (typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent) ? 'Mac' : ''))
   const [joinBusy, setJoinBusy] = useState(false)
+  const [joinError, setJoinError] = useState('')
+  const [saveBusy, setSaveBusy] = useState(false)
+  const [manualError, setManualError] = useState('')
 
   useEffect(() => {
     const initial = consumePendingConnectCode()
-    if (initial) setJoinCode(initial)
-    return subscribePendingConnectCode((next) => setJoinCode(next))
+    if (initial) { setJoinCode(initial); setJoinError('') }
+    return subscribePendingConnectCode((next) => { setJoinCode(next); setJoinError('') })
   }, [])
 
   const pasteJoinCode = async () => {
@@ -36,6 +39,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
       const text = await navigator.clipboard?.readText?.()
       if (typeof text === 'string' && text.trim()) {
         setJoinCode(text.trim())
+        setJoinError('')
         return
       }
       toast(t('scan.pasteEmpty'))
@@ -103,12 +107,23 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     }
   }
 
-  const save = () => {
-    if (normalized === null || !effectiveToken) return
-    docSync.reset()
-    setHub({ url: normalized, token: effectiveToken })
-    setToken('')
-    toast(t('live.server.join.ok'), { tone: 'ok' })
+  const save = async () => {
+    if (normalized === null || !effectiveToken || saveBusy) return
+    setManualError('')
+    setSaveBusy(true)
+    try {
+      const checked = await checkServer({ url: normalized, token: effectiveToken })
+      docSync.reset()
+      setHub(checked.hub)
+      setToken('')
+      setCheck({ kind: 'ok', devices: checked.devices })
+      toast(t('live.server.join.ok'), { tone: 'ok' })
+    } catch (e) {
+      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
+      const msg = errText(t, code)
+      setManualError(msg)
+      toast(msg, { tone: 'danger' })
+    } finally { setSaveBusy(false) }
   }
 
   const disconnect = () => {
@@ -120,26 +135,47 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     setPublicUrl(undefined)
     setDeployOpen(true)
     setCheck({ kind: 'idle' })
+    setJoinError('')
+    setManualError('')
     setBrowserStatus(null)
   }
 
   const join = async () => {
-    const parsed = parseConnectionCode(joinCode, window.location.protocol.startsWith('http') ? window.location.origin : undefined)
-    if (parsed === null) { toast(t('first.join.invalid'), { tone: 'danger' }); return }
+    setJoinError('')
+    const fallbackUrl = (url.trim() && url.trim() !== '/' ? url.trim() : '')
+      || (hub?.url && hub.url !== '/' ? hub.url : '')
+      || (typeof window !== 'undefined' && window.location.protocol.startsWith('http') ? window.location.origin : '')
+      || undefined
+    const parsed = parseConnectionCode(joinCode, fallbackUrl)
+    if (parsed === null) {
+      const msg = t('first.join.invalid')
+      setJoinError(msg)
+      toast(msg, { tone: 'danger' })
+      return
+    }
     setJoinBusy(true)
     try {
+      let nextHub: { url: string; token: string }
       if (window.aaSetup?.joinRemote) {
         const r = await setupValue(window.aaSetup.joinRemote({ url: parsed.url, code: parsed.code, deviceName: joinName.trim() || undefined }))
-        setHub(r.hub); setUrl(r.hub.url); toast(t('live.server.join.ok'), { tone: 'ok' })
+        nextHub = r.hub
       } else {
         const r = await exchangeConnectionCode(parsed, { deviceName: joinName.trim() || undefined, appVersion: '0.1.0' })
-        const next = { url: parsed.url, token: r.clientToken ?? r.deviceToken }
-        setHub(next); setUrl(next.url); toast(t('live.server.join.ok'), { tone: 'ok' })
+        nextHub = { url: parsed.url, token: r.clientToken ?? r.deviceToken }
       }
+      const checked = await checkServer(nextHub)
+      docSync.reset()
+      setHub(checked.hub)
+      setUrl(checked.hub.url === '' ? '/' : checked.hub.url)
       setJoinCode('')
-      setCheck({ kind: 'idle' })
+      setJoinError('')
+      setCheck({ kind: 'ok', devices: checked.devices })
+      toast(t('live.server.join.ok'), { tone: 'ok' })
     } catch (e) {
-      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+      const code = isApiError(e) ? e.code : (e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_NETWORK')
+      const msg = errText(t, code)
+      setJoinError(msg)
+      toast(msg, { tone: 'danger' })
     } finally { setJoinBusy(false) }
   }
 
@@ -244,7 +280,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               value={joinCode}
               disabled={joinBusy}
               placeholder={t('first.join.placeholder')}
-              onChange={(e) => setJoinCode(e.target.value)}
+              onChange={(e) => { setJoinCode(e.target.value); setJoinError('') }}
               aria-label={t('first.join.label')}
               autoCapitalize="off" autoCorrect="off" spellCheck={false}
             />
@@ -261,13 +297,14 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
             />
             <span className="settings-hint">{t('first.join.deviceNameHint')}</span>
           </label>
+          {joinError !== '' && <p className="settings-err" role="alert">{joinError}</p>}
           <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
-            <ScanCodeButton disabled={joinBusy} onResult={setJoinCode} />
+            <ScanCodeButton disabled={joinBusy} onResult={(v) => { setJoinCode(v); setJoinError('') }} />
             <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={joinBusy} onClick={() => void pasteJoinCode()}>
               {t('scan.paste')}
             </Button>
             <Button variant="primary" icon={Plug} disabled={joinBusy || joinCode.trim() === ''} onClick={() => void join()}>
-              {t('live.server.join.button')}
+              {joinBusy ? t('first.busy') : t('live.server.join.button')}
             </Button>
           </div>
         </div>
@@ -292,17 +329,18 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           <div className="settings-collapse-body stack gap-3">
             <div>
               <label className="field-label" htmlFor="hub-url">{t('live.server.url')}</label>
-              <input id="hub-url" className="input" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://hub.example.com" value={url} aria-invalid={urlBad} onChange={(e) => setUrl(e.target.value)} />
+              <input id="hub-url" className="input" inputMode="url" autoComplete="off" spellCheck={false} placeholder="https://hub.example.com" value={url} aria-invalid={urlBad} onChange={(e) => { setUrl(e.target.value); setManualError('') }} />
               <div className="settings-hint">{urlBad ? t('live.server.url.bad') : t('live.server.url.hint')}</div>
             </div>
             <div>
               <label className="field-label" htmlFor="hub-token">{t('live.server.token')}</label>
-              <input id="hub-token" className="input" type="password" autoComplete="off" spellCheck={false} value={token} placeholder={hub ? t('live.server.token.saved') : ''} onChange={(e) => setToken(e.target.value)} />
+              <input id="hub-token" className="input" type="password" autoComplete="off" spellCheck={false} value={token} placeholder={hub ? t('live.server.token.saved') : ''} onChange={(e) => { setToken(e.target.value); setManualError('') }} />
               <div className="settings-hint">{t('live.server.token.hint')}</div>
             </div>
+            {manualError !== '' && <p className="settings-err" role="alert">{manualError}</p>}
             <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
-              <Button disabled={!canAct || check.kind === 'busy'} onClick={() => void test({ url: normalized ?? '', token: effectiveToken })}>{t('live.server.test')}</Button>
-              <Button variant="primary" disabled={!canAct} onClick={save}>{t('live.server.save')}</Button>
+              <Button disabled={!canAct || saveBusy || check.kind === 'busy'} onClick={() => void test({ url: normalized ?? '', token: effectiveToken })}>{t('live.server.test')}</Button>
+              <Button variant="primary" disabled={!canAct || saveBusy} onClick={() => void save()}>{saveBusy ? t('first.busy') : t('live.server.save')}</Button>
             </div>
           </div>
         )}

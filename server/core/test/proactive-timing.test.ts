@@ -19,9 +19,9 @@ test('proactive timing: todos batch into one digest after morning brief; calenda
   try {
     let clock = at('2026-11-26T00:05:00+08:00')
     const now = () => clock
-    const policy = new ProactivitySettings(env.db, env.log, now)
-    const wakes = new ChiefWakes(env.db, env.log, now, policy)
-    const sched = new ProactiveScheduler({ db: env.db, log: env.log, wakes, policy, now })
+    const policy = new ProactivitySettings(env.db, env.core.hub.log, now)
+    const wakes = new ChiefWakes(env.db, env.core.hub.log, now, policy)
+    const sched = new ProactiveScheduler({ db: env.db, log: env.core.hub.log, wakes, policy, now })
 
     // Seed 3 open dated todos (overdue, today, tomorrow) + 1 calendar event at 07:15
     const sha = (s: string): string => createHash('sha256').update(s).digest('hex')
@@ -86,8 +86,8 @@ test('wakes.claim drops stale approval wakes, defers low-priority wakes during a
   try {
     let clock = at('2026-11-26T11:00:00+08:00')
     const now = () => clock
-    const policy = new ProactivitySettings(env.db, env.log, now)
-    const wakes = new ChiefWakes(env.db, env.log, now, policy)
+    const policy = new ProactivitySettings(env.db, env.core.hub.log, now)
+    const wakes = new ChiefWakes(env.db, env.core.hub.log, now, policy)
 
     // A session that was waiting_user but is now idle -> stale approval_waiting wake must be dropped at claim()
     await env.db.query(`INSERT INTO sessions(id,agent_id,state,kind,title,privacy,created_at,last_at) VALUES('ses_done','codex','idle','normal','Old','normal',$1,$1)`, [clock])

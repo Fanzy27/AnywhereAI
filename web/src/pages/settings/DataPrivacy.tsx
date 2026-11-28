@@ -1,9 +1,10 @@
-/** Settings > Data & privacy: real storage locations (desktop bridge) + honest document permission boundaries. */
+/** Settings > Data & privacy: real storage locations (desktop bridge), honest document zones, and Obsidian import. */
 import { useEffect, useState } from 'react'
-import { Button, Card, Pill, SectionHeader } from '../../ui'
+import { BrandIcon, Button, Card, Pill, SectionHeader } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useHub } from '../../lib/api'
+import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 
 type StorageKey = 'home' | 'vault' | 'workspace' | 'shellData'
 type Location = { path: string } | string
@@ -13,7 +14,7 @@ interface StorageBridge {
 }
 
 const storageBridge = () => (window as unknown as { aaStorage?: StorageBridge }).aaStorage
-const REAL_ZONES = ['open', 'system'] as const
+const REAL_ZONES = ['open', 'system', 'sealed'] as const
 
 export function DataPrivacy() {
   const t = useT()
@@ -26,6 +27,7 @@ export function DataPrivacy() {
   const [locked, setLocked] = useState<StorageKey[]>([])
   const [busyKey, setBusyKey] = useState<StorageKey | null>(null)
   const [serverUrl, setServerUrl] = useState<string | null>(null)
+  const [importOpen, setImportOpen] = useState(false)
 
   useEffect(() => {
     if (!window.aaSetup) return
@@ -99,11 +101,25 @@ export function DataPrivacy() {
       </Card>
 
       <Card className="settings-card">
+        <SectionHeader title={t('settings.data.move')} />
+        <div className="settings-action-row">
+          <div className="stack gap-1">
+            <strong>{t('settings.data.import')}</strong>
+            <span className="settings-hint">{t('settings.data.import.hint')}</span>
+          </div>
+          <Button variant="secondary" onClick={() => setImportOpen(true)}>
+            <BrandIcon brand="obsidian" variant="mono" size={16} />
+            <span>{t('settings.data.import.btn')}</span>
+          </Button>
+        </div>
+      </Card>
+
+      <Card className="settings-card">
         <SectionHeader title={t('settings.data.zones')} sub={t('settings.data.zones.sub')} />
         <ul className="settings-zones">
           {REAL_ZONES.map((z) => (
             <li key={z}>
-              <Pill tone={z === 'system' ? 'warn' : undefined}>{t(`settings.data.zone.${z}`)}</Pill>
+              <Pill tone={z === 'system' ? 'warn' : z === 'sealed' ? 'danger' : undefined}>{t(`settings.data.zone.${z}`)}</Pill>
               <div className="stack gap-1">
                 <span>{t(`settings.data.zone.${z}.what`)}</span>
                 <span className="settings-hint">{t(`settings.data.zone.${z}.who`)}</span>
@@ -112,6 +128,8 @@ export function DataPrivacy() {
           ))}
         </ul>
       </Card>
+
+      <ObsidianImportModal open={importOpen} onClose={() => setImportOpen(false)} />
     </div>
   )
 }
