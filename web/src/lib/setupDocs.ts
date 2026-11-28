@@ -27,7 +27,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
         `## ${zh ? '目标' : 'Goal'}`, '',
         `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, '',
         `## ${zh ? '下一步' : 'Next steps'}`, '',
-        `## ${zh ? '待办' : 'Open tasks'}`, '```query', `tasks project=${zh ? '第一个项目' : 'First project'}`, '```', '',
+        `## ${zh ? '待办' : 'Open tasks'}`, '```query', 'tasks project=self', '```', '',
         `## ${zh ? '近期日志' : 'Recent log'}`, ''].join('\n'),
     },
     daily: {
@@ -38,7 +38,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
         `## ${zh ? '收尾与明日' : 'Wrap-up & tomorrow'}`, '- ', ''].join('\n'),
     },
     note: {
-      path: 'inbox/start',
+      path: 'knowledge/start',
       body: ['---', 'type: note', `created: ${day}`, `summary: ${zh ? '一句摘要。' : 'One-line summary.'}`, '---', `# ${zh ? '第一篇笔记' : 'First note'}`, '',
         `## ${zh ? '核心结论' : 'Key takeaway'}`, '',
         `## ${zh ? '展开' : 'Details'}`, '',
@@ -59,7 +59,7 @@ export function setupDocuments(pack: PackId, lang: 'zh' | 'en', now = new Date()
         `## ${zh ? '待跟进' : 'Follow-ups'}`, ''].join('\n'),
     },
     paper: {
-      path: 'papers/start',
+      path: 'knowledge/papers/start',
       body: ['---', 'type: paper', `created: ${day}`, `summary: ${zh ? '一句话核心贡献。' : 'One-line core contribution.'}`, '---', `# ${zh ? '论文笔记' : 'Paper notes'}`, '',
         `## ${zh ? '一句话摘要' : 'One-line summary'}`, '',
         `## ${zh ? '元数据' : 'Metadata'}`, '',

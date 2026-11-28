@@ -188,7 +188,18 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
   const pm = text.match(/project=(.+?)(?=\s+\w+=|$)/); if (pm) kv.project = pm[1].trim()
   if (verb !== 'tasks') return <div className="docs-query docs-query-bad" role="alert">{t('docs.query.bad', { verb: verb || '∅' })}</div>
   const today = ymd(0), week = ymd(7)
-  let list: TodoItem[] = todos.filter((x) => (kv.project ? x.project === kv.project : true))
+  const scope = kv.scope === 'direct' ? 'direct' : 'subtree'
+  const matchesProject = (x: TodoItem, rawTarget: string): boolean => {
+    const targetPath = rawTarget === 'self' ? ctx?.docPath : (rawTarget.includes('/') ? rawTarget : ctx?.resolve(rawTarget)?.path)
+    if (targetPath) {
+      if (x.projectPath === targetPath) return true
+      if (scope === 'subtree' && x.projectAncestors?.includes(targetPath)) return true
+      if (scope === 'subtree' && x.doc?.path && (x.doc.path === targetPath || x.doc.path.startsWith(targetPath + '/'))) return true
+      if (rawTarget === 'self') return false
+    }
+    return x.project === rawTarget
+  }
+  let list: TodoItem[] = todos.filter((x) => (kv.project ? matchesProject(x, kv.project) : true))
   const done = kv.done ?? 'false'
   if (done !== 'any') list = list.filter((x) => x.done === (done === 'true'))
   if (kv.by) list = list.filter((x) => x.by === kv.by)
@@ -256,7 +267,7 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
   )
   function renderBlock(b: Block): ReactNode {
     switch (b.k) {
-      case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
+      case 'h': { const H = `h${Math.min(6, b.level + 1)}` as 'h2'; return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><H className={cx('docs-h', `docs-h${b.level}`)} data-heading-line={b.from}><Inline text={b.text} ctx={ctx} /></H></Maybe> }
       case 'p': return <Maybe mark={b.mark} from={b.from} to={b.to} ctx={ctx}><p className="docs-p">{b.lines.map((l, li) => <Fragment key={li}>{li > 0 && <br />}<Inline text={l} ctx={ctx} /></Fragment>)}</p></Maybe>
       case 'hr': return <hr className="hr" />
       case 'code': return <pre className="docs-pre scroll-x" tabIndex={live ? undefined : 0}><code>{b.text}</code></pre>

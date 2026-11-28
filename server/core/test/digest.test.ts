@@ -92,14 +92,17 @@ test('replayed turn_ended never creates a second row (same source replay, and a 
   assert.equal((await rows(sid)).length, 1)
 })
 
-test('turn_ended with no content and failed outcome; long reply is capped (head+tail) with reply_len kept', async () => {
+test('turn_ended with no content and failed outcome; long reply is capped (head+tail) with reply_len kept and rolling_summary updated', async () => {
   const sid = await newSession()
   const long = 'A'.repeat(3_000) + 'M'.repeat(14_000) + 'Z'.repeat(3_000)
   await run(sid, turnEvents(sid, { final: long }))
   const r = (await rows(sid))[0]
   assert.equal(r.reply_len, 20_000); assert.equal(r.reply_truncated, true)
-  assert.ok(r.reply_text.length <= 4_000, 'cap ' + String(r.reply_text.length)); assert.ok(r.reply_text.startsWith('AAAA')); assert.ok(r.reply_text.endsWith('ZZZZ')); assert.ok(r.reply_text.includes('…'))
-  assert.ok(r.reply_summary.length <= 300)
+  assert.ok(r.reply_text.length <= 16_000 && r.reply_text.length > 4_000, 'cap ' + String(r.reply_text.length))
+  assert.ok(r.reply_text.startsWith('AAAA')); assert.ok(r.reply_text.endsWith('ZZZZ')); assert.ok(r.reply_text.includes('…'))
+  assert.ok(r.reply_summary.length <= 1_000)
+  const head = (await env.db.query<{ rolling_summary: string | null }>(`SELECT rolling_summary FROM session_digest_head WHERE session_id=$1`, [sid])).rows[0]
+  assert.ok(head?.rolling_summary && head.rolling_summary.length > 0 && head.rolling_summary.length <= 1_500, 'rolling_summary must be computed')
   const sid2 = await newSession()
   await run(sid2, [e(sid2, 'turn_started'), e(sid2, 'turn_ended', { outcome: { kind: 'failed', failure: 'unknown', reason: 'boom' } })])
   assert.equal((await rows(sid2))[0].outcome, 'failed')
@@ -289,7 +292,7 @@ test('summariser: long text goes through the pluggable summariser; failure / tim
     await dv.append(sid, turnEvents(sid, { query: 'q'.repeat(500), final: 'long reply. '.repeat(100) }))
     await env2.core.chief.digest.idle()
     const r = (await q1(env2, `SELECT * FROM session_digest_entry WHERE session_id=$1`, [sid]))
-    assert.ok(r, 'entry written despite the failing summariser'); assert.ok(r.reply_summary.length <= 300 && r.reply_summary.endsWith('…')); assert.ok(r.query_summary.length <= 120)
+    assert.ok(r, 'entry written despite the failing summariser'); assert.ok(r.reply_summary.length <= 1_000 && r.reply_summary.endsWith('…')); assert.ok(r.query_summary.length <= 400)
     assert.equal((await q1(env2, `SELECT digest_state FROM session_digest_head WHERE session_id=$1`, [sid])).digest_state, 'degraded')
     assert.ok(Date.now() - t0 < 5_000)
     dv.close()
@@ -359,4 +362,49 @@ test('reconnect automatically pulls offline ledger entries without timeline chan
     assert.equal((await env.store.require(sid)).last_seq, before)
     assert.equal((await rows(sid))[0].reply_text, 'offline-only')
   } finally { dev.handlers.delete('node.session.digest_pull') }
+})
+
+test('worker sessions are excluded from DigestService and DailyDigest, while DailyDigest injects active projects and dedupe instructions', async () => {
+  const { DailyDigest } = await import('../src/digest/daily.ts')
+  const { commit } = await import('../src/docs/commit.ts')
+
+  const normalSid = await newSession({ title: '正常开发会话' })
+  // Create a monitor worker session (worker=true) with a completed turn
+  const workerSid = 'ses_worker_digest_test'
+  const now = Date.now()
+  await env.db.query(
+    `INSERT INTO sessions(id,agent_id,device_id,title,state,started_by,privacy,kind,worker,created_at,last_at)
+     VALUES($1,'ag_monitor',$2,'监控窗口 abcd1234','idle','chief','normal','normal',true,$3,$3)`,
+    [workerSid, devId, now],
+  )
+  await dev.append(workerSid, turnEvents(workerSid, { query: '信息源窗口噪声', texts: [], final: '已调用 window_skip' }).map((x) => ({ ...x, receivedAt: now })))
+  await dev.append(normalSid, turnEvents(normalSid, { query: '推进 Apollo 项目的飞书同步', texts: [], final: '完成了飞书群消息拉取与增量游标' }).map((x) => ({ ...x, receivedAt: now })))
+  await env.core.chief.idle()
+
+  // DigestService must not capture worker sessions or include them in general query()
+  assert.equal((await rows(workerSid)).length, 0, 'worker session turns must not be captured into session_digest_entry')
+  const general = await env.core.chief.digest.query({ limit: 50, detail: 'entries' })
+  assert.ok(general.items.some((i) => i.head.sessionId === normalSid))
+  assert.ok(!general.items.some((i) => i.head.sessionId === workerSid))
+
+  // Seed an active project doc so DailyDigest includes it for project-progress syncing
+  const seeded = await commit({
+    session: 'ui', lang: 'zh', source: 'human', description: 'seed project',
+    writes: [{
+      path: 'projects/apollo', base_revision: 0,
+      body: '---\ntype: project\ncreated: 2026-11-20\nstatus: active\nsummary: 实时信息流同步引擎\n---\n# Apollo\n\n## 目标\n完成多端同步。\n\n## 下一步\n打通飞书群拉取。\n\n## 待办\n- [ ] 补齐飞书增量游标\n\n## 近期日志\n- 2026-11-20：启动项目。\n',
+    }],
+  }, { db: env.db, log: env.hub.log })
+  assert.equal(seeded.ok, true, JSON.stringify(seeded))
+
+  const dd = new DailyDigest(env.db, env.hub.log, () => now)
+  await dd.update({ enabled: true, localTime: '00:00', timezone: 'Asia/Shanghai' })
+  const run = await dd.prepareRun()
+  assert.ok(run && run.prompt)
+  assert.match(run.prompt, /正常开发会话/)
+  assert.match(run.prompt, /飞书群消息拉取与增量游标/)
+  assert.doesNotMatch(run.prompt, /监控窗口 abcd1234/, 'worker sessions must never appear in daily digest prompt')
+  assert.match(run.prompt, /同步更新项目文档/)
+  assert.match(run.prompt, /严格防重复/)
+  assert.match(run.prompt, /projects\/apollo/)
 })

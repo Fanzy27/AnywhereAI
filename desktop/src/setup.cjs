@@ -9,6 +9,7 @@ const { randomBytes } = require("node:crypto"),
 const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { spawn } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
+const { scanSshHosts } = require('./ssh-config.cjs');
 // Product-published release artifacts (the Agent installs from these; users never fill URLs).
 const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://<your-server>/downloads/install-server.sh";
 const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://<your-server>/downloads/aa-core.tgz";
@@ -288,6 +289,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       const keySection = keys.length
         ? keys.map((k) => `- \`${k}\``).join("\n")
         : `- (No private keys detected in \`${sshDir}\` yet — help the user locate their \`.pem\` key or create one with \`ssh-keygen -t ed25519\`.)`;
+      const hosts = listSshHosts();
+      const sshConfigPath = path.join(sshDir, "config");
+      const hostSection = hosts.length
+        ? hosts.slice(0, 25).map((h) => {
+            const addr = `${h.user ? h.user + "@" : ""}${h.hostName}${h.port && h.port !== 22 ? ":" + h.port : ""}`;
+            const extra = [h.identityFile ? `key=${h.identityFile}` : "", h.hasProxy ? "proxy" : "", h.source !== "config" ? h.source : ""].filter(Boolean).join(", ");
+            return `- \`${h.alias}\` (${addr}${extra ? ` · ${extra}` : ""})`;
+          }).join("\n") + (hosts.length > 25 ? `\n- … and ${hosts.length - 25} more entries in \`${sshConfigPath}\`` : "")
+        : `- (No hosts configured in \`${sshConfigPath}\` yet.)`;
       const content = [
         "---",
         "name: anywhere-server-setup",
@@ -302,6 +312,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         "## Real Local Environment (Important)",
         `- Your process \`HOME\` is isolated inside the app runtime, NOT the user's real home directory.`,
         `- The user's **real home directory** is \`${realHome}\`, and their real SSH directory is \`${sshDir}\`. Always reference absolute paths under \`${sshDir}\` (never \`~/.ssh\`) when checking or passing \`-i\` to \`ssh\`.`,
+        `- When connecting to any SSH host alias from the user's SSH config, ALWAYS pass \`-F '${sshConfigPath}'\` to \`ssh\` so ProxyCommand / IdentityFile / Port / User are honored.`,
+        "- Local SSH hosts currently detected from `~/.ssh/config`:",
+        hostSection,
         "- Local SSH private keys currently detected:",
         keySection,
         "",
@@ -433,34 +446,33 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       target = "http://127.0.0.1:" + core.app.server.address().port;
       data.target = target;
       data.mode = "local";
+      await stopManager();
+      managerEnv.AA_HUB_URL = wsUrl(target);
+      if (!data.device) {
+        // Pair this computer once via /join so local mode creates ONE device row (with both device + full UI client tokens).
+        const c = await request(target, "/api/v1/pairing", { role: "device", scope: "full" }, data.adminToken);
+        const platform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
+        const joined = await request(target, "/api/v1/join", {
+          code: c.pairingCode,
+          deviceName: (require("node:os").hostname() || "AnywhereAI Desktop").slice(0, 120),
+          platform,
+          appVersion: app.getVersion(),
+        });
+        data.clientToken = joined.clientToken;
+        data.device = { deviceId: joined.deviceId };
+        save();
+        await manager.adoptDevice({ hubUrl: wsUrl(target), deviceId: joined.deviceId, deviceToken: joined.deviceToken });
+      }
       if (!data.clientToken) {
-        const c = await request(
-          target,
-          "/api/v1/pairing",
-          { role: "client", scope: "write" },
-          data.adminToken,
-        );
-        data.clientToken = (
-          await request(target, "/api/v1/pair", pairing(c.pairingCode, "web"))
-        ).deviceToken;
+        const c = await request(target, "/api/v1/pairing", { role: "client", scope: "full" }, data.adminToken);
+        data.clientToken = (await request(target, "/api/v1/pair", pairing(c.pairingCode, "web"))).deviceToken;
       }
       if (!data.agentToken) {
         const c = await request(target, '/api/v1/pairing', { role: 'client', scope: 'write', agent: true }, data.adminToken);
         data.agentToken = (await request(target, '/api/v1/pair', pairing(c.pairingCode, 'node'))).deviceToken;
       }
       save();
-      await stopManager();
       if (data.model) currentAdapters = await adapters();
-      managerEnv.AA_HUB_URL = wsUrl(target);
-      if (!data.device) {
-        const c = await request(
-          target,
-          "/api/v1/pairing",
-          { role: "device", scope: "write" },
-          data.adminToken,
-        );
-        await manager.pair({ code: c.pairingCode, hubUrl: wsUrl(target) });
-      }
       await manager.start();
       await waitOnline(manager);
       return { hub: hub(), deviceId: data.device?.deviceId };
@@ -552,23 +564,41 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
    * 返回安装卡 {url, deviceCode, clientCode}。只接受密钥登录；不落盘密码、不记录命令输出中的密钥。
    */
   async function provisionServer(input) {
+    const sshAlias = typeof input?.sshAlias === "string" ? input.sshAlias.trim() : "";
     const host = String(input?.host ?? "").trim();
-    const user = String(input?.user ?? "root").trim();
-    const port = Number(input?.port ?? 22);
-    const keyPath = String(input?.keyPath ?? "").trim();
+    const rawUser = typeof input?.user === "string" ? input.user.trim() : "";
+    const user = rawUser || (sshAlias ? "" : "root");
+    const hasPort = input?.port !== undefined && input?.port !== null && String(input.port).trim() !== "";
+    const port = hasPort ? Number(input.port) : (sshAlias ? undefined : 22);
+    const keyPath = typeof input?.keyPath === "string" ? input.keyPath.trim() : "";
     const installerUrl = String(input?.installerUrl ?? DEFAULT_SERVER_INSTALLER_URL).trim();
     const bundleUrl = String(input?.bundleUrl ?? DEFAULT_SERVER_BUNDLE_URL).trim();
     const domain = String(input?.domain ?? "").trim();
-    if (!/^[A-Za-z0-9.-]{1,253}$/.test(host)) throw new Error("E_VALIDATION");
-    if (!/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user)) throw new Error("E_VALIDATION");
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("E_VALIDATION");
-    const resolvedKey = keyPath.replace(/^~(?=\/)/, require("node:os").homedir());
-    if (!resolvedKey || !fs.existsSync(resolvedKey)) throw new Error("E_SSH_KEY_MISSING");
+    if (sshAlias) {
+      if (!/^[A-Za-z0-9._-]{1,128}$/.test(sshAlias) || sshAlias.startsWith("-")) throw new Error("E_SERVER_ADDRESS");
+    } else {
+      if (!/^[A-Za-z0-9.:-]{1,253}$/.test(host) || host.startsWith("-")) throw new Error("E_SERVER_ADDRESS");
+    }
+    if (user && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user)) throw new Error("E_SSH_USER");
+    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("E_VALIDATION");
+    const homeDir = app.getPath("home") || require("node:os").homedir();
+    const resolvedKey = keyPath ? keyPath.replace(/^~(?=\/)/, homeDir) : "";
+    if (resolvedKey && !fs.existsSync(resolvedKey)) throw new Error("E_SSH_KEY_MISSING");
+    if (!sshAlias && !resolvedKey) throw new Error("E_SSH_KEY_MISSING");
     const urlish = (v) => /^https?:\/\/[^\s"'`]{4,2048}$/.test(v);
     if (!urlish(installerUrl)) throw new Error("E_VALIDATION");
     if (!urlish(bundleUrl)) throw new Error("E_VALIDATION");
     if (domain && !/^[A-Za-z0-9.-]{1,253}$/.test(domain)) throw new Error("E_VALIDATION");
-    const common = ["-i", resolvedKey, "-p", String(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15"];
+    const sshConfigPath = path.join(homeDir, ".ssh", "config");
+    const common = [
+      ...(sshAlias && fs.existsSync(sshConfigPath) ? ["-F", sshConfigPath] : []),
+      ...(resolvedKey ? ["-i", resolvedKey] : []),
+      ...(port !== undefined ? ["-p", String(port)] : []),
+      ...(sshAlias && user ? ["-l", user] : []),
+      "-o", "BatchMode=yes",
+      "-o", "StrictHostKeyChecking=accept-new",
+      "-o", "ConnectTimeout=15",
+    ];
     const exec = (args, timeoutMs = 30 * 60_000) => new Promise((resolve, reject) => {
       const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
       let out = "", err = "";
@@ -578,14 +608,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
       child.on("error", (e) => { clearTimeout(timer); reject(e); });
       child.on("close", (code) => { clearTimeout(timer); code === 0 ? resolve({ out, err }) : reject(Object.assign(new Error("E_SSH_FAILED"), { output: err.slice(-2000), code })) });
     });
-    const target = `${user}@${host}`;
-    await exec([...common, target, "sudo -n true"], 60_000).catch((e) => { throw Object.assign(new Error("E_SSH_SUDO"), { output: e.output }) });
+    const sshTarget = sshAlias || `${user}@${host}`;
+    await exec([...common, sshTarget, "sudo -n true"], 60_000).catch((e) => { throw Object.assign(new Error("E_SSH_SUDO"), { output: e.output }) });
     const cmd = [
       "set -euo pipefail",
       `curl -fsSL '${installerUrl}' -o /tmp/aa-install.sh`,
       `sudo -n bash /tmp/aa-install.sh --bundle '${bundleUrl}'` + (domain ? ` --domain '${domain}'` : "") + " --print-json",
     ].join(" && ");
-    const result = await exec([...common, target, cmd]);
+    const result = await exec([...common, sshTarget, cmd]);
     const lines = result.out.trim().split(/\r?\n/).reverse();
     for (const line of lines) {
       try {
@@ -595,11 +625,18 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     }
     throw Object.assign(new Error("E_INSTALL_NO_CARD"), { output: result.out.slice(-2000) });
   }
+  function listSshHosts() {
+    try {
+      return scanSshHosts(app.getPath("home") || require("node:os").homedir());
+    } catch {
+      return [];
+    }
+  }
   function listSshKeys() {
     try {
-      const sshDir = path.join(require("node:os").homedir(), ".ssh");
+      const sshDir = path.join(app.getPath("home") || require("node:os").homedir(), ".ssh");
       if (!fs.existsSync(sshDir)) return [];
-      const ignore = /^(known_hosts.*|authorized_keys.*|config|environment|rc|agent.*|\..*)$/i;
+      const ignore = /^(known_hosts.*|authorized_keys.*|config(\..*)?|.*_config|.*\.conf|.*\.bak.*|environment|rc|agent.*|cm-.*|\..*)$/i;
       const entries = fs.readdirSync(sshDir, { withFileTypes: true })
         .filter((e) => e.isFile() && !e.name.endsWith(".pub") && !ignore.test(e.name))
         .map((e) => e.name);
@@ -637,6 +674,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         ...(data.device?.deviceId ? { deviceId: data.device.deviceId } : {}),
         agents: await scanAgents(),
         sshKeys: listSshKeys(),
+        sshHosts: listSshHosts(),
         ...(data.clientToken ? { hub: hub() } : {}),
         model: data.model
           ? {
@@ -854,7 +892,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     load();
     const rawKey = typeof i?.key === "string" ? i.key.trim() : "";
     const url = i ? validateUrl(i.url) : "";
-    const effectiveKey = rawKey || (data.model && data.model.key ? data.model.key : "");
+    const effectiveKey = rawKey || (data.model && data.model.url === url && data.model.key ? data.model.key : "");
     const rawModels = Array.isArray(i?.models)
       ? [...new Set(i.models.map((m) => (typeof m === "string" ? m.trim() : "")).filter((m) => m && m.length <= 200))]
       : [];
@@ -1111,6 +1149,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
     startLocal: local,
     connectRemote: remote,
     scanAgents,
+    scanSshHosts: async () => listSshHosts(),
     configureModel,
     listModels,
     enableAgents,

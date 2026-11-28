@@ -23,6 +23,8 @@ import { registerDocSync } from './sync.ts'
 import { markGuideRead } from './guides.ts'
 import { ApprovalStore } from './approvals.ts'
 import { syncMemoryAtlas } from './memory.ts'
+import { createFolder, deleteFolder, listFolders } from './folders.ts'
+import { movePath, type MoveFailCode } from './move.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
 import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type CommitFail, type DocEventSink } from './types.ts'
 
@@ -36,10 +38,14 @@ const RevertParam = z.object({ changeset_id: z.string().min(1).max(100) })
 const RevertBody = z.object({ session: SessionStr.default('ui') })
 const AccessQuery = z.object({ path: DocPath })
 const AccessBody = z.object({ path: DocPath, access: z.enum(['open', 'read', 'none']) })
+const FolderCreateBody = z.object({ path: DocPath })
+const FolderDeleteBody = z.object({ path: DocPath, recursive: z.boolean().default(false), session: SessionStr.default('ui') })
+const MoveBody = z.object({ from: DocPath, to: DocPath, kind: z.enum(['auto', 'doc', 'folder']).default('auto'), session: SessionStr.default('ui'), lang: Lang.optional(), description: z.string().max(500).optional() })
 const MarkReadBody = z.object({ sessionId: SessionStr, session: SessionStr, guidePath: DocPath })
 const ApprovalBody = z.object({ session: SessionStr, items: z.array(z.object({ path: DocPath, body: z.string().max(MAX_BODY_CHARS).nullable() })).min(1).max(200), ttlSeconds: z.number().int().min(10).max(3_600).default(600) })
 
 const FAIL_STATUS: Record<CommitFail['code'], number> = { E_CONFLICT: 409, E_GUIDE_UNREAD: 428, E_CORE_LOCKED: 403, E_AGENT_ACCESS: 403, E_SHARD_PATH: 422, E_DOC_INVALID: 422, E_APPROVAL_REQUIRED: 428, E_DOC_NOT_FOUND: 404 }
+const MOVE_FAIL_STATUS: Record<MoveFailCode, number> = { E_VALIDATION: 400, E_DOC_NOT_FOUND: 404, E_MOVE_EXISTS: 409, E_MOVE_CYCLE: 422, E_CORE_LOCKED: 403, E_TREE_DEPTH: 422 }
 
 /**
  * Decode a doc path from a Fastify wildcard param (`*`).
@@ -116,6 +122,36 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
   app.post('/api/v1/docs/memory/refresh', async (req) => {
     await auth(req, { write: true, scope: 'write' })
     return await syncMemoryAtlas(deps, { createIfMissing: true })
+  })
+
+  app.get('/api/v1/docs/folders', async (req) => {
+    await auth(req)
+    return { folders: await listFolders(d.hub.db) }
+  })
+
+  app.post('/api/v1/docs/folders', async (req, reply) => {
+    await auth(req, { write: true, scope: 'write' })
+    const b = parse(FolderCreateBody, req.body)
+    const r = await createFolder(d.hub.db, b.path, d.now)
+    if (!r.ok) void reply.status(r.code === 'E_CORE_LOCKED' ? 403 : r.code === 'E_CONFLICT' ? 409 : 400)
+    return r
+  })
+
+  app.delete('/api/v1/docs/folders', async (req, reply) => {
+    const { human } = await auth(req, { write: true, scope: 'write' })
+    humanOnly(human, 'deleting folders')
+    const b = parse(FolderDeleteBody, req.body ?? req.query ?? {})
+    const r = await deleteFolder(d.hub.db, b.path, { recursive: b.recursive, session: b.session, deps })
+    if (!r.ok) void reply.status(r.code === 'E_CORE_LOCKED' ? 403 : r.code === 'E_NOT_FOUND' ? 404 : r.code === 'E_CONFLICT' ? 409 : 400)
+    return r
+  })
+
+  app.post('/api/v1/docs/move', async (req, reply) => {
+    const { human } = await auth(req, { write: true, scope: 'write' })
+    const b = parse(MoveBody, req.body)
+    const r = await movePath({ ...b, source: human ? 'human' : 'agent' }, deps)
+    if (!r.ok) void reply.status(MOVE_FAIL_STATUS[r.code])
+    return r
   })
 
   app.post('/api/v1/docs/approvals', async (req) => {

@@ -17,6 +17,7 @@ import { TicketStore } from '../auth/tickets.ts'
 import { leases } from '../store/leases.ts'
 import { newId } from '../util/ids.ts'
 import { resolveMonitorBot, MONITOR_BOT_NAME } from '../extract/worker.ts'
+import { resolveReporterBot, REPORTER_BOT_NAME } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 
 /**
@@ -96,6 +97,8 @@ export class Hub {
   rules: import('../chief/rules.ts').Rules | undefined
   /** Dual-placement information source connector manager (cloud 24/7 + local_device). */
   sources: import('../sources/manager.ts').SourceConnectorManager | undefined
+  /** Periodic report worker runner (daily / weekly / monthly reports via built-in 报告员 bot). */
+  reports: import('../reports/runner.ts').PeriodicReportRunner | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -641,7 +644,9 @@ export class Hub {
    * platform's own tools (`writes:false, permissionMode:'read'` never triggers `node.lease.acquire`).
    */
   async createBot(params: ParamsOf<'node.bot.create'>): Promise<{ agent: AgentDecl; session: SessionMeta }> {
-    if (params.name.trim() === MONITOR_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
+    const trimmed = params.name.trim()
+    if (trimmed === MONITOR_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
+    if (trimmed === REPORTER_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
     const deviceId = await this.botHostDevice()
     const created = await this.callDevice(deviceId, 'node.bot.create', params)
     await this.rememberBotAgent(deviceId, created.agent)
@@ -675,6 +680,10 @@ export class Hub {
     const monitorBot = await resolveMonitorBot(this.db, this, this.cfg)
     if (params.agentId === monitorBot?.agentId || (agent.kind === 'server-bot' && agent.name === MONITOR_BOT_NAME)) {
       throw new ProtocolError('E_CONFLICT', 'the built-in monitor bot cannot be deleted')
+    }
+    const reporterBot = await resolveReporterBot(this.db, this, this.cfg)
+    if (params.agentId === reporterBot?.agentId || (agent.kind === 'server-bot' && agent.name === REPORTER_BOT_NAME)) {
+      throw new ProtocolError('E_CONFLICT', 'the built-in reporter bot cannot be deleted')
     }
     if (agent.kind !== 'server-bot') throw new ProtocolError('E_VALIDATION', 'only a Bot can be deleted this way', { kind: agent.kind })
     const rows = (await this.db.query<{ id: string }>(

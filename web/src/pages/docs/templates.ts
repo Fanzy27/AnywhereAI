@@ -8,7 +8,7 @@
 
 import { renderMemorySeedDoc } from '../../../../packages/docs/src/docSchemas.ts'
 
-export type TemplateId = 'note' | 'project' | 'daily' | 'person' | 'paper' | 'memory' | 'guide' | 'blank'
+export type TemplateId = 'note' | 'project' | 'project-log' | 'project-decisions' | 'daily' | 'person' | 'paper' | 'memory' | 'guide' | 'blank'
 
 export interface DocTemplate {
   id: TemplateId
@@ -34,7 +34,21 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
     type: 'project',
     labelKey: 'docs.tpl.project',
     descKey: 'docs.tpl.project.desc',
-    body: (title, date) => `${frontmatter('project', date, ['status: 进行中', 'summary: '])}# ${title}\n\n## 目标\n\n（1–3 句话说明场景、核心问题与成功标准。）\n\n## 关键思路与难点\n\n- 核心难点：\n- 关键方案 / 相对优势：\n\n## 下一步\n\n1. 当下最具体的第一步（≤ 3 条）\n\n## 待办\n\n- [ ] 第一项具体任务 @prio(high)\n\n\`\`\`query\ntasks project=${title}\n\`\`\`\n\n## 近期日志\n\n- ${date}：立项。\n`,
+    body: (title, date) => `${frontmatter('project', date, ['status: 进行中', 'summary: '])}# ${title}\n\n## 目标\n\n（1–3 句话说明场景、核心问题与成功标准。）\n\n## 关键思路与难点\n\n- 核心难点：\n- 关键方案 / 相对优势：\n\n## 下一步\n\n1. 当下最具体的第一步（≤ 3 条）\n\n## 待办\n\n- [ ] 第一项具体任务 @prio(high)\n\n\`\`\`query\ntasks project=self\n\`\`\`\n\n## 近期日志\n\n- ${date}：立项。\n`,
+  },
+  {
+    id: 'project-log',
+    type: 'project-log',
+    labelKey: 'docs.tpl.projectLog',
+    descKey: 'docs.tpl.projectLog.desc',
+    body: (title, date) => `${frontmatter('project-log', date, ['summary: '])}# ${title}\n\n## 日志\n\n### ${date}\n- **结论**：\n- **细节与数据**：\n`,
+  },
+  {
+    id: 'project-decisions',
+    type: 'project-decisions',
+    labelKey: 'docs.tpl.projectDecisions',
+    descKey: 'docs.tpl.projectDecisions.desc',
+    body: (title, date) => `${frontmatter('project-decisions', date, ['summary: '])}# ${title}\n\n## 决策\n\n### ${date} · 决策主题\n- **背景**：\n- **结论**：\n- **放弃的备选与理由**：\n`,
   },
   {
     id: 'daily',
@@ -85,3 +99,22 @@ export const DOC_TEMPLATES: readonly DocTemplate[] = [
 ]
 
 export const templateById = (id: TemplateId): DocTemplate => DOC_TEMPLATES.find((t) => t.id === id) ?? DOC_TEMPLATES[0]!
+
+/** Context-smart ordering of quick in-place templates for a given document path (never moves the file). */
+export function suggestedTemplatesFor(docPath: string): readonly DocTemplate[] {
+  const parts = docPath.split('/')
+  const top = parts[0] ?? ''
+  let order: TemplateId[]
+  if (top === 'projects' && parts.length >= 3) {
+    order = ['project', 'project-log', 'project-decisions', 'note', 'paper']
+  } else if (top === 'projects') {
+    order = ['project', 'note', 'project-log', 'project-decisions']
+  } else if (docPath.includes('/papers/') || top === 'papers' || top === 'research') {
+    order = ['paper', 'note', 'project']
+  } else if (top === 'people') {
+    order = ['person', 'note']
+  } else {
+    order = ['note', 'project', 'paper', 'person', 'project-log', 'project-decisions']
+  }
+  return order.map((id) => templateById(id))
+}

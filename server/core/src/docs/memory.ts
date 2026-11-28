@@ -9,7 +9,7 @@
  *      every agent a fast, rich, up-to-date map of directories, summaries, active projects, people, notes,
  *      todos, and recent journal entries.
  */
-import { MEMORY_PATH, mergeMemoryAtlas, type Lang } from '@anywhereai/docs'
+import { MEMORY_PATH, mergeMemoryAtlas, buildProjectTree, projectStatusRank, isClosedProjectStatus, type Lang, type ProjectTreeNode } from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { commit, onDocCommitted, SYSTEM_SESSION, type DocDeps } from './commit.ts'
@@ -17,14 +17,6 @@ import { loadStructure, type DocStructure, type StructureDoc } from '../extract/
 
 const isMetaPath = (p: string): boolean =>
   p === 'AGENTS.md' || p.endsWith('/AGENTS.md') || p === '_module.md' || p.endsWith('/_module.md')
-
-const statusRank = (status?: string): number => {
-  const s = (status ?? '').toLowerCase()
-  if (s === 'active' || s === 'in_progress' || s === 'doing' || s === '进行中') return 0
-  if (s === 'paused' || s === 'hold' || s === 'blocked' || s === '暂停') return 1
-  if (s === 'done' || s === 'completed' || s === 'archived' || s === '已完成') return 3
-  return 2
-}
 
 const link = (d: Pick<StructureDoc, 'path' | 'title'>): string =>
   d.title && d.title !== d.path ? `[[${d.path}|${d.title}]]` : `[[${d.path}]]`
@@ -43,26 +35,23 @@ export function buildVaultAtlasMarkdown(
 
   const contentDocs = s.docs.filter((d) => !isMetaPath(d.path) && d.zone !== 'system' && d.path !== MEMORY_PATH)
   const openTodos = s.todoDocs.reduce((acc, t) => acc + (t.openCount ?? 0), 0)
-  const projectRoots = contentDocs
-    .filter((d) => d.path.startsWith('projects/') && d.path.split('/').length === 2)
-    .sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.path.localeCompare(b.path))
-  const projectSubs = new Map<string, StructureDoc[]>()
-  for (const d of contentDocs) {
-    if (!d.path.startsWith('projects/')) continue
-    const parts = d.path.split('/')
-    if (parts.length <= 2) continue
-    const owner = `${parts[0]}/${parts[1]}`
-    const list = projectSubs.get(owner) ?? []
-    list.push(d)
-    projectSubs.set(owner, list)
+  const projectTree = buildProjectTree(contentDocs)
+  const activeProjects = projectTree.filter((n) => projectStatusRank(n.doc.status) === 0).length
+  const projectMemberPaths = new Set<string>()
+  const collectProjectPaths = (nodes: ProjectTreeNode<StructureDoc>[]) => {
+    for (const n of nodes) {
+      projectMemberPaths.add(n.doc.path)
+      for (const sd of n.subdocs) projectMemberPaths.add(sd.path)
+      collectProjectPaths(n.subprojects)
+    }
   }
-  const activeProjects = projectRoots.filter((p) => statusRank(p.status) === 0).length
+  collectProjectPaths(projectTree)
 
   const out: string[] = []
   out.push(
     zh
-      ? `> 目录 ${String(s.dirs.length)} 个 · 文档 ${String(contentDocs.length)} 篇 · 进行中项目 ${String(activeProjects)} 个 · 未完成待办 ${String(openTodos)} 项（系统自动维护，请勿手改此标记内区域）`
-      : `> ${String(s.dirs.length)} dirs · ${String(contentDocs.length)} docs · ${String(activeProjects)} active projects · ${String(openTodos)} open todos (auto-maintained; do not edit inside these markers)`,
+      ? `> 目录 ${String(s.dirs.length)} 个 · 文档 ${String(contentDocs.length)} 篇 · 进行中顶层项目 ${String(activeProjects)} 个 · 未完成待办 ${String(openTodos)} 项（系统自动维护，请勿手改此标记内区域）`
+      : `> ${String(s.dirs.length)} dirs · ${String(contentDocs.length)} docs · ${String(activeProjects)} active top-level projects · ${String(openTodos)} open todos (auto-maintained; do not edit inside these markers)`,
   )
   out.push('')
 
@@ -71,31 +60,37 @@ export function buildVaultAtlasMarkdown(
   out.push(zh ? '| 目录 | 说明 | 篇数 | 规则 |' : '| Directory | Purpose | Docs | Guide |')
   out.push('|---|---|---|---|')
   for (const dir of s.dirs) {
-    const guideMark = dir.hasGuide ? (zh ? `\`${dir.dir}/AGENTS.md\`` : `\`${dir.dir}/AGENTS.md\``) : '—'
+    const guideMark = dir.hasGuide ? `\`${dir.dir}/AGENTS.md\`` : '—'
     out.push(`| \`${dir.dir}/\`（${dir.label}） | ${dir.purpose.replace(/\|/g, '｜')} | ${String(dir.docCount)} | ${guideMark} |`)
   }
 
-  // 2. Projects (primary cockpits + their owned sub-documents)
-  if (projectRoots.length > 0) {
+  // 2. Projects (recursive tree: top-level projects -> nested sub-projects -> attached sub-docs)
+  if (projectTree.length > 0) {
     out.push('')
-    out.push(zh ? `### 项目目录（${String(projectRoots.length)}）` : `### Projects (${String(projectRoots.length)})`)
-    for (const p of projectRoots.slice(0, maxProjects)) {
+    out.push(zh ? `### 项目目录（${String(projectTree.length)}）` : `### Projects (${String(projectTree.length)})`)
+    const renderProjectNode = (node: ProjectTreeNode<StructureDoc>, indent: number) => {
+      const pad = '  '.repeat(indent)
+      const p = node.doc
+      const subTag = indent > 0 ? (zh ? '（子项目）' : ' (sub-project)') : ''
       const status = p.status ? ` [${p.status}]` : ''
       const summary = p.summary ? ` — ${p.summary}` : ''
       const todoTag = p.openTodos && p.openTodos > 0 ? (zh ? ` · 待办 ${String(p.openTodos)} 项` : ` · ${String(p.openTodos)} open`) : ''
-      out.push(`- ${link(p)}${status}${summary}${todoTag}`)
-      if (p.nextStep) out.push(`  - ${zh ? '下一步' : 'Next'}: ${p.nextStep}`)
-      const subs = (projectSubs.get(p.path) ?? []).sort((a, b) => a.path.localeCompare(b.path))
-      if (subs.length > 0) {
-        const subText = subs.map((sd) => `${link(sd)}（${sd.type}）`).join(zh ? '、' : ', ')
-        out.push(`  - ${zh ? '子文档' : 'Sub-docs'}: ${subText}`)
+      out.push(`${pad}- ${link(p)}${subTag}${status}${summary}${todoTag}`)
+      if (p.nextStep && !isClosedProjectStatus(p.status)) {
+        out.push(`${pad}  - ${zh ? '下一步' : 'Next'}: ${p.nextStep}`)
       }
-      if (p.headings && p.headings.length > 0) {
-        out.push(`  - ${zh ? '章节' : 'Sections'}: ${p.headings.slice(0, 6).join(' / ')}`)
+      if (node.subdocs.length > 0) {
+        const subText = node.subdocs.map((sd) => `${link(sd)}（${sd.type}）`).join(zh ? '、' : ', ')
+        out.push(`${pad}  - ${zh ? '子文档' : 'Sub-docs'}: ${subText}`)
       }
+      if (indent === 0 && p.headings && p.headings.length > 0) {
+        out.push(`${pad}  - ${zh ? '章节' : 'Sections'}: ${p.headings.slice(0, 6).join(' / ')}`)
+      }
+      for (const child of node.subprojects) renderProjectNode(child, indent + 1)
     }
-    if (projectRoots.length > maxProjects) {
-      out.push(zh ? `- … 另有 ${String(projectRoots.length - maxProjects)} 个项目` : `- … and ${String(projectRoots.length - maxProjects)} more projects`)
+    for (const root of projectTree.slice(0, maxProjects)) renderProjectNode(root, 0)
+    if (projectTree.length > maxProjects) {
+      out.push(zh ? `- … 另有 ${String(projectTree.length - maxProjects)} 个项目` : `- … and ${String(projectTree.length - maxProjects)} more projects`)
     }
   }
 
@@ -113,10 +108,10 @@ export function buildVaultAtlasMarkdown(
     }
   }
 
-  // 4. Research / Areas / Notes / Knowledge / Custom directories (grouped by top-level dir)
+  // 4. Knowledge / Literature / Areas / Custom directories (grouped by top-level dir; excludes project trees already listed)
   const otherGroups = new Map<string, StructureDoc[]>()
   for (const d of contentDocs) {
-    if (d.zone === 'project' || d.zone === 'people' || d.zone === 'journal' || d.path.startsWith('calendar/') || d.path === 'inbox/tasks') continue
+    if (projectMemberPaths.has(d.path) || d.zone === 'people' || d.zone === 'journal' || d.path.startsWith('calendar/') || d.path === 'inbox/tasks') continue
     const slash = d.path.indexOf('/')
     const top = slash > 0 ? d.path.slice(0, slash) : '(root)'
     const list = otherGroups.get(top) ?? []

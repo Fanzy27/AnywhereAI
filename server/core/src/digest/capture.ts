@@ -17,7 +17,7 @@ class TextCollector {
   private head = ''
   private tail = ''
   static readonly HEAD = LIMITS.digest.replyText
-  static readonly TAIL = 800
+  static readonly TAIL = 3_200
   add(s: string): void {
     this.len += s.length
     if (this.head.length < TextCollector.HEAD) this.head += s.slice(0, TextCollector.HEAD - this.head.length)

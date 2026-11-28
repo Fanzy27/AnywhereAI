@@ -7,7 +7,8 @@ import type { Reminders } from '../reminders/service.ts'
 import type { DailyDigest } from '../digest/daily.ts'
 import type { ProactivitySettings } from './proactivity.ts'
 import type { Rules } from './rules.ts'
-import { localParts, localDayStart } from '../digest/daily.ts'
+import type { PeriodicReportRunner } from '../reports/runner.ts'
+import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
 
 export class ProactiveScheduler {
   private timer: ReturnType<typeof setInterval> | undefined
@@ -19,9 +20,10 @@ export class ProactiveScheduler {
   private readonly daily: DailyDigest | undefined
   private readonly policy: ProactivitySettings | undefined
   private readonly rules: Rules | undefined
+  private readonly reports: PeriodicReportRunner | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; reports?: PeriodicReportRunner; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.reports = o.reports; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -46,6 +48,7 @@ export class ProactiveScheduler {
       await this.approvalTick(settings)
       await this.taskStallTick(settings)
       await this.rhythmsTick(today, tz, settings)
+      if (this.reports) await this.reports.sweep(this.now())
       if (this.rules) { for (const a of await this.rules.fireDue(this.now(), tz, { lookbackMs: 120_000 })) await this.wakes.enqueue(a) }
     } finally { this.busy = false }
   }
@@ -62,7 +65,7 @@ export class ProactiveScheduler {
     }
   }
 
-  /** P1-5: morning/evening/weekly briefs (hidden prompts, once per date/week). */
+  /** P1-5: morning/evening/daily/weekly/monthly periodic reports (worker sessions when enabled, else Chief wake fallback). */
   private async rhythmsTick(today: string, tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
     const now = this.now()
@@ -74,25 +77,77 @@ export class ProactiveScheduler {
       const at = (h ?? 0) * 60 + (m ?? 0)
       return at > 0 && mins >= at && mins <= at + window
     }
+    const useWorkers = this.reports?.enabled === true
+
     const morning = briefs.morning
     if (morning?.enabled !== false && due(morning?.time ?? '08:30')) {
-      await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 4 * 3_600_000,
-        text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后给用户写一份今天（${today}）的简报。先用一句话加粗概括今天最重要的事，再按紧急程度分点列出今天到期或需要处理的待办和日程（最多 5 条）；有逾期的单独标出。如果今天确实没有需要提醒的事项，用一句话轻松问候即可。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接阅读，不要加“已完成早间简报”这类过程汇报，也不要在正文写内部路径或编号。`,
-        payload: { date: today, timezone: tz } })
+      if (useWorkers && this.reports) {
+        await this.reports.dispatchReport({ reportKind: 'morning_brief', date: today, timezone: tz, dedupeKey: `morning_brief:${today}` })
+      } else {
+        await this.wakes.enqueue({ kind: 'morning_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:morning`, expiresAt: now + 4 * 3_600_000,
+          text: `早间简报（系统定时任务，不是用户的话）：请用原生 read 读取 journal/AGENTS.md、今天和昨天的日记、inbox/tasks，然后给用户写一份今天（${today}）的简报。先用一句话加粗概括今天最重要的事，再按紧急程度分点列出今天到期或需要处理的待办和日程（最多 5 条）；有逾期的单独标出。如果今天确实没有需要提醒的事项，用一句话轻松问候即可。**不要修改任何文档，尤其不要写 journal/日记**。你的回复就是简报本身，用户会直接阅读，不要加“已完成早间简报”这类过程汇报，也不要在正文写内部路径或编号。`,
+          payload: { date: today, timezone: tz } })
+      }
     }
+
     const evening = briefs.evening
     if (evening?.enabled === true && due(evening?.time ?? '21:30')) {
-      await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
-        text: `晚间收尾（系统定时任务，不是用户的话）：请先用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节）。完成后用两三句简洁自然的话告诉用户今天的主线和明天第一步；不要只回复“已完成”，也不要在正文写内部路径或编号。`,
-        payload: { date: today, timezone: tz } })
+      if (useWorkers && this.reports) {
+        await this.reports.dispatchReport({ reportKind: 'evening_brief', date: today, timezone: tz, dedupeKey: `evening_brief:${today}` })
+      } else {
+        const dayStartMs = localDayStart(today, tz)
+        await this.wakes.enqueue({ kind: 'evening_brief', priority: 65, hidden: true, dedupeKey: `brief:${today}:evening`, expiresAt: now + 4 * 3_600_000,
+          text: `晚间收尾（系统定时任务，不是用户的话）：请先调用 agent_digest（since=${String(dayStartMs)}）查看今天各设备与 Agent 的会话摘要，并用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md 和今天的日记，总结今天完成、未完成和需要跟进的内容，合并更新到当天日记的「记录」与「收尾与明日」章节（务必保留用户原文及「今日重点 / 记录」必填章节，且不要与用户手记或已有日报重复）。若今日会话对某个已有项目有实质性推进且项目文档尚未记录，请先完整读取 projects/AGENTS.md 与对应项目文档全文，严格去重（用户手记或早些时候其他 Agent 已记过的事项绝不重复追加，状态变化优先原地更新）后再同步更新。完成后用两三句简洁自然的话告诉用户今天的主线、明天第一步以及顺手更新的项目文档（用 [[路径|标题]] 链接）；不要只回复“已完成”，也不要在正文写裸文件路径或内部编号。`,
+          payload: { date: today, timezone: tz } })
+      }
     }
+
+    // Daily digest routed into the same daily worker session when periodic report workers are enabled
+    if (useWorkers && this.reports && this.daily) {
+      const ds = await this.daily.get()
+      if (ds.enabled) {
+        const dLocal = localParts(now, ds.timezone)
+        if (dLocal.date !== ds.lastRunDate && dLocal.time >= ds.localTime && await this.reports.isAvailable()) {
+          const claimed = await this.daily.claimDueDate()
+          if (claimed) {
+            await this.reports.dispatchReport({
+              reportKind: 'daily_digest',
+              date: claimed.date,
+              timezone: claimed.timezone,
+              dedupeKey: `daily_digest:${claimed.date}`,
+            })
+          }
+        }
+      }
+    }
+
     const weekly = briefs.weekly
     const weekday = weekly?.weekday ?? 0
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay()
     if (weekly?.enabled !== false && dow === weekday && due(weekly?.time ?? '20:00')) {
-      await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 6 * 3_600_000,
-        text: `周复盘（系统定时任务，不是用户的话）：请先用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（type: review-week，含「本周推进 / 卡点与教训 / 下周主线」，保留用户原文）。完成后用三到五句结构清晰的话总结本周主线、关键进展和下周重点，引用复盘文档时可用 [[路径|文档标题]] 方便用户直达，不要写裸文件路径。`,
-        payload: { date: today, timezone: tz } })
+      const wk = isoWeekKey(today)
+      if (useWorkers && this.reports) {
+        await this.reports.dispatchReport({ reportKind: 'weekly_review', date: today, timezone: tz, dedupeKey: `weekly_review:${wk}` })
+      } else {
+        await this.wakes.enqueue({ kind: 'weekly_review', priority: 65, hidden: true, dedupeKey: `brief:${today}:weekly`, expiresAt: now + 6 * 3_600_000,
+          text: `周复盘（系统定时任务，不是用户的话）：请先用原生 read 完整读取根 AGENTS.md、journal/AGENTS.md、本周日记和任务文档，按指南生成一份本周复盘（type: review-week，含「本周推进 / 卡点与教训 / 下周主线」，保留用户原文）。完成后用三到五句结构清晰的话总结本周主线、关键进展和下周重点，引用复盘文档时可用 [[路径|文档标题]] 方便用户直达，不要写裸文件路径。`,
+          payload: { date: today, timezone: tz, periodKey: wk } })
+      }
+    }
+
+    const monthly = briefs.monthly
+    const dom = monthly?.dayOfMonth ?? 'last'
+    const dayNum = Number(today.slice(8, 10))
+    const isMonthlyDay = dom === 'last' ? isLastDayOfMonth(today) : dayNum === dom
+    if (monthly?.enabled !== false && isMonthlyDay && due(monthly?.time ?? '20:30')) {
+      const ym = monthKey(today)
+      if (useWorkers && this.reports) {
+        await this.reports.dispatchReport({ reportKind: 'monthly_review', date: today, timezone: tz, dedupeKey: `monthly_review:${ym}` })
+      } else {
+        await this.wakes.enqueue({ kind: 'monthly_review', priority: 65, hidden: true, dedupeKey: `brief:${ym}:monthly`, expiresAt: now + 8 * 3_600_000,
+          text: `月复盘（系统定时任务，不是用户的话）：请先用原生 read 读取根 AGENTS.md、journal/AGENTS.md、本月周复盘与关键项目文档，生成本月（${ym}）复盘文档（type: review-month），总结本月核心成果、项目演进、关键洞察与下月重点，并用结构清晰的内容向用户完整呈现，引用文档用 [[路径|标题]]。`,
+          payload: { date: today, timezone: tz, periodKey: ym } })
+      }
     }
   }
 

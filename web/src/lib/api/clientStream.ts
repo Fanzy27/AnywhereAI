@@ -54,6 +54,8 @@ export class ClientEventStream {
   state: ClientStreamState = 'idle'
   /** Last time the hub accepted the mux (drives "last connected hh:mm"). */
   liveAt: number | null = null
+  /** Last time any bytes/heartbeats/frames arrived on the active mux (drives stall watchdogs). */
+  lastActivityAt: number | null = null
   /** Frames dropped because they did not parse / validate (diagnostics only). */
   invalid = 0
 
@@ -182,7 +184,10 @@ export class ClientEventStream {
       return
     }
     if (this.stopped || this.paused || epoch !== this.epoch) return
-    const h = await openFetchSse(url, { headers: { authorization: `Bearer ${token}` } })
+    const h = await openFetchSse(url, {
+      headers: { authorization: `Bearer ${token}` },
+      onActivity: () => { if (epoch === this.epoch) this.lastActivityAt = Date.now() },
+    })
     if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
     if (!h.ok) {
       const auth = h.status === 401 || h.status === 403
@@ -199,10 +204,12 @@ export class ClientEventStream {
     this.attempt = 0
     this.everLive = true
     this.liveAt = Date.now()
+    this.lastActivityAt = this.liveAt
     this.setState('live')
   }
 
   private async handle(type: string, data: string | undefined): Promise<void> {
+    this.lastActivityAt = Date.now()
     let raw: unknown
     try { raw = JSON.parse(data ?? '') } catch { this.invalid++; return }
     const proto = await this.protocol()

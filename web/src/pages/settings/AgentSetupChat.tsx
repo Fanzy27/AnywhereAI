@@ -2,19 +2,21 @@
  * Agent-first server configuration panel (used in both Settings › Server and Onboarding):
  * 1. Primary: hand setup off to an interactive AI Agent (desktop DSH assistant, connected Anywhere Chief,
  *    or a ready-to-paste prompt for the user's local terminal AI Agent like Claude Code / Codex).
- * 2. Secondary (desktop): one-click automated SSH installer via `window.aaSetup.provisionServer` + `joinRemote`,
- *    with auto-detected `~/.ssh` keys, clear 4-step progress, and one-click handoff to the chat Agent on errors.
+ * 2. Auto-scanned local SSH hosts (`~/.ssh/config`): pick any existing server to target either the
+ *    Agent-guided deployment (recommended) or the one-click automated SSH installer below.
+ * 3. Secondary (desktop): one-click automated SSH installer via `window.aaSetup.provisionServer` + `joinRemote`,
+ *    supporting both `~/.ssh/config` host aliases and manual IP/user/port/key input.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { KeyRound, Loader2, MessageSquare, Network, Wrench } from 'lucide-react'
-import { Bot, Check, Copy, Globe, Server, AiMark } from '../../ui/icons'
+import { Bot, Check, Copy, Globe, RefreshCw, Search, Server, AiMark } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { Button, Pill, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
-import { setupValue } from '../../lib/setup'
+import { setupValue, type SshHostEntry } from '../../lib/setup'
 import { setHub, useHub, type HubConfig } from '../../lib/api'
 import { errText } from '../../features/live/errors'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
@@ -26,42 +28,57 @@ export interface AgentSetupChatProps {
   onConnected?: (hub: HubConfig) => void | Promise<void>
 }
 
-function buildBundledDshPrompt(lang: 'zh' | 'en', opts: { host: string; user: string; keyPath: string; domain: string; error?: string }) {
+interface TargetPromptInfo {
+  sshAlias?: string
+  host: string
+  user: string
+  port: string
+  keyPath: string
+  domain: string
+  error?: string
+}
+
+function formatTargetLines(lang: 'zh' | 'en', opts: TargetPromptInfo): string[] {
   const details: string[] = []
+  if (opts.sshAlias?.trim()) {
+    details.push(lang === 'zh'
+      ? `- 本机 SSH 配置别名：\`${opts.sshAlias.trim()}\`（连接时请使用 \`ssh -F <用户主目录>/.ssh/config ${opts.sshAlias.trim()}\`）`
+      : `- Local SSH config alias: \`${opts.sshAlias.trim()}\` (connect via \`ssh -F <userHome>/.ssh/config ${opts.sshAlias.trim()}\`)`)
+  }
   if (opts.host.trim()) details.push(lang === 'zh' ? `- 服务器地址：${opts.host.trim()}` : `- Server host: ${opts.host.trim()}`)
   if (opts.user.trim()) details.push(lang === 'zh' ? `- SSH 用户名：${opts.user.trim()}` : `- SSH user: ${opts.user.trim()}`)
+  if (opts.port.trim() && opts.port.trim() !== '22') details.push(lang === 'zh' ? `- SSH 端口：${opts.port.trim()}` : `- SSH port: ${opts.port.trim()}`)
   if (opts.keyPath.trim()) details.push(lang === 'zh' ? `- SSH 私钥路径：${opts.keyPath.trim()}` : `- SSH private key: ${opts.keyPath.trim()}`)
   if (opts.domain.trim()) details.push(lang === 'zh' ? `- 域名：${opts.domain.trim()}` : `- Domain: ${opts.domain.trim()}`)
+  return details
+}
 
+function buildBundledDshPrompt(lang: 'zh' | 'en', opts: TargetPromptInfo) {
+  const details = formatTargetLines(lang, opts)
   if (lang === 'zh') {
     return [
       '请使用 `anywhere-server-setup` 技能，一步步帮我配置并部署我的 AnywhereAI 个人服务器。',
-      ...(details.length ? ['', '我目前已填的信息：', ...details] : []),
+      ...(details.length ? ['', '我希望部署到以下服务器（或请先帮我核对连通性）：', ...details] : []),
       ...(opts.error ? ['', `刚才自动安装遇到报错：${opts.error}，请先帮我排查并修复。`] : []),
     ].join('\n')
   }
   return [
     'Please use the `anywhere-server-setup` skill to walk me through configuring and deploying my personal AnywhereAI server.',
-    ...(details.length ? ['', 'Current details:', ...details] : []),
+    ...(details.length ? ['', 'Target server details (please verify connectivity first):', ...details] : []),
     ...(opts.error ? ['', `Automated install failed with: ${opts.error}. Please diagnose and fix this first.`] : []),
   ].join('\n')
 }
 
-function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: { host: string; user: string; keyPath: string; domain: string; error?: string }) {
-  const details: string[] = []
-  if (opts.host.trim()) details.push(lang === 'zh' ? `- 服务器地址：${opts.host.trim()}` : `- Server host: ${opts.host.trim()}`)
-  if (opts.user.trim()) details.push(lang === 'zh' ? `- SSH 用户名：${opts.user.trim()}` : `- SSH user: ${opts.user.trim()}`)
-  if (opts.keyPath.trim()) details.push(lang === 'zh' ? `- SSH 私钥路径：${opts.keyPath.trim()}` : `- SSH private key: ${opts.keyPath.trim()}`)
-  if (opts.domain.trim()) details.push(lang === 'zh' ? `- 域名：${opts.domain.trim()}` : `- Domain: ${opts.domain.trim()}`)
-
+function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: TargetPromptInfo) {
+  const details = formatTargetLines(lang, opts)
   if (lang === 'zh') {
     return [
       '请帮我完成 AnywhereAI 个人服务器的配置与部署：',
-      ...(details.length ? ['', '我目前填写的信息：', ...details] : []),
+      ...(details.length ? ['', '我希望部署到以下服务器：', ...details] : []),
       ...(opts.error ? ['', `刚才自动安装遇到报错：${opts.error}，请优先帮我排查并修复。`] : []),
       '',
       '请按顺序帮我处理：',
-      '1. 如果我还没提供服务器或私钥，先帮我检查本机 ~/.ssh 可用密钥，或告诉我怎么准备一台 1-2GB 内存的 Linux 服务器。',
+      '1. 如果我还没指定服务器或私钥，先帮我扫描本机 ~/.ssh/config 与 ~/.ssh 可用密钥，或告诉我怎么准备一台 1-2GB 内存的 Linux 服务器。',
       '2. 测试 SSH 连通性与免密 sudo 权限（如有问题先帮我修复）。',
       '3. 在服务器上下载并执行 AnywhereAI 安装脚本（`install-server.sh --print-json`），按情况配好 HTTPS（域名自动 Caddy 或无域名 IP/隧道方案）。',
       '4. 验证服务健康状态，并把最终生成的「服务器地址|连接码」（电脑与手机连接码）清晰发给我。',
@@ -69,11 +86,11 @@ function buildExternalAgentPrompt(lang: 'zh' | 'en', opts: { host: string; user:
   }
   return [
     'Please help me configure and deploy my personal AnywhereAI server:',
-    ...(details.length ? ['', 'Current details:', ...details] : []),
+    ...(details.length ? ['', 'Target server details:', ...details] : []),
     ...(opts.error ? ['', `Automated install failed with: ${opts.error}. Please diagnose and fix this first.`] : []),
     '',
     'Please walk through:',
-    '1. If I have not provided a server or key yet, inspect my local ~/.ssh keys or guide me to prepare a 1–2 GB Linux server.',
+    '1. If I have not picked a server or key yet, inspect my local ~/.ssh/config hosts and ~/.ssh keys, or guide me to prepare a 1–2 GB Linux server.',
     '2. Verify SSH connectivity and passwordless sudo (and help fix any issues).',
     '3. Download and run the AnywhereAI server installer (`install-server.sh --print-json`), configuring HTTPS (Caddy with domain, or IP/tunnel fallback).',
     '4. Verify server health and return the final `serverUrl|connectionCode` (for desktop and mobile) so I can connect immediately.',
@@ -87,9 +104,16 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const bridge = window.aaSetup
   const desktop = Boolean(bridge)
 
+  const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
+  const [sshScanning, setSshScanning] = useState(false)
+  const [sshQuery, setSshQuery] = useState('')
+  const [sshExpanded, setSshExpanded] = useState(false)
+  const [selectedAlias, setSelectedAlias] = useState<string>('')
+
   const [host, setHost] = useState('')
   const [user, setUser] = useState('root')
-  const [keyPath, setKeyPath] = useState('~/.ssh/id_ed25519')
+  const [port, setPort] = useState('22')
+  const [keyPath, setKeyPath] = useState('')
   const [domain, setDomain] = useState('')
   const [sshKeys, setSshKeys] = useState<string[]>([])
   const [modelConfigured, setModelConfigured] = useState<boolean | null>(null)
@@ -104,7 +128,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   const [card, setCard] = useState<{ url: string; deviceCode: string; clientCode: string } | null>(null)
   const [connected, setConnected] = useState(false)
 
-  // Auto-detect local SSH keys and desktop model readiness on mount.
+  // Auto-detect local SSH config hosts, SSH keys, and desktop model readiness on mount.
   useEffect(() => {
     if (!bridge) return
     let live = true
@@ -112,11 +136,55 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       if (!live) return
       const keys = s.sshKeys ?? []
       setSshKeys(keys)
-      if (keys.length > 0) setKeyPath((cur) => (cur === '~/.ssh/id_ed25519' && !keys.includes(cur) ? keys[0] : cur))
+      if (keys.length > 0) setKeyPath((cur) => (cur === '' ? keys[0] : cur))
+      if (Array.isArray(s.sshHosts)) setSshHosts(s.sshHosts)
       setModelConfigured(Boolean(s.model?.configured))
     }).catch(() => undefined)
     return () => { live = false }
   }, [bridge])
+
+  const rescanSsh = async () => {
+    if (!bridge?.scanSshHosts || sshScanning) return
+    setSshScanning(true)
+    try {
+      const hosts = await setupValue(bridge.scanSshHosts())
+      setSshHosts(hosts)
+    } catch { /* keep previous list */ } finally {
+      setSshScanning(false)
+    }
+  }
+
+  const pickSshHost = (entry: SshHostEntry) => {
+    setError('')
+    if (selectedAlias === entry.alias) {
+      setSelectedAlias('')
+      return
+    }
+    setSelectedAlias(entry.alias)
+    setHost(entry.hostName)
+    setUser(entry.user || 'root')
+    setPort(String(entry.port ?? 22))
+    setKeyPath(entry.identityFile ?? '')
+  }
+
+  const clearSelectedHost = () => {
+    setSelectedAlias('')
+    if (!keyPath && sshKeys.length > 0) setKeyPath(sshKeys[0])
+  }
+
+  const filteredSshHosts = useMemo(() => {
+    const q = sshQuery.trim().toLowerCase()
+    if (!q) return sshHosts
+    return sshHosts.filter((h) =>
+      h.alias.toLowerCase().includes(q)
+      || h.hostName.toLowerCase().includes(q)
+      || (h.user && h.user.toLowerCase().includes(q))
+      || h.source.toLowerCase().includes(q),
+    )
+  }, [sshHosts, sshQuery])
+
+  const visibleSshHosts = sshQuery.trim() || sshExpanded ? filteredSshHosts : filteredSshHosts.slice(0, 6)
+  const selectedEntry = sshHosts.find((h) => h.alias === selectedAlias)
 
   // Gentle stage indicator while SSH installation runs (gives clear feedback during the 3-8 min install).
   useEffect(() => {
@@ -127,6 +195,16 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     return () => { window.clearTimeout(t1); window.clearTimeout(t2) }
   }, [busy])
 
+  const currentPromptInfo = (errContext?: string): TargetPromptInfo => ({
+    ...(selectedAlias ? { sshAlias: selectedAlias } : {}),
+    host,
+    user,
+    port,
+    keyPath,
+    domain,
+    ...(errContext ? { error: errContext } : {}),
+  })
+
   const openChatAgent = async (errContext?: string) => {
     setAgentError('')
     setAgentNeedModel(false)
@@ -136,7 +214,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
       try {
         const opened = await setupValue(bridge.openAssistant({ purpose: 'server-setup' }))
         setHub(opened.hub)
-        prefillDraft(opened.sessionId, buildBundledDshPrompt(lang, { host, user, keyPath, domain, error: errContext }))
+        prefillDraft(opened.sessionId, buildBundledDshPrompt(lang, currentPromptInfo(errContext)))
         if (onOpenAssistant) onOpenAssistant(opened.sessionId)
         else go?.('chat', opened.sessionId)
       } catch (e) {
@@ -150,25 +228,31 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
     }
 
     if (hub && go) {
-      prefillDraft(CHIEF_SESSION, buildExternalAgentPrompt(lang, { host, user, keyPath, domain, error: errContext }))
+      prefillDraft(CHIEF_SESSION, buildExternalAgentPrompt(lang, currentPromptInfo(errContext)))
       go('chat', CHIEF_SESSION)
     }
   }
 
   const copyPromptForAgent = async (errContext?: string) => {
-    const prompt = buildExternalAgentPrompt(lang, { host, user, keyPath, domain, error: errContext })
+    const prompt = buildExternalAgentPrompt(lang, currentPromptInfo(errContext))
     if (await copyText(prompt)) toast(t('serverSetup.agentHero.copied'), { tone: 'ok' })
     else toast(t('live.err.E_INTERNAL'), { tone: 'danger' })
   }
 
   const start = async () => {
     if (!bridge?.provisionServer) { setError('E_DESKTOP_REQUIRED'); return }
-    if (!/^[A-Za-z0-9.-]{1,253}$/.test(host.trim())) { setError('E_SERVER_ADDRESS'); return }
-    if (!/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user.trim())) { setError('E_SSH_USER'); return }
+    const usingAlias = Boolean(selectedAlias)
+    if (!usingAlias && !/^[A-Za-z0-9.:-]{1,253}$/.test(host.trim())) { setError('E_SERVER_ADDRESS'); return }
+    if (user.trim() && !/^(root|[a-z_][a-z0-9_-]{0,31})$/.test(user.trim())) { setError('E_SSH_USER'); return }
+    const portNum = port.trim() ? Number(port.trim()) : 22
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) { setError('E_VALIDATION'); return }
     setBusy(true); setError(''); setCard(null); setConnected(false); setStage(1)
     try {
       const result = await setupValue(bridge.provisionServer({
-        host: host.trim(), user: user.trim() || 'root', keyPath: keyPath.trim() || '~/.ssh/id_ed25519',
+        ...(usingAlias ? { sshAlias: selectedAlias } : { host: host.trim() }),
+        ...(user.trim() ? { user: user.trim() } : {}),
+        ...(port.trim() ? { port: portNum } : {}),
+        ...(keyPath.trim() ? { keyPath: keyPath.trim() } : {}),
         ...(domain.trim() ? { domain: domain.trim() } : {}),
       }))
       setCard(result)
@@ -189,10 +273,11 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
   }
 
   const steps = ['serverSetup.step1', 'serverSetup.step2', 'serverSetup.step3', 'serverSetup.step4'] as const
+  const canAutoInstall = !busy && (Boolean(selectedAlias) || Boolean(host.trim()))
 
   return (
     <div className="agent-setup">
-      {/* 1. Primary hero: Interactive AI Agent setup */}
+      {/* 1. Primary hero: Interactive AI Agent setup (always highest priority) */}
       <div className="agent-setup-hero">
         <div className="agent-setup-hero-head">
           <span className="agent-setup-hero-mark" aria-hidden><AiMark size={18} strokeWidth={1.9} /></span>
@@ -204,6 +289,19 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
             <p className="settings-hint">{t('serverSetup.agentHero.sub')}</p>
           </div>
         </div>
+
+        {selectedEntry && (
+          <div className="ssh-selected-bar">
+            <Server size={14} aria-hidden />
+            <span className="grow">
+              {t('serverSetup.ssh.targetSelected', {
+                alias: selectedEntry.alias,
+                addr: `${selectedEntry.user ? `${selectedEntry.user}@` : ''}${selectedEntry.hostName}${selectedEntry.port && selectedEntry.port !== 22 ? `:${selectedEntry.port}` : ''}`,
+              })}
+            </span>
+            <button type="button" className="model-picker-setdef" onClick={clearSelectedHost}>{t('serverSetup.ssh.clearTarget')}</button>
+          </div>
+        )}
 
         <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
           {desktop && (
@@ -226,7 +324,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
             </Button>
           )}
           <Button
-            variant={desktop || (hub && go) ? 'ghost' : 'primary'}
+            variant={desktop || (hub && go) ? 'secondary' : 'primary'}
             icon={Copy}
             onClick={() => void copyPromptForAgent()}
           >
@@ -240,7 +338,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
             {(onConfigureModel || go) && (
               <Button
                 size="sm"
-                variant="ghost"
+                variant="secondary"
                 icon={Wrench}
                 onClick={() => { if (onConfigureModel) onConfigureModel(); else go?.('settings', 'agents') }}
               >
@@ -253,7 +351,85 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
         {!desktop && <p className="settings-hint">{t('serverSetup.agentHero.browserNote')}</p>}
       </div>
 
-      {/* 2. Desktop-only: One-click automated SSH installer (no LLM API required) */}
+      {/* 2. Desktop: Auto-scanned local SSH hosts (~/.ssh/config) — feeds both Agent setup above & one-click SSH below */}
+      {desktop && (
+        <div className="ssh-hosts-panel">
+          <div className="stack gap-1">
+            <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                <strong className="agent-setup-form-title">{t('serverSetup.ssh.title')}</strong>
+                {sshHosts.length > 0 && <Pill>{t('serverSetup.ssh.count', { n: sshHosts.length })}</Pill>}
+              </div>
+              {bridge?.scanSshHosts && (
+                <Button size="sm" variant="ghost" icon={RefreshCw} disabled={sshScanning || busy} onClick={() => void rescanSsh()}>
+                  {sshScanning ? t('serverSetup.ssh.scanning') : t('serverSetup.ssh.rescan')}
+                </Button>
+              )}
+            </div>
+            <p className="settings-hint">{t('serverSetup.ssh.sub')}</p>
+          </div>
+
+          {sshHosts.length === 0 ? (
+            <p className="settings-hint">{t('serverSetup.ssh.empty')}</p>
+          ) : (
+            <>
+              {sshHosts.length > 6 && (
+                <div className="model-picker-search">
+                  <Search size={14} aria-hidden />
+                  <input
+                    type="search"
+                    className="input"
+                    value={sshQuery}
+                    placeholder={t('serverSetup.ssh.searchPh')}
+                    aria-label={t('serverSetup.ssh.searchPh')}
+                    onChange={(e) => setSshQuery(e.target.value)}
+                  />
+                </div>
+              )}
+              <div className="ssh-host-grid" role="group" aria-label={t('serverSetup.ssh.title')}>
+                {visibleSshHosts.map((h) => {
+                  const active = selectedAlias === h.alias
+                  const addr = `${h.user ? `${h.user}@` : ''}${h.hostName}${h.port && h.port !== 22 ? `:${h.port}` : ''}`
+                  return (
+                    <button
+                      key={h.alias}
+                      type="button"
+                      className={cx('ssh-host-card', active && 'is-on')}
+                      aria-pressed={active}
+                      disabled={busy}
+                      onClick={() => pickSshHost(h)}
+                    >
+                      <div className="row between gap-2" style={{ alignItems: 'center', width: '100%' }}>
+                        <span className="row gap-2" style={{ minWidth: 0, alignItems: 'center' }}>
+                          <Server size={14} aria-hidden className="faint" style={{ flex: 'none' }} />
+                          <strong className="clamp-1">{h.alias}</strong>
+                        </span>
+                        {active && <Check size={14} strokeWidth={2.4} aria-hidden className="ssh-host-check" />}
+                      </div>
+                      <code className="ssh-host-addr clamp-1">{addr}</code>
+                      <div className="row gap-1 wrap">
+                        {h.hasProxy && <span className="model-picker-tag">{t('serverSetup.ssh.proxy')}</span>}
+                        {h.identityFile && <span className="model-picker-tag">{h.identityFile.split('/').pop()}</span>}
+                        {h.source !== 'config' && <span className="model-picker-tag">{h.source}</span>}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+              {filteredSshHosts.length === 0 && <p className="settings-hint">{t('serverSetup.ssh.searchEmpty')}</p>}
+              {!sshQuery.trim() && filteredSshHosts.length > 6 && (
+                <div>
+                  <Button size="sm" variant="ghost" onClick={() => setSshExpanded((v) => !v)}>
+                    {sshExpanded ? t('serverSetup.ssh.collapse') : t('serverSetup.ssh.showAll', { n: filteredSshHosts.length })}
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 3. Desktop-only: One-click automated SSH installer (no LLM API required) */}
       {desktop && (
         <div className="agent-setup-form-card">
           <div className="stack gap-1">
@@ -286,8 +462,16 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
           <div className="agent-setup-form-grid">
             <label className="agent-setup-field is-wide">
               <span className="field-label">{t('serverSetup.host')}</span>
-              <input className="input" value={host} disabled={busy} placeholder="203.0.113.10 / hub.example.com" onChange={(e) => setHost(e.target.value)} />
-              <span className="settings-hint">{t('serverSetup.hostHint')}</span>
+              <input
+                className="input"
+                value={host}
+                disabled={busy}
+                placeholder="203.0.113.10 / hub.example.com"
+                onChange={(e) => { setHost(e.target.value); if (selectedAlias) setSelectedAlias('') }}
+              />
+              <span className="settings-hint">
+                {selectedAlias ? t('serverSetup.ssh.usingAlias', { alias: selectedAlias }) : t('serverSetup.hostHint')}
+              </span>
             </label>
             <label className="agent-setup-field">
               <span className="field-label">{t('serverSetup.user')}</span>
@@ -295,9 +479,14 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
               <span className="settings-hint">{t('serverSetup.userHint')}</span>
             </label>
             <label className="agent-setup-field">
+              <span className="field-label">{t('live.server.agent.port')}</span>
+              <input className="input num" inputMode="numeric" value={port} disabled={busy} placeholder="22" onChange={(e) => setPort(e.target.value)} />
+              <span className="settings-hint">{t('serverSetup.portHint')}</span>
+            </label>
+            <label className="agent-setup-field is-wide">
               <span className="field-label">{t('serverSetup.key')}</span>
-              <input className="input" value={keyPath} disabled={busy} placeholder="~/.ssh/id_ed25519" onChange={(e) => setKeyPath(e.target.value)} />
-              <span className="settings-hint">{t('serverSetup.keyHint')}</span>
+              <input className="input" value={keyPath} disabled={busy} placeholder={selectedAlias ? t('serverSetup.ssh.keyOptionalPh') : '~/.ssh/id_ed25519'} onChange={(e) => setKeyPath(e.target.value)} />
+              <span className="settings-hint">{selectedAlias ? t('serverSetup.ssh.keyOptionalHint') : t('serverSetup.keyHint')}</span>
             </label>
             {sshKeys.length > 0 && (
               <div className="agent-setup-keys is-wide">
@@ -373,7 +562,7 @@ export function AgentSetupChat({ go, onOpenAssistant, onConfigureModel, onConnec
 
           <div className="agent-setup-actions">
             <span className="settings-hint">{t('serverSetup.privacy')}</span>
-            <Button variant="primary" disabled={busy || !host.trim()} onClick={() => void start()}>
+            <Button variant="primary" disabled={!canAutoInstall} onClick={() => void start()}>
               {busy ? t('serverSetup.running') : t('serverSetup.start')}
             </Button>
           </div>

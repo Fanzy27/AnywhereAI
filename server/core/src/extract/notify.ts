@@ -17,9 +17,9 @@ export function emitTaskCandidate(events: ChiefEvents | undefined, candidate: Ca
   const src = sourceName === undefined ? '' : `（来源：${sourceName}）`
   const summary = [
     `监控员提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
-    '请先调用 candidates_pending 查看完整目标与证据（必要时用 source_query 补看前后消息）；',
-    '【决策前必须先查文档库】用原生 read/glob/grep 查阅相关项目、人物、知识、日记与待办文档（如 inbox/tasks、projects/、people/、knowledge/），充分了解上下文、已有进度和是否重复；',
-    '再决定：加入待办（candidate_to_todo(..., apply=true) 或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（完成后 candidate_resolve(outcome="done")）、高风险/需派其他 Agent 则 proposal_create、已处理/无需处理则 candidate_resolve(outcome="dismissed")。',
+    '请调用 candidates_pending 一次看完当前所有待处理候选与证据（若该候选已处理或列表为空，简短带过勿重复展开；必要时用 source_query 补看前后消息）；',
+    '【决策前必须先查文档库】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档（如 inbox/tasks、projects/、people/、knowledge/），核实是否与用户相关、已有进度及是否重复；',
+    '再决定：加入待办（candidate_to_todo(..., apply=true) 或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（含复杂知识/文档沉淀，完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
   ].join('').slice(0, 1_000)
   events.emit({
     kind: 'task_candidate',

@@ -6,6 +6,8 @@ export const DEFAULT_BOT_ROLE = 'AnywhereAI Bot'
 export const CHIEF_BOT_NAME = 'Chief'
 export const MONITOR_BOT_NAME = '监控员'
 export const MONITOR_BOT_BRIEF = '信息源监控员'
+export const REPORTER_BOT_NAME = '报告员'
+export const REPORTER_BOT_BRIEF = '定期报告员'
 /** The platform tools every Bot must see once its Anywhere MCP server is mounted. */
 export const ANYWHERE_MCP_TOOL = 'mcp__anywhere__agent_list'
 
@@ -266,6 +268,73 @@ export async function ensureMonitorBot({
 }
 
 /**
+ * Request a restricted reporter-bot MCP token (and tool-policy registration) from Core using the Chief's token.
+ * Best-effort: returns `undefined` when the hub is temporarily unreachable so `refresh()` can retry later.
+ */
+export async function provisionReporterBotToken({ hubUrl, chiefToken, agentId, fetchImpl = fetch } = {}) {
+  if (typeof hubUrl !== 'string' || hubUrl === '' || typeof chiefToken !== 'string' || chiefToken === '' || typeof agentId !== 'string' || agentId === '') {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/reporter-bot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + chiefToken },
+      body: JSON.stringify({ agentId }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    return typeof out?.token === 'string' && out.token !== '' ? out.token : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Ensure the built-in `报告员` Bot exists in DS-Bot on a Chief host and obtain its restricted Anywhere MCP token.
+ * Idempotent across host restarts: reuses an existing `报告员` Bot (`configuredBotId` or `name === '报告员'`).
+ */
+export async function ensureReporterBot({
+  api,
+  provider = '',
+  defaultModel,
+  reporterInstructions = '',
+  workDir,
+  configuredBotId,
+  configuredToken,
+  hubUrl,
+  chiefToken,
+  fetchImpl = fetch,
+} = {}) {
+  const state = await api('state', { locale: 'zh' })
+  const bots = botList(state?.bots)
+  let bot = (typeof configuredBotId === 'string' && configuredBotId !== '' ? botByRef(bots, configuredBotId) : undefined)
+    ?? bots.find(b => b.name === REPORTER_BOT_NAME && b.role === DEFAULT_BOT_ROLE)
+  if (bot === undefined) {
+    bot = await api('create-bot', buildCreateBotPayload({
+      name: REPORTER_BOT_NAME,
+      role: REPORTER_BOT_BRIEF,
+      instructions: '',
+      provider,
+      defaultModel,
+      platformInstructions: reporterInstructions,
+      workDir,
+    }))
+  } else if (typeof defaultModel === 'string' && defaultModel !== '') {
+    const fallbackModel = modelRef(provider, defaultModel)
+    const currentModel = typeof bot.model === 'string' ? bot.model : ''
+    if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
+      await api('update-bot', { id: bot.id, model: fallbackModel })
+      bot.model = fallbackModel
+    }
+  }
+  const token = (typeof configuredToken === 'string' && configuredToken !== '')
+    ? configuredToken
+    : await provisionReporterBotToken({ hubUrl, chiefToken, agentId: bot.id, fetchImpl })
+  return { bot, reporterAgentId: bot.id, reporterToken: token }
+}
+
+/**
  * Apply one `runtime-state` Bot snapshot to the device's agent list. Returns whether anything changed,
  * so the caller only refreshes node.hello when a Bot was added or renamed (a repeated snapshot is a
  * no-op: no duplicate agents, no refresh storm).
@@ -287,6 +356,15 @@ export function selectMonitorWorkerBot({ bots, botId, monitorAgentId, monitorNam
   const list = botList(bots)
   const byId = (id) => (typeof id === 'string' && id !== '' ? list.find(bot => bot.id === id) : undefined)
   return byId(botId) ?? byId(monitorAgentId) ?? list.find(bot => bot.name === monitorName && bot.role === defaultRole)
+}
+
+/**
+ * The reporter Bot a periodic report worker-session request addresses.
+ */
+export function selectReporterWorkerBot({ bots, botId, reporterAgentId, reporterName = REPORTER_BOT_NAME, defaultRole = DEFAULT_BOT_ROLE } = {}) {
+  const list = botList(bots)
+  const byId = (id) => (typeof id === 'string' && id !== '' ? list.find(bot => bot.id === id) : undefined)
+  return byId(botId) ?? byId(reporterAgentId) ?? list.find(bot => bot.name === reporterName && bot.role === defaultRole)
 }
 
 /**

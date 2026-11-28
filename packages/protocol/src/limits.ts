@@ -8,8 +8,8 @@ export const LIMITS = {
   maxPageEvents: 500,
   /** Default history page size. */
   defaultPageEvents: 100,
-  /** Digest field caps (super-agent-tools §3.5). */
-  digest: { queryText: 400, replyText: 4_000, querySummary: 120, replySummary: 300, rollingSummary: 600 },
+  /** Digest field caps (super-agent-tools §3.5; expanded for rich drill-down & lossless compression). */
+  digest: { queryText: 4_000, replyText: 16_000, querySummary: 400, replySummary: 1_000, rollingSummary: 1_500 },
   /**
    * One free-text value of a question answer (`POST /sessions/:id/answers` `answers[k]`, `node.session.answer`), UTF-8 bytes.
    * Explicit constant (was derived from the digest reply cap x10); the numeric value is unchanged so existing clients keep working.
@@ -21,6 +21,8 @@ export const LIMITS = {
     boardChars: 2_500,
     /** Default byte budget of one tool result (design: <= 8 KB). */
     toolResultBytes: 8_192,
+    /** Byte budget for file-like session drill-down tools (session_outline / session_read / session_grep / agent_transcript). */
+    drilldownResultBytes: 32_768,
   },
   /** Information-source extraction pipeline (docs/backend/source-extraction-pipeline.md). */
   extract: {

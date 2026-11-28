@@ -9,13 +9,23 @@
 .docs-pad { width: 100%; max-width: 820px; margin: 0 auto; padding: var(--s6) var(--s8) var(--s12); }
 .docs-skel { padding: var(--s6) var(--s8); display: flex; flex-direction: column; gap: var(--s3); max-width: 820px; width: 100%; margin: 0 auto; }
 
-/* ---------- left column (slim 224px Alabaster paper tree matching real-1-chat-docs preview) ---------- */
-.docs-side { width: 224px; flex: none; background: var(--bg); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-.docs-side-top { padding: 10px; flex: none; }
-.docs-side-tree { flex: 1; min-height: 0; overflow: auto; padding: 0 6px 12px; }
+/* ---------- left column (Feishu-style resizable tree aligned 1:1 with real Vault) ---------- */
+.docs-side { position: relative; width: 248px; min-width: 200px; max-width: 420px; flex: none; background: var(--bg); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.docs-side-top { padding: 10px 8px 6px; flex: none; display: flex; gap: 4px; align-items: center; }
+.docs-side-top > :first-child { flex: 1; min-width: 0; }
+.docs-side-bar { display: flex; align-items: center; gap: 2px; padding: 0 8px 6px; flex: none; }
+.docs-side-mini { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 6px; border: 0; border-radius: 5px; background: none; color: var(--text-3); font: inherit; font-size: 11px; cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
+.docs-side-mini:hover { background: var(--surface-3); color: var(--text); }
+.docs-side-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.docs-side-tree { flex: 1; min-height: 0; overflow: auto; padding: 2px 6px 10px; }
+.docs-side-footer { flex: none; border-top: 1px solid var(--line); padding: 6px 6px 8px; background: color-mix(in srgb, var(--bg) 96%, var(--surface)); }
+.docs-side-footer-h { padding: 2px 10px 4px; font-size: 11px; font-weight: 500; color: var(--text-3); letter-spacing: .02em; }
+.docs-side-resizer { position: absolute; top: 0; right: -3px; bottom: 0; width: 6px; cursor: col-resize; z-index: 4; }
+.docs-side-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent; transition: background var(--t-micro); }
+.docs-side-resizer:hover::after { background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .docs-topsearch { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); flex: none; background: var(--surface); }
 .docs-drawer { position: fixed; z-index: 61; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); display: flex; flex-direction: column; background: var(--bg); border-right: 1px solid var(--line); box-shadow: var(--shadow-float); animation: fade-in var(--t-panel) var(--ease); }
-.docs-drawer-h { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); }
+.docs-drawer-h { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4); border-bottom: 1px solid var(--line); }
 
 .docs-search { display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text-3); transition: border-color var(--t-micro), box-shadow var(--t-micro); }
 .docs-search:focus-within { border-color: var(--line-strong); box-shadow: 0 0 0 2px var(--surface-3); }
@@ -25,17 +35,33 @@
 .docs-search-x { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 6px; color: var(--text-2); }
 .docs-search-x:hover { background: var(--surface-3); }
 
-/* tree (Orca-matched 13px / 20px crisp #0a0a0a rows) */
+/* tree (Feishu-smooth 13px crisp rows with indent guide lines, hover +/..., inline edit, drag & drop) */
 .docs-tlist { list-style: none; margin: 0; padding: 0; }
-.docs-trow { display: flex; align-items: center; padding-left: calc(var(--depth, 0) * 12px); border-radius: 7px; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--text); transition: background var(--t-micro), color var(--t-micro); }
+.docs-tgroup { position: relative; }
+.docs-tgroup::before { content: ''; position: absolute; top: 2px; bottom: 4px; left: calc(var(--depth, 0) * 14px + 13px); width: 1px; background: var(--line); opacity: .7; pointer-events: none; }
+.docs-trow { position: relative; display: flex; align-items: center; padding-left: calc(var(--depth, 0) * 14px); padding-right: 4px; border-radius: 7px; font-size: 13px; line-height: 20px; font-weight: 400; color: var(--text); transition: background var(--t-micro), color var(--t-micro); }
 .docs-trow:hover { background: color-mix(in srgb, var(--text) 4.5%, transparent); color: var(--text); }
-.docs-trow.is-cur { background: var(--surface-3); color: var(--text); font-weight: 400; }
+.docs-trow.is-cur { background: var(--surface-3); color: var(--text); font-weight: 500; }
 :root[data-theme="dark"] .docs-trow.is-cur { background: var(--surface-3); }
-.docs-tchev { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 32px; flex: none; color: var(--text-3); }
-.docs-tchev-0 { pointer-events: none; }
-.docs-tlabel { display: flex; align-items: center; gap: var(--s2); flex: 1; min-width: 0; min-height: 31px; padding-right: var(--s2); text-align: left; color: inherit; }
+.docs-trow.is-dragging { opacity: .42; }
+.docs-trow.is-drop-into { background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: 0 0 0 1.5px var(--accent) inset; }
+.docs-trow.is-drop-before::before, .docs-trow.is-drop-after::after { content: ''; position: absolute; left: calc(var(--depth, 0) * 14px + 6px); right: 6px; height: 2px; border-radius: 2px; background: var(--accent); pointer-events: none; z-index: 2; }
+.docs-trow.is-drop-before::before { top: -1px; }
+.docs-trow.is-drop-after::after { bottom: -1px; }
+.docs-tchev { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 28px; flex: none; border-radius: 5px; color: var(--text-3); transition: background var(--t-micro), color var(--t-micro); }
+.docs-tchev:hover { background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text); }
+.docs-tchev-0 { width: 18px; pointer-events: none; }
+.docs-tlabel { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; min-height: 30px; padding-right: 4px; text-align: left; color: inherit; }
 .docs-tlabel > .clamp-1 { flex: 1; min-width: 0; }
 .docs-tlabel > svg { flex: none; color: var(--text-2); }
+.docs-tlabel-in { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; min-height: 30px; padding-right: 4px; }
+.docs-tlabel-in > svg { flex: none; color: var(--text-2); }
+.docs-tinline { flex: 1; min-width: 0; height: 24px; padding: 0 6px; border: 1px solid var(--accent); border-radius: 5px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; outline: none; }
+.docs-tact { display: inline-flex; align-items: center; gap: 1px; flex: none; opacity: 0; pointer-events: none; transition: opacity var(--t-micro); }
+.docs-trow:hover .docs-tact, .docs-trow:focus-within .docs-tact { opacity: 1; pointer-events: auto; }
+@media (pointer: coarse) { .docs-tact { opacity: .8; pointer-events: auto; } }
+.docs-tact-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent; color: var(--text-2); cursor: pointer; }
+.docs-tact-btn:hover { background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text); }
 .docs-zone-ic { flex: none; color: var(--text-3); margin-left: var(--s1); vertical-align: -2px; }
 /* unseen agent change: a tiny purple bullet after the name (text, not a dot box); gone once you open the doc */
 .docs-adot { flex: none; color: var(--agent); font-weight: 400; line-height: 1; margin-left: -2px; }
@@ -401,3 +427,38 @@ button.docs-live-status:hover { text-decoration: underline; }
   .docs-live-ta, .docs-live-ta.k-code, .docs-live-ta.k-query, .docs-live-ta.k-table, .docs-live-src { font-size: 16px; }
   .docs-live-ta.k-h1 { font-size: var(--fs-2xl); } .docs-live-ta.k-h2 { font-size: var(--fs-xl); }
 }
+
+/* ---------- in-place template bar (shown below H1 on blank docs; never moves the file) ---------- */
+.docs-tplbar-wrap { margin: var(--s1) 0 var(--s2); }
+.docs-tplbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: 10px; background: color-mix(in srgb, var(--bg) 65%, transparent); }
+.docs-tplbar-head { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.docs-tplbar-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.docs-tplbar-chip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; transition: border-color var(--t-micro), background var(--t-micro); }
+.docs-tplbar-chip:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+
+/* ---------- sub-projects bar on project documents ---------- */
+.docs-subproj { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.docs-subproj-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--text-2); flex: none; }
+.docs-subproj-list { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.docs-subproj-chip, .docs-subproj-add { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 9px; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; transition: background var(--t-micro), border-color var(--t-micro), color var(--t-micro); }
+.docs-subproj-chip { border: 1px solid var(--line); background: var(--surface); color: var(--text); }
+.docs-subproj-chip:hover { border-color: var(--line-strong); background: var(--surface-2); }
+.docs-subproj-add { border: 1px dashed var(--line-strong); background: transparent; color: var(--text-2); }
+.docs-subproj-add:hover { border-color: var(--accent); color: var(--text); }
+
+/* ---------- context menu template submenu ---------- */
+.docs-ctx-subbtn .is-rot { transform: rotate(90deg); transition: transform var(--t-micro); }
+.docs-ctx-tpls { display: flex; flex-direction: column; padding: 2px 0 4px 18px; gap: 1px; }
+.docs-ctx-tpls button { font-size: 12.5px; padding: 5px 8px; color: var(--text-2); }
+.docs-ctx-tpls button:hover { color: var(--text); }
+
+/* ---------- right panel Outline TOC + Info tabs ---------- */
+.docs-about-tabs { display: flex; }
+.docs-about-tabs .seg { width: 100%; }
+.docs-outline-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; border-left: 1px solid var(--line); }
+.docs-outline-btn { display: flex; width: 100%; text-align: left; border: 0; border-radius: 5px; background: transparent; color: var(--text-2); font: inherit; font-size: 12.5px; line-height: 18px; padding: 5px 8px; cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
+.docs-outline-btn:hover { background: var(--surface-3); color: var(--text); }
+.docs-outline-l2 .docs-outline-btn { padding-left: 10px; font-weight: 500; color: var(--text); }
+.docs-outline-l3 .docs-outline-btn { padding-left: 20px; }
+.docs-outline-l4 .docs-outline-btn { padding-left: 30px; font-size: 12px; color: var(--text-3); }
+.docs-h.is-flash { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 5px; transition: background .6s ease; }

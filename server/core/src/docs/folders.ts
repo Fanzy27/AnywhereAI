@@ -1,0 +1,142 @@
+/**
+ * First-class Vault folder persistence (`document_folders`) and move redirects (`document_redirects`). Own work.
+ * Keeps empty folders synced across Core, MarkdownVault, device VaultReplicas, and Web clients without `.keep` clutter.
+ */
+import { MAX_SEGMENTS } from '@anywhereai/docs'
+import type { Db } from '../db/pool.ts'
+import { commit, type DocDeps } from './commit.ts'
+import { CORE_ROOTS } from './paths.ts'
+import { isSafeDocPath, type DocQ } from './types.ts'
+
+const folderMirrors = new WeakMap<Db, (folders: string[], removed?: string[]) => Promise<void>>()
+export function registerFolderMirror(db: Db, fn: (folders: string[], removed?: string[]) => Promise<void>): () => void {
+  folderMirrors.set(db, fn)
+  return () => { if (folderMirrors.get(db) === fn) folderMirrors.delete(db) }
+}
+
+const folderListeners = new WeakMap<Db, Set<(folders: string[]) => void>>()
+export function onFoldersChanged(db: Db, fn: (folders: string[]) => void): () => void {
+  let set = folderListeners.get(db)
+  if (!set) { set = new Set(); folderListeners.set(db, set) }
+  set.add(fn)
+  return () => { const cur = folderListeners.get(db); cur?.delete(fn); if (cur && cur.size === 0) folderListeners.delete(db) }
+}
+
+export async function notifyFolders(db: Db, folders: string[], removed?: string[]): Promise<void> {
+  const listeners = folderListeners.get(db)
+  if (listeners) for (const fn of [...listeners]) { try { fn(folders) } catch { /* isolate listener */ } }
+  try { await folderMirrors.get(db)?.(folders, removed) } catch { /* mirror failure logged by mirror */ }
+}
+
+const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
+
+export function isValidFolderPath(p: string): boolean {
+  if (!isSafeDocPath(p)) return false
+  const segs = p.split('/')
+  if (segs.length > MAX_SEGMENTS - 1) return false
+  if (segs[0] === 'system') return false
+  return segs.every((s) => !s.startsWith('.') && !s.startsWith('_') && !/[:*?"<>|]/.test(s))
+}
+
+export function ancestorDirs(path: string): string[] {
+  const segs = path.split('/')
+  const out: string[] = []
+  for (let i = 1; i <= segs.length; i++) out.push(segs.slice(0, i).join('/'))
+  return out
+}
+
+export async function listFolders(q: DocQ): Promise<string[]> {
+  try {
+    const r = await q.query<{ path: string }>('SELECT path FROM document_folders ORDER BY path COLLATE "C"')
+    return r.rows.map((x) => x.path)
+  } catch {
+    return []
+  }
+}
+
+export async function listRedirects(q: DocQ): Promise<Record<string, string>> {
+  try {
+    const r = await q.query<{ old_path: string; new_path: string }>('SELECT old_path, new_path FROM document_redirects')
+    return Object.fromEntries(r.rows.map((x) => [x.old_path, x.new_path]))
+  } catch {
+    return {}
+  }
+}
+
+export type FolderOpResult =
+  | { ok: true; folders: string[]; changeset_id?: string | undefined }
+  | { ok: false; code: 'E_VALIDATION' | 'E_CORE_LOCKED' | 'E_CONFLICT' | 'E_NOT_FOUND'; message: string }
+
+export async function createFolder(db: Db, path: string, now = Date.now): Promise<FolderOpResult> {
+  const clean = path.trim().replace(/^\/+|\/+$/g, '')
+  if (!isValidFolderPath(clean)) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
+  const ts = now()
+  const dirs = ancestorDirs(clean)
+  const folders = await db.tx(async (c) => {
+    for (const d of dirs) {
+      await c.query(
+        'INSERT INTO document_folders (path, created_at, updated_at) VALUES ($1, $2, $2) ON CONFLICT (path) DO NOTHING',
+        [d, ts],
+      )
+    }
+    return listFolders(c)
+  })
+  await notifyFolders(db, folders)
+  return { ok: true, folders }
+}
+
+export async function deleteFolder(
+  db: Db,
+  path: string,
+  opts: { recursive?: boolean; session: string; deps: DocDeps },
+): Promise<FolderOpResult> {
+  const clean = path.trim().replace(/^\/+|\/+$/g, '')
+  if (!isSafeDocPath(clean)) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
+  const top = clean.split('/')[0] ?? ''
+  if (top === 'system' || (clean === top && CORE_ROOTS.includes(top))) {
+    return { ok: false, code: 'E_CORE_LOCKED', message: 'core root directories cannot be deleted' }
+  }
+  const prefix = likeEscape(clean) + '/%'
+  const childDocs = (await db.query<{ path: string; revision: number }>(
+    `SELECT path, revision FROM documents WHERE path LIKE $1 ESCAPE '\\' ORDER BY path COLLATE "C"`,
+    [prefix],
+  )).rows
+  const childFolders = (await db.query<{ path: string }>(
+    `SELECT path FROM document_folders WHERE path = $1 OR path LIKE $2 ESCAPE '\\' ORDER BY path DESC`,
+    [clean, prefix],
+  )).rows
+
+  if (childDocs.length === 0 && childFolders.length === 0) {
+    return { ok: false, code: 'E_NOT_FOUND', message: 'folder not found' }
+  }
+  if (!opts.recursive && (childDocs.length > 0 || childFolders.some((f) => f.path !== clean))) {
+    return { ok: false, code: 'E_CONFLICT', message: 'folder is not empty' }
+  }
+
+  let changesetId: string | undefined
+  if (childDocs.length > 0) {
+    const res = await commit(
+      {
+        session: opts.session,
+        source: 'human',
+        lang: 'zh',
+        description: `delete folder ${clean}`,
+        writes: [],
+        deletes: childDocs.map((d) => ({ path: d.path, base_revision: d.revision })),
+        docScope: [],
+      },
+      opts.deps,
+    )
+    if (!res.ok) return { ok: false, code: 'E_CONFLICT', message: `could not delete documents in folder (${res.code})` }
+    changesetId = res.changeset_id
+  }
+
+  const removed = childFolders.map((f) => f.path)
+  if (!removed.includes(clean)) removed.push(clean)
+  const folders = await db.tx(async (c) => {
+    await c.query(`DELETE FROM document_folders WHERE path = $1 OR path LIKE $2 ESCAPE '\\'`, [clean, prefix])
+    return listFolders(c)
+  })
+  await notifyFolders(db, folders, removed)
+  return { ok: true, folders, ...(changesetId ? { changeset_id: changesetId } : {}) }
+}

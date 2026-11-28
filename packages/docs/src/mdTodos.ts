@@ -133,7 +133,7 @@ export function applyTodoPatch(md: string, id: string, patch: Partial<TodoItem>,
   if (!hit) return md
   const { p, i } = hit
   const merged: TodoItem = compact({ ...p.item, ...patch, id: p.item.id })
-  const same = JSON.stringify(compact({ ...merged, doc: undefined })) === JSON.stringify(compact({ ...p.item, doc: undefined }))
+  const same = JSON.stringify(compact({ ...merged, doc: undefined, projectPath: undefined, projectAncestors: undefined })) === JSON.stringify(compact({ ...p.item, doc: undefined, projectPath: undefined, projectAncestors: undefined }))
   if (same) return md
   const textChanged = merged.text !== p.item.text
   const detailChanged = merged.detailDoc !== p.item.detailDoc

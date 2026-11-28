@@ -120,6 +120,13 @@
   --shadow-float: 0 12px 36px rgba(0, 0, 0, .55);
 }
 
+:root[data-font-size="sm"] {
+  --fs-xs: 10.5px; --fs-sm: 11.5px; --fs-ui: 12px; --fs-md: 13px; --fs-lg: 15px; --fs-xl: 17px; --fs-2xl: 20px;
+}
+:root[data-font-size="lg"] {
+  --fs-xs: 12px; --fs-sm: 13.5px; --fs-ui: 14.5px; --fs-md: 16px; --fs-lg: 18px; --fs-xl: 20px; --fs-2xl: 25px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root { --t-micro: 1ms; --t-panel: 1ms; --t-page: 1ms; }
 }

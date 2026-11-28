@@ -22,8 +22,9 @@ import { DailyDigest } from './digest/daily.ts'
 import { ProactiveScheduler } from './chief/proactive.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
+import { PeriodicReportRunner } from './reports/runner.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -67,7 +68,9 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.reminders=new Reminders(db,log,opts.chiefNow)
   hub.dailyDigest=new DailyDigest(db,log,opts.chiefNow)
   hub.notifications=new Notifications(db,log,opts.chiefNow)
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
+  hub.reports = reports
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), reports, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
@@ -79,7 +82,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas,
+    db, auth, store, hub, chief, monitor, reports, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas,
     async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
   }
 }

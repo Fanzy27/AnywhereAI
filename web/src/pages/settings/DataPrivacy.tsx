@@ -25,6 +25,14 @@ export function DataPrivacy() {
   const [locations, setLocations] = useState<Record<string, Location>>({})
   const [locked, setLocked] = useState<StorageKey[]>([])
   const [busyKey, setBusyKey] = useState<StorageKey | null>(null)
+  const [serverUrl, setServerUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!window.aaSetup) return
+    let alive = true
+    void window.aaSetup.status().then((r) => { if (alive && r.ok) setServerUrl(r.value.serverUrl ?? null) }).catch(() => undefined)
+    return () => { alive = false }
+  }, [hub?.url])
 
   useEffect(() => {
     if (!bridge) return
@@ -75,6 +83,7 @@ export function DataPrivacy() {
                 <Button
                   size="sm"
                   disabled={busyKey !== null || k === 'shellData' || locked.includes(k)}
+                  title={k === 'shellData' || locked.includes(k) ? t('settings.data.storage.locked') : undefined}
                   onClick={() => void moveLocation(k)}
                 >
                   {t('first.storage.change')}
@@ -84,7 +93,7 @@ export function DataPrivacy() {
           </div>
         ) : (
           <p className="settings-hint">
-            {hub ? t('settings.data.storage.webLive', { url: hub.url || window.location.origin }) : t('settings.data.storage.webOffline')}
+            {hub ? t('settings.data.storage.webLive', { url: serverUrl || hub.url || window.location.origin }) : t('settings.data.storage.webOffline')}
           </p>
         )}
       </Card>

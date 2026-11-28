@@ -1,0 +1,843 @@
+/**
+ * Periodic Report Worker Runner (`报告员` server-bot):
+ * - Daily reports (`morning_brief`, `evening_brief`, `daily_digest`) of the same local date share ONE worker session
+ *   (`daily:YYYY-MM-DD`) so evening & daily naturally continue morning's context, then archive cleanly at end-of-day
+ *   or midnight rollover; the next day starts a fresh independent worker session.
+ * - Weekly (`weekly:YYYY-Www`) and monthly (`monthly:YYYY-MM`) reports each run in their own independent worker session
+ *   and archive shortly after delivery.
+ * - Workers finish by calling MCP `report_deliver`, which persists the rich briefing and enqueues a hidden
+ *   `report_handoff` wake so Super Agent relays full, user-useful details plus a floating-modal worker link chip.
+ */
+import { ProtocolError } from '@anywhereai/protocol'
+import type { Config } from '../config.ts'
+import type { Db } from '../db/pool.ts'
+import type { Hub } from '../hub/hub.ts'
+import type { Log } from '../util/logger.ts'
+import type { ChiefWakes } from '../chief/wakes.ts'
+import type { ProactivitySettings } from '../chief/proactivity.ts'
+import type { DailyDigest } from '../digest/daily.ts'
+import { isoWeekKey, journalDayPath, journalMonthPath, journalWeekPath, localParts, monthKey } from '../digest/daily.ts'
+import { newId } from '../util/ids.ts'
+import {
+  buildReportHandoffWakeText,
+  buildReportWorkerPrompt,
+  REPORT_KIND_LABEL,
+  type PriorReportContext,
+  type ReportKind,
+  type ReportScopeKind,
+} from './prompts.ts'
+
+export const REPORTER_BOT_NAME = '报告员'
+export const REPORTER_BOT_TOOLS = [
+  'agent_digest',
+  'agent_sessions',
+  'agent_list',
+  'session_outline',
+  'session_read',
+  'session_grep',
+  'agent_transcript',
+  'task_list',
+  'chief_board',
+  'sources_list',
+  'source_query',
+  'source_windows_list',
+  'source_window_get',
+  'candidates_pending',
+  'reminder_list',
+  'report_deliver',
+] as const
+
+export interface ResolvedReporterBot {
+  agentId: string
+  deviceId: string
+  deviceName: string
+  online: boolean
+  state: string
+  model?: string
+}
+
+/**
+ * Resolve the built-in `报告员` server-bot across paired devices (mirroring `resolveMonitorBot`).
+ */
+export async function resolveReporterBot(
+  db: Db,
+  hub: Pick<Hub, 'isOnline'>,
+  cfg: Pick<Config, 'AA_REPORTER_AGENT_ID'>,
+): Promise<ResolvedReporterBot | null> {
+  const devs = (await db.query<{
+    id: string
+    name: string
+    node_hello: { agents?: { id: string; name?: string; kind?: string; state?: string; model?: string }[] } | null
+  }>(`SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
+
+  type Candidate = {
+    devId: string
+    devName: string
+    online: boolean
+    decl: { id: string; name?: string; kind?: string; state?: string; model?: string }
+  }
+  const exact: Candidate[] = []
+  const byName: Candidate[] = []
+  for (const dev of devs) {
+    const online = hub.isOnline(dev.id)
+    for (const a of dev.node_hello?.agents ?? []) {
+      if (a.id === cfg.AA_REPORTER_AGENT_ID) exact.push({ devId: dev.id, devName: dev.name, online, decl: a })
+      else if (cfg.AA_REPORTER_AGENT_ID === 'ag_reporter' && a.kind === 'server-bot' && a.name === REPORTER_BOT_NAME) {
+        byName.push({ devId: dev.id, devName: dev.name, online, decl: a })
+      }
+    }
+  }
+
+  let chosen: Candidate | undefined
+  if (exact.length > 0) {
+    exact.sort((a, b) => Number(b.online) - Number(a.online))
+    chosen = exact[0]
+  } else if (byName.length > 0) {
+    const policySet = new Set(
+      (await db.query<{ agent_id: string }>(
+        `SELECT DISTINCT agent_id FROM agent_tool_policies WHERE tool='report_deliver' AND allowed=true`,
+      )).rows.map((r) => r.agent_id),
+    )
+    byName.sort((a, b) => (Number(policySet.has(b.decl.id)) - Number(policySet.has(a.decl.id))) || (Number(b.online) - Number(a.online)))
+    chosen = byName[0]
+  }
+  if (!chosen) return null
+  return {
+    agentId: chosen.decl.id,
+    deviceId: chosen.devId,
+    deviceName: chosen.devName,
+    online: chosen.online,
+    state: chosen.decl.state ?? 'idle',
+    ...(chosen.decl.model !== undefined ? { model: chosen.decl.model } : {}),
+  }
+}
+
+export interface ReportScopeInfo {
+  scopeKey: string
+  scopeKind: ReportScopeKind
+  periodLabel: string
+  targetDocPath: string
+  title: string
+}
+
+export function scopeForReport(reportKind: ReportKind, date: string): ReportScopeInfo {
+  if (reportKind === 'weekly_review') {
+    const wk = isoWeekKey(date)
+    return {
+      scopeKey: `weekly:${wk}`,
+      scopeKind: 'weekly',
+      periodLabel: wk,
+      targetDocPath: journalWeekPath(wk),
+      title: `周报工作会话 · ${wk}`,
+    }
+  }
+  if (reportKind === 'monthly_review') {
+    const ym = monthKey(date)
+    return {
+      scopeKey: `monthly:${ym}`,
+      scopeKind: 'monthly',
+      periodLabel: ym,
+      targetDocPath: journalMonthPath(ym),
+      title: `月报工作会话 · ${ym}`,
+    }
+  }
+  return {
+    scopeKey: `daily:${date}`,
+    scopeKind: 'daily',
+    periodLabel: date,
+    targetDocPath: journalDayPath(date),
+    title: `每日报告工作会话 · ${date}`,
+  }
+}
+
+export interface DocUpdateRef {
+  path: string
+  title?: string | undefined
+  change_summary?: string | undefined
+}
+
+export interface DeliverReportInput {
+  runId: string
+  headline: string
+  handoffMarkdown: string
+  docsUpdated?: DocUpdateRef[] | undefined
+  keyHighlights?: string[] | undefined
+  followUps?: string[] | undefined
+  needsUserDecision?: string[] | undefined
+}
+
+export interface ReportWorkerSummary {
+  scopeKey: string
+  scopeKind: ReportScopeKind
+  periodLabel: string
+  timezone: string
+  sessionId: string
+  state: 'active' | 'archived' | 'failed'
+  reportsIncluded: string[]
+  targetDocPath: string | null
+  createdAt: number
+  updatedAt: number
+  archivedAt: number | null
+  runs: Array<{
+    id: string
+    reportKind: ReportKind
+    periodKey: string
+    state: 'running' | 'delivered' | 'failed'
+    headline: string | null
+    docsUpdated: DocUpdateRef[]
+    startedAt: number
+    deliveredAt: number | null
+    error: string | null
+  }>
+}
+
+export interface RecentReportItem {
+  id: string
+  scopeKey: string
+  scopeKind: ReportScopeKind
+  periodKey: string
+  reportKind: ReportKind
+  workerSessionId: string | null
+  workerState: string | null
+  targetDocPath: string | null
+  state: 'running' | 'delivered' | 'failed'
+  headline: string | null
+  docsUpdated: DocUpdateRef[]
+  startedAt: number
+  deliveredAt: number | null
+  error: string | null
+}
+
+export interface ReportRunnerDeps {
+  db: Db
+  hub: Pick<Hub, 'isOnline' | 'openSession' | 'deliver' | 'archiveSession' | 'ensureDeviceSession' | 'store'>
+  cfg: Pick<Config, 'AA_REPORT_WORKER_SESSIONS' | 'AA_REPORTER_AGENT_ID' | 'AA_REPORT_WORKER_ARCHIVE_MIN' | 'AA_REPORT_TIMEOUT_MIN'>
+  wakes: ChiefWakes
+  log: Log
+  policy?: ProactivitySettings | undefined
+  daily?: DailyDigest | undefined
+  now?: (() => number) | undefined
+}
+
+export class PeriodicReportRunner {
+  private readonly d: ReportRunnerDeps
+  private readonly now: () => number
+
+  constructor(d: ReportRunnerDeps) {
+    this.d = d
+    this.now = d.now ?? Date.now
+  }
+
+  get enabled(): boolean { return this.d.cfg.AA_REPORT_WORKER_SESSIONS === true }
+
+  async isAvailable(): Promise<boolean> {
+    if (!this.enabled) return false
+    const bot = await resolveReporterBot(this.d.db, this.d.hub, this.d.cfg)
+    return bot?.online === true
+  }
+
+  async status(): Promise<{ enabled: boolean; bot: ResolvedReporterBot | null; available: boolean }> {
+    const bot = await resolveReporterBot(this.d.db, this.d.hub, this.d.cfg)
+    return { enabled: this.enabled, bot, available: this.enabled && bot?.online === true }
+  }
+
+  /**
+   * Dispatch one periodic report to its scoped worker session (`daily:YYYY-MM-DD`, `weekly:YYYY-Www`, or `monthly:YYYY-MM`).
+   * Idempotent by `dedupeKey`. Reuses the active worker session for same-day reports, and recovers gracefully across restarts.
+   */
+  async dispatchReport(opts: {
+    reportKind: ReportKind
+    date: string
+    timezone: string
+    dedupeKey?: string | undefined
+    force?: boolean | undefined
+  }): Promise<{ dispatched: boolean; runId?: string; workerSessionId?: string; scopeKey: string; reason?: string }> {
+    const scope = scopeForReport(opts.reportKind, opts.date)
+    const dedupeKey = opts.dedupeKey ?? `${opts.reportKind}:${scope.periodLabel}`
+
+    if (opts.force !== true) {
+      const existing = (await this.d.db.query<{ id: string; state: string; worker_session_id: string | null }>(
+        `SELECT id, state, worker_session_id FROM periodic_report_runs WHERE dedupe_key=$1`,
+        [dedupeKey],
+      )).rows[0]
+      if (existing) {
+        return {
+          dispatched: false,
+          runId: existing.id,
+          ...(existing.worker_session_id ? { workerSessionId: existing.worker_session_id } : {}),
+          scopeKey: scope.scopeKey,
+          reason: `already_${existing.state}`,
+        }
+      }
+    }
+
+    const bot = await resolveReporterBot(this.d.db, this.d.hub, this.d.cfg)
+    if (!bot || !bot.online) {
+      return { dispatched: false, scopeKey: scope.scopeKey, reason: 'reporter_unavailable' }
+    }
+
+    const { sessionId, recreated } = await this.ensureWorkerSession(scope, opts.timezone, bot)
+
+    let priorReports: PriorReportContext[] = []
+    if (recreated) {
+      const prevRows = (await this.d.db.query<{
+        report_kind: ReportKind
+        headline: string | null
+        handoff_markdown: string | null
+        delivered_at: string | null
+      }>(
+        `SELECT report_kind, headline, handoff_markdown, delivered_at
+           FROM periodic_report_runs
+          WHERE scope_key = $1 AND state = 'delivered'
+          ORDER BY delivered_at ASC`,
+        [scope.scopeKey],
+      )).rows
+      priorReports = prevRows.map((r) => ({
+        reportKind: r.report_kind,
+        headline: r.headline,
+        handoffMarkdown: r.handoff_markdown,
+        deliveredAt: r.delivered_at !== null ? Number(r.delivered_at) : null,
+      }))
+    }
+
+    const now = this.now()
+    const runId = newId('rpt')
+    const actualDedupeKey = opts.force ? `${dedupeKey}:manual:${String(now)}` : dedupeKey
+
+    const inserted = await this.d.db.query<{ id: string }>(
+      `INSERT INTO periodic_report_runs(id, scope_key, report_kind, period_key, dedupe_key, worker_session_id, state, started_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, $7)
+       ON CONFLICT (dedupe_key) DO NOTHING
+       RETURNING id`,
+      [runId, scope.scopeKey, opts.reportKind, scope.periodLabel, actualDedupeKey, sessionId, now],
+    )
+    if (inserted.rows.length === 0) {
+      return { dispatched: false, scopeKey: scope.scopeKey, reason: 'already_claimed' }
+    }
+
+    try {
+      const prompt = await buildReportWorkerPrompt({
+        db: this.d.db,
+        runId,
+        reportKind: opts.reportKind,
+        date: opts.date,
+        timezone: opts.timezone,
+        periodKey: scope.periodLabel,
+        targetDocPath: scope.targetDocPath,
+        ...(priorReports.length > 0 ? { priorReports } : {}),
+      })
+
+      await this.d.hub.deliver(sessionId, {
+        text: prompt,
+        when: 'after_turn',
+        clientMessageId: `report:${runId}`,
+        origin: { kind: 'automation', source: 'report_runner' },
+      })
+
+      await this.d.db.query(
+        `UPDATE report_worker_sessions
+            SET reports_included = (
+                  SELECT COALESCE(jsonb_agg(DISTINCT val), '[]'::jsonb)
+                  FROM jsonb_array_elements_text(reports_included || to_jsonb($2::text)) AS val
+                ),
+                target_doc_path = COALESCE(target_doc_path, $3),
+                updated_at = $4
+          WHERE scope_key = $1`,
+        [scope.scopeKey, opts.reportKind, scope.targetDocPath, this.now()],
+      )
+
+      this.d.log.info({ runId, scopeKey: scope.scopeKey, reportKind: opts.reportKind, sessionRef: sessionId.slice(-8) }, 'dispatched periodic report to worker session')
+      return { dispatched: true, runId, workerSessionId: sessionId, scopeKey: scope.scopeKey }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.d.log.warn({ runId, scopeKey: scope.scopeKey, err: msg }, 'periodic report dispatch failed')
+      await this.d.db.query(
+        `UPDATE periodic_report_runs SET state='failed', error=$2, updated_at=$3 WHERE id=$1`,
+        [runId, msg.slice(0, 1_000), this.now()],
+      ).catch(() => undefined)
+      return { dispatched: false, runId, workerSessionId: sessionId, scopeKey: scope.scopeKey, reason: msg }
+    }
+  }
+
+  private async ensureWorkerSession(
+    scope: ReportScopeInfo,
+    timezone: string,
+    bot: ResolvedReporterBot,
+  ): Promise<{ sessionId: string; recreated: boolean }> {
+    const existing = (await this.d.db.query<{
+      scope_key: string
+      session_id: string
+      state: string
+      s_state: string | null
+    }>(
+      `SELECT w.scope_key, w.session_id, w.state, s.state AS s_state
+         FROM report_worker_sessions w
+         LEFT JOIN sessions s ON s.id = w.session_id
+        WHERE w.scope_key = $1`,
+      [scope.scopeKey],
+    )).rows[0]
+
+    if (existing && existing.state === 'active' && existing.s_state !== null && existing.s_state !== 'archived') {
+      try {
+        await this.d.hub.ensureDeviceSession(existing.session_id)
+        return { sessionId: existing.session_id, recreated: false }
+      } catch (e) {
+        this.d.log.warn({ scopeKey: scope.scopeKey, err: (e as Error).message }, 'active report worker session lost on device; opening replacement')
+      }
+    }
+
+    const opened = await this.d.hub.openSession({
+      deviceId: bot.deviceId,
+      agentId: bot.agentId,
+      mode: 'new',
+      engineRef: bot.agentId,
+      worker: true,
+      permissionMode: 'read',
+      writes: false,
+      startedBy: 'chief',
+      title: scope.title,
+    })
+    const sessionId = opened.session.id
+    const now = this.now()
+    await this.d.db.query(
+      `INSERT INTO report_worker_sessions(scope_key, scope_kind, period_label, timezone, session_id, state, reports_included, target_doc_path, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'active', '[]'::jsonb, $6, $7, $7)
+       ON CONFLICT (scope_key) DO UPDATE SET
+         session_id = EXCLUDED.session_id,
+         state = 'active',
+         timezone = EXCLUDED.timezone,
+         target_doc_path = COALESCE(report_worker_sessions.target_doc_path, EXCLUDED.target_doc_path),
+         archived_at = NULL,
+         updated_at = EXCLUDED.updated_at`,
+      [scope.scopeKey, scope.scopeKind, scope.periodLabel, timezone, sessionId, scope.targetDocPath, now],
+    )
+    return { sessionId, recreated: existing !== undefined }
+  }
+
+  /**
+   * Called by the MCP `report_deliver` tool when `报告员` finishes writing & preparing a report.
+   * Persists the rich handoff and enqueues a `report_handoff` wake for Super Agent.
+   */
+  async deliverReport(input: DeliverReportInput): Promise<{
+    ok: true
+    run_id: string
+    report_kind: ReportKind
+    period_key: string
+    worker_session_id: string | null
+    wake_id: number | null
+    already_delivered?: boolean
+  }> {
+    const row = (await this.d.db.query<{
+      id: string
+      scope_key: string
+      report_kind: ReportKind
+      period_key: string
+      worker_session_id: string | null
+      state: string
+    }>(
+      `SELECT id, scope_key, report_kind, period_key, worker_session_id, state FROM periodic_report_runs WHERE id=$1`,
+      [input.runId],
+    )).rows[0]
+    if (!row) throw new ProtocolError('E_NOT_FOUND', `report run ${input.runId} not found`)
+    if (row.state === 'delivered') {
+      return {
+        ok: true,
+        run_id: row.id,
+        report_kind: row.report_kind,
+        period_key: row.period_key,
+        worker_session_id: row.worker_session_id,
+        wake_id: null,
+        already_delivered: true,
+      }
+    }
+
+    const now = this.now()
+    const headline = input.headline.trim().slice(0, 300)
+    const handoffMarkdown = input.handoffMarkdown.trim().slice(0, 16_000)
+    const docsUpdated = (input.docsUpdated ?? [])
+      .filter((d) => typeof d.path === 'string' && d.path.trim() !== '')
+      .slice(0, 30)
+      .map((d) => ({
+        path: d.path.trim().replace(/\.md$/i, ''),
+        ...(d.title ? { title: d.title.trim().slice(0, 200) } : {}),
+        ...(d.change_summary ? { change_summary: d.change_summary.trim().slice(0, 400) } : {}),
+      }))
+    const keyHighlights = (input.keyHighlights ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
+    const followUps = (input.followUps ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
+    const needsUserDecision = (input.needsUserDecision ?? []).map((x) => x.trim().slice(0, 500)).filter(Boolean).slice(0, 15)
+    const meta = { key_highlights: keyHighlights, follow_ups: followUps, needs_user_decision: needsUserDecision }
+
+    await this.d.db.query(
+      `UPDATE periodic_report_runs
+          SET state='delivered', headline=$2, handoff_markdown=$3, docs_updated=$4::jsonb, meta=$5::jsonb,
+              delivered_at=$6, updated_at=$6, error=NULL
+        WHERE id=$1`,
+      [row.id, headline, handoffMarkdown, JSON.stringify(docsUpdated), JSON.stringify(meta), now],
+    )
+
+    const primaryDoc = docsUpdated[0]?.path ?? null
+    await this.d.db.query(
+      `UPDATE report_worker_sessions
+          SET reports_included = (
+                SELECT COALESCE(jsonb_agg(DISTINCT val), '[]'::jsonb)
+                FROM jsonb_array_elements_text(reports_included || to_jsonb($2::text)) AS val
+              ),
+              target_doc_path = COALESCE(target_doc_path, $3),
+              updated_at = $4
+        WHERE scope_key = $1`,
+      [row.scope_key, row.report_kind, primaryDoc, now],
+    )
+
+    const wakeText = buildReportHandoffWakeText({
+      runId: row.id,
+      reportKind: row.report_kind,
+      periodKey: row.period_key,
+      workerSessionId: row.worker_session_id,
+      headline,
+      handoffMarkdown,
+      docsUpdated,
+      keyHighlights,
+      followUps,
+      needsUserDecision,
+    })
+
+    const wakeId = await this.d.wakes.enqueue({
+      kind: 'report_handoff',
+      priority: 68,
+      hidden: true,
+      dedupeKey: `report_handoff:${row.id}`,
+      expiresAt: now + 12 * 3_600_000,
+      text: wakeText,
+      payload: {
+        runId: row.id,
+        scopeKey: row.scope_key,
+        reportKind: row.report_kind,
+        reportLabel: REPORT_KIND_LABEL[row.report_kind],
+        periodKey: row.period_key,
+        workerSessionId: row.worker_session_id,
+        headline,
+        docsUpdated,
+      },
+    })
+
+    this.d.log.info({ runId: row.id, reportKind: row.report_kind, wakeId: wakeId ?? null, docsCount: docsUpdated.length }, 'periodic report delivered and handed off to chief')
+    return {
+      ok: true,
+      run_id: row.id,
+      report_kind: row.report_kind,
+      period_key: row.period_key,
+      worker_session_id: row.worker_session_id,
+      wake_id: wakeId ?? null,
+    }
+  }
+
+  /**
+   * Sweep running timeouts (1 nudge, then fail + notify Chief) and archive completed/rolled-over worker sessions.
+   */
+  async sweep(now = this.now()): Promise<{ nudged: number; failed: number; archived: number }> {
+    let nudged = 0
+    let failed = 0
+    let archived = 0
+
+    // 1. Timeout nudge & failure recovery for running reports
+    const timeoutMs = Math.max(2, this.d.cfg.AA_REPORT_TIMEOUT_MIN) * 60_000
+    const running = (await this.d.db.query<{
+      id: string
+      scope_key: string
+      report_kind: ReportKind
+      period_key: string
+      worker_session_id: string | null
+      nudge_sent: boolean
+      started_at: string
+      updated_at: string
+    }>(
+      `SELECT id, scope_key, report_kind, period_key, worker_session_id, nudge_sent, started_at, updated_at
+         FROM periodic_report_runs
+        WHERE state = 'running'
+        ORDER BY started_at ASC
+        LIMIT 20`,
+    )).rows
+
+    for (const run of running) {
+      const startedAt = Number(run.started_at)
+      const updatedAt = Number(run.updated_at)
+      if (!run.nudge_sent && now - startedAt >= timeoutMs) {
+        if (run.worker_session_id) {
+          try {
+            await this.d.hub.deliver(run.worker_session_id, {
+              text: `请尽快完成当前「${REPORT_KIND_LABEL[run.report_kind]}（${run.period_key}）」的文档更新并立即调用 \`report_deliver(run_id="${run.id}", ...)\` 交付结果，避免本次报告超时失败。`,
+              when: 'after_turn',
+              clientMessageId: `report-nudge:${run.id}`,
+              origin: { kind: 'automation', source: 'report_runner' },
+            })
+            await this.d.db.query(`UPDATE periodic_report_runs SET nudge_sent=true, updated_at=$2 WHERE id=$1`, [run.id, now])
+            nudged++
+          } catch (e) {
+            this.d.log.debug({ runId: run.id, err: (e as Error).message }, 'report timeout nudge skipped')
+          }
+        }
+      } else if (run.nudge_sent && now - updatedAt >= 5 * 60_000) {
+        await this.d.db.query(
+          `UPDATE periodic_report_runs SET state='failed', error='timeout waiting for report_deliver', updated_at=$2 WHERE id=$1`,
+          [run.id, now],
+        )
+        const label = REPORT_KIND_LABEL[run.report_kind]
+        const chip = run.worker_session_id ? ` [[worker:${run.worker_session_id}|查看本次工作过程]]` : ''
+        await this.d.wakes.enqueue({
+          kind: 'report_handoff',
+          priority: 65,
+          hidden: true,
+          dedupeKey: `report_failed:${run.id}`,
+          expiresAt: now + 6 * 3_600_000,
+          text: `[报告员超时失败 · ${label}（${run.period_key}）] 报告员在规定时间内未完成交付。请简短告知用户本次${label}自动生成超时，可由你按需补跑或稍后重试。${chip}`,
+          payload: {
+            runId: run.id,
+            scopeKey: run.scope_key,
+            reportKind: run.report_kind,
+            reportLabel: label,
+            periodKey: run.period_key,
+            workerSessionId: run.worker_session_id,
+            headline: `${label}自动生成超时，未完成交付`,
+            failed: true,
+          },
+        }).catch(() => undefined)
+        failed++
+      }
+    }
+
+    // 2. Archive finished or rolled-over worker sessions
+    const archiveGraceMs = Math.max(1, this.d.cfg.AA_REPORT_WORKER_ARCHIVE_MIN) * 60_000
+    const activeWorkers = (await this.d.db.query<{
+      scope_key: string
+      scope_kind: ReportScopeKind
+      period_label: string
+      timezone: string
+      session_id: string
+      reports_included: string[]
+      updated_at: string
+    }>(
+      `SELECT scope_key, scope_kind, period_label, timezone, session_id, reports_included, updated_at
+         FROM report_worker_sessions
+        WHERE state = 'active'
+        ORDER BY updated_at ASC
+        LIMIT 30`,
+    )).rows
+
+    if (activeWorkers.length === 0) return { nudged, failed, archived }
+
+    const proSettings = await this.d.policy?.get()
+    const dailySettings = await this.d.daily?.get()
+    const expectedDailyFinal = this.finalDailyReportKind(proSettings, dailySettings)
+
+    for (const w of activeWorkers) {
+      const runs = (await this.d.db.query<{ report_kind: ReportKind; state: string; delivered_at: string | null }>(
+        `SELECT report_kind, state, delivered_at FROM periodic_report_runs WHERE scope_key=$1`,
+        [w.scope_key],
+      )).rows
+      if (runs.some((r) => r.state === 'running')) continue
+
+      let shouldArchive = false
+      if (w.scope_kind === 'weekly' || w.scope_kind === 'monthly') {
+        const lastDelivered = runs.filter((r) => r.state === 'delivered').map((r) => Number(r.delivered_at ?? 0)).sort((a, b) => b - a)[0]
+        if (lastDelivered !== undefined && now - lastDelivered >= archiveGraceMs) shouldArchive = true
+        else if (runs.length > 0 && runs.every((r) => r.state === 'failed') && now - Number(w.updated_at) >= archiveGraceMs) shouldArchive = true
+      } else {
+        // daily worker: archive on midnight rollover OR after the day's final enabled daily report has delivered + grace window
+        const localToday = localParts(now, w.timezone || proSettings?.timezone || 'Asia/Shanghai').date
+        if (localToday > w.period_label) {
+          shouldArchive = true
+        } else if (expectedDailyFinal !== null) {
+          const finalRun = runs.find((r) => r.report_kind === expectedDailyFinal && r.state === 'delivered')
+          if (finalRun && finalRun.delivered_at !== null && now - Number(finalRun.delivered_at) >= archiveGraceMs) {
+            shouldArchive = true
+          }
+        }
+      }
+
+      if (!shouldArchive) continue
+      try {
+        const r = await this.d.hub.archiveSession(w.session_id)
+        if (r.archived) {
+          await this.d.db.query(`UPDATE report_worker_sessions SET state='archived', archived_at=$2, updated_at=$2 WHERE scope_key=$1`, [w.scope_key, now])
+          archived++
+        }
+      } catch (e) {
+        // Offline device or transient error: leave active for next sweep
+        this.d.log.debug({ scopeKey: w.scope_key, err: (e as Error).message }, 'report worker archive deferred')
+      }
+    }
+
+    return { nudged, failed, archived }
+  }
+
+  /** Determine the chronologically latest enabled daily report kind for the day. */
+  private finalDailyReportKind(
+    proSettings?: import('../chief/proactivity.ts').ProactivityData,
+    dailySettings?: import('../digest/daily.ts').DailySettingsT,
+  ): ReportKind | null {
+    const candidates: Array<{ kind: ReportKind; time: string }> = []
+    if (proSettings?.briefs?.morning?.enabled !== false) {
+      candidates.push({ kind: 'morning_brief', time: proSettings?.briefs?.morning?.time ?? '08:30' })
+    }
+    if (proSettings?.briefs?.evening?.enabled === true) {
+      candidates.push({ kind: 'evening_brief', time: proSettings?.briefs?.evening?.time ?? '21:30' })
+    }
+    if (dailySettings?.enabled !== false) {
+      candidates.push({ kind: 'daily_digest', time: dailySettings?.localTime ?? '23:00' })
+    }
+    if (candidates.length === 0) return null
+    candidates.sort((a, b) => a.time.localeCompare(b.time))
+    return candidates[candidates.length - 1]!.kind
+  }
+
+  /**
+   * List report worker sessions (optionally filtered by a linked document path — matching either `target_doc_path`
+   * OR any entry in `periodic_report_runs.docs_updated`, so daily/weekly/monthly journals AND synced project docs
+   * all show their linked worker sessions in the doc right sidebar).
+   */
+  async listWorkers(filter: { docPath?: string; scopeKind?: ReportScopeKind; period?: string; limit?: number } = {}): Promise<ReportWorkerSummary[]> {
+    const where: string[] = []
+    const args: unknown[] = []
+    if (filter.docPath) {
+      const cleanPath = filter.docPath.trim().replace(/\.md$/i, '')
+      args.push(cleanPath)
+      const pIdx = `$${String(args.length)}`
+      where.push(
+        `(w.target_doc_path = ${pIdx} OR EXISTS (
+            SELECT 1 FROM periodic_report_runs r
+            WHERE r.scope_key = w.scope_key
+              AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.docs_updated) el WHERE el->>'path' = ${pIdx})
+          ))`,
+      )
+    }
+    if (filter.scopeKind) {
+      args.push(filter.scopeKind)
+      where.push(`w.scope_kind = $${String(args.length)}`)
+    }
+    if (filter.period) {
+      args.push(filter.period)
+      where.push(`w.period_label = $${String(args.length)}`)
+    }
+    const limit = Math.min(Math.max(1, filter.limit ?? 30), 100)
+    args.push(limit)
+
+    const workerRows = (await this.d.db.query<{
+      scope_key: string
+      scope_kind: ReportScopeKind
+      period_label: string
+      timezone: string
+      session_id: string
+      state: 'active' | 'archived' | 'failed'
+      reports_included: string[]
+      target_doc_path: string | null
+      created_at: string
+      updated_at: string
+      archived_at: string | null
+    }>(
+      `SELECT scope_key, scope_kind, period_label, timezone, session_id, state, reports_included, target_doc_path, created_at, updated_at, archived_at
+         FROM report_worker_sessions w
+        ${where.length > 0 ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY w.updated_at DESC, w.scope_key DESC
+        LIMIT $${String(args.length)}`,
+      args,
+    )).rows
+
+    if (workerRows.length === 0) return []
+    const keys = workerRows.map((w) => w.scope_key)
+    const runRows = (await this.d.db.query<{
+      id: string
+      scope_key: string
+      report_kind: ReportKind
+      period_key: string
+      state: 'running' | 'delivered' | 'failed'
+      headline: string | null
+      docs_updated: DocUpdateRef[]
+      started_at: string
+      delivered_at: string | null
+      error: string | null
+    }>(
+      `SELECT id, scope_key, report_kind, period_key, state, headline, docs_updated, started_at, delivered_at, error
+         FROM periodic_report_runs
+        WHERE scope_key = ANY($1::text[])
+        ORDER BY started_at ASC`,
+      [keys],
+    )).rows
+
+    const runsByScope = new Map<string, ReportWorkerSummary['runs']>()
+    for (const r of runRows) {
+      const list = runsByScope.get(r.scope_key) ?? []
+      list.push({
+        id: r.id,
+        reportKind: r.report_kind,
+        periodKey: r.period_key,
+        state: r.state,
+        headline: r.headline,
+        docsUpdated: Array.isArray(r.docs_updated) ? r.docs_updated : [],
+        startedAt: Number(r.started_at),
+        deliveredAt: r.delivered_at !== null ? Number(r.delivered_at) : null,
+        error: r.error,
+      })
+      runsByScope.set(r.scope_key, list)
+    }
+
+    return workerRows.map((w) => ({
+      scopeKey: w.scope_key,
+      scopeKind: w.scope_kind,
+      periodLabel: w.period_label,
+      timezone: w.timezone,
+      sessionId: w.session_id,
+      state: w.state,
+      reportsIncluded: Array.isArray(w.reports_included) ? w.reports_included : [],
+      targetDocPath: w.target_doc_path,
+      createdAt: Number(w.created_at),
+      updatedAt: Number(w.updated_at),
+      archivedAt: w.archived_at !== null ? Number(w.archived_at) : null,
+      runs: runsByScope.get(w.scope_key) ?? [],
+    }))
+  }
+
+  async listRecentReports(limit = 30): Promise<RecentReportItem[]> {
+    const safeLimit = Math.min(Math.max(1, limit), 100)
+    const rows = (await this.d.db.query<{
+      id: string
+      scope_key: string
+      scope_kind: ReportScopeKind | null
+      period_key: string
+      report_kind: ReportKind
+      worker_session_id: string | null
+      worker_state: string | null
+      target_doc_path: string | null
+      state: 'running' | 'delivered' | 'failed'
+      headline: string | null
+      docs_updated: DocUpdateRef[]
+      started_at: string
+      delivered_at: string | null
+      error: string | null
+    }>(
+      `SELECT r.id, r.scope_key, w.scope_kind, r.period_key, r.report_kind, r.worker_session_id, w.state AS worker_state,
+              w.target_doc_path, r.state, r.headline, r.docs_updated, r.started_at, r.delivered_at, r.error
+         FROM periodic_report_runs r
+         LEFT JOIN report_worker_sessions w ON w.scope_key = r.scope_key
+        ORDER BY r.started_at DESC
+        LIMIT $1`,
+      [safeLimit],
+    )).rows
+
+    return rows.map((r) => ({
+      id: r.id,
+      scopeKey: r.scope_key,
+      scopeKind: r.scope_kind ?? (r.report_kind === 'weekly_review' ? 'weekly' : r.report_kind === 'monthly_review' ? 'monthly' : 'daily'),
+      periodKey: r.period_key,
+      reportKind: r.report_kind,
+      workerSessionId: r.worker_session_id,
+      workerState: r.worker_state,
+      targetDocPath: r.target_doc_path,
+      state: r.state,
+      headline: r.headline,
+      docsUpdated: Array.isArray(r.docs_updated) ? r.docs_updated : [],
+      startedAt: Number(r.started_at),
+      deliveredAt: r.delivered_at !== null ? Number(r.delivered_at) : null,
+      error: r.error,
+    }))
+  }
+}

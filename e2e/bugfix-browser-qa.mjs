@@ -249,6 +249,9 @@ try {
     await page.locator('.chat-draft .chat-input').fill('立即显示的测试消息')
     // A slow engine: the device takes 2.5 s to open its session. The UI must be inside the conversation long before that.
     const fastOpen = dev.handlers.get('node.session.open')
+    const snapshot404s = []
+    const onResp = (r) => { if (r.status() === 404 && r.url().includes('/snapshot')) snapshot404s.push(r.url()) }
+    page.on('response', onResp)
     dev.handlers.set('node.session.open', async (p) => { await sleep(2500); return fastOpen(p) })
     try {
     const t0 = Date.now()
@@ -275,7 +278,8 @@ try {
     // The hand-over keeps the same optimistic bubble in the real conversation until the device echoes it.
     await page.locator('.chat-conv .cx-user-bubble').filter({ hasText: '立即显示的测试消息' }).first().waitFor({ timeout: 15000 })
     await waitFor(() => sends.some((x) => x.text === '立即显示的测试消息'), 'first message delivered once the session opened', 10000)
-    } finally { dev.handlers.set('node.session.open', fastOpen) }
+    assert.deepEqual(snapshot404s, [], 'draft open must not fire premature /snapshot 404 requests: ' + JSON.stringify(snapshot404s))
+    } finally { page.off('response', onResp); dev.handlers.set('node.session.open', fastOpen) }
   })
 
   await check('draft: when the session cannot be opened the message is given back on the draft page', async () => {
@@ -312,31 +316,109 @@ try {
     } finally { dev.handlers.set('node.session.send', okSend) }
   })
 
-  await check('the working timer continues from the send across echo → turn start (never a blank gap)', async () => {
+  await check('the working timer continues from the send across echo → turn start (never remounts, jumps, or double-bubbles)', async () => {
     await page.goto(base + '/#/chat/ses_qa')
     await page.locator('.chat-conv textarea').waitFor({ timeout: 10000 })
     const t0 = Date.now()
     await page.locator('.chat-conv textarea').fill('计时连续性测试消息')
     await page.locator('.chat-conv textarea').press('Enter')
     await page.waitForSelector('[data-pending-working]', { timeout: 1500 })
-    // The device acknowledges the message long before the engine starts a turn: the timer must keep running (not blank).
+    // Capture the exact DOM node + content-relative Y offset and watch for any 1-frame double user bubble.
+    const before = await page.evaluate(() => {
+      const msgs = document.querySelector('.chat-msgs')
+      const el = document.querySelector('[data-pending-working]')
+      window.__pendingWorkEl = el
+      window.__maxSentBubbles = [...document.querySelectorAll('.cx-user-bubble')].filter((n) => (n.textContent ?? '').includes('计时连续性测试消息')).length
+      const obs = new MutationObserver(() => {
+        const count = [...document.querySelectorAll('.cx-user-bubble')].filter((n) => (n.textContent ?? '').includes('计时连续性测试消息')).length
+        if (count > window.__maxSentBubbles) window.__maxSentBubbles = count
+      })
+      if (msgs) obs.observe(msgs, { childList: true, subtree: true })
+      window.__bubbleObs = obs
+      return {
+        offsetY: el && msgs ? el.getBoundingClientRect().top - msgs.getBoundingClientRect().top : -1,
+      }
+    })
+    // The device acknowledges the message long before the engine starts a turn: the timer must keep running (not blank)
+    // and keep the exact same DOM node & Y position.
     await dev.append('ses_qa', evs('ses_qa', [{ kind: 'user_message', input: '计时连续性测试消息', evidence: 'acknowledged' }]))
     await sleep(1400)
-    const mid = await page.evaluate(() => ({ pending: !!document.querySelector('[data-pending-working]'), text: document.querySelector('[data-pending-working]')?.textContent ?? '', runningHeader: !!document.querySelector('[data-turn-running]') }))
+    const mid = await page.evaluate(() => {
+      const msgs = document.querySelector('.chat-msgs')
+      const el = document.querySelector('[data-pending-working]')
+      return {
+        pending: !!el,
+        sameNode: el === window.__pendingWorkEl,
+        offsetY: el && msgs ? el.getBoundingClientRect().top - msgs.getBoundingClientRect().top : -1,
+        text: el?.textContent ?? '',
+        runningHeader: !!document.querySelector('[data-turn-running]'),
+      }
+    })
     assert.equal(mid.pending, true, 'the working indicator must survive the message echo: ' + JSON.stringify(mid))
+    assert.equal(mid.sameNode, true, 'the working header DOM node must not unmount/remount on user echo')
+    assert.ok(Math.abs(mid.offsetY - before.offsetY) <= 1, `working header must not jump on echo: ${before.offsetY} -> ${mid.offsetY}`)
     assert.equal(mid.runningHeader, false)
     assert.ok(mid.text.length > 0)
-    // The turn starts with content: the SAME ticking header becomes the turn's header (no second timer, no blank gap).
-    await dev.append('ses_qa', evs('ses_qa', [{ kind: 'turn_started', turn: 2 }, { kind: 'text_delta', messageId: 'm2', text: '开始处理。' }]))
-    await sleep(700)
-    const started = await page.evaluate(() => ({ pending: document.querySelectorAll('[data-pending-working]').length, running: document.querySelectorAll('[data-turn-running]').length, text: document.querySelector('[data-pending-working]')?.textContent ?? '' }))
+    // The turn starts with real process output (thought + tool) then text: the EXACT SAME DOM node stays mounted in place
+    // (no remount, no spinner reset, no Y jump across process-seat and response-seat arrival).
+    await dev.append('ses_qa', evs('ses_qa', [
+      { kind: 'turn_started', turn: 2 },
+      { kind: 'reasoning', messageId: 'th2', content: { kind: 'text', text: '先检查上下文。' } },
+      { kind: 'tool_call_started', callId: 'tc2', tool: 'Bash', toolKind: 'run', input: JSON.stringify({ command: 'echo ok' }) },
+    ]))
+    await sleep(500)
+    const procStarted = await page.evaluate(() => {
+      const msgs = document.querySelector('.chat-msgs')
+      const el = document.querySelector('[data-pending-working]')
+      return {
+        pending: document.querySelectorAll('[data-pending-working]').length,
+        running: document.querySelectorAll('[data-turn-running]').length,
+        sameNode: el === window.__pendingWorkEl,
+        offsetY: el && msgs ? el.getBoundingClientRect().top - msgs.getBoundingClientRect().top : -1,
+      }
+    })
+    assert.equal(procStarted.pending, 1, 'exactly one continuous working header on process start: ' + JSON.stringify(procStarted))
+    assert.equal(procStarted.running, 0, 'no duplicate running header on process start: ' + JSON.stringify(procStarted))
+    assert.equal(procStarted.sameNode, true, 'working header DOM node must not remount when process output arrives')
+    assert.ok(Math.abs(procStarted.offsetY - before.offsetY) <= 1, `working header must not jump on process output: ${before.offsetY} -> ${procStarted.offsetY}`)
+    await dev.append('ses_qa', evs('ses_qa', [
+      { kind: 'tool_call_ended', callId: 'tc2', result: 'ok', content: [{ type: 'text', text: 'ok' }] },
+      { kind: 'text_delta', messageId: 'm2', text: '开始处理。' },
+    ]))
+    await sleep(500)
+    const started = await page.evaluate(() => {
+      const msgs = document.querySelector('.chat-msgs')
+      const el = document.querySelector('[data-pending-working]')
+      window.__bubbleObs?.disconnect()
+      return {
+        pending: document.querySelectorAll('[data-pending-working]').length,
+        running: document.querySelectorAll('[data-turn-running]').length,
+        sameNode: el === window.__pendingWorkEl,
+        offsetY: el && msgs ? el.getBoundingClientRect().top - msgs.getBoundingClientRect().top : -1,
+        maxSentBubbles: window.__maxSentBubbles,
+        text: el?.textContent ?? '',
+      }
+    })
     assert.equal(started.pending, 1, 'exactly one continuous working header: ' + JSON.stringify(started))
     assert.equal(started.running, 0, 'the per-turn running header must not add a second timer: ' + JSON.stringify(started))
+    assert.equal(started.sameNode, true, 'the working header DOM node must stay identical when text output arrives')
+    assert.ok(Math.abs(started.offsetY - before.offsetY) <= 1, `working header must not jump when text output arrives: ${before.offsetY} -> ${started.offsetY}`)
+    assert.equal(started.maxSentBubbles, 1, 'echo hand-over must never flash duplicate user bubbles: ' + started.maxSentBubbles)
     await dev.append('ses_qa', evs('ses_qa', [{ kind: 'turn_ended', turn: 2, outcome: { kind: 'completed' } }]))
     await sleep(700)
-    const done = await page.evaluate(() => ({ pending: document.querySelectorAll('[data-pending-working]').length, completed: [...document.querySelectorAll('.cx-turn-header')].map((n) => n.textContent ?? '').filter((x) => /已完成|Completed/.test(x)) }))
+    const done = await page.evaluate(() => {
+      const msgs = document.querySelector('.chat-msgs')
+      const completedEls = [...document.querySelectorAll('.cx-turn-header')].filter((n) => /已完成|Completed/.test(n.textContent ?? ''))
+      const completedEl = completedEls.at(-1)
+      return {
+        pending: document.querySelectorAll('[data-pending-working]').length,
+        completed: completedEls.map((n) => n.textContent ?? ''),
+        completedOffsetY: completedEl && msgs ? completedEl.getBoundingClientRect().top - msgs.getBoundingClientRect().top : -1,
+      }
+    })
     assert.equal(done.pending, 0, 'nothing left ticking after the turn ended')
     assert.ok(done.completed.length > 0, 'the completed header takes over after the turn ends: ' + JSON.stringify(done))
+    assert.ok(Math.abs(done.completedOffsetY - before.offsetY) <= 1, `completed header must land at the exact same Y as pending header: ${before.offsetY} -> ${done.completedOffsetY}`)
     assert.ok(Date.now() - t0 > 0)
   })
 

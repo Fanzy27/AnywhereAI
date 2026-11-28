@@ -4,6 +4,8 @@ import type { DocNode } from '../data/types'
 import type { PageProps } from '../App'
 import { useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
+import { buildProjectTree, isClosedProjectStatus, orderFromBody } from '../lib/docTree'
+import { parseFrontmatter } from '../pages/docs/validate'
 import { BODIES } from '../pages/docs/data'
 import './document-hub.css'
 
@@ -18,7 +20,7 @@ export const documentArea = (node: DocNode): DocumentArea | undefined => {
   if (node.path.startsWith('journal/') || node.type === 'daily') return 'journal'
   if (node.path.startsWith('inbox/') || node.type === 'tasks') return 'inbox'
   if (node.path.startsWith('people/') || ['person', 'area', 'book', 'travel', 'wish', 'recipe', 'checklist'].includes(node.type)) return 'life'
-  if (node.zone !== 'system') return 'knowledge'
+  if (node.zone !== 'system' && node.path !== 'memory') return 'knowledge'
 }
 
 /** The homepage joins today's actions to the documents they belong to, like the Obsidian workbench. */
@@ -26,7 +28,16 @@ export function DocumentHub({ go, navigationOnly = false, showNavigation = true 
   const { docs, documentBodies, lang } = useStore(); const t = useT()
   const files = documentFiles(docs)
   const recent = [...files].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 4)
-  const projects = files.filter((node) => node.type === 'project').slice(0, 3)
+  const projectDocs = files.map((node) => {
+    const body = documentBodies[node.path] ?? BODIES[lang]?.[node.path] ?? ''
+    const fm = parseFrontmatter(body)
+    const status = fm && 'fields' in fm ? fm.fields.status : undefined
+    return { ...node, status, order: node.order ?? orderFromBody(body) }
+  })
+  const projects = buildProjectTree(projectDocs)
+    .filter((entry) => !isClosedProjectStatus(entry.doc.status))
+    .map((entry) => entry.doc)
+    .slice(0, 3)
   const nextAction = (node: DocNode) => {
     const body = documentBodies[node.path] ?? BODIES[lang][node.path] ?? ''
     const match = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)

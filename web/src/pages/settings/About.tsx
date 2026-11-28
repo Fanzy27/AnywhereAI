@@ -10,6 +10,7 @@ export function About() {
   const hub = useHub()
   const [deviceId, setDeviceId] = useState<string | null>(null)
   const [mode, setMode] = useState<'local' | 'remote' | null>(null)
+  const [serverUrl, setServerUrl] = useState<string | null>(null)
 
   useEffect(() => {
     if (!window.aaSetup) return
@@ -18,6 +19,7 @@ export function About() {
       if (!alive || !r.ok) return
       if (r.value.deviceId) setDeviceId(r.value.deviceId)
       if (r.value.mode) setMode(r.value.mode)
+      setServerUrl(r.value.serverUrl ?? null)
     }).catch(() => undefined)
     return () => { alive = false }
   }, [hub?.url])
@@ -25,6 +27,7 @@ export function About() {
   const runtimeLabel = window.aaSetup
     ? (mode === 'local' ? t('settings.about.runtime.local') : t('settings.about.runtime.desktop'))
     : t('settings.about.runtime.web')
+  const hubAddress = hub ? (serverUrl || hub.url || window.location.origin) : null
 
   return (
     <div className="settings-stack">
@@ -34,7 +37,7 @@ export function About() {
           <dt>{t('settings.about.runtime')}</dt><dd>{runtimeLabel}</dd>
           {deviceId && <><dt>{t('settings.about.deviceId')}</dt><dd><code>{deviceId}</code></dd></>}
           <dt>{t('settings.about.hub')}</dt>
-          <dd>{hub ? <code>{hub.url || window.location.origin}</code> : <span className="muted">{t('settings.about.hub.none')}</span>}</dd>
+          <dd>{hubAddress ? <code>{hubAddress}</code> : <span className="muted">{t('settings.about.hub.none')}</span>}</dd>
         </dl>
       </Card>
       <Card className="settings-card">

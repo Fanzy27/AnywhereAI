@@ -38,7 +38,7 @@ import { WorkspaceControl, PermissionControl } from '../../features/chat/Workspa
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { BotCreate } from '../../features/chat/BotCreate'
-import { chatListSessions, isBot, isMonitorAgent } from '../../features/chat/botUi'
+import { chatListSessions, isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -77,18 +77,18 @@ export default function Page({ param, go }: PageProps) {
   const liveOn = useLiveMode()
   const hub = useHub()
   const liveAgents = useLiveAgents(), liveSessions = useLiveSessions()
-  // The monitor lives in Sources: it never appears as a chat agent (its single conversation is not a chat).
+  // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
-  const monitorUiIds = useMemo(
-    () => new Set(liveAgents.data.filter((a) => isMonitorAgent(a, monitorAgentId)).map((a) => a.id)),
+  const hiddenWorkerIds = useMemo(
+    () => new Set(liveAgents.data.filter((a) => isBuiltinWorkerBot(a, monitorAgentId)).map((a) => a.id)),
     [liveAgents.data, monitorAgentId],
   )
   // A server Bot only exists once its single conversation exists; a runtime Bot without one is a half-created artifact
   // (failed create) and must not clutter the agent list.
-  const agents = liveOn ? liveAgents.data.filter((a) => !monitorUiIds.has(a.id) && (a.kind !== 'server-bot' || liveSessions.data.some((s) => s.agentId === a.id))) : demoAgents
+  const agents = liveOn ? liveAgents.data.filter((a) => !hiddenWorkerIds.has(a.id) && (a.kind !== 'server-bot' || liveSessions.data.some((s) => s.agentId === a.id))) : demoAgents
   const baseSessions = useMemo(
-    () => (liveOn ? liveSessions.data.filter((s) => !monitorUiIds.has(s.agentId) && s.agentId !== monitorAgentId) : demoSessions),
-    [liveOn, liveSessions.data, monitorUiIds, monitorAgentId, demoSessions],
+    () => (liveOn ? liveSessions.data.filter((s) => !hiddenWorkerIds.has(s.agentId) && s.agentId !== monitorAgentId && s.agentId !== 'ag_reporter') : demoSessions),
+    [liveOn, liveSessions.data, hiddenWorkerIds, monitorAgentId, demoSessions],
   )
   const chat = liveOn ? NO_CHAT : demoChat
   const tl = useTodoLaunch()
@@ -218,7 +218,11 @@ export default function Page({ param, go }: PageProps) {
     } catch { /* storage blocked: the feature still works for this session, the dots may start noisy next launch */ }
   }, [liveOn, sessions])
   // Warm the sessions the user is most likely to open next (list order = recent activity).
-  const warmIds = useMemo(() => sessions.filter((s) => s.state !== 'archived').slice(0, 5).map((s) => s.id).join(','), [sessions])
+  // Never prefetch an optimistic draft session before `openLiveSession` creates it on the hub.
+  const warmIds = useMemo(
+    () => sessions.filter((s) => s.state !== 'archived' && s.id !== createdPending?.id).slice(0, 5).map((s) => s.id).join(','),
+    [sessions, createdPending?.id],
+  )
   useEffect(() => {
     if (!liveOn || !hub) return
     const hk = hubKey(hub)
@@ -466,6 +470,7 @@ export default function Page({ param, go }: PageProps) {
   const convEl = selected && selAgent ? (
         <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgent)}
           onCwd={(cwd) => {
@@ -975,7 +980,7 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, abortSendAt, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
+function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
   session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
@@ -984,6 +989,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
 ; onTitle?: (title: string) => void
   /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
+  /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
   /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
   const { toast, online } = useStore()
@@ -993,17 +999,25 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // Composer takeover: which pending request the user folded away (null = expanded). A new request expands.
   const [foldedDecision, setFoldedDecision] = useState<string | null>(null)
   // Optimistic send: bubble + ticking "working" header appear the instant send is pressed, before the hub/device react.
-  // `turnBase` is the turn this send will create; its header borrows our send time so the timer never restarts when the
-  // engine finally starts (and the indicator never blanks while waiting for the first turn event).
-  const [sendMark, setSendMark] = useState<{ text: string; at: number; turnBase: number; echoed: boolean } | undefined>(
-    initialPendingSend ? { ...initialPendingSend, turnBase: 1, echoed: false } : undefined,
+  // `turnBase` + `priorTurns` identify the turn this send creates so its header borrows our send time continuously
+  // without restarting, and `anchorNodeId` lets us detect the echoed user message synchronously (no 1-frame double bubble).
+  const [sendMark, setSendMark] = useState<{
+    text: string
+    at: number
+    turnBase: number
+    priorTurns: ReadonlySet<number>
+    anchorNodeId: string | null
+  } | undefined>(
+    initialPendingSend
+      ? { ...initialPendingSend, turnBase: 1, priorTurns: new Set<number>(), anchorNodeId: null }
+      : undefined,
   )
   useEffect(() => { if (abortSendAt) setSendMark(undefined) }, [abortSendAt])
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
   const liveOn = useLiveMode()
-  const ls = useLiveSession(liveOn ? sid : undefined)
+  const ls = useLiveSession(liveOn ? sid : undefined, { pendingOpen })
   const events = liveOn ? ls.events : runs.data.events[sid]
   // Live sessions consume the incrementally folded, reference-stable `Transcript` straight from `sessionStore`
   // (0ms switch, zero O(N) full re-fold per 33ms streaming delta).
@@ -1018,42 +1032,66 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, cwd: ls.meta?.cwd ?? session.cwd })
   // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
   const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
-  // The real user message arrived: stop painting the optimistic bubble, but KEEP the send mark for the timer/hand-off.
-  useEffect(() => {
-    if (!sendMark || sendMark.echoed) return
-    if (viewNodes.some((n) => n.k === 'user' && n.from === 'you' && n.text.trim() === sendMark.text.trim() && n.at >= sendMark.at - 10_000))
-      setSendMark((cur) => (cur ? { ...cur, echoed: true } : cur))
-  }, [viewNodes, sendMark])
+  // Detect the echoed user message synchronously during render (never a post-paint effect) so the optimistic bubble
+  // hands over to the real `<UserMsg>` in the exact same commit — zero 1-frame double bubble flash.
+  const echoed = useMemo(() => {
+    if (!sendMark) return false
+    const needle = sendMark.text.trim()
+    let startIdx = 0
+    if (sendMark.anchorNodeId !== null) {
+      const idx = viewNodes.findIndex((n) => n.id === sendMark.anchorNodeId)
+      if (idx >= 0) startIdx = idx + 1
+    }
+    for (let i = startIdx; i < viewNodes.length; i++) {
+      const n = viewNodes[i]!
+      if (n.k !== 'user' || n.from !== 'you') continue
+      if (n.text.trim() !== needle) continue
+      if (startIdx > 0 || sendMark.anchorNodeId === null || n.at >= sendMark.at - 60_000) return true
+    }
+    return false
+  }, [sendMark, viewNodes])
+  // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn not in `priorTurns`
+  // (covers engine restarts / non-contiguous turn numbering without spawning a duplicate running header).
+  const matchedTurn = useMemo(() => {
+    if (!sendMark) return undefined
+    if (tr.turns[sendMark.turnBase] !== undefined) return sendMark.turnBase
+    let candidate: number | undefined
+    for (const k of Object.keys(tr.turns)) {
+      const num = Number(k)
+      if (!Number.isFinite(num) || sendMark.priorTurns.has(num)) continue
+      if (candidate === undefined || num > candidate) candidate = num
+    }
+    return candidate ?? sendMark.turnBase
+  }, [sendMark, tr.turns])
   // Safety net: a send that never reaches the hub (and never starts a turn) must not tick forever.
   useEffect(() => {
-    if (!sendMark || lastTurnNumber >= sendMark.turnBase) return
+    if (!sendMark || (matchedTurn !== undefined && tr.turns[matchedTurn] !== undefined)) return
     const id = window.setTimeout(() => setSendMark((cur) => (cur && cur.at === sendMark.at ? undefined : cur)), 60_000)
     return () => window.clearTimeout(id)
-  }, [sendMark, lastTurnNumber])
+  }, [sendMark, matchedTurn, tr.turns])
   // Live truth first: the sessions LIST can be up to a poll interval stale, so `session.state` here would keep the composer
   // saying "running, messages will queue" for up to ~12s after a turn had already ended. The mux `meta` frame is per-event.
   const liveState = liveOn ? (ls.meta?.state ?? session.state) : session.state
   const running = liveOn ? liveState === 'running' || tr.state === 'running' : runs.live.includes(sid)
   // One timer from the send press: the turn this send created starts its header at `sendMark.at` instead of the later
   // `turn_started` timestamp (engine boot time is part of what the user is waiting for). The provisional header below stays
-  // on screen until that real turn header has content, so there is never a blank gap between "mock working" and real work.
+  // on screen in the exact same slot until the turn ends and the completed header takes over.
   const displayTurns = useMemo(() => {
-    const t = sendMark ? tr.turns[sendMark.turnBase] : undefined
-    if (!sendMark || !t || t.startedAt <= sendMark.at) return tr.turns
-    return { ...tr.turns, [sendMark.turnBase]: { ...t, startedAt: sendMark.at } }
-  }, [tr.turns, sendMark])
-  const sendTurn = sendMark ? tr.turns[sendMark.turnBase] : undefined
+    const t = sendMark && matchedTurn !== undefined ? tr.turns[matchedTurn] : undefined
+    if (!sendMark || matchedTurn === undefined || !t || t.startedAt <= sendMark.at) return tr.turns
+    return { ...tr.turns, [matchedTurn]: { ...t, startedAt: sendMark.at } }
+  }, [tr.turns, sendMark, matchedTurn])
+  const sendTurn = sendMark && matchedTurn !== undefined ? tr.turns[matchedTurn] : undefined
   const workDone = sendTurn?.endedAt !== undefined
-  // No replacement: the header keeps ticking from the send press for the whole turn (the transcript swaps its running header
-  // for this same clock); it only stops when the turn ends and the completed header takes over.
-  const pendingForTranscript = liveOn && sendMark
-    ? {
-        text: sendMark.text, at: sendMark.at, showHeader: !workDone,
-        // Keep the optimistic bubble if the echoed user node is not actually in the transcript (a cold cache/stream can
-        // report the echo before history includes it). The old condition hid the bubble and left the sent text invisible.
-        showBubble: !sendMark.echoed || !viewNodes.some((n) => n.k === 'user' && n.from === 'you' && n.text.trim() === sendMark.text.trim()),
-      }
-    : undefined
+  const showPendingHeader = liveOn && sendMark !== undefined && !workDone
+  const showPendingBubble = liveOn && sendMark !== undefined && !echoed
+  // Memoized so every streaming delta does not create a fresh object identity.
+  const pendingForTranscript = useMemo(
+    () => (sendMark && (showPendingHeader || showPendingBubble)
+      ? { text: sendMark.text, at: sendMark.at, showHeader: showPendingHeader, showBubble: showPendingBubble }
+      : undefined),
+    [sendMark, showPendingHeader, showPendingBubble],
+  )
   const extBusy = !running && liveState === 'running' && !isBot(agent)
   const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
   const supportsLiveSteer = bareAgentId === 'claude' || bareAgentId === 'codex' || bareAgentId === 'dsh'
@@ -1104,9 +1142,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const liveConn = liveOn ? ls.conn : undefined
   const liveLastLiveAt = liveOn ? ls.lastLiveAt : null
   // Right after a send: our bubble is on screen but the engine has not started a turn yet (Codex opens its app-server /
-  // thread first). Say so instead of showing a silent, apparently-dead conversation.
+  // thread first). Skip while the inline pending working header is already visible so the composer doesn't bounce.
   const lastNode = tr.nodes.at(-1)
-  const awaitingStart = liveOn && !running && !offline && lastNode?.k === 'user' && lastNode.from === 'you'
+  const awaitingStart = liveOn && !running && !offline && !showPendingHeader && lastNode?.k === 'user' && lastNode.from === 'you'
     && !tr.nodes.some((n) => n.k === 'assistant' || n.k === 'tool' || n.k === 'thought' || n.k === 'plan')
   const notes = [
     !online ? t('chat.netOffline', { name: agent.name }) : offline ? t(liveOn ? 'live.chat.offline' : 'chat.offlineQueue', { name: agent.name }) : extBusy ? t('chat.runningQueue') : awaitingStart ? t('chat.waitingStart', { name: agent.name }) : '',
@@ -1166,15 +1204,39 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     // after the first message so the auto/engine title shows up.
     if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
     if (liveOn) {
-      // Paint the bubble + "working" header now; the mark lives until the created turn's real header has content, so the
-      // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
-      setSendMark({ text: body, at: Date.now(), turnBase: lastTurnNumber + 1, echoed: false })
+      const sentAt = Date.now()
+      const markOptimistic = !running
+      if (markOptimistic) {
+        // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
+        // indicator and its timer never blank/restart across engine boot, message echo and first tool call.
+        const priorTurns = new Set<number>()
+        for (const k of Object.keys(tr.turns)) {
+          const num = Number(k)
+          if (Number.isFinite(num)) priorTurns.add(num)
+        }
+        setSendMark({
+          text: body,
+          at: sentAt,
+          turnBase: lastTurnNumber + 1,
+          priorTurns,
+          anchorNodeId: viewNodes.at(-1)?.id ?? null,
+        })
+      }
       // attachments are not part of the hub message API yet (InputAttachment needs a blob ref): text only
       ls.send(body).then((r) => {
-        if (r.landed === 'queue') toast(t('chat.queued.toast')); else if (r.landed === 'rejected') { setSendMark(undefined); toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' }) }
+        if (r.landed === 'queue') {
+          if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          toast(t('chat.queued.toast'))
+        } else if (r.landed === 'rejected') {
+          if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' })
+        }
         onSessionsChanged()
       })
-        .catch((e) => { setSendMark(undefined); toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) })
+        .catch((e) => {
+          if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
+          toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
+        })
       return
     }
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
@@ -1209,7 +1271,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     </WindowBarContent>
     <section className="chat-conv" aria-label={t('chat.conv.label', { name: isBotAgent ? agent.name : sessionTitle(session.title, t) })}>
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
-      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={sendMark?.turnBase} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
+      <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         onOpenFile={inspector.openFile}
         onOpenSubagent={inspector.openSubagent}
         onOpenDiff={inspector.openDiff}

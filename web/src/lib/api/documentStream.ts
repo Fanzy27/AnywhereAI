@@ -5,11 +5,12 @@
 import type { HubClient } from './client'
 import { fetchSseSource, type SseSource } from './stream'
 export interface LibraryChange { seq: number; path: string; revision: number; body: string | null; lang: 'zh' | 'en'; updatedAt: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
-export interface LibrarySnapshot { asOfSeq: number; docs: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }[] }
+export interface LibrarySnapshot { asOfSeq: number; docs: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }[]; folders?: string[]; redirects?: Record<string, string> }
 export interface LibraryStreamOptions {
   client: HubClient
   after: number
   onChange: (change: LibraryChange) => void | Promise<void>
+  onFolders?: (folders: string[]) => void
   onReset?: () => void | Promise<void>
   onLive?: (resumed: boolean) => void
   source?: (url: string) => SseSource
@@ -130,6 +131,14 @@ export class DocumentStream {
         this.o.onLive?.(resumed)
       })
       source.addEventListener('ping', () => { this.touch(gen) })
+      source.addEventListener('folders', event => {
+        if (gen !== this.generation || this.stopped) return
+        this.touch(gen)
+        try {
+          const parsed = JSON.parse(event.data ?? '{}') as { folders?: unknown }
+          if (Array.isArray(parsed.folders)) this.o.onFolders?.(parsed.folders.filter((x): x is string => typeof x === 'string'))
+        } catch { /* ignore malformed folder event */ }
+      })
       source.addEventListener('reset', () => {
         if (gen !== this.generation || this.stopped) return
         this.touch(gen)

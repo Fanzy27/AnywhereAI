@@ -20,7 +20,7 @@
  * Pure planning helpers (`newUnreadNotifications`, `pruneNotified`, `planPushTick`) are exported with no React / DOM so
  * they can be unit-tested by bundling this file with esbuild (see the task report for the ad-hoc check).
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { hubClient, useLiveMode } from './api'
 import { notifyNow } from './native'
 
@@ -148,6 +148,22 @@ export interface NotificationPushOptions {
   notifyWhenForeground?: boolean
 }
 
+/* Shared unread counter so Notifications settings & Shell nav stay immediately in sync without waiting 30 s. */
+let sharedUnread = 0
+const unreadSubs = new Set<() => void>()
+const subscribeUnread = (fn: () => void) => { unreadSubs.add(fn); return () => { unreadSubs.delete(fn) } }
+export function setNotificationUnread(n: number): void {
+  const next = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  if (next === sharedUnread) return
+  sharedUnread = next
+  unreadSubs.forEach((fn) => fn())
+}
+export function useNotificationUnread(): number {
+  const live = useLiveMode()
+  const n = useSyncExternalStore(subscribeUnread, () => sharedUnread)
+  return live ? n : 0
+}
+
 /**
  * Mount once in the Shell. Polls unread `user_notifications` in live mode, pushes new ones as OS notifications and
  * returns the current unread count for the nav badge. Returns 0 in demo mode / without a hub.
@@ -155,7 +171,7 @@ export interface NotificationPushOptions {
 export function useNotificationPush(opts: NotificationPushOptions = {}): number {
   const live = useLiveMode()
   const { intervalMs = PUSH_POLL_MS, limit = PUSH_LIMIT, notifyWhenForeground = true } = opts
-  const [unread, setUnread] = useState(0)
+  const unread = useNotificationUnread()
   const seen = useRef<NotifiedMap | null>(null)
   // Options are read through refs so changing them does not restart the poll (a new poll would re-notify nothing extra,
   // but it would reset the badge to 0 while the first request is in flight).
@@ -163,7 +179,7 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
   useEffect(() => { fgPolicy.current = notifyWhenForeground }, [notifyWhenForeground])
 
   useEffect(() => {
-    if (!live) { setUnread(0); return }
+    if (!live) { setNotificationUnread(0); return }
     let stopped = false
     let inFlight = false
     seen.current ??= loadNotified()
@@ -175,7 +191,7 @@ export function useNotificationPush(opts: NotificationPushOptions = {}): number 
           query: { status: 'unread', limit },
         })
         if (stopped) return
-        setUnread(Number.isFinite(r?.unread) ? Number(r.unread) : 0)
+        setNotificationUnread(Number.isFinite(r?.unread) ? Number(r.unread) : 0)
         const plan = planPushTick(seen.current ?? {}, Array.isArray(r?.notifications) ? r.notifications : [], {
           now: Date.now(),
           foreground: appInForeground(),

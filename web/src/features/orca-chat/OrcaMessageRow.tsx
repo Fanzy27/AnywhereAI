@@ -2,7 +2,7 @@
  * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
-import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Activity, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
@@ -18,8 +18,10 @@ import { BrandIcon, Dot, cx, platformIcon } from '../../ui'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
-import { docPathFromHref, hubEventLabelKey } from '../chat/wikilinks'
+import { docPathFromHref, hubEventLabelKey, workerSessionFromHref } from '../chat/wikilinks'
+import { openWorkerDrawer } from '../../lib/api/reports'
 import { useSmoothText } from '../chat/useSmoothText'
+import { useElapsedSeconds } from '../chat/OptimisticSend'
 import { Rich } from './OrcaRichText'
 
 export const TurnHeader = memo(function TurnHeader({
@@ -37,13 +39,10 @@ export const TurnHeader = memo(function TurnHeader({
 }) {
   const t = useT()
   const running = meta.endedAt === undefined
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!running) return
-    const id = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(id)
-  }, [running])
-  const elapsed = Math.max(1, Math.round(((meta.endedAt ?? now) - meta.startedAt) / 1000))
+  const liveElapsed = useElapsedSeconds(meta.startedAt, running)
+  const elapsed = running
+    ? liveElapsed
+    : Math.max(1, Math.round(((meta.endedAt ?? meta.startedAt) - meta.startedAt) / 1000))
   const duration = elapsed >= 60
     ? t('cx.turn.duration.minutes', { m: Math.floor(elapsed / 60), s: elapsed % 60 })
     : t('cx.turn.duration.seconds', { s: elapsed })
@@ -311,7 +310,14 @@ export const AssistantMsg = memo(function AssistantMsg({
   const display = useSmoothText(n.text, n.streaming)
   const onBodyClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     const target = (e.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null
-    const docPath = target ? docPathFromHref(target.getAttribute('href')) : undefined
+    const href = target?.getAttribute('href') ?? null
+    const workerId = workerSessionFromHref(href)
+    if (workerId !== undefined) {
+      e.preventDefault()
+      openWorkerDrawer(workerId, { title: target?.textContent?.trim() || undefined })
+      return
+    }
+    const docPath = docPathFromHref(href)
     if (docPath !== undefined) { e.preventDefault(); go('docs', docPath) }
   }, [go])
 

@@ -3,24 +3,69 @@
  * acknowledged the message, before the device has opened an engine and before any turn event exists. Real events replace
  * these as soon as they arrive (the caller drops the pending state once the echoed user message is in the fold).
  */
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
 
 export interface PendingSend { text: string; at: number }
 
-export function PendingWorkHeader({ at, turn }: { at: number; turn?: number }) {
+const calcElapsed = (startAt: number, endAt: number): number => Math.max(1, Math.round((endAt - startAt) / 1000))
+
+/**
+ * Elapsed whole seconds from `startAt`, aligned to exact half-second rounding boundaries so the display ticks smoothly
+ * (`1s` → `2s` at 1.5s, then every 1.0s) and matches `Math.round((endedAt - startedAt) / 1000)` on completion.
+ */
+export function useElapsedSeconds(startAt: number, active = true): number {
+  const [secs, setSecs] = useState(() => calcElapsed(startAt, Date.now()))
+  useEffect(() => {
+    if (!active) return
+    let timer = 0
+    const tick = () => {
+      const now = Date.now()
+      const cur = calcElapsed(startAt, now)
+      setSecs((prev) => (prev === cur ? prev : cur))
+      const nextAt = startAt + (cur + 0.5) * 1000
+      timer = window.setTimeout(tick, Math.max(50, nextAt - now + 10))
+    }
+    tick()
+    return () => window.clearTimeout(timer)
+  }, [startAt, active])
+  return secs
+}
+
+export const PendingWorkHeader = memo(function PendingWorkHeader({
+  at,
+  turn,
+  bot = false,
+}: {
+  at: number
+  turn?: number
+  bot?: boolean
+}) {
   const t = useT()
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id) }, [])
-  const secs = Math.max(1, Math.round((now - at) / 1000))
+  const secs = useElapsedSeconds(at, true)
   const duration = secs >= 60 ? t('cx.turn.duration.minutes', { m: Math.floor(secs / 60), s: secs % 60 }) : t('cx.turn.duration.seconds', { s: secs })
   return (
-    <div className="cx-turn-header is-running" role="status" aria-busy="true" data-pending-working="" data-pending-turn={turn}>
+    <div
+      className={bot ? 'cx-turn-header is-running is-bot-pending' : 'cx-turn-header is-running'}
+      role="status"
+      aria-busy="true"
+      data-pending-working=""
+      data-pending-turn={turn}
+    >
       <span className="cx-turn-label"><StateDot state="ongoing" />{t('cx.turn.workingWithDuration', { duration })}</span>
     </div>
   )
-}
+})
+
+/** Optimistic user bubble matching `UserMsg`'s exact class/margin contract so replacing it on echo causes 0px shift. */
+export const OptimisticBubble = memo(function OptimisticBubble({ text }: { text: string }) {
+  return (
+    <div className="chat-msg chat-msg-you" data-pending-send="">
+      <UserMessageBubble className="cx-user-bubble">{text}</UserMessageBubble>
+    </div>
+  )
+})
 
 export function OptimisticSend({ text, at, showHeader = true, showBubble = true }: PendingSend & { showHeader?: boolean; showBubble?: boolean }) {
   if (!showBubble && !showHeader) return null

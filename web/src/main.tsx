@@ -10,6 +10,8 @@ import './features/proposal.css'
 import { StoreProvider } from './lib/store'
 import { App } from './App'
 import { installBackButton, installChrome } from './lib/native'
+import { applyFontSize, getPrefs } from './pages/settings/prefs'
+applyFontSize(getPrefs().fontSize)
 installChrome()   // window chrome (drag strip insets) before the first paint, so nothing shifts under the mouse
 installBackButton()
 

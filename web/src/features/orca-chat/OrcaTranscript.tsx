@@ -42,7 +42,7 @@ import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
 import { friendlyNoticeKey } from '../chat/wikilinks'
-import { OptimisticSend, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
+import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
 import {
   createProgrammaticScrollMarks,
   distanceFromBottom,
@@ -173,8 +173,6 @@ interface RenderBlockProps {
   foldable: boolean
   collapsed: boolean
   tailId: string | undefined
-  pendingTurn: number | undefined
-  pendingSend: (PendingSend & { showBubble?: boolean; showHeader?: boolean }) | undefined
   chiefSession: boolean
   running: boolean
   canResult: boolean
@@ -193,14 +191,10 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, foldable, collapsed, tailId, pendingTurn, pendingSend, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
+  const { b, headerTurn, turnMeta, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
-    pendingTurn !== undefined && headerTurn === pendingTurn && turnMeta.endedAt === undefined && pendingSend?.showHeader !== false && pendingSend ? (
-      <PendingWorkHeader at={pendingSend.at} turn={headerTurn} />
-    ) : (
-      <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
-    )
+    <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
   ) : null
 
   if (b.k === 'proc') {
@@ -304,8 +298,6 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.foldable === b.foldable
   && a.collapsed === b.collapsed
   && a.tailId === b.tailId
-  && a.pendingTurn === b.pendingTurn
-  && a.pendingSend === b.pendingSend
   && a.chiefSession === b.chiefSession
   && a.running === b.running
   && a.canResult === b.canResult
@@ -460,6 +452,10 @@ export function OrcaTranscript({
     }
   }, [])
 
+  const showPendingBubble = Boolean(pendingSend && (pendingSend.showBubble ?? true))
+  const showPendingHeader = Boolean(pendingSend && (pendingSend.showHeader ?? !running))
+  const showMessages = nodes.length > 0 || showPendingBubble || showPendingHeader
+
   const headers = useMemo(() => {
     const map = new Map<Block, number>()
     const seen = new Set<number>()
@@ -468,16 +464,15 @@ export function OrcaTranscript({
       for (const node of list) {
         if (!('turn' in node) || seen.has(node.turn)) continue
         const meta = turns[node.turn]
-        if (meta === undefined || (!meta.endedAt && !running)) continue
+        const isPendingActive = showPendingHeader && pendingTurn !== undefined && node.turn === pendingTurn
+        if (meta === undefined || (!meta.endedAt && !running && !isPendingActive)) continue
         seen.add(node.turn)
         map.set(b, node.turn)
         break
       }
     }
     return map
-  }, [blocks, turns, running])
-
-  const pendingTurnHasBlock = pendingTurn !== undefined && blocks.some((b) => headers.get(b) === pendingTurn)
+  }, [blocks, turns, running, showPendingHeader, pendingTurn])
 
   // Super Agent: each turn stays in one bubble (process header + reply together); only turnless assistant rows split on a long pause.
   const renderGroups = useMemo(() => {
@@ -510,6 +505,14 @@ export function OrcaTranscript({
     return out
   }, [blocks, chiefSession, turns])
 
+  const pendingHeaderGroupIndex = useMemo(() => {
+    if (!showPendingHeader || pendingTurn === undefined) return -1
+    for (let gi = 0; gi < renderGroups.length; gi++) {
+      if (renderGroups[gi]!.some((b) => headers.get(b) === pendingTurn)) return gi
+    }
+    return -1
+  }, [showPendingHeader, pendingTurn, renderGroups, headers])
+
   const lastBlock = blocks[blocks.length - 1]
 
   // Super Agent only: a centered clock sits between bubbles when the gap exceeds the threshold (or crosses midnight).
@@ -525,7 +528,7 @@ export function OrcaTranscript({
     })
     return { timeBreaks: map, lastBubbleAt: prev }
   }, [renderGroups, chiefSession, turns])
-  const pendingBreak = chiefSession && pendingSend?.showBubble && validAt(pendingSend.at) !== undefined
+  const pendingBreak = chiefSession && showPendingBubble && pendingSend && validAt(pendingSend.at) !== undefined
     && (lastBubbleAt === undefined || isTimeBreak(lastBubbleAt, pendingSend.at))
     ? pendingSend.at
     : undefined
@@ -755,7 +758,7 @@ export function OrcaTranscript({
     })
     ro.observe(el)
     return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame) }
-  }, [loading, progMarks])
+  }, [showMessages, progMarks])
 
   // Viewport shrink (phone keyboard opening, the composer growing a line): move the messages up with it, like a
   // messenger — the bottom edge of what you were reading stays just above the composer. At the end: stay at the end.
@@ -774,7 +777,7 @@ export function OrcaTranscript({
     })
     ro.observe(sc)
     return () => ro.disconnect()
-  }, [loading, progMarks, remember])
+  }, [progMarks, remember])
 
   // Track unread tail appends (never count prepended history as unread!)
   useEffect(() => {
@@ -802,9 +805,11 @@ export function OrcaTranscript({
 
   const renderGroupContent = (group: Block[], gi: number) =>
     group.map((b) => {
-      const hTurn = headers.get(b)
+      const rawHTurn = headers.get(b)
+      const suppressPendingHeader = showPendingHeader && pendingTurn !== undefined && gi === pendingHeaderGroupIndex && rawHTurn === pendingTurn
+      const hTurn = suppressPendingHeader ? undefined : rawHTurn
       const bTurn = b.k === 'proc' ? ('turn' in b.nodes[0]! ? b.nodes[0].turn : -1) : b.n.k === 'assistant' ? b.n.turn : -1
-      const metaTurn = hTurn ?? (bTurn >= 0 ? bTurn : undefined)
+      const metaTurn = rawHTurn ?? (bTurn >= 0 ? bTurn : undefined)
       return (
         <RenderBlock
           key={b.key}
@@ -816,8 +821,6 @@ export function OrcaTranscript({
           foldable={hTurn !== undefined ? processTurns.has(hTurn) : false}
           collapsed={bTurn >= 0 ? isTurnCollapsed(bTurn) : false}
           tailId={b.k === 'node' && b.n.k === 'assistant' ? tails.get(b.n.turn) : undefined}
-          pendingTurn={pendingTurn}
-          pendingSend={pendingSend}
           chiefSession={chiefSession}
           running={running}
           canResult={canResult}
@@ -830,11 +833,93 @@ export function OrcaTranscript({
           onOpenDiff={onOpenDiff}
           onOpenTerminal={onOpenTerminal}
           onOpenUrl={onOpenUrl}
-          sessions={sessions}
+          sessions={b.k === 'node' && b.n.k === 'hub' ? sessions : undefined}
           go={go}
         />
       )
     })
+
+  // Render ONE unified `.chat-msgs` child list so `<PendingWorkHeader>` keeps the exact same parent, key, and DOM
+  // node across draft loading → user echo → turn start → first live output (zero unmount, zero spinner/timer reset).
+  const pendingHeaderEl = showPendingHeader && pendingSend ? (
+    <PendingWorkHeader
+      key={`pending-work:${pendingSend.at}`}
+      at={pendingSend.at}
+      turn={pendingTurn}
+      bot={chiefSession}
+    />
+  ) : null
+
+  const renderMessageItems = (): ReactNode[] => {
+    const items: ReactNode[] = []
+    if (loadingHistory) {
+      items.push(
+        <div key="__history" className="cx-history" role="status">
+          <span className="cx-history-loading">
+            <Loader2 size={14} className="cx-spin" aria-hidden />
+            {t('cx.history.loading')}
+          </span>
+        </div>,
+      )
+    }
+    let placedPendingHeader = false
+    if (useVirtual) {
+      if (topSpacerPx > 0) items.push(<div key="__vtop" className="cx-vspacer" style={{ height: topSpacerPx }} aria-hidden />)
+      for (const vi of virtualItems) {
+        const group = renderGroups[vi.index]!
+        const turn = turnOfBlock(group[0]!)
+        const card = turn !== undefined && chiefSession
+        const stamp = timeBreaks.get(vi.index)
+        if (pendingHeaderEl && vi.index === pendingHeaderGroupIndex) {
+          if (stamp !== undefined) items.push(<ChatTimeDivider key={`t:${vi.key}`} at={stamp} />)
+          items.push(pendingHeaderEl)
+          placedPendingHeader = true
+          items.push(
+            <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} ref={virtualizer.measureElement} className="cx-vrow">
+              {card
+                ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
+                : renderGroupContent(group, vi.index)}
+            </div>,
+          )
+          continue
+        }
+        items.push(
+          <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} ref={virtualizer.measureElement} className="cx-vrow">
+            {stamp !== undefined && <ChatTimeDivider at={stamp} />}
+            {card
+              ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
+              : renderGroupContent(group, vi.index)}
+          </div>,
+        )
+      }
+      if (bottomSpacerPx > 0) items.push(<div key="__vbot" className="cx-vspacer" style={{ height: bottomSpacerPx }} aria-hidden />)
+    } else {
+      for (let gi = 0; gi < renderGroups.length; gi++) {
+        const group = renderGroups[gi]!
+        const gKey = group[0]!.key
+        const turn = turnOfBlock(group[0]!)
+        const stamp = timeBreaks.get(gi)
+        if (stamp !== undefined) items.push(<ChatTimeDivider key={`t:${gKey}`} at={stamp} />)
+        if (pendingHeaderEl && gi === pendingHeaderGroupIndex) {
+          items.push(pendingHeaderEl)
+          placedPendingHeader = true
+        }
+        if (turn !== undefined && chiefSession) {
+          items.push(<div key={`bot:${gKey}`} data-orca-gidx={gi} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>)
+        } else {
+          items.push(<Fragment key={gKey}>{renderGroupContent(group, gi)}</Fragment>)
+        }
+      }
+    }
+    if (pendingBreak !== undefined) items.push(<ChatTimeDivider key="pending-break" at={pendingBreak} />)
+    if (showPendingBubble && pendingSend) {
+      items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} />)
+    }
+    if (pendingHeaderEl && !placedPendingHeader) {
+      items.push(pendingHeaderEl)
+    }
+    return items
+  }
 
   return (
     <SubagentNames.Provider value={subagentNames}>
@@ -852,69 +937,11 @@ export function OrcaTranscript({
           aria-label={t('chat.log')}
           tabIndex={-1}
         >
-          {loading && nodes.length === 0 ? (
-            pendingSend ? (
-              <div className="chat-msgs" ref={inner} data-lang={lang}>
-                {pendingBreak !== undefined && <ChatTimeDivider at={pendingBreak} />}
-                <OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} />
-              </div>
-            ) : loading
-          ) : nodes.length === 0 ? (
-            pendingSend ? (
-              <div className="chat-msgs" ref={inner} data-lang={lang}>
-                {pendingBreak !== undefined && <ChatTimeDivider at={pendingBreak} />}
-                <OptimisticSend text={pendingSend.text} at={pendingSend.at} showHeader={pendingSend.showHeader ?? !running} showBubble={pendingSend.showBubble ?? true} />
-              </div>
-            ) : empty
+          {!showMessages ? (
+            loading || empty
           ) : (
             <div className="chat-msgs" ref={inner} data-lang={lang}>
-              {loadingHistory && (
-                <div className="cx-history" role="status">
-                  <span className="cx-history-loading">
-                    <Loader2 size={14} className="cx-spin" aria-hidden />
-                    {t('cx.history.loading')}
-                  </span>
-                </div>
-              )}
-              {useVirtual ? (
-                <>
-                  {topSpacerPx > 0 && <div className="cx-vspacer" style={{ height: topSpacerPx }} aria-hidden />}
-                  {virtualItems.map((vi) => {
-                    const group = renderGroups[vi.index]!
-                    const turn = turnOfBlock(group[0]!)
-                    const card = turn !== undefined && chiefSession
-                    const stamp = timeBreaks.get(vi.index)
-                    return (
-                      <div
-                        key={vi.key}
-                        data-index={vi.index}
-                        data-orca-gidx={vi.index}
-                        ref={virtualizer.measureElement}
-                        className="cx-vrow"
-                      >
-                        {stamp !== undefined && <ChatTimeDivider at={stamp} />}
-                        {card
-                          ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
-                          : renderGroupContent(group, vi.index)}
-                      </div>
-                    )
-                  })}
-                  {bottomSpacerPx > 0 && <div className="cx-vspacer" style={{ height: bottomSpacerPx }} aria-hidden />}
-                </>
-              ) : (
-                renderGroups.map((group, gi) => {
-                  const turn = turnOfBlock(group[0]!)
-                  const stamp = timeBreaks.get(gi)
-                  const body = turn !== undefined && chiefSession
-                    ? <div key={`bot:${group[0]!.key}`} data-orca-gidx={gi} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>
-                    : <Fragment key={group[0]!.key}>{renderGroupContent(group, gi)}</Fragment>
-                  if (stamp === undefined) return body
-                  return <Fragment key={`t:${group[0]!.key}`}><ChatTimeDivider at={stamp} />{body}</Fragment>
-                })
-              )}
-              {pendingBreak !== undefined && <ChatTimeDivider at={pendingBreak} />}
-              {pendingSend?.showBubble && <OptimisticSend text={pendingSend.text} at={pendingSend.at} showBubble showHeader={false} />}
-              {pendingSend?.showHeader && !pendingTurnHasBlock && <PendingWorkHeader at={pendingSend.at} turn={pendingTurn} />}
+              {renderMessageItems()}
             </div>
           )}
         </div>

@@ -8,6 +8,7 @@ import { onIdle } from './lib/cache'
 import { usePrefs } from './pages/settings/prefs'
 import { useT } from './lib/i18n'
 import { Button } from './ui'
+import { ReportWorkerDrawer } from './features/reports/ReportWorkerDrawer'
 
 const FirstRun = lazy(() => import('./pages/settings/Onboarding'))
 const MobileFirstRun = lazy(() => import('./pages/settings/MobileOnboarding').then((m) => ({ default: m.MobileOnboarding })))
@@ -75,11 +76,14 @@ export function App() {
     return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense>
   }
   return (
-    <Shell page={route.page} param={route.param} go={go}>
-      {slots.map((slot) => (
-        <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
-      ))}
-    </Shell>
+    <>
+      <Shell page={route.page} param={route.param} go={go}>
+        {slots.map((slot) => (
+          <PageSlot key={slot.key} slot={slot} active={slot.page === route.page} routeParam={route.param} go={go} />
+        ))}
+      </Shell>
+      <ReportWorkerDrawer go={go} />
+    </>
   )
 }
 

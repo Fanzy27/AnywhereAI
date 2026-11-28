@@ -1,6 +1,6 @@
 // Unit tests for chat readability helpers (wikilink conversion, notice mapping, hub event labels).
 import assert from 'node:assert/strict'
-import { docPathFromHref, friendlyNoticeKey, hubEventLabelKey, linkifyDocRefs } from '../src/features/chat/wikilinks.ts'
+import { docPathFromHref, friendlyNoticeKey, hubEventLabelKey, linkifyDocRefs, workerSessionFromHref } from '../src/features/chat/wikilinks.ts'
 
 // 1. [[path|title]] and [[path]] become clickable #/docs/ links
 assert.equal(
@@ -33,7 +33,19 @@ assert.equal(friendlyNoticeKey('E_DSH_VAULT_SYNC'), 'cx.notice.vaultSync')
 assert.equal(friendlyNoticeKey(undefined, 'Vault 同步失败（E_NETWORK）'), 'cx.notice.vaultSync')
 assert.equal(friendlyNoticeKey('E_UNKNOWN'), undefined)
 assert.equal(hubEventLabelKey('morning_brief'), 'cx.hub.type.morning_brief')
+assert.equal(hubEventLabelKey('monthly_review'), 'cx.hub.type.monthly_review')
+assert.equal(hubEventLabelKey('report_handoff'), 'cx.hub.type.report_handoff')
 assert.equal(hubEventLabelKey('todo_due'), 'cx.hub.type.todo_due')
 assert.equal(hubEventLabelKey('custom_unknown'), undefined)
+
+// 7. Worker floating-modal chip links ([[worker:<sessionId>|label]]) & code-span safety
+const workerMsg = '日报已写入 [[journal/2026/11/2026-11-30|今日日记]]。[[worker:ses_report_20261130|查看本次日报工作过程]]，但 `[[worker:ses_code|不替换]]` 保持原样。'
+assert.equal(
+  linkifyDocRefs(workerMsg),
+  '日报已写入 [今日日记](#/docs/journal/2026/11/2026-11-30)。[查看本次日报工作过程](#/worker-session/ses_report_20261130)，但 `[[worker:ses_code|不替换]]` 保持原样。',
+)
+assert.equal(workerSessionFromHref('#/worker-session/ses_report_20261130'), 'ses_report_20261130')
+assert.equal(workerSessionFromHref('#/docs/inbox/tasks'), undefined)
+assert.equal(linkifyDocRefs('[[worker:../bad|x]]'), '[[worker:../bad|x]]')
 
 console.log('PASS chat-readability helpers (all assertions passed)')

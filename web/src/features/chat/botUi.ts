@@ -25,6 +25,21 @@ export function isMonitorAgent(
   return agent.kind === 'server-bot' && agent.name === '监控员'
 }
 
+/** `true` for the built-in periodic report worker bot (`报告员`), never shown as a main-chat agent or deletable. */
+export function isReporterAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>): boolean {
+  const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+  if (agent.id === 'ag_reporter' || raw === 'ag_reporter') return true
+  return agent.kind === 'server-bot' && agent.name === '报告员'
+}
+
+/** `true` for any built-in background worker bot (`监控员` / `报告员`) excluded from main chat & deletion. */
+export function isBuiltinWorkerBot(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name'>,
+  monitorAgentId?: string | null,
+): boolean {
+  return isMonitorAgent(agent, monitorAgentId) || isReporterAgent(agent)
+}
+
 /** `true` for the kinds that are Bots. `kind` is an open string in the protocol, so anything unknown is never a Bot. */
 export function isBotKind(kind: string | null | undefined): boolean {
   return typeof kind === 'string' && BOT_KINDS.has(kind)

@@ -1209,6 +1209,10 @@ await ok('monitor: monitorTone reflects configured/bot.online and isMonitorAgent
   assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_1', deviceId: 'dev_1', kind: 'server-bot', name: '监控员' }, 'bot_1'), true)
   assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_1', deviceId: 'dev_1', kind: 'server-bot', name: '监控员' }, null), true)
   assert.equal(BUI.isMonitorAgent({ id: 'dev_1:bot_2', deviceId: 'dev_1', kind: 'server-bot', name: '研究员' }, 'bot_1'), false)
+  assert.equal(BUI.isReporterAgent({ id: 'dev_1:ag_reporter', deviceId: 'dev_1', kind: 'server-bot', name: '报告员' }), true)
+  assert.equal(BUI.isReporterAgent({ id: 'dev_1:bot_r', deviceId: 'dev_1', kind: 'server-bot', name: '报告员' }), true)
+  assert.equal(BUI.isBuiltinWorkerBot({ id: 'dev_1:bot_r', deviceId: 'dev_1', kind: 'server-bot', name: '报告员' }, 'bot_1'), true)
+  assert.equal(BUI.isBuiltinWorkerBot({ id: 'dev_1:bot_2', deviceId: 'dev_1', kind: 'server-bot', name: '研究员' }, 'bot_1'), false)
 })
 
 // ── approval inbox: extraction items notify once, proposals carry notes / model / effort ──
@@ -1234,6 +1238,56 @@ await ok('parseProposal keeps the decision note and the model / effort chosen fo
   assert.equal(v.model, 'fast'); assert.equal(v.effort, 'high')
   const bare = X.parseProposal({ id: 'p2', title: 't', status: 'pending', target: { mode: 'new' }, message: 'm', doneWhen: [], sideEffects: [], risk: 'low' })
   assert.equal(bare.target.model, undefined, 'no model is invented')
+})
+
+await ok('sessionStore.applySnapshot never truncates newer live SSE events or downgrades live meta (reset still clamps authoritatively)', () => {
+  SS.__resetStore()
+  const hubKey = 'h-snap-race'
+  const sid = 's-race'
+  const entry = SS.storeEnsure(hubKey, sid)
+  const metaIdle = { id: sid, agentId: 'dsh', title: 'Race', state: 'idle', startedBy: 'you', writes: true, queued: 0, lastAt: 100 }
+  const metaRunning = { ...metaIdle, state: 'running', lastAt: 200 }
+  const e1 = mkEvt(sid, 1, 'user_message', { input: 'first', inputId: 'u1', evidence: 'acknowledged' })
+  const e2 = mkEvt(sid, 2, 'turn_started', { turn: 1 })
+  const e3 = mkEvt(sid, 3, 'text_delta', { text: 'hello', messageId: 'm1' })
+
+  // Initial snapshot sets baseline at seq 1
+  SS.applySnapshot(entry, { session: metaIdle, events: [e1], asOfSeq: 1, hasMoreBefore: false, oldestOrderSeq: 1, pendingRequests: [] })
+  assert.equal(entry.events.length, 1)
+  assert.equal(entry.fetchedAt > 0, true)
+
+  // Live SSE frames advance the entry to seq 3 + running state while an older snapshot (asOfSeq: 1, state: idle) is in flight
+  assert.equal(SS.storeApplyFrame(hubKey, sid, { type: 'meta', session: metaRunning }), true)
+  assert.equal(SS.storeApplyFrame(hubKey, sid, { type: 'event', event: e2 }), true)
+  assert.equal(SS.storeApplyFrame(hubKey, sid, { type: 'event', event: e3 }), true)
+  assert.ok(entry.lastFrameAt > 0, 'storeApplyFrame stamps lastFrameAt for the stall watchdog')
+  const eventsRefBefore = entry.events
+
+  // Stale routine snapshot returns behind SSE: must NOT delete seq 2..3 or downgrade running → idle
+  SS.applySnapshot(entry, { session: metaIdle, events: [e1], asOfSeq: 1, hasMoreBefore: false, oldestOrderSeq: 1, pendingRequests: [] })
+  assert.deepEqual(entry.events.map((e) => e.seq), [1, 2, 3], 'live SSE tail must survive a lagging snapshot')
+  assert.equal(entry.events, eventsRefBefore, 'no-op lagging snapshot must preserve array/TNode identity')
+  assert.equal(entry.meta?.state, 'running', 'live running meta must not be overwritten by a stale idle snapshot')
+
+  // Authoritative reset snapshot still clamps to asOfSeq
+  SS.applySnapshot(entry, { session: metaIdle, events: [e1], asOfSeq: 1, hasMoreBefore: false, oldestOrderSeq: 1, pendingRequests: [] }, { authoritative: true })
+  assert.deepEqual(entry.events.map((e) => e.seq), [1], 'authoritative reset snapshot clamps asOfSeq')
+  assert.equal(entry.meta?.state, 'idle')
+
+  // Cold entry that received 1 live SSE frame before its first snapshot still includes snapshot history in the window
+  const cold = SS.storeEnsure(hubKey, 's-cold-sse')
+  SS.storeApplyFrame(hubKey, 's-cold-sse', { type: 'event', event: mkEvt('s-cold-sse', 10, 'text_delta', { text: 'tail', messageId: 'm9' }) })
+  SS.applySnapshot(cold, {
+    session: { ...metaRunning, id: 's-cold-sse' },
+    events: [mkEvt('s-cold-sse', 8, 'user_message', { input: 'hi', inputId: 'u8', evidence: 'acknowledged' }), mkEvt('s-cold-sse', 9, 'turn_started', { turn: 1 })],
+    asOfSeq: 9,
+    hasMoreBefore: false,
+    oldestOrderSeq: 8,
+    pendingRequests: [],
+  })
+  assert.deepEqual(cold.events.map((e) => e.seq), [8, 9, 10], 'cold snapshot merges earlier events into window without discarding live tail')
+  assert.equal(cold.carry.length, 0)
+  SS.__resetStore()
 })
 
 console.log(`\n${n} checks passed`)

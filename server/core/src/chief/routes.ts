@@ -14,6 +14,7 @@ import type { ChiefService } from './service.ts'
 import { buildChiefBoard } from './board.ts'
 import { buildVaultOverview } from '../extract/structure.ts'
 import { MONITOR_BOT_TOOLS } from '../extract/worker.ts'
+import { REPORTER_BOT_TOOLS } from '../reports/runner.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -109,6 +110,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   app.post('/api/v1/daily-digest/run', async (req) => {
     await chiefAuth(req)
     if (!hub.dailyDigest) return { ok: false }
+    if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
     const r = await hub.dailyDigest.prepareRun()
     return r ? { ok: true, date: r.date, prompt: r.prompt } : { ok: false }
   })
@@ -130,6 +132,48 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await hub.auth.audit(p, 'monitor.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...MONITOR_BOT_TOOLS] })
     return { agentId: b.agentId, token: issued.token, tools: [...MONITOR_BOT_TOOLS] }
   })
+  // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
+  app.post('/api/v1/chief/reporter-bot', async (req) => {
+    const p = await chiefAuth(req)
+    if (p.kind === 'token' && p.agentId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
+    }
+    const b = parse(z.object({ agentId: Id }), req.body ?? {})
+    const now = Date.now()
+    await hub.db.tx(async (c) => {
+      await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
+      for (const tool of REPORTER_BOT_TOOLS) {
+        await c.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`, [b.agentId, tool, now])
+      }
+    })
+    const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
+    await hub.auth.audit(p, 'reporter.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...REPORTER_BOT_TOOLS] })
+    return { agentId: b.agentId, token: issued.token, tools: [...REPORTER_BOT_TOOLS] }
+  })
+  // ── Periodic report worker sessions & history (read-only UI drawer / journal backlinks / settings) ──
+  app.get('/api/v1/reports/workers', async (req) => {
+    await userAuth(req)
+    if (!hub.reports) return { workers: [] }
+    const q = parse(z.object({
+      doc_path: z.string().max(500).optional(),
+      scope_kind: z.enum(['daily', 'weekly', 'monthly']).optional(),
+      period: z.string().max(40).optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(30),
+    }), req.query)
+    const workers = await hub.reports.listWorkers({
+      ...(q.doc_path ? { docPath: q.doc_path } : {}),
+      ...(q.scope_kind ? { scopeKind: q.scope_kind } : {}),
+      ...(q.period ? { period: q.period } : {}),
+      limit: q.limit,
+    })
+    return { workers }
+  })
+  app.get('/api/v1/reports/recent', async (req) => {
+    await userAuth(req)
+    if (!hub.reports) return { reports: [] }
+    const q = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(30) }), req.query)
+    return { reports: await hub.reports.listRecentReports(q.limit) }
+  })
 
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/chief/wakes/next', async (req) => {
@@ -142,17 +186,29 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
     const b = z.object({ ok: z.boolean(), error: z.string().max(2_000).optional() }).parse(req.body ?? {})
     const wake = await chief.wakes.ack(id, b.ok, b.error)
-    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','task_candidate','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review'])
+    // Note: `task_candidate` is intentionally NOT pushed directly to user_notifications before Anywhere vets it
+    // (otherwise dismissed noise still triggers alerts and leaks raw internal wake prompts). Proposals / inbox cards
+    // notify via real-time `inbox_changed` SSE once vetted.
+    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff'])
     if (b.ok && wake && hub.notifications && notifyKinds.has(wake.kind)) {
-      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘' }
+      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告' }
       const p = wake.payload
       const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
       const num = (k: string): number | undefined => (typeof p[k] === 'number' ? p[k] as number : undefined)
+      let title = labels[wake.kind] ?? 'Anywhere 主动提醒'
       let body: string
       switch (wake.kind) {
         case 'morning_brief': body = `今天（${str('date') ?? '今日'}）的早间简报已生成，点击查看今日重点与安排。`; break
         case 'evening_brief': body = `今天（${str('date') ?? '今日'}）的晚间收尾已完成，点击查看总结与明日跟进。`; break
         case 'weekly_review': body = `本周复盘已整理完毕，点击查看主线进展与下周重点。`; break
+        case 'monthly_review': body = `本月复盘（${str('periodKey') ?? ''}）已整理完毕，点击查看月度总结与下月重点。`; break
+        case 'report_handoff': {
+          const rLabel = str('reportLabel') ?? '定期报告'
+          const period = str('periodKey')
+          title = period ? `${rLabel} · ${period}` : rLabel
+          body = str('headline') ?? `${rLabel}已整理交付，点击查看完整内容。`
+          break
+        }
         case 'reminder_due': body = [str('title'), str('body')].filter(Boolean).join(' · ') || '有一条定时提醒已到期。'; break
         case 'calendar_soon': {
           const title = str('title') ?? '日程'
@@ -182,7 +238,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
             .trim() || (labels[wake.kind] ?? 'Anywhere 主动提醒')
         }
       }
-      await hub.notifications.create({ kind: wake.kind, title: labels[wake.kind] ?? 'Anywhere 主动提醒', body: body.slice(0, 240), ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
+      await hub.notifications.create({ kind: wake.kind, title, body: body.slice(0, 240), ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
     }
     return { ok: true }
   })

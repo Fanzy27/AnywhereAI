@@ -14,7 +14,7 @@ import { getHub } from '../../lib/api/hub'
 import { DocumentStream, type LibraryChange, type LibrarySnapshot } from '../../lib/api/documentStream'
 import { isApiError } from '../../lib/api/client'
 import { errText } from './errors'
-import type { CommitOutcome, DocBackend, DocIssue, RemoteDoc } from '../../lib/api/docBackend'
+import type { CommitOutcome, DocBackend, DocIssue, FolderOutcome, MoveOutcome, RemoteDoc } from '../../lib/api/docBackend'
 
 type Lang = 'zh' | 'en'
 
@@ -136,6 +136,8 @@ export interface DocSyncState {
 }
 export interface DocSyncHost {
   putLocal: (path: string, body: string | undefined) => void
+  setFolders?: (folders: string[]) => void
+  setRedirects?: (redirects: Record<string, string>) => void
   bodyOf: (path: string) => string | undefined
   lang: () => Lang
   paths?: () => string[]
@@ -203,6 +205,8 @@ export const docSync = {
     const previous = new Set([...(host.paths?.() ?? []), ...revisions.keys(), ...state.unsynced])
     for (const d of snapshot.docs) applyAccepted(d.path, d.body, d.revision)
     for (const path of previous) if (!present.has(path)) applyAccepted(path, undefined, revisions.get(path) ?? 0)
+    if (Array.isArray(snapshot.folders)) host.setFolders?.(snapshot.folders)
+    if (snapshot.redirects && typeof snapshot.redirects === 'object') host.setRedirects?.(snapshot.redirects)
     libraryCursor = snapshot.asOfSeq
     set({ hydrated: true })
     return snapshot.docs.length
@@ -232,9 +236,19 @@ export const docSync = {
         } catch { /* malformed or unavailable cache */ }
         await docSync.hydrate()
         if (stopped || epoch !== libraryEpoch) return
-        library = new DocumentStream({ client: hubClient, after: libraryCursor, onChange: (change: LibraryChange) => {
-          if (epoch === libraryEpoch) applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
-        } })
+        library = new DocumentStream({
+          client: hubClient,
+          after: libraryCursor,
+          onChange: (change: LibraryChange) => {
+            if (epoch === libraryEpoch) applyAccepted(change.path, change.body ?? undefined, change.revision, change.changesetId)
+          },
+          onFolders: (folders: string[]) => {
+            if (epoch === libraryEpoch) host?.setFolders?.(folders)
+          },
+          onReset: async () => {
+            if (epoch === libraryEpoch) await docSync.hydrate()
+          },
+        })
         library.start()
       } catch {
         if (!stopped && epoch === libraryEpoch) retry = setTimeout(() => void start(), 1000)
@@ -454,10 +468,43 @@ export const docSync = {
     if (b.kind !== 'http' || !h) return false
     try {
       const r = await b.revert(changesetId)
-      if (r.ok) { await docSync.reload(path); return true }
+      if (r.ok) {
+        if (path) await docSync.reload(path); else await docSync.hydrate()
+        return true
+      }
       h.toast(h.t('live.doc.revert.fail', { code: r.code }), { tone: 'danger' })
-    } catch (e) { fail(path, e) }
+    } catch (e) { fail(path || changesetId, e) }
     return false
+  },
+
+  async createFolder(path: string): Promise<FolderOutcome> {
+    const b = docBackend()
+    if (b.kind !== 'http') return { ok: true, folders: [], local: true }
+    const r = await b.createFolder(path)
+    if (r.ok) host?.setFolders?.(r.folders)
+    return r
+  },
+
+  async deleteFolder(path: string, recursive = false): Promise<FolderOutcome> {
+    const b = docBackend()
+    if (b.kind !== 'http') return { ok: true, folders: [], local: true }
+    const r = await b.deleteFolder(path, recursive)
+    if (r.ok) {
+      host?.setFolders?.(r.folders)
+      if (recursive) await docSync.hydrate()
+    }
+    return r
+  },
+
+  async move(from: string, to: string, kind: 'auto' | 'doc' | 'folder' = 'auto'): Promise<MoveOutcome> {
+    const b = docBackend()
+    if (b.kind !== 'http') return { ok: true, moved: [], movedFolders: [], updatedLinks: [], folders: [], local: true }
+    const r = await b.move(from, to, kind)
+    if (r.ok) {
+      host?.setFolders?.(r.folders)
+      await docSync.hydrate()
+    }
+    return r
   },
 }
 

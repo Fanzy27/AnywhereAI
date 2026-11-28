@@ -37,6 +37,8 @@ export interface SessionEntry {
   lastSeq: number
   /** When the last snapshot succeeded (0 = never: views show a skeleton and fetch it). */
   fetchedAt: number
+  /** When the last live mux frame arrived for this session (0 = none yet). */
+  lastFrameAt: number
   lastError: ApiError | null
   /** Older events exist on the hub beyond the merged window (the chat view loads them on demand, one chunk at a time). */
   hasMoreBefore: boolean
@@ -325,7 +327,7 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
   if (!entry) {
     entry = {
       hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
-      meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastError: null,
+      meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
       carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false,
       space: stableHubKey(getHub()),
@@ -418,6 +420,7 @@ export function storeError(hub: string, sid: string, error: ApiError | null): vo
 export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boolean {
   const entry = storeGet(hub, sid)
   if (!entry) return false
+  entry.lastFrameAt = Date.now()
   switch (msg.type) {
     case 'event': {
       const changed = applyEvents(entry, [msg.event])
@@ -439,7 +442,7 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.chunk = null
       entry.carry = []
       notify(hub, sid)
-      void ensureSnapshot(hub, sid, { history: false }).catch(() => undefined)
+      void ensureSnapshot(hub, sid, { history: false, authoritative: true }).catch(() => undefined)
       return true
     }
     default: return false
@@ -497,38 +500,52 @@ const rootTurnEnds = (events: readonly SessionEvent[]): number => {
   return n
 }
 
-function applySnapshot(entry: SessionEntry, snap: SnapshotResponse): void {
+export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts: { authoritative?: boolean } = {}): void {
+  const hadSnapshot = entry.fetchedAt > 0
   const hadWindow = entry.events.length > 0
-  const windowStart = hadWindow ? entry.beforeSeq : null
-  entry.meta = snap.session
-  entry.queue = snap.queue ?? null
-  entry.pending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' }))
-  entry.pending = settledPending(entry.pending, entry.events)
+  const windowStart = hadSnapshot && hadWindow ? entry.beforeSeq : null
+  const prevLastSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : entry.lastSeq
+  const snapIsBehind = !opts.authoritative && prevLastSeq > snap.asOfSeq
+
+  if (!snapIsBehind || entry.meta === null) entry.meta = snap.session
+  if (!snapIsBehind || entry.queue === null) entry.queue = snap.queue ?? null
+  const snapPending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' as const }))
   applyEvents(entry, snap.events)
-  // Authoritative asOfSeq watermark (handles rewind / resync)
-  if (entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
+  // Authoritative asOfSeq watermark ONLY on explicit reset/rewind; never truncate live SSE events that arrived
+  // while a routine snapshot/watchdog HTTP round-trip was in flight.
+  if (opts.authoritative && entry.events.length && entry.events[entry.events.length - 1]!.seq > snap.asOfSeq) {
     entry.events = entry.events.filter((e) => e.seq <= snap.asOfSeq)
+    entry.lastSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : snap.asOfSeq
     project(entry)
   }
+  entry.pending = settledPending(snapPending, entry.events)
+  entry.lastSeq = Math.max(entry.lastSeq, snap.asOfSeq, entry.events[entry.events.length - 1]?.seq ?? 0)
   entry.fetchedAt = Date.now()
   entry.lastError = null
-  entry.hasMoreBefore = snap.hasMoreBefore
-  entry.beforeSeq = entry.events[0]?.seq ?? snap.oldestOrderSeq
-  entry.chunk = null
-  entry.chunkRest = []
-  entry.chunkHasMore = false
-  entry.chunkCursor = null
   entry.loadingOlder = false
-  if (hadWindow && windowStart !== null) {
+  if (windowStart !== null) {
     const older = entry.events.filter((e) => e.seq < windowStart)
     if (older.length > 0) {
       entry.events = entry.events.filter((e) => e.seq >= windowStart)
       entry.carry = mergeSessionEvents(older, entry.carry)
       entry.hasMoreBefore = true
       entry.beforeSeq = entry.events[0]?.seq ?? windowStart
+      entry.chunk = null
+      entry.chunkRest = []
+      entry.chunkHasMore = false
+      entry.chunkCursor = null
       project(entry)
+    } else {
+      entry.hasMoreBefore = entry.hasMoreBefore || snap.hasMoreBefore || entry.carry.length > 0
+      entry.beforeSeq = entry.events[0]?.seq ?? windowStart
     }
   } else {
+    entry.hasMoreBefore = snap.hasMoreBefore
+    entry.beforeSeq = entry.events[0]?.seq ?? snap.oldestOrderSeq
+    entry.chunk = null
+    entry.chunkRest = []
+    entry.chunkHasMore = false
+    entry.chunkCursor = null
     entry.carry = []
     seedWindow(entry)
   }
@@ -591,7 +608,7 @@ export async function ensureOpeningBlock(hub: string, sid: string): Promise<void
 }
 
 /** Load (or refresh) one session's snapshot. Concurrent calls for the same key share one request. */
-export async function ensureSnapshot(hub: string, sid: string, o: { history?: boolean; prefetch?: boolean } = {}): Promise<void> {
+export async function ensureSnapshot(hub: string, sid: string, o: { history?: boolean; prefetch?: boolean; authoritative?: boolean } = {}): Promise<void> {
   const key = keyOf(hub, sid)
   const running = inflight.get(key)
   if (running) return running
@@ -605,7 +622,7 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
       const parsed = p2.SnapshotResponseSchema.safeParse(raw)
       if (!parsed.success) throw new ApiError('E_VALIDATION', 'snapshot failed validation')
       const snap = parsed.data as SnapshotResponse
-      applySnapshot(entry, snap)
+      applySnapshot(entry, snap, { authoritative: o.authoritative })
       notify(hub, sid)
       // Fill any gap between locally cached tail and fresh snapshot
       if (cachedLast > 0 && snap.asOfSeq > cachedLast) {

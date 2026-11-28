@@ -37,7 +37,8 @@
   background: var(--text-3);
   box-shadow: 0 0 0 2.5px var(--surface-3);
 }
-.page.chat .cx-turn-header[data-turn-running]::after {
+.page.chat .cx-turn-header[data-turn-running]::after,
+.page.chat .cx-turn-header[data-pending-working]::after {
   content: '';
   position: absolute;
   left: 0;
@@ -1050,7 +1051,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .page.chat .cx-turn-header[data-turn-running]::after {
+  .page.chat .cx-turn-header[data-turn-running]::after,
+  .page.chat .cx-turn-header[data-pending-working]::after {
     animation: none;
   }
   .orca-jump-btn,

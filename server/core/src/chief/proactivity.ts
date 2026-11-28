@@ -4,8 +4,8 @@ import type { Log } from '../util/logger.ts'
 import { localParts, localDayStart, nextDate } from '../digest/daily.ts'
 
 export interface KindRule { enabled?: boolean; cooldownSec?: number; leadMin?: number }
-export interface BriefRule { enabled?: boolean; time?: string; weekday?: number }
-export interface ProactivityBriefs { morning?: BriefRule; evening?: BriefRule; weekly?: BriefRule }
+export interface BriefRule { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }
+export interface ProactivityBriefs { morning?: BriefRule; evening?: BriefRule; weekly?: BriefRule; monthly?: BriefRule }
 export interface ProactivityData {
   enabled: boolean; timezone: string; quietStart: string; quietEnd: string; quietMinPriority: number;
   maxWakesPerDay: number; maxModelTurnsPerDay: number; kinds: Record<string, KindRule>; briefs: ProactivityBriefs; updatedAt: number
@@ -21,6 +21,8 @@ export const DEFAULT_KINDS: Record<string, KindRule> = {
   morning_brief: { enabled: true },
   evening_brief: { enabled: true },
   weekly_review: { enabled: true },
+  monthly_review: { enabled: true },
+  report_handoff: { enabled: true },
   reminder_due: { enabled: true, leadMin: 0 },
   todo_due: { enabled: true, leadMin: 1440 },
   calendar_soon: { enabled: true, leadMin: 15 },
@@ -28,7 +30,7 @@ export const DEFAULT_KINDS: Record<string, KindRule> = {
 }
 const DEFAULTS: ProactivityData = {
   enabled: true, timezone: 'Asia/Shanghai', quietStart: '23:00', quietEnd: '07:30', quietMinPriority: 80,
-  maxWakesPerDay: 60, maxModelTurnsPerDay: 30, kinds: DEFAULT_KINDS, briefs: { morning: { enabled: true, time: '08:30' }, evening: { enabled: false, time: '21:30' }, weekly: { enabled: true, weekday: 0, time: '20:00' } }, updatedAt: 0,
+  maxWakesPerDay: 60, maxModelTurnsPerDay: 30, kinds: DEFAULT_KINDS, briefs: { morning: { enabled: true, time: '08:30' }, evening: { enabled: false, time: '21:30' }, weekly: { enabled: true, weekday: 0, time: '20:00' }, monthly: { enabled: true, dayOfMonth: 'last', time: '20:30' } }, updatedAt: 0,
 }
 const timeMin = (s: string): number => { const [h, m] = s.split(':').map(Number); return (h ?? 0) * 60 + (m ?? 0) }
 

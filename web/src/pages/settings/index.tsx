@@ -7,10 +7,11 @@ import { useEffect, type ReactNode } from 'react'
 import { CalendarClock, Cloud, Database, LayoutDashboard, Palette, type LucideIcon } from 'lucide-react'
 import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Smartphone, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { cx } from '../../ui'
+import { Badge, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useBreakpoint } from '../../lib/router'
+import { useNotificationUnread } from '../../lib/notificationsPush'
 import './settings.css'
 import { Notifications } from './Notifications'
 import { Devices } from './Devices'
@@ -47,10 +48,10 @@ const TILE: Record<SectionId, string> = {
 const ALL = GROUPS.flatMap((g) => g.items.map((i) => i.id))
 const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   server: (go) => <Server go={go} />,
-  devices: () => <DevicesSection />,
+  devices: (go) => <DevicesSection go={go} />,
   agents: (go) => <Agents go={go} />,
   notifications: (go) => <Notifications go={go} />,
-  daily: () => <DailyDigestSettings />,
+  daily: (go) => <DailyDigestSettings go={go} />,
   sources: () => <Sources />,
   home: (go) => <Home go={go} />,
   appearance: () => <Appearance />,
@@ -58,23 +59,21 @@ const BODY: Record<SectionId, (go: PageProps['go']) => ReactNode> = {
   about: () => <About />,
 }
 
-/** Live mode swaps the demo device list for the hub's; demo mode renders the local preview. */
-function DevicesSection() { return useLiveMode() ? <DevicesLive /> : <Devices /> }
+/** Live mode renders the hub's real devices; offline mode shows an honest offline prompt (no fake mock devices). */
+function DevicesSection({ go }: { go: PageProps['go'] }) { return useLiveMode() ? <DevicesLive /> : <Devices go={go} /> }
 
 function useSummaries(): Record<SectionId, string> {
   const t = useT()
   const { devices, sources, agents, theme, lang, documentBodies } = useStore()
-  const p = usePrefs()
   const hubOn = useLiveMode()
-  const live = devices.filter((d) => !p.revokedDevices.includes(d.id))
   const bad = sources.filter((s) => s.state === 'error').length
   return {
     server: hubOn ? t('live.server.sum.on') : t('live.server.sum.off'),
-    devices: t('settings.sum.devices', { n: live.length, m: live.filter((d) => d.state === 'online').length }),
-    agents: t('settings.sum.agents', { n: agents.length }),
+    devices: hubOn ? t('settings.sum.devices', { n: devices.length, m: devices.filter((d) => d.state === 'online').length }) : t('live.server.sum.off'),
+    agents: hubOn ? t('settings.sum.agents', { n: agents.length }) : t('live.server.sum.off'),
     notifications: hubOn ? t('settings.sum.notificationsLive') : t('settings.sum.notificationsOff'),
     daily: t('settings.sum.daily'),
-    sources: bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
+    sources: !hubOn ? t('live.server.sum.off') : bad ? t('settings.sum.sourcesBad', { n: sources.length, m: bad }) : t('settings.sum.sources', { n: sources.length }),
     home: (() => { const l = parseWorkbench(documentBodies[WORKBENCH_PATH] ?? defaultWorkbenchText(lang)).layout; return t('settings.sum.home', { a: l.main.length, b: l.side.length }) })(),
     appearance: t('settings.sum.appearance', { theme: t(`settings.look.theme.${theme}`), lang: lang === 'zh' ? '中文' : 'English' }),
     data: hubOn ? t('settings.sum.dataLive') : t('settings.sum.dataLocal'),
@@ -89,6 +88,7 @@ export default function Page({ param, go }: PageProps) {
   useEffect(() => { applyFontSize(getPrefs().fontSize) }, [])
   const sums = useSummaries()
   const hubOn = useLiveMode()
+  const noticeUnread = useNotificationUnread()
 
   const phoneShell = typeof window !== 'undefined' && typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative
   if (param === 'onboarding') return phoneShell ? <MobileOnboarding go={go} /> : <Onboarding go={go} />
@@ -132,7 +132,7 @@ export default function Page({ param, go }: PageProps) {
             <section key={g.id} aria-labelledby={`settings-g-${g.id}`}>
               <h3 className="ph-sec" id={`settings-g-${g.id}`}>{t(`settings.group.${g.id}`)}</h3>
               <ul className="ph-group has-tiles">
-                {g.items.map((i) => row(i.id, i.icon, TILE[i.id], t(`settings.sec.${i.id}`), () => open(i.id)))}
+                {g.items.map((i) => row(i.id, i.icon, TILE[i.id], t(`settings.sec.${i.id}`), () => open(i.id), i.id === 'notifications' && noticeUnread > 0 ? t('settings.notif.server.sub', { n: noticeUnread }) : undefined))}
                 {g.id === 'app' && row('onboarding', AiMark, 't-violet', t(prefs.onboardingDone ? 'settings.onboard.redo' : 'settings.onboard.first'), () => go('settings', 'onboarding'))}
               </ul>
             </section>
@@ -163,6 +163,7 @@ export default function Page({ param, go }: PageProps) {
                   <i.icon size={17} strokeWidth={1.8} aria-hidden />
                   <span className="grow clamp-1">{t(`settings.sec.${i.id}`)}</span>
                   {i.id === 'server' && <span className={cx('settings-nav-dot', hubOn && 'is-on')} aria-hidden />}
+                  {i.id === 'notifications' && noticeUnread > 0 && <Badge n={noticeUnread} tone="count" />}
                 </button>
               ))}
             </div>

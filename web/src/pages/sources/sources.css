@@ -1027,9 +1027,9 @@
 .sources-monitor-status.is-online .sources-monitor-dot { background: var(--ok); }
 .sources-monitor-status.is-offline .sources-monitor-dot,
 .sources-monitor-status.is-disabled .sources-monitor-dot { background: var(--terra); }
-.sources-monitor-stats { display: flex; gap: 12px; margin: 10px 0 0; }
-.sources-monitor-stats > div { flex: 1; min-width: 0; }
-.sources-monitor-stats dt { color: var(--text-muted); font-size: 11px; }
+.sources-monitor-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; margin: 10px 0 0; }
+.sources-monitor-stats > div { min-width: 0; }
+.sources-monitor-stats dt { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .sources-monitor-stats dd { margin: 2px 0 0; font-weight: 400; font-variant-numeric: tabular-nums; }
 
 /* Analysis → recent windows: the window ran in its own monitor session (id is copyable, not a chat route). */

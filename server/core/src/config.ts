@@ -75,6 +75,15 @@ export const ConfigSchema = z.object({
   /** finished windows' worker sessions are archived after this many minutes (terminal windows archive immediately;
    *  this age also covers retry leftovers that went back to `closed`) */
   AA_MONITOR_WORKER_ARCHIVE_MIN: int(10, 1, 1_440),
+  /** periodic report workers: daily (shared across morning/evening/daily_digest), weekly, monthly reports run in isolated
+   *  `报告员` server-bot worker sessions and hand off rich briefings to Super Agent via `report_deliver`. */
+  AA_REPORT_WORKER_SESSIONS: bool.default(true),
+  /** agent id of the built-in 报告员 server-bot */
+  AA_REPORTER_AGENT_ID: z.string().min(1).max(200).default('ag_reporter'),
+  /** grace window (minutes) after final report delivery before archiving a periodic report worker session */
+  AA_REPORT_WORKER_ARCHIVE_MIN: int(15, 1, 1_440),
+  /** timeout (minutes) before nudging a running report worker that has not called report_deliver */
+  AA_REPORT_TIMEOUT_MIN: int(15, 2, 240),
   /** who turns a task candidate into a concrete proposal: 'anywhere' = wake Anywhere and let it write the proposal (default);
    *  'worker' = Core calls the model directly (no wake, used when no Chief runtime is configured) */
   AA_MONITOR_ASSESS: z.enum(['anywhere', 'worker']).default('anywhere'),

@@ -15,7 +15,7 @@ import { getDoc } from '../docs/query.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
-import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate } from './candidates.ts'
+import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate, renderCreatedDocPatch } from './candidates.ts'
 import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
@@ -85,13 +85,18 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     const row = await getCandidate(hub.db, id)
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
     let preview: { path: string; section?: string; current: string; body: string; diff: { added: string[]; removed: string[] }; staleness?: string } | null = null
-    const payload = row.payload as { target?: { path?: string; section?: string; base_revision?: number }; patch?: { op: 'append' | 'replace_text' | 'set_field'; text: string; find?: string } }
+    const payload = row.payload as { target?: { path?: string; section?: string; base_revision?: number; create?: boolean; template?: string }; patch?: { op: 'append' | 'replace_text' | 'set_field'; text: string; find?: string } }
     if (row.kind === 'doc_patch' && payload.target?.path !== undefined && payload.patch !== undefined) {
       const current = await getDoc(hub.db, payload.target.path)
       if (current !== null) {
         const applied = applyPatch(current.body, { ...(payload.target.section !== undefined ? { section: payload.target.section } : {}) }, payload.patch)
         preview = applied.ok
           ? { path: payload.target.path, ...(payload.target.section !== undefined ? { section: payload.target.section } : {}), current: current.body, body: applied.body, diff: renderDiff(current.body, applied.body), ...(payload.target.base_revision !== undefined && payload.target.base_revision !== current.revision ? { staleness: `文档已从 r${String(payload.target.base_revision)} 更新到 r${String(current.revision)}` } : {}) }
+          : null
+      } else if (payload.target.create === true) {
+        const created = renderCreatedDocPatch({ path: payload.target.path, section: payload.target.section, template: payload.target.template }, row.title, payload.patch)
+        preview = created.ok
+          ? { path: payload.target.path, ...(payload.target.section !== undefined ? { section: payload.target.section } : {}), current: '', body: created.body, diff: renderDiff('', created.body) }
           : null
       }
     } else if (row.kind === 'todo' && payload.target?.path !== undefined) {

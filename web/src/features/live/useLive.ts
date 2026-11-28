@@ -107,10 +107,11 @@ const connOf = (s: ClientStreamState): ConnState => (s === 'idle' ? 'connecting'
  * (`clientStream`, started by the chat page via `installLiveIngest`); this hook only pays a snapshot when the
  * session was never seen (one RTT), and history is fetched afterwards, in the background.
  */
-export function useLiveSession(id: string | undefined): LiveSession {
+export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: boolean }): LiveSession {
   const hub = useHub()
   const hk = hub ? hubKey(hub) : ''
   const streaming = hub !== null
+  const pendingOpen = Boolean(opts?.pendingOpen)
   const [version, setVersion] = useState(0)
   const [conn, setConn] = useState<ConnState>(() => connOf(clientStream().state))
   const [lastLiveAt, setLastLiveAt] = useState<number | null>(() => clientStream().liveAt)
@@ -122,11 +123,18 @@ export function useLiveSession(id: string | undefined): LiveSession {
   const view = useMemo(() => (id && hk ? storeView(hk, id) : undefined), [id, hk, version]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (view?.ready && !view.error) setError(null)
+  }, [view?.ready, view?.error])
+
+  useEffect(() => {
     if (!id || !hk) return
     setError(null)
-    const entry = storeEnsure(hk, id)
+    storeEnsure(hk, id)
     setVersion((v) => v + 1)
     const unsub = subscribeSession(hk, id, () => setVersion((v) => v + 1))
+    // Draft-created session still waiting for `POST /sessions`: stay subscribed so live mux frames land immediately,
+    // but skip the premature `GET /snapshot` that would 404 before the hub creates the session.
+    if (pendingOpen) return () => { unsub() }
     let dead = false
     void (async () => {
       // Paint the device copy FIRST (local JSONL / IndexedDB): the network snapshot only merges the tail afterwards.
@@ -154,7 +162,7 @@ export function useLiveSession(id: string | undefined): LiveSession {
       }
     })()
     return () => { dead = true; unsub() }
-  }, [hk, id])
+  }, [hk, id, pendingOpen])
 
   // The connection state is the tab-wide mux state: switching sessions must never change it.
   useEffect(() => {
@@ -169,18 +177,21 @@ export function useLiveSession(id: string | undefined): LiveSession {
     })
   }, [streaming, hk])
 
-  // Stall/watchdog: if the mux is alive but the running session has seen no event for a while, the SSE cursor may
-  // have missed turn_ended/text (observed after app restarts). Poll one snapshot; `fillGap` repairs the missing range.
+  // Stall/watchdog: if the mux has had no incoming bytes/frames for >15s while a session is marked running,
+  // poll one snapshot so a silently wedged stream or missed `turn_ended` recovers cleanly without storming active turns.
   useEffect(() => {
-    if (!id || !hk) return
+    if (!id || !hk || pendingOpen) return
     if (view?.meta?.state !== 'running') return
     const timer = window.setInterval(() => {
-      if (Date.now() - (clientStream().liveAt ?? 0) > 8_000) {
+      const cs = clientStream()
+      const entry = storeGet(hk, id)
+      const lastAlive = Math.max(cs.lastActivityAt ?? cs.liveAt ?? 0, entry?.lastFrameAt ?? 0)
+      if (Date.now() - lastAlive > 15_000) {
         void ensureSnapshot(hk, id, { history: false }).catch(() => { /* next tick retries */ })
       }
     }, 5_000)
     return () => window.clearInterval(timer)
-  }, [hk, id, view?.meta?.state])
+  }, [hk, id, pendingOpen, view?.meta?.state])
 
   const retry = useCallback(() => {
     clientStream().kick()

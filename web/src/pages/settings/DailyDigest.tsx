@@ -1,30 +1,53 @@
-/** Settings → Daily journal: one Core-owned schedule (time + enabled); the Chief runtime polls it and injects a hidden prompt. */
-import { useEffect, useState } from 'react'
-import { CalendarClock } from 'lucide-react'
+/** Settings → Daily journal & periodic report history: Core-owned schedule + recent report worker sessions drawer entrypoint. */
+import { useCallback, useEffect, useState } from 'react'
+import { Cloud, FileText } from 'lucide-react'
+import { RefreshCw } from '../../ui/icons'
+import type { PageProps } from '../../App'
 import { getHub, HubClient, isApiError } from '../../lib/api'
 import { useLiveMode } from '../../lib/api/hub'
-import { useT } from '../../lib/i18n'
+import { fetchRecentReports, openWorkerDrawer, type RecentReportItem } from '../../lib/api/reports'
+import { useLang, useT } from '../../lib/i18n'
+import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
-import { Card, SectionHeader, Switch } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Switch } from '../../ui'
+import { Advanced } from './shared'
 
 interface Settings { enabled: boolean; localTime: string; timezone: string; lastRunDate: string | null }
 
 const client = () => new HubClient({ hub: () => getHub() ?? null })
 
-export function DailyDigestSettings() {
+const reportStateTone = (state: RecentReportItem['state']): 'ok' | 'warn' | 'danger' =>
+  state === 'delivered' ? 'ok' : state === 'failed' ? 'danger' : 'warn'
+
+export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
   const t = useT()
+  const lang = useLang()
   const live = useLiveMode()
   const toast = useStore().toast
   const [s, setS] = useState<Settings | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(false)
+  const [recent, setRecent] = useState<RecentReportItem[]>([])
+  const [loadingRecent, setLoadingRecent] = useState(false)
 
-  useEffect(() => {
+  const load = useCallback(() => {
     if (!live || !getHub()) return
-    let stop = false
-    void client().request<Settings>('GET', '/api/v1/daily-digest').then((v) => { if (!stop) { setS(v); setError(false) } }).catch(() => { if (!stop) setError(true) })
-    return () => { stop = true }
+    setError(false)
+    void client().request<Settings>('GET', '/api/v1/daily-digest')
+      .then((v) => { setS(v); setError(false) })
+      .catch(() => setError(true))
   }, [live])
+
+  const loadRecent = useCallback(() => {
+    if (!live || !getHub()) return
+    setLoadingRecent(true)
+    void fetchRecentReports(20)
+      .then(setRecent)
+      .catch(() => setRecent([]))
+      .finally(() => setLoadingRecent(false))
+  }, [live])
+
+  useEffect(() => { load(); loadRecent() }, [load, loadRecent])
 
   const localTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone
 
@@ -44,32 +67,94 @@ export function DailyDigestSettings() {
 
   return (
     <div className="settings-stack">
-      <Card className="settings-card">
-        <SectionHeader title={t('settings.daily.title')} sub={t('settings.daily.sub')} />
-        {!live ? <p className="settings-hint">{t('settings.daily.liveOnly')}</p> : error ? <p className="settings-hint">{t('settings.daily.loadFailed')}</p> : !s ? <p className="settings-hint">{t('common.loading')}</p> : (
-          <>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <span className="settings-row-label">{t('settings.daily.enable')}</span>
-                <span className="settings-hint">{t('settings.daily.enableHint')}</span>
-              </div>
-              <div className="settings-row-ctl"><Switch checked={s.enabled} onChange={(v) => void patch({ enabled: v, timezone: localTz() })} label={t('settings.daily.enable')} /></div>
+      {!live ? (
+        <div className="settings-banner">
+          <div className="grow stack gap-1">
+            <strong>{t('settings.daily.title')}</strong>
+            <p className="settings-hint">{t('settings.daily.liveOnly')}</p>
+          </div>
+          {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
+        </div>
+      ) : (
+        <Card className="settings-card">
+          <SectionHeader title={t('settings.daily.title')} sub={t('settings.daily.sub')} />
+          {error ? (
+            <div className="settings-banner">
+              <p className="settings-hint grow">{t('settings.daily.loadFailed')}</p>
+              <Button size="sm" icon={RefreshCw} onClick={load}>{t('live.server.browser.refresh')}</Button>
             </div>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <span className="settings-row-label"><CalendarClock size={14} aria-hidden />{t('settings.daily.time')}</span>
-                <span className="settings-hint">{t('settings.daily.timezone', { tz: s.timezone })}</span>
+          ) : !s ? <p className="settings-hint">{t('common.loading')}</p> : (
+            <>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.daily.enable')}</span>
+                  <span className="settings-hint">{t('settings.daily.enableHint')}</span>
+                </div>
+                <div className="settings-row-ctl"><Switch checked={s.enabled} onChange={(v) => void patch({ enabled: v, timezone: localTz() })} label={t('settings.daily.enable')} /></div>
               </div>
-              <div className="settings-row-ctl">
-                <input className="input" type="time" value={s.localTime} disabled={saving}
-                  aria-label={t('settings.daily.time')}
-                  onChange={(e) => void patch({ localTime: e.target.value, timezone: localTz() })} />
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <span className="settings-row-label">{t('settings.daily.time')}</span>
+                  <span className="settings-hint">{t('settings.daily.timezone', { tz: s.timezone })}</span>
+                </div>
+                <div className="settings-row-ctl">
+                  <input className="input" type="time" value={s.localTime} disabled={saving || !s.enabled}
+                    aria-label={t('settings.daily.time')}
+                    onChange={(e) => e.target.value && void patch({ localTime: e.target.value, timezone: localTz() })} />
+                </div>
               </div>
-            </div>
-            <p className="settings-hint">{t('settings.daily.resultHint', { date: new Date().toLocaleDateString('en-CA') })}</p>
-          </>
-        )}
-      </Card>
+              <p className="settings-hint">{t('settings.daily.resultHint', { date: new Date().toLocaleDateString('en-CA') })}</p>
+
+              <Advanced title={t('settings.daily.history.title')}>
+                <div className="stack gap-3">
+                  <div className="row between gap-2">
+                    <span className="settings-hint">{t('settings.daily.history.sub')}</span>
+                    <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loadingRecent} onClick={loadRecent}>
+                      {t('live.server.browser.refresh')}
+                    </Button>
+                  </div>
+                  {recent.length === 0 ? (
+                    <p className="settings-hint">{t('settings.daily.history.empty')}</p>
+                  ) : (
+                    <ul className="settings-home-blocks">
+                      {recent.map((r) => (
+                        <li key={r.id} className="settings-home-block">
+                          <div className="grow stack gap-1">
+                            <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+                              <Pill tone={reportStateTone(r.state)}>{t(`reports.runState.${r.state}`)}</Pill>
+                              <span>{t(`cx.hub.type.${r.reportKind}`)} · {r.periodKey}</span>
+                              <span className="muted">{relTime(new Date(r.deliveredAt ?? r.startedAt).toISOString(), lang)}</span>
+                            </span>
+                            {r.headline && <span className="settings-hint clamp-2">{r.headline}</span>}
+                            {r.error && <span className="settings-hint clamp-1">{r.error}</span>}
+                          </div>
+                          {r.workerSessionId && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={FileText}
+                              onClick={() => openWorkerDrawer(r.workerSessionId!, {
+                                title: `${t(`cx.hub.type.${r.reportKind}`)} · ${r.periodKey}`,
+                                scopeKind: r.scopeKind,
+                                periodLabel: r.periodKey,
+                                reportsIncluded: [r.reportKind],
+                                targetDocPath: r.targetDocPath,
+                                workerState: r.workerState,
+                              })}
+                            >
+                              {t('reports.drawer.inspectBtn')}
+                            </Button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </Advanced>
+            </>
+          )}
+        </Card>
+      )}
     </div>
   )
 }

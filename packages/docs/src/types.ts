@@ -31,6 +31,10 @@ export interface TodoItem {
   due?: string               // YYYY-MM-DD
   priority?: 'high' | 'medium' | 'low'
   project?: string
+  /** Derived by mdIndex.ts: nearest owning project doc path (e.g. `projects/a/sub`), never serialized. */
+  projectPath?: string
+  /** Derived by mdIndex.ts: ancestor project doc paths above `projectPath` (nearest first), never serialized. */
+  projectAncestors?: string[]
   done: boolean
   by: 'human' | 'agent'
   // --- todo ⇄ session binding (docs/todo-sessions.md). All optional: a plain todo has none of these. ---

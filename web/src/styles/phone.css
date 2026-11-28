@@ -90,8 +90,9 @@ html { touch-action: manipulation; }
 .app-phone .tab:active .tab-ic { transform: scale(.9); }
 .app-phone .tab-ic { transition: transform .12s var(--ph-ease); }
 .app-phone .tab-ic svg { width: 18px; height: 18px; }
-.app-phone .tab-badge { top: -4px; left: 12px; }
+.app-phone .tab-badge { top: -5px; left: 13px; display: inline-flex; line-height: 0; pointer-events: none; }
 .app-phone .tab-badge .badge { min-width: 14px; height: 14px; padding: 0 3.5px; font-size: 9px; line-height: 14px; box-shadow: 0 0 0 1.5px var(--surface); }
+.app-phone .tab-badge-dot { position: absolute; top: -1px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--terra); box-shadow: 0 0 0 1.5px var(--surface); pointer-events: none; }
 
 /* toasts sit above the tab bar */
 .app-phone .toasts { bottom: calc(var(--ph-bottom) + 10px); }

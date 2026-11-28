@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { Cloud, PlugZap } from 'lucide-react'
 import { RefreshCw, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { AgentTile, Button, Card, ConfirmDialog, StatusLabel } from '../../ui'
+import { AgentTile, Button, Card, ConfirmDialog, StatusLabel, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { setupValue, type ScanAgent } from '../../lib/setup'
@@ -11,7 +11,7 @@ import { useLiveMode, hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { wireAgentId } from '../../lib/api/mappers'
 import { useMonitor } from '../../lib/api/monitor'
-import { isMonitorAgent } from '../../features/chat/botUi'
+import { isBuiltinWorkerBot } from '../../features/chat/botUi'
 import { useLiveAgents } from '../../features/live/useLive'
 import { errText } from '../../features/live/errors'
 import { ModelConfiguration } from './ModelConfiguration'
@@ -49,9 +49,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
     if (!window.aaSetup || busy) return
     setBusy(true); setError('')
     try {
-      await setupValue(window.aaSetup.enableAgents({ ids: scan.filter((a) => a.installed && a.selected).map((a) => a.id) }))
+      const ids = scan.filter((a) => a.installed && a.selected).map((a) => a.id)
+      await setupValue(window.aaSetup.enableAgents({ ids }))
       await refresh()
       await liveAgents.refresh()
+      toast(t('first.agents.connected', { n: ids.length }), { tone: 'ok' })
     } catch { setError(t('chat.init.failed')) } finally { setBusy(false) }
   }
 
@@ -86,7 +88,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
   const manageRow = (a: (typeof liveAgents.data)[number]): { kind: string; action?: 'delete' | 'disconnect'; engine?: string } => {
     if (a.kind === 'super') return { kind: t('settings.agents.kind.super') }
-    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), ...(isMonitorAgent(a, monitorAgentId) ? {} : { action: 'delete' as const }) }
+    if (a.kind === 'server-bot') return { kind: t('settings.agents.kind.serverBot'), ...(isBuiltinWorkerBot(a, monitorAgentId) ? {} : { action: 'delete' as const }) }
     const engine = a.id.split(':').pop() ?? a.id
     const isLocalCli = (a.kind === 'cli' || a.kind === 'device-bot') && !!localDeviceId && a.deviceId === localDeviceId && (engine === 'claude' || engine === 'codex')
     return { kind: t(`settings.agents.kind.${a.kind}`), ...(isLocalCli ? { action: 'disconnect' as const, engine } : {}) }
@@ -110,8 +112,8 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
                 <span className="grow stack">
-                  <span className="row gap-2"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
-                  <span className="row gap-2 settings-hint"><StatusLabel state={a.state} kind="agent" />{a.deviceName ?? a.deviceId ?? ''}</span>
+                  <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
+                  <span className="row gap-2 wrap settings-hint"><StatusLabel state={a.state} kind="agent" />{(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}</span>
                 </span>
                 {row.action === 'delete' && (
                   <Button variant="danger" size="sm" icon={Trash2} disabled={manageBusy}
@@ -146,13 +148,23 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             <Button size="sm" variant="ghost" icon={RefreshCw} disabled={busy} onClick={() => void refresh()}>{t('first.agents.scan')}</Button>
           </div>
           <p className="settings-hint">{t('chat.init.hint')}</p>
-          {scan.map((a) => (
-            <label key={a.id} className="row gap-2" style={{ padding: '8px 0' }}>
-              <input type="checkbox" checked={!!a.selected} disabled={!a.installed || busy} onChange={(e) => setScan((s) => s.map((x) => x.id === a.id ? { ...x, selected: e.target.checked } : x))} />
-              <span className="grow">{a.name}{a.version ? ` · ${a.version}` : ''}</span>
-              <span className="settings-hint">{t(!a.installed ? 'chat.init.absent' : a.readiness === 'needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}</span>
-            </label>
-          ))}
+          <div className="settings-cli-list">
+            {scan.map((a) => {
+              const dshLocked = a.id === 'dsh' && a.configured && !!a.selected
+              return (
+                <label key={a.id} className={cx('settings-cli-row', !a.installed && 'is-absent')}>
+                  <input
+                    type="checkbox"
+                    checked={!!a.selected}
+                    disabled={!a.installed || busy || dshLocked}
+                    onChange={(e) => setScan((s) => s.map((x) => x.id === a.id ? { ...x, selected: e.target.checked } : x))}
+                  />
+                  <span className="grow clamp-1">{a.name}{a.version ? ` · ${a.version}` : ''}</span>
+                  <span className="settings-hint">{t(!a.installed ? 'chat.init.absent' : a.readiness === 'needs_login' ? 'chat.init.login' : a.selected ? 'chat.init.selected' : 'chat.init.available')}</span>
+                </label>
+              )
+            })}
+          </div>
           {error && <p className="settings-err" role="alert">{error}</p>}
           <div><Button variant="primary" disabled={busy} onClick={() => void enable()}>{t('chat.init.connect')}</Button></div>
         </Card>

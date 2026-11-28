@@ -15,7 +15,7 @@ import type { SessionStore, CommitInfo } from '../store/sessions.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { TurnFold, type TurnEvent } from './capture.ts'
-import { SummaryWorker, headTail, truncateText, type Summarizer } from './summarize.ts'
+import { SummaryWorker, compressText, headTail, truncateText, type Summarizer } from './summarize.ts'
 import { scrubText } from './scrub.ts'
 import type { SessionRow } from '../store/rows.ts'
 
@@ -121,7 +121,7 @@ export class DigestService {
   attach(): () => void {
     return this.d.store.addListener({
       onEvents: (c) => this.onCommit(c),
-      onMeta: (m) => { if (m.kind !== 'ask-fork') this.enqueue(m.id, async () => { await this.mirrorHead(m.id, m.privacy ?? 'normal') }) },
+      onMeta: (m) => { if (m.kind !== 'ask-fork' && m.worker !== true) this.enqueue(m.id, async () => { await this.mirrorHead(m.id, m.privacy ?? 'normal') }) },
     })
   }
 
@@ -177,6 +177,8 @@ export class DigestService {
   }
 
   private async setLive(sessionId: string, since: number, query: string | undefined, resetSince: boolean): Promise<void> {
+    const s = await this.d.store.getRow(sessionId)
+    if (!s || s.kind === 'ask-fork' || s.worker === true) return
     await this.upsertHead(sessionId)
     const q = query === undefined ? null : truncateText(scrubText(query).text, L.querySummary)
     await this.d.db.query(
@@ -236,7 +238,7 @@ export class DigestService {
   // ── capture (turn_ended) ──────────────────────────────────────────────────────────────────────────────────
   private async capture(sessionId: string, endSeq: number): Promise<void> {
     const s = await this.d.store.getRow(sessionId)
-    if (!s || s.kind === 'ask-fork') return
+    if (!s || s.kind === 'ask-fork' || s.worker === true) return
     const prev = (await this.d.db.query<{ seq: number | null }>(
       `SELECT max(seq) AS seq FROM session_events WHERE session_id=$1 AND seq < $2 AND kind='turn_ended' AND agent_path='[]'::jsonb`, [sessionId, endSeq])).rows[0]?.seq ?? 0
     const fold = new TurnFold()
@@ -259,10 +261,45 @@ export class DigestService {
     })
     const inserted = await this.insertEntry(sessionId, entry)
     if (entry.degraded) this.stats.degraded++
-    await this.upsertHead(sessionId, { lastTurnAt: f.endedAt ?? this.now(), lastEventSeq: endSeq, ...(entry.degraded ? { digestState: 'degraded' as const } : {}), clearLive: true })
+    const rolling = s.privacy === 'normal' ? await this.computeRollingSummary(sessionId) : undefined
+    await this.upsertHead(sessionId, { lastTurnAt: f.endedAt ?? this.now(), lastEventSeq: endSeq, ...(rolling !== undefined ? { rolling } : {}), ...(entry.degraded ? { digestState: 'degraded' as const } : {}), clearLive: true })
     if (!inserted) { this.stats.duplicates++; return }
     this.stats.captured++
     this.emitEntry(s, entry)
+  }
+
+  /**
+   * Deterministic zero-cost rolling summary of a session (kept in `session_digest_head.rolling_summary`):
+   * initial goal + touched files + error count + latest outcome/conclusion, bounded by `LIMITS.digest.rollingSummary`.
+   */
+  private async computeRollingSummary(sessionId: string): Promise<string | undefined> {
+    const rows = (await this.d.db.query<{ turn: number; query_summary: string | null; reply_summary: string | null; outcome: string; files_touched: { paths?: string[] } | null }>(
+      `SELECT turn, query_summary, reply_summary, outcome, files_touched FROM session_digest_entry WHERE session_id=$1 ORDER BY turn ASC LIMIT 200`,
+      [sessionId],
+    )).rows
+    if (rows.length === 0) return undefined
+    const first = rows[0]!
+    const last = rows[rows.length - 1]!
+    const files = new Set<string>()
+    let failed = 0
+    for (const r of rows) {
+      if (r.outcome === 'failed' || r.outcome === 'stopped' || r.outcome === 'interrupted') failed++
+      const ps = r.files_touched?.paths
+      if (Array.isArray(ps)) for (const p of ps) if (typeof p === 'string' && p.trim() !== '') files.add(p.trim())
+    }
+    const parts: string[] = []
+    if (first.query_summary) parts.push(`初始目标：${compressText(first.query_summary, 260)}`)
+    if (rows.length > 1 && last.query_summary && last.query_summary !== first.query_summary) {
+      parts.push(`最近轮次（第 ${String(rows.length)} 轮）请求：${compressText(last.query_summary, 220)}`)
+    }
+    if (last.reply_summary) parts.push(`最新结果（${last.outcome}）：${compressText(last.reply_summary, 520)}`)
+    if (files.size > 0) {
+      const list = [...files]
+      parts.push(`改动文件（${String(list.length)}）：${list.slice(0, 8).join('、')}${list.length > 8 ? ` 等共 ${String(list.length)} 个` : ''}`)
+    }
+    if (failed > 0) parts.push(`含 ${String(failed)} 轮异常/中断`)
+    if (parts.length === 0) return undefined
+    return compressText(parts.join('｜'), L.rollingSummary, 0.5)
   }
 
   private emitEntry(s: SessionRow, e: BuiltEntry): void {
@@ -386,7 +423,7 @@ export class DigestService {
   }
 
   private headSql(q: DigestQuery, args: unknown[]): string {
-    const w: string[] = [`s.kind = 'normal'`]
+    const w: string[] = [q.session ? `s.kind = 'normal'` : `s.kind = 'normal' AND s.worker = false`]
     const add = (sql: string, v: unknown): void => { args.push(v); w.push(sql.replace('?', `$${String(args.length)}`)) }
     if (q.session) add('h.session_id = ?', q.session)
     if (q.agent) add('h.agent_id = ?', q.agent)

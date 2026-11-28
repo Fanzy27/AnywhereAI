@@ -82,8 +82,8 @@ export function Home({ go }: { go: PageProps['go'] }) {
         </div>
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.pack.switch')}</span><span className="settings-hint">{t('settings.pack.switch.hint')}</span></div>
-          <div className="row gap-2">
-            <select className="select" aria-label={t('settings.pack.switch')} value={target} onChange={(e) => setTarget(e.target.value as PackId)}>
+          <div className="row gap-2 wrap">
+            <select className="select settings-pack-select" aria-label={t('settings.pack.switch')} value={target} onChange={(e) => setTarget(e.target.value as PackId)}>
               {PACKS.map((k) => <option key={k.id} value={k.id}>{k.name[lang]}</option>)}
             </select>
             <Button icon={Shuffle} onClick={() => open({ kind: 'switch', pack: target })}>{t('settings.pack.preview')}</Button>

@@ -50,7 +50,7 @@ export function projectSeed(id: string, title: L10n, goal: L10n): Part {
       `## ${zh ? '目标' : 'Goal'}`, goal[lang], '',
       `## ${zh ? '关键思路与难点' : 'Key ideas & challenges'}`, zh ? '- 核心假设与主要难点写在这里。' : '- Core hypotheses and key challenges live here.', '',
       `## ${zh ? '下一步' : 'Next steps'}`, zh ? '1. 写下最具体的第一步（≤ 3 条）。' : '1. Write down the first concrete next step (<= 3 items).', '',
-      `## ${zh ? '待办' : 'Open tasks'}`, F3 + 'query', `tasks project=${title[lang]}`, F3, '',
+      `## ${zh ? '待办' : 'Open tasks'}`, F3 + 'query', 'tasks project=self', F3, '',
       `## ${zh ? '近期日志' : 'Recent log'}`, `- [[${base}/log]]`, `- [[${base}/decisions]]`, '')
   }
   const log = (lang: 'zh' | 'en') => md(

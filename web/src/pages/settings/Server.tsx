@@ -25,6 +25,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [joinBusy, setJoinBusy] = useState(false)
 
   const [url, setUrl] = useState(hub?.url === '' ? '/' : hub?.url ?? '')
+  const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
   const [token, setToken] = useState('')
   const [check, setCheck] = useState<CheckState>({ kind: 'idle' })
   const [deployOpen, setDeployOpen] = useState(!hub)
@@ -34,6 +35,19 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const [browserBusy, setBrowserBusy] = useState(false)
   const [cookieJson, setCookieJson] = useState('')
   const abort = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    setUrl(hub?.url === '' ? '/' : hub?.url ?? '')
+  }, [hub?.url])
+
+  useEffect(() => {
+    if (!window.aaSetup) return
+    let alive = true
+    void window.aaSetup.status().then((r) => {
+      if (alive && r.ok) setPublicUrl(r.value.serverUrl)
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [hub?.url])
 
   const loadBrowser = async () => {
     try {
@@ -82,6 +96,8 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     clearHub()
     setToken('')
     setUrl('')
+    setPublicUrl(undefined)
+    setDeployOpen(true)
     setCheck({ kind: 'idle' })
     setBrowserStatus(null)
   }
@@ -121,7 +137,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
     } finally { setBrowserBusy(false) }
   }
 
-  const hubDisplayUrl = hub ? (hub.url || window.location.origin) : ''
+  const hubDisplayUrl = hub ? (publicUrl || hub.url || window.location.origin) : ''
 
   return (
     <div className="settings-stack">

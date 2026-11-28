@@ -98,7 +98,10 @@ function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
   } else if (out['kind'] === 'doc_patch') {
     if (typeof out['target'] === 'object' && out['target'] !== null && !Array.isArray(out['target'])) {
       const tgt = out['target'] as Record<string, unknown>
-      if (typeof tgt['base_revision'] !== 'number') out['target'] = { ...tgt, base_revision: 0 }
+      const patch: Record<string, unknown> = { ...tgt }
+      if (typeof patch['base_revision'] !== 'number') patch['base_revision'] = 0
+      if (patch['create'] === true && (typeof patch['template'] !== 'string' || patch['template'].trim() === '')) patch['template'] = 'note'
+      out['target'] = patch
     }
   } else if (out['kind'] === 'task') {
     if (out['doneWhen'] === undefined && Array.isArray(out['done_when'])) {
@@ -184,6 +187,13 @@ export async function insertCandidates(ctx: InsertCtx, drafts: unknown[]): Promi
         if (forbidden !== undefined) { needsReview++; reasons.push({ index, code: 'target', message: forbidden }); continue }
         const current = await getDoc(ctx.db, target.path)
         if (current === null) { needsReview++; reasons.push({ index, code: 'target', message: `doc not found: ${target.path}` }); continue }
+        const dryRun = applyPatch(current.body, target, d.patch)
+        if (!dryRun.ok) {
+          const headings = known.headings && known.headings.length > 0 ? `（现有章节：${known.headings.map((h) => '## ' + h).join(' / ')}）` : ''
+          needsReview++
+          reasons.push({ index, code: 'target', message: `${dryRun.issue.message}${headings}` })
+          continue
+        }
         similar = await findSimilarDocs(ctx.db, draftText(d), ctx.tokenize !== undefined ? { tokenize: ctx.tokenize } : {})
         const todoLines = similarTodoLines(current.body, d.patch.text, target.path)
         action = decide([...todoLines, ...similar.filter((h) => h.path === target.path)], similar.filter((h) => h.path !== target.path)).action
@@ -264,9 +274,9 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
     const current = await getDoc(deps.db, t.path)
     if (current === null) {
       if (!t.create) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标文档不存在', hint: '重新分析这一窗，或批准时改目标' }
-      if (t.template === undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: '新建文档必须带模板', hint: '批准前补一个模板（note/project/person/paper/tasks/daily）' }
-      const created = newDocumentOf(t.path, t.template, d.data.title, now())
-      path = t.path; before = ''; body = created
+      const rendered = renderCreatedDocPatch(t, d.data.title, d.data.patch, now())
+      if (!rendered.ok) return { ok: false, code: rendered.issue.code, message: rendered.issue.message, hint: rendered.issue.hint }
+      path = t.path; before = ''; body = rendered.body
     } else {
       path = t.path; before = current.body
       const res = applyPatch(current.body, t, d.data.patch)
@@ -326,20 +336,68 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
   return { ok: true, changesetId: committed.changeset_id, body, diff: renderDiff(before, body) }
 }
 
-/** Minimal new-document body for a template (validated again by commit). */
-function newDocumentOf(path: string, template: string, title: string, now: number): string {
+/** Schema-compliant new-document skeleton for a template, aligned with `@anywhereai/docs` FIXED_SECTIONS. */
+function newDocumentOf(path: string, template: string, title: string, now: number): { body: string; defaultSection: string } {
   const day = new Date(now).toISOString().slice(0, 10)
-  const type = template === 'project' ? 'project' : template === 'person' ? 'person' : template === 'paper' ? 'note' : template === 'tasks' ? 'tasks' : 'note'
-  const sections = type === 'project' ? ['目标', '进展', '决策'] : type === 'tasks' ? ['待办'] : type === 'person' ? ['背景', '互动'] : ['正文']
+  const type = template === 'project' ? 'project'
+    : template === 'person' ? 'person'
+      : template === 'paper' ? 'paper'
+        : template === 'tasks' ? 'tasks'
+          : template === 'daily' ? 'daily'
+            : 'note'
+  const extraFm = type === 'project' ? ['status: active'] : []
+  const sections = type === 'project' ? ['目标', '下一步', '待办', '近期日志']
+    : type === 'person' ? ['基本信息', '最近互动']
+      : type === 'paper' ? ['一句话摘要', '笔记']
+        : type === 'tasks' ? ['待办']
+          : type === 'daily' ? ['今日重点', '记录']
+            : ['核心结论', '记录']
+  const defaultSection = type === 'project' ? '## 近期日志'
+    : type === 'person' ? '## 最近互动'
+      : type === 'paper' ? '## 笔记'
+        : type === 'tasks' ? '## 待办'
+          : '## 记录'
   const name = title.replace(/\s+/g, ' ').slice(0, 80) || path.split('/').pop() || '未命名'
-  return ['---', `type: ${type}`, `created: ${day}`, '---', `# ${name}`, '', ...sections.flatMap((s) => [`## ${s}`, ''])].join('\n')
+  const body = ['---', `type: ${type}`, `created: ${day}`, ...extraFm, '---', `# ${name}`, '', ...sections.flatMap((s) => [`## ${s}`, ''])].join('\n')
+  return { body, defaultSection }
 }
 
-/** Mark a candidate decided (rejected / applied / superseded). */
+/** Build a brand-new document for a `doc_patch` with `create: true` AND apply its patch content so nothing is lost. */
+export function renderCreatedDocPatch(
+  target: { path: string; section?: string | undefined; template?: string | undefined },
+  title: string,
+  patch: { op: 'append' | 'replace_text' | 'set_field'; text: string; find?: string | undefined },
+  now = Date.now(),
+): ReturnType<typeof applyPatch> {
+  const template = target.template ?? 'note'
+  const { body: skeleton, defaultSection } = newDocumentOf(target.path, template, title, now)
+  if (patch.text.trim() === '') return { ok: true, body: skeleton }
+  if (patch.op === 'set_field') return applyPatch(skeleton, target, patch)
+  const section = target.section?.trim()
+  if (section) {
+    const direct = applyPatch(skeleton, { section }, { op: 'append', text: patch.text })
+    if (direct.ok) return direct
+    // For freeform notes, honor a custom heading requested by the monitor rather than dropping it.
+    if (template === 'note') {
+      const heading = section.startsWith('#') ? section : `## ${section}`
+      return { ok: true, body: `${skeleton.replace(/\s+$/, '')}\n\n${heading}\n\n${patch.text.trim()}\n` }
+    }
+  }
+  return applyPatch(skeleton, { section: defaultSection }, { op: 'append', text: patch.text })
+}
+
+/** Mark a candidate decided (rejected / applied / superseded) and drop any stale pending wake for it. */
 export async function markCandidate(db: Db, id: string, o: { status: string; by: 'user' | 'system'; reason?: string | undefined; changesetId?: string | undefined; proposalId?: string | undefined }, now = Date.now()): Promise<void> {
   await db.query(
     `UPDATE candidates SET status=$2, decided_by=$3, decided_at=$4, decision_reason=$5, applied_changeset_id=COALESCE($6, applied_changeset_id), proposal_id=COALESCE($7, proposal_id) WHERE id=$1`,
     [id, o.status, o.by, now, o.reason === undefined ? null : o.reason.slice(0, 2000), o.changesetId ?? null, o.proposalId ?? null])
+  if (o.status !== 'pending') {
+    await db.query(
+      `UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL
+        WHERE kind='task_candidate' AND status='pending' AND payload->>'candidateId'=$1`,
+      [id],
+    ).catch(() => undefined)
+  }
   inboxBus.emit()
 }
 

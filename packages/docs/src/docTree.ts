@@ -8,6 +8,7 @@ import type { DocNode, Lang } from './types.ts'
 
 export const MAX_SEGMENTS = 8          // §5.2: path segments incl. the file name
 export const MAX_OWNER_DEPTH = 4       // §5.2: a.md → a/b.md → a/b/c.md … (owner nesting)
+export const MAX_PROJECT_NESTING = 3   // top-level project → sub-project → level-3 sub-project
 export const MAX_PATH_LEN = 200
 export const DEFAULT_SHARD_DIRS: readonly string[] = ['journal', 'ledger']
 
@@ -94,12 +95,22 @@ function groupShards(dir: DocNode, kids: DocNode[], lang: Lang): DocNode[] {
 }
 
 function shape(nodes: DocNode[], parent: DocNode | null, lang: Lang, o: Required<Pick<ShapeOpts, 'shardDirs'>> & ShapeOpts): DocNode[] {
-  // 1. owners adopt their same-named directory's content when both sit side by side
+  // 1. owners adopt their same-named directory's content when both sit side by side (including coalescing a real folder with the exact same path)
   const owners = nodes.filter((n) => n.type !== 'folder')
+  const ownerByPath = new Map(owners.map((x) => [x.path, x]))
   const adopt = (n: DocNode) => owners.filter((x) => x !== n && n.path.startsWith(x.path + '/')).sort((a, b) => a.path.length - b.path.length)[0]   // shallowest owner takes the whole subtree; the recursion re-adopts deeper levels
   const mine = new Map<DocNode, DocNode[]>()
   const top: DocNode[] = []
-  for (const n of nodes) { const own = adopt(n); if (own) mine.set(own, [...(mine.get(own) ?? []), n]); else top.push(n) }
+  for (const n of nodes) {
+    if (n.type === 'folder' && ownerByPath.has(n.path)) {
+      const own = ownerByPath.get(n.path)!
+      if (n.children?.length) mine.set(own, [...(mine.get(own) ?? []), ...n.children])
+      continue
+    }
+    const own = adopt(n)
+    if (own) mine.set(own, [...(mine.get(own) ?? []), n])
+    else top.push(n)
+  }
   // 2. recurse, derive folder fields
   let out = top.map((n) => {
     const kids = [...(n.children ?? []), ...(mine.get(n) ?? [])]
@@ -168,4 +179,144 @@ export function defaultOpenPaths(tree: DocNode[]): string[] {
   }
   tree.forEach(walk)
   return out
+}
+
+/* ------------------------------------------------------------------ Project hierarchy helpers */
+
+const CLOSED_PROJECT_STATUSES = new Set(['done', 'completed', 'archived', 'cancelled', 'canceled', '已完成', '已取消', '已归档'])
+const PAUSED_PROJECT_STATUSES = new Set(['paused', 'hold', 'blocked', 'on-hold', '暂停', '搁置'])
+const ACTIVE_PROJECT_STATUSES = new Set(['active', 'in_progress', 'in-progress', 'doing', '进行中'])
+
+export function isClosedProjectStatus(status: string | undefined): boolean {
+  return !!status && CLOSED_PROJECT_STATUSES.has(status.trim().toLowerCase())
+}
+
+export function isPausedProjectStatus(status: string | undefined): boolean {
+  return !!status && PAUSED_PROJECT_STATUSES.has(status.trim().toLowerCase())
+}
+
+export function projectStatusRank(status: string | undefined): number {
+  const s = (status ?? '').trim().toLowerCase()
+  if (ACTIVE_PROJECT_STATUSES.has(s)) return 0
+  if (PAUSED_PROJECT_STATUSES.has(s)) return 1
+  if (CLOSED_PROJECT_STATUSES.has(s)) return 3
+  return 2
+}
+
+type TypeLookup = ReadonlyMap<string, string> | ((path: string) => string | undefined)
+const lookupType = (t: TypeLookup, path: string): string | undefined => (typeof t === 'function' ? t(path) : t.get(path))
+
+/** All ancestor paths above `path` whose document type is `'project'`, ordered nearest-first. */
+export function projectAncestorsOf(path: string, typeByPath: TypeLookup): string[] {
+  const out: string[] = []
+  let p = path
+  while (p.includes('/')) {
+    p = p.slice(0, p.lastIndexOf('/'))
+    if (lookupType(typeByPath, p) === 'project') out.push(p)
+  }
+  return out
+}
+
+/** Nearest owning project path for `path` (`path` itself if it is a `'project'`, else its closest `'project'` ancestor). */
+export function nearestProjectOf(path: string, typeByPath: TypeLookup): string | undefined {
+  if (lookupType(typeByPath, path) === 'project') return path
+  return projectAncestorsOf(path, typeByPath)[0]
+}
+
+/** True iff `path` is a top-level project (type === `'project'` and has no `'project'` ancestor). */
+export function isTopLevelProject(path: string, typeByPath: TypeLookup): boolean {
+  return lookupType(typeByPath, path) === 'project' && projectAncestorsOf(path, typeByPath).length === 0
+}
+
+export interface ProjectTreeNode<T extends { path: string; type: string; status?: string; order?: number }> {
+  doc: T
+  /** 0 = top-level project, 1 = direct sub-project, 2 = level-3 sub-project ... */
+  depth: number
+  parentPath?: string
+  subprojects: ProjectTreeNode<T>[]
+  /** Direct non-project child documents (log, decisions, experiments, task detail notes, etc.). */
+  subdocs: T[]
+}
+
+/**
+ * Build a recursive forest of all `type === 'project'` documents and attach direct sub-projects and non-project sub-docs.
+ * Shared single source of truth for homepage WidgetProjects, Memory Atlas, and Vault overview.
+ */
+export function buildProjectTree<T extends { path: string; type: string; status?: string; order?: number }>(docs: readonly T[]): ProjectTreeNode<T>[] {
+  const typeByPath = new Map<string, string>()
+  for (const d of docs) typeByPath.set(d.path, d.type)
+
+  const nodeByPath = new Map<string, ProjectTreeNode<T>>()
+  for (const d of docs) {
+    if (d.type !== 'project') continue
+    const ancestors = projectAncestorsOf(d.path, typeByPath)
+    nodeByPath.set(d.path, {
+      doc: d,
+      depth: ancestors.length,
+      ...(ancestors[0] ? { parentPath: ancestors[0] } : {}),
+      subprojects: [],
+      subdocs: [],
+    })
+  }
+
+  const roots: ProjectTreeNode<T>[] = []
+  for (const node of nodeByPath.values()) {
+    if (node.parentPath && nodeByPath.has(node.parentPath)) nodeByPath.get(node.parentPath)!.subprojects.push(node)
+    else roots.push(node)
+  }
+
+  // Attach non-project descendants to their nearest project owner
+  for (const d of docs) {
+    if (d.type === 'project') continue
+    const owner = projectAncestorsOf(d.path, typeByPath)[0]
+    if (owner && nodeByPath.has(owner)) nodeByPath.get(owner)!.subdocs.push(d)
+  }
+
+  const cmpNode = (a: ProjectTreeNode<T>, b: ProjectTreeNode<T>) => {
+    const sr = projectStatusRank(a.doc.status) - projectStatusRank(b.doc.status)
+    if (sr !== 0) return sr
+    const ao = a.doc.order, bo = b.doc.order
+    if ((ao === undefined) !== (bo === undefined)) return ao === undefined ? 1 : -1
+    if (ao !== undefined && bo !== undefined && ao !== bo) return ao - bo
+    return NATURAL(a.doc.path, b.doc.path)
+  }
+  const sortTree = (list: ProjectTreeNode<T>[]) => {
+    list.sort(cmpNode)
+    for (const n of list) {
+      n.subdocs.sort((a, b) => NATURAL(a.path, b.path))
+      sortTree(n.subprojects)
+    }
+  }
+  sortTree(roots)
+  return roots
+}
+
+/** Count descendant sub-projects under `node` (optionally excluding closed ones). */
+export function countSubtreeProjects<T extends { path: string; type: string; status?: string; order?: number }>(
+  node: ProjectTreeNode<T>,
+  opts: { activeOnly?: boolean } = {},
+): number {
+  let n = 0
+  for (const sub of node.subprojects) {
+    if (!opts.activeOnly || !isClosedProjectStatus(sub.doc.status)) n++
+    n += countSubtreeProjects(sub, opts)
+  }
+  return n
+}
+
+/** Latest `updatedAt` ISO/timestamp string across a project and all its sub-projects & sub-docs. */
+export function latestSubtreeUpdatedAt<T extends { path: string; type: string; status?: string; order?: number }>(
+  node: ProjectTreeNode<T>,
+  getUpdatedAt: (doc: T) => string | undefined,
+): string {
+  let latest = getUpdatedAt(node.doc) ?? ''
+  for (const sd of node.subdocs) {
+    const u = getUpdatedAt(sd) ?? ''
+    if (u > latest) latest = u
+  }
+  for (const sub of node.subprojects) {
+    const u = latestSubtreeUpdatedAt(sub, getUpdatedAt)
+    if (u > latest) latest = u
+  }
+  return latest
 }

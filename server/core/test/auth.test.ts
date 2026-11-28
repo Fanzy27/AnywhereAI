@@ -97,3 +97,36 @@ test('no secrets in logs: tokens, pairing codes and the admin token never appear
   const all = env.logs.join('')
   for (const secret of [d.token, ADMIN, code, code.replace('-', ''), 'garbage-token-value-xyz']) assert.ok(!all.includes(secret), 'leaked: ' + secret.slice(0, 6))
 })
+
+test('GET /api/v1/devices excludes internal & agent-only synthetic rows while keeping real devices and clients', async () => {
+  const realDev = await env.pairDevice('real-mac', 'device')
+  const mobileClient = await env.http('POST', '/api/v1/pairing', { body: { role: 'client', scope: 'full' } })
+  const joinedMobile = await env.http('POST', '/api/v1/join', { token: null, body: { code: mobileClient.body.pairingCode, deviceName: 'My Phone', platform: 'ios' } })
+  assert.equal(joinedMobile.status, 200)
+
+  // Synthetic agent-scope-only row (e.g. Chief / monitor bot token paired separately)
+  const agentCode = await env.http('POST', '/api/v1/pairing', { body: { role: 'client', agent: true } })
+  assert.equal(agentCode.status, 200)
+  const agentPair = await env.http('POST', '/api/v1/pair', { token: null, body: pairBody(agentCode.body.pairingCode) })
+  assert.equal(agentPair.status, 200)
+
+  // Explicit internal device row (e.g. Monitor Bot Internal)
+  await env.db.query(`INSERT INTO devices(id, name, platform, info, created_at) VALUES ('dev_test_internal', 'Monitor Bot Internal', 'linux', '{"internal":true}', $1) ON CONFLICT DO NOTHING`, [Date.now()])
+
+  const listed = await env.http('GET', '/api/v1/devices')
+  assert.equal(listed.status, 200)
+  const ids = new Set<string>(listed.body.devices.map((d: { id: string }) => d.id))
+  assert.ok(ids.has(realDev.deviceId), 'real device must be listed')
+  assert.ok(ids.has(joinedMobile.body.deviceId), 'mobile client must be listed')
+  assert.ok(!ids.has(agentPair.body.deviceId), 'agent-scope-only synthetic device must be excluded')
+  assert.ok(!ids.has('dev_test_internal'), 'internal device must be excluded')
+
+  const devEntry = listed.body.devices.find((d: { id: string }) => d.id === realDev.deviceId)
+  const mobEntry = listed.body.devices.find((d: { id: string }) => d.id === joinedMobile.body.deviceId)
+  assert.equal(devEntry.role, 'device')
+  assert.equal(mobEntry.role, 'client')
+  assert.equal(mobEntry.clientKind, 'mobile')
+
+  const withInternal = await env.http('GET', '/api/v1/devices?includeInternal=1')
+  assert.ok(withInternal.body.devices.some((d: { id: string }) => d.id === 'dev_test_internal'))
+})

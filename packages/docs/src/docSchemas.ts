@@ -9,8 +9,17 @@ export const MEMORY_PATH = 'memory'
 export const VAULT_ATLAS_START = '<!-- vault-atlas:start -->'
 export const VAULT_ATLAS_END = '<!-- vault-atlas:end -->'
 
+/** Semantic layer of a document type:
+ *  - `entity`: first-class objects (projects, areas, people, papers)
+ *  - `subdoc`: attached logs/decisions belonging to a parent entity (never shown as top-level project cards)
+ *  - `temporal`: chronological or general capture records (daily, reviews, calendar, tasks, note)
+ *  - `meta`: system configuration & agent memory/guides
+ */
+export type DocRole = 'entity' | 'subdoc' | 'temporal' | 'meta'
+
 export interface DocTypeSpec {
   type: string
+  role: DocRole
   pathPattern: string
   frontmatter: { required: string[]; recommended: string[] }
   /** Canonical required headings pulled from FIXED_SECTIONS (zh / en). Empty when freeform. */
@@ -27,35 +36,38 @@ const req = (type: string): { zh: string; en: string }[] =>
 export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   {
     type: 'project',
-    pathPattern: 'projects/<slug>',
-    frontmatter: { required: ['type', 'created'], recommended: ['status', 'summary', 'deadline', 'area'] },
+    role: 'entity',
+    pathPattern: 'projects/<slug>（支持子项目 projects/<父>/<子>）',
+    frontmatter: { required: ['type', 'created'], recommended: ['status', 'summary', 'deadline', 'area', 'pinned', 'order'] },
     requiredSections: req('project'),
     optionalSections: [{ zh: '关键思路与难点', en: 'Key ideas & challenges' }],
-    purpose: { zh: '项目主工作台（单屏可扫视）', en: 'Project working cockpit (scannable in one screen)' },
+    purpose: { zh: '项目/课题主工作台（单屏可扫视，支持嵌套子项目）', en: 'Project / research-topic cockpit (scannable, supports nested sub-projects)' },
     cognitiveRule: {
-      zh: '主文档只留热信息：目标（1-3句）、关键思路与难点（复杂/科研项目用）、下一步（≤3条具体动作）、待办、最近3-5条日志；历史全量放 projects/<slug>/log，关键决策放 decisions',
-      en: 'Keep only hot context in the main doc: goal (1-3 sentences), key ideas & challenges (for complex/research work), next steps (<=3 concrete actions), tasks, and latest 3-5 log lines; offload history to log and major choices to decisions',
+      zh: '主文档只留热信息：目标（1-3句）、关键思路与难点（复杂/科研课题用）、下一步（≤3条具体动作）、待办（建议用 tasks project=self 汇总子树）、最近3-5条日志；课题实验与历史全量放子文档，大方向下可嵌套子项目 projects/<父>/<子>',
+      en: 'Keep only hot context in the main doc: goal (1-3 sentences), key ideas & challenges, next steps (<=3 concrete actions), tasks (prefer `tasks project=self` to aggregate sub-projects), and latest 3-5 log lines; offload logs/decisions/experiments to child docs and nest sub-projects at projects/<parent>/<child>',
     },
   },
   {
     type: 'project-log',
+    role: 'subdoc',
     pathPattern: 'projects/<slug>/log',
     frontmatter: { required: ['type', 'created'], recommended: ['project', 'summary'] },
     requiredSections: req('project-log'),
     optionalSections: [],
-    purpose: { zh: '项目追加式进展日志', en: 'Append-only project progress log' },
+    purpose: { zh: '项目/子项目追加式进展与实验日志（附属子文档）', en: 'Append-only project/sub-project progress & experiment log (sub-doc)' },
     cognitiveRule: {
-      zh: '按日期倒序追加，记录实验数据、会议进展与踩坑，避免把主项目页拉长到难以扫视',
-      en: 'Append reverse-chronologically (experiments, meetings, findings) so the main project page stays concise',
+      zh: '按日期倒序追加，记录实验数据、会议进展与踩坑，永不挤占首页项目推进栏',
+      en: 'Append reverse-chronologically (experiments, meetings, findings) so the main project page stays concise and never clutters top-level project cards',
     },
   },
   {
     type: 'project-decisions',
+    role: 'subdoc',
     pathPattern: 'projects/<slug>/decisions',
     frontmatter: { required: ['type', 'created'], recommended: ['project', 'summary'] },
     requiredSections: req('project-decisions'),
     optionalSections: [],
-    purpose: { zh: '项目关键决策记录（ADR-lite）', en: 'Project decision log (ADR-lite)' },
+    purpose: { zh: '项目/子项目关键决策记录（ADR-lite，附属子文档）', en: 'Project/sub-project decision log (ADR-lite sub-doc)' },
     cognitiveRule: {
       zh: '每条写清「背景 / 结论 / 放弃的方案与理由」，避免数周后重复争论同一问题',
       en: 'Record context, decision, and rejected alternatives so you never re-litigate settled choices',
@@ -63,6 +75,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'daily',
+    role: 'temporal',
     pathPattern: 'journal/YYYY/MM/YYYY-MM-DD',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('daily'),
@@ -75,6 +88,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'review-week',
+    role: 'temporal',
     pathPattern: 'journal/YYYY/YYYY-Www',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('review-week'),
@@ -91,6 +105,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'review-month',
+    role: 'temporal',
     pathPattern: 'journal/YYYY/YYYY-MM',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('review-month'),
@@ -107,6 +122,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'person',
+    role: 'entity',
     pathPattern: 'people/<slug>',
     frontmatter: { required: ['type', 'created'], recommended: ['role', 'org', 'summary'] },
     requiredSections: req('person'),
@@ -122,30 +138,32 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'paper',
-    pathPattern: 'research/papers/<slug>',
-    frontmatter: { required: ['type', 'created'], recommended: ['authors', 'venue', 'year', 'summary'] },
+    role: 'entity',
+    pathPattern: 'knowledge/papers/<slug>',
+    frontmatter: { required: ['type', 'created'], recommended: ['authors', 'venue', 'year', 'summary', 'related'] },
     requiredSections: req('paper'),
     optionalSections: [
       { zh: '元数据', en: 'Metadata' },
       { zh: '与我相关', en: 'Relevance' },
     ],
-    purpose: { zh: '精读论文卡片（主动迁移编码）', en: 'Paper card optimized for active transfer' },
+    purpose: { zh: '跨项目复用的他人论文卡片（知识资产，与项目松耦合）', en: 'Reusable external literature card (knowledge asset, loosely linked to projects)' },
     cognitiveRule: {
-      zh: '先逼自己写「一句话摘要」（检索线索），笔记聚焦「核心洞见 / 方法 / 证据 / 局限」，并用「与我相关」显式双链到自己的 [[projects/...]]',
-      en: 'Force a one-line summary as a retrieval cue; focus notes on core insight, method, evidence, and limits; link explicitly to your [[projects/...]] under Relevance',
+      zh: '先逼自己写「一句话摘要」（检索线索），笔记聚焦「核心洞见 / 方法 / 证据 / 局限」，并用「与我相关」显式双链到多个 [[projects/...]]（自己推进的论文课题放在 projects/ 下）',
+      en: 'Force a one-line summary as a retrieval cue; focus notes on core insight, method, evidence, and limits; link explicitly to your [[projects/...]] under Relevance (your own active paper projects live in projects/)',
     },
   },
   {
     type: 'note',
-    pathPattern: 'notes/<slug>（或任意用户目录）',
-    frontmatter: { required: ['type', 'created'], recommended: ['summary', 'tags'] },
+    role: 'temporal',
+    pathPattern: 'knowledge/<slug>（或任意目录）',
+    frontmatter: { required: ['type', 'created'], recommended: ['summary', 'tags', 'pinned'] },
     requiredSections: req('note'),
     optionalSections: [
       { zh: '核心结论', en: 'Key takeaway' },
       { zh: '展开', en: 'Details' },
       { zh: '关联', en: 'Links' },
     ],
-    purpose: { zh: '通用原子笔记与想法沉淀', en: 'General-purpose atomic note' },
+    purpose: { zh: '通用原子笔记、手册与任意子文档', en: 'General-purpose atomic note, runbook, or child document' },
     cognitiveRule: {
       zh: '无强制章节以保零摩擦，推荐倒金字塔「核心结论（3行内）→ 展开 → [[关联]]」把新概念接入既有知识网络',
       en: 'No mandatory headings to preserve capture speed; prefer an inverted pyramid (Key takeaway -> Details -> [[Links]])',
@@ -153,6 +171,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'tasks',
+    role: 'temporal',
     pathPattern: 'inbox/tasks',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('tasks'),
@@ -165,6 +184,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'area',
+    role: 'entity',
     pathPattern: 'areas/<slug>',
     frontmatter: { required: ['type', 'created'], recommended: ['summary'] },
     requiredSections: req('area'),
@@ -180,6 +200,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'calendar',
+    role: 'temporal',
     pathPattern: 'calendar/YYYY-MM',
     frontmatter: { required: ['type', 'created', 'month'], recommended: [] },
     requiredSections: req('calendar'),
@@ -192,6 +213,7 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
   },
   {
     type: 'memory',
+    role: 'meta',
     pathPattern: 'memory',
     frontmatter: { required: ['type', 'created'], recommended: ['updated', 'summary'] },
     requiredSections: req('memory'),
@@ -206,6 +228,20 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
     },
   },
 ] as const
+
+const ROLE_BY_TYPE = new Map<string, DocRole>([
+  ...DOC_TYPE_SPECS.map((s) => [s.type, s.role] as const),
+  ['system', 'meta'],
+  ['workbench', 'meta'],
+  ['nav', 'meta'],
+  ['guide', 'meta'],
+  ['module', 'meta'],
+])
+
+/** Semantic layer of any document type; unknown user types default to `'temporal'` (ordinary note-like doc). */
+export function docRoleOf(type: string | undefined): DocRole {
+  return (type ? ROLE_BY_TYPE.get(type) : undefined) ?? 'temporal'
+}
 
 /** Generate the Markdown table of all document types + required headings directly from DOC_TYPE_SPECS / FIXED_SECTIONS. */
 export function renderDocTypeTable(lang: Lang): string {

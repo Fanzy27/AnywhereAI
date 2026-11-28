@@ -32,7 +32,40 @@ export function headTail(s: string, max: number, tailShare = 0.25): { text: stri
   return { text: safeSlice(s, 0, head) + '…' + safeSlice(s, s.length - tail), truncated: true }
 }
 
-export const truncateSummarizer: Summarizer = { summarize: (text, max) => truncateText(text, max) }
+const SENTENCE_BREAK = /[。！？.!?；;\n]/
+
+/**
+ * Sentence-boundary-aware head+tail compression: keeps opening context AND closing conclusion/outcome
+ * instead of chopping off the tail where final answers usually live.
+ */
+export function compressText(s: string, max: number, tailShare = 0.45): string {
+  const flat = s.replace(/\s+/g, ' ').trim()
+  if (flat.length <= max) return flat
+  if (max <= 40) return truncateText(flat, max)
+  const sep = ' … '
+  const avail = Math.max(20, max - sep.length)
+  const targetTail = Math.max(12, Math.floor(avail * tailShare))
+  const targetHead = Math.max(12, avail - targetTail)
+
+  // Snap head end backward to a sentence/clause break when one sits within the last 30% of targetHead.
+  let headEnd = targetHead
+  const minHead = Math.floor(targetHead * 0.7)
+  for (let i = targetHead; i >= minHead; i--) {
+    if (SENTENCE_BREAK.test(flat[i] ?? '')) { headEnd = i + 1; break }
+  }
+  // Snap tail start forward to a sentence/clause break when one sits within the first 30% of targetTail.
+  let tailStart = flat.length - targetTail
+  const maxTailStart = flat.length - Math.floor(targetTail * 0.7)
+  for (let i = tailStart; i <= maxTailStart; i++) {
+    if (SENTENCE_BREAK.test(flat[i] ?? '')) { tailStart = i + 1; break }
+  }
+  const head = safeSlice(flat, 0, headEnd).trimEnd()
+  const tail = safeSlice(flat, tailStart).trimStart()
+  const joined = `${head}${sep}${tail}`
+  return joined.length <= max ? joined : headTail(flat, max, tailShare).text
+}
+
+export const truncateSummarizer: Summarizer = { summarize: (text, max) => compressText(text, max, 0.45) }
 
 export interface SummaryResult { text: string; degraded: boolean }
 

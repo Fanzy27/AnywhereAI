@@ -179,7 +179,9 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-proj-row { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 7px; transition: background var(--t-micro); min-height: 36px; justify-content: center; }
 .wb-proj-row:hover { background: var(--surface-2); }
 .wb-proj-list li:last-child .wb-proj-row { border-bottom: none; }
-.wb-proj-title { font-weight: 400; font-size: var(--fs-ui); color: var(--text); }
+.wb-proj-head  { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); min-width: 0; }
+.wb-proj-title { font-weight: 400; font-size: var(--fs-ui); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-proj-meta  { font-size: var(--fs-xs); white-space: nowrap; flex: none; }
 .wb-proj-next  { font-size: var(--fs-xs); color: var(--text-2); display: flex; gap: var(--s2); }
 .wb-proj-next > .faint { flex: none; white-space: nowrap; }
 
@@ -190,6 +192,7 @@ button.wb-pill-plain:hover { color: var(--text); text-decoration: underline; tex
 .wb-doc-list li:last-child .wb-doc-row { border-bottom: none; }
 .wb-doc-ic    { color: var(--text-3); flex-shrink: 0; }
 .wb-doc-title { flex: 1; min-width: 0; font-size: var(--fs-md); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.wb-doc-ctx   { font-size: var(--fs-xs); }
 .wb-doc-ago   { font-size: var(--fs-xs); white-space: nowrap; flex-shrink: 0; }
 
 /* Capture widget */

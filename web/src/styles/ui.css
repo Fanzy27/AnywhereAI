@@ -78,6 +78,16 @@
 
 /* ---------- Inputs ---------- */
 .input, .textarea, .select { width: 100%; min-height: 32px; padding: 0 10px; font-size: var(--fs-md); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-control); transition: border-color var(--t-micro), box-shadow var(--t-micro); }
+.select { padding-right: 26px; }
+/* Time / date inputs: auto-fit localized text (12h AM/PM, 上午/下午, or 24h) + native indicator icon so the icon never covers the digits. */
+.input[type="time"] { width: auto; min-width: 136px; padding: 0 8px 0 10px; font-variant-numeric: tabular-nums; }
+.input[type="time"]::-webkit-datetime-edit { padding: 0; margin-right: 6px; }
+.input[type="time"]::-webkit-calendar-picker-indicator,
+.input[type="date"]::-webkit-calendar-picker-indicator,
+.input[type="datetime-local"]::-webkit-calendar-picker-indicator { flex: none; margin-left: 4px; padding: 2px; cursor: pointer; opacity: .68; border-radius: 4px; }
+.input[type="time"]::-webkit-calendar-picker-indicator:hover,
+.input[type="date"]::-webkit-calendar-picker-indicator:hover,
+.input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover { opacity: 1; background: var(--surface-3); }
 .textarea { padding: 8px 10px; min-height: 76px; resize: vertical; line-height: 1.5; }
 .input:focus, .textarea:focus, .select:focus { border-color: color-mix(in srgb, var(--text) 42%, transparent); box-shadow: 0 0 0 3px var(--surface-3); }
 .input::placeholder, .textarea::placeholder { color: var(--text-3); }

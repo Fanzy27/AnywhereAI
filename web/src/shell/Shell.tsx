@@ -73,8 +73,8 @@ export function Shell({ page, param, go, children, detail }: {
   }, [go, setCaptureOpen])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
-  const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain' } => {
-    if (id === 'settings') return noticeUnread ? { n: noticeUnread, tone: 'plain' } : {}
+  const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
+    if (id === 'settings') return noticeUnread ? { dot: true, tone: 'plain' } : {}
     if (id !== 'inbox') return {}
     if (live) return pending ? { n: pending, tone: 'alert' } : {}
     return blocking ? { n: blocking, tone: 'alert' } : pending ? { n: pending, tone: 'plain' } : {}
@@ -93,8 +93,8 @@ export function Shell({ page, param, go, children, detail }: {
         {!immersive && !ownBar && <PhoneTopBar page={page} param={param} go={go} refs={windowBar.refs} />}
         <main className="main" id="main">{children}</main>
         {!immersive && <nav className="tabbar" aria-label={t('shell.nav')}>
-          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
-          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => go('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} /> })()}
+          {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
+          {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => go('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
         <Overlays />
         <Toasts items={toasts} onDismiss={dismissToast} />
@@ -108,11 +108,11 @@ export function Shell({ page, param, go, children, detail }: {
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={16} /></span></div>
         <nav className="side-nav">
-          {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
+          {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
         <div className="grow" />
         <nav className="side-nav" aria-label={t('nav.more')}>
-          {NAV.filter((n) => !n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} /> })}
+          {NAV.filter((n) => !n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
       </aside>
       <div className="content">
@@ -250,22 +250,22 @@ function PhoneTopBar({ page, param, go, refs }: { page: PageId; param?: string; 
 
 /* Memoized nav items: a route change re-renders the Shell (the page title changes) but must not re-render every item.
    All props are primitives or stable module constants (NAV entries, the route callback), so the default shallow compare works. */
-const SideItem = memo(function SideItem({ n, active, go, badgeN, badgeTone }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain' }) {
+const SideItem = memo(function SideItem({ n, active, go, badgeN, badgeTone, badgeDot }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; badgeDot?: boolean }) {
   const t = useT(); const I = n.icon
   return (
     <button className={cx('side-item', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined} aria-label={t('nav.' + n.id)} title={t('nav.' + n.id)}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
       <I size={20} strokeWidth={1.8} aria-hidden /><span className="side-label">{t('nav.' + n.id)}</span>
-      {badgeN ? <span className="side-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : null}
+      {badgeN ? <span className="side-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="side-badge-dot" aria-hidden /> : null}
     </button>
   )
 })
-const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, label }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; label?: string }) {
+const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeDot, label }: { n: (typeof NAV)[number]; active: boolean; go: (p: PageId) => void; badgeN?: number; badgeTone?: 'alert' | 'plain'; badgeDot?: boolean; label?: string }) {
   const t = useT(); const I = n.icon
   return (
     <button className={cx('tab', active && 'active')} onClick={() => go(n.id)} aria-current={active ? 'page' : undefined}
       onPointerEnter={() => prefetchPage(n.id)} onFocus={() => prefetchPage(n.id)}>
-      <span className="tab-ic"><I size={22} strokeWidth={active ? 2.1 : 1.7} aria-hidden />{badgeN ? <span className="tab-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : null}</span>
+      <span className="tab-ic"><I size={22} strokeWidth={active ? 2.1 : 1.7} aria-hidden />{badgeN ? <span className="tab-badge"><Badge n={badgeN} tone={badgeTone ?? 'plain'} /></span> : badgeDot ? <span className="tab-badge-dot" aria-hidden /> : null}</span>
       <span>{label ?? t(`nav.${n.id}`)}</span>
     </button>
   )

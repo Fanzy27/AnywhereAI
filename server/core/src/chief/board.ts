@@ -99,25 +99,41 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   // session lines, ranked: active -> last 24 h -> task related -> rest
   const rank = (s: (typeof sessions)[number]): number => (s.state === 'running' || s.state === 'waiting_user' ? 0 : now - s.last_at < 24 * HOUR ? 1 : s.task_id ? 2 : 3)
   const ranked = [...sessions].sort((a, b) => rank(a) - rank(b) || b.last_at - a.last_at || (a.id < b.id ? -1 : 1))
-  const line = (s: (typeof sessions)[number]): string => {
+  const line = (s: (typeof sessions)[number], density: 'full' | 'compact' | 'minimal' = 'full'): string => {
     const base = `${s.id} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${s.state}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
     if (s.privacy !== 'normal') return `${base} · [${s.privacy}]${s.task_id ? ` · task=${s.task_id}` : ''}`
+    if (density === 'minimal') return `${base}${s.task_id ? ` · task=${s.task_id}` : ''}`
     const q = s.state === 'running' ? s.live_query ?? s.query_summary : s.query_summary
+    if (density === 'compact') return `${base}${q ? ` · 「${truncateText(q, 28)}」` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
     return `${base}${q ? ` · 「${truncateText(q, 36)}」` : ''}${s.reply_summary && s.state !== 'running' ? ` · last: ${truncateText(s.reply_summary, 60)}` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
   }
 
-  let text = head.join('\n')
-  let shown = 0
+  const headText = head.join('\n')
   const reserve = 90                                   // room for the "+N more" footer
+  const sessionBudget = Math.max(0, max - headText.length - reserve)
+  // Pick the richest density where ALL sessions fit before falling back to partial listing.
+  let density: 'full' | 'compact' | 'minimal' = 'full'
+  for (const d of ['full', 'compact', 'minimal'] as const) {
+    const need = ranked.reduce((acc, s) => acc + line(s, d).length + 1, 0)
+    density = d
+    if (need <= sessionBudget) break
+  }
+
+  let text = headText
+  let shown = 0
   for (const s of ranked) {
-    const l = line(s)
+    const l = line(s, density)
     if (text.length + 1 + l.length + reserve > max) break
     text += '\n' + l; shown++
   }
   const rest = ranked.length - shown
   let truncated = false
-  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: use agent_digest / agent_sessions` }
-  if (text.length > max) { truncated = true; text = text.slice(0, max - 1) + '…' }
+  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: use agent_digest / session_outline / session_grep` }
+  if (text.length > max) {
+    truncated = true
+    const nl = text.lastIndexOf('\n', max - 2)
+    text = (nl > max * 0.6 ? text.slice(0, nl) : text.slice(0, max - 1)) + '…'
+  }
   return {
     text, chars: text.length, hash: createHash('sha256').update(text).digest('hex').slice(0, 16), truncated, presence,
     counts: { devices: devices.length, sessions: sessions.length, approvals: approvals.length, openTasks: tasks.length, notices: notices.length, candidates: candN, proposalsPending: propPending },

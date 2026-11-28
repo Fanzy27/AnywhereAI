@@ -5,7 +5,7 @@
 // Saving: debounced (DEBOUNCE_MS after the last keystroke, plus on blur / leaving the page) through the caller's `onSave`, which is the
 // store's putDocumentBody — in live mode that is docSync's write-through to the hub. A body that changes underneath us (another
 // device, an agent) is merged when the two edits touch different lines; otherwise docSync's normal conflict dialog takes over.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
 import { AlertTriangle, Check } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
@@ -70,7 +70,7 @@ function caretTop(ta: HTMLTextAreaElement): number {
   return top
 }
 
-export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
+export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live, autoFocusTitle, onTitleCommit, templateBar }: {
   path: string
   /** the stored body (store / hub) */
   body: string
@@ -81,6 +81,12 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
   source?: boolean
   /** live mode: conflicts go through docSync */
   live?: boolean
+  /** Newly created document: auto-focus and select the H1 title text on mount. */
+  autoFocusTitle?: boolean
+  /** Fired once an H1 title block finishes editing (blur / Enter / Escape) so newly created untitled docs can auto-rename. */
+  onTitleCommit?: (title: string) => void
+  /** Unobtrusive in-place template bar shown below H1 while the body below H1 is empty. */
+  templateBar?: ReactNode
 }) {
   const t = useT()
   const [draft, setDraftState] = useState(body)
@@ -93,10 +99,12 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
   const baseRef = useRef(body)
   const activeRef = useRef<Active | null>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const caretReq = useRef<number | null>(null)
+  const caretReq = useRef<number | { start: number; end: number } | null>(null)
+  const didAutoFocus = useRef(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const onSaveRef = useRef(onSave); onSaveRef.current = onSave
+  const onTitleCommitRef = useRef(onTitleCommit); onTitleCommitRef.current = onTitleCommit
   const sync = useSyncExternalStore(docSync.subscribe, () => docSync.state)
   const conflict = live && !!sync.conflicts?.some((c) => c.path === path)
   const unsynced = live && sync.unsynced.includes(path)
@@ -194,6 +202,10 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
       return { at: a.created.at, shift: -n }
     }
     flush()
+    if (a.kind === 'h1') {
+      const committed = (a.lines[0] ?? '').replace(/^#\s*/, '').trim()
+      if (committed) onTitleCommitRef.current?.(committed)
+    }
     return { at: a.from, shift: 0 }
   }, [setAct, change, flush])
 
@@ -256,10 +268,29 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
     if (caretReq.current !== null) {
       const c = caretReq.current; caretReq.current = null
       if (document.activeElement !== ta) ta.focus({ preventScroll: true })
-      ta.setSelectionRange(c, c)
+      if (typeof c === 'number') ta.setSelectionRange(c, c)
+      else ta.setSelectionRange(c.start, c.end)
       ensureVisible()
     }
   })
+  // Newly created blank doc: auto-focus the H1 line and select the placeholder title so typing immediately names the document.
+  useEffect(() => {
+    if (!autoFocusTitle || readOnly || source || didAutoFocus.current) return
+    didAutoFocus.current = true
+    const ls = draftRef.current.split('\n')
+    let h1Line = -1
+    for (let i = start; i < ls.length; i++) {
+      if (/^#\s+/.test(ls[i]!)) { h1Line = i; break }
+      if (ls[i]!.trim()) break
+    }
+    if (h1Line >= 0) {
+      const line = ls[h1Line]!
+      const prefixLen = (/^#\s+/.exec(line)?.[0].length) ?? 2
+      const hidden = splitHidden(line)
+      caretReq.current = { start: prefixLen, end: hidden.text.length }
+      setAct({ from: h1Line, len: 1, lines: [hidden.text], tails: [hidden.tail], kind: 'h1' })
+    }
+  }, [autoFocusTitle, readOnly, source, start, setAct])
   // iOS: the keyboard shrinks the visual viewport, not the layout. Pad the end of the document by the keyboard height and keep the
   // caret line above it.
   useEffect(() => {
@@ -345,7 +376,13 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
       if (/^h[1-6]$/.test(a.kind)) {
         e.preventDefault()
         const rest = v.slice(s)
-        edit(v.slice(0, s).replace(/\s+$/, ''))
+        const head = v.slice(0, s).replace(/\s+$/, '')
+        edit(head)
+        if (a.kind === 'h1') {
+          flush()
+          const committed = head.replace(/^#\s*/, '').trim()
+          if (committed) onTitleCommitRef.current?.(committed)
+        }
         openNewAfter(a.from + a.len - 1, rest.replace(/^\s+/, ''))
         return
       }
@@ -425,6 +462,16 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
 
   const hooks = readOnly ? undefined : { onToggleTask: toggleTask }
   const empty = !lines.slice(start).some((l) => l.trim()) && !active
+  const bodyEmptyBelowH1 = useMemo(() => {
+    let seenH1 = false
+    for (let i = start; i < lines.length; i++) {
+      const l = lines[i]!.trim()
+      if (!l) continue
+      if (!seenH1 && /^#\s*/.test(l)) { seenH1 = true; continue }
+      return false
+    }
+    return true
+  }, [lines, start])
   return (
     <div className={cx('docs-live', active && 'is-editing', readOnly && 'is-readonly')} ref={rootRef}>
       {statusEl}
@@ -440,6 +487,11 @@ export function LiveDoc({ path, body, ctx, onSave, readOnly, source, live }: {
           </div>
         )}
         <MdBlocks blocks={post} ctx={ctx} live={hooks} />
+        {!readOnly && templateBar && bodyEmptyBelowH1 && (
+          <div className="docs-tplbar-wrap" onMouseDown={(e) => { e.stopPropagation(); flush() }}>
+            {templateBar}
+          </div>
+        )}
         {!readOnly && <div className="docs-live-end" data-end>{empty && <span className="faint">{t('docs.live.empty')}</span>}</div>}
       </div>
       {kb > 0 && <div style={{ height: kb }} aria-hidden />}

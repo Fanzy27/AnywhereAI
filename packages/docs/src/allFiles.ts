@@ -50,6 +50,33 @@ export function withBodyNodes(docs: DocNode[], bodyPaths: readonly string[], bod
   return tree
 }
 
+/**
+ * Ensure every real folder path (including empty directories synced from Core/Vault) has a node in the tree.
+ * If an owner document already occupies `path`, it is preserved as a document-container node (never overwritten by a pure folder).
+ */
+export function withFolderNodes(docs: DocNode[], folderPaths: readonly string[]): DocNode[] {
+  if (!folderPaths.length) return docs
+  const have = new Set(flat(docs).map((n) => n.path))
+  const want = [...new Set(folderPaths)].filter((p) => p && !have.has(p)).sort()
+  if (!want.length) return docs
+  let tree = docs
+  const insert = (nodes: DocNode[], node: DocNode, parent: string): DocNode[] => {
+    if (!parent) return [...nodes, node]
+    if (nodes.some((n) => n.path === parent)) return nodes.map((n) => n.path === parent ? { ...n, children: [...(n.children ?? []), node] } : n)
+    return nodes.map((n) => n.children && parent.startsWith(n.path + '/') ? { ...n, children: insert(n.children, node, parent) } : n)
+  }
+  const addFolder = (path: string) => {
+    if (have.has(path)) return
+    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+    if (parent) addFolder(parent)
+    const name = path.split('/').pop()!
+    tree = insert(tree, { id: 'd_dir_' + path.replace(/[^\w]+/g, '_'), title: name, path, type: 'folder', zone: path === 'system' || path.startsWith('system/') ? 'system' : 'open', children: [] }, parent)
+    have.add(path)
+  }
+  for (const p of want) addFolder(p)
+  return tree
+}
+
 export interface FileRow { path: string; name: string; depth: number; isDir: boolean; title?: string; type?: string; top: string; mounted: boolean }
 
 /** Every directory and document path as a sorted tree-order list (directories first inside a directory is NOT applied: plain path order, like a file manager). */

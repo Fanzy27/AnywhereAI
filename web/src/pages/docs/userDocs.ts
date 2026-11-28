@@ -34,6 +34,53 @@ export function saveLocalDocs(docs: LocalDoc[]): void {
   try { localStorage.setItem(KEY, JSON.stringify(docs)) } catch { /* storage blocked: the session still shows them */ }
 }
 
+/** Readable UTF-8 path segment from a title (preserves Chinese/Unicode, strips filesystem-unsafe chars). */
+export function readableSegment(title: string, fallback = 'untitled'): string {
+  const clean = title
+    .trim()
+    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|#^\[\]]+/g, ' ')
+    .replace(/\s+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 48)
+  return clean && clean !== '.' && clean !== '..' ? clean : fallback
+}
+
+/** Unique in-place path under `parent` using readable UTF-8 naming (`未命名`, `未命名-2`, …). */
+export function uniqueDocPath(parent: string, title: string, taken: ReadonlySet<string>, fallback = 'untitled'): string {
+  const prefix = parent.trim().replace(/^\/+|\/+$/g, '')
+  const seg = readableSegment(title, fallback)
+  const base = prefix ? `${prefix}/${seg}` : seg
+  if (!taken.has(base)) return base
+  for (let i = 2; i < 1_000; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`
+  return `${base}-${Date.now().toString(36)}`
+}
+
+/** Rewrite `[[old]]`, `[[old|alias]]`, `[[old#sec]]`, `![[old#sec]]` outside fenced code blocks (demo-mode mirror of server/core move.ts). */
+export function rewriteWikilinks(body: string, rewrites: ReadonlyMap<string, string>): string {
+  if (rewrites.size === 0 || !body.includes('[[')) return body
+  const lines = body.split('\n')
+  let fence: number | null = null
+  let changed = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    const m = /^\s*(`{3,})/.exec(line)
+    if (fence !== null) {
+      if (m && m[1]!.length >= fence && line.trim() === m[1]) fence = null
+      continue
+    }
+    if (m) { fence = m[1]!.length; continue }
+    if (!line.includes('[[')) continue
+    const next = line.replace(/(!?\[\[)([^\]#|]+?)((?:#[^\]|]*)?)((?:\|[^\]]*)?)(\]\])/g, (full, open: string, rawTarget: string, sec: string, alias: string, close: string) => {
+      const mapped = rewrites.get(rawTarget.trim())
+      if (!mapped) return full
+      changed = true
+      return `${open}${mapped}${sec}${alias}${close}`
+    })
+    if (next !== line) lines[i] = next
+  }
+  return changed ? lines.join('\n') : body
+}
+
 /** ASCII path segment from a title; CJK and punctuation fall back to a timestamp. */
 export function pathSegment(title: string): string {
   const slug = title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)

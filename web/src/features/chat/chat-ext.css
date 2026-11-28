@@ -385,7 +385,18 @@
 .page.chat .chat-msgs > .cx-response-seat + * { margin-top: 12px; }
 .page.chat .chat-msgs > .chat-msg-you { margin-top: 16px; }
 .page.chat .chat-msgs > .chat-msg-you:first-child { margin-top: 0; }
-.page.chat .chat-msgs > .chat-msg-you + :is(.cx-process-seat,.cx-response-seat) { margin-top: 16px; }
+.page.chat .chat-msgs > .chat-msg-you + :is(.cx-process-seat,.cx-response-seat),
+.page.chat .chat-msgs > .chat-msg-you + .cx-turn-header[data-pending-working],
+.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working] { margin-top: 16px; }
+.page.chat .chat-msgs > .cx-turn-header[data-pending-working] + :is(.cx-process-seat,.cx-response-seat,.cx-vrow) { margin-top: 16px; }
+.page.chat .chat-msgs > .chat-msg-you + .cx-turn-header[data-pending-working].is-bot-pending,
+.page.chat .chat-msgs > .cx-vrow:has(> .chat-msg-you) + .cx-turn-header[data-pending-working].is-bot-pending { margin-top: 6px; }
+.page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending { max-width: min(92%, var(--dsh-chat-content-width)); }
+.page.chat .chat-msgs > .cx-turn-header[data-pending-working] + .cx-bot-turn,
+.page.chat .chat-msgs > .cx-turn-header[data-pending-working] + .cx-vrow:has(> .cx-bot-turn) { margin-top: 14px; }
+@media (max-width: 719px) {
+  .page.chat .chat-msgs > .cx-turn-header[data-pending-working].is-bot-pending { max-width: 100%; }
+}
 .page.chat .chat-msgs > .chat-time-break,
 .page.chat .cx-vrow > .chat-time-break { margin: 16px 0 12px; }
 .page.chat .chat-msgs > .chat-time-break:first-child { margin-top: 0; }
@@ -648,8 +659,9 @@
 @media (max-width: 1099px) { .cx-inspector { display: none; } }
 
 /* Optimistic send: painted before the hub/device acknowledge; replaced by the real message + turn header once they arrive. */
-.cx-pending-send { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
-.cx-pending-send .cx-turn-header { pointer-events: none; }
+.cx-pending-send { display: flex; flex-direction: column; gap: 16px; }
+.cx-pending-send .cx-turn-header,
+.cx-turn-header[data-pending-working] { pointer-events: none; cursor: default; }
 /* Session rows: DSH-style hover actions (pin / archive / more) + inline rename + a small per-row menu */
 .chat-session-item { position: relative; }
 /* The state mark lives at the left of the row; the time keeps the right slot permanently, so the hover actions
@@ -900,6 +912,29 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .page.chat .cx-assistant-body a[href^="#/docs/"]:hover {
   background: var(--surface-3);
   border-color: color-mix(in srgb, var(--text) 28%, transparent);
+  text-decoration: none;
+}
+/* Clickable periodic report worker floating-modal chips rendered from `[[worker:<sessionId>|label]]`. */
+.page.chat .cx-assistant-body a[href^="#/worker-session/"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 10px;
+  margin: 2px 2px 0 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent, #d97757) 32%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent, #d97757) 8%, var(--surface));
+  color: var(--accent, #d97757);
+  font-size: 0.9em;
+  font-weight: 400;
+  line-height: 1.65;
+  text-decoration: none;
+  vertical-align: baseline;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.page.chat .cx-assistant-body a[href^="#/worker-session/"]:hover {
+  background: color-mix(in srgb, var(--accent, #d97757) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent, #d97757) 52%, transparent);
   text-decoration: none;
 }
 @media (max-width: 719px) {

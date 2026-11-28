@@ -1,13 +1,14 @@
 /** Settings > Notifications & proactivity: server-backed proactivity controls, human-readable rules, notification center, and folded wake logs. */
 import { useEffect, useState } from 'react'
 import { BellRing, Cloud } from 'lucide-react'
-import { Smartphone, Trash2 } from '../../ui/icons'
+import { Check, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Pill, SectionHeader, Switch } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Switch, cx } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { notifyNow } from '../../lib/native'
 import { getHub, HubClient, useLiveMode } from '../../lib/api'
+import { setNotificationUnread } from '../../lib/notificationsPush'
 import { relTime } from '../../lib/format'
 import { Advanced } from './shared'
 
@@ -42,8 +43,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const { toast } = useStore()
   const live = useLiveMode()
 
-  const [notices, setNotices] = useState<{ id: number; kind: string; title: string; body: string; readAt: number | null }[]>([])
+  const [notices, setNotices] = useState<{ id: number; kind: string; title: string; body: string; readAt: number | null; createdAt?: number }[]>([])
   const [unread, setUnread] = useState(0)
+  const [showAllNotices, setShowAllNotices] = useState(false)
+  const [markingAll, setMarkingAll] = useState(false)
   const [rules, setRules] = useState<ProactiveRule[]>([])
   const [ruleName, setRuleName] = useState('')
   const [ruleTime, setRuleTime] = useState('09:00')
@@ -51,7 +54,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   const [ruleEvent, setRuleEvent] = useState<string>('approval_waiting')
   const [ruleText, setRuleText] = useState('')
   const [ruleAction, setRuleAction] = useState<'wake' | 'ignore'>('wake')
-  const [pro, setPro] = useState<{ enabled: boolean; quietStart: string; quietEnd: string; maxWakesPerDay: number; kinds: Record<string, { leadMin?: number; enabled?: boolean }>; briefs?: Record<string, { enabled?: boolean; time?: string; weekday?: number }> } | null>(null)
+  const [pro, setPro] = useState<{ enabled: boolean; quietStart: string; quietEnd: string; maxWakesPerDay: number; kinds: Record<string, { leadMin?: number; enabled?: boolean }>; briefs?: Record<string, { enabled?: boolean; time?: string; weekday?: number; dayOfMonth?: 'last' | number }> } | null>(null)
+  const [proError, setProError] = useState(false)
+  const [maxDraft, setMaxDraft] = useState('')
+  const [leadDraft, setLeadDraft] = useState('')
   const [wakes, setWakes] = useState<WakeObs | null>(null)
 
   const wakeKindLabel = (kind: string) => {
@@ -84,7 +90,10 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
   const loadPro = () => {
     if (!live || !getHub()) return
-    void new HubClient({ hub: () => getHub() ?? null }).request<{ settings: typeof pro }>('GET', '/api/v1/proactivity').then((r) => setPro(r.settings)).catch(() => undefined)
+    setProError(false)
+    void new HubClient({ hub: () => getHub() ?? null }).request<{ settings: typeof pro }>('GET', '/api/v1/proactivity')
+      .then((r) => { setPro(r.settings); setProError(false) })
+      .catch(() => setProError(true))
   }
   const loadRules = () => {
     if (!live || !getHub()) return
@@ -92,8 +101,8 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   }
   const loadNotices = () => {
     if (!live || !getHub()) return
-    void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: typeof notices; unread: number }>('GET', '/api/v1/notifications', { query: { status: 'all', limit: 20 } })
-      .then((r) => { setNotices(r.notifications); setUnread(r.unread) }).catch(() => undefined)
+    void new HubClient({ hub: () => getHub() ?? null }).request<{ notifications: typeof notices; unread: number }>('GET', '/api/v1/notifications', { query: { status: 'all', limit: 50 } })
+      .then((r) => { setNotices(r.notifications); setUnread(r.unread); setNotificationUnread(r.unread) }).catch(() => undefined)
   }
   const loadWakes = () => {
     if (!live || !getHub()) return
@@ -105,6 +114,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   useEffect(loadNotices, [live])
   useEffect(loadWakes, [live])
 
+  useEffect(() => {
+    if (!pro) return
+    setMaxDraft(String(pro.maxWakesPerDay))
+    setLeadDraft(String(pro.kinds['calendar_soon']?.leadMin ?? 15))
+  }, [pro])
+
   const patchPro = async (patch: Record<string, unknown>) => {
     if (!pro) return
     try {
@@ -113,11 +128,32 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
     } catch { toast(t('settings.notif.pro.failed'), { tone: 'danger' }) }
   }
 
+  const commitMaxWakes = () => {
+    if (!pro) return
+    const trimmed = maxDraft.trim()
+    if (!trimmed) { setMaxDraft(String(pro.maxWakesPerDay)); return }
+    const n = Math.min(500, Math.max(0, Math.round(Number(trimmed))))
+    if (!Number.isFinite(n)) { setMaxDraft(String(pro.maxWakesPerDay)); return }
+    setMaxDraft(String(n))
+    if (n !== pro.maxWakesPerDay) void patchPro({ maxWakesPerDay: n })
+  }
+
+  const commitLeadMin = () => {
+    if (!pro) return
+    const cur = pro.kinds['calendar_soon']?.leadMin ?? 15
+    const trimmed = leadDraft.trim()
+    if (!trimmed) { setLeadDraft(String(cur)); return }
+    const n = Math.min(10080, Math.max(1, Math.round(Number(trimmed))))
+    if (!Number.isFinite(n)) { setLeadDraft(String(cur)); return }
+    setLeadDraft(String(n))
+    if (n !== cur) void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: n } } })
+  }
+
   const addRule = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!ruleName.trim()) return
     try {
-      const condition = ruleKind === 'schedule' ? { time: ruleTime, repeat: 'daily' } : { kinds: [ruleEvent] }
+      const condition = ruleKind === 'schedule' ? { time: ruleTime || '09:00', repeat: 'daily' } : { kinds: [ruleEvent] }
       await new HubClient({ hub: () => getHub() ?? null }).request('POST', '/api/v1/proactive/rules', {
         body: { name: ruleName.trim(), triggerKind: ruleKind, condition, action: { kind: ruleAction, ...(ruleText.trim() ? { text: ruleText.trim() } : {}) } },
       })
@@ -136,8 +172,23 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
   }
 
   const markRead = async (id: number) => {
-    try { await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/notifications/${id}/read`); loadNotices() }
-    catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('POST', `/api/v1/notifications/${id}/read`)
+      loadNotices()
+    } catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
+  }
+
+  const markAllRead = async () => {
+    if (markingAll || unread <= 0) return
+    setMarkingAll(true)
+    try {
+      await new HubClient({ hub: () => getHub() ?? null }).request('POST', '/api/v1/notifications/read-all')
+      setNotificationUnread(0)
+      setUnread(0)
+      setNotices((prev) => prev.map((n) => ({ ...n, readAt: n.readAt ?? Date.now() })))
+      toast(t('settings.notif.server.readAllDone'), { tone: 'ok' })
+    } catch { toast(t('settings.notif.server.failed'), { tone: 'danger' }) }
+    finally { setMarkingAll(false) }
   }
 
   const retryWake = async (id: number) => {
@@ -147,6 +198,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
   const kindStats = wakes === null ? '' : Object.entries(wakes.byKind).sort((a, b) => b[1].total - a[1].total).slice(0, 6).map(([k, c]) => `${wakeKindLabel(k)} ${c.total}`).join(' · ')
   const showIosGuide = isIosSafariBrowser()
+  const visibleNotices = showAllNotices ? notices : notices.slice(0, 8)
 
   return (
     <div className="settings-stack">
@@ -157,6 +209,16 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             <p className="settings-hint">{t('settings.notif.offline.body')}</p>
           </div>
           {go && <Button size="sm" icon={Cloud} onClick={() => go('settings', 'server')}>{t('settings.notif.offline.action')}</Button>}
+        </div>
+      )}
+
+      {live && proError && !pro && (
+        <div className="settings-banner">
+          <div className="grow stack gap-1">
+            <strong>{t('settings.notif.pro.title')}</strong>
+            <p className="settings-hint">{t('settings.daily.loadFailed')}</p>
+          </div>
+          <Button size="sm" icon={RefreshCw} onClick={loadPro}>{t('live.server.browser.refresh')}</Button>
         </div>
       )}
 
@@ -179,9 +241,9 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.quiet.hint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <div className="settings-time-range">
                 <input id="pro-q-from" className="input" type="time" aria-label={t('settings.notif.pro.quietFrom')} value={pro.quietStart} onChange={(e) => e.target.value && void patchPro({ quietStart: e.target.value })} />
-                <span className="muted">–</span>
+                <span className="muted" aria-hidden>–</span>
                 <input id="pro-q-to" className="input" type="time" aria-label={t('settings.notif.pro.quietTo')} value={pro.quietEnd} onChange={(e) => e.target.value && void patchPro({ quietEnd: e.target.value })} />
               </div>
             </div>
@@ -193,7 +255,18 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.pro.maxHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <input className="input num" style={{ width: 96 }} type="number" min={0} max={500} value={pro.maxWakesPerDay} onChange={(e) => void patchPro({ maxWakesPerDay: Number(e.target.value) })} />
+              <input
+                id="pro-max"
+                className="input num settings-num-input"
+                type="number"
+                min={0}
+                max={500}
+                aria-label={t('settings.notif.pro.max')}
+                value={maxDraft}
+                onChange={(e) => setMaxDraft(e.target.value)}
+                onBlur={commitMaxWakes}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitMaxWakes(); (e.target as HTMLInputElement).blur() } }}
+              />
             </div>
           </div>
 
@@ -203,7 +276,18 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.pro.leadHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <input className="input num" style={{ width: 96 }} type="number" min={1} max={10080} value={pro.kinds['calendar_soon']?.leadMin ?? 15} onChange={(e) => void patchPro({ kinds: { ...pro.kinds, calendar_soon: { ...pro.kinds['calendar_soon'], leadMin: Number(e.target.value) } } })} />
+              <input
+                id="pro-lead"
+                className="input num settings-num-input"
+                type="number"
+                min={1}
+                max={10080}
+                aria-label={t('settings.notif.pro.lead')}
+                value={leadDraft}
+                onChange={(e) => setLeadDraft(e.target.value)}
+                onBlur={commitLeadMin}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitLeadMin(); (e.target as HTMLInputElement).blur() } }}
+              />
             </div>
           </div>
 
@@ -213,7 +297,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.pro.morningHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.morning?.enabled !== false}
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: v, time: pro.briefs?.morning?.time ?? '08:30' } } })}
@@ -226,7 +310,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   disabled={pro.briefs?.morning?.enabled === false}
                   value={pro.briefs?.morning?.time ?? '08:30'}
                   aria-label={t('settings.notif.pro.morning')}
-                  onChange={(e) => void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: e.target.value } } })}
+                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: e.target.value } } })}
                 />
               </div>
             </div>
@@ -238,7 +322,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.pro.eveningHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.evening?.enabled === true}
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: v, time: pro.briefs?.evening?.time ?? '21:30' } } })}
@@ -251,7 +335,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   disabled={pro.briefs?.evening?.enabled !== true}
                   value={pro.briefs?.evening?.time ?? '21:30'}
                   aria-label={t('settings.notif.pro.evening')}
-                  onChange={(e) => void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: true, time: e.target.value } } })}
+                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: true, time: e.target.value } } })}
                 />
               </div>
             </div>
@@ -263,7 +347,7 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
               <span className="settings-hint">{t('settings.notif.pro.weeklyHint')}</span>
             </div>
             <div className="settings-row-ctl">
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <div className="settings-brief-ctl">
                 <Switch
                   checked={pro.briefs?.weekly?.enabled !== false}
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: v, weekday: pro.briefs?.weekly?.weekday ?? 0, time: pro.briefs?.weekly?.time ?? '20:00' } } })}
@@ -285,7 +369,47 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   disabled={pro.briefs?.weekly?.enabled === false}
                   value={pro.briefs?.weekly?.time ?? '20:00'}
                   aria-label={t('settings.notif.pro.weekly')}
-                  onChange={(e) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: e.target.value } } })}
+                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: e.target.value } } })}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <span className="settings-row-label">{t('settings.notif.pro.monthly')}</span>
+              <span className="settings-hint">{t('settings.notif.pro.monthlyHint')}</span>
+            </div>
+            <div className="settings-row-ctl">
+              <div className="settings-brief-ctl">
+                <Switch
+                  checked={pro.briefs?.monthly?.enabled !== false}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: v, dayOfMonth: pro.briefs?.monthly?.dayOfMonth ?? 'last', time: pro.briefs?.monthly?.time ?? '20:30' } } })}
+                  label={t('settings.notif.pro.monthly')}
+                />
+                <select
+                  className="select settings-weekday-select"
+                  disabled={pro.briefs?.monthly?.enabled === false}
+                  value={String(pro.briefs?.monthly?.dayOfMonth ?? 'last')}
+                  onChange={(e) => {
+                    const val = e.target.value === 'last' ? 'last' : Number(e.target.value)
+                    void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, dayOfMonth: val } } })
+                  }}
+                  aria-label={t('settings.notif.pro.monthDay')}
+                >
+                  <option value="last">{t('settings.notif.pro.monthLast')}</option>
+                  {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                    <option key={d} value={String(d)}>{t('settings.notif.pro.monthDayNum', { d })}</option>
+                  ))}
+                </select>
+                <input
+                  id="pro-monthly"
+                  className="input"
+                  type="time"
+                  disabled={pro.briefs?.monthly?.enabled === false}
+                  value={pro.briefs?.monthly?.time ?? '20:30'}
+                  aria-label={t('settings.notif.pro.monthly')}
+                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, time: e.target.value } } })}
                 />
               </div>
             </div>
@@ -339,12 +463,12 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           )}
           <form className="settings-panel stack gap-2" onSubmit={(e) => void addRule(e)}>
             <input className="input" placeholder={t('settings.notif.rules.name')} value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
-            <div className="row gap-2 wrap">
+            <div className="settings-rule-controls">
               <select className="select" value={ruleKind} onChange={(e) => setRuleKind(e.target.value as typeof ruleKind)} aria-label={t('settings.notif.rules.kind')}>
                 <option value="schedule">{t('settings.notif.rules.kind.schedule')}</option>
                 <option value="event">{t('settings.notif.rules.kind.event')}</option>
               </select>
-              {ruleKind === 'schedule' && <input className="input" type="time" value={ruleTime} onChange={(e) => setRuleTime(e.target.value)} />}
+              {ruleKind === 'schedule' && <input className="input" type="time" value={ruleTime} onChange={(e) => e.target.value && setRuleTime(e.target.value)} aria-label={t('settings.daily.time')} />}
               {ruleKind === 'event' && (
                 <select className="select" value={ruleEvent} onChange={(e) => setRuleEvent(e.target.value)}>
                   {EVENT_KINDS.map((k) => <option key={k} value={k}>{eventLabel(k)}</option>)}
@@ -365,19 +489,37 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
 
       {live && (
         <Card className="settings-card">
-          <SectionHeader title={t('settings.notif.server.title')} sub={t('settings.notif.server.sub', { n: unread })} />
+          <SectionHeader
+            title={t('settings.notif.server.title')}
+            sub={t('settings.notif.server.sub', { n: unread })}
+            action={unread > 0 ? (
+              <Button size="sm" variant="ghost" icon={Check} disabled={markingAll} onClick={() => void markAllRead()}>
+                {t('settings.notif.server.readAll')}
+              </Button>
+            ) : undefined}
+          />
           {notices.length === 0 ? <p className="settings-hint">{t('settings.notif.server.empty')}</p> : (
-            <ul className="settings-rule-list">
-              {notices.slice(0, 8).map((n) => (
-                <li key={n.id} className="settings-rule-row">
-                  <div className="grow stack gap-1">
-                    <strong>{n.title}</strong>
-                    <span className="settings-hint clamp-2">{n.body}</span>
-                  </div>
-                  {n.readAt === null && <Button size="sm" variant="ghost" onClick={() => void markRead(n.id)}>{t('settings.notif.server.read')}</Button>}
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="settings-rule-list">
+                {visibleNotices.map((n) => (
+                  <li key={n.id} className={cx('settings-rule-row', n.readAt !== null && 'is-read')}>
+                    <span className={cx('settings-notice-dot', n.readAt === null && 'is-unread')} aria-hidden />
+                    <div className="grow stack gap-1">
+                      <strong>{n.title}</strong>
+                      <span className="settings-hint clamp-2">{n.body}</span>
+                    </div>
+                    {n.readAt === null && <Button size="sm" variant="ghost" onClick={() => void markRead(n.id)}>{t('settings.notif.server.read')}</Button>}
+                  </li>
+                ))}
+              </ul>
+              {notices.length > 8 && (
+                <div>
+                  <Button size="sm" variant="ghost" onClick={() => setShowAllNotices((v) => !v)}>
+                    {showAllNotices ? t('settings.notif.server.collapse') : t('settings.notif.server.showAll', { n: notices.length })}
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </Card>
       )}

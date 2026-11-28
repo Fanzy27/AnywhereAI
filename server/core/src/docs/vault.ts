@@ -2,7 +2,7 @@
  * Accepted content is mirrored atomically; unaccepted edits stay on disk with
  * structured diagnostics. Filesystem events never acquire human permissions. */
 import { constants } from 'node:fs'
-import { mkdir,readFile,writeFile,rename,unlink,readdir,lstat,open,realpath,chmod } from 'node:fs/promises'
+import { mkdir,readFile,writeFile,rename,unlink,rmdir,readdir,lstat,open,realpath,chmod } from 'node:fs/promises'
 import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -12,6 +12,7 @@ import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { SessionStore } from '../store/sessions.ts'
 import { commit,registerDocMirror,type DocDeps } from './commit.ts'
+import { createFolder, isValidFolderPath, listFolders, registerFolderMirror } from './folders.ts'
 import { getDoc } from './query.ts'
 import { markGuideRead } from './guides.ts'
 import { DocPath,type CommitResult } from './types.ts'
@@ -32,6 +33,7 @@ export class MarkdownVault {
   private scanQueued=false
   private inScan=false
   private off:()=>void=()=>{}
+  private offFolders:()=>void=()=>{}
   private closing=false
   private db:Db;private log:Log;private store:SessionStore;private tokenize:((s:string)=>string)|undefined
   /** P2-2: notified after a native/observer write is accepted (path + revision), never for DB→disk mirroring. */
@@ -44,7 +46,9 @@ export class MarkdownVault {
     this.root=await realpath(this.root)
     await this.loadState()
     await this.syncFromDb()
+    await this.mirrorFolders(await listFolders(this.db))
     this.off=registerDocMirror(this.db,paths=>this.syncFromDb(paths))
+    this.offFolders=registerFolderMirror(this.db,(folders,removed)=>this.mirrorFolders(folders,removed))
     await this.scan()
     this.timer=setInterval(()=>{if(this.scanQueued)return;this.scanQueued=true;void this.scan().catch(e=>this.log.warn({code:'E_VAULT_SCAN',error:e instanceof Error?e.name:'Error'},'Markdown workspace scan failed')).finally(()=>{this.scanQueued=false})},250);this.timer.unref()
   }
@@ -95,9 +99,12 @@ export class MarkdownVault {
     await this.persist();for(const r of results)if(r.ok)for(const rr of r.revisions)this.onCommitted?.(rr.path,rr.revision);return{accepted:results.filter(r=>r.ok).length,results}
   }
   scan():Promise<void>{const next=this.job.then(()=>this.scanOnce());this.job=next.catch(()=>{});return next}
-  private async scanOnce():Promise<void>{if(this.closing)return;this.inScan=true;try{const files=new Map<string,string>()
-    const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory())await walk(file);else if(ent.isFile()&&ent.name.endsWith('.md')){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}}}
+  private async scanOnce():Promise<void>{if(this.closing)return;this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>()
+    const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory()){const relDir=relative(this.root,file).split(sep).join('/');if(isValidFolderPath(relDir))diskDirs.add(relDir);await walk(file)}else if(ent.isFile()&&ent.name.endsWith('.md')){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}}}
     await walk(this.root)
+    if(diskDirs.size>0){const known=new Set(await listFolders(this.db));const fileParents=new Set<string>();for(const p of files.keys()){const parts=p.split('/');for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))}
+      for(const d of diskDirs){if(!known.has(d)&&!fileParents.has(d))await createFolder(this.db,d).catch(()=>{})}
+    }
     for(const [path,body]of files){const a=this.accepted.get(path);if(a?.hash===hash(body))continue;const claim=this.claims.get(path);const sessionId=claim?.bodyHash===hash(body)?claim.sessionId:'vault-files';const current=await getDoc(this.db,path)
       // A repeated rejected body stays visible and is retried after guide receipt
       // or file modification; the accepted baseline never advances on failure.
@@ -107,6 +114,18 @@ export class MarkdownVault {
     for(const path of this.accepted.keys())if(!files.has(path)){this.issues.set(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})}
     await this.persist()
   }finally{this.inScan=false}}
-  async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();await this.job}
+  private async mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
+    for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'))}catch{/* ignore unsafe */}}
+    if(removed){
+      for(const f of [...removed].sort((a,b)=>b.length-a.length)){
+        if(!DocPath.safeParse(f).success)continue
+        const dir=join(this.root,f)
+        const rel=relative(this.root,dir)
+        if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))continue
+        await rmdir(dir).catch(()=>{/* non-empty or already removed */})
+      }
+    }
+  }
+  async stop():Promise<void>{this.closing=true;if(this.timer)clearInterval(this.timer);this.off();this.offFolders();await this.job}
   diagnostics():Issue[]{return [...this.issues.values()]}
 }

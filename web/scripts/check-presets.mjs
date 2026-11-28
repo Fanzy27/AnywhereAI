@@ -134,9 +134,9 @@ const USER = { 'projects/mine': '---\ntype: note\ncreated: 2026-11-01\n---\n# mi
 ok('diff: a pristine copy is all "same"; edits show as modified, deletions as missing; user docs are not listed', () => {
   const docs = { ...fresh('researcher'), ...USER }
   assert.ok(P.diffAgainstPack('researcher', docs).every((e) => e.status === 'same'))
-  docs['system/home'] += '\nbroken'; delete docs['research/reading-list']
+  docs['system/home'] += '\nbroken'; delete docs['knowledge/reading-list']
   const d = Object.fromEntries(P.diffAgainstPack('researcher', docs).map((e) => [e.path, e.status]))
-  assert.equal(d['system/home'], 'modified'); assert.equal(d['research/reading-list'], 'missing')
+  assert.equal(d['system/home'], 'modified'); assert.equal(d['knowledge/reading-list'], 'missing')
   assert.ok(!Object.keys(d).some((p) => p in USER))
 })
 ok('diff ignores trailing whitespace / CRLF', () => {
@@ -160,12 +160,12 @@ ok('resetPlan is empty on a pristine vault and never lists a non-pack path', () 
 })
 ok('starter docs the user edited are kept unless overwriteStarter; missing ones are restored; home/guides are restored', () => {
   const docs = { ...fresh('researcher'), ...USER }
-  docs['research/reading-list'] = 'my own reading list'; docs['system/home'] = 'x'; delete docs['experiments/log']
+  docs['knowledge/reading-list'] = 'my own reading list'; docs['system/home'] = 'x'; delete docs['projects/first-paper/log']
   const p = P.resetPlan('researcher', 'all-pack-docs', docs)
-  assert.deepEqual(p.writes.map((w) => w.path).sort(), ['experiments/log', 'system/home'])
-  assert.deepEqual(p.keptStarter, ['research/reading-list'])
+  assert.deepEqual(p.writes.map((w) => w.path).sort(), ['projects/first-paper/log', 'system/home'])
+  assert.deepEqual(p.keptStarter, ['knowledge/reading-list'])
   assert.ok(P.needsConfirm(p))
-  assert.ok(P.resetPlan('researcher', 'all-pack-docs', docs, 'zh', { overwriteStarter: true }).writes.some((w) => w.path === 'research/reading-list'))
+  assert.ok(P.resetPlan('researcher', 'all-pack-docs', docs, 'zh', { overwriteStarter: true }).writes.some((w) => w.path === 'knowledge/reading-list'))
 })
 ok('applyResetPlan: one put per write, then ONE undo restores the exact previous overrides', () => {
   const store = { ...USER, 'system/home': 'old home' }                  // overrides only (seeds are not in it)
@@ -186,14 +186,14 @@ ok('en plan uses English documents; unknown pack yields no writes and unknown id
   assert.equal(P.normalizePackId('minimal'), 'general'); assert.equal(P.normalizePackId('developer'), 'developer')
 })
 ok('ensurePackNodes inserts folders + nodes once, keeps existing folders, is a no-op otherwise', () => {
-  const tree = [{ id: 'd_research', title: 'Research', path: 'research', type: 'folder', zone: 'open', children: [] }, { id: 'x', title: 'AGENTS.md', path: 'AGENTS.md', type: 'guide', zone: 'system' }]
+  const tree = [{ id: 'd_knowledge', title: 'Knowledge', path: 'knowledge', type: 'folder', zone: 'open', children: [] }, { id: 'x', title: 'AGENTS.md', path: 'AGENTS.md', type: 'guide', zone: 'system' }]
   assert.equal(P.ensurePackNodes(tree, ['projects/mine'], 'en'), tree)
-  const out = P.ensurePackNodes(tree, ['research/AGENTS.md', 'research/reading-list', 'dev/runbook'], 'en')
+  const out = P.ensurePackNodes(tree, ['knowledge/AGENTS.md', 'knowledge/reading-list', 'knowledge/runbook'], 'en')
   const flatN = (ns) => ns.flatMap((x) => [x, ...(x.children ? flatN(x.children) : [])])
   const flat = (ns) => flatN(ns).map((x) => x.path)
-  assert.deepEqual(flat(out).sort(), ['AGENTS.md', 'dev', 'dev/runbook', 'research', 'research/AGENTS.md', 'research/reading-list'].sort())
-  assert.equal(out.filter((x) => x.path === 'research').length, 1)
-  assert.deepEqual(flat(P.ensurePackNodes(out, ['research/reading-list', 'dev/runbook'], 'en')).sort(), flat(out).sort())
+  assert.deepEqual(flat(out).sort(), ['AGENTS.md', 'knowledge', 'knowledge/AGENTS.md', 'knowledge/reading-list', 'knowledge/runbook'].sort())
+  assert.equal(out.filter((x) => x.path === 'knowledge').length, 1)
+  assert.deepEqual(flat(P.ensurePackNodes(out, ['knowledge/reading-list', 'knowledge/runbook'], 'en')).sort(), flat(out).sort())
 })
 ok('packList lists every pack and flags the current one', () => {
   const l = P.packList('zh', 'student'); assert.equal(l.length, 4); assert.deepEqual(l.filter((x) => x.current).map((x) => x.id), ['student'])

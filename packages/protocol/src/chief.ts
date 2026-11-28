@@ -39,7 +39,7 @@ export type LedgerEntry = z.infer<typeof LedgerEntrySchema>
 /** Events that wake the Chief (v1.3 §6.4). */
 // device_online/device_offline are deliberately NOT wake events: presence is a list the Chief reads on demand
 // (board/device_list), so a flapping laptop never starts a model turn or lands a user-visible message.
-export const ChiefEventKindSchema = z.enum(['task_done', 'task_review', 'task_failed', 'turn_done', 'agent_stuck', 'approval_waiting', 'task_candidate'])
+export const ChiefEventKindSchema = z.enum(['task_done', 'task_review', 'task_failed', 'turn_done', 'agent_stuck', 'approval_waiting', 'task_candidate', 'report_handoff'])
 export type ChiefEventKind = z.infer<typeof ChiefEventKindSchema>
 export const ChiefEventSchema = looseObject({
   /** Monotonic per hub process; `Last-Event-ID` / `?after=` resume by it. */
@@ -51,7 +51,7 @@ export const ChiefEventSchema = looseObject({
   taskId: Id.optional(),
   summary: z.string().max(1_000),
   /** `turn_done`: the digest `reply_summary` of the finished turn (saves a tool call). */
-  replySummary: z.string().max(1_200).optional(),
+  replySummary: z.string().max(2_000).optional(),
   details: JsonObject.optional(),
 })
 export type ChiefEvent = z.infer<typeof ChiefEventSchema>
@@ -70,7 +70,8 @@ export type AgentToolError = z.infer<typeof AgentToolErrorSchema>
 /** Tool names exposed on the core MCP endpoint (`/api/v1/mcp`). */
 export const AGENT_TOOL_NAMES = [
   'agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop',
+  'session_outline', 'session_read', 'session_grep',
   'session_open', 'session_resume', 'session_archive', 'task_create', 'task_update', 'task_list', 'task_accept', 'chief_board',
-  'device_list', 'device_tools', 'device_call',
+  'device_list', 'device_tools', 'device_call', 'report_deliver',
 ] as const
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number]

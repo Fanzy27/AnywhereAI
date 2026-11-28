@@ -8,9 +8,10 @@ import {TicketStore} from '../auth/tickets.ts'
 import {RateLimiter} from '../util/ratelimit.ts'
 import {DocPath} from './types.ts'
 import {onDocCommitted} from './commit.ts'
+import {listFolders,listRedirects,onFoldersChanged} from './folders.ts'
 export const DocumentSchema=z.object({path:DocPath,revision:z.number().int().min(1),body:z.string(),lang:z.enum(['zh','en']),updatedAt:z.number()})
 export const DocumentChangeSchema=DocumentSchema.extend({seq:z.number().int().min(1),body:z.string().nullable(),changesetId:z.string(),change:z.enum(['create','update','delete','revert'])})
-export const DocumentSnapshotSchema=z.object({asOfSeq:z.number().int().min(0),docs:z.array(DocumentSchema)})
+export const DocumentSnapshotSchema=z.object({asOfSeq:z.number().int().min(0),docs:z.array(DocumentSchema),folders:z.array(z.string()).optional(),redirects:z.record(z.string(),z.string()).optional()})
 export type DocumentChange=z.infer<typeof DocumentChangeSchema>
 export type DocumentSnapshot=z.infer<typeof DocumentSnapshotSchema>
 const qSchema=z.object({after:z.coerce.number().int().min(0).default(0),limit:z.coerce.number().int().min(1).max(500).default(200)})
@@ -21,8 +22,10 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  const rest=new RateLimiter(hub.cfg.AA_REST_RATE_PER_MIN,60000)
  const streams=new Set<()=>void>()
  const wakers=new Set<()=>void>()
+ const folderPushers=new Set<(folders:string[])=>void>()
  const offCommit=onDocCommitted(hub.db,()=>{for(const wake of [...wakers])wake()})
- app.addHook('preClose',async()=>{offCommit();wakers.clear();for(const close of [...streams])close();streams.clear()})
+ const offFolders=onFoldersChanged(hub.db,(folders)=>{for(const push of [...folderPushers])push(folders)})
+ app.addHook('preClose',async()=>{offCommit();offFolders();wakers.clear();folderPushers.clear();for(const close of [...streams])close();streams.clear()})
  const authorize=async(req:FastifyRequest):Promise<Principal>=>{rest.hit(req.ip);return hub.auth.authenticate(bearer(req),req.ip)}
  const changes=async(after:number,limit:number)=>{
   const rows=(await hub.db.query<DocumentChange>(`SELECT seq,path,revision,body,lang,changeset_id AS "changesetId",change_type AS change,received_at AS "updatedAt" FROM document_changes WHERE seq>$1 ORDER BY seq LIMIT $2`,[after,limit])).rows
@@ -32,7 +35,13 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
  app.get('/api/v1/docs/sync',async(req,reply)=>{
   await authorize(req)
   reply.header('cache-control','no-store')
-  return hub.db.tx(async c=>{const watermark=(await c.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0;const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents ORDER BY path COLLATE "C"`)).rows;return{asOfSeq:watermark,docs}},{isolation:'REPEATABLE READ',readOnly:true})
+  return hub.db.tx(async c=>{
+   const watermark=(await c.query<{seq:number}>('SELECT COALESCE(max(seq),0)::bigint seq FROM document_changes')).rows[0]?.seq??0
+   const docs=(await c.query<DocumentSnapshot['docs'][number]>(`SELECT path,revision,body,lang,updated_at AS "updatedAt" FROM documents ORDER BY path COLLATE "C"`)).rows
+   const folders=await listFolders(c)
+   const redirects=await listRedirects(c)
+   return{asOfSeq:watermark,docs,folders,redirects}
+  },{isolation:'REPEATABLE READ',readOnly:true})
  })
  app.get('/api/v1/docs/changes',async(req,reply)=>{await authorize(req);reply.header('cache-control','no-store');const q=parse(qSchema,req.query);return changes(q.after,q.limit)})
  app.post('/api/v1/docs/sync-ticket',async(req,reply)=>{const p=await authorize(req);reply.header('cache-control','no-store');tickets.sweep();return tickets.issue(p,'document-library')})
@@ -55,13 +64,14 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
    if(closed)return
    closed=true
    clearInterval(timer);clearInterval(heartbeat)
-   streams.delete(close);wakers.delete(wake)
+   streams.delete(close);wakers.delete(wake);folderPushers.delete(pushFolders)
    try{reply.raw.end()}catch{/* already ended */}
   }
   const send=(chunk:string):boolean=>{
    if(closed)return false
    try{reply.raw.write(chunk);return true}catch{close();return false}
   }
+  const pushFolders=(folders:string[])=>{send(`event: folders\ndata: ${JSON.stringify({folders})}\n\n`)}
   const tick=async()=>{
    if(closed)return
    if(busy){pending=true;return}
@@ -90,7 +100,7 @@ export async function registerDocSync(app:FastifyInstance,hub:Hub):Promise<void>
   // Named `event: ping` (not an SSE comment) so clients can detect a silently dead stream.
   const timer=setInterval(wake,500),heartbeat=setInterval(()=>{send(`event: ping\ndata: ${JSON.stringify({cursor})}\n\n`)},15000)
   timer.unref?.();heartbeat.unref?.()
-  streams.add(close);wakers.add(wake)
+  streams.add(close);wakers.add(wake);folderPushers.add(pushFolders)
   reply.raw.on('close',close)
   reply.raw.on('error',close)
   if(!send(`event: subscribed\ndata: ${JSON.stringify({cursor,latestSeq})}\n\n`))return

@@ -174,7 +174,7 @@ require('./browser-host.cjs').registerBrowserIpc({ ipcMain, trusted, getWindow: 
 require('./local-terminal.cjs').registerLocalTerminal({ ipcMain, trusted, app, getWindow: () => win })
 // Device-local append-only session log (JSONL): the UI paints history from here and syncs only deltas.
 require('./session-log.cjs').registerSessionLogIpc({ app, ipcMain, trusted })
-for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'provisionServer']) {
+for (const method of ['status', 'startLocal', 'connectRemote', 'scanAgents', 'scanSshHosts', 'configureModel', 'listModels', 'enableAgents', 'openAssistant', 'disconnectAgent', 'joinRemote', 'provisionServer']) {
   ipcMain.handle('aa:setup:' + method, async (e, input) => { trusted(e); try { return {ok:true,value:await setup[method](input)} } catch(err) { return {ok:false,error:{code:/^E_[A-Z_]+$/.test(err.message)?err.message:'E_SETUP_FAILED',message:'Setup failed'}} } })
 }
 for (const method of ['get', 'set', 'remove']) ipcMain.on('aa:secrets:' + method, (e, ...args) => { try { trusted(e); e.returnValue = {ok:true,value:setup.secretStore[method](...args)} } catch { e.returnValue = {ok:false} } })

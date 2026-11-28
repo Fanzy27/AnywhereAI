@@ -14,7 +14,9 @@ import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
 import { TodoSessionChip, TodoLaunchPopover, TodoDetailSheet } from '../features/todo-launch'
 import { BODIES } from '../pages/docs/data'
+import { parseFrontmatter } from '../pages/docs/validate'
 import { documentArea, documentFiles } from '../features/DocumentHub'
+import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPausedProjectStatus, latestSubtreeUpdatedAt, orderFromBody, projectStatusRank } from '../lib/docTree'
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
 import type { CalEvent, TodoItem, Task } from '../data/types'
@@ -312,21 +314,48 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
 // ---- WidgetProjects --------------------------------------------------------
 
 export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
-  const { docs, documentBodies, lang } = useStore()
+  const { docs, todos, documentBodies, lang } = useStore()
   const t = useT()
 
   const limit = numSetting('projects', settings, 'limit')
   const files = useMemo(() => documentFiles(docs), [docs])
-  const projects = useMemo(
-    () => files.filter((n) => n.type === 'project' || n.type.startsWith('project')).slice(0, limit),
-    [files, limit],
-  )
+  const projects = useMemo(() => {
+    const enriched = files.map((n) => {
+      const body = documentBodies[n.path] ?? BODIES[lang]?.[n.path] ?? ''
+      const fm = parseFrontmatter(body)
+      const status = fm && 'fields' in fm ? fm.fields.status : undefined
+      return { ...n, status, order: n.order ?? orderFromBody(body) }
+    })
+    const roots = buildProjectTree(enriched)
+      .filter((entry) => !isClosedProjectStatus(entry.doc.status))
+    // Sort: active > paused > other, then explicit order, then latest activity across the whole project subtree.
+    roots.sort((a, b) => {
+      const sr = projectStatusRank(a.doc.status) - projectStatusRank(b.doc.status)
+      if (sr !== 0) return sr
+      const ao = a.doc.order, bo = b.doc.order
+      if ((ao === undefined) !== (bo === undefined)) return ao === undefined ? 1 : -1
+      if (ao !== undefined && bo !== undefined && ao !== bo) return ao - bo
+      const au = latestSubtreeUpdatedAt(a, (d) => d.updatedAt)
+      const bu = latestSubtreeUpdatedAt(b, (d) => d.updatedAt)
+      return bu.localeCompare(au) || a.doc.path.localeCompare(b.doc.path)
+    })
+    return roots.slice(0, limit).map((entry) => {
+      const rootPath = entry.doc.path
+      const subCount = countSubtreeProjects(entry, { activeOnly: true })
+      const openTodos = todos.filter((x) => !x.done && (
+        x.projectPath === rootPath
+        || x.projectAncestors?.includes(rootPath)
+        || (!x.projectPath && x.project === entry.doc.title)
+      )).length
+      return { node: entry.doc, status: entry.doc.status, subCount, openTodos }
+    })
+  }, [files, todos, documentBodies, lang, limit])
 
   const nextAction = useCallback(
     (path: string): string => {
       const body = documentBodies[path] ?? BODIES[lang]?.[path] ?? ''
       const m = body.match(/(?:next_action:\s*["']?([^\n"']+)|## (?:下一步|Next action|Next steps)\s*\n+([^\n]+))/i)
-      return ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^[-*]\s*/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
+      return ((m?.[1] ?? m?.[2]) || '').replace(/<!--.*?-->/g, '').replace(/^[-*]\s*/, '').replace(/^\d+[.)、]\s*/, '').replace(/[*_`]|\[\[|\]\]/g, '').trim()
     },
     [documentBodies, lang],
   )
@@ -348,12 +377,19 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       }
     >
       <ul className="wb-proj-list">
-        {projects.map((node) => {
+        {projects.map(({ node, status, subCount, openTodos }) => {
           const next = nextAction(node.path)
+          const metaParts: string[] = []
+          if (isPausedProjectStatus(status)) metaParts.push(t('home.projects.paused'))
+          if (subCount > 0) metaParts.push(t('home.projects.subCount', { n: subCount }))
+          if (openTodos > 0) metaParts.push(t('home.projects.todoCount', { n: openTodos }))
           return (
             <li key={node.path}>
               <button className="wb-proj-row" onClick={() => go('docs', node.path)}>
-                <span className="wb-proj-title">{node.title}</span>
+                <span className="wb-proj-head">
+                  <span className="wb-proj-title">{node.title}</span>
+                  {metaParts.length > 0 && <span className="wb-proj-meta faint">{metaParts.join(' · ')}</span>}
+                </span>
                 {next && <span className="wb-proj-next"><span className="faint">{t('home.projects.next')}:</span> {next}</span>}
               </button>
             </li>
@@ -372,15 +408,23 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
 
   const limit = numSetting('recent_docs', settings, 'limit')
   const files = useMemo(() => documentFiles(docs), [docs])
+  const titleByPath = useMemo(() => new Map(files.map((n) => [n.path, n.title])), [files])
   const recent = useMemo(
     () =>
       [...files]
-        // keep home layout, system config docs and AGENTS.md rule guides out of "recent"
-        .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH && n.zone !== 'system' && !n.path.startsWith('system/') && n.path !== 'AGENTS.md' && !n.path.endsWith('/AGENTS.md'))
+        // keep home layout, memory atlas, system config docs and AGENTS.md rule guides out of "recent"
+        .filter((n) => n.updatedAt && n.path !== WORKBENCH_PATH && n.path !== 'memory' && n.zone !== 'system' && !n.path.startsWith('system/') && n.path !== 'AGENTS.md' && !n.path.endsWith('/AGENTS.md'))
         .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
         .slice(0, limit),
     [files, limit],
   )
+
+  const parentHint = (path: string): string | undefined => {
+    const slash = path.lastIndexOf('/')
+    if (slash <= 0) return undefined
+    const parent = path.slice(0, slash)
+    return titleByPath.get(parent) ?? parent.split('/').pop()
+  }
 
   if (!recent.length) return (
     <WidgetShell id="recent_docs" title={t('home.widget.recent_docs')}>
@@ -399,18 +443,24 @@ export function WidgetRecentDocs({ go, settings }: { go: PageProps['go']; settin
       }
     >
       <ul className="wb-doc-list">
-        {recent.map((node) => (
-          <li key={node.path}>
-            <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
-              <FileText size={15} className="wb-doc-ic" aria-hidden />
-              <span className="wb-doc-title">{node.title}</span>
-              {node.by === 'agent' && <AiMark size={11} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
-              {node.updatedAt && (
-                <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>
-              )}
-            </button>
-          </li>
-        ))}
+        {recent.map((node) => {
+          const parent = parentHint(node.path)
+          return (
+            <li key={node.path}>
+              <button className="wb-doc-row" onClick={() => go('docs', node.path)}>
+                <FileText size={15} className="wb-doc-ic" aria-hidden />
+                <span className="wb-doc-title">
+                  {node.title}
+                  {parent && !node.title.includes(parent) && <span className="wb-doc-ctx faint"> · {parent}</span>}
+                </span>
+                {node.by === 'agent' && <AiMark size={11} className="wb-agent-ic" aria-label={t('today.tl.byAgent')} />}
+                {node.updatedAt && (
+                  <span className="wb-doc-ago faint">{relTime(node.updatedAt, lang)}</span>
+                )}
+              </button>
+            </li>
+          )
+        })}
       </ul>
     </WidgetShell>
   )
@@ -608,17 +658,21 @@ export function WidgetWeekStats({ go }: { go: PageProps['go'] }) {
 // ---- WidgetPinned ----------------------------------------------------------
 
 export function WidgetPinned({ go }: { go: PageProps['go'] }) {
-  const { docs } = useStore()
-  const t = useT(); const lang = useLang()
+  const { docs, documentBodies, lang } = useStore()
+  const t = useT()
 
   const files = useMemo(() => documentFiles(docs), [docs])
   const pinned = useMemo(
     () =>
       files
-        .filter((n) => n.type === 'project')
+        .filter((n) => {
+          const body = documentBodies[n.path] ?? BODIES[lang]?.[n.path] ?? ''
+          const fm = parseFrontmatter(body)
+          return fm !== null && 'fields' in fm && fm.fields.pinned === 'true'
+        })
         .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
-        .slice(0, 4),
-    [files],
+        .slice(0, 6),
+    [files, documentBodies, lang],
   )
 
   if (!pinned.length) return (

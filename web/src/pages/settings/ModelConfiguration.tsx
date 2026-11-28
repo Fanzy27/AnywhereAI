@@ -1,44 +1,17 @@
 /**
  * Model API configuration (shared by Settings › Agents and Desktop Onboarding Step 1):
- * - Protocol, gateway URL, and API key (key stored only in OS keychain; can be left blank when updating models).
- * - Built-in presets for mainstream models + optional live fetch from the gateway (`window.aaSetup.listModels`) +
- *   manual custom model entry. Users select one or more models to enable and pick a default model.
+ * - Starts empty by default (no hardcoded gateway URL or fake preset models).
+ * - Users enter their gateway URL + API key, then either fetch supported models from the gateway
+ *   (`window.aaSetup.listModels`) or add model IDs manually, select models to enable, and choose a default.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { CloudDownload, Star } from 'lucide-react'
-import { Check, Plus, Search } from '../../ui/icons'
+import { Check, Plus, Search, X } from '../../ui/icons'
 import { Button, Card, Pill, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { getPrefs, setPrefs } from './prefs'
-
-export interface ModelPreset {
-  id: string
-  name: string
-}
-
-export const PRESET_MODELS: Record<ModelInput['protocol'], readonly ModelPreset[]> = {
-  anthropic: [
-    { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
-    { id: 'claude-opus-4-5', name: 'Claude Opus 4.5' },
-    { id: 'claude-opus-4-1', name: 'Claude Opus 4.1' },
-    { id: 'claude-sonnet-4-0', name: 'Claude Sonnet 4' },
-    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
-    { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet' },
-  ],
-  openai: [
-    { id: 'gpt-5', name: 'GPT-5' },
-    { id: 'gpt-5-mini', name: 'GPT-5 mini' },
-    { id: 'gpt-5-codex', name: 'GPT-5 Codex' },
-    { id: 'o3', name: 'o3' },
-    { id: 'o4-mini', name: 'o4-mini' },
-    { id: 'gpt-4.1', name: 'GPT-4.1' },
-    { id: 'gpt-4o', name: 'GPT-4o' },
-    { id: 'deepseek-reasoner', name: 'DeepSeek R1' },
-    { id: 'deepseek-chat', name: 'DeepSeek V3' },
-  ],
-}
 
 export interface ModelApiFormProps {
   /** HTML id prefix so Settings and Onboarding do not collide if kept alive. */
@@ -49,19 +22,22 @@ export interface ModelApiFormProps {
   onStatusLoaded?: (info: { configured: boolean; model: string; models: string[] }) => void
 }
 
-type ModelRow = { id: string; name?: string; source: 'gateway' | 'preset' | 'custom' }
+type ModelRow = { id: string; name?: string; source: 'gateway' | 'custom' }
+
+const normUrl = (u: string) => u.trim().replace(/\/+$/, '')
 
 export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }: ModelApiFormProps) {
   const t = useT()
   const bridge = window.aaSetup
 
   const [protocol, setProtocol] = useState<ModelInput['protocol']>('anthropic')
-  const [url, setUrl] = useState('https://api.anthropic.com')
+  const [url, setUrl] = useState('')
+  const [savedUrl, setSavedUrl] = useState('')
   const [key, setKey] = useState('')
   const [configured, setConfigured] = useState(false)
 
-  const [selected, setSelected] = useState<string[]>([PRESET_MODELS.anthropic[0].id])
-  const [primaryModel, setPrimaryModel] = useState<string>(PRESET_MODELS.anthropic[0].id)
+  const [selected, setSelected] = useState<string[]>([])
+  const [primaryModel, setPrimaryModel] = useState<string>('')
   const [gatewayModels, setGatewayModels] = useState<GatewayModelEntry[]>([])
   const [customModels, setCustomModels] = useState<string[]>([])
   const [customInput, setCustomInput] = useState('')
@@ -81,13 +57,13 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
       if (s.model?.configured) {
         const nextProto: ModelInput['protocol'] = s.model.protocol === 'openai' ? 'openai' : 'anthropic'
         const savedModels = Array.isArray(s.model.models) && s.model.models.length ? s.model.models : [s.model.model]
-        const presetIds = new Set(PRESET_MODELS[nextProto].map((p) => p.id))
         setConfigured(true)
         setProtocol(nextProto)
         setUrl(s.model.url)
+        setSavedUrl(s.model.url)
         setPrimaryModel(s.model.model)
         setSelected(savedModels)
-        setCustomModels(savedModels.filter((id) => !presetIds.has(id)))
+        setCustomModels(savedModels)
         onStatusLoaded?.({ configured: true, model: s.model.model, models: savedModels })
       } else {
         onStatusLoaded?.({ configured: false, model: '', models: [] })
@@ -98,19 +74,14 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
 
   const switchProtocol = (next: ModelInput['protocol']) => {
     setProtocol(next)
-    setUrl(next === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1')
-    const first = PRESET_MODELS[next][0].id
-    setSelected([first])
-    setPrimaryModel(first)
     setGatewayModels([])
-    setCustomModels([])
     setSearch('')
     setFetchInfo({ kind: 'idle' })
     setResult(null)
     setError('')
   }
 
-  // Merge gateway models (highest priority), presets, and user-added custom models into one deduplicated catalog.
+  // Only models fetched from the user's gateway or manually entered/saved by the user — never hardcoded presets.
   const catalog = useMemo<ModelRow[]>(() => {
     const seen = new Set<string>()
     const out: ModelRow[] = []
@@ -118,11 +89,6 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
       if (seen.has(g.id)) continue
       seen.add(g.id)
       out.push({ id: g.id, name: g.name, source: 'gateway' })
-    }
-    for (const p of PRESET_MODELS[protocol]) {
-      if (seen.has(p.id)) continue
-      seen.add(p.id)
-      out.push({ id: p.id, name: p.name, source: 'preset' })
     }
     for (const id of customModels) {
       if (seen.has(id)) continue
@@ -135,7 +101,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
       out.push({ id, source: 'custom' })
     }
     return out
-  }, [gatewayModels, protocol, customModels, selected])
+  }, [gatewayModels, customModels, selected])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -154,6 +120,17 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
       }
       const next = [...prev, id]
       if (!primaryModel) setPrimaryModel(id)
+      return next
+    })
+  }
+
+  const removeCustomModel = (id: string) => {
+    setResult(null)
+    setError('')
+    setCustomModels((prev) => prev.filter((x) => x !== id))
+    setSelected((prev) => {
+      const next = prev.filter((x) => x !== id)
+      if (primaryModel === id) setPrimaryModel(next[0] ?? '')
       return next
     })
   }
@@ -200,11 +177,12 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
     const activeDefault = primaryModel && selected.includes(primaryModel) ? primaryModel : (selected[0] ?? '')
     if (!activeDefault) { setError('E_NEED_MODEL'); return }
     const orderedModels = [activeDefault, ...selected.filter((id) => id !== activeDefault)]
+    const cleanUrl = url.trim()
     setBusy(true); setError(''); setResult(null)
     try {
       const r = await setupValue(bridge.configureModel({
         protocol,
-        url: url.trim(),
+        url: cleanUrl,
         model: activeDefault,
         models: orderedModels,
         ...(key.trim() ? { key: key.trim() } : {}),
@@ -212,9 +190,10 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
       setPrimaryModel(activeDefault)
       setSelected(orderedModels)
       setConfigured(true)
+      setSavedUrl(cleanUrl)
       setKey('')
       setResult({ latencyMs: r.latencyMs, count: orderedModels.length, model: activeDefault })
-      setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: url.trim(), keySet: true } } })
+      setPrefs({ providers: { ...getPrefs().providers, [protocol]: { url: cleanUrl, keySet: true } } })
       await onConfigured?.({ latencyMs: r.latencyMs, model: activeDefault, models: orderedModels })
     } catch (e) {
       setError(e instanceof Error && /^E_[A-Z_]+$/.test(e.message) ? e.message : 'E_MODEL_CONNECTION')
@@ -223,9 +202,11 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
     }
   }
 
-  const hasKey = key.trim().length >= 8 || configured
+  const canReuseSavedKey = configured && savedUrl !== '' && normUrl(url) === normUrl(savedUrl)
+  const hasKey = key.trim().length >= 8 || canReuseSavedKey
   const canFetch = Boolean(bridge?.listModels && url.trim() && hasKey && !fetching && !busy)
   const canSave = Boolean(bridge && url.trim() && hasKey && selected.length > 0 && !busy)
+  const urlPlaceholder = protocol === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'
 
   if (!bridge) return <p className="onb-notice">{t('first.model.web')}</p>
 
@@ -251,6 +232,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
             id={`${idPrefix}-url`}
             className="input"
             inputMode="url"
+            placeholder={urlPlaceholder}
             value={url}
             disabled={busy}
             onChange={(e) => { setUrl(e.target.value); setResult(null); setFetchInfo({ kind: 'idle' }) }}
@@ -268,25 +250,25 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
             disabled={busy}
             onChange={(e) => { setKey(e.target.value); setResult(null) }}
           />
-          <p className="settings-hint">{configured ? t('first.model.keyReuse') : t('settings.prov.key.unset')}</p>
+          <p className="settings-hint">{canReuseSavedKey ? t('first.model.keyReuse') : t('settings.prov.key.unset')}</p>
         </div>
       </div>
 
-      {/* Model selection catalog: presets + gateway fetch + custom add */}
+      {/* Model selection catalog: empty by default — fetch from gateway or add manually */}
       <div className="model-picker">
-        <div className="model-picker-head">
-          <div className="grow stack gap-1">
+        <div className="stack gap-1">
+          <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
             <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
               <strong className="field-label" style={{ margin: 0 }}>{t('first.model.selectTitle')}</strong>
-              <Pill tone={selected.length > 0 ? 'accent' : undefined}>{t('first.model.selectedCount', { n: selected.length })}</Pill>
+              {selected.length > 0 && <Pill tone="accent">{t('first.model.selectedCount', { n: selected.length })}</Pill>}
             </div>
-            <p className="settings-hint">{t('first.model.selectSub')}</p>
+            {bridge.listModels && (
+              <Button size="sm" variant="secondary" icon={CloudDownload} disabled={!canFetch} onClick={() => void fetchGatewayModels()}>
+                {fetching ? t('first.model.fetching') : t('first.model.fetch')}
+              </Button>
+            )}
           </div>
-          {bridge.listModels && (
-            <Button size="sm" variant="ghost" icon={CloudDownload} disabled={!canFetch} onClick={() => void fetchGatewayModels()}>
-              {fetching ? t('first.model.fetching') : t('first.model.fetch')}
-            </Button>
-          )}
+          <p className="settings-hint">{t('first.model.selectSub')}</p>
         </div>
 
         {fetchInfo.kind === 'ok' && (
@@ -298,7 +280,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
           <p className="model-picker-status" role="status">{t('first.model.fetchFailed', { reason: fetchInfo.reason })}</p>
         )}
 
-        {catalog.length > 8 && (
+        {catalog.length > 6 && (
           <div className="model-picker-search">
             <Search size={14} aria-hidden />
             <input
@@ -312,42 +294,63 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
           </div>
         )}
 
-        <div className="model-picker-list" role="group" aria-label={t('first.model.selectTitle')}>
-          {filtered.map((m) => {
-            const isChecked = selected.includes(m.id)
-            const isDefault = isChecked && primaryModel === m.id
-            return (
-              <div key={m.id} className={cx('model-picker-row', isChecked && 'is-on')}>
-                <label className="model-picker-check grow">
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    disabled={busy}
-                    onChange={() => toggleModel(m.id)}
-                  />
-                  <span className="model-picker-meta">
-                    <span className="model-picker-id">
-                      <code>{m.id}</code>
-                      <span className={cx('model-picker-tag', `is-${m.source}`)}>{t(`first.model.tag.${m.source}`)}</span>
+        {catalog.length === 0 ? (
+          <div className="model-picker-empty">
+            <p className="settings-hint">{t('first.model.emptyCatalog')}</p>
+          </div>
+        ) : (
+          <div className="model-picker-list" role="group" aria-label={t('first.model.selectTitle')}>
+            {filtered.map((m) => {
+              const isChecked = selected.includes(m.id)
+              const isDefault = isChecked && primaryModel === m.id
+              return (
+                <div key={m.id} className={cx('model-picker-row', isChecked && 'is-on')}>
+                  <label className="model-picker-check grow">
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      disabled={busy}
+                      onChange={() => toggleModel(m.id)}
+                    />
+                    <span className="model-picker-meta">
+                      <span className="model-picker-id">
+                        <code>{m.id}</code>
+                        <span className={cx('model-picker-tag', `is-${m.source}`)}>{t(`first.model.tag.${m.source}`)}</span>
+                      </span>
+                      {m.name && m.name !== m.id && <span className="settings-hint">{m.name}</span>}
                     </span>
-                    {m.name && m.name !== m.id && <span className="settings-hint">{m.name}</span>}
-                  </span>
-                </label>
-                {isChecked && (
-                  isDefault ? (
-                    <span className="model-picker-default">
-                      <Star size={12} fill="currentColor" aria-hidden />{t('first.model.defaultBadge')}
-                    </span>
-                  ) : (
-                    <button type="button" className="model-picker-setdef" disabled={busy} onClick={() => makeDefault(m.id)}>
-                      {t('first.model.setDefault')}
-                    </button>
-                  )
-                )}
-              </div>
-            )
-          })}
-        </div>
+                  </label>
+                  <div className="row gap-1" style={{ flex: 'none' }}>
+                    {isChecked && (
+                      isDefault ? (
+                        <span className="model-picker-default">
+                          <Star size={12} fill="currentColor" aria-hidden />{t('first.model.defaultBadge')}
+                        </span>
+                      ) : (
+                        <button type="button" className="model-picker-setdef" disabled={busy} onClick={() => makeDefault(m.id)}>
+                          {t('first.model.setDefault')}
+                        </button>
+                      )
+                    )}
+                    {m.source === 'custom' && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={t('common.delete')}
+                        title={t('common.delete')}
+                        disabled={busy}
+                        onClick={() => removeCustomModel(m.id)}
+                      >
+                        <X size={13} aria-hidden />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+            {filtered.length === 0 && <p className="settings-hint" style={{ padding: '8px 4px' }}>{t('first.model.searchEmpty')}</p>}
+          </div>
+        )}
 
         <div className="model-picker-custom">
           <input
@@ -359,7 +362,7 @@ export function ModelApiForm({ idPrefix = 'api', onConfigured, onStatusLoaded }:
             onChange={(e) => setCustomInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomModel() } }}
           />
-          <Button size="sm" variant="ghost" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
+          <Button size="sm" variant="secondary" icon={Plus} disabled={busy || !customInput.trim()} onClick={addCustomModel}>
             {t('first.model.addCustom')}
           </Button>
         </div>
@@ -403,7 +406,7 @@ export function ModelConfiguration() {
           <h3>{t('first.model.title')}</h3>
           {bridge && <Pill tone={configured ? 'ok' : undefined}>{t(configured ? 'settings.prov.status.ok' : 'settings.prov.key.unset')}</Pill>}
         </div>
-        <p className="settings-hint">{t('first.model.sub')}</p>
+        <p className="settings-hint">{t('settings.model.sub')}</p>
         <div className={bridge ? 'settings-panel' : undefined}>
           <ModelApiForm
             idPrefix="settings-api"

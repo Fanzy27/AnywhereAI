@@ -10,8 +10,9 @@ import * as bridge from '@anywhereai/agents'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, makeCreateBot, provisionMonitorBotToken, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, makeCreateBot, provisionMonitorBotToken, provisionReporterBotToken, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
+import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
@@ -99,6 +100,15 @@ if (role === 'agent') {
   const monitorInstructions=roleInstructions('monitor',vault)
   const monitorContractText=platformContract(vault,'monitor')
   const isMonitorBot=bot=>bot!==undefined&&((monitorAgentId!==undefined&&monitorAgentId!==''&&(bot.id===monitorAgentId||bot.sessionId===monitorAgentId))||(bot.name===MONITOR_BOT_NAME&&bot.role===DEFAULT_BOT_ROLE))
+
+  // The reporter bot (报告员) runs periodic report worker sessions (daily/weekly/monthly) with read-only MCP query
+  // tools + `report_deliver` and native Vault-only file writes (no bash/exec/browser/subagent).
+  let reporterAgentId=process.env.ANYWHERE_REPORTER_AGENT_ID, reporterToken=process.env.ANYWHERE_REPORTER_TOKEN
+  let reporterMcpConfig=reporterToken?{...mcpConfig,headers:{authorization:'Bearer '+reporterToken}}:undefined
+  const reporterInstructions=roleInstructions('reporter',vault)
+  const reporterContractText=platformContract(vault,'reporter')
+  const isReporterBot=bot=>bot!==undefined&&((reporterAgentId!==undefined&&reporterAgentId!==''&&(bot.id===reporterAgentId||bot.sessionId===reporterAgentId))||(bot.name===REPORTER_BOT_NAME&&bot.role===DEFAULT_BOT_ROLE))
+
   const pinBotTools=async bot=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
@@ -116,6 +126,22 @@ if (role === 'agent') {
       if(monitorMcpConfig===undefined)return {agent:undefined,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:monitorMcpConfig,requiredTool:MONITOR_MCP_TOOL})
       enforceMonitorReadOnly({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+      return mounted
+    }
+    const reporter=isReporterBot(bot)
+    if(reporter){
+      const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
+      if(typeof sid==='string'&&sid!==''){
+        const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
+        if(resolved?.agent)enforceReporterPolicy({agent:resolved.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
+      }
+      if(reporterMcpConfig===undefined&&typeof bot?.id==='string'&&bot.id!==''){
+        const fetched=await provisionReporterBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id})
+        if(fetched){reporterToken=fetched;reporterMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+reporterToken}}}
+      }
+      if(reporterMcpConfig===undefined)return {agent:undefined,toolNames:[]}
+      const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:reporterMcpConfig,requiredTool:REPORTER_MCP_TOOL})
+      enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
       return mounted
     }
     return mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
@@ -137,6 +163,22 @@ if (role === 'agent') {
       await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
     }
   }
+  if(role==='chief'&&process.env.AA_REPORTER_BOT!=='0'){
+    bootStage='reporter-bot'
+    const provisioned=await ensureReporterBot({
+      api,provider,defaultModel:process.env.AA_REPORTER_MODEL||model,reporterInstructions,workDir:vault,
+      configuredBotId:reporterAgentId,configuredToken:reporterToken,
+      hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,
+    }).catch(()=>{emit({type:'status',code:'E_DSH_REPORTER_PROVISION'});return undefined})
+    if(provisioned){
+      reporterAgentId=provisioned.reporterAgentId
+      if(provisioned.reporterToken&&reporterMcpConfig===undefined){
+        reporterToken=provisioned.reporterToken
+        reporterMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+reporterToken}}
+      }
+      await pinBotTools(provisioned.bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
+    }
+  }
   const toolNames=()=>chiefTools.toolNames
   let stopping=false
   const nativeFor=sid=>bindings.get(sid)?.sessionId??chiefId
@@ -149,13 +191,16 @@ if (role === 'agent') {
     const state=await api('state',{locale:'zh'})
     for(const bot of Object.values(state.bots??{})){
       const monitor=isMonitorBot(bot)
+      const reporter=isReporterBot(bot)
       if(!vaultConfigured.has(bot.id)){
-        const targetInstructions=monitor?monitorInstructions:instructions
+        const targetInstructions=monitor?monitorInstructions:reporter?reporterInstructions:instructions
         if(!String(bot.instructions??'').includes(vault))await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+targetInstructions})
         vaultConfigured.add(bot.id)
       }
       if(monitor){
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
+      }else if(reporter){
+        await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
       }
     }
     for(const [platformSessionId,held] of bindings){if(held.pinned)continue;const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
@@ -202,37 +247,66 @@ if (role === 'agent') {
       if(heldBinding?.closed===true&&message.method!=='stop')throw Object.assign(new Error('E_SESSION_ARCHIVED'),{code:'E_SESSION_ARCHIVED'})
       if(message.method==='open'||message.method==='bind'){
         if(message.method==='open'&&p.worker===true){
-          // Worker session (monitor worker round): an EXTRA native session with its own context, its own restricted
-          // monitor tools and a pinned binding. The Bot's permanent conversation is never opened or touched.
+          // Worker session: an EXTRA native session with its own isolated context, restricted tools, and pinned binding.
+          // Routed by target bot: built-in 报告员 gets Vault-only write + report_deliver policy; 监控员 gets strict read-only.
           const workerState=await api('state',{locale:'zh'})
-          const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:p.botId,monitorAgentId})
-          if(workerBot===undefined)throw Object.assign(new Error('E_DSH_MONITOR_BOT'),{code:'E_DSH_MONITOR_BOT'})
-          const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
-            controller:ctx.get('sessionController'),
-            sessionTitle:ctx.get('sessionTitle'),
-            bot:workerBot,
-            title:p.title,
-            cwd:p.cwd,
-            mcpClient,
-            config:monitorMcpConfig,
-            requiredTool:MONITOR_MCP_TOOL,
-            mountTools:mountBotTools,
-            workspaceRegistry:ctx.get('workspaceRegistry'),
-            // The host may boot without a restricted monitor token: mint one now (best effort) and keep it for later.
-            provisionToken:async agentId=>{
-              const fetched=await provisionMonitorBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId})
-              if(fetched===undefined)return undefined
-              monitorToken=fetched
-              monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}
-              return monitorMcpConfig
-            },
-          })
-          // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
-          enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
-          bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
-          if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-          value={engineRef:workerSessionId,botId:workerBot.id}
-          await refresh()
+          const requestedBotId=p.botId??p.engineRef
+          const targetReporter=selectReporterWorkerBot({bots:workerState?.bots,botId:requestedBotId,reporterAgentId})
+          const useReporter=targetReporter!==undefined&&(requestedBotId===targetReporter.id||isReporterBot(targetReporter)&&(requestedBotId===reporterAgentId||requestedBotId===REPORTER_BOT_NAME))
+          if(useReporter){
+            const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
+              controller:ctx.get('sessionController'),
+              sessionTitle:ctx.get('sessionTitle'),
+              bot:targetReporter,
+              title:p.title,
+              cwd:p.cwd??vault,
+              mcpClient,
+              config:reporterMcpConfig,
+              requiredTool:REPORTER_MCP_TOOL,
+              mountTools:mountBotTools,
+              workspaceRegistry:ctx.get('workspaceRegistry'),
+              provisionToken:async agentId=>{
+                const fetched=await provisionReporterBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId})
+                if(fetched===undefined)return undefined
+                reporterToken=fetched
+                reporterMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+reporterToken}}
+                return reporterMcpConfig
+              },
+            })
+            enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
+            bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:targetReporter.id,pinned:true})
+            if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
+            value={engineRef:workerSessionId,botId:targetReporter.id}
+            await refresh()
+          }else{
+            const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:p.botId,monitorAgentId})
+            if(workerBot===undefined)throw Object.assign(new Error('E_DSH_MONITOR_BOT'),{code:'E_DSH_MONITOR_BOT'})
+            const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
+              controller:ctx.get('sessionController'),
+              sessionTitle:ctx.get('sessionTitle'),
+              bot:workerBot,
+              title:p.title,
+              cwd:p.cwd,
+              mcpClient,
+              config:monitorMcpConfig,
+              requiredTool:MONITOR_MCP_TOOL,
+              mountTools:mountBotTools,
+              workspaceRegistry:ctx.get('workspaceRegistry'),
+              provisionToken:async agentId=>{
+                const fetched=await provisionMonitorBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId})
+                if(fetched===undefined)return undefined
+                monitorToken=fetched
+                monitorMcpConfig={...mcpConfig,headers:{authorization:'Bearer '+monitorToken}}
+                return monitorMcpConfig
+              },
+            })
+            // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
+            enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+            bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
+            if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
+            value={engineRef:workerSessionId,botId:workerBot.id}
+            await refresh()
+          }
         }else{
         // A Bot named by the caller (botId, else engineRef matching id/sessionId/parts) binds to that
         // Bot; everything else keeps the existing Chief / device-Agent semantics.
@@ -269,6 +343,7 @@ if (role === 'agent') {
         const agentId=String(p.agentId??'')
         if(agentId==='')throw Object.assign(new Error('E_VALIDATION'),{code:'E_VALIDATION'})
         if(isMonitorBot({id:agentId,sessionId:agentId}))throw Object.assign(new Error('E_BOT_MONITOR'),{code:'E_CONFLICT'})
+        if(isReporterBot({id:agentId,sessionId:agentId}))throw Object.assign(new Error('E_BOT_REPORTER'),{code:'E_CONFLICT'})
         try{await api('delete-bot',{id:agentId})}
         catch(error){
           const reason=error instanceof Error?error.message:String(error)

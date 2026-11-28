@@ -6,12 +6,20 @@
  */
 
 const SAFE_DOC_PATH = /^[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_\-./\u4e00-\u9fff]{0,160}$/
+const SAFE_WORKER_SESSION_ID = /^[A-Za-z0-9_-]{6,120}$/
 
 function normalizeDocTarget(raw: string): string | undefined {
   const trimmed = raw.trim().replace(/^\/+/, '')
   if (!trimmed || trimmed.includes('..') || trimmed.includes('://') || !SAFE_DOC_PATH.test(trimmed)) return undefined
   if (trimmed === 'AGENTS.md' || trimmed.endsWith('/AGENTS.md')) return trimmed
   return trimmed.endsWith('.md') ? trimmed.slice(0, -3) : trimmed
+}
+
+function normalizeWorkerTarget(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('worker:')) return undefined
+  const id = trimmed.slice('worker:'.length).trim()
+  return SAFE_WORKER_SESSION_ID.test(id) ? id : undefined
 }
 
 function defaultDocLabel(path: string): string {
@@ -23,7 +31,11 @@ function encodeDocHash(path: string): string {
   return '#/docs/' + path.split('/').map((s) => encodeURIComponent(s)).join('/')
 }
 
-/** Replace `[[path|title]]` and `[[path]]` outside code fences and inline code spans with Markdown links. */
+function encodeWorkerHash(sessionId: string): string {
+  return '#/worker-session/' + encodeURIComponent(sessionId)
+}
+
+/** Replace `[[path|title]]`, `[[path]]`, and `[[worker:<sessionId>|label]]` outside code fences/spans with Markdown links. */
 export function linkifyDocRefs(text: string): string {
   if (!text.includes('[[')) return text
   // Split on fenced code blocks first (``` ... ```), preserving them verbatim.
@@ -37,6 +49,11 @@ export function linkifyDocRefs(text: string): string {
         .map((seg, i) => {
           if (i % 2 === 1 || !seg.includes('[[')) return seg
           return seg.replace(/\[\[([^\]|\n]+?)(?:\|([^\]\n]+?))?\]\]/g, (full, rawTarget: string, rawLabel?: string) => {
+            const workerId = normalizeWorkerTarget(rawTarget)
+            if (workerId !== undefined) {
+              const label = (rawLabel?.trim() || '查看工作过程').replace(/[[\]]/g, '')
+              return `[${label}](${encodeWorkerHash(workerId)})`
+            }
             const path = normalizeDocTarget(rawTarget)
             if (path === undefined) return full
             const label = (rawLabel?.trim() || defaultDocLabel(path)).replace(/[[\]]/g, '')
@@ -46,6 +63,21 @@ export function linkifyDocRefs(text: string): string {
         .join('')
     })
     .join('')
+}
+
+/** Extract a worker session id from an internal `#/worker-session/<id>` href, or undefined for other links. */
+export function workerSessionFromHref(href: string | null): string | undefined {
+  if (!href) return undefined
+  const idx = href.indexOf('#/worker-session/')
+  if (idx < 0) return undefined
+  const raw = href.slice(idx + '#/worker-session/'.length)
+  if (!raw) return undefined
+  try {
+    const decoded = decodeURIComponent(raw).trim()
+    return SAFE_WORKER_SESSION_ID.test(decoded) ? decoded : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Extract a clean doc path from an internal `#/docs/...` href, or undefined for ordinary links. */
@@ -78,7 +110,9 @@ const HUB_EVENT_TYPES = new Set([
   'morning_brief',
   'evening_brief',
   'weekly_review',
+  'monthly_review',
   'daily_digest',
+  'report_handoff',
   'custom_rule',
 ])
 

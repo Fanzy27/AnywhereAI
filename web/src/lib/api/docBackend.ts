@@ -17,6 +17,14 @@ export type CommitOutcome =
   | { ok: true; changesetId: string; revisions: { path: string; revision: number }[]; local?: boolean }
   | { ok: false; code: string; issues: PathIssues[]; approvalPaths?: string[]; message?: string }
 
+export type FolderOutcome =
+  | { ok: true; folders: string[]; changesetId?: string; local?: boolean }
+  | { ok: false; code: string; message?: string }
+
+export type MoveOutcome =
+  | { ok: true; changesetId?: string; moved: { from: string; to: string }[]; movedFolders: { from: string; to: string }[]; updatedLinks: string[]; folders: string[]; local?: boolean }
+  | { ok: false; code: string; message?: string }
+
 export interface CommitRequest { path: string; body: string | null; baseRevision?: number; lang: 'zh' | 'en'; description?: string; approvalToken?: string }
 
 export interface DocBackend {
@@ -27,6 +35,10 @@ export interface DocBackend {
   revert(changesetId: string): Promise<{ ok: true; changesetId: string } | { ok: false; code: string; message: string; paths?: string[] }>
   /** Mint a one-time approval token for exactly these (path, body) pairs (system/home, system/nav, …). */
   approve(items: { path: string; body: string | null }[]): Promise<{ token: string; expiresAt: number }>
+  listFolders(): Promise<string[]>
+  createFolder(path: string): Promise<FolderOutcome>
+  deleteFolder(path: string, recursive?: boolean): Promise<FolderOutcome>
+  move(from: string, to: string, kind?: 'auto' | 'doc' | 'folder'): Promise<MoveOutcome>
 }
 
 export const UI_SESSION = 'ui'
@@ -39,6 +51,10 @@ export const localBackend: DocBackend = {
   async commit() { return { ok: true, changesetId: '', revisions: [], local: true } },
   async revert() { return { ok: false, code: 'E_NOT_FOUND', message: 'no hub' } },
   async approve() { throw new ApiError('E_UNAUTHENTICATED', 'no hub configured') },
+  async listFolders() { return [] },
+  async createFolder() { return { ok: true, folders: [], local: true } },
+  async deleteFolder() { return { ok: true, folders: [], local: true } },
+  async move() { return { ok: true, moved: [], movedFolders: [], updatedLinks: [], folders: [], local: true } },
 }
 
 export function createHttpBackend(client: HubClient): DocBackend {
@@ -82,6 +98,37 @@ export function createHttpBackend(client: HubClient): DocBackend {
       throw errorFromResponse(r.status, r.json)
     },
     async approve(items) { return client.post<{ token: string; expiresAt: number }>('/api/v1/docs/approvals', { session: UI_SESSION, items }) },
+    async listFolders() {
+      const r = await client.get<{ folders?: string[] }>('/api/v1/docs/folders')
+      return Array.isArray(r.folders) ? r.folders : []
+    },
+    async createFolder(path) {
+      const r = await client.raw('POST', '/api/v1/docs/folders', { body: { path } })
+      if (isObj(r.json) && r.json.ok === true) return { ok: true, folders: Array.isArray(r.json.folders) ? (r.json.folders as string[]) : [] }
+      if (isObj(r.json) && r.json.ok === false && typeof r.json.code === 'string') return { ok: false, code: r.json.code, message: typeof r.json.message === 'string' ? r.json.message : undefined }
+      throw errorFromResponse(r.status, r.json)
+    },
+    async deleteFolder(path, recursive = false) {
+      const r = await client.raw('DELETE', '/api/v1/docs/folders', { body: { path, recursive, session: UI_SESSION } })
+      if (isObj(r.json) && r.json.ok === true) return { ok: true, folders: Array.isArray(r.json.folders) ? (r.json.folders as string[]) : [], ...(typeof r.json.changeset_id === 'string' ? { changesetId: r.json.changeset_id } : {}) }
+      if (isObj(r.json) && r.json.ok === false && typeof r.json.code === 'string') return { ok: false, code: r.json.code, message: typeof r.json.message === 'string' ? r.json.message : undefined }
+      throw errorFromResponse(r.status, r.json)
+    },
+    async move(from, to, kind = 'auto') {
+      const r = await client.raw('POST', '/api/v1/docs/move', { body: { from, to, kind, session: UI_SESSION } })
+      if (isObj(r.json) && r.json.ok === true) {
+        return {
+          ok: true,
+          ...(typeof r.json.changeset_id === 'string' ? { changesetId: r.json.changeset_id } : {}),
+          moved: Array.isArray(r.json.moved) ? (r.json.moved as { from: string; to: string }[]) : [],
+          movedFolders: Array.isArray(r.json.movedFolders) ? (r.json.movedFolders as { from: string; to: string }[]) : [],
+          updatedLinks: Array.isArray(r.json.updatedLinks) ? (r.json.updatedLinks as string[]) : [],
+          folders: Array.isArray(r.json.folders) ? (r.json.folders as string[]) : [],
+        }
+      }
+      if (isObj(r.json) && r.json.ok === false && typeof r.json.code === 'string') return { ok: false, code: r.json.code, message: typeof r.json.message === 'string' ? r.json.message : undefined }
+      throw errorFromResponse(r.status, r.json)
+    },
   }
 }
 

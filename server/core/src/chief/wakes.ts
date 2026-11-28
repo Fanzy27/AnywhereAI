@@ -52,7 +52,9 @@ export interface EnqueueInput {
 
 const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   turn_done: { priority: 80, wake: true },
-  task_candidate: { priority: 85, wake: true },
+  // Below quiet/busy threshold (80) so background source handoffs respect quiet hours and wait for an active Chief turn
+  // (preventing duplicate wakes when the active turn's `candidates_pending` already resolves a newly-arrived candidate).
+  task_candidate: { priority: 70, wake: true },
   task_review: { priority: 75, wake: true },
   task_failed: { priority: 75, wake: true },
   approval_waiting: { priority: 60, wake: true },
@@ -61,6 +63,8 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   morning_brief: { priority: 65, wake: true },
   evening_brief: { priority: 65, wake: true },
   weekly_review: { priority: 65, wake: true },
+  monthly_review: { priority: 65, wake: true },
+  report_handoff: { priority: 68, wake: true },
   custom_rule: { priority: 60, wake: true },
   task_done: { priority: 50, wake: false },
   reminder_due: { priority: 80, wake: true },
@@ -95,7 +99,7 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
   const reviewHint = ev.kind === 'task_review' ? ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。' : ''
   return {
     kind: ev.kind, priority: spec.priority, dedupeKey,
-    text: `${ev.summary}${reply}${reviewHint}`.slice(0, 12_000),
+    text: `${ev.summary}${reply}${reviewHint}`.slice(0, 24_000),
     payload: { eventId: ev.id, sessionId: ev.sessionId ?? null, deviceId: ev.deviceId ?? null, taskId: ev.taskId ?? null, ...details },
   }
 }
@@ -133,7 +137,7 @@ export class ChiefWakes {
       `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,created_at,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 12_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), now, input.expiresAt ?? now + 86_400_000])
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), now, input.expiresAt ?? now + 86_400_000])
     return r.rows[0]?.id
   }
 
@@ -203,9 +207,11 @@ export class ChiefWakes {
           }
         }
 
-        // Defer low-priority proactive nudges while the user is actively chatting with Chief; urgent items (>= 80) still go through.
+        // Defer low-priority proactive nudges while the user is actively chatting with Chief or Chief is mid-turn;
+        // urgent items (>= 80) still go through. Shorter backoff when Chief is running so queued work picks up promptly.
         if (chiefBusy && priority < 80) {
-          await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 90_000, id])
+          const deferMs = chiefActiveRow?.state === 'running' ? 20_000 : 90_000
+          await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
           continue
         }
 

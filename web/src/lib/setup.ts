@@ -9,14 +9,16 @@ import type { Lang } from '../data/types'
 export interface ScanAgent { id: string; name: string; installed: boolean; path?: string; version?: string; error?: string; selected?: boolean; configured?: boolean; readiness?: 'ready' | 'needs_login' | 'unavailable' }
 export interface ModelInput { protocol: 'anthropic' | 'openai'; url: string; key?: string; model: string; models?: string[] }
 export interface GatewayModelEntry { id: string; name?: string }
+export interface SshHostEntry { alias: string; hostName: string; user?: string; port?: number; identityFile?: string; hasProxy?: boolean; source: string }
 export interface SetupStatus { mode?: 'local' | 'remote'; hub?: HubConfig; deviceId?: string; /** Public hub URL (remote mode target); absent in browser/local mode. */
-  serverUrl?: string; agents?: ScanAgent[]; sshKeys?: string[]; model?: { protocol: string; url: string; model: string; models?: string[]; configured: boolean } }
+  serverUrl?: string; agents?: ScanAgent[]; sshKeys?: string[]; sshHosts?: SshHostEntry[]; model?: { protocol: string; url: string; model: string; models?: string[]; configured: boolean } }
 export type SetupResult<T> = { ok: true; value: T } | { ok: false; error: { message: string; code?: string } }
 export interface SetupBridge {
   status(): Promise<SetupResult<SetupStatus>>
   startLocal(): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   connectRemote(input: { url: string; clientToken: string; pairingCode?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId?: string }>>
   scanAgents(): Promise<SetupResult<ScanAgent[]>>
+  scanSshHosts?(): Promise<SetupResult<SshHostEntry[]>>
   configureModel(input: ModelInput): Promise<SetupResult<{ latencyMs: number; models?: string[] }>>
   listModels?(input: { protocol: 'anthropic' | 'openai'; url: string; key?: string }): Promise<SetupResult<{ models: GatewayModelEntry[]; source: string }>>
   openAssistant(input?: { purpose?: 'server-setup' }): Promise<SetupResult<{ hub: HubConfig; sessionId: string; skill?: string }>>
@@ -26,7 +28,7 @@ export interface SetupBridge {
   /** 连接码加入服务器：换 device/client token 并启动设备节点（桌面）。 */
   joinRemote(input: { url: string; code: string; deviceName?: string }): Promise<SetupResult<{ hub: HubConfig; deviceId: string }>>
   /** 让 Agent 经 SSH 安装服务器并返回安装卡（URL + 两个连接码）。 */
-  provisionServer(input: { host: string; user?: string; port?: number; keyPath: string; domain?: string; installerUrl?: string; bundleUrl?: string }): Promise<SetupResult<{ ok: true; url: string; deviceCode: string; clientCode: string }>>
+  provisionServer(input: { host?: string; sshAlias?: string; user?: string; port?: number; keyPath?: string; domain?: string; installerUrl?: string; bundleUrl?: string }): Promise<SetupResult<{ ok: true; url: string; deviceCode: string; clientCode: string }>>
 }
 declare global { interface Window { aaSetup?: SetupBridge } }
 export async function setupValue<T>(p: Promise<SetupResult<T>>): Promise<T> { const r = await p; if (!r.ok) throw new Error(r.error.code ?? 'E_SETUP_FAILED'); return r.value }

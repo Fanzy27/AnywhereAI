@@ -1,7 +1,7 @@
-// Building blocks for the docs page: tree, search, home, about panel, editor.
+// Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, ScrollText, Scale, SearchX, UserRound, type LucideIcon } from 'lucide-react'
-import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Search, Settings, AiMark, X } from '../../ui/icons'
+import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, UserRound, type LucideIcon } from 'lucide-react'
+import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
@@ -10,6 +10,8 @@ import { Button, EmptyState, Kbd, Segmented, cx } from '../../ui'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
 import type { AgentAccess } from '../../lib/api/docBackend'
+import { useLiveMode } from '../../lib/api/hub'
+import { fetchReportWorkers, openWorkerDrawer, type ReportKind, type ReportWorkerSummary } from '../../lib/api/reports'
 import { validate, type Issue } from './validate'
 
 /* ---------- shared helpers ---------- */
@@ -26,6 +28,8 @@ const TYPE_ICON: Record<string, LucideIcon> = { folder: Folder, project: Briefca
 export const typeIcon = (type: string) => TYPE_ICON[type] ?? FileText
 export const typeLabel = (t: TFn, type: string) => { const k = `docs.type.${type}`; const s = t(k); return s === k ? type : s }
 
+const CORE_ROOT_LOCKED = new Set(['inbox', 'journal', 'calendar', 'projects', 'people', 'system', 'memory'])
+
 export function ZoneMark({ zone, size = 12 }: { zone: DocNode['zone']; size?: number }) {
   const t = useT()
   if (zone === 'personal') return <Lock size={size} className="docs-zone-ic" role="img" aria-label={t('docs.zone.personal')} />
@@ -40,49 +44,293 @@ export const SearchBox = forwardRef<HTMLInputElement, { value: string; onChange:
   useImperativeHandle(ref, () => inner.current!)
   return (
     <div className="docs-search">
-      <Search size={16} aria-hidden />
+      <Search size={15} aria-hidden />
       <input ref={inner} className="docs-search-in" type="search" value={value} placeholder={t('docs.search.ph')} aria-label={t('docs.search.label')} onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Escape') { onChange(''); inner.current?.blur() } }} />
-      {value ? <button className="docs-search-x" onClick={() => { onChange(''); inner.current?.focus() }} aria-label={t('docs.search.clear')}><X size={14} aria-hidden /></button> : <Kbd>/</Kbd>}
+      {value ? <button className="docs-search-x" onClick={() => { onChange(''); inner.current?.focus() }} aria-label={t('docs.search.clear')}><X size={13} aria-hidden /></button> : <Kbd>/</Kbd>}
     </div>
   )
 })
 
-/* ---------- tree ---------- */
-export function Tree({ nodes, current, open, toggle, onOpen, onContextMenu, recentAgent, iconOf }: { nodes: DocNode[]; current?: string; open: Set<string>; toggle: (p: string) => void; onOpen: (p: string) => void; onContextMenu?: (e: React.MouseEvent, n: DocNode) => void; recentAgent: (n: DocNode) => boolean; iconOf?: (n: DocNode) => LucideIcon | undefined }) {
+/* ---------- inline tree input (rename & new folder) ---------- */
+function InlineTreeInput({ value, placeholder, onChange, onCommit, onCancel }: {
+  value: string; placeholder: string; onChange: (v: string) => void; onCommit: () => void; onCancel: () => void
+}) {
+  const ref = useRef<HTMLInputElement>(null)
+  const doneRef = useRef(false)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.focus()
+    el.select()
+  }, [])
+  return (
+    <input
+      ref={ref}
+      type="text"
+      className="docs-tinline"
+      value={value}
+      placeholder={placeholder}
+      aria-label={placeholder}
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); doneRef.current = true; onCommit() }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); doneRef.current = true; onCancel() }
+      }}
+      onBlur={() => {
+        if (doneRef.current) return
+        doneRef.current = true
+        if (value.trim()) onCommit(); else onCancel()
+      }}
+    />
+  )
+}
+
+/* ---------- Feishu-style tree ---------- */
+export interface TreeProps {
+  nodes: DocNode[]
+  current?: string
+  open: Set<string>
+  toggle: (p: string) => void
+  onOpen: (p: string) => void
+  onContextMenu?: (e: React.MouseEvent, n: DocNode) => void
+  onQuickCreate?: (n: DocNode) => void
+  onQuickMenu?: (e: React.MouseEvent, n: DocNode) => void
+  renamingPath?: string | null
+  renameValue?: string
+  onRenameChange?: (v: string) => void
+  onRenameCommit?: () => void
+  onRenameCancel?: () => void
+  creatingFolderIn?: string | null
+  newFolderName?: string
+  onNewFolderChange?: (v: string) => void
+  onNewFolderCommit?: () => void
+  onNewFolderCancel?: () => void
+  onDropMove?: (srcPath: string, targetPath: string, pos: 'into' | 'before' | 'after') => void
+  recentAgent: (n: DocNode) => boolean
+  iconOf?: (n: DocNode) => LucideIcon | undefined
+  ariaLabel?: string
+}
+
+export function Tree({
+  nodes, current, open, toggle, onOpen, onContextMenu, onQuickCreate, onQuickMenu,
+  renamingPath, renameValue = '', onRenameChange, onRenameCommit, onRenameCancel,
+  creatingFolderIn, newFolderName = '', onNewFolderChange, onNewFolderCommit, onNewFolderCancel,
+  onDropMove, recentAgent, iconOf, ariaLabel,
+}: TreeProps) {
   const t = useT()
   const visible = nodes.filter((n) => n.zone !== 'sealed')
+  const [dragging, setDragging] = useState<string | null>(null)
+  const [drop, setDrop] = useState<{ path: string; pos: 'into' | 'before' | 'after' } | null>(null)
+  const dragSrcRef = useRef<string | null>(null)
+  const expandTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(() => () => { if (expandTimer.current) clearTimeout(expandTimer.current) }, [])
+
+  const clearDrag = () => {
+    dragSrcRef.current = null
+    setDragging(null)
+    setDrop(null)
+    if (expandTimer.current) { clearTimeout(expandTimer.current); expandTimer.current = undefined }
+  }
+
+  const canDrag = (n: DocNode): boolean =>
+    Boolean(onDropMove) && !n.virtual && n.zone !== 'system' && !CORE_ROOT_LOCKED.has(n.path) && !n.path.startsWith('system/') && renamingPath !== n.path
+
+  const canQuickAdd = (n: DocNode): boolean => {
+    if (!onQuickCreate || n.virtual || n.zone === 'system' || n.path === 'system' || n.path.startsWith('system/')) return false
+    if (n.path === 'memory' || n.path === 'calendar' || n.path.startsWith('calendar/') || n.path.startsWith('journal/')) return false
+    if (n.type !== 'folder' && n.path.split('/').length >= 5) return false
+    return true
+  }
+
+  const canDropInto = (src: string, target: DocNode): boolean => {
+    if (target.virtual || target.zone === 'system' || target.path === 'system' || target.path.startsWith('system/')) return false
+    if (target.path === 'memory' || target.path === 'calendar' || target.path.startsWith('calendar/') || target.path.startsWith('journal/')) return false
+    if (target.path === src || target.path.startsWith(src + '/')) return false
+    return true
+  }
+
   const hasAgent = (n: DocNode): boolean => recentAgent(n) || !!n.children?.some(hasAgent)
+
+  const newFolderRow = (depth: number): ReactNode => (
+    <li key="__new_folder__" role="none">
+      <div className="docs-trow is-inline-edit" style={{ ['--depth' as string]: depth }}>
+        <span className="docs-tchev docs-tchev-0" aria-hidden />
+        <span className="docs-tlabel-in">
+          <Folder size={15} strokeWidth={1.75} aria-hidden />
+          <InlineTreeInput
+            value={newFolderName}
+            placeholder={t('docs.tree.newFolderPh')}
+            onChange={(v) => onNewFolderChange?.(v)}
+            onCommit={() => onNewFolderCommit?.()}
+            onCancel={() => onNewFolderCancel?.()}
+          />
+        </span>
+      </div>
+    </li>
+  )
+
   const row = (n: DocNode, depth: number): ReactNode => {
     const isFolder = n.type === 'folder'
     const kids = (n.children ?? []).filter((c) => c.zone !== 'sealed')
-    const expanded = open.has(n.path)
+    const creatingHere = creatingFolderIn === n.path
+    const hasKids = kids.length > 0 || creatingHere
+    const expanded = open.has(n.path) || creatingHere
+    const isRenaming = renamingPath === n.path
     const Ic = isFolder ? (iconOf?.(n) ?? (expanded ? FolderOpen : Folder)) : (iconOf?.(n) ?? typeIcon(n.type))
     const dot = isFolder ? (!expanded && hasAgent(n)) : recentAgent(n)
+    const isDropHere = drop?.path === n.path ? drop.pos : null
+    const draggable = canDrag(n)
+
+    const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+      const src = dragSrcRef.current
+      if (!onDropMove || !src || src === n.path || n.path.startsWith(src + '/')) return
+      if (n.zone === 'system' || n.path === 'system' || n.path.startsWith('system/') || n.virtual) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'move'
+      const rect = e.currentTarget.getBoundingClientRect()
+      const ratio = (e.clientY - rect.top) / Math.max(1, rect.height)
+      let pos: 'into' | 'before' | 'after'
+      if (ratio < 0.25 && !CORE_ROOT_LOCKED.has(n.path)) pos = 'before'
+      else if (ratio > 0.75 && !CORE_ROOT_LOCKED.has(n.path)) pos = 'after'
+      else if (canDropInto(src, n)) pos = 'into'
+      else pos = ratio < 0.5 ? 'before' : 'after'
+
+      setDrop((prev) => (prev?.path === n.path && prev.pos === pos ? prev : { path: n.path, pos }))
+      if (pos === 'into' && (isFolder || kids.length > 0) && !expanded) {
+        if (!expandTimer.current) {
+          expandTimer.current = setTimeout(() => {
+            expandTimer.current = undefined
+            toggle(n.path)
+          }, 550)
+        }
+      } else if (expandTimer.current) {
+        clearTimeout(expandTimer.current)
+        expandTimer.current = undefined
+      }
+    }
+
+    const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const src = dragSrcRef.current || e.dataTransfer.getData('text/plain')
+      const pos = drop?.path === n.path ? drop.pos : 'into'
+      clearDrag()
+      if (src && src !== n.path && !n.path.startsWith(src + '/')) onDropMove?.(src, n.path, pos)
+    }
+
     return (
-      <li key={n.id} role="none">
-        <div className={cx('docs-trow', current === n.path && 'is-cur')} style={{ ['--depth' as string]: depth }}
-          onContextMenu={onContextMenu ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, n) } : undefined}>
-          {kids.length ? (
-            <button className="docs-tchev" onClick={() => toggle(n.path)} aria-label={t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title })} aria-expanded={expanded}>
-              {expanded ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+      <li key={n.id} role="none" className="docs-tnode">
+        <div
+          className={cx(
+            'docs-trow',
+            current === n.path && 'is-cur',
+            isRenaming && 'is-inline-edit',
+            dragging === n.path && 'is-dragging',
+            isDropHere === 'into' && 'is-drop-into',
+            isDropHere === 'before' && 'is-drop-before',
+            isDropHere === 'after' && 'is-drop-after',
+          )}
+          style={{ ['--depth' as string]: depth }}
+          data-tree-path={n.path}
+          draggable={draggable}
+          onDragStart={(e) => {
+            if (!draggable) return
+            dragSrcRef.current = n.path
+            setDragging(n.path)
+            e.dataTransfer.effectAllowed = 'move'
+            e.dataTransfer.setData('text/plain', n.path)
+          }}
+          onDragEnd={clearDrag}
+          onDragOver={onDragOver}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDrop((prev) => (prev?.path === n.path ? null : prev))
+              if (expandTimer.current) { clearTimeout(expandTimer.current); expandTimer.current = undefined }
+            }
+          }}
+          onDrop={onDrop}
+          onContextMenu={onContextMenu && !n.virtual ? (e) => { e.preventDefault(); e.stopPropagation(); onContextMenu(e, n) } : undefined}
+        >
+          {hasKids ? (
+            <button type="button" className="docs-tchev" onClick={(e) => { e.stopPropagation(); toggle(n.path) }}
+              aria-label={t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title })} aria-expanded={expanded}>
+              {expanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
             </button>
           ) : <span className="docs-tchev docs-tchev-0" aria-hidden />}
-          <button className="docs-tlabel" role="treeitem" aria-selected={current === n.path} aria-current={current === n.path ? 'page' : undefined} aria-expanded={kids.length ? expanded : undefined}
-            aria-label={isFolder ? t(expanded ? 'docs.tree.collapse' : 'docs.tree.expand', { name: n.title }) : n.title}
-            onClick={() => { if (isFolder) toggle(n.path); else onOpen(n.path) }}
-            onDoubleClick={isFolder ? () => onOpen(n.path) : undefined}>
-            <Ic size={16} strokeWidth={1.75} aria-hidden />
-            <span className="clamp-1">{n.title}</span>
-            <ZoneMark zone={n.zone} />
-            {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')}>•</span>}
-          </button>
+
+          {isRenaming ? (
+            <span className="docs-tlabel-in">
+              <Ic size={15} strokeWidth={1.75} aria-hidden />
+              <InlineTreeInput
+                value={renameValue}
+                placeholder={t('docs.tree.renamePh')}
+                onChange={(v) => onRenameChange?.(v)}
+                onCommit={() => onRenameCommit?.()}
+                onCancel={() => onRenameCancel?.()}
+              />
+            </span>
+          ) : (
+            <button type="button" className="docs-tlabel" role="treeitem" aria-selected={current === n.path}
+              aria-current={current === n.path ? 'page' : undefined} aria-expanded={hasKids ? expanded : undefined}
+              onClick={() => {
+                if (n.virtual) { toggle(n.path); return }
+                if (isFolder) {
+                  if (current === n.path) toggle(n.path)
+                  else { if (!expanded) toggle(n.path); onOpen(n.path) }
+                } else {
+                  onOpen(n.path)
+                }
+              }}>
+              <Ic size={15} strokeWidth={1.75} aria-hidden />
+              <span className="clamp-1">{n.title}</span>
+              <ZoneMark zone={n.zone} />
+              {dot && <span className="docs-adot" role="img" aria-label={t('docs.tree.agentDot')}>•</span>}
+            </button>
+          )}
+
+          {!isRenaming && !n.virtual && (
+            <span className="docs-tact" onClick={(e) => e.stopPropagation()}>
+              {canQuickAdd(n) && (
+                <button type="button" className="docs-tact-btn"
+                  title={isFolder ? t('docs.tree.quickNew', { name: n.title }) : t('docs.tree.quickNewChild', { name: n.title })}
+                  aria-label={isFolder ? t('docs.tree.quickNew', { name: n.title }) : t('docs.tree.quickNewChild', { name: n.title })}
+                  onClick={(e) => { e.stopPropagation(); onQuickCreate?.(n) }}>
+                  <Plus size={13} aria-hidden />
+                </button>
+              )}
+              {onQuickMenu && (
+                <button type="button" className="docs-tact-btn"
+                  title={t('docs.tree.more')} aria-label={t('docs.tree.more')}
+                  onClick={(e) => { e.stopPropagation(); onQuickMenu(e, n) }}>
+                  <MoreHorizontal size={13} aria-hidden />
+                </button>
+              )}
+            </span>
+          )}
         </div>
-        {kids.length > 0 && expanded && <ul role="group" className="docs-tlist">{kids.map((c) => row(c, depth + 1))}</ul>}
+
+        {hasKids && expanded && (
+          <ul role="group" className="docs-tlist docs-tgroup" style={{ ['--depth' as string]: depth }}>
+            {creatingHere && newFolderRow(depth + 1)}
+            {kids.map((c) => row(c, depth + 1))}
+          </ul>
+        )}
       </li>
     )
   }
-  return <ul role="tree" aria-label={t('docs.tree.label')} className="docs-tlist docs-troot">{visible.map((n) => row(n, 0))}</ul>
+
+  return (
+    <ul role="tree" aria-label={ariaLabel ?? t('docs.tree.label')} className="docs-tlist docs-troot">
+      {creatingFolderIn === '' && newFolderRow(0)}
+      {visible.map((n) => row(n, 0))}
+    </ul>
+  )
 }
 
 /* ---------- doc rows (home / folder) ---------- */
@@ -148,51 +396,214 @@ export function NotFound({ path, onHome }: { path: string; onHome: () => void })
   return <EmptyState icon={FileQuestion} title={t('docs.nf.title')} body={t('docs.nf.body', { path })} action={<Button variant="primary" onClick={onHome}>{t('docs.nf.home')}</Button>} />
 }
 
-/* ---------- about panel ---------- */
-export function AboutPanel({ node, zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle }: { node: DocNode; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean }) {
+/* ---------- outline helper ---------- */
+export interface OutlineHeading { level: 2 | 3 | 4; text: string; line: number }
+export function extractHeadings(body: string): OutlineHeading[] {
+  const lines = body.replace(/\r\n?/g, '\n').split('\n')
+  let i = 0
+  if (lines[0]?.trim() === '---') {
+    i = 1
+    while (i < lines.length && lines[i]!.trim() !== '---') i++
+    if (i < lines.length) i++
+  }
+  const out: OutlineHeading[] = []
+  let fence: number | null = null
+  for (; i < lines.length; i++) {
+    const line = lines[i]!
+    const fm = /^\s*(`{3,})/.exec(line)
+    if (fence !== null) {
+      if (fm && fm[1]!.length >= fence && line.trim() === fm[1]) fence = null
+      continue
+    }
+    if (fm) { fence = fm[1]!.length; continue }
+    const hm = /^(#{2,4})\s+(.+?)\s*#*$/.exec(line)
+    if (!hm) continue
+    const text = hm[2]!
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+      .replace(/\[\[([^\]]+)\]\]/g, '$1')
+      .replace(/[*`~]/g, '')
+      .trim()
+    if (text) out.push({ level: hm[1]!.length as 2 | 3 | 4, text, line: i })
+  }
+  return out
+}
+
+const REPORT_KIND_I18N: Record<ReportKind, string> = {
+  morning_brief: 'cx.hub.type.morning_brief',
+  evening_brief: 'cx.hub.type.evening_brief',
+  daily_digest: 'cx.hub.type.daily_digest',
+  weekly_review: 'cx.hub.type.weekly_review',
+  monthly_review: 'cx.hub.type.monthly_review',
+}
+
+function isReportLinkedDoc(node: DocNode): boolean {
+  if (node.type === 'daily' || node.type === 'review-week' || node.type === 'review-month') return true
+  if (node.type === 'project' || node.type === 'project-log' || node.type === 'project-decisions') return true
+  return node.path.startsWith('journal/') || node.path.startsWith('projects/')
+}
+
+/* ---------- about + outline panel ---------- */
+export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle }: {
+  node: DocNode; body?: string; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean
+}) {
   const t = useT(); const lang = useLang()
+  const live = useLiveMode()
+  const headings = useMemo(() => extractHeadings(body), [body])
+  const [tab, setTab] = useState<'outline' | 'info'>(() => (headings.length > 0 ? 'outline' : 'info'))
   const authors = useMemo(() => { const seen = new Map<string, boolean>(); revs.forEach((r) => { if (!seen.has(r.by)) seen.set(r.by, r.agent) }); return [...seen.entries()].slice(0, 4) }, [revs])
-  return (
-    <div className="stack gap-5 docs-about-in">
-      {!hideTitle && <h3 className="docs-about-h">{t('docs.about.title')}</h3>}
-      <section aria-label={t('docs.about.zone')}>
-        <div className="eyebrow">{t('docs.about.zone')}</div>
-        <div className="docs-about-b">
-          <div className="row gap-2">{zone === 'personal' ? <Lock size={14} aria-hidden /> : zone === 'system' ? <Settings size={14} aria-hidden /> : <Folder size={14} aria-hidden />}<strong>{t(`docs.zone.${zone}`)}</strong></div>
-          <p className="muted">{t(`docs.perm.${zone}`)}</p>
-          <label className="stack gap-1 docs-agent-access">
-            <span className="faint">{t('docs.about.agentAccess')}</span>
-            <select className="select" value={access ?? 'open'} onChange={(e) => onAccessChange?.(e.target.value as AgentAccess)} aria-label={t('docs.about.agentAccess')}>
-              <option value="open">{t('docs.about.agentAccess.open')}</option>
-              <option value="read">{t('docs.about.agentAccess.read')}</option>
-            </select>
-            <span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>{t('docs.about.agentAccessHint')}</span>
-          </label>
-        </div>
-      </section>
-      <section aria-label={t('docs.about.authors')}>
-        <div className="eyebrow">{t('docs.about.authors')}</div>
-        <div className="row gap-2 wrap docs-about-b">
-          {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <AiMark size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
-        </div>
-      </section>
-      <section aria-label={t('docs.about.backlinks')}>
-        <div className="eyebrow">{t('docs.about.backlinks')}</div>
-        {backlinks.length ? (
-          <ul className="docs-about-list">{backlinks.map((b) => <li key={b.node.path}><button className="docs-wl docs-bl" onClick={() => onOpen(b.node.path)}>{b.node.title}</button></li>)}</ul>
-        ) : <p className="faint docs-about-b">{t('docs.about.noBacklinks')}</p>}
-      </section>
-      <section aria-label={t('docs.about.history')}>
-        <div className="eyebrow row gap-1"><History size={12} aria-hidden /> {t('docs.about.history')}</div>
-        <ol className="docs-rev">
-          {revs.map((r, i) => (
-            <li key={i} className={cx(r.agent && 'is-agent')}>
-              <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
-              <span className="docs-rev-s">{r.summary}</span>
+  const [workers, setWorkers] = useState<ReportWorkerSummary[]>([])
+
+  useEffect(() => {
+    if (!live || !isReportLinkedDoc(node)) { setWorkers([]); return }
+    let alive = true
+    void fetchReportWorkers({ docPath: node.path, limit: 10 })
+      .then((list) => { if (alive) setWorkers(list) })
+      .catch(() => { if (alive) setWorkers([]) })
+    return () => { alive = false }
+  }, [live, node.path, node.type])
+
+  const openReportWorker = (w: ReportWorkerSummary) => {
+    const scopeLabel = t(`reports.scope.${w.scopeKind}`)
+    openWorkerDrawer(w.sessionId, {
+      title: `${scopeLabel} · ${w.periodLabel}`,
+      scopeKind: w.scopeKind,
+      periodLabel: w.periodLabel,
+      reportsIncluded: w.reportsIncluded,
+      targetDocPath: w.targetDocPath,
+      workerState: w.state,
+    })
+  }
+
+  const workersSection = workers.length > 0 ? (
+    <section aria-label={t('docs.about.reportWorkers')}>
+      <div className="eyebrow row gap-1"><AiMark size={12} aria-hidden /> {t('docs.about.reportWorkers')}</div>
+      <ul className="docs-worker-list">
+        {workers.map((w) => {
+          const phases = w.reportsIncluded
+            .map((k) => {
+              const key = REPORT_KIND_I18N[k as ReportKind]
+              return key ? t(key) : k
+            })
+            .join(' · ')
+          const latestHeadline = [...w.runs].reverse().find((r) => r.headline)?.headline
+          return (
+            <li key={w.scopeKey}>
+              <button type="button" className="docs-worker-btn" onClick={() => openReportWorker(w)}>
+                <span className="docs-worker-top">
+                  <span className="clamp-1">{t(`reports.scope.${w.scopeKind}`)} · {w.periodLabel}</span>
+                  <ChevronRight size={13} aria-hidden />
+                </span>
+                {phases && <span className="docs-worker-sub clamp-1">{phases}</span>}
+                {latestHeadline && <span className="docs-worker-sub clamp-1">{latestHeadline}</span>}
+              </button>
             </li>
-          ))}
-        </ol>
-      </section>
+          )
+        })}
+      </ul>
+    </section>
+  ) : null
+
+  const jumpToHeading = (line: number) => {
+    const el = document.querySelector<HTMLElement>(`[data-heading-line="${line}"]`)
+    if (!el) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    el.classList.add('is-flash')
+    window.setTimeout(() => el.classList.remove('is-flash'), 900)
+  }
+
+  return (
+    <div className="stack gap-4 docs-about-in">
+      {!hideTitle && (
+        <div className="docs-about-tabs">
+          <Segmented<'outline' | 'info'>
+            label={t('docs.about.title')}
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'outline', label: t('docs.about.tabOutline') },
+              { value: 'info', label: t('docs.about.tabInfo') },
+            ]}
+          />
+        </div>
+      )}
+
+      {tab === 'outline' && !hideTitle ? (
+        <div className="stack gap-5">
+          <nav aria-label={t('docs.about.tabOutline')} className="docs-outline">
+            {headings.length > 0 ? (
+              <ul className="docs-outline-list">
+                {headings.map((h) => (
+                  <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
+                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeading(h.line)}>
+                      <span className="clamp-1">{h.text}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="faint docs-about-b">{t('docs.about.noOutline')}</p>
+            )}
+          </nav>
+          {workersSection}
+        </div>
+      ) : (
+        <div className="stack gap-5">
+          {hideTitle && headings.length > 0 && (
+            <section aria-label={t('docs.about.tabOutline')}>
+              <div className="eyebrow">{t('docs.about.tabOutline')}</div>
+              <ul className="docs-outline-list docs-about-b">
+                {headings.map((h) => (
+                  <li key={`${h.line}:${h.text}`} className={`docs-outline-l${h.level}`}>
+                    <button type="button" className="docs-outline-btn" onClick={() => jumpToHeading(h.line)}>
+                      <span className="clamp-1">{h.text}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {workersSection}
+          <section aria-label={t('docs.about.zone')}>
+            <div className="eyebrow">{t('docs.about.zone')}</div>
+            <div className="docs-about-b">
+              <div className="row gap-2">{zone === 'personal' ? <Lock size={14} aria-hidden /> : zone === 'system' ? <Settings size={14} aria-hidden /> : <Folder size={14} aria-hidden />}<strong>{t(`docs.zone.${zone}`)}</strong></div>
+              <p className="muted">{t(`docs.perm.${zone}`)}</p>
+              <label className="stack gap-1 docs-agent-access">
+                <span className="faint">{t('docs.about.agentAccess')}</span>
+                <select className="select" value={access ?? 'open'} onChange={(e) => onAccessChange?.(e.target.value as AgentAccess)} aria-label={t('docs.about.agentAccess')}>
+                  <option value="open">{t('docs.about.agentAccess.open')}</option>
+                  <option value="read">{t('docs.about.agentAccess.read')}</option>
+                </select>
+                <span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>{t('docs.about.agentAccessHint')}</span>
+              </label>
+            </div>
+          </section>
+          <section aria-label={t('docs.about.authors')}>
+            <div className="eyebrow">{t('docs.about.authors')}</div>
+            <div className="row gap-2 wrap docs-about-b">
+              {authors.map(([name, agent]) => <span key={name} className={cx('docs-about-who', agent && 'is-agent')}>{agent ? <AiMark size={12} aria-hidden /> : <UserRound size={12} aria-hidden />}{name}</span>)}
+            </div>
+          </section>
+          <section aria-label={t('docs.about.backlinks')}>
+            <div className="eyebrow">{t('docs.about.backlinks')}</div>
+            {backlinks.length ? (
+              <ul className="docs-about-list">{backlinks.map((b) => <li key={b.node.path}><button className="docs-wl docs-bl" onClick={() => onOpen(b.node.path)}>{b.node.title}</button></li>)}</ul>
+            ) : <p className="faint docs-about-b">{t('docs.about.noBacklinks')}</p>}
+          </section>
+          <section aria-label={t('docs.about.history')}>
+            <div className="eyebrow row gap-1"><History size={12} aria-hidden /> {t('docs.about.history')}</div>
+            <ol className="docs-rev">
+              {revs.map((r, i) => (
+                <li key={i} className={cx(r.agent && 'is-agent')}>
+                  <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
+                  <span className="docs-rev-s">{r.summary}</span>
+                </li>
+              ))}
+            </ol>
+          </section>
+        </div>
+      )}
     </div>
   )
 }

@@ -385,6 +385,7 @@ test('monitor bot: tool policy fail-closed, no vault_* MCP tools, source_window_
   const got = await mcp(bot, { method: 'tools/call', params: { name: 'source_window_get', arguments: { window: win!.id } } })
   const winBody = got.body.result.structuredContent
   assert.equal(winBody.ok, true, JSON.stringify(winBody))
+  assert.equal(winBody.subject.kind, 'group')
   assert.equal(winBody.events.length, 1)
   assert.match(winBody.events[0].text, /接口设计/)
   assert.match(String(winBody.vault_overview ?? ''), /== Vault overview ==/)
@@ -557,6 +558,8 @@ test('rich Vault overview + GET /api/v1/chief/vault-overview (ETag/304) + handTo
       const promptText = delivered[0]!.text
       assert.match(promptText, /Apollo 项目群/)
       assert.match(promptText, /Apollo 核心群/)
+      assert.match(promptText, /群聊/)
+      assert.match(promptText, /群聊相关性闸门/)
       assert.match(promptText, /关注发布进度与阻塞/)
       assert.match(promptText, /== Vault overview ==/)
       assert.match(promptText, /projects\/apollo/)
@@ -1067,5 +1070,125 @@ test('AA_MONITOR_WORKER_SESSIONS=false falls back to the monitor bot main conver
     assert.deepEqual(h.archived, [], 'no window-session sweep runs when the feature is off')
   } finally {
     await h.close()
+  }
+})
+
+test('doc_patch create=true writes patch content into schema-valid new docs and bad section on existing doc fails early', async () => {
+  const src = await makeSource('知识沉淀来源')
+  await ingest(src.token, [
+    { externalId: 'kn1', occurredAt: new Date(T0).toISOString(), text: '新论文 WorldGen 提出了基于物理一致性的视频生成框架，适合视频生成方向参考' },
+    { externalId: 'kn2', occurredAt: new Date(T0 + 30_000).toISOString(), text: '李四负责推理加速组，下周可以约技术交流' },
+  ])
+  await buildWindows(env.db, { idleMinutes: 10 }, T0 + 3600_000)
+  await isolateWindows(src.id)
+  const win = await claimWindow(env.db, T0 + 3600_000)
+  assert.ok(win)
+  const events = await windowEvents(env.db, win!)
+  const structure = await loadStructure(env.db, {})
+
+  // 1) Existing doc with a nonexistent section is rejected early with actual headings hint
+  const badSec = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [{
+    kind: 'doc_patch', title: '错误章节测试', confidence: 0.9,
+    evidence: [{ sourceId: src.id, externalId: 'kn1', quote: 'WorldGen 提出了基于物理一致性' }],
+    target: { path: 'knowledge/monitor', section: '## 不存在的章节', base_revision: 1, create: false },
+    patch: { op: 'append', text: '- 测试' }, why: '',
+  }])
+  assert.equal(badSec.inserted.length, 0)
+  assert.equal(badSec.reasons[0]?.code, 'target')
+  assert.match(badSec.reasons[0]?.message ?? '', /现有章节：## 记录/)
+
+  // 2) create=true with paper & person templates preserves patch.text, renders preview, and commits cleanly through validator
+  const created = await insertCandidates({ db: env.db, sourceId: src.id, windowId: win!.id, sourceKind: 'wechat', events, structure }, [
+    {
+      kind: 'doc_patch', title: 'WorldGen 论文笔记', confidence: 0.88,
+      evidence: [{ sourceId: src.id, externalId: 'kn1', quote: 'WorldGen 提出了基于物理一致性的视频生成框架' }],
+      target: { path: 'research/papers/worldgen', section: '## 笔记', base_revision: 0, create: true, template: 'paper' },
+      patch: { op: 'append', text: '- 核心思路：基于物理一致性的视频生成框架，适合视频生成方向参考。' }, why: '高价值论文线索',
+    },
+    {
+      kind: 'doc_patch', title: '李四', confidence: 0.85,
+      evidence: [{ sourceId: src.id, externalId: 'kn2', quote: '李四负责推理加速组，下周可以约技术交流' }],
+      target: { path: 'people/lisi', section: '## 最近互动', base_revision: 0, create: true, template: 'person' },
+      patch: { op: 'append', text: '- 2026-11-20：负责推理加速组，下周可约技术交流。' }, why: '新增联系人背景',
+    },
+  ])
+  assert.equal(created.inserted.length, 2, JSON.stringify(created.reasons))
+  const [paperCand, personCand] = created.inserted
+
+  const previewRes = await env.http('GET', `/api/v1/candidates/${paperCand!.id}`)
+  assert.equal(previewRes.status, 200, JSON.stringify(previewRes.body))
+  assert.ok(previewRes.body.preview, 'create=true candidate must have a preview')
+  assert.match(previewRes.body.preview.body, /type: paper/)
+  assert.match(previewRes.body.preview.body, /## 一句话摘要/)
+  assert.match(previewRes.body.preview.body, /基于物理一致性的视频生成框架/)
+
+  const approvePaper = await env.http('POST', `/api/v1/candidates/${paperCand!.id}/decide`, { body: { action: 'approve' } })
+  assert.equal(approvePaper.status, 200, JSON.stringify(approvePaper.body))
+  const paperDoc = await getDoc(env.db, 'research/papers/worldgen')
+  assert.ok(paperDoc)
+  assert.match(paperDoc!.body, /基于物理一致性的视频生成框架/)
+
+  const approvePerson = await env.http('POST', `/api/v1/candidates/${personCand!.id}/decide`, { body: { action: 'approve' } })
+  assert.equal(approvePerson.status, 200, JSON.stringify(approvePerson.body))
+  const personDoc = await getDoc(env.db, 'people/lisi')
+  assert.ok(personDoc)
+  assert.match(personDoc!.body, /## 基本信息/)
+  assert.match(personDoc!.body, /负责推理加速组/)
+})
+
+test('task_candidate wakes defer while Chief is running (no duplicate turn) and never push raw prompts to user_notifications', async () => {
+  const local = await mkdtemp(join(tmpdir(), 'aa-extract-wake-'))
+  const wEnv = await makeEnv({ AA_DATA_DIR: join(local, 'data') })
+  try {
+    const now = Date.parse('2026-11-28T14:00:00+08:00')
+    const wSrc = new SourcesService(wEnv.db)
+    const created = await wSrc.create({ kind: 'feishu', name: '实习群', cloudAnalysis: true, monitoring: { mode: 'selected', targets: [{ id: 'g_intern', kind: 'group', label: '这个实习能去吗', enabled: true, note: '' }] } })
+    await wSrc.ingest(created.source.id, { events: [
+      { externalId: 'm1', occurredAt: new Date(now).toISOString(), kind: 'message', actor: 'A', conversation: '这个实习能去吗', text: '消息一', subject: { id: 'g_intern', kind: 'group', label: '这个实习能去吗' } },
+      { externalId: 'm2', occurredAt: new Date(now + 1_000).toISOString(), kind: 'message', actor: 'B', conversation: '这个实习能去吗', text: '消息二', subject: { id: 'g_intern', kind: 'group', label: '这个实习能去吗' } },
+    ] })
+    await buildWindows(wEnv.db, { idleMinutes: 10 }, now + 3600_000)
+    const win = await claimWindow(wEnv.db, now + 3600_000)
+    assert.ok(win)
+    const events = await windowEvents(wEnv.db, win!)
+    const structure = await loadStructure(wEnv.db, {})
+    const ins = await insertCandidates({ db: wEnv.db, sourceId: created.source.id, windowId: win!.id, sourceKind: 'feishu', events, structure }, [
+      { kind: 'task', title: '候选一', confidence: 0.8, evidence: [{ sourceId: created.source.id, externalId: 'm1', quote: '消息一' }], goal: '处理一', doneWhen: ['完成一'], why: '' },
+      { kind: 'task', title: '候选二', confidence: 0.8, evidence: [{ sourceId: created.source.id, externalId: 'm2', quote: '消息二' }], goal: '处理二', doneWhen: ['完成二'], why: '' },
+    ])
+    const [cand1, cand2] = ins.inserted
+    assert.ok(cand1 && cand2)
+
+    // Emit both task_candidate events into Chief's wake queue
+    wEnv.core.chief.events.emit({ kind: 'task_candidate', summary: '监控员提交任务候选 cand1 请先调用 candidates_pending', details: { candidateId: cand1!.id } })
+    wEnv.core.chief.events.emit({ kind: 'task_candidate', summary: '监控员提交任务候选 cand2 请先调用 candidates_pending', details: { candidateId: cand2!.id } })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Chief starts running Turn 1 -> second wake must NOT be claimed while Chief is running!
+    await wEnv.db.query(`INSERT INTO sessions(id,agent_id,state,kind,title,privacy,created_at,last_at) VALUES('ses_chief_busy','chief','running','normal','Anywhere','normal',$1,$1)`, [Date.now()])
+    const midTurnClaim = await wEnv.core.chief.wakes.claim()
+    assert.equal(midTurnClaim, undefined, 'task_candidate wake must defer while Chief is actively running a turn')
+
+    // Turn 1 resolves cand2 via candidate_resolve -> cand2's pending wake is dropped immediately
+    const admin = wEnv.cfg.AA_ADMIN_TOKEN as string
+    const res2 = await wEnv.http('POST', '/api/v1/mcp', { token: admin, body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'candidate_resolve', arguments: { candidate: cand2!.id, outcome: 'dismissed', summary: '无关投票' } } } })
+    assert.equal(res2.body.result.structuredContent.ok, true)
+    const wake2 = (await wEnv.db.query<{ status: string }>(`SELECT status FROM chief_wakes WHERE dedupe_key=$1`, [`task_candidate:${cand2!.id}`])).rows[0]
+    assert.equal(wake2?.status, 'dropped', 'resolving a candidate immediately drops its pending wake')
+
+    // Chief becomes idle and claims cand1's wake -> acking it must NOT leak a raw prompt into user_notifications
+    await wEnv.db.query(`UPDATE sessions SET state='idle', last_at=$1 WHERE id='ses_chief_busy'`, [Date.now() - 120_000])
+    await wEnv.db.query(`UPDATE chief_wakes SET available_at=$1 WHERE dedupe_key=$2`, [Date.now() - 1_000, `task_candidate:${cand1!.id}`])
+    const claimed1 = await wEnv.core.chief.wakes.claim()
+    assert.ok(claimed1)
+    assert.equal(claimed1!.payload['candidateId'], cand1!.id)
+    assert.ok(claimed1!.priority < 80)
+    const ackRes = await wEnv.http('POST', `/api/v1/chief/wakes/${claimed1!.id}/ack`, { body: { ok: true } })
+    assert.equal(ackRes.status, 200)
+    const notifs = (await wEnv.db.query<{ kind: string }>(`SELECT kind FROM user_notifications WHERE kind='task_candidate'`)).rows
+    assert.equal(notifs.length, 0, 'task_candidate wake ack must not emit raw-prompt user notifications before Anywhere vets it')
+  } finally {
+    await wEnv.close()
+    await rm(local, { recursive: true, force: true })
   }
 })

@@ -3,9 +3,13 @@ import type { CalEvent, DocNode, TodoItem } from './types.ts'
 import { parseTodos } from './mdTodos.ts'
 import { parseEvents } from './mdEvents.ts'
 import { parseTodoDetailDoc } from './todoDetail.ts'
+import { nearestProjectOf, projectAncestorsOf } from './docTree.ts'
 
 export interface DocInfo { path: string; type?: string; title?: string }
 const flat = (nodes: DocNode[]): DocNode[] => nodes.flatMap((n) => [n, ...(n.children ? flat(n.children) : [])])
+
+const bodyType = (md: string | undefined): string | undefined => md?.match(/^---\r?\n[\s\S]*?^type:\s*([\w-]+)/m)?.[1]
+const bodyTitle = (path: string, md: string | undefined): string | undefined => md?.match(/^#\s+(.+?)\s*$/m)?.[1] ?? path.split('/').pop()
 
 /** Paths in tree order, then any body without a tree node (user notes, docs created by agents). */
 export function docOrder(tree: DocNode[], bodyPaths: string[]): DocInfo[] {
@@ -20,11 +24,41 @@ export const defaultProjectOf = (d: DocInfo | undefined) => (d?.type === 'projec
 /** First occurrence of an id wins (a pasted copy of a line must not shadow the original). */
 export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | undefined): { todos: TodoItem[]; events: CalEvent[] } {
   const todos: TodoItem[] = [], events: CalEvent[] = [], tid = new Set<string>(), eid = new Set<string>()
+  const typeByPath = new Map<string, string>()
+  const titleByPath = new Map<string, string>()
+  const projectPathByTitle = new Map<string, string>()
+  for (const d of docs) {
+    const md = bodyOf(d.path)
+    const type = d.type ?? bodyType(md) ?? 'note'
+    const title = d.title ?? bodyTitle(d.path, md) ?? d.path
+    typeByPath.set(d.path, type)
+    titleByPath.set(d.path, title)
+    if (type === 'project') projectPathByTitle.set(title.toLowerCase(), d.path)
+  }
+
   for (const d of docs) {
     const md = bodyOf(d.path)
     if (!md) continue
-    const defaultProject = defaultProjectOf(d)
-    for (const t of parseTodos(d.path, md, { defaultProject })) if (!tid.has(t.id)) { tid.add(t.id); todos.push(t) }
+    const ownProjectPath = nearestProjectOf(d.path, typeByPath)
+    const ownAncestors = ownProjectPath ? projectAncestorsOf(ownProjectPath, typeByPath) : []
+    const defaultProject = ownProjectPath ? titleByPath.get(ownProjectPath) : defaultProjectOf(d)
+    for (const t of parseTodos(d.path, md, { defaultProject })) {
+      if (tid.has(t.id)) continue
+      tid.add(t.id)
+      // Resolve derived project hierarchy for subtree queries & homepage rollups.
+      let projPath: string | undefined
+      if (t.project) {
+        if (ownProjectPath && titleByPath.get(ownProjectPath) === t.project) projPath = ownProjectPath
+        else if (typeByPath.get(t.project) === 'project') projPath = t.project
+        else projPath = projectPathByTitle.get(t.project.toLowerCase())
+      }
+      if (projPath) {
+        t.projectPath = projPath
+        const anc = projPath === ownProjectPath ? ownAncestors : projectAncestorsOf(projPath, typeByPath)
+        if (anc.length) t.projectAncestors = anc
+      }
+      todos.push(t)
+    }
     for (const e of parseEvents(d.path, md, { defaultProject })) if (!eid.has(e.id)) { eid.add(e.id); events.push(e) }
   }
   // Hydrate todo details from companion Markdown detail documents (`[[path|详情]]`) so agent-authored or LiveDoc-edited detail docs are live truth.

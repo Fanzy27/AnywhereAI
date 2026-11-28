@@ -15,10 +15,10 @@ const CORE_DIRS = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system
 
 const DIR_DEFAULTS: Record<string, { label: string; purpose: string }> = {
   inbox: { label: '收集箱与待办', purpose: '日常待办（inbox/tasks）与尚未归类的想法' },
-  projects: { label: '项目', purpose: '正在推进的项目、进展日志、决策与项目待办' },
+  projects: { label: '项目', purpose: '工程项目与科研课题（支持嵌套子项目），含日志、决策、课题实验与项目待办' },
   people: { label: '人物', purpose: '联系人、团队成员与合作对象的档案和往来记录' },
-  knowledge: { label: '知识文档', purpose: '沉淀的知识、方案、规范与参考笔记' },
-  research: { label: '研究与论文', purpose: '论文阅读、调研笔记与研究资料' },
+  knowledge: { label: '知识库', purpose: '跨项目复用的通用笔记、他人论文卡片（knowledge/papers/）、阅读清单与运行手册' },
+  research: { label: '研究与论文', purpose: '论文阅读、调研笔记与研究资料（兼容目录；新文献建议放 knowledge/papers/）' },
   areas: { label: '长期领域', purpose: '持续维护的个人/工作领域文档' },
   journal: { label: '日记与复盘', purpose: '按日/周/月分片的日记与复盘（journal/YYYY/MM/YYYY-MM-DD）' },
   calendar: { label: '日程', purpose: '按月组织的日程安排（calendar/YYYY-MM）' },
@@ -266,7 +266,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
     if (r.path === 'AGENTS.md' || r.path.endsWith('/AGENTS.md')) guides[r.path] = r.head.slice(0, maxGuideChars)
     else if (r.path.endsWith('/_module.md')) modules[r.path] = r.head.slice(0, maxGuideChars)
     if (r.path === MEMORY_PATH) {
-      const mem = extractCuratedMemoryText(r.head, 800)
+      const mem = extractCuratedMemoryText(r.head, 1_200)
       if (mem) curatedMemory = mem
     }
 
@@ -369,16 +369,19 @@ const statusRank = (status?: string): number => {
   return 2
 }
 
-const formatDocLine = (d: StructureDoc, opts: { includeRevisions: boolean; compact: boolean }): string => {
+const formatDocLine = (d: StructureDoc, opts: { includeRevisions: boolean; compact: boolean; mode?: 'full' | 'brief' | 'minimal' }): string => {
+  const mode = opts.mode ?? 'full'
   const rev = opts.includeRevisions ? ` (rev ${String(d.revision)})` : ''
   const title = d.title && d.title !== d.path ? ` · ${d.title}` : ''
   const status = d.status ? ` [${d.status}]` : ''
-  const summary = d.summary ? ` — ${d.summary}` : ''
+  const todoTag = d.openTodos && d.openTodos > 0 ? ` | 待办(${String(d.openTodos)})` : ''
+  if (mode === 'minimal') return `- ${d.path}${rev}${title}${status}${todoTag}`
+  const summary = d.summary ? ` — ${mode === 'brief' && d.summary.length > 48 ? d.summary.slice(0, 47) + '…' : d.summary}` : ''
+  if (mode === 'brief') return `- ${d.path}${rev} · ${d.type}${title}${status}${summary}${todoTag}`
   const maxHeadings = opts.compact ? 3 : 5
   const headings = d.headings && d.headings.length > 0
     ? ` | 章节: ${d.headings.slice(0, maxHeadings).join(' / ')}`
     : ''
-  const todoTag = d.openTodos && d.openTodos > 0 ? ` | 待办(${String(d.openTodos)})` : ''
   return `- ${d.path}${rev} · ${d.type}${title}${status}${summary}${todoTag}${headings}`
 }
 
@@ -393,7 +396,7 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
   const lines: string[] = ['== Vault overview ==']
   if (opts.vaultPath) lines.push(`本地文档库路径（用原生 read / glob / grep 查阅全文；完整地图与个人记忆见 memory.md）：${opts.vaultPath}`)
   if (s.curatedMemory) {
-    const cap = compact ? 360 : 600
+    const cap = compact ? 420 : 900
     const snippet = s.curatedMemory.length > cap ? s.curatedMemory.slice(0, cap).trimEnd() + '…' : s.curatedMemory
     lines.push('用户长期记忆（来自 memory.md）：')
     lines.push(snippet)
@@ -450,45 +453,72 @@ export function vaultOverviewText(s: DocStructure, opts: VaultOverviewOpts = {})
     { label: '近期日记与日程', items: [...calendars, ...journals] },
   ]
 
-  const reserve = 80
-  let used = lines.reduce((acc, l) => acc + l.length + 1, 0)
-  let shownDocs = 0
-  let omitted = 0
-
   const nonEmptyGroups = groups.filter((g) => g.items.length > 0)
+  const reserve = 80
+  const baseUsed = lines.reduce((acc, l) => acc + l.length + 1, 0)
+  const available = Math.max(0, maxChars - baseUsed - reserve)
+
   if (nonEmptyGroups.length === 0) {
     lines.push('已有用户文档：（暂无）')
   } else {
-    for (const group of nonEmptyGroups) {
-      const header = `${group.label}（${String(group.items.length)}）：`
-      if (used + header.length + 1 + reserve > maxChars) {
-        omitted += group.items.length
-        continue
+    // Progressive tiering across ALL groups before omitting any group: full -> brief -> minimal -> balanced quota.
+    const renderAll = (mode: 'full' | 'brief' | 'minimal'): string[] => {
+      const out: string[] = []
+      for (const g of nonEmptyGroups) {
+        out.push(`${g.label}（${String(g.items.length)}）：`)
+        for (const item of g.items) out.push(formatDocLine(item, { includeRevisions, compact, mode }))
       }
-      lines.push(header)
-      used += header.length + 1
-      for (let i = 0; i < group.items.length; i++) {
-        const line = formatDocLine(group.items[i]!, { includeRevisions, compact })
-        if (used + line.length + 1 + reserve > maxChars) {
-          omitted += group.items.length - i
-          break
+      return out
+    }
+    let chosenLines: string[] | undefined
+    for (const mode of ['full', 'brief', 'minimal'] as const) {
+      const candidate = renderAll(mode)
+      const chars = candidate.reduce((acc, l) => acc + l.length + 1, 0)
+      if (chars <= available) { chosenLines = candidate; break }
+    }
+    if (chosenLines !== undefined) {
+      lines.push(...chosenLines)
+    } else {
+      // Balanced round-robin quota across every non-empty group so no category (e.g. people/journal) is ever starved out.
+      const buckets = nonEmptyGroups.map((g) => ({
+        label: g.label,
+        total: g.items.length,
+        rendered: g.items.map((item) => formatDocLine(item, { includeRevisions, compact, mode: 'minimal' })),
+        kept: [] as string[],
+      }))
+      let used = buckets.reduce((acc, b) => acc + `${b.label}（${String(b.total)}）：`.length + 1, 0)
+      let progressed = true
+      while (progressed) {
+        progressed = false
+        for (const b of buckets) {
+          const next = b.rendered[b.kept.length]
+          if (next === undefined) continue
+          if (used + next.length + 1 <= available) {
+            b.kept.push(next)
+            used += next.length + 1
+            progressed = true
+          }
         }
-        lines.push(line)
-        used += line.length + 1
-        shownDocs++
+      }
+      let omitted = 0
+      for (const b of buckets) {
+        lines.push(`${b.label}（${String(b.total)}）：`)
+        for (const l of b.kept) lines.push(l)
+        const left = b.total - b.kept.length
+        if (left > 0) {
+          omitted += left
+          lines.push(`- …（本组另有 ${String(left)} 篇未展开，请用原生 glob/read 查阅）`)
+        }
+      }
+      if (omitted > 0) {
+        lines.push(`…（共 ${String(omitted)} 篇已按分组均衡折叠；需要全文或更多文档请用原生 read / glob / grep 查阅本地文档库）`)
       }
     }
   }
 
-  const totalNotShown = Math.max(0, userDocs.length - shownDocs - todoPaths.size)
-  if (omitted > 0 || (nonEmptyGroups.length > 0 && totalNotShown > 0 && used + reserve > maxChars)) {
-    const rest = Math.max(omitted, totalNotShown)
-    lines.push(`…（另有 ${String(rest)} 篇未展开；需要完整正文或更多文档请用原生 read / glob / grep 查阅本地文档库）`)
-  }
-
   let text = lines.join('\n')
   if (text.length > maxChars) {
-    const marker = '\n…（文档概况已截断，请用原生 read / glob / grep 查阅本地文档库）'
+    const marker = '\n…（文档概况已按预算压缩，请用原生 read / glob / grep 查阅本地文档库）'
     const budget = Math.max(0, maxChars - marker.length)
     let cut = text.slice(0, budget)
     const nl = cut.lastIndexOf('\n')

@@ -223,15 +223,43 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
   // ── devices / agents ──────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/devices', async (req) => {
     await clientAuth(req)
-    const r = await hub.db.query<{ id: string; name: string; platform: string; created_at: number; revoked_at: number | null; node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[] } | null }>(
-      `SELECT id, name, platform, created_at, revoked_at, node_hello FROM devices ORDER BY created_at DESC LIMIT 500`)
-    return { devices: r.rows.map((d) => ({
-      id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id),
-      presence: hub.presenceOf(d.id),
-      // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
-      tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
-      agents: d.node_hello?.agents ?? [],
-    })) }
+    const includeInternal = (req.query as Record<string, string | undefined> | undefined)?.['includeInternal'] === '1'
+    const r = await hub.db.query<{
+      id: string; name: string; platform: string; created_at: number; revoked_at: number | null;
+      info: { client?: { kind?: string }; app?: { name?: string }; internal?: boolean } | null;
+      node_hello: { agents?: unknown[]; tools?: { name: string; tier: string; description?: string }[] } | null;
+      has_device_token: boolean; has_user_client_token: boolean; has_agent_token: boolean; last_used_at: number | null;
+    }>(
+      `SELECT d.id, d.name, d.platform, d.created_at, d.revoked_at, d.info, d.node_hello,
+              COALESCE(BOOL_OR(t.role = 'device'), false) AS has_device_token,
+              COALESCE(BOOL_OR(t.role = 'client' AND NOT COALESCE(t.agent_scope, false)), false) AS has_user_client_token,
+              COALESCE(BOOL_OR(COALESCE(t.agent_scope, false)), false) AS has_agent_token,
+              MAX(t.last_used_at) AS last_used_at
+         FROM devices d
+         LEFT JOIN device_tokens t ON t.device_id = d.id
+        GROUP BY d.id
+        ORDER BY d.created_at DESC
+        LIMIT 500`)
+    const rows = includeInternal ? r.rows : r.rows.filter((d) => {
+      if (d.info?.internal === true) return false
+      // Synthetic rows created only to hold an internal Chief/Bot agent-scope token are not user devices.
+      if (d.node_hello === null && !d.has_device_token && !d.has_user_client_token && d.has_agent_token) return false
+      return true
+    })
+    return { devices: rows.map((d) => {
+      const role: 'device' | 'client' = d.node_hello !== null || d.has_device_token ? 'device' : 'client'
+      const clientKind = typeof d.info?.client?.kind === 'string' ? d.info.client.kind : undefined
+      return {
+        id: d.id, name: d.name, platform: d.platform, createdAt: d.created_at, revoked: d.revoked_at !== null, online: hub.isOnline(d.id),
+        role,
+        ...(clientKind ? { clientKind } : {}),
+        ...(typeof d.last_used_at === 'number' && Number.isFinite(d.last_used_at) ? { lastUsedAt: d.last_used_at } : {}),
+        presence: hub.presenceOf(d.id),
+        // tools = the node's own declaration (`node.hello`); tiers gate what the Chief may call (bugfix-contract §3.4).
+        tools: (d.node_hello?.tools ?? []).map((t) => ({ name: t.name, tier: t.tier, ...(t.description ? { description: t.description } : {}) })),
+        agents: d.node_hello?.agents ?? [],
+      }
+    }) }
   })
   app.post('/api/v1/devices/:id/revoke', async (req) => {
     const p = await clientAuth(req, 'full')
@@ -282,7 +310,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
       quietMinPriority: z.number().int().min(0).max(100).optional(), maxWakesPerDay: z.number().int().min(0).max(500).optional(),
       maxModelTurnsPerDay: z.number().int().min(0).max(500).optional(),
       kinds: z.record(z.string(), z.object({ enabled: z.boolean().optional(), cooldownSec: z.number().int().min(0).max(86_400).optional(), leadMin: z.number().int().min(0).max(10_080).optional() })).optional(),
-      briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), weekday: z.number().int().min(0).max(6).optional() })).optional(),
+      briefs: z.record(z.string(), z.object({ enabled: z.boolean().optional(), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(), weekday: z.number().int().min(0).max(6).optional(), dayOfMonth: z.union([z.literal('last'), z.number().int().min(1).max(28)]).optional() })).optional(),
     }), req.body ?? {})
     const { kinds, briefs, ...rest } = b
     const s = await hub.proactivity.update({ ...rest, ...(kinds ? { kinds } : {}), ...(briefs ? { briefs } : {}) })

@@ -71,23 +71,27 @@ ok('validate() of a nav doc reports E_NAV_* and `nav` is a known type', () => {
 // ---- applying the nav ------------------------------------------------------------------
 const f = (path, children) => ({ id: path, title: path, path, type: 'folder', zone: 'open', children })
 const tree = [f('inbox'), f('journal'), f('projects'), f('books'), f('fitness'), f('system'), f('secret')]
-ok('unlisted top-level directories are NOT in the nav; core + system are', () => {
+ok('applyNav keeps all real top-level directories by default; onlyMounted filters unlisted dirs', () => {
   const v = N.navView(N.defaultNavText('en'))
-  assert.deepEqual(N.applyNav(tree, v, 'en').map((x) => x.path), ['inbox', 'journal', 'projects', 'system'])
+  // Default: all real top-level directories stay visible (core/mounted first, unlisted after)
+  assert.deepEqual(N.applyNav(tree, v, 'en').map((x) => x.path), ['inbox', 'journal', 'projects', 'system', 'books', 'fitness', 'secret'])
+  // Legacy mounted-only filter remains available when opted in
+  assert.deepEqual(N.applyNav(tree, v, 'en', { onlyMounted: true }).map((x) => x.path), ['inbox', 'journal', 'projects', 'system'])
 })
 ok('mounted directories appear with label/order, by lang', () => {
   const t = doc('- fitness {label: 健身, label_en: Fitness, icon: dumbbell, order: 15}\n- books {label: 读书, order: 120}')
   const v = N.navView(t)
   assert.ok(v.ok)
   const zh = N.applyNav(tree, v, 'zh'), en = N.applyNav(tree, v, 'en')
-  assert.deepEqual(zh.map((x) => x.path), ['inbox', 'fitness', 'journal', 'projects', 'system', 'books'])
+  assert.deepEqual(zh.map((x) => x.path), ['inbox', 'fitness', 'journal', 'projects', 'system', 'books', 'secret'])
+  assert.deepEqual(N.applyNav(tree, v, 'zh', { onlyMounted: true }).map((x) => x.path), ['inbox', 'fitness', 'journal', 'projects', 'system', 'books'])
   assert.equal(zh.find((x) => x.path === 'fitness').title, '健身'); assert.equal(en.find((x) => x.path === 'fitness').title, 'Fitness')
   assert.equal(en.find((x) => x.path === 'books').title, '读书')                 // no label_en -> label
 })
-ok('a broken nav document falls back to the default (core only) and says so', () => {
+ok('a broken nav document falls back to the default order and says so', () => {
   const v = N.navView(doc('- books {label: B, icon: rocket}'))
   assert.equal(v.ok, false)
-  assert.deepEqual(N.applyNav(tree, v, 'en').map((x) => x.path), ['inbox', 'journal', 'projects', 'system'])
+  assert.deepEqual(N.applyNav(tree, v, 'en', { onlyMounted: true }).map((x) => x.path), ['inbox', 'journal', 'projects', 'system'])
   assert.equal(N.navView(undefined).ok, true)
 })
 // ---- approval --------------------------------------------------------------------------
@@ -106,12 +110,13 @@ ok('normalizeExternalPath ignores hidden/temp/non-md and strips .md', () => {
   assert.equal(F.normalizeExternalPath('./README.md'), 'README')
   for (const p of ['.git/x.md', 'a/.DS_Store', 'a/b.tmp', 'a/~$b.md', 'a/img.png', 'node_modules/x.md']) assert.equal(F.normalizeExternalPath(p), null, p)
 })
-ok('bodies without tree nodes get nodes; All files lists unmounted dirs, nav does not', () => {
+ok('bodies without tree nodes get nodes; All files lists unmounted dirs and applyNav shows all real dirs', () => {
   const base = [f('projects', [{ id: 'p1', title: 'P', path: 'projects/p1', type: 'project', zone: 'open' }]), f('system')]
   const bodies = { 'projects/p1': '# P', 'books2/a': '---\ntype: note\n---\n# Dune notes', 'books2/deep/b': 'x' }
   const docs = F.withBodyNodes(base, Object.keys(bodies), (p) => bodies[p], 'en')
   const v = N.navView(N.defaultNavText('en'))
-  assert.deepEqual(N.applyNav(docs, v, 'en').map((x) => x.path), ['projects', 'system'])
+  assert.deepEqual(N.applyNav(docs, v, 'en').map((x) => x.path), ['projects', 'system', 'books2'])
+  assert.deepEqual(N.applyNav(docs, v, 'en', { onlyMounted: true }).map((x) => x.path), ['projects', 'system'])
   const rows = F.allFileRows(docs, v)
   assert.ok(['books2', 'books2/a', 'books2/deep', 'books2/deep/b'].every((p) => rows.some((r) => r.path === p)))
   assert.equal(rows.find((r) => r.path === 'books2/a').title, 'Dune notes')

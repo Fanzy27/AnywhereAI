@@ -78,7 +78,11 @@ const emit = () => subs.forEach((f) => f())
 const subscribe = (f: () => void) => { subs.add(f); return () => { subs.delete(f) } }
 
 export const FONT_PX: Record<FontSize, string> = { sm: '14px', md: '16px', lg: '18px' }
-export const applyFontSize = (s: FontSize) => { document.documentElement.style.fontSize = FONT_PX[s] }
+export const applyFontSize = (s: FontSize) => {
+  document.documentElement.style.fontSize = FONT_PX[s]
+  if (s === 'md') delete document.documentElement.dataset.fontSize
+  else document.documentElement.dataset.fontSize = s
+}
 
 /* ---- "saved" tick ---- */
 let savedId: string | null = null

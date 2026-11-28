@@ -15,7 +15,8 @@ import { setStatusBarDark } from './native'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
-import { withBodyNodes } from './allFiles'
+import { withBodyNodes, withFolderNodes } from './allFiles'
+import { rewriteWikilinks } from '../pages/docs/userDocs'
 import { openLiveSession, useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources } from '../features/live/useLive'
 import { hubClient } from './api'
 import { isApiError } from './api/client'
@@ -105,7 +106,17 @@ interface Store extends Mock {
   putTask: (task: Task) => void
   removeTask: (id: string) => void
   documentBodies: Record<string, string>
+  /** Real Vault empty/explicit folder paths synced from Core (or localStorage in demo mode). */
+  folders: string[]
+  /** Path redirects recorded by atomic moves (`oldPath -> newPath`). */
+  redirects: Record<string, string>
   putDocumentBody: (path: string, body: string | undefined, metadata?: DocumentMeta) => void
+  /** Create a real Vault folder (persisted in Core DB + disk in live mode, localStorage in demo mode). */
+  createFolder: (path: string) => Promise<{ ok: boolean; code?: string; message?: string }>
+  /** Delete a real Vault folder (recursively deleting child docs/folders when `recursive` is true). */
+  deleteFolder: (path: string, recursive?: boolean) => Promise<{ ok: boolean; code?: string; message?: string; changesetId?: string }>
+  /** Atomically move/rename a doc (+ owned subtree) or folder, rewriting all `[[wikilinks]]` and recording redirects. */
+  moveDoc: (from: string, to: string, kind?: 'auto' | 'doc' | 'folder') => Promise<{ ok: boolean; code?: string; message?: string; moved?: { from: string; to: string }[]; updatedLinks?: string[]; changesetId?: string }>
   /** A server-confirmed body, without producing a second HTTP write. */
   hydrateDocumentBody: (path: string, body: string | undefined) => void
   /** Files that appeared outside the app (Finder / git / sync; the future vault scanner calls this). Unknown `.md` paths get a body, existing ones are left alone. Returns the new paths. */
@@ -154,28 +165,173 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
     try { if (live) return cachedLibraryBodies() ?? {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
   })
+  const [folders, setFolders] = useState<string[]>(() => {
+    if (live) return []
+    try { const v = JSON.parse(localStorage.getItem('aa.documentFolders') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
+  })
+  const [redirects, setRedirects] = useState<Record<string, string>>(() => {
+    if (live) return {}
+    try { const v = JSON.parse(localStorage.getItem('aa.documentRedirects') || '{}'); return v && typeof v === 'object' ? v as Record<string, string> : {} } catch { return {} }
+  })
+  const [deletedDemo, setDeletedDemo] = useState<string[]>(() => {
+    if (live) return []
+    try { const v = JSON.parse(localStorage.getItem('aa.documentDeleted') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] }
+  })
+  const deletedDemoRef = useRef(deletedDemo); deletedDemoRef.current = deletedDemo
+  const foldersRef = useRef(folders); foldersRef.current = folders
   const [data, setData] = useState<Mock>(() => { const l = initialLang(); const mock = live ? emptyData() : buildMock(l); return { ...mock, docs: applyDocumentMeta(withCalendarNodes(mock.docs, Object.keys(documentBodies), l), readDocumentMeta()) } })
   // The documents are the source of truth: `overridesRef` = edited/created bodies (persisted), seeds come from BODIES[lang].
   // `todos` / `events` below are a derived index of those bodies; every mutation is a patch of a doc.
   const overridesRef = useRef(documentBodies)
   const langRef = useRef(lang); langRef.current = lang
   const dataRef = useRef(data); dataRef.current = data
-  const bodyOf = useCallback((path: string): string | undefined => overridesRef.current[path] ?? (liveRef.current ? undefined : BODIES[langRef.current][path]), [])
-  const docInfos = useCallback((): DocInfo[] => docOrder(dataRef.current.docs, [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]), ...Object.keys(overridesRef.current)]), [])
+  const bodyOf = useCallback((path: string): string | undefined => {
+    if (path in overridesRef.current) return overridesRef.current[path]
+    if (liveRef.current || deletedDemoRef.current.includes(path)) return undefined
+    return BODIES[langRef.current][path]
+  }, [])
+  const docInfos = useCallback((): DocInfo[] => {
+    const del = liveRef.current ? new Set<string>() : new Set(deletedDemoRef.current)
+    const paths = [...Object.keys(liveRef.current ? {} : BODIES[langRef.current]).filter((p) => !del.has(p)), ...Object.keys(overridesRef.current)]
+    return docOrder(dataRef.current.docs, paths)
+  }, [])
   const liveIndex = useCallback(() => buildIndex(docInfos(), bodyOf), [docInfos, bodyOf])
-  const { todos, events } = useMemo(() => buildIndex(docOrder(data.docs, [...Object.keys(live ? {} : BODIES[lang]), ...Object.keys(documentBodies)]), (p) => documentBodies[p] ?? (live ? undefined : BODIES[lang][p])), [data.docs, documentBodies, lang, live])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies])
-  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta])
+  const { todos, events } = useMemo(() => {
+    const del = live ? new Set<string>() : new Set(deletedDemo)
+    const paths = [...Object.keys(live ? {} : BODIES[lang]).filter((p) => !del.has(p)), ...Object.keys(documentBodies)]
+    return buildIndex(docOrder(data.docs, paths), (p) => (p in documentBodies ? documentBodies[p] : del.has(p) || live ? undefined : BODIES[lang][p]))
+  }, [data.docs, documentBodies, deletedDemo, lang, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentBodies', JSON.stringify(documentBodies)) } catch {} }, [documentBodies, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentMeta', JSON.stringify(documentMeta)) } catch {} }, [documentMeta, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentFolders', JSON.stringify(folders)) } catch {} }, [folders, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentRedirects', JSON.stringify(redirects)) } catch {} }, [redirects, live])
+  useEffect(() => { if (live) return; try { localStorage.setItem('aa.documentDeleted', JSON.stringify(deletedDemo)) } catch {} }, [deletedDemo, live])
   /** Apply a document change locally (state + persisted bodies). Everything else goes through `putDocumentBody`, which also hands the change to the DocBackend. */
   const putLocal = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => {
     const next = { ...overridesRef.current }; if (body === undefined) delete next[path]; else next[path] = body
     overridesRef.current = next; setDocumentBodies(next)
+    if (!liveRef.current) {
+      if (body === undefined) {
+        if (!deletedDemoRef.current.includes(path)) { const d = [...deletedDemoRef.current, path]; deletedDemoRef.current = d; setDeletedDemo(d) }
+      } else if (deletedDemoRef.current.includes(path)) {
+        const d = deletedDemoRef.current.filter((x) => x !== path); deletedDemoRef.current = d; setDeletedDemo(d)
+      }
+    }
     const change = { [path]: metadata ?? { updatedAt: localIso(clockNow()), by: 'human' as const } }
     setDocumentMeta((current) => ({ ...current, ...change }))
     setData((current) => ({ ...current, docs: body === undefined ? removeDocNode(current.docs, path) : applyDocumentMeta(withCalendarNodes(current.docs, [path], langRef.current), change) }))
   }, [])
   // DocBackend seam: demo mode = localBackend (docSync.push is a no-op, behaviour unchanged); live mode = POST /docs/commit (features/live/docSync.ts)
   const putDocumentBody = useCallback((path: string, body: string | undefined, metadata?: DocumentMeta) => { putLocal(path, body, metadata); docSync.push(path, body) }, [putLocal])
+
+  const createFolder = useCallback(async (rawPath: string): Promise<{ ok: boolean; code?: string; message?: string }> => {
+    const clean = rawPath.trim().replace(/^\/+|\/+$/g, '')
+    if (!clean || clean === 'system' || clean.startsWith('system/')) return { ok: false, code: 'E_VALIDATION', message: 'invalid folder path' }
+    if (liveRef.current) {
+      try {
+        const r = await docSync.createFolder(clean)
+        return r.ok ? { ok: true } : { ok: false, code: r.code, message: r.message }
+      } catch (e) {
+        return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
+      }
+    }
+    const segs = clean.split('/')
+    const toAdd: string[] = []
+    for (let i = 1; i <= segs.length; i++) toAdd.push(segs.slice(0, i).join('/'))
+    const next = [...new Set([...foldersRef.current, ...toAdd])].sort()
+    foldersRef.current = next; setFolders(next)
+    return { ok: true }
+  }, [])
+
+  const deleteFolder = useCallback(async (rawPath: string, recursive = false): Promise<{ ok: boolean; code?: string; message?: string; changesetId?: string }> => {
+    const clean = rawPath.trim().replace(/^\/+|\/+$/g, '')
+    const CORE = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system']
+    if (!clean || CORE.includes(clean) || clean.startsWith('system/')) return { ok: false, code: 'E_CORE_LOCKED', message: 'core directory cannot be deleted' }
+    if (liveRef.current) {
+      try {
+        const r = await docSync.deleteFolder(clean, recursive)
+        return r.ok ? { ok: true, changesetId: r.changesetId } : { ok: false, code: r.code, message: r.message }
+      } catch (e) {
+        return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
+      }
+    }
+    const prefix = `${clean}/`
+    const allPaths = [...new Set([...Object.keys(BODIES[langRef.current]).filter((p) => !deletedDemoRef.current.includes(p)), ...Object.keys(overridesRef.current)])]
+    const childDocs = allPaths.filter((p) => p.startsWith(prefix))
+    const childFolders = foldersRef.current.filter((f) => f === clean || f.startsWith(prefix))
+    if (!recursive && (childDocs.length > 0 || childFolders.some((f) => f !== clean))) return { ok: false, code: 'E_CONFLICT', message: 'folder is not empty' }
+    for (const p of childDocs) putLocal(p, undefined)
+    const next = foldersRef.current.filter((f) => f !== clean && !f.startsWith(prefix))
+    foldersRef.current = next; setFolders(next)
+    setData((current) => ({ ...current, docs: removeDocNode(current.docs, clean) }))
+    return { ok: true }
+  }, [putLocal])
+
+  const moveDoc = useCallback(async (rawFrom: string, rawTo: string, kind: 'auto' | 'doc' | 'folder' = 'auto'): Promise<{ ok: boolean; code?: string; message?: string; moved?: { from: string; to: string }[]; updatedLinks?: string[]; changesetId?: string }> => {
+    const from = rawFrom.trim().replace(/^\/+|\/+$/g, '')
+    const to = rawTo.trim().replace(/^\/+|\/+$/g, '')
+    if (!from || !to || from === to) return { ok: false, code: 'E_VALIDATION', message: 'invalid move path' }
+    if (to.startsWith(from + '/')) return { ok: false, code: 'E_MOVE_CYCLE', message: 'cannot move into own subtree' }
+    if (liveRef.current) {
+      try {
+        const r = await docSync.move(from, to, kind)
+        return r.ok ? { ok: true, moved: r.moved, updatedLinks: r.updatedLinks, changesetId: r.changesetId } : { ok: false, code: r.code, message: r.message }
+      } catch (e) {
+        return { ok: false, code: isApiError(e) ? e.code : 'E_NETWORK', message: e instanceof Error ? e.message : String(e) }
+      }
+    }
+    // Demo mode: atomic in-memory move + full wikilink rewrite
+    const CORE = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system']
+    if (from.split('/')[0] === 'system' || to.split('/')[0] === 'system' || CORE.includes(from)) return { ok: false, code: 'E_CORE_LOCKED', message: 'core path locked' }
+    const del = new Set(deletedDemoRef.current)
+    const allPaths = [...new Set([...Object.keys(BODIES[langRef.current]).filter((p) => !del.has(p)), ...Object.keys(overridesRef.current)])]
+    const prefix = `${from}/`
+    const srcDocs = allPaths.filter((p) => (kind !== 'folder' && p === from) || p.startsWith(prefix))
+    const srcFolders = foldersRef.current.filter((f) => f === from || f.startsWith(prefix))
+    if (srcDocs.length === 0 && srcFolders.length === 0) return { ok: false, code: 'E_DOC_NOT_FOUND', message: 'not found' }
+    const remap = (p: string) => (p === from ? to : `${to}${p.slice(from.length)}`)
+    const moved = srcDocs.map((p) => ({ from: p, to: remap(p) }))
+    const srcSet = new Set(srcDocs)
+    const existingSet = new Set(allPaths)
+    if (moved.some((m) => existingSet.has(m.to) && !srcSet.has(m.to))) return { ok: false, code: 'E_MOVE_EXISTS', message: 'target already exists' }
+    const rewriteMap = new Map(moved.map((m) => [m.from, m.to]))
+    const snapshots = new Map<string, string>()
+    for (const p of srcDocs) { const b = bodyOf(p); if (b !== undefined) snapshots.set(p, b) }
+    for (const m of moved) putLocal(m.from, undefined)
+    for (const m of moved) {
+      const oldBody = snapshots.get(m.from) ?? ''
+      putLocal(m.to, rewriteWikilinks(oldBody, rewriteMap))
+    }
+    const updatedLinks: string[] = []
+    for (const p of allPaths) {
+      if (srcSet.has(p)) continue
+      const b = bodyOf(p); if (!b) continue
+      const nextB = rewriteWikilinks(b, rewriteMap)
+      if (nextB !== b) { putLocal(p, nextB); updatedLinks.push(p) }
+    }
+    if (srcFolders.length > 0) {
+      const kept = foldersRef.current.filter((f) => f !== from && !f.startsWith(prefix))
+      const added: string[] = []
+      for (const f of srcFolders) {
+        const mapped = remap(f)
+        const segs = mapped.split('/')
+        for (let i = 1; i <= segs.length; i++) added.push(segs.slice(0, i).join('/'))
+      }
+      const nextF = [...new Set([...kept, ...added])].sort()
+      foldersRef.current = nextF; setFolders(nextF)
+    }
+    if (moved.length > 0) {
+      setRedirects((prev) => {
+        const next = { ...prev }
+        for (const m of moved) {
+          for (const [k, v] of Object.entries(next)) if (v === m.from) next[k] = m.to
+          next[m.from] = m.to
+        }
+        return next
+      })
+    }
+    return { ok: true, moved, updatedLinks }
+  }, [bodyOf, putLocal])
   const syncExternalFiles = useCallback((files: ExternalFile[]): string[] => {
     const added: string[] = []
     for (const f of files) {
@@ -272,10 +428,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     namespace.current = hub; docSync.reset()
     // a hub we have seen before paints its last accepted library at once; hydrate() then brings it up to date
     const cached = live ? cachedLibraryBodies() ?? {} : {}
-    overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({})
+    overridesRef.current = cached; setDocumentBodies(cached); setDocumentMeta({}); setFolders([]); setRedirects({})
     setData(() => { const mock = live ? emptyData() : buildMock(langRef.current); return { ...mock, docs: withCalendarNodes(mock.docs, Object.keys(cached), langRef.current) } })
   }, [hub])
-  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
+  useEffect(() => { docSync.attach({ putLocal: (p, b) => putLocal(p, b), setFolders, setRedirects, bodyOf, paths: () => Object.keys(overridesRef.current), lang: () => langRef.current, toast, t: tr }) }, [putLocal, bodyOf, toast, tr])
   useEffect(() => { if (!hub) return; return docSync.startLibrary() }, [hub])
 
   const removeInbox = useCallback((id: string) => {
@@ -333,7 +489,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const stopAll = useCallback(() => { setData((d) => ({ ...d, agents: d.agents.map((a) => (a.state === 'offline' ? a : { ...a, state: 'idle', doing: undefined })), sessions: d.sessions.map((s) => s.state !== 'archived' ? { ...s, state: 'idle', queued: 0 } : s), tasks: d.tasks.map((task) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(task.state) ? { ...task, state: 'paused' } : task) })); toast(tr('toast.stoppedAll')) }, [toast, tr])
   /** New todo → a task line. Destination: the project's doc when `project` names an existing project doc, else `inbox/tasks` (created if absent). Returns the undo. */
   const createTodo = useCallback((todo: TodoItem): (() => void) | null => {
-    const proj = todo.project ? docInfos().find((d) => d.type === 'project' && d.title === todo.project && bodyOf(d.path) !== undefined) : undefined
+    const proj = (todo.projectPath || todo.project)
+      ? docInfos().find((d) => d.type === 'project' && (d.path === todo.projectPath || d.path === todo.project || d.title === todo.project) && bodyOf(d.path) !== undefined)
+      : undefined
     const path = proj?.path ?? INBOX_TASKS
     const defaultProject = defaultProjectOf(proj)
     return editDocs([{ path, create: () => `---\ntype: tasks\ncreated: ${localIso(clockNow()).slice(0, 10)}\n---\n# ${tr('capture.inboxDoc')}\n\n## ${langRef.current === 'zh' ? '待办' : 'Tasks'}\n`, update: (md) => appendTodo(md, todo, { defaultProject }), inverse: (md) => removeTodo(md, todo.id, { docPath: path, defaultProject }) }])
@@ -563,16 +721,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     editDocs(liveIndex().todos.filter((x) => x.activeSessionId === sessionId).map((x) => todoEdit(x, { resultSummary: on ? msg.text : undefined })))
   }, [liveIndex, editDocs, todoEdit])
 
-  const visibleDocs = useMemo(() => live
-    ? withBodyNodes([], Object.keys(documentBodies), (p) => documentBodies[p], lang)
-    : withBodyNodes(data.docs, Object.keys(documentBodies), (p) => documentBodies[p] ?? BODIES[lang][p], lang), [live, data.docs, documentBodies, lang])
+  const visibleDocs = useMemo(() => {
+    const prune = (nodes: DocNode[], del: Set<string>): DocNode[] =>
+      nodes.filter((n) => !del.has(n.path)).map((n) => (n.children ? { ...n, children: prune(n.children, del) } : n))
+    if (live) {
+      const withBodies = withBodyNodes([], Object.keys(documentBodies), (p) => documentBodies[p], lang)
+      return withFolderNodes(withBodies, folders)
+    }
+    const del = new Set(deletedDemo)
+    const base = del.size ? prune(data.docs, del) : data.docs
+    const withBodies = withBodyNodes(base, Object.keys(documentBodies), (p) => documentBodies[p] ?? (del.has(p) ? undefined : BODIES[lang][p]), lang)
+    return withFolderNodes(withBodies, folders)
+  }, [live, data.docs, documentBodies, folders, deletedDemo, lang])
   const value: Store = useMemo(() => ({
     ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:liveAgents.data,sessions:liveSessions.data,tasks:[],inbox:[],chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
-    putEvent, putTask, removeTask, documentBodies, putDocumentBody, hydrateDocumentBody: putLocal, syncExternalFiles,
+    putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, putDocumentBody, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,liveAgents.data,liveSessions.data,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

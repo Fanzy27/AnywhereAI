@@ -115,3 +115,31 @@ test('validateDocBody accepts review-week, review-month, memory and returns exac
   assert.match(missing[0]!.expected, /近期日志/)
   assert.match(missing[0]!.fix, /近期日志/)
 })
+
+test('memory.md Vault Atlas nests sub-projects under their parent project instead of listing them as top-level projects', async () => {
+  const env = await makeEnv()
+  try {
+    const deps = { db: env.db }
+    const write = async (path: string, body: string) => {
+      const r = await commit({ session: 'ui', source: 'human', lang: 'zh', writes: [{ path, body }], deletes: [], docScope: [] }, deps)
+      assert.equal(r.ok, true, JSON.stringify(r))
+    }
+    const proj = (title: string, nextStep: string) => [
+      '---', 'type: project', 'created: 2026-11-28', 'status: 进行中', '---',
+      `# ${title}`, '', '## 目标', '目标说明。', '', '## 下一步', `1. ${nextStep}`, '', '## 待办', '- [ ] 任务', '', '## 近期日志', '- 2026-11-28 立项。',
+    ].join('\n')
+
+    await write('projects/parent-rl', proj('父项目 RL', '推进整体实验'))
+    await write('projects/parent-rl/sub-variance', proj('子项目 降方差', '跑对照基线'))
+    await write('projects/parent-rl/sub-variance/log', '---\ntype: project-log\ncreated: 2026-11-28\n---\n# 降方差实验日志\n\n## 日志\n- 2026-11-28 首轮记录。\n')
+
+    await syncMemoryAtlas(deps, { createIfMissing: true })
+    const mem = await getDoc(env.db, MEMORY_PATH)
+    assert.ok(mem)
+    assert.ok(mem.body.includes('- [[projects/parent-rl|父项目 RL]]'), 'parent renders at top level')
+    assert.ok(mem.body.includes('  - [[projects/parent-rl/sub-variance|子项目 降方差]]'), 'sub-project renders nested under parent')
+    assert.ok(!mem.body.includes('\n- [[projects/parent-rl/sub-variance|'), 'sub-project must not appear as top-level bullet')
+  } finally {
+    await env.close()
+  }
+})

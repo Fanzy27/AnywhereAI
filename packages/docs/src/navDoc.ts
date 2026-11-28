@@ -210,15 +210,26 @@ export function navView(md: string | undefined): NavView {
 export const topDir = (path: string) => path.split('/')[0]
 export const isMounted = (view: NavView, path: string) => view.shown.has(topDir(path))
 
+export interface ApplyNavOpts {
+  /** When true, hide top-level folders not listed in `system/nav`. Default false so the sidebar mirrors all real vault directories 1:1. */
+  onlyMounted?: boolean
+}
+
 /**
- * The navigation tree: top-level folders listed in the nav (core, system, mounted), ordered by `order` then name, labelled by `label` / `label_en`.
- * Top-level folders NOT listed are dropped (they stay in the vault: search, links and "All files" still see them). Top-level documents stay.
+ * The navigation tree: orders and labels top-level folders according to `system/nav` (core, system, mounted).
+ * By default every real top-level directory is kept visible (unlisted directories follow configured ones alphabetically),
+ * so the sidebar always stays aligned with the physical vault directory tree. Pass `{ onlyMounted: true }` for legacy filtering.
  */
-export function applyNav(docs: DocNode[], view: NavView, lang: Lang): DocNode[] {
-  const rank = (n: DocNode) => (n.type === 'folder' ? view.shown.get(n.path)?.order ?? 100 : 1000)
+export function applyNav(docs: DocNode[], view: NavView, lang: Lang, opts: ApplyNavOpts = {}): DocNode[] {
+  const rank = (n: DocNode) => {
+    if (n.type !== 'folder') return 1000
+    const entry = view.shown.get(n.path)
+    if (entry) return entry.order
+    return 500
+  }
   const title = (n: DocNode) => { const s = view.shown.get(n.path); return (lang === 'en' ? s?.label_en ?? s?.label : s?.label) ?? n.title }
   return docs
-    .filter((n) => n.type !== 'folder' || view.shown.has(n.path))
+    .filter((n) => !opts.onlyMounted || n.type !== 'folder' || view.shown.has(n.path))
     .map((n) => (n.type === 'folder' && view.shown.get(n.path)?.label ? { ...n, title: title(n) } : n))
     .map((n, i) => ({ n, i }))
     .sort((a, b) => rank(a.n) - rank(b.n) || (rank(a.n) === 1000 ? a.i - b.i : a.n.title.localeCompare(b.n.title)))
