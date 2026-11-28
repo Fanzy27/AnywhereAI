@@ -220,3 +220,16 @@ export function installBackButton() {
     void app.minimizeApp?.()
   })
 }
+
+/** Mobile (Capacitor): listen for incoming `anywhereai://` deep links (`appUrlOpen`). */
+export function onNativeDeepLink(cb: (url: string) => void): () => void {
+  const app = cap('App')
+  if (!app?.addListener) return () => {}
+  let sub: Promise<{ remove: () => void }> | undefined
+  try {
+    sub = Promise.resolve(app.addListener('appUrlOpen', (e: { url?: string }) => {
+      if (typeof e?.url === 'string' && e.url.trim()) cb(e.url.trim())
+    }))
+  } catch { return () => {} }
+  return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }
+}

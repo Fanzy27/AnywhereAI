@@ -121,6 +121,10 @@ export interface Session {
   permissionMode?: 'read' | 'write' | 'full'
   /** Reason of the latest finished turn: the list renders cancelled/error as interrupted. */
   lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'
+  /** Visibility/privacy level from the hub (normal | private | sensitive). */
+  privacy?: 'normal' | 'private' | 'sensitive'
+  /** Latest non-empty message preview (privacy='normal' only). */
+  lastPreview?: string
   taskId?: string
   lastAt: string
   queued?: number                   // messages waiting for the current turn to finish

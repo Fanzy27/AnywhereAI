@@ -35,7 +35,9 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
   includeWorker?: boolean | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason`
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason, last_preview`
+
+const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
 
 /** One open approval/question, resolved from the durable session row plus its `app_request` events (bugfix-contract §3.3). */
 export interface InboxItem {
@@ -52,6 +54,7 @@ export interface InboxItem {
 export class SessionStore {
   private readonly lanes = new KeyedQueue()
   private readonly listeners = new Set<StoreListener>()
+  private readonly textStreams = new Map<string, { messageId?: string | undefined; buf: string }>()
   private readonly now: () => number
   readonly stats = { appended: 0, duplicates: 0, appendBatches: 0 }
 
@@ -116,10 +119,12 @@ export class SessionStore {
         const adopt = engineTitle !== undefined && curSource !== 'user' && (incomingSource === 'engine' || incomingSource === 'auto' || curSource === 'default' || curSource === 'auto')
         const title = incomingSource === 'user' ? m.title : adopt ? (engineTitle as string) : cur.title
         const titleSource: TitleSource = incomingSource === 'user' ? 'user' : adopt ? (incomingSource === 'auto' ? 'auto' : 'engine') : curSource
+        const nextPrivacy = m.privacy ?? cur.privacy
         await c.query(
           `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), engine_ref=COALESCE($6,engine_ref), task_id=COALESCE($7,task_id), privacy=$8,
+                  last_preview=CASE WHEN $8 = 'normal' THEN last_preview ELSE NULL END,
                   model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12), worker=worker OR $13 WHERE id=$1`,
-          [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, m.privacy ?? cur.privacy,
+          [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, nextPrivacy,
             m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at, m.worker === true])
       }
       if(m.noProject!==undefined)await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1',[m.id,m.noProject])
@@ -260,6 +265,7 @@ export class SessionStore {
         // 2) assign seq + fold derived state
         const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: [...cur.pending_requests], lastTurnReason: (cur.last_turn_reason as DerivedState['lastTurnReason']) ?? null }
         let seq = cur.last_seq
+        let nextPreview: string | null = cur.privacy === 'normal' ? (cur.last_preview ?? null) : null
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
         for (const d of toInsert) {
@@ -274,6 +280,32 @@ export class SessionStore {
             reason: (d as { reason?: unknown }).reason,
             outcome: (d as { outcome?: unknown }).outcome,
           })
+          if (cur.privacy === 'normal' && d.agentPath.length === 0) {
+            if (d.kind === 'turn_started' || d.kind === 'tool_call_started') {
+              this.textStreams.delete(sessionId)
+            } else if (d.kind === 'user_message') {
+              this.textStreams.delete(sessionId)
+              const p = collapsePreview(d.input)
+              if (p !== '') nextPreview = p
+              else if (d.attachments?.length) {
+                const ap = collapsePreview(d.attachments.map((a) => `[${a.name}]`).join(' '))
+                if (ap !== '') nextPreview = ap
+              }
+            } else if (d.kind === 'text_delta') {
+              let st = this.textStreams.get(sessionId)
+              if (!st || (d.messageId !== undefined && st.messageId !== undefined && st.messageId !== d.messageId)) {
+                st = { messageId: d.messageId, buf: '' }
+              } else if (d.messageId !== undefined && st.messageId === undefined) {
+                st.messageId = d.messageId
+              }
+              if (st.buf.length < 600) st.buf += d.text
+              this.textStreams.set(sessionId, st)
+              const p = collapsePreview(st.buf)
+              if (p !== '') nextPreview = p
+            } else if (d.kind === 'turn_ended') {
+              this.textStreams.delete(sessionId)
+            }
+          }
           events.push({ ...(d as object), seq } as unknown as SessionEvent)
         }
         await c.query(
@@ -293,11 +325,11 @@ export class SessionStore {
         const nextLastTurnReason = ds.lastTurnReason ?? null
         await c.query(
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
-                  last_turn_reason=$9,
+                  last_turn_reason=$9, last_preview=$11,
                   title=CASE WHEN $10::text IS NULL THEN title ELSE $10::text END,
                   title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END WHERE id=$1`,
-          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null])
-        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason,
+          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview])
+        const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
           ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
         return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined }
       })
@@ -470,7 +502,8 @@ export class SessionStore {
       const s = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!s) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       await c.query(`DELETE FROM session_events WHERE session_id=$1`, [sessionId])
-      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL WHERE id=$1`, [sessionId])
+      await c.query(`UPDATE sessions SET reset_seq=last_seq, turn_active=false, turn_count=0, pending_requests='[]', last_source=NULL, last_turn_reason=NULL, last_preview=NULL WHERE id=$1`, [sessionId])
+      this.textStreams.delete(sessionId)
       return s.last_seq
     }))
     this.emit('onReset', sessionId, resetSeq)

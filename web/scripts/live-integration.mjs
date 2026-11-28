@@ -5,6 +5,8 @@
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createECDH, randomBytes } from 'node:crypto'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import { fileURLToPath } from 'node:url'
 
@@ -12,7 +14,7 @@ const load = async (rel) => {
   const out = await build({ entryPoints: [fileURLToPath(new URL(rel, import.meta.url))], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent' })
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
-const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts')
+const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts'), ATT = await load('../src/lib/api/attachments.ts')
 const proto = await P.loadProtocol()
 const Nav = await load('../../packages/docs/src/navDoc.ts')
 
@@ -51,7 +53,17 @@ try {
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws')) })
   const pend = new Map(); let id = 1
   const deviceAnswers = []
+  const deliveredMessages = []
   ws.onmessage = (m) => { const f = JSON.parse(m.data)
+    if (f.type === 'request' && f.method === 'node.session.send') {
+      deliveredMessages.push(f.params)
+      if (f.params.attachments?.length) {
+        ws.send(JSON.stringify({ type: 'response', id: f.id, ok: true, result: { sessionId: f.params.sessionId, inputId: f.params.inputId, landed: 'prompt', queued: false } }))
+      } else {
+        ws.send(JSON.stringify({ type: 'response', id: f.id, ok: false, error: { code: 'E_INPUT_REJECTED', message: 'no deliver handler' } }))
+      }
+      return
+    }
     if (f.type === 'request' && f.method === 'node.session.answer') { deviceAnswers.push(f.params); ws.send(JSON.stringify({ type: 'response', id: f.id, ok: true, result: { accepted: true } })); void rpc('core.events.append', { sessionId: f.params.sessionId, events: [{ sessionId: f.params.sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'ans', seq: 1000 + deviceAnswers.length, index: 0 }, kind: 'app_resolved', requestId: f.params.requestId, by: f.params.by, ...(f.params.decision ? { decision: f.params.decision } : {}), ...(f.params.optionId ? { optionId: f.params.optionId } : {}) }] }); return }
     if (f.type === 'response') { const p = pend.get(f.id); pend.delete(f.id); f.ok ? p.res(f.result) : p.rej(Object.assign(new Error(f.error.message), { code: f.error.code })) } }
   const rpc = (method, params) => new Promise((res, rej) => {
@@ -158,6 +170,84 @@ try {
   const again = await http.commit({ path: 'system/nav', body: NAV, lang: 'en', approvalToken: token })
   assert.equal(again.ok, true); assert.equal((await http.get('system/nav')).body, NAV)
   ok('docs: valid system/nav requires approval → /docs/approvals → persisted recommit')
+
+  // Iteration 2: SessionMeta.lastPreview
+  const sessList = await web.get('/api/v1/sessions')
+  const itSess = sessList.sessions.find((s) => s.id === SID)
+  assert.ok(itSess && itSess.lastPreview === 'Hello world', 'SessionMeta.lastPreview populated: ' + itSess?.lastPreview)
+  assert.equal(Mp.mapSession(itSess).lastPreview, 'Hello world')
+  ok('Iteration 2: SessionMeta.lastPreview returned by GET /sessions and mapped')
+
+  // Iteration 2: attachment upload -> attachment-only message -> authenticated download
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+  const uploaded = await ATT.uploadAttachment(new Blob([pngBytes], { type: 'image/png' }), {
+    name: '截图 test.png',
+    kind: 'image',
+    mediaType: 'image/png',
+    sessionId: SID,
+    client: web,
+  })
+  assert.ok(uploaded.id.startsWith('att_') && uploaded.ref === `/api/v1/attachments/${uploaded.id}`)
+  const sendAttRes = await web.post(`/api/v1/sessions/${SID}/messages`, {
+    text: '',
+    when: 'now',
+    inputId: crypto.randomUUID(),
+    attachments: [uploaded],
+  })
+  assert.equal(sendAttRes.landed, 'prompt')
+  const lastDelivered = deliveredMessages.at(-1)
+  assert.ok(lastDelivered?.attachments?.length === 1 && lastDelivered.attachments[0].ref === uploaded.ref)
+  const dlOk = await fetch(web.urlOf(uploaded.ref), { headers: { authorization: `Bearer ${web.connection().token}` } })
+  assert.equal(dlOk.status, 200)
+  assert.deepEqual(Buffer.from(await dlOk.arrayBuffer()), pngBytes)
+  const dlNoAuth = await fetch(web.urlOf(uploaded.ref))
+  assert.equal(dlNoAuth.status, 401)
+  ok('Iteration 2: attachment upload, attachment-only message delivery, and authenticated download')
+
+  // Iteration 2: Web Push VAPID key, subscribe, list, patch, test delivery, delete
+  const pushReceived = []
+  const pushServer = createHttpServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      pushReceived.push({ headers: req.headers, body: Buffer.concat(chunks) })
+      res.writeHead(201)
+      res.end('ok')
+    })
+  })
+  await new Promise((r) => pushServer.listen(0, '127.0.0.1', r))
+  const pushPort = pushServer.address().port
+  try {
+    const { publicKey } = await web.get('/api/v1/push/vapid-public-key')
+    assert.ok(typeof publicKey === 'string' && publicKey.length >= 80)
+    const ecdh = createECDH('prime256v1')
+    ecdh.generateKeys()
+    const p256dh = ecdh.getPublicKey(null, 'uncompressed').toString('base64url')
+    const auth = randomBytes(16).toString('base64url')
+    const subRes = await web.post('/api/v1/push/subscriptions', {
+      endpoint: `http://127.0.0.1:${pushPort}/push/sub1`,
+      keys: { p256dh, auth },
+      label: 'IT Browser',
+      kinds: { waiting_user: true, proposal: false },
+    })
+    assert.ok(subRes.subscription.id.startsWith('psub_'))
+    const listed = await web.get('/api/v1/push/subscriptions')
+    assert.ok(listed.subscriptions.some((s) => s.id === subRes.subscription.id))
+    const patched = await web.patch(`/api/v1/push/subscriptions/${subRes.subscription.id}`, { kinds: { waiting_user: true, proposal: true } })
+    assert.equal(patched.subscription.kinds.proposal, true)
+    const testRes = await web.post('/api/v1/push/test', { subscriptionId: subRes.subscription.id })
+    assert.equal(testRes.sent, 1)
+    assert.equal(testRes.failed, 0)
+    assert.equal(pushReceived.length, 1)
+    assert.match(String(pushReceived[0].headers.authorization), /^vapid t=/)
+    assert.equal(pushReceived[0].headers['content-encoding'], 'aes128gcm')
+    const delRes = await web.delete(`/api/v1/push/subscriptions/${subRes.subscription.id}`)
+    assert.equal(delRes.removed, true)
+    ok('Iteration 2: Web Push VAPID key, subscribe, list, patch, test delivery, delete')
+  } finally {
+    await new Promise((r) => pushServer.close(r))
+  }
+
   ws.close()
   console.log(`\n${n} integration checks passed`)
 } catch (e) { console.error('FAILED:', e); process.exitCode = 1 } finally { await stop() }

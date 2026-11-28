@@ -86,7 +86,10 @@ export const EVENT_BODY_SCHEMAS = [
     evidence: z.enum(['acknowledged', 'turn_item', 'conversation']),
     /** hub: who injected it (OAR origin; `automation`+source `chief` shows as "Chief →"). */
     origin: InputOriginSchema.optional(),
-    attachments: z.array(looseObject({ id: Id, name: z.string().max(500), kind: z.enum(['image', 'file', 'paste']), size: z.number().min(0).optional() })).max(50).optional(),
+    attachments: z.array(looseObject({
+      id: Id, name: z.string().max(500), kind: z.enum(['image', 'file', 'paste']),
+      mediaType: z.string().max(100).optional(), size: z.number().min(0).optional(), ref: z.string().max(2_000).optional(),
+    })).max(50).optional(),
   }),
   looseObject({ kind: k('turn_started'), requestId: Id.optional(), input: LongText.optional(), /** hub-assigned turn number */ turn: z.number().int().min(0).optional() }),
   looseObject({ kind: k('turn_active'), inputId: Id.optional() }),

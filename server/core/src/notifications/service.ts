@@ -1,22 +1,58 @@
 /** Durable user-facing notifications (P0-4). */
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
+import type { PushService, WebPushKind } from '../push/service.ts'
 
 export interface NotificationView { id: number; kind: string; title: string; body: string; ref: string | null; priority: number; agentId: string | null; createdAt: number; readAt: number | null }
-export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number }
+export interface CreateNotification { kind: string; title: string; body: string; ref?: string; priority?: number; agentId?: string; expiresAt?: number; dedupeKey?: string }
+
+const PUSH_NOTIFICATION_KINDS = new Set([
+  'task_review', 'reminder_due', 'task_failed', 'calendar_soon', 'todo_due',
+  'approval_waiting', 'agent_stuck', 'task_stall',
+  'morning_brief', 'evening_brief', 'weekly_review', 'monthly_review', 'report_handoff',
+])
+
+function mapPushNotification(n: CreateNotification): { kind: WebPushKind; url: string } {
+  if (n.kind === 'task_review') return { kind: 'task_review', url: '#/inbox' }
+  if (n.kind === 'reminder_due') return { kind: 'reminder_due', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/today' }
+  if (n.kind === 'calendar_soon' || n.kind === 'todo_due') return { kind: 'notice', url: '#/today' }
+  if (n.kind === 'approval_waiting') return { kind: 'waiting_user', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/inbox' }
+  return { kind: 'notice', url: n.ref?.startsWith('ses_') ? `#/chat/${n.ref}` : '#/settings/notifications' }
+}
 
 export class Notifications {
   private readonly db: Db
   private readonly log: Log
   private readonly now: () => number
-  constructor(db: Db, log: Log, now: () => number = Date.now) { this.db = db; this.log = log; this.now = now }
+  private push: PushService | undefined
+  constructor(db: Db, log: Log, now: () => number = Date.now, push?: PushService) { this.db = db; this.log = log; this.now = now; this.push = push }
+
+  setPush(push: PushService | undefined): void { this.push = push }
 
   async create(n: CreateNotification): Promise<number> {
+    const now = this.now()
     const r = await this.db.query<{ id: number }>(
       `INSERT INTO user_notifications(kind,title,body,ref,priority,agent_id,created_at,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [n.kind, n.title.slice(0, 500), n.body.slice(0, 4_000), n.ref ?? null, n.priority ?? 50, n.agentId ?? null, this.now(), n.expiresAt ?? null])
+      [n.kind, n.title.slice(0, 500), n.body.slice(0, 4_000), n.ref ?? null, n.priority ?? 50, n.agentId ?? null, now, n.expiresAt ?? null])
     const id = Number(r.rows[0]?.id)
+    if (this.push && PUSH_NOTIFICATION_KINDS.has(n.kind)) {
+      const mapped = mapPushNotification(n)
+      const priority = n.priority ?? 50
+      this.push.dispatchAsync({
+        payload: {
+          title: n.title.slice(0, 120),
+          body: n.body.slice(0, 240),
+          kind: mapped.kind,
+          tag: `notif:${String(id)}`,
+          url: mapped.url,
+          priority,
+          ts: now,
+        },
+        dedupeKey: n.dedupeKey ?? `push:notif:${String(id)}`,
+        urgency: priority >= 80 ? 'high' : 'normal',
+      })
+    }
     // P2-5: optional external channel (generic webhook). Fire-and-forget; a broken hook must never fail the durable row.
     const hook = process.env.AA_NOTIFY_WEBHOOK?.trim()
     if (hook !== undefined && hook !== '') {

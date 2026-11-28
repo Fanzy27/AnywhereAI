@@ -1,6 +1,6 @@
 /** Settings > Server: status-first hub connection, Agent-driven server setup, quick join via connection code, and folded advanced controls. */
 import { useEffect, useRef, useState } from 'react'
-import { Link2, Unplug, Wrench } from 'lucide-react'
+import { ClipboardPaste, Link2, Unplug, Wrench } from 'lucide-react'
 import { Check, ChevronDown, Globe, Plug, RefreshCw, AiMark } from '../../ui/icons'
 import { useStore } from '../../lib/store'
 import { Button, Card, Pill, ScanCodeButton, cx } from '../../ui'
@@ -10,7 +10,7 @@ import { clearHub, hubClient, normalizeHubUrl, setHub, useHub } from '../../lib/
 import { HubClient, isApiError } from '../../lib/api/client'
 import { errText } from '../../features/live/errors'
 import { docSync } from '../../features/live/docSync'
-import { parseConnectionCode, exchangeConnectionCode } from '../../lib/api/join'
+import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
 import { setupValue } from '../../lib/setup'
 import { AgentSetupChat } from './AgentSetupChat'
 
@@ -21,8 +21,29 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
   const hub = useHub()
   const { toast } = useStore()
   const [joinCode, setJoinCode] = useState('')
+  const joinCodeRef = useRef<HTMLTextAreaElement | null>(null)
   const [joinName, setJoinName] = useState(() => (typeof navigator !== 'undefined' && /Mac/.test(navigator.userAgent) ? 'Mac' : ''))
   const [joinBusy, setJoinBusy] = useState(false)
+
+  useEffect(() => {
+    const initial = consumePendingConnectCode()
+    if (initial) setJoinCode(initial)
+    return subscribePendingConnectCode((next) => setJoinCode(next))
+  }, [])
+
+  const pasteJoinCode = async () => {
+    try {
+      const text = await navigator.clipboard?.readText?.()
+      if (typeof text === 'string' && text.trim()) {
+        setJoinCode(text.trim())
+        return
+      }
+      toast(t('scan.pasteEmpty'))
+    } catch {
+      toast(t('scan.pasteDenied'))
+    }
+    joinCodeRef.current?.focus()
+  }
 
   const [url, setUrl] = useState(hub?.url === '' ? '/' : hub?.url ?? '')
   const [publicUrl, setPublicUrl] = useState<string | undefined>(undefined)
@@ -217,6 +238,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           <label className="agent-setup-field">
             <span className="field-label">{t('first.join.label')}</span>
             <textarea
+              ref={joinCodeRef}
               className="textarea"
               rows={2}
               value={joinCode}
@@ -241,6 +263,9 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           </label>
           <div className="row gap-2 wrap" style={{ justifyContent: 'flex-end' }}>
             <ScanCodeButton disabled={joinBusy} onResult={setJoinCode} />
+            <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={joinBusy} onClick={() => void pasteJoinCode()}>
+              {t('scan.paste')}
+            </Button>
             <Button variant="primary" icon={Plug} disabled={joinBusy || joinCode.trim() === ''} onClick={() => void join()}>
               {t('live.server.join.button')}
             </Button>

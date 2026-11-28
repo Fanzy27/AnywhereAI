@@ -17,6 +17,7 @@ import { newId } from '../util/ids.ts'
 import type { CandidateRow } from '../extract/candidates.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
 import { resolveModelEffort } from './model-select.ts'
+import type { PushService } from '../push/service.ts'
 
 export interface ProposalRow {
   id: string; candidate_id: string | null; title: string; goal: string; done_when: string[]; target: ProposalTarget
@@ -64,7 +65,7 @@ export async function buildInventory(hub: Hub, db: Db): Promise<{ agents: AgentI
 }
 
 export interface CreateProposalInput { candidate: CandidateRow; assessment: Assessment; evidence: EvidenceRef[] }
-export async function createProposal(db: Db, input: CreateProposalInput, now = Date.now()): Promise<ProposalRow | undefined> {
+export async function createProposal(db: Db, input: CreateProposalInput, now = Date.now(), opts?: { push?: PushService | undefined }): Promise<ProposalRow | undefined> {
   const a = input.assessment
   if (!a.feasible) return undefined
   const target: ProposalTarget = a.target ?? { mode: 'new' }
@@ -80,8 +81,25 @@ export async function createProposal(db: Db, input: CreateProposalInput, now = D
      VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8::jsonb,$9::jsonb,$10,$11,'pending',$12::jsonb,'user',$13,$13) RETURNING *`,
     [newId('prop'), input.candidate.id, title.slice(0, 500), goal.slice(0, 20_000), JSON.stringify(doneWhen), JSON.stringify(target), message.slice(0, 8000),
       JSON.stringify(sideEffects), a.budget === undefined ? null : JSON.stringify(a.budget), a.risk ?? 'medium', hash, JSON.stringify(input.evidence), now])
-  if (r.rows[0] !== undefined) inboxBus.emit()
-  return r.rows[0]
+  const row = r.rows[0]
+  if (row !== undefined) {
+    inboxBus.emit()
+    const priority = row.risk === 'high' ? 90 : 75
+    opts?.push?.dispatchAsync({
+      payload: {
+        title: `新任务提案：${row.title}`.slice(0, 120),
+        body: row.goal.slice(0, 180),
+        kind: 'proposal',
+        tag: `prop:${row.id}`,
+        url: `#/inbox/${row.id}`,
+        priority,
+        ts: now,
+      },
+      dedupeKey: `push:prop:${row.id}`,
+      urgency: row.risk === 'high' ? 'high' : 'normal',
+    })
+  }
+  return row
 }
 
 export async function listProposals(db: Db, f: { status?: string | undefined; limit: number }): Promise<Proposal[]> {

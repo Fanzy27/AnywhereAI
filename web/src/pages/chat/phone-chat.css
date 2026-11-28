@@ -29,7 +29,7 @@
 .ph-avatar svg.aa-cat-ic { width: 25px; height: 25px; }
 .ph-avatar.is-waiting::after { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 1.5px solid var(--terra); }
 .ph-presence { position: absolute; right: 0; bottom: 0; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--bg); background: var(--ok); }
-.ph-presence.is-busy { background: var(--terra); } .ph-presence.is-off { background: #b9b5ae; }
+.ph-presence.is-busy { background: var(--terra); } .ph-presence.is-off { background: var(--line-strong); }
 .ph-agent-name { max-width: 56px; font-size: 11px; font-weight: 400; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* identity colours — whisper-light tinted alabaster circles instead of heavy solid color discs */
@@ -106,14 +106,15 @@
 
 /* ---------- action sheet (portal, phone only) ---------- */
 .ph-action-layer { position: fixed; inset: 0; z-index: 90; display: flex; align-items: flex-end; justify-content: center; padding: 0 8px calc(8px + var(--safe-bottom)); background: rgba(20, 22, 26, .32); animation: ph-fade .2s ease both; }
+:root[data-theme="dark"] .ph-action-layer { background: rgba(0, 0, 0, .58); }
 .ph-action-sheet { width: min(100%, 420px); display: flex; flex-direction: column; gap: 8px; animation: ph-sheet-up .32s var(--ph-ease) both; }
-.ph-action-group { display: flex; flex-direction: column; border-radius: 14px; overflow: hidden; background: color-mix(in srgb, var(--surface) 92%, transparent); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+.ph-action-group { display: flex; flex-direction: column; border-radius: 14px; overflow: hidden; background: color-mix(in srgb, var(--surface) 92%, transparent); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); border: .5px solid var(--ph-hair); }
 .ph-action-title { padding: 13px 16px; text-align: center; font-size: 13px; color: var(--ph-gray); border-bottom: .5px solid var(--ph-sep); }
 .ph-action { min-height: 57px; font-size: 19px; color: var(--accent); background: none; }
 .ph-action + .ph-action { border-top: .5px solid var(--ph-sep); }
 .ph-action:active { background: var(--surface-3); }
 .ph-action.is-danger { color: var(--danger); }
-.ph-action-cancel { border-radius: 14px; font-weight: 400; background: var(--surface); }
+.ph-action-cancel { border-radius: 14px; font-weight: 400; background: var(--surface); border: .5px solid var(--ph-hair); }
 @keyframes ph-fade { from { opacity: 0; } }
 @keyframes ph-sheet-up { from { transform: translate3d(0, 100%, 0); } }
 
@@ -151,13 +152,13 @@
 .app-phone .ph-composer .ph-field.chat-box:focus-within { border-color: color-mix(in srgb, var(--accent) 40%, var(--ph-hair)) !important; }
 .ph-field-row { display: flex; align-items: flex-end; }
 .app-phone .ph-composer .chat-input { flex: 1; min-width: 0; min-height: 44px !important; max-height: 132px !important; padding: 11px 4px 11px 16px !important; font-size: 16px !important; line-height: 1.38 !important; background: none !important; border: 0 !important; resize: none; }
-.ph-send { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: #fff; }
+.ph-send { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--on-accent); }
 .ph-send > span { width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--accent); transition: transform .12s var(--ph-ease), opacity .12s; }
 .ph-send:active > span { transform: scale(.9); }
 .ph-send:disabled > span { background: var(--surface-3); color: var(--ph-gray); }
 .ph-send.is-voice > span { background: none; color: var(--text-2); }
-.ph-send.is-voice.is-recording > span { background: var(--danger); color: #fff; }
-.ph-send.is-stop > span { background: var(--text); }
+.ph-send.is-voice.is-recording > span { background: var(--danger); color: var(--on-danger); }
+.ph-send.is-stop > span { background: var(--text); color: var(--bg); }
 .ph-queue-btn { flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; color: var(--text); }
 .ph-queue-btn > span { width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--surface-2); border: .5px solid var(--ph-hair); transition: transform .12s var(--ph-ease), background-color .12s; }
 .ph-queue-btn:active > span { transform: scale(.9); background: var(--surface-3); }

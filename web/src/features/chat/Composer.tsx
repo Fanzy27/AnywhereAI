@@ -1,12 +1,15 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ListPlus, Square } from 'lucide-react'
+import { ListPlus, RotateCw, Square } from 'lucide-react'
 import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
+import { compressImageIfNeeded, uploadAttachment } from '../../lib/api/attachments'
+import { isApiError } from '../../lib/api/client'
+import { errText } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
@@ -15,6 +18,9 @@ import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopove
 import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
+const MAX_LIVE_IMAGE = 10 * 1024 * 1024
+const MAX_LIVE_FILE = 20 * 1024 * 1024
+const MAX_ATTACHMENTS = 20
 const PASTE_AS_ATTACHMENT = 2000
 let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
@@ -25,8 +31,8 @@ type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
 
-export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
-  name: string; cli: boolean; engineId?: string; draft: Draft; onDraft: (d: Draft) => void
+export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
+  name: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; canSteer: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
@@ -62,8 +68,12 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   const phone = useBreakpoint() === 'phone'
   const [optsOpen, setOptsOpen] = useState(false)
   const { text, attachments } = draft
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
+  const isLiveUpload = liveUpload ?? Boolean(runtime)
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
-  const set = (p: Partial<Draft>) => onDraft({ text, attachments, ...p })
+  const set = (p: Partial<Draft>) => onDraft({ ...draftRef.current, ...p })
 
   const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 152)}px` }
   useEffect(fit, [text])
@@ -119,9 +129,96 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
   useEffect(() => () => rec.current?.stop(), [])
   useEffect(() => setSlashIdx(0), [text])
 
+  const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
+    const cur = draftRef.current
+    if (!cur.attachments.some((x) => x.id === targetId)) return
+    const next = cur.attachments.map((x) => (x.id === targetId ? { ...x, ...patch } : x))
+    const nextDraft = { ...cur, attachments: next }
+    draftRef.current = nextDraft
+    onDraft(nextDraft)
+  }
+
+  const runLiveUpload = async (localId: string) => {
+    const entry = rawBlobs.current.get(localId)
+    if (!entry) return
+    patchAttachment(localId, { status: 'uploading', progress: 0, error: undefined })
+    try {
+      let blob = entry.blob
+      let mediaType = entry.mediaType
+      let uploadName = entry.name
+      if (entry.kind === 'image' && entry.isFile) {
+        const compressed = await compressImageIfNeeded(entry.isFile)
+        blob = compressed.blob
+        mediaType = compressed.mediaType
+        uploadName = compressed.name
+        rawBlobs.current.set(localId, { blob, kind: entry.kind, name: uploadName, mediaType })
+      }
+      const uploaded = await uploadAttachment(blob, {
+        name: uploadName,
+        kind: entry.kind,
+        mediaType,
+        sessionId,
+        onProgress: (pct) => patchAttachment(localId, { progress: pct }),
+      })
+      if (!draftRef.current.attachments.some((x) => x.id === localId)) return
+      rawBlobs.current.delete(localId)
+      patchAttachment(localId, {
+        id: uploaded.id,
+        name: uploaded.name,
+        mediaType: uploaded.mediaType,
+        size: uploaded.size,
+        ref: uploaded.ref,
+        status: 'ready',
+        progress: 100,
+        error: undefined,
+      })
+    } catch (e) {
+      const msg = isApiError(e) ? errText(t, e.code) : t('cx.att.uploadFailed')
+      patchAttachment(localId, { status: 'error', error: msg })
+      toast(msg, { tone: 'danger' })
+    }
+  }
+
   const addFiles = async (files: FileList | File[]) => {
+    const cur = draftRef.current
+    const remaining = Math.max(0, MAX_ATTACHMENTS - cur.attachments.length)
+    if (remaining === 0) { toast(t('cx.att.tooMany', { max: MAX_ATTACHMENTS }), { tone: 'danger' }); return }
+    const list = Array.from(files).slice(0, remaining)
+
+    if (isLiveUpload) {
+      const staged: UserAttachment[] = []
+      const toUpload: string[] = []
+      for (const f of list) {
+        const isImg = f.type.startsWith('image/')
+        const limit = isImg ? MAX_LIVE_IMAGE : MAX_LIVE_FILE
+        if (f.size > limit) { toast(t('cx.att.tooBig', { name: f.name })); continue }
+        const id = aid()
+        const name = f.name || (isImg ? 'image' : 'file')
+        const kind = isImg ? 'image' : 'file'
+        rawBlobs.current.set(id, { blob: f, kind, name, mediaType: f.type || 'application/octet-stream', isFile: isImg ? f : undefined })
+        staged.push({
+          id,
+          name,
+          kind,
+          mediaType: f.type || 'application/octet-stream',
+          size: f.size,
+          ...(isImg ? { preview: URL.createObjectURL(f) } : {}),
+          status: 'uploading',
+          progress: 0,
+        })
+        toUpload.push(id)
+      }
+      if (staged.length) {
+        const nextDraft = { ...cur, attachments: [...cur.attachments, ...staged] }
+        draftRef.current = nextDraft
+        onDraft(nextDraft)
+        for (const id of toUpload) void runLiveUpload(id)
+      }
+      return
+    }
+
     const next: UserAttachment[] = []
-    for (const f of Array.from(files)) {
+    for (const f of list) {
       const isImg = f.type.startsWith('image/')
       if (isImg) { next.push({ id: aid(), name: f.name || 'image', kind: 'image', size: f.size, preview: URL.createObjectURL(f) }); continue }
       if (f.size > MAX_FILE) { toast(t('cx.att.tooBig', { name: f.name })); continue }
@@ -130,8 +227,41 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
     if (next.length) onDraft({ text, attachments: [...attachments, ...next] })
   }
 
+  const addLivePaste = (s: string) => {
+    const cur = draftRef.current
+    if (cur.attachments.length >= MAX_ATTACHMENTS) { toast(t('cx.att.tooMany', { max: MAX_ATTACHMENTS }), { tone: 'danger' }); return }
+    const id = aid()
+    const name = t('cx.att.pasted', { n: s.length })
+    if (!isLiveUpload) {
+      onDraft({ ...cur, attachments: [...cur.attachments, { id, name, kind: 'paste', size: s.length, content: s }] })
+      return
+    }
+    const blob = new Blob([s], { type: 'text/plain;charset=utf-8' })
+    rawBlobs.current.set(id, { blob, kind: 'paste', name, mediaType: 'text/plain' })
+    const nextDraft: Draft = {
+      ...cur,
+      attachments: [...cur.attachments, { id, name, kind: 'paste', mediaType: 'text/plain', size: blob.size, content: s, status: 'uploading', progress: 0 }],
+    }
+    draftRef.current = nextDraft
+    onDraft(nextDraft)
+    void runLiveUpload(id)
+  }
+
+  const removeAttachment = (att: UserAttachment) => {
+    rawBlobs.current.delete(att.id)
+    if (att.preview && att.preview.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(att.preview)
+    }
+    const cur = draftRef.current
+    const nextDraft = { ...cur, attachments: cur.attachments.filter((x) => x.id !== att.id) }
+    draftRef.current = nextDraft
+    onDraft(nextDraft)
+  }
+
   const run = (e: Entry) => { set({ text: '' }); e.run() }
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
+  const hasUploading = attachments.some((a) => a.status === 'uploading')
+  const hasUploadError = attachments.some((a) => a.status === 'error')
   const submit = (when?: 'now' | 'after_turn') => {
     const v = text.trim()
     if (isLiteralCompact(v) && !disabled) {
@@ -144,11 +274,12 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
       return
     }
     if (slash.length && !disabled) { run(slash[slashIdx] ?? slash[0]); return }
-    if ((!v && !attachments.length) || disabled) return
+    if ((!v && !attachments.length) || disabled || hasUploading || hasUploadError) return
     onSend(v, attachments, when ?? (busy && !canSteer ? 'after_turn' : undefined))
+    rawBlobs.current.clear()
     onDraft({ text: '', attachments: [] })
   }
-  const canSend = !disabled && (!!text.trim() || attachments.length > 0)
+  const canSend = !disabled && !hasUploading && !hasUploadError && (!!text.trim() || attachments.length > 0)
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
@@ -229,7 +360,23 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           </div>
         )}
         {attachments.length > 0 && (
-          <div className="cx-att-row cx-att-draft">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span><button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => onDraft({ text, attachments: attachments.filter((x) => x.id !== a.id) })}><X size={12} aria-hidden /></button></span>)}</div>
+          <div className="cx-att-row cx-att-draft">
+            {attachments.map((a) => (
+              <span key={a.id} className={cx('cx-att-chip', a.status === 'uploading' && 'is-uploading', a.status === 'error' && 'is-error')} title={a.error || a.name}>
+                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
+                <span className="clamp-1">{a.name}</span>
+                {a.status === 'uploading' && <span className="cx-att-pct">{a.progress ?? 0}%</span>}
+                {a.status === 'error' && (
+                  <button type="button" className="cx-att-retry" aria-label={t('cx.att.retry')} title={a.error || t('cx.att.retry')} onClick={() => void runLiveUpload(a.id)}>
+                    <RotateCw size={12} aria-hidden />
+                  </button>
+                )}
+                <button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => removeAttachment(a)}>
+                  <X size={12} aria-hidden />
+                </button>
+              </span>
+            ))}
+          </div>
         )}
   </>)
   const input = (
@@ -237,7 +384,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files); if (files.length) { if (attachDisabled) { e.preventDefault(); return }; e.preventDefault(); void addFiles(files); return }
-            const s = e.clipboardData.getData('text'); if (s.length > PASTE_AS_ATTACHMENT) { e.preventDefault(); onDraft({ text, attachments: [...attachments, { id: aid(), name: t('cx.att.pasted', { n: s.length }), kind: 'paste', size: s.length, content: s }] }) }
+            const s = e.clipboardData.getData('text'); if (s.length > PASTE_AS_ATTACHMENT) { e.preventDefault(); addLivePaste(s) }
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
@@ -292,7 +439,7 @@ export function Composer({ name, cli, engineId, draft, onDraft, prefs, onPrefs, 
                   <span><ListPlus size={18} strokeWidth={2} aria-hidden /></span>
                 </button>
               )}
-              {busy && !canSend && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
+              {busy && !canSend && !hasUploading && !hasUploadError && !slash.length ? <button type="button" className="ph-send is-stop" aria-label={t('chat.stop')} onClick={onStop}><span><Square size={14} fill="currentColor" aria-hidden /></span></button>
                 : canSend || slash.length ? <button type="button" className="ph-send" aria-label={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.add')) : t('chat.send')} title={busy ? (canSteer ? t('cx.queue.steerLabel') : t('cx.queue.addHint')) : t('chat.send')} onClick={() => submit()}><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>
                 : !runtime && SR ? <button type="button" className={cx('ph-send is-voice', recording && 'is-recording')} aria-label={recording ? t('cx.voice.stop') : t('cx.voice.start')} onClick={toggleVoice} disabled={disabled}><span><Mic size={20} strokeWidth={2} aria-hidden /></span></button>
                 : <button type="button" className="ph-send" aria-label={t('chat.send')} disabled><span><ArrowUp size={19} strokeWidth={2.4} aria-hidden /></span></button>}

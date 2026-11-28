@@ -14,13 +14,23 @@ interface DetectedBarcode { rawValue: string }
 interface BarcodeDetectorLike { detect(source: CanvasImageSource): Promise<DetectedBarcode[]> }
 type BarcodeDetectorCtor = new (opts?: { formats?: string[] }) => BarcodeDetectorLike
 
+export function isScanSupported(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
+  if (window.Capacitor?.isNativePlatform?.()) {
+    return Boolean(window.Capacitor?.Plugins?.BarcodeScanner)
+  }
+  const hasDetector = typeof (window as unknown as { BarcodeDetector?: unknown }).BarcodeDetector === 'function'
+  return hasDetector && Boolean(navigator.mediaDevices?.getUserMedia)
+}
+
 export function ScanCodeButton({ onResult, disabled }: { onResult: (value: string) => void; disabled?: boolean }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const [error, setError] = useState('')
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const supported = isScanSupported()
   useEffect(() => {
-    if (!open) return
+    if (!open || !supported) return
     let stream: MediaStream | undefined
     let timer: number | undefined
     let cancelled = false
@@ -71,7 +81,8 @@ export function ScanCodeButton({ onResult, disabled }: { onResult: (value: strin
       if (timer !== undefined) window.clearTimeout(timer)
       stream?.getTracks().forEach((track) => track.stop())
     }
-  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, supported]) // eslint-disable-line react-hooks/exhaustive-deps
+  if (!supported) return null
   return (
     <>
       <Button type="button" variant="ghost" size="sm" icon={Camera} disabled={disabled} onClick={() => { setError(''); setOpen(true) }}>{t('scan.button')}</Button>

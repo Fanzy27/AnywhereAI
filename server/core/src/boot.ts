@@ -23,6 +23,8 @@ import { ProactiveScheduler } from './chief/proactive.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
 import { PeriodicReportRunner } from './reports/runner.ts'
+import { PushService } from './push/service.ts'
+import { AttachmentStore } from './attachments/store.ts'
 
 export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; stop(): Promise<void> }
 
@@ -43,10 +45,15 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const store = new SessionStore(db, log, { catchupMaxEvents: cfg.AA_CATCHUP_MAX_EVENTS })
   const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 })
   const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
+  const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
+  hub.attachments = attachments
+  const push = new PushService({ db, log, cfg, now: opts.chiefNow })
+  hub.push = push
+  await push.init()
   // Durable presence: a restart must not look like every device just went offline (bugfix-contract §3.8).
   await hub.loadPresence()
   const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets }, {
-    sources: true, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
+    sources: true, dataDir: cfg.AA_DATA_DIR, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
     idempotencyTtlHours: cfg.AA_IDEMPOTENCY_TTL_HOURS, pairingRetentionHours: cfg.AA_PAIRING_RETENTION_HOURS, ledgerTtlDays: cfg.AA_LEDGER_TTL_DAYS,
   })
   await maint.runAll()
@@ -55,6 +62,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const chief = new ChiefService({ hub, cfg, log, tokenize, summarizer: opts.summarizer, now: opts.chiefNow })
   hub.wakes = chief.wakes
   hub.proactivity = chief.proactivity
+  push.setProactivity(chief.proactivity)
   hub.rules = chief.rules
   await chief.start()
   const vault=cfg.AA_VAULT?new MarkdownVault(db,cfg.AA_VAULT,log,store,tokenize):undefined
@@ -67,10 +75,10 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await memoryAtlas.start()
   hub.reminders=new Reminders(db,log,opts.chiefNow)
   hub.dailyDigest=new DailyDigest(db,log,opts.chiefNow)
-  hub.notifications=new Notifications(db,log,opts.chiefNow)
+  hub.notifications=new Notifications(db,log,opts.chiefNow,push)
   const reports = new PeriodicReportRunner({ db, hub, cfg, wakes: hub.wakes!, log, ...(hub.proactivity ? { policy: hub.proactivity } : {}), ...(hub.dailyDigest ? { daily: hub.dailyDigest } : {}), ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.reports = reports
-  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), reports, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
+  const proactive=new ProactiveScheduler({db,log,wakes:hub.wakes!, ...(hub.reminders?{reminders:hub.reminders}:{}), ...(hub.dailyDigest?{daily:hub.dailyDigest}:{}), ...(hub.proactivity?{policy:hub.proactivity}:{}), ...(hub.rules?{rules:hub.rules}:{}), reports, push, ...(opts.chiefNow?{now:opts.chiefNow}:{})})
   hub.proactive=proactive
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })

@@ -11,6 +11,7 @@ import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useT } from '../lib/i18n'
 import { Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
 import { isFullscreen, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
+import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
@@ -48,6 +49,25 @@ export function Shell({ page, param, go, children, detail }: {
   useEffect(() => { if (!live) setBadge(blocking) }, [blocking, live])
   useEffect(() => onNativeCapture(() => setCaptureOpen(true)), [setCaptureOpen])
   useEffect(() => onNativeNavigate((h) => { window.location.hash = h }), [])
+  // Browser/PWA Web Push: route notificationclick `aa:navigate` messages from sw.js and silently sync granted subscriptions.
+  useEffect(() => {
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
+    if (!sw?.addEventListener) return
+    const onMsg = (e: MessageEvent) => {
+      const data = e.data as { type?: string; hash?: string } | null
+      if (data?.type === 'aa:navigate' && typeof data.hash === 'string' && data.hash.startsWith('#')) {
+        window.location.hash = data.hash
+      }
+    }
+    sw.addEventListener('message', onMsg)
+    return () => sw.removeEventListener('message', onMsg)
+  }, [])
+  useEffect(() => {
+    if (!live || !isWebPushSupported()) return
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      void syncExistingWebPushSubscription().catch(() => undefined)
+    }
+  }, [live])
   // Mobile: pre-schedule upcoming reminders as local notifications (works offline, needs no push service).
   useEffect(() => {
     const rem = [

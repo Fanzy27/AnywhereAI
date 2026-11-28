@@ -64,6 +64,47 @@ export function connectionCodeFromParts(url: string, code: string): string {
   return formatConnectionCode({ url, code })
 }
 
+/** Extract a connection code or `anywhereai://connect?...` deep link from a page URL, hash, or appUrlOpen payload. */
+export function extractConnectCodeFromUrl(rawUrl: string): string | null {
+  const s = String(rawUrl ?? '').trim()
+  if (!s) return null
+  if (/^anywhereai:\/\//i.test(s)) {
+    return parseConnectionCode(s) ? s : null
+  }
+  try {
+    const u = new URL(s, 'http://localhost')
+    const fromSearch = u.searchParams.get('connect')
+    if (fromSearch && fromSearch.trim()) return fromSearch.trim()
+    if (u.hash.includes('?')) {
+      const q = u.hash.slice(u.hash.indexOf('?') + 1)
+      const fromHash = new URLSearchParams(q).get('connect')
+      if (fromHash && fromHash.trim()) return fromHash.trim()
+    }
+  } catch { /* ignore malformed URL */ }
+  return null
+}
+
+let pendingConnectCode: string | null = null
+const connectListeners = new Set<(code: string) => void>()
+
+export function setPendingConnectCode(code: string): void {
+  const trimmed = code.trim()
+  if (!trimmed) return
+  pendingConnectCode = trimmed
+  for (const fn of connectListeners) fn(trimmed)
+}
+
+export function consumePendingConnectCode(): string | null {
+  const cur = pendingConnectCode
+  pendingConnectCode = null
+  return cur
+}
+
+export function subscribePendingConnectCode(fn: (code: string) => void): () => void {
+  connectListeners.add(fn)
+  return () => { connectListeners.delete(fn) }
+}
+
 /** Exchange a connection code for a token. Public route: no existing hub config required. */
 export async function exchangeConnectionCode(value: ConnectionCode, info: { deviceName?: string; platform?: string; appVersion?: string } = {}): Promise<JoinResult> {
   const platform = info.platform ?? (typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? (/Android/i.test(navigator.userAgent) ? 'android' : 'ios') : 'web')

@@ -2,19 +2,20 @@
  * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
-import { memo, useCallback, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Activity, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
+import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
-import type { TNode, Transcript as FoldedTranscript } from '../../lib/agentEvents'
+import type { TNode, Transcript as FoldedTranscript, UserAttachment } from '../../lib/agentEvents'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { chatBreakTime, fullDate } from '../../lib/format'
-import { BrandIcon, Dot, cx, platformIcon } from '../../ui'
+import { BrandIcon, Dot, Overlay, cx, platformIcon } from '../../ui'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
@@ -96,8 +97,51 @@ export const ChatTimeDivider = memo(function ChatTimeDivider({ at }: { at: numbe
   )
 })
 
+function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: (url: string, name: string) => void }) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+  const isImg = a.kind === 'image'
+
+  useEffect(() => {
+    if (!isImg || a.preview || (!a.ref && !a.id)) return
+    let dead = false
+    setFailed(false)
+    void fetchAttachmentBlobUrl(a.id, a.ref)
+      .then((u) => { if (!dead) setBlobUrl(u) })
+      .catch(() => { if (!dead) setFailed(true) })
+    return () => { dead = true }
+  }, [isImg, a.preview, a.ref, a.id])
+
+  const src = a.preview || (!failed ? blobUrl : null)
+  const handleClick = async () => {
+    if (isImg && src) {
+      onPreview(src, a.name)
+      return
+    }
+    if (!a.ref && !a.id) return
+    try {
+      const url = await fetchAttachmentBlobUrl(a.id, a.ref)
+      if (isImg) { onPreview(url, a.name); return }
+      const link = document.createElement('a')
+      link.href = url
+      link.download = a.name || 'attachment'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+    } catch { /* ignore */ }
+  }
+
+  return (
+    <button type="button" className="cx-att-chip cx-att-link" onClick={() => void handleClick()} title={a.name}>
+      {src ? <img src={src} alt={a.name} /> : <FileText size={13} aria-hidden />}
+      <span className="clamp-1">{a.name}</span>
+    </button>
+  )
+}
+
 export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number }) {
   const t = useT()
+  const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
   if (n.from === 'chief') {
     return (
       <div className="chat-msg chat-msg-chief" data-orca-gidx={groupIndex}>
@@ -115,15 +159,15 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
         {n.attachments?.length ? (
           <div className="cx-att-row">
             {n.attachments.map((a) => (
-              <span key={a.id} className="cx-att-chip">
-                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
-                {a.name}
-              </span>
+              <TranscriptAttachment key={a.id} a={a} onPreview={(url, name) => setPreview({ url, name })} />
             ))}
           </div>
         ) : null}
         {n.text}
       </UserMessageBubble>
+      <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
+        {preview && <img src={preview.url} alt={preview.name} className="cx-att-lightbox" />}
+      </Overlay>
     </div>
   )
 }, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex)

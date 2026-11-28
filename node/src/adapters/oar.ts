@@ -14,7 +14,20 @@ import { fromOarRecord, type OarRecord } from '@anywhereai/protocol/oar'
 import * as oar from '@botiverse/oar'
 import { scriptedRuntime } from '@botiverse/oar/testing'
 import { DraftEmitter } from './emitter.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, LocalAttachment } from './types.ts'
+import { stripLocalAttachments } from '../attachments.ts'
+
+export function appendOarAttachmentNotes(text: string, attachments?: readonly LocalAttachment[]): string {
+  let enriched = text
+  for (const att of attachments ?? []) {
+    const kindLabel = att.mediaType ?? att.kind
+    const note = att.localPath
+      ? `[Attached file: ${att.name} (${kindLabel}) at ${att.localPath}]`
+      : `[Attached file: ${att.name} (${kindLabel})]`
+    enriched = enriched ? `${enriched}\n${note}` : note
+  }
+  return enriched
+}
 
 /** A pending runtime→app request, as read from the record stream. */
 interface PendingReq { type: string; native: unknown }
@@ -97,17 +110,24 @@ class OarSession implements AdapterSession {
   activeTasks(): number { return 0 }
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
-  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
-    void origin
+  async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.session === undefined) throw new Error('session not open')
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged' })
-    const r = await this.session.deliver(text, { when: 'now', origin: { kind: 'user' } })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+    const enriched = appendOarAttachmentNotes(text, attachments)
+    const r = await this.session.deliver(enriched, { when: 'now', origin: { kind: 'user' } })
     if (r.landed !== 'prompted' && r.landed !== 'queued') throw Object.assign(new Error(`deliver rejected: ${r.landed}`), { code: 'REJECTED', ...(r as object) })
   }
-  async steer(inputId: string, text: string): Promise<boolean> {
+  async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (this.session === undefined || this.session.steer === undefined) return false
-    const r = await this.session.steerOrQueue(text)
-    return r.landed === 'steered'
+    const enriched = appendOarAttachmentNotes(text, attachments)
+    const r = await this.session.steerOrQueue(enriched)
+    if (r.landed === 'steered') {
+      const wireAtts = stripLocalAttachments(attachments)
+      this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      return true
+    }
+    return false
   }
   async cancel(): Promise<void> { await this.session?.abort() }
   /**

@@ -13,7 +13,19 @@ import { classifyTool, deriveDiffs, deriveTodos, formatAgentName, type ToolSeman
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
 export type ApprovalDecision = 'allow_once' | 'allow_always' | 'deny'
 export interface DiffFile { path: string; oldText: string | null; newText: string }
-export interface UserAttachment { id: string; name: string; kind: 'image' | 'file' | 'paste'; size?: number; preview?: string; content?: string }
+export interface UserAttachment {
+  id: string
+  name: string
+  kind: 'image' | 'file' | 'paste'
+  mediaType?: string
+  size?: number
+  ref?: string
+  preview?: string
+  content?: string
+  status?: 'uploading' | 'ready' | 'error'
+  progress?: number
+  error?: string
+}
 export interface AgentQuestion { id: string; text: string; options: { id: string; label: string; hint?: string }[]; multi?: boolean; allowOther?: boolean; secret?: boolean }
 export interface PlanEntry { text: string; status: 'pending' | 'running' | 'done' }
 export interface ApprovalOption { id: string; kind: ApprovalDecision; name: string }

@@ -21,7 +21,11 @@ export const ToolKindSchema = z.enum(['read', 'edit', 'run', 'search', 'web', 'o
 export type ToolKind = z.infer<typeof ToolKindSchema>
 export const DiffFileSchema = looseObject({ path: z.string(), oldText: z.string().nullable(), newText: z.string() })
 export type DiffFile = z.infer<typeof DiffFileSchema>
-export const UserAttachmentSchema = looseObject({ id: Id, name: z.string(), kind: z.enum(['image', 'file', 'paste']), size: z.number().optional(), preview: z.string().optional(), content: z.string().optional() })
+export const UserAttachmentSchema = looseObject({
+  id: Id, name: z.string(), kind: z.enum(['image', 'file', 'paste']),
+  mediaType: z.string().max(100).optional(), size: z.number().optional(), ref: z.string().max(2_000).optional(),
+  preview: z.string().optional(), content: z.string().optional(),
+})
 const Locations = z.array(looseObject({ path: z.string(), line: z.number().int().optional() })).optional()
 
 const base = { at: EpochMs, seq: Seq.optional(), agentPath: AgentPath.optional() }

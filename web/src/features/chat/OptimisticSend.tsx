@@ -4,10 +4,12 @@
  * these as soon as they arrive (the caller drops the pending state once the echoed user message is in the fold).
  */
 import { memo, useEffect, useState } from 'react'
+import { FileText } from 'lucide-react'
 import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 
-export interface PendingSend { text: string; at: number }
+export interface PendingSend { text: string; at: number; attachments?: UserAttachment[] }
 
 const calcElapsed = (startAt: number, endAt: number): number => Math.max(1, Math.round((endAt - startAt) / 1000))
 
@@ -59,19 +61,31 @@ export const PendingWorkHeader = memo(function PendingWorkHeader({
 })
 
 /** Optimistic user bubble matching `UserMsg`'s exact class/margin contract so replacing it on echo causes 0px shift. */
-export const OptimisticBubble = memo(function OptimisticBubble({ text }: { text: string }) {
+export const OptimisticBubble = memo(function OptimisticBubble({ text, attachments }: { text: string; attachments?: UserAttachment[] }) {
   return (
     <div className="chat-msg chat-msg-you" data-pending-send="">
-      <UserMessageBubble className="cx-user-bubble">{text}</UserMessageBubble>
+      <UserMessageBubble className="cx-user-bubble">
+        {attachments?.length ? (
+          <div className="cx-att-row">
+            {attachments.map((a) => (
+              <span key={a.id} className="cx-att-chip">
+                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
+                <span className="clamp-1">{a.name}</span>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {text}
+      </UserMessageBubble>
     </div>
   )
 })
 
-export function OptimisticSend({ text, at, showHeader = true, showBubble = true }: PendingSend & { showHeader?: boolean; showBubble?: boolean }) {
+export function OptimisticSend({ text, attachments, at, showHeader = true, showBubble = true }: PendingSend & { showHeader?: boolean; showBubble?: boolean }) {
   if (!showBubble && !showHeader) return null
   return (
     <div className="cx-pending-send" data-pending-send="">
-      {showBubble && <div className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{text}</UserMessageBubble></div>}
+      {showBubble && <div className="chat-msg chat-msg-you"><UserMessageBubble className="cx-user-bubble">{attachments?.length ? <div className="cx-att-row">{attachments.map((a) => <span key={a.id} className="cx-att-chip">{a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}<span className="clamp-1">{a.name}</span></span>)}</div> : null}{text}</UserMessageBubble></div>}
       {showHeader && <PendingWorkHeader at={at} />}
     </div>
   )

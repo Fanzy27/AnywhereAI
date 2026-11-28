@@ -9,11 +9,14 @@ import type { SessionStore } from '../store/sessions.ts'
 import type { AuthService } from '../auth/service.ts'
 import type { TicketStore } from '../auth/tickets.ts'
 import { purgeExpiredSources } from '../sources/service.ts'
+import { purgeExpiredAttachments } from '../attachments/store.ts'
+import { purgePushDedupe } from '../push/service.ts'
 
 export interface MaintOpts {
   intervalMs: number; ticketSweepMs: number; rawRetentionDays: number; idempotencyTtlHours: number; pairingRetentionHours: number
   /** finished answer_ledger / deliveries / tool_requests rows older than this are deleted; job is off when undefined */
   ledgerTtlDays?: number | undefined
+  dataDir?: string | undefined
   sources?: boolean
   now?: () => number
 }
@@ -54,7 +57,22 @@ export class Maintenance {
     this.every('idempotencyKeys', this.o.intervalMs, async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now))
     this.every('streamTickets', this.o.ticketSweepMs, async () => this.d.tickets.sweep())
     const ttl = this.o.ledgerTtlDays
-    if (ttl !== undefined) this.every('ledgers', this.o.intervalMs, async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now))
+    if (ttl !== undefined) {
+      this.every('ledgers', this.o.intervalMs, async () => {
+        let removed = await purgeLedgers(this.d.db, ttl * 86_400_000, this.now)
+        if (this.o.dataDir) {
+          removed += await purgePushDedupe(this.d.db, this.now).catch((e: unknown) => {
+            this.d.log.warn({ job: 'pushDedupe', err: (e as Error).message }, 'maintenance job failed')
+            return 0
+          })
+          removed += await purgeExpiredAttachments(this.d.db, this.o.dataDir, this.now).catch((e: unknown) => {
+            this.d.log.warn({ job: 'attachments', err: (e as Error).message }, 'maintenance job failed')
+            return 0
+          })
+        }
+        return removed
+      })
+    }
   }
   stop(): void { for (const t of this.timers) clearInterval(t); this.timers = [] }
   get active(): number { return this.timers.length }
@@ -70,6 +88,10 @@ export class Maintenance {
     return [
       ...(this.o.sources ? [['sourceEvents', async () => purgeExpiredSources(this.d.db, this.now)] as [string, () => Promise<number>]] : []),
       ...(ttl !== undefined ? [['ledgers', async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now)] as [string, () => Promise<number>]] : []),
+      ...(this.o.dataDir ? [
+        ['attachments', async () => purgeExpiredAttachments(this.d.db, this.o.dataDir!, this.now)] as [string, () => Promise<number>],
+        ['pushDedupe', async () => purgePushDedupe(this.d.db, this.now)] as [string, () => Promise<number>],
+      ] : []),
       ['pruneRaw', async () => this.d.store.pruneRaw(this.o.rawRetentionDays * 86_400_000)],
       ['pairingCodes', async () => this.d.auth.purgeExpired(this.o.pairingRetentionHours * 3_600_000)],
       ['idempotencyKeys', async () => purgeIdempotency(this.d.db, this.o.idempotencyTtlHours * 3_600_000, this.now)],

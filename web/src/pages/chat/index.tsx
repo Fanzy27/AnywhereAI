@@ -37,6 +37,7 @@ import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl, PermissionControl } from '../../features/chat/WorkspaceControl'
 import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
+import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { ImportSessionModal } from '../../features/chat/ImportSession'
 import { chatListSessions, isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
@@ -49,12 +50,13 @@ import { pendingCards } from '../../lib/api/answers'
 import { extraChat, reply } from './data'
 // live mode (opt-in, Settings > Server): real hub data through a thin adapter; every branch below is inert while no hub is configured
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
+import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch } from '../../features/live/useLive'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession, ensureSnapshot } from '../../features/live/sessionStore'
+import { prefetchSession, ensureSnapshot, storeGet } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { PhoneChatList, PhoneConvBar, PhonePush } from './PhoneChat'
@@ -124,9 +126,9 @@ export default function Page({ param, go }: PageProps) {
   /** A session the draft page just created but the list has not refreshed yet (prevents a blank/no-selection flash). */
   const [createdPending, setCreatedPending] = useState<Session | null>(null)
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
-  const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; at: number } | null>(null)
+  const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[]; at: number } | null>(null)
   /** The first message of a draft whose session could not be opened: restored into the draft composer. */
-  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string; sessionId: string } | null>(null)
+  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string; attachments?: UserAttachment[]; sessionId: string } | null>(null)
   /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
   const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
@@ -340,9 +342,10 @@ export default function Page({ param, go }: PageProps) {
    * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.
    */
-  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string) => {
+  const startFromDraft = (a: Agent, start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => {
     if (!a.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
     const sentAt = Date.now()
+    const wireAttachments = attachments?.length ? toWireAttachments(attachments) : []
     // A retry after an ambiguous open failure reuses the id: the server treats an existing same-owner id as an
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
     const sessionId = draftRetry?.agentId === a.id ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
@@ -354,13 +357,13 @@ export default function Page({ param, go }: PageProps) {
     setDraftRetry(null)
     setDraftAbort(null)
     setCreatedPending(optimistic)
-    setDraftPendingSend({ sid: sessionId, text: firstMessage, at: sentAt })
+    setDraftPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}), at: sentAt })
     setShowNavigation(false)
     go('chat', sessionId)
     const fail = (e: unknown) => {
       setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
       setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
-      setDraftRetry({ agentId: a.id, text: firstMessage, sessionId }) // give the message back instead of losing it
+      setDraftRetry({ agentId: a.id, text: firstMessage, ...(attachments?.length ? { attachments } : {}), sessionId }) // give the message back instead of losing it
       go('chat', draftParamOf(a.id))
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
@@ -373,14 +376,19 @@ export default function Page({ param, go }: PageProps) {
       if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
       const inputId = crypto.randomUUID()
       return hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
-        text: firstMessage, when: 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' },
+        text: firstMessage,
+        when: 'now',
+        inputId,
+        clientMessageId: `cm_${inputId}`,
+        origin: { kind: 'user' },
+        ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
       }).catch((e: unknown) => {
         // The session exists, so do not send the user back to the draft (that would create a second one). Drop the
         // optimistic bubble/working header and put the text in THIS conversation's composer; the user can retry safely.
         const code = isApiError(e) ? e.code : 'E_NETWORK'
         setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
         setDraftAbort({ sid: sessionId, at: Date.now() })
-        runs.setDraft(sessionId, { text: firstMessage, attachments: [] })
+        runs.setDraft(sessionId, { text: firstMessage, attachments: attachments ?? [] })
         toast(t('chat.draft.firstFailed', { code }), { tone: 'danger' })
       })
     }, fail)
@@ -470,13 +478,24 @@ export default function Page({ param, go }: PageProps) {
     return out
   }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt])
 
-  /** Phone list: one line of the latest message per session (demo data carries it; live rows fall back to the Agent). */
+  /** Phone list: one line of the latest message per session (demo data carries it; live rows use SessionMeta.lastPreview with sessionStore fallback, never for non-normal privacy). */
   const previews = useMemo(() => {
-    if (!phone || liveOn) return {} as Record<string, string>
-    const out: Record<string, string> = {}
-    for (const s of sessions) { const last = base(s).at(-1); if (last) out[s.id] = last.text.replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140) }
-    return out
-  }, [phone, liveOn, sessions, base])
+    if (!phone) return {} as Record<string, string>
+    if (!liveOn) {
+      const out: Record<string, string> = {}
+      for (const s of sessions) {
+        if (isNonNormalPrivacy(s.privacy)) continue
+        const last = base(s).at(-1)
+        if (last) {
+          const clean = stripPreviewText(last.text)
+          if (clean) out[s.id] = clean
+        }
+      }
+      return out
+    }
+    const hk = hub ? hubKey(hub) : ''
+    return computeLivePreviews(sessions, (id) => (hk ? storeGet(hk, id) : undefined))
+  }, [phone, liveOn, hub, sessions, base])
 
   const inView = !!selected || isDraft
   const windowAgent = draftAgent ?? selAgent ?? newSessionAgent
@@ -484,11 +503,12 @@ export default function Page({ param, go }: PageProps) {
   const draftEl = draftAgent ? (
         <DraftSession agent={draftAgent}
           initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
-          onStart={(start, firstMessage) => startFromDraft(draftAgent, start, firstMessage)} />
+          initialAttachments={draftRetry?.agentId === draftAgent.id ? draftRetry.attachments : undefined}
+          onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)} />
   ) : null
   const convEl = selected && selAgent ? (
         <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
-          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, at: draftPendingSend.at } : undefined}
+          initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgent)}
@@ -1049,6 +1069,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // without restarting, and `anchorNodeId` lets us detect the echoed user message synchronously (no 1-frame double bubble).
   const [sendMark, setSendMark] = useState<{
     text: string
+    attachments?: UserAttachment[]
     at: number
     turnBase: number
     priorTurns: ReadonlySet<number>
@@ -1083,6 +1104,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const echoed = useMemo(() => {
     if (!sendMark) return false
     const needle = sendMark.text.trim()
+    const hasAtt = (sendMark.attachments?.length ?? 0) > 0
     let startIdx = 0
     if (sendMark.anchorNodeId !== null) {
       const idx = viewNodes.findIndex((n) => n.id === sendMark.anchorNodeId)
@@ -1091,7 +1113,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     for (let i = startIdx; i < viewNodes.length; i++) {
       const n = viewNodes[i]!
       if (n.k !== 'user' || n.from !== 'you') continue
-      if (n.text.trim() !== needle) continue
+      const textMatch = n.text.trim() === needle && (!hasAtt || (n.attachments?.length ?? 0) > 0)
+      if (!textMatch) continue
       if (startIdx > 0 || sendMark.anchorNodeId === null || n.at >= sendMark.at - 60_000) return true
     }
     return false
@@ -1134,7 +1157,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   // Memoized so every streaming delta does not create a fresh object identity.
   const pendingForTranscript = useMemo(
     () => (sendMark && (showPendingHeader || showPendingBubble)
-      ? { text: sendMark.text, at: sendMark.at, showHeader: showPendingHeader, showBubble: showPendingBubble }
+      ? { text: sendMark.text, ...(sendMark.attachments?.length ? { attachments: sendMark.attachments } : {}), at: sendMark.at, showHeader: showPendingHeader, showBubble: showPendingBubble }
       : undefined),
     [sendMark, showPendingHeader, showPendingBubble],
   )
@@ -1246,7 +1269,9 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
 
   const send = (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => {
     const quote = replyTo ? `> ${replyTo.text.trim().split('\n').map((line) => line).join('\n> ')}\n\n` : ''
-    const body = quote + (text || attachments.map((a) => a.name).join(', '))
+    const wireAttachments = liveOn ? toWireAttachments(attachments) : []
+    const body = liveOn ? (quote + text).trim() : quote + (text || attachments.map((a) => a.name).join(', '))
+    if (liveOn && !body && wireAttachments.length === 0) return
     if (replyTo) setReplyTo(null)
     // Demo: the agent names an untitled session from its first message (mocked). Live: the hub owns titles — refresh the list
     // after the first message so the auto/engine title shows up.
@@ -1264,14 +1289,14 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         }
         setSendMark({
           text: body,
+          ...(attachments.length ? { attachments } : {}),
           at: sentAt,
           turnBase: lastTurnNumber + 1,
           priorTurns,
           anchorNodeId: viewNodes.at(-1)?.id ?? null,
         })
       }
-      // attachments are not part of the hub message API yet (InputAttachment needs a blob ref): text only
-      ls.send(body, when ?? 'now').then((r) => {
+      ls.send(body, when ?? 'now', wireAttachments.length ? wireAttachments : undefined).then((r) => {
         if (r.landed === 'queue') {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('chat.queued.toast'))
@@ -1315,7 +1340,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   }
 
   const composer = (
-    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
+    <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
       // Bot: platform tools granted per device — never the CLI "read-only" line (§6.4). Model/effort still come from the catalogue.
       runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
@@ -1329,7 +1354,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
         disabled={workspaceDisabled} disabledReason={workspaceReason}
         // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
         onChange={(cwd) => onCwd(cwd)} /> : undefined}
-      attachDisabled={liveOn ? t('live.att.unavailable') : undefined} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
+      attachDisabled={liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
   return (
     <>

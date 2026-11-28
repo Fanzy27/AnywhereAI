@@ -44,6 +44,14 @@ export const LIMITS = {
   maxMethodLength: 64,
 } as const
 
+/** Attachment size and count limits enforced across protocol, Core upload, and Web/Mobile UI. */
+export const ATTACHMENT_LIMITS = {
+  maxBytes: 25 * 1024 * 1024,
+  maxImageBytes: 10 * 1024 * 1024,
+  maxPasteBytes: 2 * 1024 * 1024,
+  maxCount: 20,
+} as const
+
 /** UTF-8 byte length without Node/DOM APIs (the package is isomorphic). */
 export function utf8ByteLength(s: string): number {
   let n = 0

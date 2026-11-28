@@ -504,7 +504,7 @@ export class ToolRouter {
             ...(aAny['budget'] !== undefined ? { budget: aAny['budget'] as { tokens?: number; minutes?: number } } : {}),
             risk: (aAny['risk'] as 'low' | 'medium' | 'high' | undefined) ?? 'medium',
           }
-          const proposal = await createProposal(this.hub.db, { candidate: row, assessment, evidence: row.evidence }, this.now())
+          const proposal = await createProposal(this.hub.db, { candidate: row, assessment, evidence: row.evidence }, this.now(), { push: this.hub.push })
           if (proposal === undefined) throw new ProtocolError('E_VALIDATION', 'proposal incomplete: message and done_when are required')
           await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
           return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }

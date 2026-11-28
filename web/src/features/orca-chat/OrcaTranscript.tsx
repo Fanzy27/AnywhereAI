@@ -913,7 +913,7 @@ export function OrcaTranscript({
     }
     if (pendingBreak !== undefined) items.push(<ChatTimeDivider key="pending-break" at={pendingBreak} />)
     if (showPendingBubble && pendingSend) {
-      items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} />)
+      items.push(<OptimisticBubble key={`pending-bubble:${pendingSend.at}`} text={pendingSend.text} attachments={pendingSend.attachments} />)
     }
     if (pendingHeaderEl && !placedPendingHeader) {
       items.push(pendingHeaderEl)

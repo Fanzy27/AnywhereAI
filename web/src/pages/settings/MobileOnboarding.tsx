@@ -3,15 +3,16 @@
  * Stage 1: Connect to server with inline language + theme + color palette bar (zero extra step).
  * Stage 2 (once connected): Daily report time quick-pick & capability showcase -> Enter AnywhereAI.
  */
-import { useState } from 'react'
-import { CalendarClock } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { CalendarClock, ClipboardPaste } from 'lucide-react'
 import { AiMark, Check, X } from '../../ui/icons'
 import { Button, Pill, ScanCodeButton, Switch, cx } from '../../ui'
+import { isScanSupported } from '../../ui/ScanCode'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { getHub, setHub, useHub, HubClient, type HubConfig } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { parseConnectionCode, exchangeConnectionCode } from '../../lib/api/join'
+import { parseConnectionCode, exchangeConnectionCode, consumePendingConnectCode, subscribePendingConnectCode } from '../../lib/api/join'
 import { checkServer } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
 import { getPrefs, setPrefs, usePrefs } from './prefs'
@@ -30,6 +31,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
   const [stage, setStage] = useState<'connect' | 'daily'>('connect')
   const [code, setCode] = useState('')
+  const codeRef = useRef<HTMLTextAreaElement | null>(null)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -42,6 +44,27 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
   const [dailyTime, setDailyTime] = useState(p.setup.dailyTime || '22:30')
   const [dailyTz, setDailyTz] = useState(localTimeZone)
   const [dailyTouched, setDailyTouched] = useState(false)
+
+  useEffect(() => {
+    const initial = consumePendingConnectCode()
+    if (initial) { setCode(initial); setStage('connect') }
+    return subscribePendingConnectCode((next) => { setCode(next); setStage('connect') })
+  }, [])
+
+  const pasteCode = async () => {
+    try {
+      const text = await navigator.clipboard?.readText?.()
+      if (typeof text === 'string' && text.trim()) {
+        setCode(text.trim())
+        setError('')
+        return
+      }
+      toast(t('scan.pasteEmpty'))
+    } catch {
+      toast(t('scan.pasteDenied'))
+    }
+    codeRef.current?.focus()
+  }
 
   const loadDailyFromHub = async (target: HubConfig) => {
     try {
@@ -148,7 +171,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
             <ol className="mobile-setup-steps">
               <li><span>1</span><span>{t('mobileSetup.step1')}</span></li>
-              <li><span>2</span><span>{t('mobileSetup.step2')}</span></li>
+              <li><span>2</span><span>{isScanSupported() ? t('mobileSetup.step2') : t('mobileSetup.step2Paste')}</span></li>
             </ol>
 
             {hub && (
@@ -161,6 +184,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
             <label className="agent-setup-field">
               <span className="field-label">{t('mobileSetup.code')}</span>
               <textarea
+                ref={codeRef}
                 className="textarea"
                 rows={2}
                 value={code}
@@ -172,9 +196,12 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
                 autoCorrect="off"
                 spellCheck={false}
               />
-              <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
                 <ScanCodeButton disabled={busy} onResult={(value) => setCode(value)} />
-                <span className="settings-hint grow">{t('mobileSetup.codeHint')}</span>
+                <Button type="button" variant="ghost" size="sm" icon={ClipboardPaste} disabled={busy} onClick={() => void pasteCode()}>
+                  {t('scan.paste')}
+                </Button>
+                <span className="settings-hint grow">{isScanSupported() ? t('mobileSetup.codeHint') : t('scan.iosHint')}</span>
               </div>
             </label>
             <label className="agent-setup-field">

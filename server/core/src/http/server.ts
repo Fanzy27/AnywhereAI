@@ -11,7 +11,7 @@ import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
-  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema,
+  ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -34,14 +34,18 @@ import { registerExtractRoutes } from '../extract/routes.ts'
 import { inboxBus } from '../extract/inbox-bus.ts'
 import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
+import { registerPushRoutes } from '../push/routes.ts'
+import { registerAttachmentRoutes } from '../attachments/routes.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
 const DeleteBotQuery = z.object({ deviceId: Id.optional() })
 const PairingBody = z.object({ label: z.string().max(200).optional(), ttlSeconds: z.number().int().min(30).max(3_600).optional(), role: z.enum(['device', 'client']).default('device'), scope: TokenScopeSchema.default(DEFAULT_TOKEN_SCOPE), /** Chief runtime token: client role, read scope, valid only on /mcp and /chief/* */ agent: z.boolean().default(false), /** bind the agent token to a server bot (its tool policy then applies) */ agentId: z.string().min(1).max(200).optional() })
 const MessageBody = z.object({
-  text: LongText.min(1), when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
-  attachments: z.array(InputAttachmentSchema).max(50).optional(), origin: InputOriginSchema.optional(),
+  text: LongText, when: DeliverWhenSchema.default('now'), clientMessageId: Id.optional(), inputId: z.uuid().optional(),
+  attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(), origin: InputOriginSchema.optional(),
+}).refine((v) => v.text.trim().length > 0 || (v.attachments?.length ?? 0) > 0, {
+  message: 'text or attachments must be non-empty',
 })
 const StopBody = z.object({ dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() }).default({ dropQueue: false })
 const EmergencyStopBody = z.object({ dropQueue: z.boolean().default(true), reason: z.string().max(500).optional() }).default({ dropQueue: true })
@@ -155,7 +159,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,x-attachment-name,x-attachment-kind,x-session-id')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -804,6 +808,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await registerExtractRoutes(app, { hub, log, tasks: taskStore, ...(monitor !== undefined ? { worker: monitor } : {}), ...(tokenize ? { tokenize } : {}), ...(chief !== undefined ? { events: chief.events } : {}), emit: timelineSink(hub.store) })
   }
   if (chief) await registerChiefRoutes(app, { hub, chief, rest })
+  if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })
+  if (hub.attachments) await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

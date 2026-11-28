@@ -16,6 +16,17 @@
 import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 
+export interface LocalAttachment {
+  id: string
+  name: string
+  kind: 'image' | 'file' | 'paste'
+  mediaType?: string | undefined
+  size?: number | undefined
+  ref?: string | undefined
+  localPath: string
+  base64Image?: string | undefined
+}
+
 export type PermissionTier = 'read' | 'write' | 'full'
 
 export interface RemoteExecResult {
@@ -177,9 +188,9 @@ export interface AdapterSession {
   /** Start a turn. `inputId` identifies the logical input (events echo it as `user_message.inputId`).
    *  `origin` is the delivery provenance (a Chief-sent message is `{kind:'automation', source:'chief'}`), so the emitted
    *  `user_message` can be rendered as who actually sent it instead of the local owner. */
-  prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void>
+  prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void>
   /** Insert text into the running turn; resolves false when the engine cannot take it now. */
-  steer?(inputId: string, text: string, origin?: InputOrigin): Promise<boolean>
+  steer?(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean>
   /** Interrupt the running turn (the only call that ever stops a turn; the node's queue never calls it implicitly). */
   cancel(): Promise<void>
   /** Answer a pending app_request. false = unknown / already answered. */

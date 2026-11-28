@@ -465,7 +465,7 @@ export class ExtractionWorker {
         await markCandidate(db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${a.reason}`.slice(0, 2000) }, this.now())
         return false
       }
-      const proposal = await createProposal(db, { candidate: row, assessment: a, evidence: row.evidence }, this.now())
+      const proposal = await createProposal(db, { candidate: row, assessment: a, evidence: row.evidence }, this.now(), { push: this.d.hub.push })
       if (proposal === undefined) { await markCandidate(db, row.id, { status: 'needs_review', by: 'system', reason: '提案不完整' }, this.now()); return false }
       await markCandidate(db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
       return true

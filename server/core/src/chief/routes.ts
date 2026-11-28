@@ -238,7 +238,16 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
             .trim() || (labels[wake.kind] ?? 'Anywhere 主动提醒')
         }
       }
-      await hub.notifications.create({ kind: wake.kind, title, body: body.slice(0, 240), ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}), priority: wake.priority, agentId: 'chief' }).catch(() => undefined)
+      const reminderId = wake.kind === 'reminder_due' && typeof wake.payload['reminderId'] === 'string' ? wake.payload['reminderId'] : undefined
+      await hub.notifications.create({
+        kind: wake.kind,
+        title,
+        body: body.slice(0, 240),
+        ...(typeof wake.payload['sessionId'] === 'string' ? { ref: wake.payload['sessionId'] } : {}),
+        ...(reminderId !== undefined ? { dedupeKey: `push:rem:${reminderId}` } : {}),
+        priority: wake.priority,
+        agentId: 'chief',
+      }).catch(() => undefined)
     }
     return { ok: true }
   })

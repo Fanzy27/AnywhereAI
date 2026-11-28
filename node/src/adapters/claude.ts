@@ -19,11 +19,12 @@ import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
-import { ClaudeSdkSession, classifyClaudeTaskFrame, cloneClaudeTranscriptAsync, findClaudeTranscriptPath } from './claude-sdk.ts'
+import { buildClaudeUserContent, ClaudeSdkSession, classifyClaudeTaskFrame, cloneClaudeTranscriptAsync, findClaudeTranscriptPath } from './claude-sdk.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import { writeClaudeCustomTitle } from '../discovery/native-sync.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment } from './types.ts'
+import { stripLocalAttachments } from '../attachments.ts'
 
 /** The CLI stores one JSONL transcript per session under <config>/projects/<encoded-cwd>/<session-id>.jsonl. */
 function findClaudeTranscript(spec: LaunchSpec, engineRef: string): string | undefined {
@@ -473,20 +474,22 @@ class ClaudeSession implements AdapterSession {
     this.idleTimer.unref()
   }
 
-  prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+  prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     clearTimeout(this.idleTimer)
     this.running = true
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     // The turn boundary is a fact of the engine (print mode starts one per user message).
     this.emitter.emit({ kind: 'turn_started' })
-    this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
+    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
     return Promise.resolve()
   }
 
-  steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
+  steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running) return Promise.resolve(false)
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
-    this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+    this.send({ type: 'user', message: { role: 'user', content: buildClaudeUserContent(text, attachments) } })
     return Promise.resolve(true)
   }
 

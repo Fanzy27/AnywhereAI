@@ -12,7 +12,8 @@ import { appendEvent, applyEventPatch, eventDocPath, isCalendarPath, newCalendar
 import { normalizeExternalPath } from './allFiles'
 import { journalPathOf, newJournalDoc, parseShardPath } from './shard'
 import { buildIndex, defaultProjectOf, docOrder, type DocInfo } from './mdIndex'
-import { setStatusBarDark } from './native'
+import { onNativeDeepLink, setStatusBarDark } from './native'
+import { extractConnectCodeFromUrl, setPendingConnectCode } from './api/join'
 import { cachedLibraryBodies, docSync } from '../features/live/docSync'
 import { LiveDocDialogs, UnsyncedBanner } from '../features/live/LiveDocDialogs'
 import { useHub } from './api/hub'
@@ -439,6 +440,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       document.documentElement.dataset.theme = dark ? 'dark' : 'light'
       applyAccent(accent)
       setStatusBarDark(dark)
+      const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+      if (themeMeta) themeMeta.content = dark ? '#141414' : '#f5f5f5'
       document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     }
     apply()
@@ -446,6 +449,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     mq.addEventListener('change', apply)
     return () => mq.removeEventListener('change', apply)
   }, [theme, accent, lang])
+
+  // Deep-link / `?connect=` connection code handoff (browser URL query/hash + Capacitor `appUrlOpen`).
+  useEffect(() => {
+    const handleUrl = (rawUrl: string) => {
+      const code = extractConnectCodeFromUrl(rawUrl)
+      if (!code) return
+      setPendingConnectCode(code)
+      if (getPrefs().onboardingDone && !window.location.hash.startsWith('#/settings/server')) {
+        window.location.hash = '#/settings/server'
+      }
+    }
+    handleUrl(window.location.href)
+    const onHash = () => handleUrl(window.location.href)
+    window.addEventListener('hashchange', onHash)
+    const offNative = onNativeDeepLink(handleUrl)
+    return () => { window.removeEventListener('hashchange', onHash); offNative() }
+  }, [])
 
   const dismissToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), [])
   const toast = useCallback((text: string, o?: { undo?: () => void; tone?: Toast['tone'] }) => {

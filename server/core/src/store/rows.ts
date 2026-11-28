@@ -14,6 +14,8 @@ export interface SessionRow {
   pending_requests: string[]; queue: unknown[]; queue_revision: number; created_at: number; last_at: number
   /** Subquery column: latest turn_ended reason (not a real sessions column). */
   last_turn_reason?: string | null
+  /** Collapsed last visible message preview (only stored/exposed when privacy === 'normal'). */
+  last_preview?: string | null
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -30,6 +32,7 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (r.effort !== null && r.effort !== undefined) m.effort = r.effort
   if (r.worker === true) m.worker = true
   if (r.last_turn_reason === 'done' || r.last_turn_reason === 'cancelled' || r.last_turn_reason === 'error' || r.last_turn_reason === 'overflow') m.lastTurnReason = r.last_turn_reason
+  if (r.privacy === 'normal' && typeof r.last_preview === 'string' && r.last_preview !== '') m.lastPreview = r.last_preview
   return m
 }
 

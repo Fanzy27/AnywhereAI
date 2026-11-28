@@ -17,7 +17,28 @@ import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment } from './types.ts'
+import { stripLocalAttachments } from '../attachments.ts'
+
+export function buildCodexUserInputs(text: string, attachments?: readonly LocalAttachment[]): Array<Record<string, unknown>> {
+  let enriched = text
+  const images: Array<Record<string, unknown>> = []
+  for (const att of attachments ?? []) {
+    const isImg = att.kind === 'image' || att.mediaType?.toLowerCase().startsWith('image/') === true
+    if (isImg && att.localPath) {
+      images.push({ type: 'localImage', path: att.localPath })
+    } else {
+      const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
+      enriched = enriched ? `${enriched}\n${note}` : note
+    }
+  }
+  const input: Array<Record<string, unknown>> = []
+  if (enriched !== '' || images.length === 0) {
+    input.push({ type: 'text', text: enriched, text_elements: [] })
+  }
+  input.push(...images)
+  return input
+}
 
 const SANDBOX = { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' } as const
 
@@ -204,23 +225,25 @@ class CodexSession implements AdapterSession {
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
-  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+  async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     clearTimeout(this.idleTimer)
     if (this.model !== undefined) this.emit({ kind: 'model', model: this.model })
-    this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     const reply = (await this.host.peer().request('turn/start', {
-      threadId: this.threadId, input: [{ type: 'text', text, text_elements: [] }],
+      threadId: this.threadId, input: buildCodexUserInputs(text, attachments),
       // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
       ...(this.effort !== undefined ? { effort: this.effort } : {}),
     }, { timeout: 0 })) as { turn?: { id?: string }; id?: string } | undefined
     const id = reply?.turn?.id ?? reply?.id
     if (id !== undefined && !this.host.completed.has(id)) this.turnId = id
   }
-  async steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
+  async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (this.turnId === undefined) return false
     try {
-      await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: [{ type: 'text', text, text_elements: [] }] }, { timeout: 15_000 })
-      this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+      await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments) }, { timeout: 15_000 })
+      const wireAtts = stripLocalAttachments(attachments)
+      this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       return true
     } catch { return false }
   }

@@ -89,6 +89,8 @@ export function mapSession(s: SessionMeta): MappedSession {
     lastAt: iso(s.lastAt ?? s.createdAt), ...(s.queued ? { queued: s.queued } : {}),
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),
+    ...(s.privacy ? { privacy: s.privacy } : {}),
+    ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') ? { lastPreview: s.lastPreview } : {}),
   }
 }
 

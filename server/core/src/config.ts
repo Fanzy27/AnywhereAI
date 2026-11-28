@@ -112,6 +112,10 @@ export const ConfigSchema = z.object({
   AA_OAUTH_DISCORD_CLIENT_ID: z.string().min(1).max(300).optional(),
   AA_OAUTH_DISCORD_CLIENT_SECRET: z.string().min(1).max(500).optional(),
   AA_OAUTH_DISCORD_BOT_TOKEN: z.string().min(1).max(500).optional(),
+  /** Optional VAPID Web Push keys; auto-generated and persisted in `push_config` on boot when unset. */
+  AA_VAPID_PUBLIC_KEY: z.string().min(40).max(256).optional(),
+  AA_VAPID_PRIVATE_KEY: z.string().min(20).max(2048).optional(),
+  AA_VAPID_SUBJECT: z.string().min(3).max(300).default('mailto:noreply@anywhereai.local'),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

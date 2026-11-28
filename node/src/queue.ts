@@ -5,13 +5,16 @@
  * session-message-queue.md, Apache-2.0).
  */
 import { randomUUID } from 'node:crypto'
-import { QUEUE_LIMIT, type DeliverWhen, type InputOrigin } from '@anywhereai/protocol'
-import type { AdapterSession } from './adapters/index.ts'
+import { QUEUE_LIMIT, type DeliverWhen, type InputAttachment, type InputOrigin } from '@anywhereai/protocol'
+import type { AdapterSession, LocalAttachment } from './adapters/index.ts'
+
+export type AttachmentPreparer = (attachments?: readonly InputAttachment[]) => Promise<readonly LocalAttachment[] | undefined>
 
 export interface QueueEntry {
   inputId: string
   clientMessageId?: string
   text: string
+  attachments?: InputAttachment[]
   when: DeliverWhen
   origin?: InputOrigin
   interruptRequested?: boolean
@@ -61,16 +64,22 @@ export class SessionQueue {
   all(): readonly QueueEntry[] { return this.items }
 
   /** Decide where to put a new input, then apply. */
-  async deliver(entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string }, session: AdapterSession): Promise<DeliverDecision> {
+  async deliver(
+    entry: Omit<QueueEntry, 'enqueuedAt' | 'inputId'> & { inputId?: string },
+    session: AdapterSession,
+    prepare?: AttachmentPreparer,
+  ): Promise<DeliverDecision> {
     const inputId = entry.inputId ?? randomUUID()
     const when = entry.when
     const idle = session.state() === 'idle'
     if (idle && (when === 'now' || when === 'after_turn' || when === 'when_idle')) {
-      await session.prompt(inputId, entry.text, entry.origin)
+      const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+      await session.prompt(inputId, entry.text, entry.origin, local)
       return { landed: 'prompt' }
     }
     if (!idle && when === 'now' && session.canSteer() && session.steer !== undefined) {
-      const ok = await session.steer!(inputId, entry.text, entry.origin)
+      const local = entry.attachments?.length && prepare ? await prepare(entry.attachments) : undefined
+      const ok = await session.steer!(inputId, entry.text, entry.origin, local)
       if (ok) return { landed: 'steer' }
     }
     if (!idle && when === 'interrupt' && session.cancel !== undefined) {
@@ -86,12 +95,15 @@ export class SessionQueue {
   }
 
   /** Deliver all queued items to a now-idle session, in order, stopping on a non-idle state between turns. */
-  async flush(session: AdapterSession): Promise<number> {
+  async flush(session: AdapterSession, prepare?: AttachmentPreparer): Promise<number> {
     let count = 0
     while (session.state() === 'idle') {
-      const next = this.drain()
+      const next = this.peek()
       if (next === undefined) break
-      await session.prompt(next.inputId, next.text, next.origin)
+      const local = next.attachments?.length && prepare ? await prepare(next.attachments) : undefined
+      if (session.state() !== 'idle') break
+      this.drain()
+      await session.prompt(next.inputId, next.text, next.origin, local)
       count++
       // small yield so the session state can update from the synchronous pump
       await Promise.resolve()

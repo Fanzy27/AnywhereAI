@@ -6,6 +6,7 @@
 import { z } from 'zod'
 import { looseObject, Id, Uuid, LongText, Seq, EpochMs } from './common.ts'
 import { InputOriginSchema } from './events.ts'
+export { ATTACHMENT_LIMITS } from './limits.ts'
 
 /** When to deliver: now (idle→prompt, running→steer, no steer→queue) | after_turn | when_idle | interrupt (steer, else bounded abort+merge). */
 export const DeliverWhenSchema = z.enum(['now', 'after_turn', 'when_idle', 'interrupt'])
@@ -17,6 +18,7 @@ export const InputAttachmentSchema = looseObject({
   /** Hub-side blob reference; the node fetches it. Inline data is not allowed on the wire. */
   ref: z.string().max(2_000).optional(),
 })
+export type InputAttachment = z.infer<typeof InputAttachmentSchema>
 
 export const DeliverParamsSchema = looseObject({
   sessionId: Id,

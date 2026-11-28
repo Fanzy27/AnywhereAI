@@ -56,7 +56,36 @@ import type {
   SideAskOptions,
   SideAskResult,
   RemoteSpawnTransport,
+  LocalAttachment,
 } from './types.ts'
+import { stripLocalAttachments } from '../attachments.ts'
+
+export function buildAcpPromptBlocks(
+  text: string,
+  attachments: readonly LocalAttachment[] | undefined,
+  supportsImage = true,
+): Array<Record<string, unknown>> {
+  let enriched = text
+  const images: Array<Record<string, unknown>> = []
+  for (const att of attachments ?? []) {
+    if (supportsImage && att.base64Image) {
+      images.push({
+        type: 'image',
+        mimeType: att.mediaType ?? 'image/png',
+        data: att.base64Image,
+      })
+    } else {
+      const note = att.localPath ? `[Attached file: ${att.name} at ${att.localPath}]` : `[Attached file: ${att.name}]`
+      enriched = enriched ? `${enriched}\n${note}` : note
+    }
+  }
+  const blocks: Array<Record<string, unknown>> = []
+  if (enriched !== '' || images.length === 0) {
+    blocks.push({ type: 'text', text: enriched })
+  }
+  blocks.push(...images)
+  return blocks
+}
 
 const CATALOG_CACHE_TTL_MS = 5 * 60_000
 const DEFAULT_IDLE_RECLAIM_MS = 10 * 60_000
@@ -174,12 +203,14 @@ class AcpSession implements AdapterSession {
   pendingRequests(): number { return this.pending.size }
   onEvent(cb: (d: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
-  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+  async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('ACP session is closed')
     this.running = true
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
-    void this.host.peer().request('session/prompt', { sessionId: this.acpId, prompt: [{ type: 'text', text }] }, { timeoutMs: null }).then(
+    const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised !== false)
+    void this.host.peer().request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
       (r) => {
         this.running = false
         const stop = (r as { stopReason?: string } | undefined)?.stopReason
@@ -275,6 +306,7 @@ class AcpHost {
   listAdvertised = false
   deleteAdvertised = false
   closeAdvertised = false
+  imageAdvertised: boolean | undefined
   private readonly spec: LaunchSpec
   private readonly opts: AcpAdapterOptions
 
@@ -418,6 +450,8 @@ class AcpHost {
       this.listAdvertised = sessionCaps?.['list'] !== undefined && sessionCaps['list'] !== false
       this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
       this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
+      const promptCaps = isRec(caps?.['promptCapabilities']) ? caps!['promptCapabilities'] : undefined
+      this.imageAdvertised = promptCaps?.['image'] === true ? true : promptCaps?.['image'] === false ? false : undefined
 
       // Some ACP servers advertise models/configOptions directly on `initialize` (e.g. Grok / custom servers)
       this.rememberModels(init)

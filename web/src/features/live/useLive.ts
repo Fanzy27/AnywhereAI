@@ -14,6 +14,7 @@ import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
 import { mapAgent, mapDevice, mapSession, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
 import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
+import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetQueue, storeView, subscribeSession } from './sessionStore'
@@ -110,7 +111,7 @@ export interface LiveSession {
   /** true only while a session that was never cached is fetching its first snapshot (a warm switch never shows a skeleton). */
   loading: boolean
   error: ApiError | null
-  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt') => Promise<DeliverResult>
+  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[]) => Promise<DeliverResult>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
   steerQueued: (inputId: string) => Promise<void>
@@ -229,11 +230,18 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     if (hk && id) void ensureSnapshot(hk, id, { history: false }).catch(() => { /* badge keeps showing the state */ })
   }, [hk, id])
 
-  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now') => {
+  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[]) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     // inputId (uuid) + clientMessageId make a retry of the same logical message idempotent on the hub
     const inputId = crypto.randomUUID()
-    return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, { text, when, inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
+    return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
+      text,
+      when,
+      inputId,
+      clientMessageId: `cm_${inputId}`,
+      origin: { kind: 'user' },
+      ...(attachments?.length ? { attachments } : {}),
+    })
   }, [id])
   const withdrawQueued = useCallback(async (inputId: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')

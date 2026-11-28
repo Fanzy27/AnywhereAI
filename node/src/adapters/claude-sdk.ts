@@ -43,7 +43,36 @@ import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AdapterSession, AdapterSessionState, AnswerInput, LaunchSpec, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
+import type { AdapterSession, AdapterSessionState, AnswerInput, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
+import { stripLocalAttachments } from '../attachments.ts'
+
+const CLAUDE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+export function buildClaudeUserContent(
+  text: string,
+  attachments?: readonly LocalAttachment[],
+): Array<Record<string, unknown>> {
+  let enriched = text
+  const imageBlocks: Array<Record<string, unknown>> = []
+  for (const att of attachments ?? []) {
+    const mt = att.mediaType?.toLowerCase() ?? (att.kind === 'image' ? 'image/png' : undefined)
+    if (att.base64Image && mt && CLAUDE_IMAGE_MIMES.has(mt)) {
+      imageBlocks.push({
+        type: 'image',
+        source: { type: 'base64', media_type: mt, data: att.base64Image },
+      })
+    } else {
+      const note = att.localPath ? `[Attachment: ${att.name} (${att.localPath})]` : `[Attachment: ${att.name}]`
+      enriched = enriched ? `${enriched}\n${note}` : note
+    }
+  }
+  const blocks: Array<Record<string, unknown>> = []
+  if (enriched !== '' || imageBlocks.length === 0) {
+    blocks.push({ type: 'text', text: enriched })
+  }
+  blocks.push(...imageBlocks)
+  return blocks
+}
 
 export type NormalizedClaudeTaskType = 'agent' | 'shell' | 'workflow' | 'tool' | 'other'
 
@@ -147,11 +176,15 @@ class UserMessageQueue {
   private waiter: ((result: IteratorResult<SDKUserMessage>) => void) | undefined
   private closed = false
 
-  push(text: string, opts: { priority?: 'now' | 'next' | 'later'; sessionId?: string } = {}): void {
+  push(
+    content: string | Array<Record<string, unknown>>,
+    opts: { priority?: 'now' | 'next' | 'later'; sessionId?: string } = {},
+  ): void {
     if (this.closed) return
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content
     const msg: SDKUserMessage = {
       type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text }] },
+      message: { role: 'user', content: blocks as unknown as SDKUserMessage['message']['content'] },
       parent_tool_use_id: null,
       ...(opts.priority ? { priority: opts.priority } : {}),
       ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
@@ -662,19 +695,21 @@ export class ClaudeSdkSession implements AdapterSession {
     } catch { /* older CLI may not implement get_context_usage */ }
   }
 
-  async prompt(inputId: string, text: string, origin?: InputOrigin): Promise<void> {
+  async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('Claude SDK session is closed')
     clearTimeout(this.idleTimer)
     this.running = true
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
-    this.inbox.push(text, { ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    this.inbox.push(buildClaudeUserContent(text, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
   }
 
-  async steer(inputId: string, text: string, origin?: InputOrigin): Promise<boolean> {
+  async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (!this.running || this.dead) return false
-    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}) })
-    this.inbox.push(text, { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
+    const wireAtts = stripLocalAttachments(attachments)
+    this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+    this.inbox.push(buildClaudeUserContent(text, attachments), { priority: 'now', ...(this.engineId ? { sessionId: this.engineId } : {}) })
     return true
   }
 

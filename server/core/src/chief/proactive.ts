@@ -8,6 +8,7 @@ import type { DailyDigest } from '../digest/daily.ts'
 import type { ProactivitySettings } from './proactivity.ts'
 import type { Rules } from './rules.ts'
 import type { PeriodicReportRunner } from '../reports/runner.ts'
+import type { PushService } from '../push/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
 
 export class ProactiveScheduler {
@@ -21,9 +22,10 @@ export class ProactiveScheduler {
   private readonly policy: ProactivitySettings | undefined
   private readonly rules: Rules | undefined
   private readonly reports: PeriodicReportRunner | undefined
+  private readonly push: PushService | undefined
   private readonly now: () => number
-  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; reports?: PeriodicReportRunner; now?: () => number }) {
-    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.reports = o.reports; this.now = o.now ?? Date.now
+  constructor(o: { db: Db; log: Log; wakes: ChiefWakes; reminders?: Reminders; daily?: DailyDigest; policy?: ProactivitySettings; rules?: Rules; reports?: PeriodicReportRunner; push?: PushService; now?: () => number }) {
+    this.db = o.db; this.log = o.log; this.wakes = o.wakes; this.reminders = o.reminders; this.daily = o.daily; this.policy = o.policy; this.rules = o.rules; this.reports = o.reports; this.push = o.push; this.now = o.now ?? Date.now
   }
 
   start(): void {
@@ -61,6 +63,19 @@ export class ProactiveScheduler {
         expiresAt: Math.max(this.now(), r.dueAt) + 2 * 3_600_000,
         text: `提醒到期：${r.title}${r.body ? `｜${r.body}` : ''}。请用自然简洁的一两句话直接提醒用户，不要在回复中出现内部编号或系统说明。`,
         payload: { reminderId: r.id, title: r.title, body: r.body ?? null, dueAt: r.dueAt },
+      })
+      this.push?.dispatchAsync({
+        payload: {
+          title: `提醒到期：${r.title}`.slice(0, 120),
+          body: (r.body || r.title).slice(0, 180),
+          kind: 'reminder_due',
+          tag: `rem:${r.id}`,
+          url: '#/today',
+          priority: 85,
+          ts: this.now(),
+        },
+        dedupeKey: `push:rem:${r.id}`,
+        urgency: 'high',
       })
     }
   }

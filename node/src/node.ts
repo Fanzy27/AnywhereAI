@@ -18,6 +18,7 @@ import type { AgentAdapter, AdapterSession, CatalogInfo } from './adapters/types
 import { DraftEmitter } from './adapters/emitter.ts'
 import { LeaseStore } from './leases.ts'
 import { SessionQueue } from './queue.ts'
+import { AttachmentCache } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
 import { DigestLedger } from './digest.ts'
 import { scanClaudeSessions } from './discovery/claude.ts'
@@ -178,6 +179,7 @@ export class DeviceNode {
   readonly terminals: TerminalController
   readonly ownership: ProviderOwnershipJournal
   readonly localSources: LocalSourceManager
+  readonly attachments: AttachmentCache
   private readonly sessionsFile: string
   private readonly workspaceFile: string
   private workspace: z.infer<typeof WorkspaceState>
@@ -204,6 +206,11 @@ export class DeviceNode {
     this.leases = new LeaseStore(this.localId, join(o.stateDir, 'leases.json'))
     this.lineage = new LineageTable(join(o.stateDir, 'lineage.json'))
     this.digest = new DigestLedger({ file: join(o.stateDir, 'digest.jsonl') })
+    this.attachments = new AttachmentCache({
+      rootDir: join(o.locations.home.path, 'attachments'),
+      hubUrl: o.hubUrl,
+      getToken: () => o.store.load()?.deviceToken,
+    })
     this.link = new HubLink({
       url: o.hubUrl, store: o.store, device: this.deviceInfo(), hello: () => this.buildHello(),
       outbox: new Outbox({ file: join(o.stateDir, 'outbox.jsonl') }), log: o.log, backoff: o.backoff, random: o.random,
@@ -934,7 +941,7 @@ export class DeviceNode {
       case 'turn_ended': {
         this.setState(r, r.session?.pendingRequests() ? 'waiting_user' : 'idle')
         this.syncNativeSession(r)
-        void r.queue.flush(r.session!).then(() => { r.meta.queued = r.queue.size(); this.pushQueue(r); if (r.session?.state() === 'running') this.setState(r, 'running') })
+        void r.queue.flush(r.session!, (atts) => this.attachments.prepare(r.meta.id, atts)).then(() => { r.meta.queued = r.queue.size(); this.pushQueue(r); if (r.session?.state() === 'running') this.setState(r, 'running') })
         break
       }
       case 'exited': this.setState(r, 'idle'); break
@@ -989,7 +996,7 @@ export class DeviceNode {
       const s = r.session
       if (!s || r.queue.size() === 0) return
       if (s.state() !== 'idle') { this.scheduleQueueFlush(r); return }
-      void r.queue.flush(s).then(() => {
+      void r.queue.flush(s, (atts) => this.attachments.prepare(r.meta.id, atts)).then(() => {
         this.pushQueue(r)
         if (r.queue.size() > 0) this.scheduleQueueFlush(r)
       }).catch(() => this.scheduleQueueFlush(r))
@@ -1009,7 +1016,7 @@ export class DeviceNode {
         position,
         when: q.when,
         ...(q.origin ? { origin: q.origin } : {}),
-        preview: q.text.slice(0, 200),
+        preview: (q.text.trim() !== '' ? q.text : (q.attachments?.map((a) => `[${a.name}]`).join(' ') ?? '')).slice(0, 200),
         enqueuedAt: q.enqueuedAt,
       })),
     }
@@ -1259,7 +1266,18 @@ export class DeviceNode {
       const r = this.rec(p.sessionId)
       try {
         const s = await this.ensureOpen(r)
-        const d = await r.queue.deliver({ text: p.text, when: p.when, inputId: p.inputId, ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}), ...(p.origin ? { origin: p.origin } : {}) }, s)
+        const d = await r.queue.deliver(
+          {
+            text: p.text,
+            when: p.when,
+            inputId: p.inputId,
+            ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+            ...(p.clientMessageId ? { clientMessageId: p.clientMessageId } : {}),
+            ...(p.origin ? { origin: p.origin } : {}),
+          },
+          s,
+          (atts) => this.attachments.prepare(p.sessionId, atts),
+        )
         this.pushQueue(r)
         if (d.landed === 'queue') this.scheduleQueueFlush(r)
         return { sessionId: p.sessionId, inputId: p.inputId, landed: d.landed, queued: d.landed === 'queue', ...(d.code ? { code: d.code } : {}), ...(d.reason ? { reason: d.reason } : {}) }
@@ -1290,11 +1308,12 @@ export class DeviceNode {
         const entry = r.queue.get(p.inputId)
         if (entry === undefined) return { steered: false, code: 'not_queued', queue: this.queueSnapshot(r) }
         if (s.state() === 'idle') {
+          const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
           r.queue.withdraw(entry.inputId)
           try {
-            await s.prompt(entry.inputId, entry.text, entry.origin)
+            await s.prompt(entry.inputId, entry.text, entry.origin, local)
           } catch (err) {
-            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, when: entry.when, ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
+            r.queue.enqueue({ inputId: entry.inputId, text: entry.text, when: entry.when, ...(entry.attachments?.length ? { attachments: entry.attachments } : {}), ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}), ...(entry.origin ? { origin: entry.origin } : {}) })
             this.pushQueue(r)
             throw err
           }
@@ -1302,7 +1321,8 @@ export class DeviceNode {
           return { steered: true, landed: 'prompt', queue: this.queueSnapshot(r) }
         }
         if (s.canSteer() && s.steer !== undefined) {
-          const ok = await s.steer(entry.inputId, entry.text, entry.origin)
+          const local = entry.attachments?.length ? await this.attachments.prepare(p.sessionId, entry.attachments) : undefined
+          const ok = await s.steer(entry.inputId, entry.text, entry.origin, local)
           if (ok) {
             r.queue.withdraw(entry.inputId)
             this.pushQueue(r)

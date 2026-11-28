@@ -53,5 +53,7 @@ export const SessionMetaSchema = looseObject({
   turnCount: z.number().int().min(0).optional(),
   /** Reason of the most recently finished turn (the session list renders `cancelled`/`error` as an interrupted marker). */
   lastTurnReason: z.enum(['done', 'cancelled', 'error', 'overflow']).optional(),
+  /** Short collapsed preview of the latest visible message (populated only when privacy === 'normal'). */
+  lastPreview: z.string().max(300).optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

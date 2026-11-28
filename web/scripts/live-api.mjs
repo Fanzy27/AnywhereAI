@@ -26,6 +26,10 @@ const INB = await load('../src/lib/api/inbox.ts')
 const BU = await load('../src/features/chat/botUi.ts')
 const IM = await load('../src/features/inspector/model.ts')
 const X = await load('../src/lib/api/extraction.ts')
+const ATT = await load('../src/lib/api/attachments.ts')
+const JOIN = await load('../src/lib/api/join.ts')
+const WP = await load('../src/lib/webPush.ts')
+const SP = await load('../src/features/chat/sessionPreview.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -1366,6 +1370,145 @@ await ok('sessionStore.storeSetQueue drops stale revisions and retryCandidate hi
   SS.storeSetQueue(hk, sid, { revision: 4, items: [] })
   assert.equal(SS.storeView(hk, sid)?.queue?.revision, 4)
   SS.__resetStore()
+})
+
+// ── Iteration 2 contracts: lastPreview, attachments, web push helpers, deep-link parse ──
+await ok('Iteration 2: mapSession preserves lastPreview and web-bridge preserves attachment mediaType/ref', () => {
+  const s1 = M.mapSession({
+    id: 'se_prev_1', agentId: 'ag_1', title: 'Preview', state: 'idle', startedBy: 'you', writes: true, lastAt: 1_700_000_000_000,
+    privacy: 'normal', lastPreview: 'Latest reply from agent',
+  })
+  assert.equal(s1.privacy, 'normal')
+  assert.equal(s1.lastPreview, 'Latest reply from agent')
+  const s2 = M.mapSession({ id: 'se_prev_2', agentId: 'ag_1', title: 'None', state: 'idle', startedBy: 'you', writes: false, lastAt: 1_700_000_000_000 })
+  assert.equal(s2.lastPreview, undefined)
+  const sPriv = M.mapSession({
+    id: 'se_prev_priv', agentId: 'ag_1', title: 'Secret', state: 'idle', startedBy: 'you', writes: false, lastAt: 1_700_000_000_000,
+    privacy: 'private', lastPreview: 'Should be stripped',
+  })
+  assert.equal(sPriv.privacy, 'private')
+  assert.equal(sPriv.lastPreview, undefined)
+  const sSens = M.mapSession({
+    id: 'se_prev_sens', agentId: 'ag_1', title: 'Sensitive', state: 'idle', startedBy: 'you', writes: false, lastAt: 1_700_000_000_000,
+    privacy: 'sensitive',
+  })
+  assert.equal(sSens.privacy, 'sensitive')
+
+  // PhoneChatList preview helper must NEVER leak cached sessionStore transcript text when privacy !== 'normal'
+  const cachedById = {
+    se_prev_1: { meta: { privacy: 'normal' }, transcript: { nodes: [{ k: 'assistant', text: 'Cached normal reply' }] } },
+    se_prev_2: { meta: { privacy: 'normal' }, transcript: { nodes: [{ k: 'user', text: '**Cached** `markdown` reply' }] } },
+    se_prev_priv: { meta: { privacy: 'private' }, transcript: { nodes: [{ k: 'user', text: 'TOPSECRETSALARY99999' }] } },
+    se_prev_sens: { meta: { privacy: 'sensitive' }, transcript: { nodes: [{ k: 'assistant', text: 'CONFIDENTIAL_TOKEN_XYZ' }] } },
+    se_prev_cache_priv: { meta: { privacy: 'private' }, transcript: { nodes: [{ k: 'user', text: 'STALE_CACHE_SECRET' }] } },
+  }
+  const sCachePriv = M.mapSession({ id: 'se_prev_cache_priv', agentId: 'ag_1', title: 'CachePriv', state: 'idle', startedBy: 'you', writes: false, lastAt: 1_700_000_000_000 })
+  const pv = SP.computeLivePreviews([s1, s2, sPriv, sSens, sCachePriv], (id) => cachedById[id])
+  assert.equal(pv.se_prev_1, 'Latest reply from agent')
+  assert.equal(pv.se_prev_2, 'Cached markdown reply')
+  assert.equal(pv.se_prev_priv, undefined, 'privacy: private must never fall back to sessionStore')
+  assert.equal(pv.se_prev_sens, undefined, 'privacy: sensitive must never fall back to sessionStore')
+  assert.equal(pv.se_prev_cache_priv, undefined, 'cached meta.privacy: private must also block fallback')
+
+  const { tr } = foldOf([
+    {
+      kind: 'user_message',
+      input: '',
+      inputId: 'u_att',
+      evidence: 'conversation',
+      attachments: [{ id: 'att_123', name: 'shot.webp', kind: 'image', mediaType: 'image/webp', size: 4200, ref: '/api/v1/attachments/att_123' }],
+    },
+  ])
+  const u = tr.nodes.find((x) => x.k === 'user')
+  assert.ok(u && u.attachments?.length === 1)
+  assert.equal(u.attachments[0].ref, '/api/v1/attachments/att_123')
+  assert.equal(u.attachments[0].mediaType, 'image/webp')
+})
+
+await ok('Iteration 2: toWireAttachments strips client fields and uploadAttachment/fetchAttachmentBlobUrl send Bearer auth', async () => {
+  const wire = ATT.toWireAttachments([
+    { id: 'att_ok', name: 'img.webp', kind: 'image', mediaType: 'image/webp', size: 123, ref: '/api/v1/attachments/att_ok', preview: 'blob:local', status: 'ready', progress: 100 },
+    { id: 'at_up', name: 'up.png', kind: 'image', status: 'uploading', progress: 50, preview: 'blob:up' },
+    { id: 'at_err', name: 'bad.png', kind: 'image', status: 'error', error: 'fail' },
+    { id: 'at_noref', name: 'local.txt', kind: 'file', content: 'abc' },
+  ])
+  assert.deepEqual(wire, [{ id: 'att_ok', name: 'img.webp', kind: 'image', mediaType: 'image/webp', size: 123, ref: '/api/v1/attachments/att_ok' }])
+
+  const calls = []
+  const origFetch = globalThis.fetch
+  const origCreateObjUrl = URL.createObjectURL
+  const origRevokeObjUrl = URL.revokeObjectURL
+  const revoked = []
+  let objSeq = 0
+  try {
+    URL.createObjectURL = () => `blob:mem/${++objSeq}`
+    URL.revokeObjectURL = (u) => { revoked.push(u) }
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), headers: init?.headers })
+      if (String(url).endsWith('/api/v1/attachments')) {
+        return { ok: true, status: 201, text: async () => JSON.stringify({ attachment: { id: 'att_up1', name: 'hello 世界.txt', kind: 'file', mediaType: 'text/plain', size: 5, ref: '/api/v1/attachments/att_up1' } }) }
+      }
+      return { ok: true, status: 200, blob: async () => new Blob(['hello'], { type: 'text/plain' }) }
+    }
+    const client = { connection: () => ({ url: 'http://hub.test', token: 'sekret-att' }), urlOf: (p) => 'http://hub.test' + p }
+    const up = await ATT.uploadAttachment(new Blob(['hello'], { type: 'text/plain' }), { name: 'hello 世界.txt', kind: 'file', sessionId: 'ses_1', client })
+    assert.equal(up.id, 'att_up1')
+    assert.equal(calls[0].headers.authorization, 'Bearer sekret-att')
+    assert.equal(calls[0].headers['x-attachment-name'], encodeURIComponent('hello 世界.txt'))
+    assert.equal(calls[0].headers['x-attachment-kind'], 'file')
+    assert.equal(calls[0].headers['x-session-id'], 'ses_1')
+
+    const u1 = await ATT.fetchAttachmentBlobUrl('att_up1', up.ref, client)
+    const u2 = await ATT.fetchAttachmentBlobUrl('att_up1', up.ref, client)
+    assert.equal(u1, u2, 'cached in LRU')
+    assert.ok(!u1.includes('sekret-att'))
+    assert.equal(calls.length, 2, 'second fetch hits LRU cache')
+
+    for (let i = 0; i < 105; i++) {
+      await ATT.fetchAttachmentBlobUrl(`att_evict_${i}`, `/api/v1/attachments/att_evict_${i}`, client)
+    }
+    assert.ok(revoked.length >= 5, 'LRU evicts and revokes object URLs beyond 100 entries')
+  } finally {
+    ATT.clearAttachmentBlobCache()
+    globalThis.fetch = origFetch
+    URL.createObjectURL = origCreateObjUrl
+    URL.revokeObjectURL = origRevokeObjUrl
+  }
+})
+
+await ok('Iteration 2: extractConnectCodeFromUrl + isWebPushSupported + VAPID key conversion', () => {
+  assert.equal(
+    JOIN.extractConnectCodeFromUrl('anywhereai://connect?url=https%3A%2F%2Fhub.example.com&code=ABCD-1234'),
+    'anywhereai://connect?url=https%3A%2F%2Fhub.example.com&code=ABCD-1234',
+  )
+  assert.equal(
+    JOIN.extractConnectCodeFromUrl('https://app.example.com/?connect=https%3A%2F%2Fhub.example.com%7CABCD-1234#/today'),
+    'https://hub.example.com|ABCD-1234',
+  )
+  assert.equal(
+    JOIN.extractConnectCodeFromUrl('https://app.example.com/#/settings/server?connect=ABCD-9999'),
+    'ABCD-9999',
+  )
+
+  const origWin = globalThis.window
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    globalThis.window = { aaNative: { platform: 'darwin' }, PushManager: function () {}, Notification: {} }
+    Object.defineProperty(globalThis, 'navigator', { value: { serviceWorker: {} }, configurable: true })
+    assert.equal(WP.isWebPushSupported(), false, 'disabled in Electron')
+    globalThis.window = { Capacitor: { isNativePlatform: () => true }, PushManager: function () {}, Notification: {} }
+    assert.equal(WP.isWebPushSupported(), false, 'disabled in Capacitor native')
+    globalThis.window = { PushManager: function () {}, Notification: {} }
+    assert.equal(WP.isWebPushSupported(), true, 'enabled in browser with SW + PushManager + Notification')
+  } finally {
+    globalThis.window = origWin
+    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc)
+  }
+
+  const raw = new Uint8Array([4, 1, 2, 3, 250, 251, 252, 255])
+  const b64 = WP.arrayBufferToBase64Url(raw.buffer)
+  const back = WP.urlBase64ToUint8Array(b64)
+  assert.deepEqual([...back], [...raw])
 })
 
 console.log(`\n${n} checks passed`)

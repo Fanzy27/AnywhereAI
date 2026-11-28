@@ -99,13 +99,40 @@ export class Hub {
   sources: import('../sources/manager.ts').SourceConnectorManager | undefined
   /** Periodic report worker runner (daily / weekly / monthly reports via built-in 报告员 bot). */
   reports: import('../reports/runner.ts').PeriodicReportRunner | undefined
+  /** Background Web Push delivery service (VAPID). */
+  push: import('../push/service.ts').PushService | undefined
+  /** Content-addressed binary attachment store. */
+  attachments: import('../attachments/store.ts').AttachmentStore | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
     d.auth.onRevoked((deviceId, reason) => this.kick(deviceId, reason))
     // post-commit fan-out to client streams
     d.store.addListener({
-      onEvents: (c) => { for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e }) },
+      onEvents: (c) => {
+        for (const e of c.events) d.fanout.publish(c.sessionId, { type: 'event', event: e })
+        if (!this.push || c.meta.worker === true || c.meta.kind === 'ask-fork') return
+        for (const e of c.events) {
+          if (e.kind !== 'app_request' || e.requestKind === 'service') continue
+          const isNormal = (c.meta.privacy ?? 'normal') === 'normal'
+          const title = isNormal ? `待你确认：${c.meta.title || '会话'}` : '待你确认'
+          const detail = e.action || e.detail || e.questions?.[0]?.text || '有一个请求需要你的确认'
+          const body = isNormal ? detail.slice(0, 180) : '有一个会话正在等待你的确认'
+          this.push.dispatchAsync({
+            payload: {
+              title: title.slice(0, 120),
+              body,
+              kind: 'waiting_user',
+              tag: `req:${e.requestId}`,
+              url: `#/chat/${c.sessionId}`,
+              priority: 90,
+              ts: Date.now(),
+            },
+            dedupeKey: `push:req:${e.requestId}`,
+            urgency: 'high',
+          })
+        }
+      },
       onMeta: (m) => d.fanout.publish(m.id, { type: 'meta', session: m }),
       onQueue: (q) => d.fanout.publish(q.sessionId, { type: 'queue', queue: q }),
       onReset: (sid, seq) => d.fanout.publish(sid, { type: 'reset', resetSeq: seq, sessionId: sid }),
@@ -219,6 +246,9 @@ export class Hub {
     if (s.state === 'archived') throw new ProtocolError('E_CONFLICT', 'session is archived')
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
+    if (input.attachments?.length && this.attachments) {
+      await this.attachments.verifyAndPin(sessionId, input.attachments)
+    }
     const inputId = input.inputId ?? randomUUID()
     const cmid = input.clientMessageId ?? inputId
     const params: DeliverParams = { sessionId, inputId, text: input.text, when: input.when, ...(input.attachments ? { attachments: input.attachments } : {}), ...(input.origin ? { origin: input.origin } : {}), clientMessageId: cmid }

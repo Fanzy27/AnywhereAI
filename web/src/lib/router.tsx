@@ -5,7 +5,8 @@ export const PAGES: PageId[] = ['today', 'inbox', 'chat', 'calendar', 'docs', 's
 export interface Route { page: PageId; param?: string }
 
 const parse = (hash: string): Route => {
-  const [, page, ...rest] = hash.replace(/^#/, '').split('/')
+  const pathOnly = hash.replace(/^#/, '').split('?')[0] ?? ''
+  const [, page, ...rest] = pathOnly.split('/')
   const p = (PAGES as string[]).includes(page) ? (page as PageId) : 'today'
   return { page: p, param: rest.length ? decodeURIComponent(rest.join('/')) : undefined }
 }
