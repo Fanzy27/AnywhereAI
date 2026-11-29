@@ -180,7 +180,7 @@ function headerOf(f: FeishuWsFrame, key: string): string | undefined {
 }
 
 // ── Feishu REST API & message formatting ────────────────────────────────────────────────────────────
-function baseUrlOf(config: Record<string, unknown>): string {
+export function baseUrlOf(config: Record<string, unknown>): string {
   const custom = str(config.apiBase) || str(config.baseUrl)
   if (custom) return custom.replace(/\/+$/, '')
   const region = str(config.region, 'feishu')
@@ -538,7 +538,7 @@ function parseFeishuWsEvent(
   }
 }
 
-async function resolveFeishuToken(
+export async function resolveFeishuToken(
   config: Record<string, unknown>,
   secret: Record<string, unknown>,
   signal: AbortSignal | undefined,

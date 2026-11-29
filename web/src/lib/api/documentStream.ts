@@ -125,6 +125,7 @@ export class DocumentStream {
         this.everLive = true
         this.live = true
         if (latestSeq !== undefined && latestSeq < this.cursor) {
+          this.cursor = latestSeq
           this.handleReset(gen)
           return
         }
@@ -139,9 +140,14 @@ export class DocumentStream {
           if (Array.isArray(parsed.folders)) this.o.onFolders?.(parsed.folders.filter((x): x is string => typeof x === 'string'))
         } catch { /* ignore malformed folder event */ }
       })
-      source.addEventListener('reset', () => {
+      source.addEventListener('reset', event => {
         if (gen !== this.generation || this.stopped) return
         this.touch(gen)
+        try {
+          const parsed = JSON.parse(event.data ?? '{}') as { asOfSeq?: unknown; resetSeq?: unknown }
+          const next = typeof parsed.asOfSeq === 'number' ? parsed.asOfSeq : typeof parsed.resetSeq === 'number' ? parsed.resetSeq : undefined
+          if (next !== undefined && Number.isSafeInteger(next) && next >= 0) this.cursor = next
+        } catch { /* older servers send empty or non-JSON reset payload */ }
         this.handleReset(gen)
       })
       source.addEventListener('change', event => {

@@ -388,7 +388,8 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     await sweepAcceptances({ db: hub.db, hub, tasks: d.tasks, ...(log ? { log } : {}), ...(d.events !== undefined ? { events: d.events } : {}) })
     const acceptances = await listAcceptances(hub.db, { status: 'pending', limit: 50 })
     const confirmations = await listSessionConfirmations(hub.db, { status: 'pending', limit: 50 })
-    return { candidates, proposals, acceptances, confirmations }
+    const calendarConflicts = hub.calendarSync ? await hub.calendarSync.listConflicts({ status: 'pending', limit: 50 }) : []
+    return { candidates, proposals, acceptances, confirmations, calendarConflicts }
   })
 
   // ── autonomy summary (calibration + per-source policy + agent×device permission matrix) ───────────────

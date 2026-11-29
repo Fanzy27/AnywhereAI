@@ -7,6 +7,7 @@ import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
 import { Button, Dot, Kbd, Switch } from '../../ui'
 import { addDays, hm, pad, parseNL, startOfDay, ymdStr, type Item } from './cal-utils'
+import { syncProviderName } from '../../lib/api/calendarSync'
 
 export const findDocPath = (docs: DocNode[], title?: string): string | undefined => {
   if (!title) return
@@ -49,12 +50,25 @@ export function EventDetail({ item, conflicts, suggestion, suggestFor, prov, doc
         <li>
           {item.by === 'agent' ? <AiMark size={16} aria-hidden className="calendar-ic-agent" /> : <UserRound size={16} aria-hidden />}
           <span>
-            {item.by === 'agent' ? t('calendar.src.agent', { agent: prov.agent ?? '', when: prov.when ?? '' }) : item.by === 'sync' ? t('calendar.src.sync') : t('calendar.src.human')}
+            {item.by === 'agent'
+              ? t('calendar.src.agent', { agent: prov.agent ?? '', when: prov.when ?? '' })
+              : item.by === 'sync'
+                ? (item.syncedTo ? t('calendar.src.syncProvider', { name: syncProviderName(item.syncedTo, t) }) : t('calendar.src.sync'))
+                : t('calendar.src.human')}
             {prov.viaSource && <span className="faint"> · {t('calendar.src.via', { source: prov.viaSource })}</span>}
             {!prov.viaSource && prov.note && <span className="faint"> · {prov.note}</span>}
           </span>
         </li>
-        <li><Cloud size={16} aria-hidden /><span>{item.syncedTo ? t('calendar.synced', { name: item.syncedTo === 'Feishu' ? t('calendar.feishu') : item.syncedTo }) : pending ? t('calendar.sync.afterConfirm') : t('calendar.sync.local')}</span></li>
+        <li>
+          <Cloud size={16} aria-hidden />
+          <span>
+            {item.syncedTo
+              ? (pending
+                ? t('calendar.sync.afterConfirmProvider', { name: syncProviderName(item.syncedTo, t) })
+                : t('calendar.synced', { name: syncProviderName(item.syncedTo, t) }))
+              : (pending ? t('calendar.sync.afterConfirm') : t('calendar.sync.local'))}
+          </span>
+        </li>
         {item.reminder && item.reminder !== 'none' && <li><CalendarClock size={16} aria-hidden /><span>{t('calendar.reminder', { r: t(`calendar.rem.${item.reminder}`) })}</span></li>}
       </ul>
 

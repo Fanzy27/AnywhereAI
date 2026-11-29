@@ -8,11 +8,11 @@
  * packages/client/connection, packages/client/store; MIT) — see docs/backend/bugfix-round-2026-11-22.md.
  *
  * Protocol notes (server: `GET /api/v1/client/events`, client token via `Authorization`, no ticket):
- *  - Frames are protocol `StreamMsg`s: `event` / `meta` / `queue` / `closing`. There is NO replay and `reset` is not
- *    forwarded; a reconnecting client realigns by refetching the snapshots of the sessions it has open.
+ *  - Frames are protocol `StreamMsg`s: `event` / `meta` / `queue` / `reset` / `snapshot_required` / `device_presence` / `inbox_changed` / `closing`.
+ *  - Reconnect sends `Last-Event-ID` (backed by Postgres replay on Core) and falls back to snapshot realignment on `reset` / `snapshot_required`.
  *  - The session id is inside the frame (`event.sessionId`, `meta.session.id`, `queue.sessionId`).
  *  - Backlog overflow closes the connection (`closing: slow_consumer`); we just reconnect.
- *  - One bad consumer cannot block the hub: this client keeps a bounded parse cost and never replays.
+ *  - One bad consumer cannot block the hub: this client keeps a bounded parse cost.
  */
 import { getHub, onHubChange, type HubConfig } from './hub'
 import { hubClient } from './index'
@@ -35,8 +35,9 @@ export type DevicePresenceFrame = {
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
+export type ResetListener = (seq?: number) => void
 
-const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'device_presence', 'inbox_changed', 'closing'] as const
+const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'snapshot_required', 'device_presence', 'inbox_changed', 'closing'] as const
 const OFFLINE_AFTER = 3
 
 /** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
@@ -63,17 +64,27 @@ export class ClientEventStream {
   private readonly states = new Set<StateListener>()
   private readonly presenceListeners = new Set<PresenceListener>()
   private readonly inboxListeners = new Set<() => void>()
+  private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
+  private readonly openSse: typeof openFetchSse
   private proto: Protocol | null = null
   private protoPromise: Promise<Protocol> | null = null
   private source: SseSource | null = null
-  private timer: unknown = null
+  private timer: ReturnType<typeof setTimeout> | null = null
   private attempt = 0
   private everLive = false
   private stopped = true
   private paused = false
   private epoch = 0
   private hub: HubConfig | null = null
+  private lastEventId: string | null = null
+
+  constructor(opts?: { openSse?: typeof openFetchSse }) {
+    this.openSse = opts?.openSse ?? openFetchSse
+  }
+
+  /** Current replay cursor (`Last-Event-ID`). */
+  get cursor(): string | null { return this.lastEventId }
 
   /* ---------------- lifecycle ---------------- */
 
@@ -89,6 +100,7 @@ export class ClientEventStream {
     this.epoch++
     this.clearTimer()
     this.closeSource()
+    this.lastEventId = null
     this.setState('idle')
   }
 
@@ -116,6 +128,7 @@ export class ClientEventStream {
     this.clearTimer()
     this.attempt = 0
     this.everLive = false
+    this.lastEventId = null
     this.hub = getHub()
     if (!this.hub) { this.stopped = true; this.setState('idle'); return }
     this.stopped = false
@@ -142,6 +155,8 @@ export class ClientEventStream {
   subscribePresence(fn: PresenceListener): () => void { this.presenceListeners.add(fn); return () => { this.presenceListeners.delete(fn) } }
   /** The hub says candidates / proposals / acceptances changed (created or decided anywhere); refetch the extraction lists. */
   subscribeInbox(fn: () => void): () => void { this.inboxListeners.add(fn); return () => { this.inboxListeners.delete(fn) } }
+  /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
+  subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
 
   /* ---------------- connection ---------------- */
@@ -155,7 +170,7 @@ export class ClientEventStream {
   }
 
   private clearTimer(): void {
-    if (this.timer !== null) { window.clearTimeout(this.timer as number); this.timer = null }
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null }
   }
   private closeSource(): void { const s = this.source; this.source = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
 
@@ -184,8 +199,12 @@ export class ClientEventStream {
       return
     }
     if (this.stopped || this.paused || epoch !== this.epoch) return
-    const h = await openFetchSse(url, {
-      headers: { authorization: `Bearer ${token}` },
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${token}`,
+      ...(this.lastEventId ? { 'last-event-id': this.lastEventId } : {}),
+    }
+    const h = await this.openSse(url, {
+      headers,
       onActivity: () => { if (epoch === this.epoch) this.lastActivityAt = Date.now() },
     })
     if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
@@ -198,7 +217,7 @@ export class ClientEventStream {
     this.source = source
     source.onerror = () => { if (epoch === this.epoch && !this.stopped) this.fail() }
     for (const type of FRAME_TYPES) {
-      source.addEventListener(type, (ev) => { if (epoch === this.epoch && !this.stopped && !this.paused) void this.handle(type, ev.data) })
+      source.addEventListener(type, (ev) => { if (epoch === this.epoch && !this.stopped && !this.paused) void this.handle(type, ev.data, ev.lastEventId) })
     }
     // A 200 means the hub accepted the mux; frames follow without any subscribe round trip.
     this.attempt = 0
@@ -208,8 +227,14 @@ export class ClientEventStream {
     this.setState('live')
   }
 
-  private async handle(type: string, data: string | undefined): Promise<void> {
+  private emitReset(seq?: number): void {
+    for (const fn of this.resetListeners) { try { fn(seq) } catch { /* isolate bad listener */ } }
+  }
+
+  private async handle(type: string, data: string | undefined, lastEventId?: string): Promise<void> {
     this.lastActivityAt = Date.now()
+    const cleanId = lastEventId?.trim()
+    if (cleanId) this.lastEventId = cleanId
     let raw: unknown
     try { raw = JSON.parse(data ?? '') } catch { this.invalid++; return }
     const proto = await this.protocol()
@@ -235,9 +260,20 @@ export class ClientEventStream {
       for (const fn of this.inboxListeners) { try { fn() } catch { /* isolate bad listener */ } }
       return
     }
-    if (msg.type === 'subscribed' || msg.type === 'snapshot_required') return
+    if (msg.type === 'subscribed') return
+    if (msg.type === 'snapshot_required') {
+      this.emitReset(msg.asOfSeq)
+      return
+    }
     const sessionId = sessionIdOf(msg)
-    if (!sessionId) { void type; return }
+    if (!sessionId) {
+      if (msg.type === 'reset') {
+        this.lastEventId = msg.resetSeq > 0 ? String(msg.resetSeq) : null
+        this.emitReset(msg.resetSeq)
+      }
+      void type
+      return
+    }
     const frame: ClientFrame = { sessionId, msg }
     for (const fn of this.frames) { try { fn(frame) } catch { /* one bad consumer must not stop delivery */ } }
   }
@@ -249,7 +285,7 @@ export class ClientEventStream {
     this.attempt++
     this.setState(this.attempt >= OFFLINE_AFTER ? 'offline' : 'reconnecting', error ?? (status ? new ApiError('E_NETWORK', `hub unreachable (${String(status)})`, status) : undefined))
     const delay = immediate ? 0 : backoffMs(this.attempt - 1, Math.random, 400, 15_000)
-    this.timer = window.setTimeout(() => { this.timer = null; void this.connect() }, delay)
+    this.timer = setTimeout(() => { this.timer = null; void this.connect() }, delay)
   }
 }
 

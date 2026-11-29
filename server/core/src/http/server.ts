@@ -37,6 +37,7 @@ import type { ExtractionWorker } from '../extract/worker.ts'
 import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
 import { registerAttachmentRoutes } from '../attachments/routes.ts'
+import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
@@ -102,6 +103,7 @@ const SnapshotQuery = z.object({ limit: Limit.default(LIMITS.defaultPageEvents) 
 const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.defaultPageEvents) })
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
+const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER)]).optional() })
 
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
@@ -730,43 +732,107 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   })
 
   /**
-   * Whole-shell stream: ONE SSE connection carries every session's committed events/meta/queue, so the web client never
-   * pays a ticket + subscribe round trip when switching sessions (one mux per client, like DSH's `$events` stream).
-   * No replay: a (re)connecting client refreshes the sessions it has open with their snapshot; `reset` frames carry no
-   * session id in the protocol, so they are not forwarded here (clients refetch snapshots on reconnect anyway).
+   * Whole-shell stream: ONE SSE connection carries every session's committed events/meta/queue, device presence, and inbox changes.
+   * Backed by `SseReplayStore` (Postgres) so `?after=` / `Last-Event-ID` replays missed frames across Core restarts with zero gap,
+   * or emits `event: reset` when the cursor was pruned or came from an incompatible DB.
    */
-  // Candidates / proposals / acceptances are written outside any session timeline; this is how the shell hears about them at once.
+  // Candidates / proposals / acceptances / calendar conflicts are written outside any session timeline; this is how the shell hears about them at once.
+  const clientStreams = new Set<(reason: string) => void>()
   const offInbox = inboxBus.subscribe(() => hub.fanout.publishGlobal({ type: 'inbox_changed', at: Date.now() }))
+  app.addHook('preClose', async () => {
+    for (const close of [...clientStreams]) close('shutdown')
+    clientStreams.clear()
+  })
   app.addHook('onClose', async () => { offInbox() })
 
-  app.get('/api/v1/client/events', async (req, reply) => {
+  const handleClientEvents = async (req: FastifyRequest, reply: FastifyReply) => {
     await clientAuth(req)
+    const q = parse(ClientEventsQuery, req.query ?? {})
+    const le = req.headers['last-event-id']
+    const after = typeof q.after === 'string'
+      ? parseCursor(q.after)
+      : q.after !== undefined
+        ? q.after
+        : (typeof le === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(le) ? Number(le) : undefined)
+
     reply.hijack()
     const raw = reply.raw
     raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const maxBacklog = 4_000_000
-    let closed = false, detach: (() => void) | undefined
+    let closed = false
+    let buffering = true
+    let detach: (() => void) | undefined
+    const held: Array<{ wire: StreamMsg; replayId?: number }> = []
     const cleanup = (reason: string): void => {
       if (closed) return
       closed = true
+      buffering = false
+      held.length = 0
+      clientStreams.delete(cleanup)
       clearInterval(keepalive)
       detach?.()
       try { raw.write(frameOf({ type: 'closing', reason })); raw.end() } catch { /* gone */ }
     }
+    clientStreams.add(cleanup)
     const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 15_000)
     keepalive.unref()
-    detach = hub.fanout.attachAll((sessionId, msg) => {
+    const writeClientFrame = (wire: StreamMsg, replayId?: number): void => {
       if (closed) return
-      const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
       try {
-        raw.write(frameOf(wire))
+        raw.write(clientFrameOf(wire, replayId))
         if (raw.writableLength > maxBacklog) cleanup('slow_consumer')
       } catch { cleanup('gone') }
+    }
+    detach = hub.fanout.attachAll((sessionId, msg, replayId) => {
+      if (closed) return
+      const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
+      if (buffering) {
+        if (held.length >= 5_000) { cleanup('slow_consumer'); return }
+        held.push({ wire, ...(replayId !== undefined ? { replayId } : {}) })
+        return
+      }
+      writeClientFrame(wire, replayId)
     })
     raw.on('close', () => cleanup('client_gone'))
     raw.on('error', () => cleanup('client_error'))
-  })
+
+    try {
+      let cursor: number | undefined = after
+      if (cursor !== undefined && hub.sseReplay) {
+        let replayCursor: number = cursor
+        for (;;) {
+          if (closed) return
+          const page = await hub.sseReplay.since<StreamMsg>('client', replayCursor, { limit: 500 })
+          if (closed) return
+          if (page.gap) {
+            const resetMsg: StreamMsg = { type: 'reset', resetSeq: page.lastId, ...(page.gapReason ? { reason: page.gapReason } : {}) }
+            writeClientFrame(resetMsg, page.lastId > 0 ? page.lastId : undefined)
+            replayCursor = page.lastId
+            break
+          }
+          for (const row of page.events) {
+            if (closed) return
+            writeClientFrame(row.payload, row.id)
+            replayCursor = row.id
+          }
+          if (!page.hasMore) break
+        }
+        cursor = replayCursor
+      }
+      buffering = false
+      for (const item of held) {
+        if (closed) return
+        if (cursor !== undefined && item.replayId !== undefined && item.replayId <= cursor) continue
+        writeClientFrame(item.wire, item.replayId)
+      }
+      held.length = 0
+    } catch (err) {
+      cleanup(toError(err).code)
+    }
+  }
+  app.get('/api/v1/client/events', handleClientEvents)
+  app.get('/api/v1/stream', handleClientEvents)
 
   // ── device link ───────────────────────────────────────────────────────────────────────────────────────
   await app.register(async (scope) => {
@@ -813,6 +879,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   if (chief) await registerChiefRoutes(app, { hub, chief, rest })
   if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })
   if (hub.attachments) await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth })
+  if (hub.calendarSync) registerCalendarSyncRoutes(app, { service: hub.calendarSync, clientAuth })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app
@@ -846,6 +913,11 @@ function toError(e: unknown): ErrorObject {
 /** SSE frame: `id:` is the seq for events so `Last-Event-ID` resumes by cursor. */
 function frameOf(m: StreamMsg): string {
   const id = m.type === 'event' ? `id: ${String(m.event.seq)}\n` : ''
+  return `${id}event: ${m.type}\ndata: ${JSON.stringify(m)}\n\n`
+}
+
+function clientFrameOf(m: StreamMsg, replayId?: number): string {
+  const id = replayId !== undefined ? `id: ${String(replayId)}\n` : (m.type === 'event' ? `id: ${String(m.event.seq)}\n` : '')
   return `${id}event: ${m.type}\ndata: ${JSON.stringify(m)}\n\n`
 }
 

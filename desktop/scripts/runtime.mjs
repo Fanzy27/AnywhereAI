@@ -5,6 +5,7 @@ import {
   writeFileSync,
   readFileSync,
   existsSync,
+  rmSync,
 } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -12,6 +13,7 @@ import { fileURLToPath } from "node:url";
 const desktop = fileURLToPath(new URL("../", import.meta.url)),
   platform = join(desktop, ".."),
   root = join(desktop, "runtime");
+rmSync(join(root, "packages"), { recursive: true, force: true });
 mkdirSync(join(root, "packages"), { recursive: true });
 for (const [name, rel] of [
   ["core", "server/core"],
@@ -65,11 +67,12 @@ execFileSync(
   ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
   { cwd: root, stdio: "inherit" },
 );
+const pgPlatform = process.platform === "win32" ? "windows" : process.platform;
 const hydrate = join(
   root,
   "node_modules",
   "@embedded-postgres",
-  process.platform + "-" + process.arch,
+  pgPlatform + "-" + process.arch,
   "scripts",
   "hydrate-symlinks.js",
 );

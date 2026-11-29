@@ -32,6 +32,8 @@ export class MarkdownVault {
   private job:Promise<void>=Promise.resolve()
   private scanQueued=false
   private inScan=false
+  private pendingSyncAll=false
+  private pendingSyncPaths=new Set<string>()
   private off:()=>void=()=>{}
   private offFolders:()=>void=()=>{}
   private closing=false
@@ -65,7 +67,12 @@ export class MarkdownVault {
   private async loadState():Promise<void>{try{const v=JSON.parse(await this.read(join(this.root,'.anywhereai-vault-state.json'))) as Record<string,Accepted>;for(const [p,a]of Object.entries(v))if(DocPath.safeParse(p).success&&Number.isInteger(a.revision)&&typeof a.hash==='string')this.accepted.set(p,a)}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')this.log.warn({code:'E_VAULT_STATE'},'workspace state will be rebuilt')}}
   private async persist():Promise<void>{await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2));await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2))}
   syncFromDb(paths?:string[]):Promise<void>{
-    if(this.inScan)return Promise.resolve()
+    if(this.closing)return Promise.resolve()
+    if(this.inScan){
+      if(paths===undefined)this.pendingSyncAll=true
+      else for(const p of paths)this.pendingSyncPaths.add(p)
+      return Promise.resolve()
+    }
     const next=this.job.then(()=>this.syncFromDbOnce(paths))
     this.job=next.catch(()=>{})
     return next
@@ -113,7 +120,16 @@ export class MarkdownVault {
     }
     for(const path of this.accepted.keys())if(!files.has(path)){this.issues.set(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})}
     await this.persist()
-  }finally{this.inScan=false}}
+  }finally{
+    this.inScan=false
+    while((this.pendingSyncAll||this.pendingSyncPaths.size>0)&&!this.closing){
+      const all=this.pendingSyncAll
+      const batch=all?undefined:[...this.pendingSyncPaths]
+      this.pendingSyncAll=false
+      this.pendingSyncPaths.clear()
+      await this.syncFromDbOnce(batch)
+    }
+  }}
   private async mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
     for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'))}catch{/* ignore unsafe */}}
     if(removed){

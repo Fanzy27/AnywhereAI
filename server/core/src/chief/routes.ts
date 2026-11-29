@@ -409,7 +409,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const kinds = q.kinds ? new Set(q.kinds.split(',').map((k) => ChiefEventKindSchema.parse(k.trim())) as ChiefEventKind[]) : undefined
     const le = req.headers['last-event-id']
     const after = q.after ?? (typeof le === 'string' && /^[0-9]{1,16}$/.test(le) ? Number(le) : undefined)
-    if (q.wait === false) return chief.events.since(after ?? 0, kinds)
+    if (q.wait === false) return chief.events.sinceAsync(after ?? 0, kinds)
     reply.hijack()
     const raw = reply.raw
     raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
@@ -421,9 +421,14 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       backlog: () => raw.writableLength,
       close: (reason: string) => { clearInterval(ka); try { raw.write(`event: closing\ndata: ${JSON.stringify({ reason })}\n\n`); raw.end() } catch { /* gone */ } },
     }
-    const sub = chief.events.subscribe(sink, after, kinds)
-    if (sub.gap) raw.write(`event: gap\ndata: ${JSON.stringify({ lastId: chief.events.lastId })}\n\n`)
-    raw.on('close', () => { clearInterval(ka); sub.unsubscribe() })
+    let closed = false
+    let unsub: (() => void) | undefined
+    raw.on('close', () => { closed = true; clearInterval(ka); unsub?.() })
+    const sub = await chief.events.subscribeAsync(sink, after, kinds, {
+      onGap: (lastId) => { if (!closed) raw.write(`event: gap\ndata: ${JSON.stringify({ lastId })}\n\n`) },
+    })
+    if (closed) { sub.unsubscribe(); return }
+    unsub = sub.unsubscribe
   })
 
   // MCP: Streamable HTTP, stateless JSON responses (see chief/mcp.ts)

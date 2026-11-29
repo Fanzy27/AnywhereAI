@@ -8,7 +8,7 @@
  */
 import { clientStream, type ClientFrame, type ClientStreamState } from '../../lib/api/clientStream'
 import { getHub, hubKey, onHubChange } from '../../lib/api/hub'
-import { refreshOpenSessions, storeApplyFrame, storeClear } from './sessionStore'
+import { refreshOpenSessions, storeApplyFrame, storeClear, storeMarkAllStale } from './sessionStore'
 import { docSync } from './docSync'
 
 let installed = false
@@ -37,8 +37,19 @@ export function installLiveIngest(): void {
     stream.subscribe(onFrame),
     stream.onState((state) => {
       const hub = getHub()
-      if (hub && state === 'live' && lastState !== 'live') refreshOpenSessions(hubKey(hub))
+      if (hub && state === 'live' && lastState !== 'live') {
+        const hk = hubKey(hub)
+        storeMarkAllStale(hk)
+        refreshOpenSessions(hk)
+      }
       lastState = state
+    }),
+    stream.subscribeReset(() => {
+      const hub = getHub()
+      if (!hub) return
+      const hk = hubKey(hub)
+      storeMarkAllStale(hk)
+      refreshOpenSessions(hk)
     }),
     onHubChange(() => {
       storeClear()                 // never paint another account's sessions

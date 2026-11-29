@@ -152,9 +152,12 @@ export async function registerSourceRoutes(
       z.object({
         sourceId: SourceId.optional(),
         origin: z.string().url().max(300).optional(),
+        scopes: z.enum(['im', 'calendar', 'all']).optional(),
       }).strict().default({}),
       req.body ?? {},
     )
+    const qScopes = z.enum(['im', 'calendar', 'all']).optional().safeParse((req.query as Record<string, unknown> | undefined)?.scopes)
+    const scopes = body.scopes ?? (qScopes.success ? qScopes.data : undefined)
     const origin = requestOrigin(req, body.origin)
     // A desktop shell serves its UI from a random loopback port: that origin can never be registered
     // as an OAuth redirect URL, so refuse with an actionable message instead of a dead callback.
@@ -167,6 +170,7 @@ export async function registerSourceRoutes(
     return mgr.startOAuth(provider, {
       origin,
       sourceId: body.sourceId,
+      scopes,
     })
   })
 

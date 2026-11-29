@@ -215,6 +215,7 @@ export const docSync = {
     if (Array.isArray(snapshot.folders)) host.setFolders?.(snapshot.folders)
     if (snapshot.redirects && typeof snapshot.redirects === 'object') host.setRedirects?.(snapshot.redirects)
     libraryCursor = snapshot.asOfSeq
+    if (library && snapshot.asOfSeq < library.after) library.setCursor(snapshot.asOfSeq, true)
     set({ hydrated: true })
     return snapshot.docs.length
   },
@@ -253,7 +254,9 @@ export const docSync = {
             if (epoch === libraryEpoch) host?.setFolders?.(folders)
           },
           onReset: async () => {
-            if (epoch === libraryEpoch) await docSync.hydrate()
+            if (epoch !== libraryEpoch) return
+            await docSync.hydrate()
+            if (epoch === libraryEpoch) library?.setCursor(libraryCursor, true)
           },
         })
         library.start()

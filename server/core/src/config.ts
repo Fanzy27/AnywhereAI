@@ -122,6 +122,13 @@ export const ConfigSchema = z.object({
   AA_VAPID_PUBLIC_KEY: z.string().min(40).max(256).optional(),
   AA_VAPID_PRIVATE_KEY: z.string().min(20).max(2048).optional(),
   AA_VAPID_SUBJECT: z.string().min(3).max(300).default('mailto:noreply@anywhereai.local'),
+  /** SSE durable replay retention & row cap per stream kind (`client` / `chief`). */
+  AA_SSE_REPLAY_RETENTION_HOURS: int(24, 1, 720),
+  AA_SSE_REPLAY_MAX_ROWS: int(100_000, 100, 5_000_000),
+  /** Allow plain http:// for non-loopback CalDAV/ICS hosts (self-hosted LAN servers). */
+  AA_CALENDAR_ALLOW_INSECURE_HTTP: bool.default(false),
+  /** Allow loopback hosts (127.0.0.1 / localhost / ::1) for CalDAV/ICS/Feishu calendar sync (local dev/tests only). */
+  AA_CALENDAR_ALLOW_LOOPBACK: bool.default(false),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

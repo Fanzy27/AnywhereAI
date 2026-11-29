@@ -147,8 +147,18 @@ export class SessionStream {
         this.o.onMessage(m)
         if (epoch === this.epoch) this.fail(undefined, m.reason === 'client_gone')
         return
-      case 'reset':
-        this.o.onMessage(m); return
+      case 'reset': {
+        this.closeSource()
+        try {
+          const seq = await this.o.onSnapshotRequired('reset', m.resetSeq)
+          if (this.stopped || epoch !== this.epoch) return
+          this.cursor = seq
+          this.attempt = Math.min(this.attempt, 1)
+          this.o.onMessage(m)
+          void this.connect()
+        } catch (e) { if (epoch === this.epoch) this.fail(isApiError(e) ? e : undefined) }
+        return
+      }
       default:
         this.o.onMessage(m)
     }

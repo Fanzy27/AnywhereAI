@@ -104,6 +104,10 @@ export class Hub {
   push: import('../push/service.ts').PushService | undefined
   /** Content-addressed binary attachment store. */
   attachments: import('../attachments/store.ts').AttachmentStore | undefined
+  /** Durable SSE replay store (`client` / `chief`). */
+  sseReplay: import('./sse-replay.ts').SseReplayStore | undefined
+  /** Bidirectional external calendar sync service (ICS / CalDAV / Feishu). */
+  calendarSync: import('../calendar-sync/service.ts').CalendarSyncService | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -1210,5 +1214,6 @@ export class Hub {
   async shutdown(): Promise<void> {
     for (const l of this.links.values()) { l.notify('node.hub.closing', { reason: 'shutdown', reconnectAfterMs: 2000 }); l.close(CLOSE.shutdown, 'server shutdown') }
     this.fanout.closeAll('shutdown')
+    await this.sseReplay?.flush()
   }
 }

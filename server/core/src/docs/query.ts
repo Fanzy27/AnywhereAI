@@ -127,10 +127,23 @@ async function lexicalSearch(
   const pat = '%' + likeEscape(text) + '%'
   const subFilter = filterClause(1, o)
   const subArgs = [pat, ...subFilter.args, limit]
-  const sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
+  let sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
     `SELECT path, revision, lang, body FROM documents WHERE (body ILIKE $1 ESCAPE '\\' OR path ILIKE $1 ESCAPE '\\') ${subFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(subArgs.length)}`,
     subArgs,
   )
+  if (sub.rows.length === 0) {
+    const terms = text.trim().split(/\s+/).filter(Boolean).slice(0, 8)
+    if (terms.length >= 2) {
+      const termPats = terms.map((t) => '%' + likeEscape(t) + '%')
+      const termPreds = terms.map((_, i) => `(body ILIKE $${String(i + 1)} ESCAPE '\\' OR path ILIKE $${String(i + 1)} ESCAPE '\\')`).join(' AND ')
+      const multiFilter = filterClause(terms.length, o)
+      const multiArgs = [...termPats, ...multiFilter.args, limit]
+      sub = await q.query<{ path: string; revision: number; lang: 'zh' | 'en'; body: string }>(
+        `SELECT path, revision, lang, body FROM documents WHERE ${termPreds} ${multiFilter.sql} ORDER BY path COLLATE "C" LIMIT $${String(multiArgs.length)}`,
+        multiArgs,
+      )
+    }
+  }
   return {
     mode: 'substring',
     hits: sub.rows.map((r) => ({
@@ -276,7 +289,12 @@ export async function searchDocs(q: Queryable, text: string, o: SearchOpts = {})
 }
 
 function snippetOf(body: string, needle: string): string {
-  const i = body.toLowerCase().indexOf(needle.toLowerCase())
-  if (i < 0) return body.slice(0, 120)
-  return body.slice(Math.max(0, i - 40), i + needle.length + 80)
+  const lower = body.toLowerCase()
+  const i = lower.indexOf(needle.toLowerCase())
+  if (i >= 0) return body.slice(Math.max(0, i - 40), i + needle.length + 80)
+  for (const term of needle.trim().split(/\s+/).filter(Boolean)) {
+    const idx = lower.indexOf(term.toLowerCase())
+    if (idx >= 0) return body.slice(Math.max(0, idx - 40), idx + term.length + 80)
+  }
+  return body.slice(0, 120)
 }

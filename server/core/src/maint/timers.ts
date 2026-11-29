@@ -11,11 +11,13 @@ import type { TicketStore } from '../auth/tickets.ts'
 import { purgeExpiredSources } from '../sources/service.ts'
 import { purgeExpiredAttachments } from '../attachments/store.ts'
 import { purgePushDedupe } from '../push/service.ts'
+import { pruneSseReplay } from '../hub/sse-replay.ts'
 
 export interface MaintOpts {
   intervalMs: number; ticketSweepMs: number; rawRetentionDays: number; idempotencyTtlHours: number; pairingRetentionHours: number
   /** finished answer_ledger / deliveries / tool_requests rows older than this are deleted; job is off when undefined */
   ledgerTtlDays?: number | undefined
+  sseReplay?: { retentionHours: number; maxRows: number } | undefined
   dataDir?: string | undefined
   sources?: boolean
   now?: () => number
@@ -70,6 +72,16 @@ export class Maintenance {
             return 0
           })
         }
+        if (this.o.sseReplay) {
+          removed += await pruneSseReplay(this.d.db, {
+            maxAgeMs: this.o.sseReplay.retentionHours * 3_600_000,
+            maxRowsPerKind: this.o.sseReplay.maxRows,
+            now: this.now,
+          }).catch((e: unknown) => {
+            this.d.log.warn({ job: 'sseReplay', err: (e as Error).message }, 'maintenance job failed')
+            return 0
+          })
+        }
         return removed
       })
     }
@@ -88,6 +100,7 @@ export class Maintenance {
     return [
       ...(this.o.sources ? [['sourceEvents', async () => purgeExpiredSources(this.d.db, this.now)] as [string, () => Promise<number>]] : []),
       ...(ttl !== undefined ? [['ledgers', async () => purgeLedgers(this.d.db, ttl * 86_400_000, this.now)] as [string, () => Promise<number>]] : []),
+      ...(this.o.sseReplay ? [['sseReplay', async () => pruneSseReplay(this.d.db, { maxAgeMs: this.o.sseReplay!.retentionHours * 3_600_000, maxRowsPerKind: this.o.sseReplay!.maxRows, now: this.now })] as [string, () => Promise<number>]] : []),
       ...(this.o.dataDir ? [
         ['attachments', async () => purgeExpiredAttachments(this.d.db, this.o.dataDir!, this.now)] as [string, () => Promise<number>],
         ['pushDedupe', async () => purgePushDedupe(this.d.db, this.now)] as [string, () => Promise<number>],

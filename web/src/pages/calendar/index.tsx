@@ -5,10 +5,12 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CalendarPlus, CalendarX2 } from 'lucide-react'
-import { ChevronLeft, ChevronRight, X } from '../../ui/icons'
+import { AlertTriangle, ChevronLeft, ChevronRight, RefreshCw, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { NOW } from '../../lib/clock'
 import { localIso } from '../../data/mock'
+import { useLiveMode } from '../../lib/api'
+import { syncProviderName, useCalendarSync } from '../../lib/api/calendarSync'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -21,11 +23,12 @@ import { MonthGrid, monthDays } from './MonthGrid'
 import { EvTags, TimeGrid } from './TimeGrid'
 import { useActivePage } from '../../lib/active'
 import { EventDetail, EventForm, defaultSlot, findDocPath, type FormValues, type Provenance } from './parts'
+import { CalendarSyncDrawer } from './CalendarSyncDrawer'
 import './calendar.css'
 
 type DeskView = 'month' | 'week' | 'day'
 type PhoneView = 'three' | 'agenda'
-type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'create'; start: Date; end: Date }
+type Side = null | { kind: 'event'; id: string; edit?: boolean } | { kind: 'create'; start: Date; end: Date } | { kind: 'sync' }
 
 const range = (from: Date, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i))
 
@@ -35,6 +38,9 @@ export default function Page({ param, go }: PageProps) {
   const t = useT(); const lang = useLang(); const bp = useBreakpoint()
   const phone = bp === 'phone', desktop = bp === 'desktop'
   const loc = lang === 'zh' ? 'zh-CN' : 'en-US'
+  const liveMode = useLiveMode()
+  const calSync = useCalendarSync()
+  const syncHasIssue = calSync.conflicts.length > 0 || calSync.accounts.some((a) => a.status === 'error' || a.status === 'auth_required')
 
   const [deskView, setDeskView] = useState<DeskView>('week')
   const [phoneView, setPhoneView] = useState<PhoneView>('three')
@@ -147,7 +153,20 @@ export default function Page({ param, go }: PageProps) {
 
   /* ---------- side content (desktop panel / phone+tablet overlay) ---------- */
   let sideTitle = '', sideBody: ReactNode = null, sideKey = ''
-  if (side?.kind === 'create') {
+  if (side?.kind === 'sync') {
+    sideTitle = t('calendar.sync.title'); sideKey = 'sync'
+    sideBody = (
+      <CalendarSyncDrawer
+        live={liveMode}
+        accounts={calSync.accounts}
+        conflicts={calSync.conflicts}
+        loading={calSync.loading}
+        error={calSync.error}
+        onRefresh={calSync.refresh}
+        onGoServer={() => { setSide(null); go('settings', 'server') }}
+      />
+    )
+  } else if (side?.kind === 'create') {
     sideTitle = t('calendar.form.createTitle'); sideKey = `c${+side.start}`
     sideBody = <EventForm key={sideKey} mode="create" initial={{ start: side.start, end: side.end, allDay: false }} onSubmit={createItem} onBack={() => setSide(null)} />
   } else if (side?.kind === 'event' && selected) {
@@ -199,9 +218,31 @@ export default function Page({ param, go }: PageProps) {
           {phone
             ? <Segmented<PhoneView> label={t('calendar.view')} value={phoneView} onChange={setPhoneView} options={[{ value: 'three', label: t('calendar.v.three') }, { value: 'agenda', label: t('calendar.v.agenda') }]} />
             : <Segmented<DeskView> label={t('calendar.view')} value={deskView} onChange={setDeskView} options={[{ value: 'month', label: t('calendar.v.month') }, { value: 'week', label: t('calendar.v.week') }, { value: 'day', label: t('calendar.v.day') }]} />}
+          <button
+            type="button"
+            className={cx('calendar-sync-btn', side?.kind === 'sync' && 'is-on')}
+            aria-pressed={side?.kind === 'sync'}
+            onClick={() => setSide((s) => (s?.kind === 'sync' ? null : { kind: 'sync' }))}
+          >
+            <RefreshCw size={14} aria-hidden />
+            <span>{t('calendar.sync.btn')}</span>
+            {syncHasIssue && <Dot state={calSync.conflicts.length > 0 ? 'warn' : 'danger'} />}
+          </button>
           {!phone && <Button variant={hasEvents ? 'primary' : 'secondary'} icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
         </div>
       </header>
+
+      {calSync.conflicts.length > 0 && (
+        <div className="calendar-sync-banner" role="status">
+          <div className="row gap-2 min-w-0">
+            <AlertTriangle size={14} className="calendar-ic-warn" aria-hidden />
+            <span className="clamp-1">{t('calendar.sync.conflictBanner', { n: calSync.conflicts.length })}</span>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => setSide({ kind: 'sync' })}>
+            {t('calendar.sync.conflictReview')}
+          </Button>
+        </div>
+      )}
 
       <div className="calendar-main">
         <section className="calendar-view" aria-label={title}>{body}</section>
@@ -217,7 +258,7 @@ export default function Page({ param, go }: PageProps) {
 
       {!desktop && side && sideBody && <Overlay key={sideKey} open title={sideTitle} onClose={() => setSide(null)}>{sideBody}</Overlay>}
       <ConfirmDialog open={!!cancelTarget} danger title={t('calendar.cancel.title', { title: cancelTarget?.title ?? '' })}
-        body={cancelTarget?.syncedTo ? t('calendar.cancel.bodySynced', { name: cancelTarget.syncedTo === 'Feishu' ? t('calendar.feishu') : cancelTarget.syncedTo }) : t('calendar.cancel.body')}
+        body={cancelTarget?.syncedTo ? t('calendar.cancel.bodySynced', { name: syncProviderName(cancelTarget.syncedTo, t) }) : t('calendar.cancel.body')}
         confirmLabel={t('calendar.cancel.confirm')} onClose={() => setCancelId(null)} onConfirm={() => cancelTarget && cancelItem(cancelTarget)} />
     </div>
   )

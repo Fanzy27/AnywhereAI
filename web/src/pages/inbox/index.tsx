@@ -31,6 +31,8 @@ import type { CalEvent, InboxItem } from '../../data/types'
 import { localIso } from '../../data/mock'
 import { suggestSlot, toItem } from '../calendar/cal-utils'
 import { ProposalCard } from '../../features/ProposalCard'
+import { CalendarConflictCard } from '../calendar/CalendarConflictCard'
+import { syncProviderName, useCalendarSync, type CalendarSyncConflict } from '../../lib/api/calendarSync'
 import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
 
 type Filter = 'all' | 'need' | 'proposal' | 'suggestion'
@@ -50,6 +52,7 @@ type ReviewNotif = { id: number; title: string; body: string; ref: string | null
 type LiveEntry =
   | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; item: InboxPending }
   | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; confirmation: SessionConfirmation }
+  | { key: string; group: 'decisions'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; calConflict: CalendarSyncConflict }
   | { key: string; group: 'acceptances'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; review: ReviewNotif }
   | { key: string; group: 'candidates'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; candidate: Candidate }
   | { key: string; group: 'proposals'; blocking: boolean; kindLabel: string; meta: string; title: string; time?: string; proposal: Proposal }
@@ -65,6 +68,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const { toast } = useStore()
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
+  const calSync = useCalendarSync()
   const agents = useLiveAgents()
   const liveSessions = useLiveSessions()
   const [done, setDone] = useState<Set<string>>(() => new Set())
@@ -98,9 +102,10 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const taskCandidates = useMemo(() => taskCandidatesOf(ext.data), [ext.data])
   const lingering = useMemo(() => dispatchNotices.filter((n) => !ext.data.proposals.some((p) => p.id === n.id)), [dispatchNotices, ext.data.proposals])
   const confirmations = ext.data.confirmations ?? []
+  const calendarConflicts = calSync.conflicts
   const extCount = extractionPendingCount(ext.data)
-  const total = items.length + extCount + reviews.length
-  const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh()]) }
+  const total = items.length + extCount + reviews.length + calendarConflicts.length
+  const refreshAll = async (): Promise<void> => { await Promise.all([inbox.refresh(), ext.refresh(), calSync.refresh()]) }
   const refreshExtAndSessions = async (): Promise<void> => { await Promise.all([ext.refresh(), liveSessions.refresh()]) }
 
   const agentLabel = (i: InboxPending): string => {
@@ -145,6 +150,18 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         title: safeTitle,
         time: relTime(new Date(c.createdAt).toISOString(), lang),
         confirmation: c,
+      })
+    }
+    for (const cc of calendarConflicts) {
+      out.push({
+        key: `calsync:${cc.id}`,
+        group: 'decisions',
+        blocking: true,
+        kindLabel: t('inbox.sync.kind'),
+        meta: cc.connectionName || syncProviderName(cc.provider, t),
+        title: cc.remote.title || cc.local.title || t('inbox.sync.kind'),
+        ...(cc.createdAt > 0 ? { time: relTime(new Date(cc.createdAt).toISOString(), lang) } : {}),
+        calConflict: cc,
       })
     }
     for (const r of reviews) {
@@ -219,7 +236,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, confirmations, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
+  }, [items, confirmations, calendarConflicts, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
 
   const filteredEntries = useMemo(
     () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
@@ -249,6 +266,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       e.key === param
       || ('item' in e && (e.item.requestId === param || inboxItemKey(e.item) === param))
       || ('confirmation' in e && e.confirmation.id === param)
+      || ('calConflict' in e && e.calConflict.id === param)
       || ('candidate' in e && e.candidate.id === param)
       || ('proposal' in e && e.proposal.id === param)
       || ('acceptance' in e && e.acceptance.id === param),
@@ -300,15 +318,15 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     )
   }
 
-  const loadingNow = (inbox.loading || ext.loading) && items.length === 0 && extCount === 0
+  const loadingNow = (inbox.loading || ext.loading || calSync.loading) && items.length === 0 && extCount === 0 && calendarConflicts.length === 0
   const emptyNow = allEntries.length === 0 && taskCandidates.length === 0
-  const loadFailed = (inbox.error !== null || ext.error !== null) && emptyNow
+  const loadFailed = (inbox.error !== null || ext.error !== null || calSync.error !== null) && emptyNow
 
   /* Desktop 2-column Rapid Triage Split-Pane */
   if (desktop && !loadingNow && !emptyNow) {
     const filterTabs: { id: LiveFilter; label: string; count: number }[] = [
       { id: 'all', label: t('inbox.live.filter.all'), count: allEntries.length },
-      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + confirmations.length },
+      { id: 'decisions', label: t('inbox.live.filter.decisions'), count: items.length + confirmations.length + calendarConflicts.length },
       { id: 'candidates', label: t('inbox.live.filter.candidates'), count: candidates.length + failedTaskCandidates.length },
       { id: 'proposals', label: t('inbox.live.filter.proposals'), count: ext.data.proposals.length + lingering.length },
       { id: 'acceptances', label: t('inbox.live.filter.acceptances'), count: ext.data.acceptances.length + reviews.length },
@@ -322,7 +340,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 <h2 className="inbox-rail-title">{t('inbox.live.title')}</h2>
                 <span className="inbox-count">{total}</span>
               </div>
-              <IconButton icon={RefreshCw} label={t('inbox.live.refresh')} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading} />
+              <IconButton icon={RefreshCw} label={t('inbox.live.refresh')} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading || calSync.loading} />
             </div>
             <div className="inbox-rail-tabs" role="tablist" aria-label={t('inbox.filter.label')}>
               {filterTabs.map((tab) => (
@@ -388,6 +406,8 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
               card(activeEntry.item)
             ) : 'confirmation' in activeEntry ? (
               <SessionConfirmCard key={activeEntry.confirmation.id} confirmation={activeEntry.confirmation} onChanged={refreshExtAndSessions} onOpenSession={(sid) => go('chat', sid)} emphasized />
+            ) : 'calConflict' in activeEntry ? (
+              <CalendarConflictCard key={activeEntry.calConflict.id} conflict={activeEntry.calConflict} onResolved={calSync.refresh} emphasized />
             ) : 'review' in activeEntry ? (
               <Card>
                 <div className="stack gap-3">
@@ -435,7 +455,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
           </div>
           <div className="row gap-2">
             {total > 0 && <span className="inbox-count" aria-label={t('inbox.live.count', { n: total })}>{t('inbox.live.count', { n: total })}</span>}
-            <Button icon={RefreshCw} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading}>{t('inbox.live.refresh')}</Button>
+            <Button icon={RefreshCw} onClick={() => void refreshAll()} disabled={inbox.loading || ext.loading || calSync.loading}>{t('inbox.live.refresh')}</Button>
           </div>
         </div>
         {inbox.error && (
@@ -471,6 +491,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                       </div>
                     </div>
                   </Card>)}
+                </section>
+              )}
+              {calendarConflicts.length > 0 && (
+                <section className="stack gap-3" aria-label={t('inbox.sync.group')}>
+                  <h2 className="inbox-group"><span>{t('inbox.sync.group')}</span><span className="inbox-count">{calendarConflicts.length}</span></h2>
+                  {calendarConflicts.map((cc) => (
+                    <div key={cc.id} id={`live-inbox-calsync:${cc.id}`} tabIndex={-1}>
+                      <CalendarConflictCard conflict={cc} onResolved={calSync.refresh} />
+                    </div>
+                  ))}
                 </section>
               )}
               {items.length > 0 && (

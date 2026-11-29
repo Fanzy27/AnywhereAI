@@ -34,6 +34,7 @@ const SP = await load('../src/features/chat/sessionPreview.ts')
 const AUT = await load('../src/lib/api/autonomy.ts')
 const ZIP = await load('../src/lib/zipReader.ts')
 const DB = await load('../src/lib/api/docBackend.ts')
+const CALSYNC = await load('../src/lib/api/calendarSync.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -1811,6 +1812,157 @@ await ok('Iteration 4: docSync applyCommitWarnings propagates W_SHARD_PATH witho
     DS2.docSync.dismissWarning('journal/2026-11-28')
     assert.equal(DS2.docSync.state.warnings['journal/2026-11-28'], undefined)
     DS2.docSync.reset()
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWin
+  }
+})
+
+// ── Iteration 5: external calendar sync parsers & resolution contract ──
+await ok('Iteration 5: calendarSync parsers handle camelCase/snake_case accounts, conflicts, URL normalization, and provider labels', () => {
+  const accounts = CALSYNC.parseCalendarAccountList({
+    accounts: [
+      {
+        id: 'calacc_1',
+        provider: 'caldav',
+        name: 'iCloud Work',
+        url: 'https://caldav.icloud.com/123/calendars/',
+        direction: 'bidirectional',
+        status: 'connected',
+        paused: false,
+        poll_interval_sec: 600,
+        last_sync_at: 1_700_000_000_000,
+        has_credentials: true,
+        conflict_count: 1,
+        created_at: 1_700_000_000_000,
+      },
+      { id: 'bad_missing_name' },
+    ],
+  })
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0].id, 'calacc_1')
+  assert.equal(accounts[0].pollIntervalSec, 600)
+  assert.equal(accounts[0].hasCredentials, true)
+  assert.equal(accounts[0].conflictCount, 1)
+
+  const conflicts = CALSYNC.parseCalendarConflictList({
+    conflicts: [
+      {
+        id: 'calconf_1',
+        account_id: 'calacc_1',
+        provider: 'feishu',
+        account_name: 'Team Feishu',
+        event_id: 'ev_abc',
+        vault_path: 'calendar/2026-11',
+        local_snapshot: { title: 'Local Standup', start: '2026-11-29T10:00:00', end: '2026-11-29T10:30:00', location: 'Room A' },
+        remote_snapshot: { title: 'Remote Standup', start: '2026-11-29T11:00:00', end: '2026-11-29T11:30:00' },
+        status: 'pending',
+        created_at: 1_700_000_100_000,
+      },
+    ],
+  })
+  assert.equal(conflicts.length, 1)
+  assert.equal(conflicts[0].accountId, 'calacc_1')
+  assert.equal(conflicts[0].docPath, 'calendar/2026-11')
+  assert.equal(conflicts[0].local.title, 'Local Standup')
+  assert.equal(conflicts[0].remote.title, 'Remote Standup')
+
+  assert.equal(CALSYNC.normalizeCalendarInputUrl('webcal://cal.example.com/a.ics'), 'https://cal.example.com/a.ics')
+  assert.equal(CALSYNC.normalizeCalendarInputUrl('webcals://cal.example.com/b.ics'), 'https://cal.example.com/b.ics')
+  const tMock = (k) => ({ 'calendar.feishu': 'Feishu', 'calendar.lark': 'Lark', 'calendar.providerShort.ics': 'ICS', 'calendar.providerShort.caldav': 'CalDAV' }[k] ?? k)
+  assert.equal(CALSYNC.syncProviderName('ics:calacc_1', tMock), 'ICS')
+  assert.equal(CALSYNC.syncProviderName('caldav:calacc_2', tMock), 'CalDAV')
+  assert.equal(CALSYNC.syncProviderName('feishu:calacc_3', tMock), 'Feishu')
+  assert.equal(CALSYNC.syncProviderName('lark:calacc_4', tMock), 'Lark')
+  assert.equal(CALSYNC.syncProviderName('Feishu', tMock), 'Feishu')
+})
+
+await ok('Iteration 5: calendarSyncApi.resolveConflict sends keep_local / keep_remote / keep_both', async () => {
+  const origWin = globalThis.window
+  const origFetch = globalThis.fetch
+  const mem = new Map()
+  const bodies = []
+  try {
+    mem.set('aa.hub', JSON.stringify({ url: 'http://hub.test', token: 'sekret-tok' }))
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      aaSecrets: { get: (k) => mem.get(k) ?? null, set: (k, v) => mem.set(k, v), remove: (k) => mem.delete(k) },
+    }
+    globalThis.fetch = async (url, init) => {
+      bodies.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : null })
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) }
+    }
+    const out = await build({
+      entryPoints: [new URL('../src/lib/api/calendarSync.ts', import.meta.url).pathname],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      platform: 'node',
+      logLevel: 'silent',
+      define: { 'import.meta.env': '{}' },
+      banner: { js: '/* fresh-calendar-sync-test */' },
+    })
+    const CALSYNC2 = await import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+    for (const resolution of ['keep_local', 'keep_remote', 'keep_both']) {
+      await CALSYNC2.calendarSyncApi.resolveConflict('calconf_1', resolution)
+    }
+    assert.deepEqual(
+      bodies.map((b) => [b.method, b.url, b.body]),
+      [
+        ['POST', 'http://hub.test/api/v1/calendar-sync/conflicts/calconf_1/resolve', { resolution: 'keep_local' }],
+        ['POST', 'http://hub.test/api/v1/calendar-sync/conflicts/calconf_1/resolve', { resolution: 'keep_remote' }],
+        ['POST', 'http://hub.test/api/v1/calendar-sync/conflicts/calconf_1/resolve', { resolution: 'keep_both' }],
+      ],
+    )
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWin
+  }
+})
+
+await ok('Iteration 5: sourcesApi.startOAuth forwards scopes: "calendar" while preserving string sourceId compatibility', async () => {
+  const origWin = globalThis.window
+  const origFetch = globalThis.fetch
+  const mem = new Map()
+  const bodies = []
+  try {
+    mem.set('aa.hub', JSON.stringify({ url: 'http://hub.test', token: 'sekret-tok' }))
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      aaSecrets: { get: (k) => mem.get(k) ?? null, set: (k, v) => mem.set(k, v), remove: (k) => mem.delete(k) },
+    }
+    globalThis.fetch = async (url, init) => {
+      bodies.push({ url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : null })
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ sessionId: 'oa_1', authorizeUrl: 'https://accounts.feishu.cn/auth', expiresAt: 1 }),
+      }
+    }
+    const out = await build({
+      entryPoints: [new URL('../src/lib/api/sources.ts', import.meta.url).pathname],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      platform: 'node',
+      logLevel: 'silent',
+      define: { 'import.meta.env': '{}' },
+      banner: { js: '/* fresh-sources-oauth-test */' },
+    })
+    const SRC = await import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
+    await SRC.sourcesApi.startOAuth('feishu', { scopes: 'calendar' })
+    await SRC.sourcesApi.startOAuth('feishu', 'src_1')
+    assert.deepEqual(
+      bodies.map((b) => [b.method, b.url, b.body]),
+      [
+        ['POST', 'http://hub.test/api/v1/sources/oauth/feishu/start', { scopes: 'calendar' }],
+        ['POST', 'http://hub.test/api/v1/sources/oauth/feishu/start', { sourceId: 'src_1' }],
+      ],
+    )
   } finally {
     globalThis.fetch = origFetch
     globalThis.window = origWin

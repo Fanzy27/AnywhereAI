@@ -60,6 +60,8 @@ export interface SessionEntry {
   revealing: boolean
   /** Events were restored from the local cache (the hub only contributes a tail delta after that). */
   hydrated: boolean
+  /** Marked stale on SSE reconnect / global reset so next switch revalidates in background without flashing a skeleton. */
+  stale?: boolean
   /** Stable on-disk cache namespace (hub origin, token-free; survives reloads). */
   space: string
 }
@@ -329,7 +331,7 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
       hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
       meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
-      carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false,
+      carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, stale: false,
       space: stableHubKey(getHub()),
     }
     entries.set(key, entry)
@@ -441,7 +443,15 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.hasMoreBefore = false
       entry.pending = []
       entry.chunk = null
+      entry.chunkRest = []
+      entry.chunkHasMore = false
+      entry.chunkCursor = null
       entry.carry = []
+      entry.carryHasMore = false
+      entry.hydrated = false
+      entry.stale = true
+      hydration.delete(keyOf(hub, sid))
+      schedulePersist(entry)
       notify(hub, sid)
       void ensureSnapshot(hub, sid, { history: false, authoritative: true }).catch(() => undefined)
       return true
@@ -524,6 +534,7 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
   entry.fetchedAt = Date.now()
   entry.lastError = null
   entry.loadingOlder = false
+  entry.stale = false
   if (windowStart !== null) {
     const older = entry.events.filter((e) => e.seq < windowStart)
     if (older.length > 0) {
@@ -808,7 +819,14 @@ export function prefetchSession(hub: string, sid: string, maxAgeMs = PREFETCH_TT
   void ensureSnapshot(hub, sid, { history: false, prefetch: true }).catch(() => { /* prefetch failures stay silent; opening retries */ })
 }
 
-/** Re-align every open session after a mux reconnect (the mux has no replay and drops `reset` frames). */
+/** Mark all cached sessions for `hub` as stale without wiping `events`/`fetchedAt` (0ms warm paint, background revalidate). */
+export function storeMarkAllStale(hub: string): void {
+  for (const entry of entries.values()) {
+    if (entry.hub === hub) entry.stale = true
+  }
+}
+
+/** Re-align every open session after a mux reconnect or global reset. */
 export function refreshOpenSessions(hub: string): void {
   for (const sid of openSessions(hub)) void ensureSnapshot(hub, sid, { history: false }).catch(() => { /* shown via conn badge */ })
 }

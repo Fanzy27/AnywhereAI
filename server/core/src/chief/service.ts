@@ -47,7 +47,7 @@ export class ChiefService {
 
   constructor(o: { hub: Hub; cfg: Config; log: Log; tokenize?: Tokenizer | undefined; summarizer?: Summarizer | undefined; now?: (() => number) | undefined }) {
     this.hub = o.hub; this.cfg = o.cfg; this.log = o.log; this.now = o.now ?? Date.now
-    this.events = new ChiefEvents({ now: this.now })
+    this.events = new ChiefEvents({ now: this.now, ...(o.hub.sseReplay ? { replay: o.hub.sseReplay } : {}) })
     this.proactivity = new ProactivitySettings(o.hub.db, o.log, this.now)
     this.rules = new Rules(o.hub.db, o.log, this.now)
     this.wakes = new ChiefWakes(o.hub.db, o.log, this.now, this.proactivity)
@@ -70,6 +70,7 @@ export class ChiefService {
   }
 
   async start(): Promise<void> {
+    await this.events.init()
     await this.digest.backfillHeads()
     await recoverDispatches(this.hub, this.events, this.ledger)
     this.offs.push(this.digest.attach())
@@ -89,6 +90,7 @@ export class ChiefService {
     await Promise.allSettled([...this.deviceJobs])
     await this.digest.idle()
     await Promise.allSettled([...this.receiptJobs])
+    await this.events.flush()
     this.events.closeAll('shutdown')
     await this.browser.close()
   }

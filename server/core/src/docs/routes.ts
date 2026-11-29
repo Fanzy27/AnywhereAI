@@ -26,7 +26,8 @@ import { syncMemoryAtlas } from './memory.ts'
 import { createFolder, deleteFolder, listFolders } from './folders.ts'
 import { movePath, type MoveFailCode } from './move.ts'
 import { getDoc, getRevisions, listDocs, searchDocs } from './query.ts'
-import type { EmbeddingClient } from './embeddings.ts'
+import { detectPgvectorReady, type EmbeddingClient } from './embeddings.ts'
+import { getTokenizerStatus } from './tokenize.ts'
 import { applyObsidianImport, ObsidianApplyInputSchema, ObsidianPreviewInputSchema, previewObsidianImport } from './obsidian.ts'
 import { CommitInputSchema, DocPath, Lang, SessionStr, MAX_BODY_CHARS, type CommitFail, type DocEventSink } from './types.ts'
 
@@ -195,7 +196,34 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
       excludeSealed: isAgentToken(p, human),
     })
   }
-  // Register /api/v1/docs/search BEFORE /api/v1/docs/* so it is not captured by the wildcard doc route.
+  // Register /api/v1/docs/search and /api/v1/docs/search/status BEFORE /api/v1/docs/* so they are not captured by the wildcard doc route.
+  app.get('/api/v1/docs/search/status', async (req) => {
+    const { p, human } = await auth(req)
+    const excludeSealed = isAgentToken(p, human)
+    const pgvectorEnabled = Boolean(d.pgvectorEnabled)
+    const pgv = await detectPgvectorReady(d.hub.db)
+    const pgvectorReady = pgvectorEnabled && pgv.ready
+    const filterSql = excludeSealed ? `WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%'` : ''
+    const totalRes = await d.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents ${filterSql}`)
+    const docsTotal = totalRes.rows[0]?.n ?? 0
+    let docsEmbedded = 0
+    if (pgv.ready) {
+      const embWhere = excludeSealed ? `WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%' AND embedding IS NOT NULL` : `WHERE embedding IS NOT NULL`
+      const embRes = await d.hub.db.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents ${embWhere}`)
+      docsEmbedded = embRes.rows[0]?.n ?? 0
+    }
+    const { engine } = getTokenizerStatus(d.tokenize)
+    return {
+      pgvectorEnabled,
+      pgvectorReady,
+      ...(!pgvectorReady ? { pgvectorReason: pgvectorEnabled ? 'pgvector_unavailable' : 'pgvector_disabled' } : {}),
+      embedderConfigured: Boolean(d.embedder?.configured),
+      embedderModel: d.embedder?.configured ? d.embedder.model : null,
+      tokenizer: engine,
+      docsTotal,
+      docsEmbedded,
+    }
+  })
   app.get('/api/v1/docs/search', search)
   app.get('/api/v1/docs-search', search)
   app.get('/api/v1/search', search)

@@ -324,6 +324,7 @@ export default function Page({ param, go }: PageProps) {
   const cur = resolvedParam ? byPath.get(resolvedParam) : undefined
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
+  const curIsFolder = cur?.node.type === 'folder'
 
   // Auto-reveal active document in sidebar tree whenever selection changes
   useEffect(() => {
@@ -331,7 +332,7 @@ export default function Page({ param, go }: PageProps) {
   }, [curPath, revealInTree])
 
   useEffect(() => {
-    if (!live || curPath === undefined) return
+    if (!live || curPath === undefined || curIsFolder) return
     let cancelled = false
     const load = async (): Promise<void> => {
       try {
@@ -345,7 +346,7 @@ export default function Page({ param, go }: PageProps) {
     }
     void load()
     return () => { cancelled = true }
-  }, [live, curPath, curUpdated])
+  }, [live, curPath, curUpdated, curIsFolder])
 
   /* ---------- active directory for 1-click creation ---------- */
   const activeCreateDir = useCallback((): string => {

@@ -8,6 +8,7 @@ import { AuthService } from './auth/service.ts'
 import { SessionStore } from './store/sessions.ts'
 import { Fanout } from './hub/fanout.ts'
 import { Hub } from './hub/hub.ts'
+import { SseReplayStore } from './hub/sse-replay.ts'
 import { buildServer } from './http/server.ts'
 import { Maintenance } from './maint/timers.ts'
 import { loadJiebaTokenizer, type Tokenizer } from './docs/tokenize.ts'
@@ -26,8 +27,9 @@ import { SourceConnectorManager } from './sources/manager.ts'
 import { PeriodicReportRunner } from './reports/runner.ts'
 import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
+import { CalendarSyncService } from './calendar-sync/service.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -44,8 +46,11 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   await auth.loadAdmin()
   const setupTokenPrinted = await auth.ensureSetupToken((raw) => printSetupToken(log, raw))
   const store = new SessionStore(db, log, { catchupMaxEvents: cfg.AA_CATCHUP_MAX_EVENTS })
-  const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 })
+  const sseReplay = new SseReplayStore(db, log)
+  await sseReplay.init()
+  const fanout = new Fanout({ coalesceMs: cfg.AA_COALESCE_MS, maxBacklog: cfg.AA_STREAM_MAX_BACKLOG, maxBuffered: 5_000 }, sseReplay)
   const hub = new Hub({ db, log, cfg, auth, store, fanout, serverVersion: PROTOCOL_VERSION })
+  hub.sseReplay = sseReplay
   const attachments = new AttachmentStore({ db, cfg, now: opts.chiefNow })
   hub.attachments = attachments
   const push = new PushService({ db, log, cfg, now: opts.chiefNow })
@@ -56,6 +61,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const maint = new Maintenance({ db, log, store, auth, tickets: hub.tickets }, {
     sources: true, dataDir: cfg.AA_DATA_DIR, intervalMs: cfg.AA_MAINT_INTERVAL_MS, ticketSweepMs: cfg.AA_TICKET_SWEEP_MS, rawRetentionDays: cfg.AA_RAW_RETENTION_DAYS,
     idempotencyTtlHours: cfg.AA_IDEMPOTENCY_TTL_HOURS, pairingRetentionHours: cfg.AA_PAIRING_RETENTION_HOURS, ledgerTtlDays: cfg.AA_LEDGER_TTL_DAYS,
+    sseReplay: { retentionHours: cfg.AA_SSE_REPLAY_RETENTION_HOURS, maxRows: cfg.AA_SSE_REPLAY_MAX_ROWS },
   })
   await maint.runAll()
   maint.start()
@@ -87,14 +93,25 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const monitor = new ExtractionWorker({ db, log, cfg, hub, tasks: chief.tasks, tokenize, emit: timelineSink(store), llm: llmFromConfig(cfg), events: chief.events, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   const sources = new SourceConnectorManager({ hub, log })
   hub.sources = sources
+  const calendarSync = new CalendarSyncService({
+    db,
+    cfg,
+    log,
+    hub,
+    vault: sources.service.vault,
+    docDeps: { db, log, emit: timelineSink(store), tokenize, now: opts.docNow },
+    ...(opts.chiefNow ? { now: opts.chiefNow } : {}),
+  })
+  hub.calendarSync = calendarSync
   const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder })
   proactive.start()
   monitor.start()
   await sources.start()
+  calendarSync.start()
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, reports, sources, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
-    async stop() { if (stopped) return; stopped = true; await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
+    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    async stop() { if (stopped) return; stopped = true; await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await db.close() },
   }
 }

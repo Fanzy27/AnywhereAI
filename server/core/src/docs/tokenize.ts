@@ -8,9 +8,19 @@ import { createRequire } from 'node:module'
 import type { Log } from '../util/logger.ts'
 
 export type Tokenizer = (text: string) => string
+export type TokenizerEngine = 'nodejieba' | 'custom' | 'none'
 interface Jieba { cutForSearch(s: string): string[]; load?(): void }
 
 const HAS_WORDCHAR = /[\p{L}\p{N}]/u
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu
+const ASCII_WORD_RE = /[a-z0-9_]+/g
+const engines = new WeakMap<Tokenizer, 'nodejieba' | 'custom'>()
+
+/** Report which tokenization engine a Tokenizer hook uses (`'nodejieba'`, `'custom'`, or `'none'`). */
+export function getTokenizerStatus(tok?: Tokenizer): { engine: TokenizerEngine } {
+  if (!tok) return { engine: 'none' }
+  return { engine: engines.get(tok) ?? 'custom' }
+}
 
 /** Pure part (testable without the native module): segment with `cut`, keep tokens with a letter/digit, de-duplicate, join by space. */
 export function joinTokens(cut: (s: string) => string[], text: string, maxChars = 200_000): string {
@@ -19,13 +29,36 @@ export function joinTokens(cut: (s: string) => string[], text: string, maxChars 
   return [...seen].join(' ')
 }
 
+/** Pure-TS opt-in CJK bigram + ASCII word tokenizer for deployments without native `nodejieba`. */
+export function createCjkBigramTokenizer(): Tokenizer {
+  const tok: Tokenizer = (text) => joinTokens((s) => {
+    const out: string[] = []
+    const lower = s.toLowerCase()
+    for (const m of lower.matchAll(ASCII_WORD_RE)) out.push(m[0])
+    for (const m of lower.matchAll(CJK_RUN_RE)) {
+      const run = m[0]
+      if (run.length === 1) { out.push(run); continue }
+      for (let i = 0; i < run.length - 1; i++) out.push(run.slice(i, i + 2))
+    }
+    return out
+  }, text)
+  engines.set(tok, 'custom')
+  return tok
+}
+
 /** undefined when nodejieba is not installed / not built for this platform. */
-export function loadJiebaTokenizer(log?: Log): Tokenizer | undefined {
+export function loadJiebaTokenizer(log?: Log, opts?: { requireFn?: (id: string) => unknown }): Tokenizer | undefined {
   try {
-    const j = createRequire(import.meta.url)('nodejieba') as Jieba
+    const req = opts?.requireFn ?? createRequire(import.meta.url)
+    const j = req('nodejieba') as Jieba | undefined
+    if (!j || typeof j.cutForSearch !== 'function') {
+      throw new Error('nodejieba module missing cutForSearch()')
+    }
     j.cutForSearch('预热')                                  // forces the dictionaries to load now (a broken install throws here, not at the first write)
     log?.info('nodejieba tokenizer enabled')
-    return (text) => joinTokens((s) => j.cutForSearch(s), text)
+    const tok: Tokenizer = (text) => joinTokens((s) => j.cutForSearch(s), text)
+    engines.set(tok, 'nodejieba')
+    return tok
   } catch (e) {
     log?.warn({ err: (e as Error).message.split('\n')[0] }, 'nodejieba unavailable: Chinese search falls back to substring match')
     return undefined

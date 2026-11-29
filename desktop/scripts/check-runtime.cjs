@@ -28,7 +28,8 @@ module.exports = async (context) => {
       throw new Error('Desktop runtime is stale (' + label + '). Run `node desktop/scripts/runtime.mjs` before packaging.')
     }
   }
-  const expected = context.electronPlatformName + "-" + Arch[context.arch];
+  const pgPlatform = context.electronPlatformName === "win32" ? "windows" : context.electronPlatformName;
+  const expected = pgPlatform + "-" + Arch[context.arch];
   if (
     !fs.existsSync(
       path.join(

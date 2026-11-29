@@ -380,7 +380,7 @@ export class SourceConnectorManager {
   // ── Unified OAuth2 popup authorization flow (Gmail, Outlook, Slack, Feishu/Lark, Discord) ──────
   async startOAuth(
     provider: OAuthProviderId,
-    opts: { origin: string; sourceId?: string },
+    opts: { origin: string; sourceId?: string; scopes?: 'im' | 'calendar' | 'all' | undefined },
   ): Promise<{ sessionId: string; authorizeUrl: string; expiresAt: number }> {
     this.gcClaims()
     const app = await this.oauthApps.resolve(provider)
@@ -404,6 +404,7 @@ export class SourceConnectorManager {
       redirectUri,
       state: session.state,
       codeChallenge,
+      scopes: opts.scopes,
     })
     return {
       sessionId: session.sessionId,
@@ -584,6 +585,24 @@ export class SourceConnectorManager {
       ...(s.suggestedConfig ? { suggestedConfig: s.suggestedConfig } : {}),
       ...(s.errorCode ? { errorCode: s.errorCode } : {}),
       ...(s.errorMessage ? { errorMessage: s.errorMessage } : {}),
+    }
+  }
+
+  redeemOAuthClaim(claimToken: string): {
+    provider: OAuthProviderId
+    config: Record<string, unknown>
+    secret: Record<string, unknown>
+  } {
+    this.gcClaims()
+    const claim = this.oauthClaims.get(claimToken)
+    if (!claim) {
+      throw new ProtocolError('E_CONNECTOR_AUTH', 'OAuth login session expired; please sign in again')
+    }
+    this.oauthClaims.delete(claimToken)
+    return {
+      provider: claim.provider,
+      config: { ...claim.config },
+      secret: { ...claim.secret },
     }
   }
 

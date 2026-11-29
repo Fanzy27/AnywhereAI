@@ -9,8 +9,10 @@
  *  - Attach in `buffering` mode: live events are held while the caller replays the DB catch-up, then `goLive(afterSeq)` drops duplicates (<= afterSeq).
  */
 import type { SessionEvent, StreamMsg } from '@anywhereai/protocol'
+import type { SseReplayStore } from './sse-replay.ts'
 
-export type GlobalSink = (sessionId: string, msg: StreamMsg) => void
+export type GlobalSink = (sessionId: string, msg: StreamMsg, replayId?: number) => void
+const EPHEMERAL_REPLAY_TYPES = new Set(['closing', 'subscribed', 'snapshot_required'])
 
 export interface Sink {
   /** Non-blocking hand-off to the transport. */
@@ -126,9 +128,14 @@ export class Fanout {
   private readonly bySession = new Map<string, Set<Channel>>()
   /** Whole-app subscribers (one connection per client shell instead of one stream per session). */
   private readonly all = new Set<GlobalSink>()
+  private replay: SseReplayStore | undefined
   readonly stats = { slowConsumers: 0, published: 0 }
   readonly opts: FanoutOpts
-  constructor(opts: FanoutOpts = { coalesceMs: 33, maxBacklog: 1_000_000, maxBuffered: 5_000 }) { this.opts = opts }
+  constructor(opts: FanoutOpts = { coalesceMs: 33, maxBacklog: 1_000_000, maxBuffered: 5_000 }, replay?: SseReplayStore) {
+    this.opts = opts
+    this.replay = replay
+  }
+  setReplay(replay: SseReplayStore | undefined): void { this.replay = replay }
 
   get subscribers(): number { let n = 0; for (const s of this.bySession.values()) n += s.size; return n }
 
@@ -162,21 +169,31 @@ export class Fanout {
   }
 
   publish(sessionId: string, msg: StreamMsg): void {
+    const wire = msg.type === 'reset' && !msg.sessionId && sessionId ? { ...msg, sessionId } : msg
+    const replayId = this.replay && !EPHEMERAL_REPLAY_TYPES.has(wire.type)
+      ? this.replay.enqueue('client', wire.type, wire, sessionId || undefined)
+      : undefined
     const set = this.bySession.get(sessionId)
     if (set && set.size > 0) for (const ch of [...set]) ch.push(msg)
     if (this.all.size > 0) {
       for (const sink of [...this.all]) {
-        try { sink(sessionId, msg) } catch { this.all.delete(sink) }
+        try { sink(sessionId, wire, replayId) } catch { this.all.delete(sink) }
       }
     }
-    if (set || this.all.size > 0) this.stats.published++
+    if (set || this.all.size > 0 || replayId !== undefined) this.stats.published++
   }
 
-  /** Publish a hub-wide message (e.g. `device_presence`) to all global shell streams. */
+  /** Publish a hub-wide message (e.g. `device_presence`, `inbox_changed`) to all global shell streams and durable replay log. */
   publishGlobal(msg: StreamMsg): void {
-    if (this.all.size === 0) return
+    const replayId = this.replay && !EPHEMERAL_REPLAY_TYPES.has(msg.type)
+      ? this.replay.enqueue('client', msg.type, msg)
+      : undefined
+    if (this.all.size === 0) {
+      if (replayId !== undefined) this.stats.published++
+      return
+    }
     for (const sink of [...this.all]) {
-      try { sink('', msg) } catch { this.all.delete(sink) }
+      try { sink('', msg, replayId) } catch { this.all.delete(sink) }
     }
     this.stats.published++
   }

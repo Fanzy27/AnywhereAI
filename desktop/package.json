@@ -9,10 +9,14 @@
     "web": "npm --prefix ../web run build",
     "start": "npm run web && electron .",
     "dev": "electron . --dev",
-    "dist": "node scripts/runtime.mjs && npm run web && electron-builder",
-    "dist:mac": "node scripts/runtime.mjs && npm run web && electron-builder --mac",
-    "dist:win": "node scripts/runtime.mjs && npm run web && electron-builder --win",
-    "dist:linux": "node scripts/runtime.mjs && npm run web && electron-builder --linux",
+    "dist": "node scripts/dist.mjs",
+    "dist:mac": "node scripts/dist.mjs --mac",
+    "dist:mac:arm64": "node scripts/dist.mjs --mac --arm64",
+    "dist:mac:x64": "node scripts/dist.mjs --mac --x64",
+    "dist:mac:unsigned": "node scripts/dist.mjs --mac --unsigned",
+    "dist:win": "node scripts/dist.mjs --win --x64",
+    "dist:linux": "node scripts/dist.mjs --linux",
+    "verify:package": "node scripts/verify-package.mjs",
     "icons": "node scripts/make-icons.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
@@ -52,13 +56,7 @@
     "mac": {
       "category": "public.app-category.productivity",
       "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64",
-            "x64"
-          ]
-        }
+        "dmg"
       ],
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
@@ -70,8 +68,7 @@
         {
           "target": "nsis",
           "arch": [
-            "x64",
-            "arm64"
+            "x64"
           ]
         }
       ]

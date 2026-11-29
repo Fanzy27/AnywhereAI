@@ -32,6 +32,17 @@ function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): Liv
   const hub = useHub(); const on = hub !== null
   const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, enabled: on })
   useInterval(() => { void c.refresh() }, REFRESH_MS, on)
+  useEffect(() => {
+    if (!on) return
+    const stream = clientStream()
+    let prev = stream.state
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prev !== 'live') void c.refresh()
+      prev = st
+    })
+    const offReset = stream.subscribeReset(() => { void c.refresh() })
+    return () => { offState(); offReset() }
+  }, [on, c.refresh])
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh: c.refresh }
 }
 
@@ -180,6 +191,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       // while still ensuring long single-turn sessions (e.g. Chief kickoff) have their opening block.
       const warmFresh = current !== undefined
         && current.fetchedAt > 0
+        && !current.stale
         && (Date.now() - current.fetchedAt) < REVALIDATE_MS
         && clientStream().state === 'live'
         && current.meta !== null

@@ -23,6 +23,7 @@ declare global { interface Window { aaPendingSeen?: { get(): string | null; set(
 import { inboxItemKey, useLiveInbox } from './api/inbox'
 import { installLiveIngest } from '../features/live/liveIngest'
 import { useExtractionInbox } from './api/extraction'
+import { syncProviderName, useCalendarSync } from './api/calendarSync'
 import { extNotification, newExtractionItems, newPendingItems, notificationFor, pruneSeen, SEEN_KEY, type SeenMap } from './pendingNotifyPlan'
 
 export { SEEN_KEY, newPendingItems, notificationFor, pruneSeen } from './pendingNotifyPlan'
@@ -55,6 +56,7 @@ export function usePendingNotifications(): number {
   const inbox = useLiveInbox()
   // Proposals / acceptances / candidates share one store with the inbox page: one push-driven fetch feeds the badge, the toast and the list.
   const ext = useExtractionInbox()
+  const calSync = useCalendarSync()
   const t = useT()
   const seen = useRef<SeenMap | null>(null)
 
@@ -112,7 +114,25 @@ export function usePendingNotifications(): number {
     saveSeen(seen.current)
   }, [live, ext.loading, ext.error, ext.data, t])
 
-  const count = live ? inbox.count + ext.count : 0
+  useEffect(() => {
+    if (!live || calSync.loading || calSync.error) return
+    const now = Date.now()
+    seen.current ??= loadSeen()
+    const unseen = calSync.conflicts.filter((c) => seen.current![`calsync:${c.id}`] === undefined)
+    if (unseen.length === 0) return
+    const first = unseen[0]!
+    const firstTitle = first.remote.title || first.local.title || t('inbox.sync.kind')
+    const provider = first.connectionName || syncProviderName(first.provider, t)
+    const title = t('inbox.notify.sync.title')
+    const body = unseen.length > 1
+      ? t('inbox.notify.sync.more', { n: unseen.length, first: firstTitle })
+      : t('inbox.notify.sync.body', { title: firstTitle, provider })
+    void notifyNow(title, body)
+    seen.current = pruneSeen({ ...seen.current, ...Object.fromEntries(unseen.map((c) => [`calsync:${c.id}`, now])) }, now)
+    saveSeen(seen.current)
+  }, [live, calSync.loading, calSync.error, calSync.conflicts, t])
+
+  const count = live ? inbox.count + ext.count + calSync.count : 0
   useEffect(() => { if (live) setBadge(count) }, [live, count])
   return count
 }

@@ -297,14 +297,20 @@ export const sourcesApi = {
     hubClient.delete<{ ok: true }>(
       '/api/v1/sources/oauth/apps/' + encodeURIComponent(provider),
     ),
-  startOAuth: (provider: OAuthProviderId, sourceId?: string) =>
-    hubClient.post<OAuthStartResult>(
+  startOAuth: (
+    provider: OAuthProviderId,
+    sourceIdOrOpts?: string | { sourceId?: string; scopes?: 'im' | 'calendar' | 'all' },
+  ) => {
+    const opts = typeof sourceIdOrOpts === 'string' ? { sourceId: sourceIdOrOpts } : (sourceIdOrOpts ?? {})
+    return hubClient.post<OAuthStartResult>(
       '/api/v1/sources/oauth/' + encodeURIComponent(provider) + '/start',
       {
-        ...(sourceId ? { sourceId } : {}),
-        ...(typeof window !== 'undefined' ? { origin: window.location.origin } : {}),
+        ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
+        ...(opts.scopes ? { scopes: opts.scopes } : {}),
+        ...(typeof window !== 'undefined' && window.location?.origin ? { origin: window.location.origin } : {}),
       },
-    ),
+    )
+  },
   pollOAuthSession: (sessionId: string) =>
     hubClient.get<OAuthSessionPoll>(
       '/api/v1/sources/oauth/sessions/' + encodeURIComponent(sessionId),

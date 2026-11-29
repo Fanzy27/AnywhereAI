@@ -511,6 +511,7 @@ export function buildAuthorizeUrl(opts: {
   redirectUri: string
   state: string
   codeChallenge?: string
+  scopes?: 'im' | 'calendar' | 'all' | undefined
 }): string {
   const spec = OAUTH_SPECS[opts.provider]
   const base = str(opts.app.extraConfig.authorizeUrl) || spec.authorizeUrl
@@ -533,7 +534,14 @@ export function buildAuthorizeUrl(opts: {
     // Request user_scope so the user can read all channels & DMs they already belong to without inviting a bot everywhere.
     u.searchParams.set('user_scope', spec.scopes.join(','))
   } else if (opts.provider === 'feishu' || opts.provider === 'lark') {
-    u.searchParams.set('scope', spec.scopes.join(' '))
+    const calScopes = ['calendar:calendar:readonly', 'calendar:calendar']
+    const feishuScopes =
+      opts.scopes === 'calendar'
+        ? ['offline_access', ...calScopes]
+        : opts.scopes === 'all'
+          ? [...spec.scopes, ...calScopes]
+          : spec.scopes
+    u.searchParams.set('scope', feishuScopes.join(' '))
   } else if (opts.provider === 'discord') {
     // Official Bot guild authorization popup: permissions = VIEW_CHANNEL (1024) | READ_MESSAGE_HISTORY (65536) = 66560
     u.searchParams.set('scope', spec.scopes.join(' '))
