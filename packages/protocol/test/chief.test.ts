@@ -35,6 +35,7 @@ describe('chief surface types', () => {
   })
   test('tool names are unique and cover the design surface', () => {
     assert.equal(new Set(AGENT_TOOL_NAMES).size, AGENT_TOOL_NAMES.length)
-    for (const n of ['agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop', 'session_open', 'session_resume', 'session_archive', 'pack_list', 'pack_diff', 'pack_reset', 'todo_list', 'todo_launch', 'todo_mark', 'todo_unbind']) assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), n)
+    for (const n of ['agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop', 'session_open', 'session_resume', 'session_archive', 'pack_list', 'pack_diff', 'pack_reset', 'todo_launch']) assert.ok((AGENT_TOOL_NAMES as readonly string[]).includes(n), n)
+    for (const n of ['todo_list', 'todo_mark', 'todo_unbind']) assert.ok(!(AGENT_TOOL_NAMES as readonly string[]).includes(n), `redundant tool should stay removed: ${n}`)
   })
 })

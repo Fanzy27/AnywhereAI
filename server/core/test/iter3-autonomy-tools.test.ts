@@ -10,6 +10,9 @@ import { buildWindows, claimWindow, windowEvents } from '../src/extract/windows.
 import { getCandidate, insertCandidates, markCandidate } from '../src/extract/candidates.ts'
 import { loadStructure } from '../src/extract/structure.ts'
 import { createProposal } from '../src/proposals/service.ts'
+import { commit } from '../src/docs/commit.ts'
+import { markGuideRead } from '../src/docs/guides.ts'
+import { parseTodos, requiredGuides } from '@anywhereai/docs'
 
 let tmpDir: string
 let env: Env
@@ -332,7 +335,21 @@ test('Contract B1: calendar_soon enriches wake payload & text with linked projec
   assert.ok(!calNotif!.body.includes('projects/alpha'), 'notification body must not leak raw file path')
 })
 
-test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, and todo_list/todo_launch/todo_mark/todo_unbind', async () => {
+test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, todo_launch, slimmed MCP surface & commit() agent-todo-done guard', async () => {
+  // 0. Slimmed MCP surface: keep pack_* and todo_launch; remove redundant todo_list/todo_mark/todo_unbind
+  const listRes = await env.http('POST', '/api/v1/mcp', {
+    token: chiefAgentToken,
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+  })
+  assert.equal(listRes.status, 200)
+  const toolNames = new Set((listRes.body.result.tools as Array<{ name: string }>).map((x) => x.name))
+  for (const keep of ['pack_list', 'pack_diff', 'pack_reset', 'todo_launch']) {
+    assert.ok(toolNames.has(keep), `expected MCP tool ${keep}`)
+  }
+  for (const dropped of ['todo_list', 'todo_mark', 'todo_unbind']) {
+    assert.ok(!toolNames.has(dropped), `redundant MCP tool ${dropped} should not be exposed`)
+  }
+
   // 1. Starter pack tools
   const plist = await mcpCall('pack_list', { lang: 'zh' })
   assert.equal(plist.ok, true)
@@ -365,28 +382,70 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, and todo_list/tod
   const rev = await env.http('POST', `/api/v1/docs/revert/${applied.undo_id}`, { body: { session: 'ui' } })
   assert.equal(rev.status, 200)
 
-  // 2. Todo tools
+  // 2. Todo launch + native file edit guard in commit()
   const tasksDoc = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc
-  const appendBody = tasksDoc.body.trimEnd() + '\n- [ ] Write integration spec <!-- todo:td_int1 state=open -->\n- [ ] Secret credential check <!-- todo:td_sec1 state=open sensitive=1 -->\n'
+  const appendBody = tasksDoc.body.trimEnd() + '\n- [x] Pre-existing done item <!-- todo:td_old_done -->\n- [ ] Write integration spec <!-- todo:td_int1 state=open -->\n- [ ] Secret credential check <!-- todo:td_sec1 state=open sensitive=1 -->\n'
   const cRes = await env.http('POST', '/api/v1/docs/commit', {
     body: { session: 'ui', lang: 'zh', description: 'add todos', writes: [{ path: 'inbox/tasks', body: appendBody, base_revision: tasksDoc.revision }] },
   })
   assert.equal(cRes.status, 200)
 
-  const tlist = await mcpCall('todo_list', { doc_path: 'inbox/tasks', q: 'integration' })
-  assert.equal(tlist.ok, true)
-  assert.equal(tlist.todos.length, 1)
-  assert.equal(tlist.todos[0].id, 'td_int1')
+  // Prepare guide receipts for an agent session so Stage G passes and Stage C todo guard is exercised directly
+  const agentSid = 'ses_agent_todo_guard'
+  for (const gp of requiredGuides('inbox/tasks')) {
+    await markGuideRead(agentSid, agentSid, gp, env.db)
+  }
 
-  // Agents cannot mark todo done
-  const markDone = await mcpCall('todo_mark', { todo_id: 'td_int1', state: 'done' })
-  assert.equal(markDone.ok, false)
-  assert.equal(markDone.code, 'E_FORBIDDEN')
+  // Agents cannot check off an existing open todo as `- [x]` via native Vault edit
+  const curTasks1 = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc
+  const agentCheckedOff = curTasks1.body.replace(
+    '- [ ] Write integration spec <!-- todo:td_int1 state=open -->',
+    '- [x] Write integration spec <!-- todo:td_int1 -->',
+  )
+  const blockCheck = await commit({
+    session: agentSid,
+    lang: 'zh',
+    source: 'agent',
+    description: 'agent tries to mark done',
+    writes: [{ path: 'inbox/tasks', body: agentCheckedOff, base_revision: curTasks1.revision }],
+  }, { db: env.db })
+  assert.equal(blockCheck.ok, false)
+  if (!blockCheck.ok) {
+    assert.equal(blockCheck.code, 'E_CORE_LOCKED')
+    assert.ok(blockCheck.issues[0]!.issues.some((i) => i.code === 'E_AGENT_TODO_DONE'))
+  }
 
-  // Mark ready
-  const markReady = await mcpCall('todo_mark', { todo_id: 'td_int1', state: 'ready' })
-  assert.equal(markReady.ok, true)
-  assert.equal(markReady.state, 'ready')
+  // Agents also cannot set `state=done` on an unchecked todo line
+  const agentStateDone = curTasks1.body.replace(
+    '<!-- todo:td_int1 state=open -->',
+    '<!-- todo:td_int1 state=done -->',
+  )
+  const blockStateDone = await commit({
+    session: agentSid,
+    lang: 'zh',
+    source: 'agent',
+    description: 'agent tries state=done',
+    writes: [{ path: 'inbox/tasks', body: agentStateDone, base_revision: curTasks1.revision }],
+  }, { db: env.db })
+  assert.equal(blockStateDone.ok, false)
+  if (!blockStateDone.ok) {
+    assert.equal(blockStateDone.code, 'E_CORE_LOCKED')
+    assert.ok(blockStateDone.issues[0]!.issues.some((i) => i.code === 'E_AGENT_TODO_DONE'))
+  }
+
+  // Agents CAN mark ready/review via native document edit (while pre-existing `- [x]` items stay untouched)
+  const agentReady = curTasks1.body.replace(
+    '<!-- todo:td_int1 state=open -->',
+    '<!-- todo:td_int1 state=ready -->',
+  )
+  const allowReady = await commit({
+    session: agentSid,
+    lang: 'zh',
+    source: 'agent',
+    description: 'agent marks ready via native edit',
+    writes: [{ path: 'inbox/tasks', body: agentReady, base_revision: curTasks1.revision }],
+  }, { db: env.db })
+  assert.equal(allowReady.ok, true, JSON.stringify(allowReady))
 
   // Sensitive todo cannot launch on server-bot
   const sensLaunch = await mcpCall('todo_launch', { todo_id: 'td_sec1', agent: 'bot-s', device: devId })
@@ -413,21 +472,44 @@ test('Contract B2 & B3: pack_list/pack_diff/pack_reset + undo, and todo_list/tod
   assert.equal(relaunch.ok, false)
   assert.equal(relaunch.code, 'E_ALREADY_LAUNCHED')
 
-  // Unbind downgrades state to ready without stopping session
-  const unbound = await mcpCall('todo_unbind', { todo_id: 'td_int1' })
-  assert.equal(unbound.ok, true)
-  assert.equal(unbound.state, 'ready')
+  // Agent marks review with result via native document edit (and unbinds active session)
+  const afterLaunchDoc = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc
+  const parsedRunning = parseTodos('inbox/tasks', afterLaunchDoc.body).find((t) => t.id === 'td_int1')
+  assert.equal(parsedRunning?.state, 'running')
+  assert.equal(parsedRunning?.activeSessionId, openedTodoSess)
 
-  const tlistAfter = await mcpCall('todo_list', { doc_path: 'inbox/tasks', q: 'integration' })
-  assert.equal(tlistAfter.todos[0].state, 'ready')
-  assert.equal(tlistAfter.todos[0].active_session_id, undefined)
+  const reviewBody = afterLaunchDoc.body.replace(
+    /^- \[ \] Write integration spec.*$/m,
+    '- [ ] Write integration spec <!-- todo:td_int1 state=review result="Spec drafted and tested." -->',
+  )
+  const allowReview = await commit({
+    session: agentSid,
+    lang: 'zh',
+    source: 'agent',
+    description: 'agent marks review via native edit',
+    writes: [{ path: 'inbox/tasks', body: reviewBody, base_revision: afterLaunchDoc.revision }],
+  }, { db: env.db })
+  assert.equal(allowReview.ok, true, JSON.stringify(allowReview))
 
-  // Mark review with result summary
-  const markRev = await mcpCall('todo_mark', { todo_id: 'td_int1', state: 'review', result: 'Spec drafted and tested.' })
-  assert.equal(markRev.ok, true)
-  const tlistRev = await mcpCall('todo_list', { doc_path: 'inbox/tasks', q: 'integration' })
-  assert.equal(tlistRev.todos[0].state, 'review')
-  assert.equal(tlistRev.todos[0].result_summary, 'Spec drafted and tested.')
+  const afterReviewDoc = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc
+  const parsedReview = parseTodos('inbox/tasks', afterReviewDoc.body).find((t) => t.id === 'td_int1')
+  assert.equal(parsedReview?.state, 'review')
+  assert.equal(parsedReview?.activeSessionId, undefined)
+  assert.equal(parsedReview?.resultSummary, 'Spec drafted and tested.')
+
+  // Human CAN mark the todo done via `- [x]`
+  const humanDoneBody = afterReviewDoc.body.replace(
+    '- [ ] Write integration spec <!-- todo:td_int1 state=review result="Spec drafted and tested." -->',
+    '- [x] Write integration spec <!-- todo:td_int1 result="Spec drafted and tested." -->',
+  )
+  const allowHumanDone = await commit({
+    session: 'ui',
+    lang: 'zh',
+    source: 'human',
+    description: 'human checks off todo',
+    writes: [{ path: 'inbox/tasks', body: humanDoneBody, base_revision: afterReviewDoc.revision }],
+  }, { db: env.db })
+  assert.equal(allowHumanDone.ok, true, JSON.stringify(allowHumanDone))
 })
 
 test('Contract B5.1: concurrent attachment save() and purgeExpiredAttachments() never lose a live blob', async () => {

@@ -7,7 +7,7 @@
  * `documents_fts_trg` trigger. The doc_written events go out only after COMMIT, through the injected (awaited) sink (docs/ does not import hub/).
  */
 import { ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
-import { requiredGuides, needsApproval, guideIssue, shardWarningOf, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
+import { requiredGuides, needsApproval, guideIssue, shardWarningOf, parseTodos, scanLines, splitTail, NAV_PATH, type GuideReceipt } from '@anywhereai/docs'
 import { z } from 'zod'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
@@ -162,6 +162,7 @@ export async function commit(raw: CommitInput, deps: DocDeps, internalOpts?: Com
         if (sh) add(p, 'C', { code: 'E_SHARD_PATH', line: 1, params: { path: p, expected: sh.expected, kind: sh.kind, legacy: sh.legacy ? 1 : 0 },
           expected: sh.legacy ? `new journal documents use the sharded path "${sh.expected}" (the flat path is read-only legacy)` : `journal paths follow the date: ${sh.expected}`,
           fix: `write the document at "${sh.expected}"` })
+        for (const ti of findAgentTodoDoneIssues(p, cur.get(p)?.body, w.body)) add(p, 'C', ti)
       }
       for (const d of input.deletes) add(d.path, 'C', { code: 'E_AGENT_DELETE', line: 1, params: { path: d.path }, expected: 'agents do not delete documents', fix: 'ask the user to delete it, or edit the content instead' })
     } else {
@@ -309,6 +310,58 @@ export async function emitAll(deps: Pick<DocDeps, 'db' | 'emit' | 'log'>, sessio
     try { await deps.emit({ kind: 'doc_written', session, sessionId, path: r.path, revision: r.revision, changesetId, change: r.change }) }
     catch (err) { deps.log?.warn({ err: (err as Error).message }, 'doc_written sink failed') }
   }
+}
+
+const TODO_LINE_RE = /^(\s*[-*+]\s+)\[( |x|X)\](\s+)(\S.*)$/
+
+/** Agents cannot mark open todos as done (`- [x]` or `state=done`); only the user checks off completed todos. */
+function findAgentTodoDoneIssues(path: string, beforeBody: string | undefined, afterBody: string): CommitIssue[] {
+  const out: CommitIssue[] = []
+  const openById = new Set<string>()
+  const openByText = new Set<string>()
+  if (beforeBody !== undefined) {
+    for (const t of parseTodos(path, beforeBody)) {
+      if (!t.done) {
+        openById.add(t.id)
+        openByText.add(t.text)
+      }
+    }
+  }
+  const reportedLines = new Set<number>()
+  if (openById.size > 0 || openByText.size > 0) {
+    for (const t of parseTodos(path, afterBody)) {
+      if (!t.done) continue
+      if (openById.has(t.id) || openByText.has(t.text)) {
+        const line = t.doc?.line ?? 1
+        reportedLines.add(line)
+        out.push({
+          code: 'E_AGENT_TODO_DONE',
+          line,
+          params: { path, todoId: t.id },
+          expected: 'agents do not mark open todos as done (only the user checks off completed todos)',
+          fix: 'keep `- [ ]` and set `state=review` (with an optional `result="..."`) so the user can review and check it off',
+        })
+      }
+    }
+  }
+  for (const l of scanLines(afterBody)) {
+    if (l.inFence || l.inFront) continue
+    const m = TODO_LINE_RE.exec(l.raw)
+    if (!m) continue
+    const ln = l.i + 1
+    if (reportedLines.has(ln)) continue
+    const { comment } = splitTail(m[4]!, 'todo')
+    if (comment?.fields?.state === 'done' && (m[2] === ' ' || !beforeBody || openById.has(comment.id ?? ''))) {
+      out.push({
+        code: 'E_AGENT_TODO_DONE',
+        line: ln,
+        params: { path, todoId: comment.id ?? '' },
+        expected: 'agents do not set todo state=done (only the user marks a todo done)',
+        fix: 'use `state=review` (with an optional `result="..."`) instead of `state=done`',
+      })
+    }
+  }
+  return out
 }
 
 const STAGE_ORDER: Stage[] = ['B', 'G', 'C', 'X', 'M', 'P']

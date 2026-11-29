@@ -74,6 +74,6 @@ export const AGENT_TOOL_NAMES = [
   'session_open', 'session_resume', 'session_archive', 'task_create', 'task_update', 'task_list', 'task_accept', 'chief_board',
   'device_list', 'device_tools', 'device_call', 'report_deliver',
   'pack_list', 'pack_diff', 'pack_reset',
-  'todo_list', 'todo_launch', 'todo_mark', 'todo_unbind',
+  'todo_launch',
 ] as const
 export type AgentToolName = (typeof AGENT_TOOL_NAMES)[number]

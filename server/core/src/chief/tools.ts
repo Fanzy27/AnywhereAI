@@ -12,8 +12,8 @@ import {
   type ToolDecl, type ErrorCode,
 } from '@anywhereai/protocol'
 import {
-  parseTodos, applyTodoPatch, TODO_STATES, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm,
-  type PackId, type ResetScope, type TodoItem, type TodoState,
+  parseTodos, applyTodoPatch, PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm,
+  type PackId, type ResetScope, type TodoItem,
 } from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
 import type { Db } from '../db/pool.ts'
@@ -688,18 +688,7 @@ export class ToolRouter {
           request_id: RequestId.optional(),
         }), (c, a) => this.packResetCall(c, a)),
 
-      // ── markdown todo lifecycle & session binding ─────────────────────────────────────────────────────────
-      t('todo_list', 'List Markdown todos across Vault documents with filters (state, done, project, doc_path, q, due_before, due_after).', 'read',
-        z.object({
-          state: z.enum(TODO_STATES as [string, ...string[]]).optional(),
-          done: z.boolean().optional(),
-          project: z.string().max(200).optional(),
-          doc_path: z.string().max(400).optional(),
-          q: z.string().max(200).optional(),
-          due_before: z.string().max(20).optional(),
-          due_after: z.string().max(20).optional(),
-          limit: z.number().int().min(1).max(100).default(50),
-        }), (c, a) => this.todoListCall(c, a)),
+      // ── markdown todo launch & session binding (reading/editing todos uses native Vault file tools) ────────
       t('todo_launch', 'Launch an agent session for a Markdown todo, deliver its prompt, bind a platform task, and patch the todo line to running.', 'act',
         z.object({
           todo_id: z.string().min(1).max(100),
@@ -714,20 +703,6 @@ export class ToolRouter {
           ...ModelPick,
           request_id: RequestId.optional(),
         }), (c, a) => this.todoLaunchCall(c, a)),
-      t('todo_mark', 'Update a Markdown todo state/blocked_reason/result. Agents cannot mark a todo done (use state="review").', 'act',
-        z.object({
-          todo_id: z.string().min(1).max(100),
-          doc_path: z.string().max(400).optional(),
-          state: z.enum(['open', 'ready', 'review', 'blocked', 'done', 'cancelled']),
-          reason: z.string().max(2_000).optional(),
-          result: z.string().max(4_000).optional(),
-        }), (c, a) => this.todoMarkCall(c, a)),
-      t('todo_unbind', 'Unbind a Markdown todo from its active session and downgrade active state to ready without stopping the session.', 'act',
-        z.object({
-          todo_id: z.string().min(1).max(100),
-          doc_path: z.string().max(400).optional(),
-          session_id: Id.optional(),
-        }), (c, a) => this.todoUnbindCall(c, a)),
     ]
   }
 
@@ -1608,59 +1583,6 @@ export class ToolRouter {
     throw new ProtocolError('E_TODO_NOT_FOUND', `todo "${todoId}" not found in vault documents`, { todoId })
   }
 
-  private async todoListCall(c: Ctx, a: {
-    state?: TodoState
-    done?: boolean
-    project?: string
-    doc_path?: string
-    q?: string
-    due_before?: string
-    due_after?: string
-    limit: number
-  }): Promise<Record<string, unknown>> {
-    void c
-    const rows = a.doc_path !== undefined
-      ? (await (async () => { const d = await getDoc(this.hub.db, a.doc_path!); return d ? [{ path: d.path, body: d.body }] : [] })())
-      : (await this.hub.db.query<{ path: string; body: string }>(
-          `SELECT path, body FROM documents WHERE body LIKE '%- [%' ORDER BY updated_at DESC, path LIMIT 500`,
-        )).rows
-    const needleQ = a.q?.trim().toLowerCase()
-    const needleProj = a.project?.trim().toLowerCase()
-    const out: Record<string, unknown>[] = []
-    for (const r of rows) {
-      const defaultProject = r.path.startsWith('projects/') ? r.path.split('/').slice(1).join('/').replace(/\/(log|decisions)$/, '') : undefined
-      for (const t of parseTodos(r.path, r.body, defaultProject ? { defaultProject } : {})) {
-        const effState = t.state ?? (t.done ? 'done' : 'open')
-        if (a.state !== undefined && effState !== a.state) continue
-        if (a.done !== undefined && t.done !== a.done) continue
-        if (needleProj && (t.project ?? '').toLowerCase() !== needleProj && !r.path.toLowerCase().startsWith(`projects/${needleProj}`)) continue
-        if (needleQ && !t.text.toLowerCase().includes(needleQ) && !(t.notes ?? '').toLowerCase().includes(needleQ)) continue
-        if (a.due_before !== undefined && (!t.due || t.due > a.due_before)) continue
-        if (a.due_after !== undefined && (!t.due || t.due < a.due_after)) continue
-        out.push({
-          id: t.id,
-          doc_path: r.path,
-          line: t.doc?.line ?? null,
-          text: t.text,
-          done: t.done,
-          state: effState,
-          ...(t.due ? { due: t.due } : {}),
-          ...(t.priority ? { priority: t.priority } : {}),
-          ...(t.project ? { project: t.project } : {}),
-          ...(t.sensitive ? { sensitive: true } : {}),
-          ...(t.detailDoc ? { detail_doc: t.detailDoc } : {}),
-          ...(t.activeSessionId ? { active_session_id: t.activeSessionId } : {}),
-          ...(t.taskId ? { task_id: t.taskId } : {}),
-          ...(t.sessionIds?.length ? { session_ids: t.sessionIds } : {}),
-          ...(t.blockedReason ? { blocked_reason: t.blockedReason } : {}),
-          ...(t.resultSummary ? { result_summary: t.resultSummary } : {}),
-        })
-        if (out.length >= a.limit) return { todos: out }
-      }
-    }
-    return { todos: out }
-  }
-
   private async todoLaunchCall(c: Ctx, a: {
     todo_id: string
     doc_path?: string
@@ -1827,87 +1749,6 @@ export class ToolRouter {
         ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
       }
     })
-  }
-
-  private async todoMarkCall(c: Ctx, a: {
-    todo_id: string
-    doc_path?: string
-    state: 'open' | 'ready' | 'review' | 'blocked' | 'done' | 'cancelled'
-    reason?: string
-    result?: string
-  }): Promise<Record<string, unknown>> {
-    void c
-    if (a.state === 'done') {
-      throw new ProtocolError('E_FORBIDDEN', 'agents cannot mark a todo done; use state="review"')
-    }
-    const { doc, todo } = await this.locateTodo(a.todo_id, a.doc_path)
-    const patch: Partial<TodoItem> = {
-      state: a.state,
-      blockedReason: a.state === 'blocked' ? (a.reason ?? todo.blockedReason ?? 'blocked') : undefined,
-      ...(a.result !== undefined ? { resultSummary: a.result } : {}),
-      ...(a.state === 'cancelled' ? { activeSessionId: undefined } : {}),
-    }
-    const nextBody = applyTodoPatch(doc.body, todo.id, patch, { docPath: doc.path, lang: doc.lang })
-    const committed = await commit({
-      session: SYSTEM_SESSION,
-      lang: doc.lang,
-      source: 'human',
-      description: `todo_mark ${todo.id} -> ${a.state}`,
-      writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
-    }, {
-      db: this.hub.db,
-      emit: timelineSink(this.hub.store),
-      ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
-      now: this.now,
-    })
-    if (!committed.ok) {
-      throw new ProtocolError(committed.code as ErrorCode, `todo_mark commit failed: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
-    }
-    return {
-      ok: true,
-      todo_id: todo.id,
-      doc_path: doc.path,
-      state: a.state,
-      ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
-    }
-  }
-
-  private async todoUnbindCall(c: Ctx, a: { todo_id: string; doc_path?: string; session_id?: string }): Promise<Record<string, unknown>> {
-    void c
-    const { doc, todo } = await this.locateTodo(a.todo_id, a.doc_path)
-    if (a.session_id !== undefined && todo.activeSessionId && todo.activeSessionId !== a.session_id) {
-      throw new ProtocolError('E_CONFLICT', 'todo is bound to a different session', { todoId: todo.id, activeSessionId: todo.activeSessionId })
-    }
-    const curState = todo.state ?? (todo.done ? 'done' : 'open')
-    const nextState: TodoState = curState === 'launching' || curState === 'running' || curState === 'waiting_user' ? 'ready' : curState
-    const nextBody = applyTodoPatch(
-      doc.body,
-      todo.id,
-      { activeSessionId: undefined, state: nextState },
-      { docPath: doc.path, lang: doc.lang },
-    )
-    const committed = await commit({
-      session: SYSTEM_SESSION,
-      lang: doc.lang,
-      source: 'human',
-      description: `todo_unbind ${todo.id}`,
-      writes: [{ path: doc.path, body: nextBody, base_revision: doc.revision }],
-    }, {
-      db: this.hub.db,
-      emit: timelineSink(this.hub.store),
-      ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}),
-      now: this.now,
-    })
-    if (!committed.ok) {
-      throw new ProtocolError(committed.code as ErrorCode, `todo_unbind commit failed: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
-    }
-    return {
-      ok: true,
-      todo_id: todo.id,
-      doc_path: doc.path,
-      state: nextState,
-      ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
-    }
   }
 }
 
