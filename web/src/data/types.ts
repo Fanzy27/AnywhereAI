@@ -1,4 +1,5 @@
 // Shared domain types. Mirrors the platform design (v1.3): devices, agents, tasks, proposals, documents.
+import type { AgentModeDecl, SlashCommandDecl } from '../lib/api/protocol'
 
 export type Platform = 'macos' | 'windows' | 'linux' | 'android' | 'ios' | 'web'
 export type DeviceState = 'online' | 'intermittent' | 'offline'
@@ -24,6 +25,7 @@ export interface Agent {
   kind: 'super' | 'server-bot' | 'device-bot' | 'cli' | 'external'
   deviceId: string | null    // null = server
   deviceName?: string        // the computer this agent runs on (device agents only)
+  projectId?: string         // non-empty for Managed Project Bots
   state: AgentState
   defaultPermission?: 'read' | 'write' | 'full'
   taskId?: string
@@ -33,9 +35,12 @@ export interface Agent {
   docScope: { read: string; write: string }
   /** Native fork support reported by the device (`none` = the fork menu entry explains why it is unavailable). */
   fork?: 'native' | 'snapshot' | 'none'
-  /** Runtime capabilities declared in `node.hello` (`compact` / `steer`). */
+  /** Runtime capabilities declared in `node.hello` (`compact` / `steer` / `commands` / `skills` / `planMode`). */
   compact?: boolean
   steer?: boolean
+  commands?: boolean
+  skills?: boolean
+  planMode?: boolean
 }
 
 export type TaskState = 'queued' | 'running' | 'paused' | 'manual' | 'waiting_user' | 'waiting_device' | 'review' | 'done' | 'failed' | 'cancelled'
@@ -113,6 +118,8 @@ export interface Session {
   agentId: string
   title: string
   noProject?: boolean
+  projectId?: string | null
+  projectPin?: 'auto' | 'manual' | 'detached'
   cwd?: string                      // working directory on the device (CLI agents)
   engineRef?: string                // the CLI's own session id, used to resume (e.g. claude --resume <id>)
   state: SessionState
@@ -136,13 +143,18 @@ export interface Session {
   titleSource?: 'default' | 'auto' | 'user' | 'engine'
   /** Open approvals / questions this session is waiting on (badge in lists). */
   pendingCount?: number
+  /** Active plan mode / engine mode / discovered slash commands. */
+  planMode?: boolean
+  modeId?: string
+  availableModes?: AgentModeDecl[]
+  commands?: SlashCommandDecl[]
 }
 
 export interface ChatMsg {
   id: string
   role: 'user' | 'agent'
   sessionId?: string
-  from?: 'you' | 'chief'            // who sent a 'user'-role message into this session (Chief can message other agents' sessions)
+  from?: 'you' | 'chief' | 'project_bot' // who sent a 'user'-role message into this session (Chief / Project Bot can message sessions)
   agentId?: string
   text: string
   at: string
@@ -158,3 +170,34 @@ export type AccentId = 'ink' | 'terracotta' | 'sage' | 'cobalt' | 'iris'
 // Document-domain types live in @anywhereai/docs (packages/docs); re-exported so every existing import keeps working.
 export type { SourceRef, CalEvent, TodoItem, TodoState, TodoApproval, TodoLaunchMode, TodoLaunchConfig, DocNode, Lang } from '../../../packages/docs/src/types.ts'
 import type { SourceRef, TodoItem, CalEvent } from '../../../packages/docs/src/types.ts'
+
+// MCP domain types (type-only re-export from protocol bridge — zero zod in main bundle).
+export type {
+  McpTransport, McpAuthType, McpOAuthMode, McpAuthStatus, McpConnectionStatus,
+  McpSecretRowView, McpSecretRowInput, McpSingleSecretInput, McpServerCredentialsInput, McpServerCredentialsView,
+  McpCachedTool, McpServerInfo, McpAuthConfig, McpServerView, McpServerSummary,
+  McpServerCreate, McpServerPatch, McpParsedCandidate, McpParseResponse,
+  McpAgentBinding, McpAgentBindingPut,
+} from '../lib/api/protocol'
+
+// Project domain types (type-only re-export from protocol bridge — zero zod in main bundle).
+export type {
+  Project, ProjectView, ProjectBoard, ProjectStats, ProjectStatus, ProjectPermission,
+  ProjectAutonomyMode, ProjectPin, ProjectDocMode, ProjectStatusMeta,
+  CreateProjectInput, PatchProjectInput, ProjectBotAction,
+  CollectProjectSessionsInput, PatchSessionProjectInput,
+} from '../lib/api/protocol'
+
+export interface McpEligibleAgent {
+  /** Raw wire agent ID required by MCP binding endpoints (e.g. 'chief' or 'ag_...'). */
+  id: string
+  /** UI-scoped agent ID (`${deviceId}:${id}` when deviceId is present). */
+  uiId: string
+  name: string
+  kind: 'super' | 'server-bot'
+  deviceId: string | null
+  deviceName?: string
+  online: boolean
+  role?: string
+  sessionId?: string
+}

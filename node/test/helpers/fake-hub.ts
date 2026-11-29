@@ -12,7 +12,7 @@ export class FakeHub {
   readonly notifications: Array<{ method: string; params: unknown }> = []
   readonly hellos: Array<Record<string, unknown>> = []
   readonly synced: unknown[] = []
-  readonly upserts: unknown[] = []
+  readonly upserts: Array<Record<string, unknown>> = []
   /** `core.node.update` payloads (the node pushes a refreshed hello after a declaration change, e.g. a new Bot). */
   readonly updates: unknown[] = []
   /** `core.vault.observe` payloads (guide reads / native Vault writes). */

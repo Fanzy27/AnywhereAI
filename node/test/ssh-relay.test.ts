@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -11,9 +12,13 @@ import {
   createRemoteFsBridge,
   buildRemoteDeviceTools,
   createRemoteDiscoveryBridge,
+  createRemoteAttachmentStager,
 } from '../src/remote/index.ts'
+import { DeviceNode } from '../src/node.ts'
+import { fileTokenStore } from '../src/link/token-store.ts'
+import { resolveLocations } from '../src/locations/resolve.ts'
 import { createRegisteredAdapter } from '../src/adapters/registry.ts'
-import { FakeHub } from './helpers/fake-hub.ts'
+import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 function createFakeSshEnv() {
   const base = mkdtempSync(join(tmpdir(), 'aa-ssh-relay-'))
@@ -323,6 +328,92 @@ test('SshRelayManager pairs, connects, declares ssh-relay metadata on Hub, and c
     assert.equal(mgr.list().length, 0)
   } finally {
     await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('Remote SSH attachment staging caches locally in stateDir, stages onto remoteHost, and cleans up on archive', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  const blobBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+  const blobSrv = createServer((req, res) => {
+    if (req.url === '/api/v1/attachments/att_ssh_1') {
+      res.setHeader('content-type', 'image/png')
+      res.setHeader('content-length', String(blobBytes.length))
+      res.end(blobBytes)
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  await new Promise<void>((r) => blobSrv.listen(0, '127.0.0.1', () => r()))
+  const blobPort = (blobSrv.address() as { port: number }).port
+
+  try {
+    const transport = new SshTransport({
+      id: 'relay-att',
+      displayName: 'RemoteBox Att',
+      host: 'remote-box',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+    const stateDir = join(env.base, 'node-state')
+    mkdirSync(stateDir, { recursive: true })
+    const locations = resolveLocations({
+      homeDir: env.remoteHome,
+      userDataDir: join(env.base, 'ud'),
+      args: {
+        home: env.remoteHome,
+        vault: join(env.remoteHome, 'AnywhereAI'),
+        workspace: env.remoteWork,
+      },
+    })
+    const codexAdapter = createRegisteredAdapter('codex', { remote: transport })
+    const node = new DeviceNode({
+      hubUrl: hub.url,
+      stateDir,
+      locations,
+      homeDir: env.remoteHome,
+      store: fileTokenStore(join(stateDir, 'token.json')),
+      device: { name: 'Remote Host', platform: 'linux', os: { name: 'Ubuntu' }, app: { name: 'anywhereai-node', version: '0.1.0' } },
+      agents: [{ id: 'codex', adapter: codexAdapter }],
+      remoteFs: createRemoteFsBridge(transport, env.remoteHome),
+      remoteAttachments: createRemoteAttachmentStager(transport, env.remoteHome),
+      backoff: { baseMs: 20, capMs: 100 },
+    })
+    ;(node.attachments as unknown as { hubBaseUrl: string }).hubBaseUrl = `http://127.0.0.1:${String(blobPort)}`
+
+    assert.equal(node.attachments.rootDir, join(stateDir, 'attachments'), 'remote AttachmentCache must store local cache under stateDir, not remoteHome')
+    hub.pairCodes.add('PAIR-ATT-SSH')
+    await node.link.pair('PAIR-ATT-SSH')
+    await node.start()
+    await waitFor(() => hub.hellos.length >= 1, 5_000, 'hello')
+
+    await hub.call('node.session.open', { sessionId: 'SSH-ATT-1', agentId: 'codex', mode: 'new', cwd: env.remoteWork, writes: false })
+    const prepared = await node.attachments.prepare('SSH-ATT-1', [
+      { id: 'att_ssh_1', name: 'snap.png', kind: 'image', mediaType: 'image/png', size: blobBytes.length, ref: '/api/v1/attachments/att_ssh_1' },
+    ])
+    assert.equal(prepared.length, 1)
+    const stagedPath = prepared[0]!.localPath
+    assert.ok(stagedPath.startsWith(join(env.remoteHome, '.anywhereai', 'attachments', 'SSH-ATT-1')), `unexpected staged path: ${stagedPath}`)
+    assert.equal(existsSync(stagedPath), true)
+    assert.deepEqual(readFileSync(stagedPath), blobBytes)
+
+    await hub.call('node.session.send', {
+      sessionId: 'SSH-ATT-1',
+      inputId: '00000000-0000-4000-8000-000000000099',
+      text: 'inspect image',
+      when: 'now',
+      attachments: [{ id: 'att_ssh_1', name: 'snap.png', kind: 'image', mediaType: 'image/png', size: blobBytes.length, ref: '/api/v1/attachments/att_ssh_1' }],
+    })
+    await waitFor(() => hub.eventsOf('SSH-ATT-1').some((e) => e.draft.kind === 'turn_ended'), 5_000, 'codex remote turn ended')
+
+    await hub.call('node.session.archive', { sessionId: 'SSH-ATT-1' })
+    assert.equal(existsSync(stagedPath), false, 'archive must clean up staged remote attachments')
+    await node.stop()
+  } finally {
+    await hub.close()
+    await new Promise<void>((r) => blobSrv.close(() => r()))
     rmSync(env.base, { recursive: true, force: true })
   }
 })

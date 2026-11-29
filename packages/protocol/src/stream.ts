@@ -16,5 +16,18 @@ export const StreamMsgSchema = z.discriminatedUnion('type', [
   looseObject({ type: z.literal('device_presence'), deviceId: Id, online: z.boolean(), revision: Seq.optional(), at: z.number().int().optional() }),
   /** Something that waits on the user (candidate / proposal / acceptance) was created or decided: clients refetch their inbox lists. Carries no payload on purpose. */
   looseObject({ type: z.literal('inbox_changed'), at: z.number().int().optional() }),
+  /** MCP server registry, auth state, or per-agent binding changed: clients refetch MCP servers/bindings. Carries no secret payload. */
+  looseObject({
+    type: z.literal('mcp_changed'),
+    serverId: Id.optional(),
+    agentId: Id.optional(),
+    action: z.enum(['created', 'updated', 'deleted', 'tested', 'auth_changed', 'binding_changed']).optional(),
+    at: z.number().int().optional(),
+  }),
+  /** Project created / updated / archived / status updated: clients refetch projects & board. */
+  looseObject({ type: z.literal('project_created'), projectId: Id, at: z.number().int().optional() }),
+  looseObject({ type: z.literal('project_updated'), projectId: Id, at: z.number().int().optional() }),
+  looseObject({ type: z.literal('project_archived'), projectId: Id, at: z.number().int().optional() }),
+  looseObject({ type: z.literal('project_status_updated'), projectId: Id, statusSummary: z.string().max(2_000).optional(), at: z.number().int().optional() }),
 ])
 export type StreamMsg = z.infer<typeof StreamMsgSchema>

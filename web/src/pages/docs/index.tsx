@@ -4,21 +4,29 @@ import type { AgentAccess, DocSearchMode } from '../../lib/api/docBackend'
 import { docSync } from '../../features/live/docSync'
 import { ObsidianImportModal } from '../../features/docs/ObsidianImportModal'
 /**
- * 文档 / Docs
+ * 文档 / Docs — the single question this screen answers:
+ * 「我的笔记、项目资料和 Agent 沉淀都在哪里，最新改了什么？」
  * Feishu-style document sidebar aligned 1:1 with the real Vault directory tree,
  * instant 1-click in-place document creation with an unobtrusive template bar,
- * atomic move/rename + full wikilink rewrite, nested sub-projects, and Outline TOC.
+ * atomic move/rename + full wikilink rewrite, nested sub-projects, project binding bar, and Outline TOC.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowLeft, Briefcase, ChevronsDownUp, ChevronRight, Copy, Crosshair, Eye, FileCode2,
   FilePlus2, FolderPlus, LayoutTemplate, PanelLeft, PanelLeftClose, PanelLeftOpen,
-  PanelRightClose, PanelRightOpen, Pin, PinOff,
+  PanelRightClose, PanelRightOpen, Pin, PinOff, Undo2,
 } from 'lucide-react'
 import { Folder, Info, Pencil, Plus, Settings, AiMark, Trash2, X } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import type { DocNode } from '../../data/types'
+import type { DocNode, ProjectView } from '../../data/types'
+import { normalizeProjectDocPath } from '../../lib/api/projects'
+import { uiAgentId } from '../../lib/api/mappers'
+import { useLiveAgents, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
+import { errText } from '../../features/live/errors'
+import { ProjectModal } from '../../features/chat/ProjectModal'
+import { collectProjectBotIds, isDeviceExecutionAgent } from '../../features/chat/botUi'
+import { draftParamOf } from '../../features/chat/workspaces'
 import { localIso } from '../../data/mock'
 import { currentTime, ymd } from '../../lib/clock'
 import { openDailyDoc } from '../../lib/dailyDoc'
@@ -49,7 +57,7 @@ import { parseFrontmatter, validate } from './validate'
 import './docs.css'
 
 type Meta = { by: 'human' | 'agent'; ago: number; agent?: string }
-type ApiRevision = { revision: number; session: string; change_type: string; created_at: number }
+type ApiRevision = { revision: number; session: string; change_type: string; created_at: number; changeset_id?: string }
 
 const CORE_DIR_SET = new Set<string>(CORE_DIRS)
 const FOOTER_ROOTS = new Set(['memory', 'system'])
@@ -132,6 +140,10 @@ export default function Page({ param, go }: PageProps) {
   const live = useLiveMode()
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const { docs: baseDocs, todos, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc } = useStore()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: true })
+  const liveSessions = useLiveSessions()
+  const liveAgents = useLiveAgents()
+  const [projectModal, setProjectModal] = useState<{ open: boolean; project?: ProjectView; initialEnableBot?: boolean }>({ open: false })
   const [detailTodoId, setDetailTodoId] = useState<string | null>(null)
   const [launchingTodoId, setLaunchingTodoId] = useState<string | null>(null)
   const detailTodo = useMemo(() => (detailTodoId ? todos.find((x) => x.id === detailTodoId) ?? null : null), [detailTodoId, todos])
@@ -246,8 +258,23 @@ export default function Page({ param, go }: PageProps) {
     if (live && real !== undefined) {
       return real.map((r) => {
         const agent = r.session !== 'ui'
-        const who = r.session === 'ui' ? t('common.you') : r.session === 'vault-files' ? 'Vault' : r.session === 'extract' ? t('docs.rev.extractor') : r.session.startsWith('agent:') ? t('common.agent') : r.session
-        return { by: who, agent, ago: Math.max(0, Math.floor((Date.now() - r.created_at) / 60_000)), at: new Date(r.created_at).toISOString(), summary: `${t(`docs.rev.change.${r.change_type}`)} · #${r.revision}` }
+        const who = r.session === 'ui'
+          ? t('common.you')
+          : r.session === 'vault-files'
+            ? 'Vault'
+            : r.session === 'extract'
+              ? t('docs.rev.extractor')
+              : r.session.startsWith('agent:')
+                ? t('projects.docs.botLabel')
+                : r.session
+        return {
+          by: who,
+          agent,
+          ago: Math.max(0, Math.floor((Date.now() - r.created_at) / 60_000)),
+          at: new Date(r.created_at).toISOString(),
+          summary: `${t(`docs.rev.change.${r.change_type}`)} · #${r.revision}`,
+          ...(r.changeset_id ? { changesetId: r.changeset_id } : {}),
+        }
       })
     }
     const base = live ? null : revisions(f.node.path, lang)
@@ -325,6 +352,60 @@ export default function Page({ param, go }: PageProps) {
   const curPath = cur?.node.path
   const curUpdated = cur?.node.updatedAt
   const curIsFolder = cur?.node.type === 'folder'
+
+  const projectBotIds = useMemo(() => collectProjectBotIds(liveProjects.data), [liveProjects.data])
+  const matchedProject = useMemo(() => {
+    if (!live || !curPath || curIsFolder) return undefined
+    const normCur = normalizeProjectDocPath(curPath)
+    if (!normCur) return undefined
+    let best: { p: ProjectView; len: number } | undefined
+    for (const p of liveProjects.data) {
+      if (p.status === 'archived' || !p.docPath) continue
+      const np = normalizeProjectDocPath(p.docPath)
+      if (!np) continue
+      if (normCur === np || normCur.startsWith(np + '/')) {
+        if (!best || np.length > best.len || (np.length === best.len && p.id < best.p.id)) best = { p, len: np.length }
+      }
+    }
+    return best?.p
+  }, [live, curPath, curIsFolder, liveProjects.data])
+
+  const matchedProjectSessions = useMemo(() => {
+    if (!matchedProject) return []
+    return liveSessions.data
+      .filter((s) => s.projectId === matchedProject.id && s.state !== 'archived' && !projectBotIds.has(s.agentId) && s.id !== matchedProject.botSessionId)
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+  }, [matchedProject, liveSessions.data, projectBotIds])
+
+  const openProjectNewSession = useCallback((p: ProjectView) => {
+    const candidates = liveAgents.data.filter((a) => isDeviceExecutionAgent(a, p.deviceId, projectBotIds))
+    const preferred = p.defaultAgentId
+      ? candidates.find((a) => a.id === p.defaultAgentId || a.id === uiAgentId(p.deviceId, p.defaultAgentId!))
+      : undefined
+    const target = preferred ?? candidates[0]
+    if (target) {
+      go('chat', draftParamOf(target.id, p.id))
+      return
+    }
+    go('chat', `project:${p.id}`)
+  }, [liveAgents.data, projectBotIds, go])
+
+  const revertRevision = useCallback(async (changesetId: string) => {
+    if (!live || !changesetId) return
+    try {
+      const ok = await docSync.revert(changesetId, '')
+      if (ok) {
+        toast(t('projects.docs.undoneToast'), { tone: 'ok' })
+        if (curPath) {
+          const r = await hubClient.get<{ revisions: ApiRevision[] }>(`/api/v1/docs/revisions/${encodeURIComponent(curPath)}`, { query: { limit: 30 } }).catch(() => null)
+          if (r) setLiveRevs((m) => ({ ...m, [curPath]: r.revisions }))
+        }
+      }
+    } catch (e) {
+      const code = e instanceof Error && 'code' in e ? String((e as { code: unknown }).code) : 'E_NETWORK'
+      toast(t('projects.docs.undoFailed', { code: errText(t, code) }), { tone: 'danger' })
+    }
+  }, [live, curPath, t, toast])
 
   // Auto-reveal active document in sidebar tree whenever selection changes
   useEffect(() => {
@@ -1013,27 +1094,69 @@ export default function Page({ param, go }: PageProps) {
     }
   }, [go, moveDoc, t, toast])
 
-  const docView = (f: Flat) => (
-    <article className="docs-article" aria-label={titleOf(f.node)}>
-      {docMeta(f)}
-      {subProjectsBar(f)}
-      {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
-      <LiveDoc
-        key={f.node.path}
-        path={f.node.path}
-        body={curBody}
-        ctx={ctx}
-        live={live}
-        readOnly={!liveEditable(f)}
-        source={sourceMode}
-        autoFocusTitle={justCreatedPath === f.node.path}
-        onTitleCommit={(title) => { void handleTitleCommit(f.node.path, title) }}
-        onMoveExpected={(target) => handleMoveExpectedShard(f.node.path, target)}
-        templateBar={templateBarFor(f)}
-        onSave={(next) => saveLive(f, next)}
-      />
-    </article>
+  const projectBindingBar = (p: ProjectView): ReactNode => (
+    <div className="docs-projbar" role="region" aria-label={p.name}>
+      <div className="docs-projbar-info">
+        <Folder size={14} aria-hidden />
+        <strong className="docs-projbar-name">{p.name}</strong>
+        <span className="docs-projbar-meta">{p.deviceName ?? p.deviceId} · <code>{p.rootPath}</code></span>
+        <span className={cx('docs-projbar-cap', p.hasBot && 'is-agent')}>
+          {p.hasBot
+            ? t(p.docPath ? 'projects.docs.keeperWritable' : 'projects.docs.keeperTodoOnly')
+            : t('projects.docs.plainSummary', { n: matchedProjectSessions.length })}
+        </span>
+      </div>
+      <div className="docs-projbar-acts">
+        {p.hasBot ? (
+          <Button size="sm" variant="secondary" onClick={() => go('chat', p.botSessionId || `project:${p.id}`)}>
+            {t('projects.docs.openKeeper')}
+          </Button>
+        ) : (
+          <Button size="sm" variant="secondary" onClick={() => setProjectModal({ open: true, project: p, initialEnableBot: true })}>
+            {t('projects.docs.enableKeeper')}
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" onClick={() => openProjectNewSession(p)}>
+          {t('projects.docs.newSession')}
+        </Button>
+      </div>
+    </div>
   )
+
+  const docView = (f: Flat) => {
+    const latestAgentRev = live ? revsOf(f).find((r, idx) => idx === 0 && r.agent && r.changesetId) : undefined
+    return (
+      <article className="docs-article" aria-label={titleOf(f.node)}>
+        {matchedProject && projectBindingBar(matchedProject)}
+        {latestAgentRev?.changesetId && (
+          <div className="docs-bot-receipt" role="status">
+            <AiMark size={13} aria-hidden />
+            <span className="grow">{t('projects.docs.botReceipt', { who: latestAgentRev.by })}</span>
+            <Button size="sm" variant="ghost" icon={Undo2} onClick={() => void revertRevision(latestAgentRev.changesetId!)}>
+              {t('projects.docs.undoRevision')}
+            </Button>
+          </div>
+        )}
+        {docMeta(f)}
+        {subProjectsBar(f)}
+        {f.node.zone === 'system' && <div className="docs-sysnote" role="note"><Info size={16} aria-hidden /><span>{t('docs.sys.note')}</span></div>}
+        <LiveDoc
+          key={f.node.path}
+          path={f.node.path}
+          body={curBody}
+          ctx={ctx}
+          live={live}
+          readOnly={!liveEditable(f)}
+          source={sourceMode}
+          autoFocusTitle={justCreatedPath === f.node.path}
+          onTitleCommit={(title) => { void handleTitleCommit(f.node.path, title) }}
+          onMoveExpected={(target) => handleMoveExpectedShard(f.node.path, target)}
+          templateBar={templateBarFor(f)}
+          onSave={(next) => saveLive(f, next)}
+        />
+      </article>
+    )
+  }
 
   const toolbar = (f?: Flat) => (
     <div className="docs-toolbar">
@@ -1125,7 +1248,7 @@ export default function Page({ param, go }: PageProps) {
       {sideAbout && (
         <aside className="panel docs-about" aria-label={t('docs.about.title')}>
           <div className="panel-body">
-            <AboutPanel node={cur!.node} body={curBody} zone={cur!.node.zone} backlinks={backlinks} revs={revsOf(cur!)} access={accessOf(cur!)} onAccessChange={(a) => void setAccess(cur!, a)} onOpen={openDoc} />
+            <AboutPanel node={cur!.node} body={curBody} zone={cur!.node.zone} backlinks={backlinks} revs={revsOf(cur!)} access={accessOf(cur!)} onAccessChange={(a) => void setAccess(cur!, a)} onOpen={openDoc} linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => go('chat', sid)} onRevertChangeset={(cid) => void revertRevision(cid)} />
           </div>
         </aside>
       )}
@@ -1244,7 +1367,7 @@ export default function Page({ param, go }: PageProps) {
         )}
         {aboutSheet && cur && isDoc && !desktop && (
           <Overlay open title={t('docs.about.title')} onClose={() => setAboutSheet(false)}>
-            <AboutPanel node={cur.node} body={curBody} zone={cur.node.zone} backlinks={backlinks} revs={revsOf(cur)} access={accessOf(cur)} onAccessChange={(a) => void setAccess(cur, a)} onOpen={(p) => { setAboutSheet(false); openDoc(p) }} hideTitle />
+            <AboutPanel node={cur.node} body={curBody} zone={cur.node.zone} backlinks={backlinks} revs={revsOf(cur)} access={accessOf(cur)} onAccessChange={(a) => void setAccess(cur, a)} onOpen={(p) => { setAboutSheet(false); openDoc(p) }} hideTitle linkedProject={matchedProject} projectSessions={matchedProjectSessions} onOpenSession={(sid) => { setAboutSheet(false); go('chat', sid) }} onRevertChangeset={(cid) => void revertRevision(cid)} />
           </Overlay>
         )}
         <ConfirmDialog open={!!sysAsk} title={t('docs.sys.askTitle')} body={t('docs.sys.askBody')} confirmLabel={t('docs.sys.askOk')} onClose={() => setSysAsk(null)}
@@ -1275,6 +1398,17 @@ export default function Page({ param, go }: PageProps) {
           onGoServer={() => go('settings', 'server')}
           onGoDocs={() => go('docs')}
         />
+        {live && (
+          <ProjectModal
+            open={projectModal.open}
+            mode="edit"
+            project={projectModal.project}
+            initialEnableBot={projectModal.initialEnableBot}
+            onClose={() => setProjectModal({ open: false })}
+            onUpdated={async () => { await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]) }}
+            onArchived={async () => { await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]) }}
+          />
+        )}
       </>
     )
   }

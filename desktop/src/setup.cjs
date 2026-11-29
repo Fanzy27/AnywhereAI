@@ -10,10 +10,12 @@ const { nodeDist, loadNodePackage } = require("./dsh-host.cjs");
 const { spawn } = require("node:child_process");
 const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-config.cjs');
 const { scanSshHosts } = require('./ssh-config.cjs');
+const { UI_CSP, resolveDevOrigin } = require('./csp.cjs');
 // Product-published release artifacts (the Agent installs from these; users never fill URLs).
 const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://<your-server>/downloads/install-server.sh";
 const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://<your-server>/downloads/aa-core.tgz";
-function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
+function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin }) {
+  const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
     file = path.join(dir, "setup-secrets.bin");
   let cachedSecrets,
@@ -168,14 +170,26 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         res.end();
         return;
       }
-      const u = new URL(req.url, origin);
+      let u;
+      try {
+        u = new URL(req.url, origin);
+      } catch {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
       if (u.pathname.startsWith("/api/") || u.pathname === "/healthz") {
         if (!target) {
           res.writeHead(503);
           res.end();
           return;
         }
-        if (req.headers.origin && req.headers.origin !== origin) {
+        const reqOrigin = req.headers.origin;
+        if (
+          reqOrigin &&
+          reqOrigin !== origin &&
+          !(allowedDevOrigin && reqOrigin === allowedDevOrigin)
+        ) {
           res.writeHead(403);
           res.end();
           return;
@@ -228,6 +242,11 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
         res.end();
         return;
       }
+      if (dest.includes("\0")) {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
       if (!dest.startsWith(path.dirname(webIndex) + path.sep)) {
         res.writeHead(403);
         res.end();
@@ -246,12 +265,19 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager }) {
             ".css": "text/css",
             ".svg": "image/svg+xml",
             ".png": "image/png",
-          }[path.extname(dest)] ?? "application/octet-stream";
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".woff": "font/woff",
+            ".woff2": "font/woff2",
+            ".ttf": "font/ttf",
+            ".json": "application/json",
+            ".webmanifest": "application/manifest+json",
+          }[path.extname(dest).toLowerCase()] ?? "application/octet-stream";
         res.writeHead(200, {
           "content-type": type,
           "cache-control": "no-store",
-          "Content-Security-Policy":
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:",
+          "Content-Security-Policy": UI_CSP,
         });
         res.end(b);
       });

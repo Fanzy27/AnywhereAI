@@ -1,5 +1,5 @@
 /** Row <-> protocol object mapping for sessions and events. Own work. */
-import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource } from '@anywhereai/protocol'
+import { type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionState, type EventSource, type AgentModeDecl, type SlashCommandDecl } from '@anywhereai/protocol'
 
 export type TitleSource = 'default' | 'auto' | 'user' | 'engine'
 
@@ -16,6 +16,12 @@ export interface SessionRow {
   last_turn_reason?: string | null
   /** Collapsed last visible message preview (only stored/exposed when privacy === 'normal'). */
   last_preview?: string | null
+  plan_mode?: boolean | null
+  mode_id?: string | null
+  available_modes?: AgentModeDecl[] | null
+  commands?: SlashCommandDecl[] | null
+  project_id?: string | null
+  project_pin?: 'auto' | 'manual' | 'detached'
 }
 
 export function rowToMeta(r: SessionRow): SessionMeta {
@@ -23,6 +29,8 @@ export function rowToMeta(r: SessionRow): SessionMeta {
     id: r.id, agentId: r.agent_id, deviceId: r.device_id, title: r.title, state: r.state, startedBy: r.started_by, writes: r.writes,
     noProject:r.no_project??false, permissionMode:r.permission_mode??(r.writes?'write':'read'), queued: r.queued_count, privacy: r.privacy, kind: r.kind, createdAt: r.created_at, lastAt: r.last_at, lastSeq: r.last_seq, turnCount: r.turn_count,
     titleSource: r.title_source ?? 'default', pendingCount: Array.isArray(r.pending_requests) ? r.pending_requests.length : 0,
+    projectId: r.project_id ?? null,
+    projectPin: r.project_pin ?? 'auto',
   }
   if (r.cwd !== null) m.cwd = r.cwd
   if (r.engine_ref !== null) m.engineRef = r.engine_ref
@@ -33,6 +41,10 @@ export function rowToMeta(r: SessionRow): SessionMeta {
   if (r.worker === true) m.worker = true
   if (r.last_turn_reason === 'done' || r.last_turn_reason === 'cancelled' || r.last_turn_reason === 'error' || r.last_turn_reason === 'overflow') m.lastTurnReason = r.last_turn_reason
   if (r.privacy === 'normal' && typeof r.last_preview === 'string' && r.last_preview !== '') m.lastPreview = r.last_preview
+  if (typeof r.plan_mode === 'boolean') m.planMode = r.plan_mode
+  if (typeof r.mode_id === 'string' && r.mode_id !== '') m.modeId = r.mode_id
+  if (Array.isArray(r.available_modes)) m.availableModes = r.available_modes
+  if (Array.isArray(r.commands)) m.commands = r.commands
   return m
 }
 

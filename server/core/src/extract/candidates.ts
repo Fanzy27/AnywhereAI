@@ -60,9 +60,14 @@ export function verifyEvidence(events: EventRow[], evidence: EvidenceRef[]): Evi
   return out
 }
 
+const VALID_SIDE_EFFECT_KINDS = new Set(['doc_write', 'external_send', 'device_tool', 'spend', 'delete'])
+const VALID_URGENCIES = new Set(['normal', 'urgent', 'critical'])
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T/
+
 /**
  * Fill safe defaults for fields already known from the enclosing window (`sourceId`, `confidence`, default todo target,
- * snake_case aliases on task drafts) before strict Zod validation, so an MCP bot caller is not tripped up by boilerplate.
+ * snake_case aliases, string `sideEffectsHint` coercion, and strict-schema hygiene) before strict Zod validation, so
+ * both MCP bot callers and Core Worker LLM replies are not tripped up by benign formatting variance.
  */
 function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw
@@ -73,21 +78,31 @@ function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
     out['evidence'] = out['evidence'].map((ev) => {
       if (typeof ev !== 'object' || ev === null || Array.isArray(ev)) return ev
       const e = ev as Record<string, unknown>
+      const rawExternalId = e['externalId'] ?? e['external_id']
+      const rawOccurredAt = e['occurredAt'] ?? e['occurred_at'] ?? e['at'] ?? e['time']
+      const occurredAt = typeof rawOccurredAt === 'string' && ISO_TS_RE.test(rawOccurredAt.trim()) ? rawOccurredAt.trim() : undefined
       return {
-        ...e,
-        ...(typeof e['sourceId'] === 'string' && e['sourceId'] !== '' ? {} : { sourceId }),
-        ...(typeof e['external_id'] === 'string' && e['externalId'] === undefined ? { externalId: e['external_id'] } : {}),
+        sourceId: typeof e['sourceId'] === 'string' && e['sourceId'].trim() !== '' ? e['sourceId'] : sourceId,
+        ...(typeof rawExternalId === 'string' || typeof rawExternalId === 'number' ? { externalId: String(rawExternalId) } : {}),
+        ...(occurredAt !== undefined ? { occurredAt } : {}),
+        ...(typeof e['quote'] === 'string' ? { quote: e['quote'] } : {}),
+        ...(typeof e['subjectId'] === 'string' && e['subjectId'] !== '' ? { subjectId: e['subjectId'] } : {}),
       }
     })
-    for (const ev of out['evidence'] as Record<string, unknown>[]) {
-      if (ev && typeof ev === 'object') delete ev['external_id']
-    }
   }
   if (out['kind'] === 'todo') {
+    for (const k of ['goal', 'doneWhen', 'done_when', 'sideEffectsHint', 'side_effects_hint', 'patch', 'urgency', 'project']) delete out[k]
     if (typeof out['line'] === 'string') out['line'] = { text: out['line'] }
     else if (out['line'] === undefined && typeof out['text'] === 'string') {
       out['line'] = { text: out['text'] }
       delete out['text']
+    } else if (typeof out['line'] === 'object' && out['line'] !== null && !Array.isArray(out['line'])) {
+      const l = out['line'] as Record<string, unknown>
+      const cleanLine: Record<string, unknown> = {}
+      for (const k of ['text', 'due', 'prio', 'project', 'source', 'detailDoc', 'notes', 'acceptance', 'links']) {
+        if (l[k] !== undefined) cleanLine[k] = l[k]
+      }
+      out['line'] = cleanLine
     }
     const tgt = (typeof out['target'] === 'object' && out['target'] !== null && !Array.isArray(out['target']))
       ? (out['target'] as Record<string, unknown>)
@@ -98,22 +113,62 @@ function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
       base_revision: typeof tgt['base_revision'] === 'number' ? tgt['base_revision'] : 0,
     }
   } else if (out['kind'] === 'doc_patch') {
+    for (const k of ['goal', 'doneWhen', 'done_when', 'sideEffectsHint', 'side_effects_hint', 'line', 'urgency', 'project']) delete out[k]
     if (typeof out['target'] === 'object' && out['target'] !== null && !Array.isArray(out['target'])) {
       const tgt = out['target'] as Record<string, unknown>
-      const patch: Record<string, unknown> = { ...tgt }
-      if (typeof patch['base_revision'] !== 'number') patch['base_revision'] = 0
-      if (patch['create'] === true && (typeof patch['template'] !== 'string' || patch['template'].trim() === '')) patch['template'] = 'note'
-      out['target'] = patch
+      const cleanTgt: Record<string, unknown> = {}
+      for (const k of ['path', 'section', 'base_revision', 'create', 'template']) {
+        if (tgt[k] !== undefined) cleanTgt[k] = tgt[k]
+      }
+      if (typeof cleanTgt['base_revision'] !== 'number') cleanTgt['base_revision'] = 0
+      if (cleanTgt['create'] === true && (typeof cleanTgt['template'] !== 'string' || cleanTgt['template'].trim() === '')) cleanTgt['template'] = 'note'
+      out['target'] = cleanTgt
+    }
+    if (typeof out['patch'] === 'object' && out['patch'] !== null && !Array.isArray(out['patch'])) {
+      const p = out['patch'] as Record<string, unknown>
+      const cleanPatch: Record<string, unknown> = {}
+      for (const k of ['op', 'text', 'find']) {
+        if (p[k] !== undefined) cleanPatch[k] = p[k]
+      }
+      out['patch'] = cleanPatch
     }
   } else if (out['kind'] === 'task') {
-    if (out['doneWhen'] === undefined && Array.isArray(out['done_when'])) {
+    for (const k of ['target', 'patch', 'line']) delete out[k]
+    if (out['doneWhen'] === undefined && out['done_when'] !== undefined) {
       out['doneWhen'] = out['done_when']
       delete out['done_when']
     }
-    if (out['sideEffectsHint'] === undefined && Array.isArray(out['side_effects_hint'])) {
+    if (typeof out['doneWhen'] === 'string' && out['doneWhen'].trim() !== '') {
+      out['doneWhen'] = [out['doneWhen'].trim()]
+    }
+    if (out['sideEffectsHint'] === undefined && out['side_effects_hint'] !== undefined) {
       out['sideEffectsHint'] = out['side_effects_hint']
       delete out['side_effects_hint']
     }
+    if (Array.isArray(out['sideEffectsHint'])) {
+      const coerced: Array<{ kind: string; detail: string }> = []
+      for (const item of out['sideEffectsHint']) {
+        if (typeof item === 'string') {
+          const k = item.trim().toLowerCase()
+          if (VALID_SIDE_EFFECT_KINDS.has(k)) coerced.push({ kind: k, detail: '' })
+        } else if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+          const obj = item as Record<string, unknown>
+          const k = typeof obj['kind'] === 'string' ? obj['kind'].trim().toLowerCase() : ''
+          if (VALID_SIDE_EFFECT_KINDS.has(k)) {
+            coerced.push({ kind: k, detail: typeof obj['detail'] === 'string' ? obj['detail'] : '' })
+          }
+        }
+      }
+      out['sideEffectsHint'] = coerced
+    }
+    if (typeof out['urgency'] === 'string') {
+      const u = out['urgency'].trim().toLowerCase()
+      if (VALID_URGENCIES.has(u)) out['urgency'] = u
+      else delete out['urgency']
+    } else if (out['urgency'] !== undefined) {
+      delete out['urgency']
+    }
+    if (typeof out['project'] !== 'string' || out['project'].trim() === '') delete out['project']
   }
   return out
 }

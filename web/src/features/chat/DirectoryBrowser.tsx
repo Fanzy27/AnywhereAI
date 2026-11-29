@@ -10,6 +10,7 @@ import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { errText } from '../live/errors'
+import { isPathWithinRoot, sameWorkspacePath } from '../../lib/api/projects'
 import './workspace.css'
 
 /** `node.workspace.browse` result: one level of the device's filesystem (directories only). */
@@ -21,12 +22,14 @@ export interface WorkspaceListing {
   entries: { name: string; path: string; hidden?: boolean }[]
 }
 
-export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen, source }: {
+export function DirectoryBrowser({ open, deviceId, startPath, minRootPath, onClose, onOpen, source }: {
   open: boolean
   /** The session agent's device; absent = the dialog asks nothing and shows the device-unavailable state. */
   deviceId?: string
   /** Where to start browsing (the session's current workspace); absent = the device default workspace. */
   startPath?: string
+  /** Optional project root boundary: prevents navigating above this directory. */
+  minRootPath?: string
   onClose: () => void
   /** The operator adopted a directory: the owner PATCHes the session's cwd and closes. */
   onOpen: (path: string) => void
@@ -86,18 +89,29 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen, s
   }
   const target = selected ?? listing?.path
   const crumbs = listing?.crumbs ?? []
+  const atMinRoot = Boolean(minRootPath && listing?.path && sameWorkspacePath(listing.path, minRootPath))
+  const canGoUp = Boolean(
+    listing?.parent
+    && !loading
+    && !atMinRoot
+    && (!minRootPath || isPathWithinRoot(listing.parent, minRootPath)),
+  )
 
   return <Overlay open={open} onClose={onClose} title={t('chat.dir.title')} wide>
     <div className="aa-dir">
       <div className="aa-dir-nav">
-        <button type="button" className="aa-dir-up" disabled={!listing?.parent || loading} onClick={()=>listing?.parent&&navigate(listing.parent)} title={t('chat.dir.parent')}>
+        <button type="button" className="aa-dir-up" disabled={!canGoUp} onClick={()=>canGoUp && listing?.parent && navigate(listing.parent)} title={t('chat.dir.parent')}>
           <ArrowUp size={16}/>{t('chat.dir.parent')}
         </button>
         <nav className="aa-dir-crumbs" aria-label={t('chat.dir.crumbs')}>
-          {crumbs.map((crumb,i)=><span key={crumb.path} className="aa-dir-crumb">
-            {i>0 && <ChevronRight size={13} className="aa-dir-crumb-sep" aria-hidden/>}
-            <button type="button" title={crumb.path} disabled={loading||crumb.path===listing?.path} aria-current={crumb.path===listing?.path?'page':undefined} onClick={()=>navigate(crumb.path)}>{crumb.name}</button>
-          </span>)}
+          {crumbs.map((crumb,i)=>{
+            const outsideMin = Boolean(minRootPath && !isPathWithinRoot(crumb.path, minRootPath))
+            const isCurrentCrumb = sameWorkspacePath(crumb.path, listing?.path)
+            return <span key={crumb.path} className="aa-dir-crumb">
+              {i>0 && <ChevronRight size={13} className="aa-dir-crumb-sep" aria-hidden/>}
+              <button type="button" title={crumb.path} disabled={loading||outsideMin||isCurrentCrumb} aria-current={isCurrentCrumb?'page':undefined} onClick={()=>!outsideMin && navigate(crumb.path)}>{crumb.name}</button>
+            </span>
+          })}
         </nav>
       </div>
       <div className="aa-dir-body" role="list" aria-label={t('chat.dir.list')} aria-busy={loading}>
@@ -108,7 +122,7 @@ export function DirectoryBrowser({ open, deviceId, startPath, onClose, onOpen, s
         {!error && listing && (listing.entries.length === 0
           ? <p className="aa-dir-state">{t('chat.dir.empty')}</p>
           : listing.entries.map(entry=>{
-            const isSelected = entry.path === selected
+            const isSelected = sameWorkspacePath(entry.path, selected)
             return <div key={entry.path} className={cx('aa-dir-row', isSelected && 'is-sel')} role="listitem">
               <button type="button" className="aa-dir-row-main" title={entry.path} disabled={loading} aria-current={isSelected?'true':undefined} onClick={()=>setSelected(isSelected?undefined:entry.path)} onDoubleClick={()=>navigate(entry.path)}>
                 <Folder size={18}/><span className="aa-dir-row-name">{entry.name}</span>

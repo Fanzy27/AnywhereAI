@@ -1063,3 +1063,103 @@
     transition: none;
   }
 }
+
+/* ---- Project Receipts & Provenance (Feature 20, DESIGN.md §5.1: 2px left rule only, zero card boxes) ---- */
+.page.chat .cx-group.is-receipts-only {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.chat-msg-chief.is-agent {
+  border-left-color: var(--agent);
+}
+.chat-msg-chief.is-agent .chat-who b {
+  color: var(--agent);
+}
+.aa-receipt {
+  border-left: 2px solid var(--line-strong);
+  padding: 3px 0 3px 10px;
+  margin: 4px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.aa-receipt.is-terra { border-left-color: var(--terra); }
+.aa-receipt.is-ok { border-left-color: var(--ok); }
+.aa-receipt.is-agent { border-left-color: var(--agent); }
+
+.aa-receipt-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.aa-receipt-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  text-align: left;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.aa-receipt-main.is-strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.aa-receipt-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--text-3);
+}
+.aa-receipt-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.aa-receipt-dot.is-terra { background: var(--terra); }
+.aa-receipt-terra { color: var(--terra-ink); font-weight: 600; }
+.aa-receipt-ok { color: var(--ok); }
+.aa-receipt-info { color: var(--info); }
+
+.aa-receipt-link {
+  flex: none;
+  font-size: 12px;
+  color: var(--info);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.aa-receipt-link:hover { text-decoration: underline; }
+.aa-receipt-link.is-terra { color: var(--terra-ink); }
+.aa-receipt-link.is-ok { color: var(--ok); }
+
+.aa-receipt-hops {
+  margin-top: 4px;
+  padding-left: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.aa-receipt-hop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.aa-receipt-hop-copy {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aa-receipt-detail {
+  margin-top: 6px;
+}

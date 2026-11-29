@@ -1,6 +1,7 @@
 /** Ordinary Markdown workspace around the validated commit pipeline. Own work.
  * Accepted content is mirrored atomically; unaccepted edits stay on disk with
  * structured diagnostics. Filesystem events never acquire human permissions. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
 import { mkdir,readFile,writeFile,rename,unlink,rmdir,readdir,lstat,open,realpath,chmod } from 'node:fs/promises'
 import { resolve,join,dirname,relative,isAbsolute,sep } from 'node:path'
@@ -32,6 +33,8 @@ export class MarkdownVault {
   private job:Promise<void>=Promise.resolve()
   private scanQueued=false
   private inScan=false
+  private inObserve=false
+  private opContext=new AsyncLocalStorage<boolean>()
   private pendingSyncAll=false
   private pendingSyncPaths=new Set<string>()
   private off:()=>void=()=>{}
@@ -68,7 +71,10 @@ export class MarkdownVault {
   private async persist():Promise<void>{await this.atomic(join(this.root,'.anywhereai-vault-state.json'),JSON.stringify(Object.fromEntries(this.accepted),null,2));await this.atomic(join(this.root,'.anywhereai-vault-errors.json'),JSON.stringify([...this.issues.values()],null,2))}
   syncFromDb(paths?:string[]):Promise<void>{
     if(this.closing)return Promise.resolve()
-    if(this.inScan){
+    // Only defer re-entrant syncs originating inside the currently running scanOnce()/observeOnce()
+    // (which would deadlock on this.job). External callers (HTTP commit/revert, Monitor auto_append)
+    // must always chain onto this.job so they never resolve before disk mirroring & accepted state update.
+    if((this.inScan||this.inObserve)&&this.opContext.getStore()===true){
       if(paths===undefined)this.pendingSyncAll=true
       else for(const p of paths)this.pendingSyncPaths.add(p)
       return Promise.resolve()
@@ -89,24 +95,67 @@ export class MarkdownVault {
     for(const path of paths??[...this.accepted.keys()])if(!found.has(path)&&this.accepted.has(path)){const old=this.accepted.get(path)!;let body:string|undefined;try{body=await this.read(this.file(path))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')continue}if(body!==undefined&&hash(body)!==old.hash){this.issues.set(path,{path,code:'E_STALE_BASE',message:'unaccepted edit preserved after remote deletion'});continue}await unlink(this.file(path)).catch(()=>{});this.accepted.delete(path)}
     await this.persist()
   }
-  async observe(deviceId:string,input:unknown):Promise<{accepted:number;results:CommitResult[]}>{
+  observe(deviceId:string,input:unknown):Promise<{accepted:number;results:CommitResult[]}>{
+    const next=this.job.then(()=>this.observeOnce(deviceId,input))
+    this.job=next.then(()=>undefined,()=>undefined)
+    return next
+  }
+  private observeOnce(deviceId:string,input:unknown):Promise<{accepted:number;results:CommitResult[]}>{
+    return this.opContext.run(true,async()=>{
     const p=VaultObservation.parse(input),s=await this.store.require(p.sessionId)
     if(s.device_id!==deviceId){this.log.warn({code:'E_VAULT_DEVICE_MISMATCH',sessionId:s.id,sessionDevice:s.device_id,linkDevice:deviceId},'vault observation rejected');throw new ProtocolError('E_FORBIDDEN','vault observation belongs to another device')}
-    for(const r of p.reads){if(!isGuidePath(r.path))continue;const d=await getDoc(this.db,r.path);if(d&&guideHash(r.body)!==guideHash(d.body))throw new ProtocolError('E_CONFLICT','read guide is not current');await markGuideRead(s.id,'agent:'+deviceId,r.path,this.db)}
+    this.inObserve=true
     const results:CommitResult[]=[]
-    for(const w of p.writes){
-      const pendingFile=this.file(w.path);try{await this.safeParents(pendingFile);await chmod(pendingFile,0o660)}catch(e){const code=(e as NodeJS.ErrnoException).code
-      // The native writer is a different OS user (e.g. anywhereai-chief) than core (anywhereai). chmod on a file owned by
-      // the writer returns EPERM/EACCES even though core can read it (group 660). Do not reject a real native edit for that:
-      // the observer has already granted group read and core validates the supplied body. Only unsafe paths are fatal.
-      if(code!=='ENOENT'&&code!=='EPERM'&&code!=='EACCES'){this.issues.set(w.path,{path:w.path,code:'E_VAULT_PATH'});this.log.warn({code:'E_VAULT_PATH_REJECT',path:w.path,errCode:code,message:(e as Error).message},'vault path rejected');throw new ProtocolError('E_FORBIDDEN','native document path is not a safe Vault file')}}
-      this.claims.set(w.path,{sessionId:s.id,bodyHash:hash(w.body)});const current=await getDoc(this.db,w.path);// Observer-detected native file edits stay OUT of the conversation timeline: the revision is recorded in the docs
-      // history only (owner rule 2026-11-23). Explicit doc tools/commits still emit their own receipts.
-      const result=await commit({session:'agent:'+deviceId,sessionId:s.id,source:'agent',lang:current?.lang??'zh',writes:[{...w,base_revision:w.base_revision??this.accepted.get(w.path)?.revision??0}]},{db:this.db,log:this.log,tokenize:this.tokenize});results.push(result);if(!result.ok){this.log.warn({code:'E_VAULT_COMMIT_FAIL',path:w.path,commitCode:result.code,issues:result.issues},'vault observation commit failed');this.issues.set(w.path,{path:w.path,code:result.code,issues:result.issues})}}
-    await this.persist();for(const r of results)if(r.ok)for(const rr of r.revisions)this.onCommitted?.(rr.path,rr.revision);return{accepted:results.filter(r=>r.ok).length,results}
+    try{
+      for(const r of p.reads){
+        if(isGuidePath(r.path)){
+          const d=await getDoc(this.db,r.path)
+          if(d&&guideHash(r.body)!==guideHash(d.body))throw new ProtocolError('E_CONFLICT','read guide is not current')
+          await markGuideRead(s.id,'agent:'+deviceId,r.path,this.db)
+        }else if(this.issues.get(r.path)?.code==='E_STALE_BASE'){
+          const d=await getDoc(this.db,r.path)
+          if(d&&hash(r.body)===hash(d.body)){
+            this.accepted.set(r.path,{revision:d.revision,hash:hash(d.body),session:d.session})
+            this.issues.delete(r.path)
+          }
+        }
+      }
+      for(const w of p.writes){
+        const pendingFile=this.file(w.path);try{await this.safeParents(pendingFile);await chmod(pendingFile,0o660)}catch(e){const code=(e as NodeJS.ErrnoException).code
+        // The native writer is a different OS user (e.g. anywhereai-chief) than core (anywhereai). chmod on a file owned by
+        // the writer returns EPERM/EACCES even though core can read it (group 660). Do not reject a real native edit for that:
+        // the observer has already granted group read and core validates the supplied body. Only unsafe paths are fatal.
+        if(code!=='ENOENT'&&code!=='EPERM'&&code!=='EACCES'){this.issues.set(w.path,{path:w.path,code:'E_VAULT_PATH'});this.log.warn({code:'E_VAULT_PATH_REJECT',path:w.path,errCode:code,message:(e as Error).message},'vault path rejected');throw new ProtocolError('E_FORBIDDEN','native document path is not a safe Vault file')}}
+        this.claims.set(w.path,{sessionId:s.id,bodyHash:hash(w.body)});const current=await getDoc(this.db,w.path)// Observer-detected native file edits stay OUT of the conversation timeline: the revision is recorded in the docs
+        // history only (owner rule 2026-11-23). Explicit doc tools/commits still emit their own receipts.
+        const result=await commit({session:'agent:'+deviceId,sessionId:s.id,source:'agent',lang:current?.lang??'zh',writes:[{...w,base_revision:w.base_revision??this.accepted.get(w.path)?.revision??0}]},{db:this.db,log:this.log,tokenize:this.tokenize});results.push(result)
+        if(result.ok){
+          const rev=result.revisions.find(rr=>rr.path===w.path)?.revision??current?.revision??0
+          this.accepted.set(w.path,{revision:rev,hash:hash(w.body),session:'agent:'+deviceId})
+          this.issues.delete(w.path)
+          this.claims.delete(w.path)
+        }else{
+          this.log.warn({code:'E_VAULT_COMMIT_FAIL',path:w.path,commitCode:result.code,issues:result.issues},'vault observation commit failed')
+          this.issues.set(w.path,{path:w.path,code:result.code,issues:result.issues})
+        }
+      }
+      await this.persist()
+    }finally{
+      this.inObserve=false
+      while((this.pendingSyncAll||this.pendingSyncPaths.size>0)&&!this.closing){
+        const all=this.pendingSyncAll
+        const batch=all?undefined:[...this.pendingSyncPaths]
+        this.pendingSyncAll=false
+        this.pendingSyncPaths.clear()
+        await this.syncFromDbOnce(batch)
+      }
+    }
+    for(const r of results)if(r.ok)for(const rr of r.revisions)this.onCommitted?.(rr.path,rr.revision)
+    return{accepted:results.filter(r=>r.ok).length,results}
+    })
   }
   scan():Promise<void>{const next=this.job.then(()=>this.scanOnce());this.job=next.catch(()=>{});return next}
-  private async scanOnce():Promise<void>{if(this.closing)return;this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>()
+  private scanOnce():Promise<void>{if(this.closing)return Promise.resolve();return this.opContext.run(true,async()=>{this.inScan=true;try{const files=new Map<string,string>();const diskDirs=new Set<string>()
     const walk=async(dir:string)=>{for(const ent of await readdir(dir,{withFileTypes:true})){if(ent.name.startsWith('.'))continue;const file=join(dir,ent.name);if(ent.isSymbolicLink()){this.issues.set(relative(this.root,file),{path:relative(this.root,file),code:'E_VAULT_SYMLINK'});continue}if(ent.isDirectory()){const relDir=relative(this.root,file).split(sep).join('/');if(isValidFolderPath(relDir))diskDirs.add(relDir);await walk(file)}else if(ent.isFile()&&ent.name.endsWith('.md')){const rel=relative(this.root,file).split(sep).join('/'),path=ent.name==='AGENTS.md'?rel:rel.slice(0,-3);if(!DocPath.safeParse(path).success)continue;try{files.set(path,await this.read(file))}catch{this.issues.set(path,{path,code:'E_VAULT_PATH'})}}}}
     await walk(this.root)
     if(diskDirs.size>0){const known=new Set(await listFolders(this.db));const fileParents=new Set<string>();for(const p of files.keys()){const parts=p.split('/');for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))}
@@ -129,7 +178,7 @@ export class MarkdownVault {
       this.pendingSyncPaths.clear()
       await this.syncFromDbOnce(batch)
     }
-  }}
+  }})}
   private async mirrorFolders(folders:string[],removed?:string[]):Promise<void>{
     for(const f of folders){if(!isValidFolderPath(f))continue;try{await this.safeParents(join(this.root,f,'x'))}catch{/* ignore unsafe */}}
     if(removed){

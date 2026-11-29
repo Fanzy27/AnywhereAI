@@ -15,10 +15,13 @@ import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
-import { BotAvatarPicker, BrandIcon, Button, Overlay, Segmented, brandOfAgent, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
+import { BotAvatarPicker, BrandIcon, Button, Overlay, Pill, Segmented, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
+import { ChevronDown, Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useLiveAgents } from '../live/useLive'
 import { errText } from '../live/errors'
+import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
+import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { setupValue, type ScanAgent } from '../../lib/setup'
 import './chat-ext.css'
 
@@ -44,6 +47,9 @@ export function BotCreate({ open, onClose, go, onCreated }: {
   const [avatarTouched, setAvatarTouched] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [mcpOpen, setMcpOpen] = useState(false)
+  const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([])
+  const { servers: mcpServers } = useMcpServers(open && tab === 'create')
   /** Tab 2 scans THIS machine only (aaSetup.scanAgents); no device list is shown. */
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [scanBusy, setScanBusy] = useState(false)
@@ -65,6 +71,8 @@ export function BotCreate({ open, onClose, go, onCreated }: {
       setError('')
       setAvatarTouched(false)
       setAvatar(suggestBotAvatar('', '', takenAvatars))
+      setSelectedMcpIds([])
+      setMcpOpen(false)
     }
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   // Auto-suggest an intuitive, non-repeating Quiet Cat pose while typing until the user explicitly picks one.
@@ -106,10 +114,23 @@ export function BotCreate({ open, onClose, go, onCreated }: {
       if (effort) body.effort = effort
       const result = await hubClient.post<{ agent?: { id?: string }; session?: { id?: string } }>('/api/v1/bots', body)
       saveBotAvatar({ id: result?.agent?.id ?? null, name: value }, avatar)
+      if (result?.agent?.id && selectedMcpIds.length > 0) {
+        let bindFailed = 0
+        for (const sid of selectedMcpIds) {
+          try {
+            await getMcpStore().getState().upsertBinding(sid, result.agent.id, { enabled: true })
+          } catch {
+            bindFailed++
+          }
+        }
+        if (bindFailed > 0) {
+          toast(t('mcp.botPicker.bindPartialFail', { n: bindFailed }), { tone: 'danger' })
+        }
+      }
       // The Bot exists from here on: a failed list refresh must not be reported as a failed create (the live hooks poll).
       try { await onCreated?.() } catch { /* keep going; the next list refresh catches up */ }
       toast(t('chat.bot.created'))
-      setName(''); setRole(''); setModel(''); setEffort(''); setAvatarTouched(false)
+      setName(''); setRole(''); setModel(''); setEffort(''); setAvatarTouched(false); setSelectedMcpIds([]); setMcpOpen(false)
       onClose()
       if (result?.session?.id) go('chat', result.session.id)
     } catch (e) {
@@ -162,6 +183,38 @@ export function BotCreate({ open, onClose, go, onCreated }: {
                       <option value="">{t('chat.bot.inherit')}</option>
                       {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
                     </select>
+                  </div>
+                )}
+              </div>
+            )}
+            {mcpServers.some((s) => s.enabled) && (
+              <div className="settings-collapse">
+                <button
+                  type="button"
+                  className="settings-collapse-head"
+                  aria-expanded={mcpOpen}
+                  onClick={() => setMcpOpen((v) => !v)}
+                >
+                  <Plug size={15} aria-hidden />
+                  <span className="grow stack gap-1">
+                    <span className="row gap-2">
+                      <strong>{t('mcp.botPicker.title')}</strong>
+                      {selectedMcpIds.length > 0 && (
+                        <Pill tone="accent">{t('mcp.botPicker.selectedCount', { n: selectedMcpIds.length })}</Pill>
+                      )}
+                    </span>
+                    <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
+                  </span>
+                  <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
+                </button>
+                {mcpOpen && (
+                  <div className="settings-collapse-body">
+                    <BotMcpBindingPicker
+                      mode="draft"
+                      selectedServerIds={selectedMcpIds}
+                      disabled={busy}
+                      onChange={setSelectedMcpIds}
+                    />
                   </div>
                 )}
               </div>

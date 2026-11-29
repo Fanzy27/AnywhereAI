@@ -17,11 +17,34 @@ interface Persisted { events: Record<string, AgentEvent[]>; queue: Record<string
 const KEY = 'anywhereai.chat.v2'
 const MAX_EVENTS = 600
 const empty = (): Persisted => ({ events: {}, queue: {}, drafts: {}, prefs: {}, unread: {} })
+
+export function serializeDraftForStorage(d: Draft): Draft {
+  return {
+    text: d.text,
+    attachments: d.attachments.map((a) => {
+      if (!a.preview?.startsWith('blob:')) return a
+      const { preview: _p, ...rest } = a
+      void _p
+      return rest
+    }),
+  }
+}
+
+export function normalizeLoadedDraft(d: Draft): Draft {
+  return {
+    text: typeof d.text === 'string' ? d.text : '',
+    attachments: Array.isArray(d.attachments)
+      ? d.attachments.map((a) => (a.status === 'uploading' && !a.ref ? { ...a, status: 'error' as const, progress: undefined } : a))
+      : [],
+  }
+}
+
 function load(): Persisted {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) || '{}') as Partial<Persisted>
     const events = Object.fromEntries(Object.entries(v.events ?? {}).map(([k, list]) => [k, sealInterrupted(list)]))
-    return { ...empty(), ...v, events }
+    const drafts = Object.fromEntries(Object.entries(v.drafts ?? {}).map(([k, d]) => [k, normalizeLoadedDraft(d)]))
+    return { ...empty(), ...v, events, drafts }
   } catch { return empty() }
 }
 export const defaultPrefs = (writes: boolean): SessionPrefs => ({ effort: 'medium', permission: writes ? 'write' : 'read', plan: false })
@@ -40,7 +63,7 @@ export function useChatRuns(o: { lang: Lang; activeId?: string; target: (sid: st
     const id = window.setTimeout(() => {
       try {
         const events = Object.fromEntries(Object.entries(data.events).map(([k, l]) => [k, l.slice(-MAX_EVENTS)]))
-        const drafts = Object.fromEntries(Object.entries(data.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, { text: d.text, attachments: d.attachments.filter((a) => a.kind !== 'image') }]))
+        const drafts = Object.fromEntries(Object.entries(data.drafts).filter(([, d]) => d.text || d.attachments.length).map(([k, d]) => [k, serializeDraftForStorage(d)]))
         localStorage.setItem(KEY, JSON.stringify({ ...data, events, drafts }))
       } catch { /* storage full/unavailable: keep working in memory */ }
     }, 250)

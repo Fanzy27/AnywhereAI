@@ -3,7 +3,7 @@
  * Master key is derived from `AA_SOURCE_SECRET_KEY` when provided, or lazily generated with mode 0600 inside
  * `${AA_DATA_DIR}/keys/source-secrets.key`. Plaintext secrets are never logged or returned over REST.
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -62,5 +62,9 @@ export class SecretVault {
     const parsed = JSON.parse(pt)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
     return parsed as Record<string, unknown>
+  }
+
+  deriveKey(purpose: string): Buffer {
+    return createHmac('sha256', this.key).update(purpose).digest()
   }
 }

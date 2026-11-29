@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 // @ts-expect-error runtime script is intentionally plain ESM for the server launcher
 import { DshProjector, outcomeOf } from '../runtime/projector.mjs'
 import { EVENT_BODY_SCHEMAS, TurnOutcomeSchema } from '@anywhereai/protocol'
+import { toAgentEvents } from '@anywhereai/protocol/web'
 test('DSH live text survives settlement once, tools separate final message, turn end remains last', () => {
   const events: Array<{kind: string; text?: string}> = []
   const p = new DshProjector((e: {kind: string; text?: string}) => events.push(e))
@@ -164,4 +165,213 @@ test('reasoning summaries persisted with other separators, or trailing whitespac
   p.event({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final' }] } } })
   const n = events.find(e => e.code === 'E_DSH_STREAM_MISMATCH') as { details?: { part?: string } } | undefined
   assert.equal(n?.details?.part, 'text_delta')
+})
+
+test('command/run, command/done, and plan/mode project to command_result and mode_changed without unknown notices', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  // /plan between turns emits command/run -> plan/mode -> command/done
+  p.event({ type: 'command/run', seq: 1, data: { commandId: 'cmd-1', name: 'plan', args: '  focus on tests  ', source: { kind: 'user' } } })
+  assert.equal(events.length, 0, 'command/run buffers pending command without premature emit')
+  p.event({ type: 'plan/mode', seq: 2, data: { active: true } })
+  p.event({ type: 'command/done', seq: 3, data: { commandId: 'cmd-1', kind: 'success', text: 'Plan mode on.' } })
+
+  // /feedback with recordInput: false (no args) and error > 2000 chars
+  p.event({ type: 'command/run', seq: 4, data: { commandId: 'cmd-2', name: 'feedback', source: { kind: 'user' } } })
+  p.event({ type: 'command/done', seq: 5, data: { commandId: 'cmd-2', kind: 'error', text: 'E'.repeat(2500) } })
+
+  // Standalone plan/mode off (e.g. exit_plan_mode boundary or plan.set) + orphan command/done
+  p.event({ type: 'plan/mode', seq: 6, data: { active: false } })
+  p.event({ type: 'command/done', seq: 7, data: { commandId: 'cmd-orphan', name: 'compact', kind: 'success', text: 'Compacted.' } })
+
+  assert.equal(events.some((e) => e.code === 'E_DSH_UNKNOWN_EVENT'), false)
+
+  const modes = events.filter((e) => e.kind === 'mode_changed')
+  assert.deepEqual(modes, [
+    { kind: 'mode_changed', planMode: true, modeId: 'plan' },
+    { kind: 'mode_changed', planMode: false, modeId: 'default' },
+  ])
+
+  const results = events.filter((e) => e.kind === 'command_result')
+  assert.equal(results.length, 3)
+  assert.deepEqual(results[0], {
+    kind: 'command_result',
+    command: 'plan',
+    args: 'focus on tests',
+    ok: true,
+    output: 'Plan mode on.',
+    planMode: true,
+    modeId: 'plan',
+  })
+  assert.equal(results[1]!.command, 'feedback')
+  assert.equal('args' in results[1]!, false)
+  assert.equal(results[1]!.ok, false)
+  assert.equal((results[1]!.error as string).length, 2000)
+  assert.deepEqual(results[2], {
+    kind: 'command_result',
+    command: 'compact',
+    ok: true,
+    output: 'Compacted.',
+  })
+
+  assert.equal(p.hasCommandResult('cmd-1'), true)
+  assert.equal(p.hasCommandResult('cmd-missing'), false)
+
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})
+
+test('user_message preserves WireAttachments, supports attachment-only prompts, and satisfies Web echo dedupe', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  const wireImg = { id: 'att-img-1', name: 'shot.png', kind: 'image', mediaType: 'image/png', size: 1234, ref: '/api/v1/attachments/att-img-1' }
+  const wireFile = { id: 'att-file-1', name: 'spec.pdf', kind: 'file', mediaType: 'application/pdf', size: 9000, ref: '/api/v1/attachments/att-file-1' }
+
+  // 1. Text + image with extra localPath/base64Image fields that must be stripped
+  p.expectInput('in-1', 'check this screenshot', { kind: 'user' }, [{ ...wireImg, localPath: '/tmp/shot.png', base64Image: 'AAAA' }])
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: { id: 'm1', source: { kind: 'user' }, content: [{ type: 'text', text: 'check this screenshot' }, { type: 'image', attachment: { attachmentId: 'native-1', mediaType: 'image/png', bytes: 1234 } }] },
+  })
+
+  // 2. Attachment-only send (empty text) must NOT be dropped
+  p.expectInput('in-2', '', { kind: 'user' }, [wireImg, wireFile])
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: { id: 'm2', source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'native-2', mediaType: 'image/png', bytes: 1234 } }, { type: 'file', attachment: { attachmentId: 'native-3', name: 'spec.pdf', bytes: 9000 } }] },
+  })
+
+  // 3. Unmatched/replayed native user/message extracts native image + file blocks
+  p.event({
+    type: 'user/message',
+    seq: 3,
+    data: { id: 'm3', source: { kind: 'user' }, content: [{ type: 'file', attachment: { attachmentId: 'native-4', name: 'notes.ts', bytes: 420 } }] },
+  })
+
+  assert.equal(events.length, 3)
+  assert.deepEqual(events[0], {
+    kind: 'user_message',
+    input: 'check this screenshot',
+    inputId: 'in-1',
+    nativeMessageId: 'm1',
+    attachments: [wireImg],
+    evidence: 'acknowledged',
+    origin: { kind: 'user' },
+  })
+  assert.equal(events[1]!.input, '')
+  assert.equal(events[1]!.inputId, 'in-2')
+  assert.equal(events[1]!.evidence, 'acknowledged')
+  assert.deepEqual(events[1]!.attachments, [wireImg, wireFile])
+  assert.deepEqual(events[2]!.attachments, [{ id: 'native-4', name: 'notes.ts', kind: 'file', size: 420 }])
+  assert.equal(events[2]!.evidence, 'conversation')
+
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+
+  // Verify Web echo matching invariant: n.text.trim() === needle && n.attachments.length > 0
+  const drafts = events.map((e, i) => ({
+    ...e,
+    sessionId: 's1',
+    agentPath: [],
+    receivedAt: 1000 + i,
+    source: { streamId: 'st1', seq: i, index: 0 },
+  }))
+  const webEvents = toAgentEvents(drafts as never)
+  assert.equal(webEvents.length, 3)
+  assert.equal((webEvents[1] as { t: string; text: string; attachments?: unknown[] }).t, 'user')
+  assert.equal((webEvents[1] as { text: string }).text.trim(), '')
+  assert.equal((webEvents[1] as { attachments?: unknown[] }).attachments?.length, 2)
+})
+
+test('user_message preserves echo matching (inputId, acknowledged, attachments, clean input) when localPath is missing/unreadable', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  const missingFile = { id: 'att-miss', name: 'gone.pdf', kind: 'file', mediaType: 'application/pdf', size: 120, ref: '/api/v1/attachments/att-miss' }
+  const wireImg = { id: 'att-img', name: 'shot.png', kind: 'image', mediaType: 'image/png', size: 400, ref: '/api/v1/attachments/att-img' }
+
+  // 1. Attachment-only prompt with missing localPath
+  p.expectInput('in-miss-only', '', { kind: 'user' }, [missingFile])
+  p.event({
+    type: 'user/message',
+    seq: 1,
+    data: { id: 'm1', source: { kind: 'user' }, content: [{ type: 'text', text: '[Attached file: gone.pdf (unavailable on host)]' }] },
+  })
+
+  // 2. Text + mixed (readable image + missing file) prompt
+  p.expectInput('in-miss-text', 'summarize this', { kind: 'user' }, [wireImg, missingFile])
+  p.event({
+    type: 'user/message',
+    seq: 2,
+    data: {
+      id: 'm2',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'summarize this' },
+        { type: 'image', attachment: { attachmentId: 'n-img', mediaType: 'image/png', bytes: 400 } },
+        { type: 'text', text: '[Attached file: gone.pdf (unavailable on host)]' },
+      ],
+    },
+  })
+
+  assert.equal(events.length, 2)
+  assert.equal(events[0]!.input, '')
+  assert.equal(events[0]!.inputId, 'in-miss-only')
+  assert.equal(events[0]!.evidence, 'acknowledged')
+  assert.deepEqual(events[0]!.attachments, [missingFile])
+
+  assert.equal(events[1]!.input, 'summarize this')
+  assert.equal(events[1]!.inputId, 'in-miss-text')
+  assert.equal(events[1]!.evidence, 'acknowledged')
+  assert.deepEqual(events[1]!.attachments, [wireImg, missingFile])
+
+  const drafts = events.map((e, i) => ({
+    ...e,
+    sessionId: 's1',
+    agentPath: [],
+    receivedAt: 1000 + i,
+    source: { streamId: 'st1', seq: i, index: 0 },
+  }))
+  const webEvents = toAgentEvents(drafts as never)
+  assert.equal((webEvents[0] as { text: string; attachments?: unknown[] }).text.trim(), '')
+  assert.equal((webEvents[0] as { attachments?: unknown[] }).attachments?.length, 1)
+  assert.equal((webEvents[1] as { text: string; attachments?: unknown[] }).text.trim(), 'summarize this')
+  assert.equal((webEvents[1] as { attachments?: unknown[] }).attachments?.length, 2)
+
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+})
+
+test('DshProjector bounds >1M user_message input, deduplicates repeated plan/mode, and suppresses suppressed commandIds', () => {
+  const events: Array<Record<string, unknown>> = []
+  const p = new DshProjector((e: Record<string, unknown>) => events.push(e))
+
+  p.event({ type: 'user/message', seq: 1, data: { id: 'u'.repeat(250), source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(1_050_000) }] } })
+  assert.ok((events[0]!.input as string).length <= 1_000_000)
+  assert.equal((events[0]!.nativeMessageId as string).length, 200)
+
+  p.event({ type: 'plan/mode', seq: 2, data: { active: true } })
+  p.event({ type: 'plan/mode', seq: 3, data: { active: true } })
+  p.event({ type: 'plan/mode', seq: 4, data: { active: false } })
+  assert.deepEqual(events.filter((e) => e.kind === 'mode_changed'), [
+    { kind: 'mode_changed', planMode: true, modeId: 'plan' },
+    { kind: 'mode_changed', planMode: false, modeId: 'default' },
+  ])
+
+  p.suppressCommandResult('sup-1')
+  p.event({ type: 'command/run', seq: 5, data: { commandId: 'sup-1', name: '///' } })
+  p.event({ type: 'command/done', seq: 6, data: { commandId: 'sup-1', kind: 'success', text: 'ok' } })
+  assert.equal(p.hasCommandResult('sup-1'), true)
+  assert.equal(events.filter((e) => e.kind === 'command_result').length, 0)
+
+  for (const e of events) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
 })

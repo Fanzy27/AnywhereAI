@@ -17,6 +17,9 @@ export interface BridgeConfig {
   boardPath: string
   vaultOverviewPath: string
   eventsPath: string
+  projectBotsPath: string
+  /** Target filter passed to `/api/v1/chief/wakes/next` (`'*'` claims Chief + Project Bot wakes). */
+  wakeTargetAgentId: string | undefined
   /** Max characters of the per-turn board (design: <= 2500). */
   boardMaxChars: number
   /** Max characters of the per-turn Vault overview snapshot. */
@@ -56,6 +59,8 @@ export const DEFAULTS = {
   boardPath: '/api/v1/chief/board',
   vaultOverviewPath: '/api/v1/chief/vault-overview',
   eventsPath: '/api/v1/chief/events',
+  projectBotsPath: '/api/v1/chief/project-bots',
+  wakeTargetAgentId: '*',
   boardMaxChars: 2500,
   vaultOverviewMaxChars: 2400,
   boardTimeoutMs: 1500,
@@ -99,6 +104,8 @@ export function resolveConfig(input: BridgeConfigInput = {}, env: NodeJS.Process
     boardPath: input.boardPath ?? DEFAULTS.boardPath,
     vaultOverviewPath: input.vaultOverviewPath ?? DEFAULTS.vaultOverviewPath,
     eventsPath: input.eventsPath ?? DEFAULTS.eventsPath,
+    projectBotsPath: input.projectBotsPath ?? DEFAULTS.projectBotsPath,
+    wakeTargetAgentId: input.wakeTargetAgentId !== undefined ? input.wakeTargetAgentId : DEFAULTS.wakeTargetAgentId,
     boardMaxChars: positive('boardMaxChars', input.boardMaxChars, DEFAULTS.boardMaxChars),
     vaultOverviewMaxChars: positive('vaultOverviewMaxChars', input.vaultOverviewMaxChars, DEFAULTS.vaultOverviewMaxChars),
     boardTimeoutMs: positive('boardTimeoutMs', input.boardTimeoutMs, DEFAULTS.boardTimeoutMs),

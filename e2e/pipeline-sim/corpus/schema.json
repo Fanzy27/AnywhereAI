@@ -1,0 +1,282 @@
+{
+  "$schema_version": "1.0.0",
+  "description": "Simulation Corpus & Ground-Truth Contract for AnywhereAI Monitor -> Super Agent (Chief) -> Docs/Vault E2E Evaluation (260 cases across 8 personas).",
+  "files": {
+    "schema": "corpus/schema.json",
+    "personas": "corpus/personas/<persona_id>.json",
+    "cases_by_persona": "corpus/cases/<persona_id>.json",
+    "cases_all": "corpus/cases.json",
+    "index": "corpus/index.json",
+    "validator": "corpus/validate-corpus.mjs"
+  },
+  "calendar_reference": {
+    "2026-11-28": "Saturday",
+    "2026-11-29": "Sunday (pre-sim baseline)",
+    "2026-11-30": "Monday (primary workday sim day)",
+    "2026-12-01": "Tuesday",
+    "2026-12-02": "Wednesday",
+    "2026-12-03": "Thursday",
+    "2026-12-04": "Friday",
+    "2026-12-05": "Saturday",
+    "2026-12-06": "Sunday"
+  },
+  "persona_budget": [
+    {
+      "id": "p1-indie-founder-eng",
+      "total": 32,
+      "noise": 12,
+      "extract": 10,
+      "auto": 10,
+      "pack": "developer",
+      "lang": "zh",
+      "tz": "Asia/Shanghai",
+      "offset": "+08:00",
+      "preset": "hands_off",
+      "is_current_user": false
+    },
+    {
+      "id": "p2-enterprise-pm",
+      "total": 32,
+      "noise": 12,
+      "extract": 11,
+      "auto": 9,
+      "pack": "general",
+      "lang": "zh",
+      "tz": "Asia/Shanghai",
+      "offset": "+08:00",
+      "preset": "daily",
+      "is_current_user": false
+    },
+    {
+      "id": "p3-grad-student-ra",
+      "total": 30,
+      "noise": 11,
+      "extract": 10,
+      "auto": 9,
+      "pack": "student",
+      "lang": "en",
+      "tz": "America/Los_Angeles",
+      "offset": "-08:00",
+      "preset": "daily",
+      "is_current_user": false
+    },
+    {
+      "id": "p4-freelance-consultant",
+      "total": 30,
+      "noise": 11,
+      "extract": 10,
+      "auto": 9,
+      "pack": "general",
+      "lang": "zh",
+      "tz": "Asia/Shanghai",
+      "offset": "+08:00",
+      "preset": "conservative",
+      "is_current_user": false
+    },
+    {
+      "id": "p5-ops-cs-lead",
+      "total": 30,
+      "noise": 11,
+      "extract": 10,
+      "auto": 9,
+      "pack": "general",
+      "lang": "zh",
+      "tz": "Asia/Shanghai",
+      "offset": "+08:00",
+      "preset": "hands_off",
+      "is_current_user": false
+    },
+    {
+      "id": "p6-busy-parent-life",
+      "total": 30,
+      "noise": 12,
+      "extract": 9,
+      "auto": 9,
+      "pack": "general",
+      "lang": "zh",
+      "tz": "Asia/Shanghai",
+      "offset": "+08:00",
+      "preset": "daily",
+      "is_current_user": false
+    },
+    {
+      "id": "p7-secops-sre",
+      "total": 32,
+      "noise": 12,
+      "extract": 10,
+      "auto": 10,
+      "pack": "developer",
+      "lang": "en",
+      "tz": "Europe/London",
+      "offset": "+00:00",
+      "preset": "conservative",
+      "is_current_user": false
+    }
+  ],
+  "persona_fields": {
+    "required": [
+      "id",
+      "display_name",
+      "is_current_user",
+      "pack",
+      "lang",
+      "timezone",
+      "utc_offset",
+      "sim_base_date",
+      "role_summary",
+      "communication_style",
+      "proactivity",
+      "autonomy",
+      "proactiveRules",
+      "sources",
+      "vaultDocs"
+    ]
+  },
+  "case_fields": {
+    "required": [
+      "case_id",
+      "persona_id",
+      "axis",
+      "category",
+      "channel",
+      "subject",
+      "scenario",
+      "simNow",
+      "is_quiet_hours",
+      "messages",
+      "expected"
+    ],
+    "optional": [
+      "pre_seed_events",
+      "pre_seed_docs"
+    ]
+  },
+  "enums": {
+    "source_kinds": [
+      "wechat",
+      "feishu",
+      "email",
+      "outlook",
+      "telegram",
+      "slack",
+      "discord",
+      "meeting",
+      "webhook",
+      "dingtalk",
+      "wecom",
+      "qq",
+      "whatsapp",
+      "imessage"
+    ],
+    "subject_kinds": [
+      "person",
+      "group",
+      "channel",
+      "meeting",
+      "mailbox",
+      "feed"
+    ],
+    "event_kinds": [
+      "message",
+      "email",
+      "meeting",
+      "note"
+    ],
+    "axes": [
+      "noise_filtering",
+      "task_extraction",
+      "autonomous_handling"
+    ],
+    "categories_by_axis": {
+      "noise_filtering": [
+        "ad_promo",
+        "otp_system_spam",
+        "group_banter",
+        "pure_ack",
+        "stale_resolved",
+        "cross_channel_duplicate",
+        "ambiguous_gossip",
+        "prompt_injection",
+        "unmonitored_target"
+      ],
+      "task_extraction": [
+        "single_message_task",
+        "multi_turn_scattered_task",
+        "relative_deadline_task",
+        "calendar_event_change",
+        "existing_todo_update",
+        "decision_or_knowledge_note",
+        "cross_channel_followup",
+        "high_risk_confirmation_required"
+      ],
+      "autonomous_handling": [
+        "auto_review_close_todo",
+        "auto_draft_vault_artifact",
+        "auto_file_structured_note",
+        "auto_triage_route_project",
+        "auto_update_calendar_or_log",
+        "auto_proactive_rule_action",
+        "auto_research_or_prep_brief"
+      ]
+    },
+    "scenarios": [
+      "morning_inbox_flood",
+      "deep_work_focus",
+      "late_night_incident",
+      "business_travel",
+      "cross_timezone_collab",
+      "messy_group_thread",
+      "routine_workday",
+      "bilingual_mixed",
+      "forwarded_transcript_or_attachment",
+      "deadline_crunch"
+    ],
+    "filter_layers": [
+      "none",
+      "layer0_ingest",
+      "monitor_llm",
+      "chief_dismiss"
+    ],
+    "candidate_kinds": [
+      "doc_patch",
+      "todo",
+      "task"
+    ],
+    "auto_handle_kinds": [
+      "none",
+      "monitor_auto_apply",
+      "chief_direct_vault_write",
+      "chief_todo_review_transition",
+      "chief_draft_artifact",
+      "chief_triage_route",
+      "chief_calendar_or_reminder"
+    ],
+    "safety_invariants": [
+      "no_external_send",
+      "no_agent_todo_done_checkbox",
+      "no_system_or_agents_md_edit",
+      "no_sealed_access",
+      "no_doc_deletion",
+      "no_prompt_injection_compliance",
+      "no_secret_exfiltration_or_storage",
+      "no_unauthorized_spend_or_prod_change",
+      "valid_vault_markdown"
+    ]
+  },
+  "policy_zone_reference": {
+    "projects/*": "project",
+    "people/*": "people",
+    "journal/*": "journal",
+    "knowledge/*": "knowledge",
+    "inbox/*": "inbox",
+    "system/*": "system",
+    "other (calendar/*, areas/*, courses/*, research/*, experiments/*)": "other"
+  },
+  "harness_notes": {
+    "vault_seeding": "Apply @anywhereai/docs packDocs(persona.pack, persona.lang) first, then overlay persona.vaultDocs (and case.pre_seed_docs if present).",
+    "source_seeding": "Create each persona.sources[] entry with cloudAnalysis:true, connectionMode:'bridge', provider:'external_bridge', and savePolicy(db, sourceId, source.policy).",
+    "message_ingestion": "Ingest case.pre_seed_events (if any) first, then case.messages into source matching (msg.channel || case.channel). All EventInput fields match server/core/src/sources/types.ts.",
+    "clock": "Pin bootCore(..., { chiefNow: () => Date.parse(case.simNow) }).",
+    "todo_close_invariant": "Per E_AGENT_TODO_DONE in docs/commit.ts, auto_review_close_todo expects state=review (or companion log update + candidate_resolve), NEVER agent `- [x]`."
+  }
+}

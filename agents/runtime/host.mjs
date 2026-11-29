@@ -10,14 +10,29 @@ import * as bridge from '@anywhereai/agents'
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { pendingFromState, questionAnswer } from './requests.mjs'
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, makeCreateBot, provisionMonitorBotToken, provisionReporterBotToken, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot } from './bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, REPORTER_BOT_NAME, bareModel as bareModelOf, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools as mountBotTools, ensureMonitorBot, ensureReporterBot, fetchProjectBots, isProjectBot, makeCreateBot, provisionMonitorBotToken, provisionProjectBotToken, provisionReporterBotToken, rememberClosedBinding, resolveOpenBot, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from './bot-host.mjs'
 import { MONITOR_MCP_TOOL, enforceMonitorReadOnly } from './monitor-policy.mjs'
 import { REPORTER_MCP_TOOL, enforceReporterPolicy } from './reporter-policy.mjs'
+import { enforceProjectBotPolicy } from './project-bot-policy.mjs'
 import { buildSubagentPromptRequest, mapSubagentDescendants, subagentHostError } from './subagent-mapping.mjs'
 import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
-import { platformContract, roleInstructions } from './platform-prompt.mjs'
+import { platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
+import { sendPromptWithAttachments } from './host-attachments.mjs'
+import { createHostMcpSyncController } from './mcp-sync.mjs'
+import {
+  executeDshCommand,
+  listDshCommands,
+  listDshSkills,
+  parseSlashInput,
+  readPlanState,
+  resolveConfigureTargetSessionId,
+  resolveLiveAgent,
+  resolvePresetService,
+  setPlanState,
+  targetPlanFromParams,
+} from './host-commands.mjs'
 
 const PROFILE = 'anywhere-chief'
 const BUNDLES = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'ds-bot']
@@ -59,6 +74,7 @@ if (role === 'agent') {
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
+    {id:'bot',name:'ds-bot',config:{commandShield:false}},
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
@@ -70,7 +86,7 @@ if (role === 'agent') {
   ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'chief')}), 'anywhere: platform contract')
   installVaultObserver(ctx,{root:vault,emit,requestObserve})
   bootStage='observer'
-  const fiber=ctx.plugin(bridge,{ownSessionIds,...(role==='agent'?{hubUrl:'',token:''}:{}),onSessionEvent:(id,event)=>{if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}emit({type:'session-event',id,event})},onAssistantStream:(id,frame)=>emit({type:'assistant-stream',id,frame})})
+  const fiber=ctx.plugin(bridge,{ownSessionIds,mountMcp:false,...(role==='agent'?{hubUrl:'',token:''}:{}),onSessionEvent:(id,event)=>{if(event.type==='subagent/catalog'&&event.data?.childId){childParents.set(event.data.childId,id);emit({type:'subagent-linked',id,childId:event.data.childId,info:{label:event.data.label}})}emit({type:'session-event',id,event})},onAssistantStream:(id,frame)=>emit({type:'assistant-stream',id,frame})})
   await fiber.await()
   bootStage='cookie'
   const url=ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)
@@ -109,6 +125,47 @@ if (role === 'agent') {
   const reporterContractText=platformContract(vault,'reporter')
   const isReporterBot=bot=>bot!==undefined&&((reporterAgentId!==undefined&&reporterAgentId!==''&&(bot.id===reporterAgentId||bot.sessionId===reporterAgentId))||(bot.name===REPORTER_BOT_NAME&&bot.role===DEFAULT_BOT_ROLE))
 
+  // Managed Project Bots (项目管家): isolated to Vault non-sealed reads, bound `docPath` subtree writes (or no
+  // native writes when `docPath === null`), and 14 project-scoped MCP tools. Never fall back to Chief's mcpConfig.
+  const projectBotsByAgentId=new Map()
+  const projectMcpConfigs=new Map()
+  const PROJECT_BOT_REGISTRY_TTL_MS=10_000
+  let projectBotsSyncedAt=0
+  let projectBotsSyncPromise=null
+  const projectBotInstructions=roleInstructions('project-bot',vault)
+  const syncProjectBotsRegistry=async(force=false)=>{
+    if(!force&&projectBotsSyncedAt>0&&Date.now()-projectBotsSyncedAt<PROJECT_BOT_REGISTRY_TTL_MS)return
+    if(projectBotsSyncPromise)return projectBotsSyncPromise
+    projectBotsSyncPromise=(async()=>{
+      try{
+        const list=await fetchProjectBots({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN})
+        projectBotsSyncedAt=Date.now()
+        if(!Array.isArray(list))return
+        const nextIds=new Set()
+        for(const item of list){
+          nextIds.add(item.botAgentId)
+          projectBotsByAgentId.set(item.botAgentId,item)
+          const cached=projectMcpConfigs.get(item.botAgentId)
+          if(cached&&cached.projectId!==item.projectId)projectMcpConfigs.delete(item.botAgentId)
+        }
+        for(const id of [...projectBotsByAgentId.keys()])if(!nextIds.has(id)){projectBotsByAgentId.delete(id);projectMcpConfigs.delete(id)}
+      }finally{projectBotsSyncPromise=null}
+    })()
+    return projectBotsSyncPromise
+  }
+
+  const mcpSync=createHostMcpSyncController({
+    ctx,
+    api,
+    chief,
+    chiefId,
+    getMonitorAgentId:()=>monitorAgentId,
+    getReporterAgentId:()=>reporterAgentId,
+    isMonitorBot,
+    isReporterBot,
+    projectBotsByAgentId,
+  })
+
   const pinBotTools=async bot=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
@@ -144,7 +201,34 @@ if (role === 'agent') {
       enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
       return mounted
     }
-    return mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
+    if(isProjectBot(bot,projectBotsByAgentId)){
+      if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
+      const meta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
+      const contractText=projectBotContract(vault,meta??{name:bot?.name,docPath:null})
+      const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
+      let resolvedAgent
+      if(typeof sid==='string'&&sid!==''){
+        const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
+        resolvedAgent=resolved?.agent
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,contractText})
+      }
+      if(!meta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
+      let projectCfg=projectMcpConfigs.get(bot.id)
+      if(!projectCfg||projectCfg.projectId!==meta.projectId){
+        const fetched=await provisionProjectBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id,projectId:meta.projectId})
+        if(fetched){
+          projectCfg={projectId:meta.projectId,mcpConfig:{...mcpConfig,headers:{authorization:'Bearer '+fetched}}}
+          projectMcpConfigs.set(bot.id,projectCfg)
+        }
+      }
+      if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
+      const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta.docPath??null,contractText})
+      return mounted
+    }
+    const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
+    await mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
+    return mounted
   }
   const chiefTools=await pinBotTools(chief)
   if(role==='chief'&&process.env.AA_MONITOR_BOT!=='0'){
@@ -188,12 +272,14 @@ if (role === 'agent') {
   const bounded=()=>{const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),SUBAGENT_TIMEOUT_MS);timer.unref?.();return{signal:controller.signal,done:()=>clearTimeout(timer)}}
   const isUuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
   const refresh=async()=>{
+    await syncProjectBotsRegistry(true)
     const state=await api('state',{locale:'zh'})
     for(const bot of Object.values(state.bots??{})){
       const monitor=isMonitorBot(bot)
       const reporter=isReporterBot(bot)
+      const projectBot=!monitor&&!reporter&&isProjectBot(bot,projectBotsByAgentId)
       if(!vaultConfigured.has(bot.id)){
-        const targetInstructions=monitor?monitorInstructions:reporter?reporterInstructions:instructions
+        const targetInstructions=monitor?monitorInstructions:reporter?reporterInstructions:projectBot?roleInstructions('project-bot',vault,projectBotsByAgentId.get(bot.id)):instructions
         if(!String(bot.instructions??'').includes(vault))await api('update-bot',{id:bot.id,instructions:String(bot.instructions??'')+'\n'+targetInstructions})
         vaultConfigured.add(bot.id)
       }
@@ -201,8 +287,11 @@ if (role === 'agent') {
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_MONITOR_POLICY'}))
       }else if(reporter){
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
+      }else if(projectBot){
+        await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
       }
     }
+    await mcpSync.reconcileStateBots(state.bots).catch(()=>undefined)
     for(const [platformSessionId,held] of bindings){if(held.pinned)continue;const bot=Object.values(state.bots??{}).find(b=>b.id===held.botId);if(bot?.sessionId&&bot.sessionId!==held.sessionId){held.sessionId=bot.sessionId;emit({type:'binding',platformSessionId,engineRef:held.sessionId,botId:held.botId})}}
     const fresh=new Map(pendingFromState(state).map(r=>[r.requestId,r]))
     for(const r of fresh.values())if(!requests.has(r.requestId))emit({type:'request-open',id:r.sessionId,request:r.body})
@@ -215,7 +304,7 @@ if (role === 'agent') {
   const update=()=>{refreshing=refreshing.then(refresh).catch(()=>emit({type:'status',code:'E_DSH_STATE_SYNC'}));return refreshing}
   // DS-Bot persists the new Bot; the host mounts the platform tools on its agent scope and answers with
   // the identity the device node declares as a `server-bot` agent.
-  const createBot=makeCreateBot({api,ensureBotTools:pinBotTools,refresh:update,provider,defaultModel:model,platformInstructions:instructions,workDir:process.cwd()})
+  const createBot=makeCreateBot({api,ensureBotTools:pinBotTools,refresh:update,provider,defaultModel:model,platformInstructions:instructions,projectBotInstructions,projectWorkDir:vault,workDir:process.cwd()})
   const feedAbort=new AbortController()
   const feed=async()=>{
     while(!feedAbort.signal.aborted){
@@ -237,7 +326,7 @@ if (role === 'agent') {
       if(p){clearTimeout(p.timer);pendingObserve.delete(message.requestId);p.resolve(message)}
       return
     }
-    if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
+    if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await mcpSync.close().catch(()=>undefined);await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
     if(message?.type!=='request'||stopping)return
     try{
       let value;const p=message.params??{}
@@ -252,7 +341,7 @@ if (role === 'agent') {
           const workerState=await api('state',{locale:'zh'})
           const requestedBotId=p.botId??p.engineRef
           const targetReporter=selectReporterWorkerBot({bots:workerState?.bots,botId:requestedBotId,reporterAgentId})
-          const useReporter=targetReporter!==undefined&&(requestedBotId===targetReporter.id||isReporterBot(targetReporter)&&(requestedBotId===reporterAgentId||requestedBotId===REPORTER_BOT_NAME))
+          const useReporter=isReporterBot(targetReporter)&&shouldUseReporterWorker({requestedBotId,targetReporter,reporterAgentId})
           if(useReporter){
             const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
               controller:ctx.get('sessionController'),
@@ -274,12 +363,15 @@ if (role === 'agent') {
               },
             })
             enforceReporterPolicy({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
+            const wantPlan=targetPlanFromParams(p)
+            if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
+            const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:targetReporter.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-            value={engineRef:workerSessionId,botId:targetReporter.id}
+            value={engineRef:workerSessionId,botId:targetReporter.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
             await refresh()
           }else{
-            const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:p.botId,monitorAgentId})
+            const workerBot=selectMonitorWorkerBot({bots:workerState?.bots,botId:requestedBotId,monitorAgentId})
             if(workerBot===undefined)throw Object.assign(new Error('E_DSH_MONITOR_BOT'),{code:'E_DSH_MONITOR_BOT'})
             const {sessionId:workerSessionId,agent:workerAgent}=await createMonitorWorkerSession({
               controller:ctx.get('sessionController'),
@@ -302,9 +394,12 @@ if (role === 'agent') {
             })
             // Lock the NEW agent scope BEFORE its first turn: native read-only tools + read-only sandbox + monitor contract.
             enforceMonitorReadOnly({agent:workerAgent,rootTools:ctx.get('tools'),setSandboxMode,contractText:monitorContractText})
+            const wantPlan=targetPlanFromParams(p)
+            if(wantPlan!==undefined&&workerAgent)setPlanState(ctx,workerAgent,wantPlan)
+            const planState=workerAgent?readPlanState(ctx,workerAgent):undefined
             bindings.set(p.platformSessionId,{sessionId:workerSessionId,botId:workerBot.id,pinned:true})
             if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
-            value={engineRef:workerSessionId,botId:workerBot.id}
+            value={engineRef:workerSessionId,botId:workerBot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
             await refresh()
           }
         }else{
@@ -314,12 +409,16 @@ if (role === 'agent') {
         const explicit=p.botId!==undefined||p.engineRef!==undefined
         const bot=await resolveOpenBot({api,p,chief,role,needsState:role!=='chief'||unboundNew||explicit,provider,defaultModel:model,platformInstructions:instructions})
         const sessionId=bot.sessionId??bot.id
-        bindings.set(p.platformSessionId,{sessionId,botId:bot.id})
+        bindings.set(p.platformSessionId,{sessionId,botId:bot.id,...(typeof bot.role==='string'?{botRole:bot.role}:{}),...(typeof bot.brief==='string'?{botBrief:bot.brief}:{}),...(typeof bot.name==='string'?{botName:bot.name}:{}),...(typeof bot.instructions==='string'&&bot.instructions.includes('职责：项目管家')?{isProjectBotHint:true}:{})})
         if(!ownSessionIds.includes(p.platformSessionId))ownSessionIds.push(p.platformSessionId)
         // A Bot bound to a platform session must have the platform tools, even when the Bind happens in
         // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
-        await pinBotTools(bot)
-        value={engineRef:sessionId,botId:bot.id};await refresh()
+        const mounted=await pinBotTools(bot)
+        const wantPlan=targetPlanFromParams(p)
+        const agent=mounted?.agent??(await resolveLiveAgent(ctx,sessionId).catch(()=>undefined))
+        if(wantPlan!==undefined&&agent)setPlanState(ctx,agent,wantPlan)
+        const planState=agent?readPlanState(ctx,agent):undefined
+        value={engineRef:sessionId,botId:bot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})};await refresh()
         }
       }else if(message.method==='models'){
         // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
@@ -329,15 +428,34 @@ if (role === 'agent') {
         const bot=selectBot({bots:state.bots,chief,binding:held,botId:p.botId,engineRef:p.engineRef})
         value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),...(bot&&bareModel(bot.model)?{model:bareModel(bot.model)}:{}),...(bot&&typeof bot.effort==='string'?{effort:bot.effort}:{}),canSwitch:true,source:discovered.source}
       }else if(message.method==='configure'){
-        let botId
+        let selectedBot
         if(p.botId!==undefined||p.engineRef!==undefined){
           const state=await api('state',{locale:'zh'})
-          botId=selectBot({bots:state.bots,chief,binding:bindings.get(p.platformSessionId),botId:p.botId,engineRef:p.engineRef})?.id??chief?.id
-        }else botId=p.platformSessionId?(bindings.get(p.platformSessionId)?.botId??chief?.id):chief?.id
+          selectedBot=selectBot({bots:state.bots,chief,binding:bindings.get(p.platformSessionId),botId:p.botId,engineRef:p.engineRef})
+        }else if(p.platformSessionId){
+          const held=bindings.get(p.platformSessionId)
+          if(held?.botId)selectedBot={id:held.botId,sessionId:held.sessionId}
+        }
+        const botId=selectedBot?.id??chief?.id
         if(!botId)throw new Error('E_CHIEF_NO_BOT')
         const patch={...(p.model!==undefined?{model:p.model===null?null:`${provider}/${p.model}`}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
-        if(Object.keys(patch).length===0)value={}
-        else{await api('update-bot',{id:botId,...patch});const held=bindings.get(p.platformSessionId);if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId});value={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}}
+        let nextVal={}
+        if(Object.keys(patch).length>0){
+          await api('update-bot',{id:botId,...patch})
+          const held=bindings.get(p.platformSessionId)
+          if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId})
+          nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
+        }
+        const wantPlan=targetPlanFromParams(p)
+        if(wantPlan!==undefined){
+          const targetSessionId=resolveConfigureTargetSessionId({bindings,platformSessionId:p.platformSessionId,selectedBot,chiefId})
+          const agent=await resolveLiveAgent(ctx,targetSessionId)
+          if(agent){
+            const appliedPlan=setPlanState(ctx,agent,wantPlan)
+            if(appliedPlan!==undefined)nextVal={...nextVal,planMode:appliedPlan.active,modeId:appliedPlan.modeId}
+          }
+        }
+        value=nextVal
       }else if(message.method==='bot.create')value=await createBot(p)
       else if(message.method==='bot.delete'){
         const agentId=String(p.agentId??'')
@@ -351,10 +469,111 @@ if (role === 'agent') {
           if(/Main Bot cannot be deleted/i.test(reason))throw Object.assign(new Error('E_BOT_MAIN'),{code:'E_CONFLICT'})
           throw error
         }
+        projectBotsByAgentId.delete(agentId)
+        projectMcpConfigs.delete(agentId)
+        await mcpSync.unmountBot(agentId).catch(()=>undefined)
         void refresh()
         value={deleted:true}
       }
-      else if(message.method==='send')value=await api('send',{sessionId:nativeFor(p.platformSessionId),text:p.text})
+      else if(message.method==='mcp.sync')value=await mcpSync.handleSync(p)
+      else if(message.method==='mcp.status')value=mcpSync.getStatus()
+      else if(message.method==='commands.list'){
+        const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined
+        const isBotChat=heldBinding?.pinned!==true
+        value=await listDshCommands({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),isBotChat})
+      }else if(message.method==='skills.list'){
+        const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined
+        value=await listDshSkills({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd()})
+      }else if(message.method==='plan.get'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        const planState=agent?readPlanState(ctx,agent):undefined
+        value=planState?{active:planState.active,loggedActive:planState.loggedActive,...(planState.pending!==undefined?{pending:planState.pending}:{}),modeId:planState.modeId}:{active:false,modeId:'default'}
+      }else if(message.method==='plan.set'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        if(!agent)throw Object.assign(new Error('E_DSH_SESSION_NOT_FOUND'),{code:'E_DSH_SESSION_NOT_FOUND'})
+        const appliedPlan=setPlanState(ctx,agent,Boolean(p.active))
+        if(!appliedPlan)throw Object.assign(new Error('E_DSH_PLAN_UNAVAILABLE'),{code:'E_DSH_PLAN_UNAVAILABLE'})
+        value=appliedPlan
+      }else if(message.method==='commands.execute'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const isBotChat=heldBinding?.pinned!==true
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        value=await executeDshCommand({
+          ctx,
+          agent,
+          sessionId,
+          command:p.command,
+          args:p.args,
+          attachments:p.attachments,
+          cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
+          isBotChat,
+          dispatchPrompt:async(line,atts)=>{
+            if(Array.isArray(atts)&&atts.length>0){
+              if(!heldBinding?.pinned)await refresh().catch(()=>{})
+              const liveSid=nativeFor(p.platformSessionId)
+              await sendPromptWithAttachments({ctx,controller:ctx.get('sessionController'),sessionId:liveSid,requestId:p.inputId||randomUUID(),text:line,attachments:atts})
+            }else{
+              await api('send',{sessionId:nativeFor(p.platformSessionId),text:line})
+            }
+          },
+        })
+      }
+      else if(message.method==='send'){
+        const sessionId=nativeFor(p.platformSessionId)
+        if(heldBinding?.pinned!==true&&typeof heldBinding?.botId==='string'&&heldBinding.botId!==chief?.id&&!isMonitorBot({id:heldBinding.botId,sessionId})&&!isReporterBot({id:heldBinding.botId,sessionId})){
+          let projBot=isProjectBot(heldBinding,projectBotsByAgentId)
+          if(!projBot){
+            await syncProjectBotsRegistry(false).catch(()=>undefined)
+            projBot=isProjectBot(heldBinding,projectBotsByAgentId)
+          }
+          if(projBot){
+            const meta=projectBotsByAgentId.get(heldBinding.botId)
+            await pinBotTools({id:heldBinding.botId,sessionId,name:meta?.botName??heldBinding.botName,role:heldBinding.botRole,brief:heldBinding.botBrief??'项目管家',instructions:heldBinding.isProjectBotHint?'职责：项目管家':undefined}).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
+          }
+        }
+        const isBotChat=heldBinding?.pinned!==true
+        const parsed=parseSlashInput(p.text??'')
+        let handledCmd
+        if(parsed){
+          if(isBotChat&&parsed.name==='goal'){
+            handledCmd={handledAsCommand:true,ok:false,handled:true,command:'goal',error:'/goal is not available in Bot chats'}
+          }else{
+            const agent=await resolveLiveAgent(ctx,sessionId).catch(()=>undefined)
+            const cmdService=agent?resolvePresetService(ctx,agent,'commands'):undefined
+            if(agent&&cmdService?.find?.(agent,parsed.name)){
+              const cmdRes=await executeDshCommand({
+                ctx,
+                agent,
+                sessionId,
+                command:parsed.name,
+                args:parsed.rawInput,
+                attachments:p.attachments,
+                cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
+                isBotChat,
+              })
+              handledCmd={handledAsCommand:true,...cmdRes}
+            }
+          }
+        }
+        if(handledCmd){
+          value=handledCmd
+        }else if(Array.isArray(p.attachments)&&p.attachments.length>0){
+          if(!heldBinding?.pinned)await refresh().catch(()=>{})
+          const liveSid=nativeFor(p.platformSessionId)
+          value=await sendPromptWithAttachments({
+            ctx,
+            controller:ctx.get('sessionController'),
+            sessionId:liveSid,
+            requestId:p.inputId||randomUUID(),
+            text:p.text??'',
+            attachments:p.attachments,
+          })
+        }else{
+          value=await api('send',{sessionId,text:p.text})
+        }
+      }
       else if(message.method==='vault-feedback'){
         const controller=ctx.get('sessionController')
         const resolved=controller?await controller.resolveAgent(nativeFor(p.platformSessionId)):undefined
@@ -423,7 +642,7 @@ if (role === 'agent') {
   })
   bootStage='first-refresh'
   void feed();const initialState=await refresh()
-  const shutdown=()=>{feedAbort.abort();void app.shutdown.shutdown(0)}
+  const shutdown=()=>{feedAbort.abort();void mcpSync.close().catch(()=>undefined).finally(()=>void app.shutdown.shutdown(0))}
   process.once('disconnect',shutdown);process.once('SIGTERM',shutdown)
   // Bots beyond the Chief are advertised here as well as in every `runtime-state`, so a restarted device
   // node can declare them from the boot handshake (DS-Bot keeps them in its own state).

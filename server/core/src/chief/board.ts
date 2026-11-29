@@ -43,14 +43,23 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   const devices = (await db.query<{ id: string; name: string; node_hello: { agents?: { id: string; state?: string; engine?: { runtime?: string } }[] } | null }>(
     `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`)).rows
   const sessions = (await db.query<{
-    id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; privacy: string; task_id: string | null; last_at: number; pending_requests: string[]
+    id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; privacy: string; task_id: string | null; project_id: string | null; last_at: number; pending_requests: string[]
     live_query: string | null; live_since: number | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
   }>(
-    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.last_at, s.pending_requests, h.live_query, h.live_since,
+    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.project_id, s.last_at, s.pending_requests, h.live_query, h.live_since,
             e.query_summary, e.reply_summary, e.outcome
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
       WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived' ORDER BY s.last_at DESC, s.id LIMIT 300`)).rows
+  const projects = (await db.query<{
+    id: string; name: string; slug: string; status: string; device_id: string; root_path: string; doc_path: string | null
+    bot_agent_id: string | null; bot_session_id: string | null; status_summary: string
+  }>(
+    `SELECT id, name, slug, status, device_id, root_path, doc_path, bot_agent_id, bot_session_id, status_summary
+       FROM projects
+      WHERE status <> 'archived'
+      ORDER BY updated_at DESC, created_at DESC, id ASC
+      LIMIT 100`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string }>(
     `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
   // Durable delivery summaries survive the in-memory wake feed's restart gap.
@@ -72,10 +81,21 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     return `${d.name}(off${since !== null && since !== undefined ? ' ' + bucket(now - since) : ''})`
   })
   const agents = devices.flatMap((d) => (d.node_hello?.agents ?? []).map((a) => `${a.engine?.runtime ?? a.id}@${d.name}:${a.state ?? '?'}`))
+  const projById = new Map(projects.map((p) => [p.id, p]))
+  const managedProjects = projects.filter((p) => p.bot_agent_id !== null)
+  const managedProjectIds = new Set(managedProjects.map((p) => p.id))
+  const managedBotSessionIds = new Set(managedProjects.map((p) => p.bot_session_id).filter((id): id is string => id !== null))
+  const plainProjectsById = new Map(projects.filter((p) => p.bot_agent_id === null).map((p) => [p.id, p]))
+  const sessionById = new Map(sessions.map((s) => [s.id, s]))
+
   const approvals = sessions.filter((s) => s.state === 'waiting_user' || s.pending_requests.length > 0)
   const head: string[] = ['== Chief board ==', `devices(${String(devices.length)}): ${roster.join(' ') || '-'}`]
   if (agents.length > 0) head.push(`agents: ${agents.slice(0, 12).join(' ')}${agents.length > 12 ? ` +${String(agents.length - 12)}` : ''}`)
-  head.push(approvals.length > 0 ? `approvals waiting(${String(approvals.length)}): ${approvals.slice(0, 5).map((s) => `${s.id}${s.privacy === 'normal' ? ` "${truncateText(s.title, 24)}"` : ''}`).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
+  head.push(approvals.length > 0 ? `approvals waiting(${String(approvals.length)}): ${approvals.slice(0, 5).map((s) => {
+    const pName = s.project_id ? projById.get(s.project_id)?.name : undefined
+    const projTag = pName && s.privacy === 'normal' ? ` [${truncateText(pName, 16)}]` : ''
+    return `${s.id}${s.privacy === 'normal' ? ` "${truncateText(s.title, 24)}"` : ''}${projTag}`
+  }).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
   head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => `${t.id} ${t.state} "${truncateText(t.title, 28)}"`).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
   if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
   // Durable one-way notices from the monitor bot (notify_anywhere); the Chief's own board read marks them seen.
@@ -99,8 +119,11 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   // session lines, ranked: active -> last 24 h -> task related -> rest
   const rank = (s: (typeof sessions)[number]): number => (s.state === 'running' || s.state === 'waiting_user' ? 0 : now - s.last_at < 24 * HOUR ? 1 : s.task_id ? 2 : 3)
   const ranked = [...sessions].sort((a, b) => rank(a) - rank(b) || b.last_at - a.last_at || (a.id < b.id ? -1 : 1))
+  const unfolded = ranked.filter((s) => !(s.project_id && managedProjectIds.has(s.project_id)) && !managedBotSessionIds.has(s.id))
   const line = (s: (typeof sessions)[number], density: 'full' | 'compact' | 'minimal' = 'full'): string => {
-    const base = `${s.id} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${s.state}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
+    const plainProj = s.project_id ? plainProjectsById.get(s.project_id) : undefined
+    const projTag = plainProj ? ` [${truncateText(plainProj.name, 18)}]` : ''
+    const base = `${s.id}${projTag} · ${devName.get(s.device_id ?? '') ?? '?'}·${s.agent_id} · ${shortPath(s.cwd)} · ${s.state}${s.state === 'running' && s.live_since ? ' ' + bucket(now - s.live_since) : ''}`
     if (s.privacy !== 'normal') return `${base} · [${s.privacy}]${s.task_id ? ` · task=${s.task_id}` : ''}`
     if (density === 'minimal') return `${base}${s.task_id ? ` · task=${s.task_id}` : ''}`
     const q = s.state === 'running' ? s.live_query ?? s.query_summary : s.query_summary
@@ -110,25 +133,65 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
 
   const headText = head.join('\n')
   const reserve = 90                                   // room for the "+N more" footer
-  const sessionBudget = Math.max(0, max - headText.length - reserve)
-  // Pick the richest density where ALL sessions fit before falling back to partial listing.
+  let text = headText
+  let truncated = false
+
+  if (managedProjects.length > 0) {
+    const managedLines: string[] = ['== Managed Projects (folded; route via project_dispatch) ==']
+    for (const p of managedProjects) {
+      const pDev = devName.get(p.device_id) ?? p.device_id
+      const botSess = p.bot_session_id ? sessionById.get(p.bot_session_id) : undefined
+      const botState = botSess ? botSess.state : 'idle'
+      managedLines.push(`[${p.id}] ${truncateText(p.name, 28)} · ${pDev}:${shortPath(p.root_path)} · bot=${p.bot_agent_id ?? '?'}(${botState})${p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
+      if (p.status_summary.trim()) {
+        managedLines.push(`  status: ${truncateText(p.status_summary.trim().replace(/\/Users\/[^\s]+/g, '~'), 90)}`)
+      }
+      const children = ranked.filter((s) => s.project_id === p.id && s.id !== p.bot_session_id)
+      if (children.length === 0) {
+        managedLines.push('  - idle (0 active child sessions)')
+      } else {
+        for (const ch of children.slice(0, 3)) {
+          const chTitle = ch.privacy === 'normal' ? (ch.title ? ` "${truncateText(ch.title, 24)}"` : '') : ` [${ch.privacy}]`
+          managedLines.push(`  - ${ch.id} · ${ch.agent_id} · ${ch.state}${chTitle}`)
+        }
+        if (children.length > 3) {
+          managedLines.push(`  - +${String(children.length - 3)} more child sessions`)
+        }
+      }
+    }
+    for (const ml of managedLines) {
+      if (text.length + 1 + ml.length + (unfolded.length > 0 ? reserve : 16) > max) {
+        truncated = true
+        break
+      }
+      text += '\n' + ml
+    }
+  }
+
+  const sessionSectionHeader = managedProjects.length > 0 && unfolded.length > 0
+    ? '== Sessions (Plain Projects without Bot + Standalone) =='
+    : undefined
+  const headerLen = sessionSectionHeader ? sessionSectionHeader.length + 1 : 0
+  const sessionBudget = Math.max(0, max - text.length - headerLen - reserve)
+  // Pick the richest density where ALL unfolded sessions fit before falling back to partial listing.
   let density: 'full' | 'compact' | 'minimal' = 'full'
   for (const d of ['full', 'compact', 'minimal'] as const) {
-    const need = ranked.reduce((acc, s) => acc + line(s, d).length + 1, 0)
+    const need = unfolded.reduce((acc, s) => acc + line(s, d).length + 1, 0)
     density = d
     if (need <= sessionBudget) break
   }
 
-  let text = headText
+  if (sessionSectionHeader && text.length + 1 + sessionSectionHeader.length + reserve <= max) {
+    text += '\n' + sessionSectionHeader
+  }
   let shown = 0
-  for (const s of ranked) {
+  for (const s of unfolded) {
     const l = line(s, density)
     if (text.length + 1 + l.length + reserve > max) break
     text += '\n' + l; shown++
   }
-  const rest = ranked.length - shown
-  let truncated = false
-  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: use agent_digest / session_outline / session_grep` }
+  const rest = unfolded.length - shown
+  if (rest > 0) { truncated = true; text += `\n+${String(rest)} more sessions: agent_digest(head) → session_outline → session_read` }
   if (text.length > max) {
     truncated = true
     const nl = text.lastIndexOf('\n', max - 2)
@@ -138,4 +201,120 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     text, chars: text.length, hash: createHash('sha256').update(text).digest('hex').slice(0, 16), truncated, presence,
     counts: { devices: devices.length, sessions: sessions.length, approvals: approvals.length, openTasks: tasks.length, notices: notices.length, candidates: candN, proposalsPending: propPending },
   }
+}
+
+export interface MonitorSessionContextOpts {
+  maxChars?: number | undefined
+  now?: number | undefined
+  monitorAgentId?: string | undefined
+  reporterAgentId?: string | undefined
+}
+
+/**
+ * Strictly read-only, token-budgeted session & folded-project context for the Monitor Bot / Core Worker.
+ * Shares folding and privacy-masking primitives with `buildChiefBoard`, NEVER mutates `chief_notices`,
+ * and excludes worker/system sessions (`chief`, monitor, reporter).
+ */
+export async function buildMonitorSessionContext(db: Db, opts: MonitorSessionContextOpts = {}): Promise<string> {
+  const max = Math.max(200, opts.maxChars ?? 1_200)
+  const now = opts.now ?? Date.now()
+  const excludedAgents = new Set<string>(['chief', 'ag_monitor', 'ag_reporter'])
+  if (opts.monitorAgentId) excludedAgents.add(opts.monitorAgentId)
+  if (opts.reporterAgentId) excludedAgents.add(opts.reporterAgentId)
+
+  const projects = (await db.query<{
+    id: string; name: string; slug: string; status: string; device_id: string; root_path: string; doc_path: string | null
+    bot_agent_id: string | null; bot_session_id: string | null; status_summary: string
+  }>(
+    `SELECT id, name, slug, status, device_id, root_path, doc_path, bot_agent_id, bot_session_id, status_summary
+       FROM projects
+      WHERE status <> 'archived'
+      ORDER BY updated_at DESC, created_at DESC, id ASC
+      LIMIT 50`,
+  )).rows
+
+  const sessions = (await db.query<{
+    id: string; agent_id: string; device_id: string | null; title: string; state: string; privacy: string
+    project_id: string | null; last_at: number; live_query: string | null; rolling_summary: string | null
+    query_summary: string | null; reply_summary: string | null
+  }>(
+    `SELECT s.id, s.agent_id, s.device_id, s.title, s.state, s.privacy, s.project_id, s.last_at,
+            h.live_query, h.rolling_summary, e.query_summary, e.reply_summary
+       FROM sessions s
+       LEFT JOIN session_digest_head h ON h.session_id = s.id
+       LEFT JOIN LATERAL (SELECT query_summary, reply_summary FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
+      WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+        AND NOT (s.agent_id = ANY($1::text[]))
+      ORDER BY s.last_at DESC, s.id
+      LIMIT 150`,
+    [[...excludedAgents]],
+  )).rows
+
+  const managedProjects = projects.filter((p) => p.bot_agent_id !== null)
+  const managedProjectIds = new Set(managedProjects.map((p) => p.id))
+  const managedBotSessionIds = new Set(managedProjects.map((p) => p.bot_session_id).filter((id): id is string => id !== null))
+  const plainProjectsById = new Map(projects.filter((p) => p.bot_agent_id === null).map((p) => [p.id, p]))
+
+  const rank = (s: (typeof sessions)[number]): number =>
+    s.state === 'running' || s.state === 'waiting_user' ? 0 : now - s.last_at < 24 * HOUR ? 1 : 2
+  const ranked = [...sessions].sort((a, b) => rank(a) - rank(b) || b.last_at - a.last_at || (a.id < b.id ? -1 : 1))
+  const unfolded = ranked
+    .filter((s) => !(s.project_id && managedProjectIds.has(s.project_id)) && !managedBotSessionIds.has(s.id))
+    .slice(0, 8)
+
+  if (managedProjects.length === 0 && unfolded.length === 0) return ''
+
+  const lines: string[] = []
+  if (managedProjects.length > 0) {
+    lines.push('== Managed Projects (folded; inspect via project_board / project_sessions / agent_digest) ==')
+    for (const p of managedProjects) {
+      lines.push(`[${p.id}] ${truncateText(p.name, 26)} (${p.slug}) · bot=${p.bot_agent_id ?? '?'}${p.doc_path ? ` · doc=${p.doc_path}` : ''}`)
+      if (p.status_summary.trim()) {
+        lines.push(`  status: ${truncateText(p.status_summary.trim().replace(/\/Users\/[^\s]+/g, '~'), 80)}`)
+      }
+      const children = ranked.filter((s) => s.project_id === p.id && s.id !== p.bot_session_id)
+      if (children.length === 0) {
+        lines.push('  - idle (0 child sessions)')
+      } else {
+        for (const ch of children.slice(0, 3)) {
+          const chTitle = ch.privacy === 'normal'
+            ? (ch.title ? ` "${truncateText(ch.title, 24)}"` : '')
+            : ` [${ch.privacy}]`
+          lines.push(`  - ${ch.id} · ${ch.agent_id} · ${ch.state}${chTitle}`)
+        }
+        if (children.length > 3) {
+          lines.push(`  - +${String(children.length - 3)} more child sessions`)
+        }
+      }
+    }
+  }
+
+  if (unfolded.length > 0) {
+    lines.push('== Recent Sessions (Unowned & Plain Projects) ==')
+    for (const s of unfolded) {
+      const plainProj = s.project_id ? plainProjectsById.get(s.project_id) : undefined
+      const projTag = plainProj ? ` [${truncateText(plainProj.name, 16)}]` : ''
+      const base = `${s.id}${projTag} · ${s.agent_id} · ${s.state}`
+      if (s.privacy !== 'normal') {
+        lines.push(`${base} · [${s.privacy}]`)
+        continue
+      }
+      const q = s.state === 'running' ? (s.live_query ?? s.query_summary) : s.query_summary
+      const reply = s.reply_summary ?? s.rolling_summary
+      lines.push(
+        `${base}${q ? ` · 「${truncateText(q, 32)}」` : ''}${reply && s.state !== 'running' ? ` · last: ${truncateText(reply, 55)}` : ''}`,
+      )
+    }
+  }
+
+  let out = ''
+  for (const l of lines) {
+    const next = out === '' ? l : `${out}\n${l}`
+    if (next.length > max - 1) {
+      if (out === '') return l.slice(0, max - 1) + '…'
+      return out + '\n…'
+    }
+    out = next
+  }
+  return out
 }

@@ -147,7 +147,7 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
   .sheet-grip { width: 36px; height: 5px; margin: 7px auto 2px; background: color-mix(in srgb, var(--text) 22%, transparent); }
   .sheet-head { padding: 6px 12px 8px 20px; }
   .sheet-head h3 { font-size: 17px; font-weight: 400; letter-spacing: -.01em; }
-  .sheet-head .icon-btn { width: 36px; height: 36px; border-radius: 50%; background: var(--ph-fill); color: var(--text-2); }
+  .sheet-head .icon-btn { width: var(--tap); height: var(--tap); border-radius: 50%; background: var(--ph-fill); color: var(--text-2); }
   .sheet-body { padding: 0 16px 16px; }
   .sheet .btn { min-height: 48px; border-radius: 14px; font-size: 16px; }
   .sheet .input, .sheet .textarea, .sheet select { font-size: 16px; }

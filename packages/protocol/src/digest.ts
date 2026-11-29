@@ -44,6 +44,7 @@ export const DigestHeadSchema = looseObject({
   title: z.string().max(500).optional(),
   startedBy: StartedBySchema.optional(),
   taskId: Id.optional(),
+  projectId: Id.nullable().optional(),
   privacy: SessionPrivacySchema,
   state: SessionStateSchema.optional(),
   turnCount: z.number().int().min(0),

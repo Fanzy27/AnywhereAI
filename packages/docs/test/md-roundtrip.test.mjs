@@ -90,6 +90,28 @@ t('todo validator: structured errors with code/line/expected/fix', () => {
   assert.ok(is.every((i) => i.expected && i.fix))
 })
 
+t('project-bot provenance marker: parseTodos keeps text clean and applyTodoPatch preserves marker verbatim', () => {
+  const doc = [
+    '---', 'type: tasks', 'created: 2026-11-29', '---', '# 待办', '', '## 待办',
+    '- [ ] 补单元测试 @prio(high) @project(anywhere-ai) <!-- todo:td_p1 by=agent --> <!-- from:project-bot:prj_123 -->',
+    '',
+  ].join('\n')
+  const items = parseTodos('inbox/tasks', doc)
+  assert.equal(items.length, 1)
+  assert.equal(items[0].id, 'td_p1')
+  assert.equal(items[0].text, '补单元测试')
+  assert.equal(items[0].project, 'anywhere-ai')
+  assert.equal(items[0].by, 'agent')
+  assert.equal(validateTodos(doc).length, 0)
+
+  const patched = applyTodoPatch(doc, 'td_p1', { done: true, state: 'done' }, { docPath: 'inbox/tasks' })
+  assert.match(patched, /- \[x\] 补单元测试 @prio\(high\) @project\(anywhere-ai\) <!-- todo:td_p1 by=agent --> <!-- from:project-bot:prj_123 -->/)
+  const after = parseTodos('inbox/tasks', patched)
+  assert.equal(after[0].done, true)
+  assert.equal(after[0].text, '补单元测试')
+  assert.equal(after[0].project, 'anywhere-ai')
+})
+
 // ---- 3. events ----
 const CAL = newCalendarDoc('2026-11', 'Nov', '2026-11-01') + [
   '- 2026-11-20 09:30-10:30 组会 @loc(会议室) @with(张三,李四) @project(论文) <!-- event:e1 status=confirmed by=agent -->',

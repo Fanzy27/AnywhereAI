@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { MEMORY_PATH, extractCuratedMemoryText } from '@anywhereai/docs'
 import type { DocQ } from '../docs/types.ts'
 import { fmValue } from '../docs/module.ts'
-import { searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
+import { AGENT_VISIBLE_DOC_SQL, searchDocs, type SearchHit, type SearchResult } from '../docs/query.ts'
 
 export const TODO_SECTIONS = ['## 待办', '## Open tasks', '## Tasks'] as const
 const CORE_DIRS = ['inbox', 'journal', 'calendar', 'projects', 'people', 'system'] as const
@@ -82,14 +82,16 @@ export interface VaultOverview {
 }
 
 /** Zone of a path for policy purposes (design §12.2). */
-export function zoneOf(path: string): 'journal' | 'knowledge' | 'inbox' | 'project' | 'people' | 'other' | 'system' {
+export function zoneOf(path: string): 'journal' | 'knowledge' | 'inbox' | 'project' | 'people' | 'calendar' | 'areas' | 'other' | 'system' {
   const root = path.split('/')[0] ?? ''
   if (root === 'system' || path === 'AGENTS.md') return 'system'
   if (root === 'journal') return 'journal'
-  if (root === 'knowledge') return 'knowledge'
+  if (root === 'knowledge' || root === 'research' || root === 'notes') return 'knowledge'
   if (root === 'inbox') return 'inbox'
   if (root === 'projects') return 'project'
   if (root === 'people') return 'people'
+  if (root === 'calendar') return 'calendar'
+  if (root === 'areas') return 'areas'
   return 'other'
 }
 
@@ -254,7 +256,7 @@ export async function loadStructure(q: DocQ, opts: { limit?: number; maxGuideCha
   const limit = Math.min(Math.max(opts.limit ?? 400, 1), 2_000)
   const maxGuideChars = opts.maxGuideChars ?? 1_200
   const rows = (await q.query<{ path: string; revision: number; updated_at: number; head: string }>(
-    `SELECT path, revision, updated_at, left(body, 4000) AS head FROM documents WHERE agent_access <> 'none' AND path NOT LIKE 'sealed/%' ORDER BY updated_at DESC, path LIMIT $1`, [limit])).rows
+    `SELECT path, revision, updated_at, left(body, 4000) AS head FROM documents WHERE ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC, path LIMIT $1`, [limit])).rows
 
   const docs: StructureDoc[] = []
   const todoDocs: TodoDoc[] = []

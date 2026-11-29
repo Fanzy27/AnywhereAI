@@ -47,6 +47,7 @@ export default {
   "cmd.searching": "Searching hub…",
   "cmd.group.action": "Quick actions",
   "cmd.group.nav": "Pages",
+  "cmd.group.project": "Projects",
   "cmd.group.session": "Conversations",
   "cmd.group.doc": "Documents",
   "cmd.group.task": "Tasks",

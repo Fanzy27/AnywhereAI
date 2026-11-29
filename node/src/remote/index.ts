@@ -15,6 +15,7 @@ export {
   createRemoteFsBridge,
   buildRemoteDeviceTools,
   createRemoteDiscoveryBridge,
+  createRemoteAttachmentStager,
   RemoteTerminalRegistry,
 } from './ssh-remote-fs.ts'
 export { SshRelayManager } from './ssh-relay-manager.ts'

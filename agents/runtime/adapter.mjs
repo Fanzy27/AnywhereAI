@@ -1,9 +1,55 @@
 // Own multi-session adapter over real DSH IPC. DraftEmitter supplied by the caller
 // keeps this runtime usable from both Electron and the standalone device bundle.
+import { boundText } from '@anywhereai/protocol'
 import { DshProjector } from './projector.mjs'
 import { pendingFromState } from './requests.mjs'
+import { DEFAULT_DSH_MODES, cleanModeId, clipText, sanitizeAgentModes, sanitizeSlashCommands } from './host-commands.mjs'
 
 export { buildSubagentPromptRequest, mapSubagentDescendant, mapSubagentDescendants, subagentErrorCode, subagentHostError } from './subagent-mapping.mjs'
+
+const VALID_ATT_KINDS = new Set(['image', 'file', 'paste'])
+
+function stripAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
+  const out = []
+  for (const a of attachments) {
+    if (!a || typeof a !== 'object') continue
+    const id = typeof a.id === 'string' && a.id !== '' ? a.id : undefined
+    const name = typeof a.name === 'string' ? a.name : undefined
+    if (!id || name === undefined) continue
+    out.push({
+      id,
+      name,
+      kind: VALID_ATT_KINDS.has(a.kind) ? a.kind : 'file',
+      ...(typeof a.mediaType === 'string' && a.mediaType !== '' ? { mediaType: a.mediaType } : {}),
+      ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? { size: a.size } : {}),
+      ...(typeof a.ref === 'string' && a.ref !== '' ? { ref: a.ref } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function serializeIpcAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
+  const out = []
+  for (const a of attachments) {
+    if (!a || typeof a !== 'object') continue
+    const id = typeof a.id === 'string' && a.id !== '' ? a.id : undefined
+    const name = typeof a.name === 'string' ? a.name : undefined
+    if (!id || name === undefined) continue
+    out.push({
+      id,
+      name,
+      kind: VALID_ATT_KINDS.has(a.kind) ? a.kind : 'file',
+      ...(typeof a.mediaType === 'string' && a.mediaType !== '' ? { mediaType: a.mediaType } : {}),
+      ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? { size: a.size } : {}),
+      ...(typeof a.ref === 'string' && a.ref !== '' ? { ref: a.ref } : {}),
+      ...(typeof a.localPath === 'string' && a.localPath !== '' ? { localPath: a.localPath } : {}),
+      ...(typeof a.base64Image === 'string' && a.base64Image !== '' ? { base64Image: a.base64Image } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
 
 /**
  * Unpack failed Core commit results into flat `(path, code, issues[])` entries.
@@ -107,7 +153,17 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       return
     }
 
-    if(message.type==='binding'){const s=sessions.get(message.platformSessionId);if(s){s.ref=message.engineRef;routes.set(message.engineRef,{sessionId:s.sessionId,path:[]});s.projector=new DshProjector(e=>s.emitter.emit(e));s.projectors.set(message.engineRef,s.projector)}return}
+    if (message.type === 'binding') {
+      const s = sessions.get(message.platformSessionId)
+      if (s) {
+        s.ref = message.engineRef
+        routes.set(message.engineRef, { sessionId: s.sessionId, path: [] })
+        s.projector = new DshProjector(s.emitFromProjector)
+        if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
+        s.projectors.set(message.engineRef, s.projector)
+      }
+      return
+    }
     const route=routes.get(message.id),s=route? sessions.get(route.sessionId):undefined
     if(!s){
       if(message.type==='vault-observation'&&typeof message.requestId==='string')channel.send?.({type:'vault-observation-result',requestId:message.requestId,ok:true})
@@ -179,18 +235,62 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     async listModels(){return (await readCatalog()).models},
     async catalog(){return readCatalog()},
     defaultModel(){return applied.model||model},
-    capabilities(){return{steer:false,queue:{supported:true,durable:false},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['digest'],resume:true}},
+    capabilities(){return{steer:false,queue:{supported:true,durable:false},withdraw:true,discover:false,fork:forkSupported?'native':'none',ask:['digest'],resume:true,commands:true,skills:true,planMode:true,compact:true,imagePrompts:true}},
+    async listCommands(opts={}){
+      await channel.ready
+      const r=await channel.request('commands.list',{
+        ...(typeof opts?.sessionId==='string'&&opts.sessionId!==''?{platformSessionId:opts.sessionId}:{}),
+        ...(typeof opts?.cwd==='string'&&opts.cwd!==''?{cwd:opts.cwd}:{}),
+        ...botParam,
+      })
+      const commands=sanitizeSlashCommands(r?.commands)
+      const modes=sanitizeAgentModes(r?.modes)??DEFAULT_DSH_MODES
+      const modeId=cleanModeId(r?.modeId)
+      return {
+        commands,
+        modes,
+        ...(typeof r?.planMode==='boolean'?{planMode:r.planMode}:{}),
+        ...(modeId!==undefined?{modeId}:{}),
+        source:'runtime',
+      }
+    },
     async open(opts){
       await channel.ready
       if(sessions.has(opts.sessionId))return sessions.get(opts.sessionId)
       const emitter=new DraftEmitter(opts.sessionId)
-      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false}
+      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,executingCommandCount:0}
       sessions.set(s.sessionId,s)
-      const projector=new DshProjector(e=>emitter.emit(e));s.projector=projector
+      const emitFromProjector=e=>{
+        if(e?.kind==='mode_changed'&&typeof e.planMode==='boolean'){
+          if(e.planMode===s.lastProjectedPlanMode)return
+          s.lastProjectedPlanMode=e.planMode
+        }
+        if(e?.kind==='command_result'&&s.executingCommandCount>0){
+          return
+        }
+        emitter.emit(e)
+      }
+      s.emitFromProjector=emitFromProjector
+      const projector=new DshProjector(emitFromProjector);s.projector=projector
       // Prevent a newly started native user/message from duplicating the input
       // already acknowledged by the IPC send call. Automation remains visible.
       let held
-      try { held=await channel.request('open',{platformSessionId:s.sessionId,cwd:opts.cwd,engineRef:opts.engineRef,mode:opts.mode,role,title:opts.title,...(opts.model?{model:opts.model}:{}),...(opts.effort?{effort:opts.effort}:{}),...(opts.worker===true?{worker:true}:{}),...botParam}) } catch(error) { sessions.delete(s.sessionId);throw error }
+      try {
+        held=await channel.request('open',{
+          platformSessionId:s.sessionId,
+          cwd:opts.cwd,
+          engineRef:opts.engineRef,
+          mode:opts.mode,
+          role,
+          title:opts.title,
+          ...(opts.model?{model:opts.model}:{}),
+          ...(opts.effort?{effort:opts.effort}:{}),
+          ...(opts.worker===true?{worker:true}:{}),
+          ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
+          ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
+          ...botParam,
+        })
+      } catch(error) { sessions.delete(s.sessionId);throw error }
       if(opts.model)applied.model=opts.model
       if(opts.effort)applied.effort=opts.effort
       s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
@@ -199,7 +299,121 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         state:()=>s.closed?'closed':[...s.projectors.values()].some(p=>p.running)?'running':'idle',
         canSteer:()=>false,activeTasks:()=>s.children.size,pendingRequests:()=>s.pending.size,
         onEvent:cb=>emitter.onEvent(cb),
-        async prompt(inputId,text,origin){s.vaultFeedbackCount=0;s.projector.expectInput(inputId,text,origin);await channel.request('send',{platformSessionId:s.sessionId,inputId,text});emitter.emit({kind:'model',model:applied.model||model});if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})},
+        async listCommands(){
+          const r=await channel.request('commands.list',{
+            platformSessionId:s.sessionId,
+            ...(opts.cwd?{cwd:opts.cwd}:{}),
+            ...botParam,
+          })
+          const commands=sanitizeSlashCommands(r?.commands)
+          const modes=sanitizeAgentModes(r?.modes)??DEFAULT_DSH_MODES
+          const modeId=cleanModeId(r?.modeId)
+          return {
+            sessionId:clipText(String(s.sessionId),200),
+            commands,
+            modes,
+            ...(typeof r?.planMode==='boolean'?{planMode:r.planMode}:{}),
+            ...(modeId!==undefined?{modeId}:{}),
+          }
+        },
+        async executeCommand(input={}){
+          if(input?.signal?.aborted)throw new Error('E_ABORTED')
+          const ipcAtts=serializeIpcAttachments(input?.attachments)
+          s.executingCommandCount+=1
+          let r
+          try{
+            r=await channel.request('commands.execute',{
+              platformSessionId:s.sessionId,
+              command:input?.command,
+              ...(input?.args!==undefined?{args:input.args}:{}),
+              ...(ipcAtts?{attachments:ipcAtts}:{}),
+              ...botParam,
+            })
+          }finally{
+            s.executingCommandCount=Math.max(0,s.executingCommandCount-1)
+          }
+          const res=r&&typeof r==='object'?r:{ok:false,handled:false,error:'Empty command response'}
+          const cmdId=typeof res.commandId==='string'&&res.commandId!==''?res.commandId:undefined
+          if(cmdId&&!s.projector.hasCommandResult?.(cmdId)){
+            s.projector.suppressCommandResult?.(cmdId)
+          }
+          const modeId=cleanModeId(res.modeId)
+          if(typeof res.planMode==='boolean'&&res.planMode!==s.lastProjectedPlanMode){
+            s.lastProjectedPlanMode=res.planMode
+            s.projector.syncPlanMode?.(res.planMode)
+            emitter.emit({
+              kind:'mode_changed',
+              planMode:res.planMode,
+              modeId:modeId??(res.planMode?'plan':'default'),
+              ...(typeof res.reason==='string'&&res.reason.trim()!==''?{reason:clipText(res.reason.trim(),2_000)}:{}),
+            })
+          }
+          const output=typeof res.output==='string'?boundText(res.output,1_000_000,{mode:'head-tail'}).text:undefined
+          const error=typeof res.error==='string'?clipText(res.error,2_000):undefined
+          return {
+            ok:res.ok!==false,
+            ...(typeof res.handled==='boolean'?{handled:res.handled}:{}),
+            ...(output!==undefined?{output}:{}),
+            ...(error!==undefined?{error}:{}),
+            ...(typeof res.planMode==='boolean'?{planMode:res.planMode}:{}),
+            ...(modeId!==undefined?{modeId}:{}),
+            ...(res.stateDelta&&typeof res.stateDelta==='object'&&!Array.isArray(res.stateDelta)?{stateDelta:res.stateDelta}:{}),
+          }
+        },
+        async prompt(inputId,text,origin,attachments){
+          s.vaultFeedbackCount=0
+          const wireAtts=stripAttachments(attachments)
+          s.projector.expectInput(inputId,text,origin,wireAtts)
+          const ipcAtts=serializeIpcAttachments(attachments)
+          let res
+          try{
+            res=await channel.request('send',{
+              platformSessionId:s.sessionId,
+              inputId,
+              text,
+              ...(ipcAtts?{attachments:ipcAtts}:{}),
+            })
+          }catch(err){
+            s.projector.clearExpectedInput?.(inputId)
+            throw err
+          }
+          if(res&&typeof res==='object'&&res.handledAsCommand===true){
+            s.projector.clearExpectedInput?.(inputId)
+            const modeId=cleanModeId(res.modeId)
+            if(typeof res.planMode==='boolean'&&res.planMode!==s.lastProjectedPlanMode){
+              s.lastProjectedPlanMode=res.planMode
+              s.projector.syncPlanMode?.(res.planMode)
+              emitter.emit({
+                kind:'mode_changed',
+                planMode:res.planMode,
+                modeId:modeId??(res.planMode?'plan':'default'),
+                ...(typeof res.reason==='string'&&res.reason.trim()!==''?{reason:clipText(res.reason.trim(),2_000)}:{}),
+              })
+            }
+            const cmdId=typeof res.commandId==='string'?res.commandId:undefined
+            if(!res.routedAsPrompt&&!s.projector.hasCommandResult?.(cmdId)){
+              const cmdName=clipText(String(res.command??'').replace(/^\/+/,'').trim(),200)
+              if(cmdName){
+                const args=typeof res.args==='string'&&res.args.trim()!==''?clipText(res.args.trim(),100_000):undefined
+                const output=res.ok!==false&&typeof res.output==='string'?boundText(res.output,1_000_000,{mode:'head-tail'}).text:undefined
+                const error=res.ok===false?clipText(typeof res.error==='string'&&res.error.trim()!==''?res.error.trim():'Command failed',2_000):undefined
+                emitter.emit({
+                  kind:'command_result',
+                  command:cmdName,
+                  ...(args!==undefined?{args}:{}),
+                  ok:res.ok!==false,
+                  ...(output!==undefined?{output}:{}),
+                  ...(error!==undefined?{error}:{}),
+                  ...(typeof res.planMode==='boolean'?{planMode:res.planMode}:{}),
+                  ...(modeId!==undefined?{modeId}:{}),
+                })
+              }
+            }
+            return
+          }
+          emitter.emit({kind:'model',model:applied.model||model})
+          if(applied.effort)emitter.emit({kind:'effort',effort:applied.effort})
+        },
         ...(forkSupported ? { fork: async (boundary) => { const r = await channel.request('fork', { platformSessionId: s.sessionId, boundary }); if (!r || typeof r.forkRef !== 'string' || r.forkRef === '') throw Object.assign(new Error('the runtime returned no fork reference'), { code: 'E_FORK_UNSUPPORTED' }); return { forkRef: r.forkRef } } } : {}),
         cancel:()=>channel.request('stop',{platformSessionId:s.sessionId}),
         async answer(requestId,input){if(!s.pending.has(requestId)||s.answering.has(requestId))return false;s.answering.add(requestId);try{const result=await channel.request('answer',{platformSessionId:s.sessionId,requestId,input});if(result!==false)s.pending.delete(requestId);return result!==false}finally{s.answering.delete(requestId)}},
@@ -212,15 +426,51 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       // Opens that predated binding are replayed after listener registration by
       // one explicit native snapshot, without inventing a pending request.
       s.snapshot=async()=>{const state=await channel.request('state');for(const r of pendingFromState(state))if(routes.get(r.sessionId)?.sessionId===s.sessionId)routeMessage({type:'request-open',id:r.sessionId,request:r.body})}
-      const onEvent=s.onEvent;s.onEvent=cb=>{const off=onEvent(cb);if(!s.observing){s.observing=true;for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];unrouted.delete(id);for(const message of buffered)routeMessage(message)}}void s.snapshot().catch(()=>emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'}));return off}
+      const onEvent=s.onEvent;s.onEvent=cb=>{
+        const off=onEvent(cb)
+        if(!s.observing){
+          s.observing=true
+          for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];unrouted.delete(id);for(const message of buffered)routeMessage(message)}
+          if(typeof held?.planMode==='boolean'&&(opts.planMode!==undefined||opts.modeId!==undefined||held.planMode===true)&&s.lastProjectedPlanMode!==held.planMode){
+            s.lastProjectedPlanMode=held.planMode
+            s.projector.syncPlanMode?.(held.planMode)
+            emitter.emit({
+              kind:'mode_changed',
+              planMode:held.planMode,
+              modeId:cleanModeId(held.modeId)??(held.planMode?'plan':'default'),
+            })
+          }
+        }
+        void s.snapshot().catch(()=>emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'}))
+        return off
+      }
       return s
     },
     async configure(opts){
-      // Switch the Bot's model / thinking level in place: DS-Bot stores it as a Bot setting and the next part uses it.
+      // Switch the Bot's model / thinking level / plan mode in place: DS-Bot stores it as a Bot setting and the next part uses it.
       await channel.ready
-      const r=await channel.request('configure',{platformSessionId:opts.sessionId,...(opts.model!==undefined?{model:opts.model}:{}) ,...(opts.effort!==undefined?{effort:opts.effort}:{}),...botParam})
+      const r=await channel.request('configure',{
+        platformSessionId:opts.sessionId,
+        ...(opts.model!==undefined?{model:opts.model}:{}),
+        ...(opts.effort!==undefined?{effort:opts.effort}:{}),
+        ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
+        ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
+        ...(opts.permissionMode!==undefined?{permissionMode:opts.permissionMode}:{}),
+        ...botParam,
+      })
       if(opts.model)applied.model=opts.model
       if(opts.effort!==undefined)applied.effort=opts.effort??undefined
+      const s=sessions.get(opts.sessionId)
+      if(s&&typeof r?.planMode==='boolean'&&r.planMode!==s.lastProjectedPlanMode){
+        s.lastProjectedPlanMode=r.planMode
+        s.projector.syncPlanMode?.(r.planMode)
+        s.emitter.emit({
+          kind:'mode_changed',
+          planMode:r.planMode,
+          modeId:cleanModeId(r.modeId)??(r.planMode?'plan':'default'),
+          ...(typeof r.reason==='string'&&r.reason.trim()!==''?{reason:clipText(r.reason.trim(),2_000)}:{}),
+        })
+      }
       return r??{}
     },
     async dispose(){off();await channel.dispose()},

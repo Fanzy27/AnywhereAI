@@ -13,8 +13,11 @@ import { Battery, Circle, OctagonX, Square, ListChecks } from 'lucide-react'
 import { Check, ChevronDown, MessageCircle, Info, Server, X } from '../../ui/icons'
 import './console.css'
 import type { PageProps } from '../../App'
-import type { Agent, Device, Task, TaskState, Tier } from '../../data/types'
+import type { Agent, Device, ProjectView, Task, TaskState, Tier } from '../../data/types'
 import { useLiveMode } from '../../lib/api'
+import { wireAgentId } from '../../lib/api/mappers'
+import { useLiveProjects } from '../../features/live/useLive'
+import { collectProjectBotIds, isBuiltinWorkerBot, isProjectBotAgent } from '../../features/chat/botUi'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useActivePage } from '../../lib/active'
@@ -31,10 +34,24 @@ type BTask = Omit<Task, 'state'> & { state: TaskState | 'manual' }
 const isActive = (a: Agent) => a.state === 'working' || a.state === 'waiting_user' || a.state === 'blocked'
 const canStop = (a: Agent) => a.state === 'working' || a.state === 'waiting_user'
 
+function projectForBot(a: Agent, projects: readonly ProjectView[]): ProjectView | undefined {
+  const rawId = a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id
+  return projects.find((p) =>
+    p.status !== 'archived'
+    && (
+      (a.projectId && p.id === a.projectId)
+      || (p.hasBot && p.botAgentId && (p.botAgentId === a.id || p.botAgentId === rawId))
+    ),
+  )
+}
+
 export default function Page({ param, go, embedded }: PageProps & { embedded?: boolean }) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const live = useLiveMode()
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const projects = live ? liveProjects.data : []
+  const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
   const t = useT()
   const bp = useBreakpoint()
   const [localView, setLocalView] = useState<View>('agents')
@@ -67,8 +84,9 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
   }
   const nameOf = (id: string) => agents.find((a) => a.id === id)?.name ?? ''
 
+  const selAgentProject = selAgent ? projectForBot(selAgent, projects) : undefined
   const detail = selAgent && (
-    <AgentDetail agent={selAgent} onClose={() => setSel(null)} go={go} onPause={() => stopAgent(selAgent.id)} panel={desktop} />
+    <AgentDetail agent={selAgent} project={selAgentProject} onClose={() => setSel(null)} go={go} onPause={() => stopAgent(selAgent.id)} panel={desktop} />
   )
 
   const content = (
@@ -78,7 +96,7 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
         options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
       {view === 'agents' ? (
         <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
-          {agents.map((a) => <AgentRow key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+          {agents.map((a) => <AgentRow key={a.id} agent={a} project={projectForBot(a, projects)} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
         </ul>
       ) : view === 'devices' ? (
         devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
@@ -95,13 +113,13 @@ export default function Page({ param, go, embedded }: PageProps & { embedded?: b
   const modals = (
     <>
       {!desktop && selAgent && (
-        <Overlay open onClose={() => setSel(null)} title={selAgent.name}>{detail}</Overlay>
+        <Overlay open onClose={() => setSel(null)} title={selAgentProject ? t('projects.console.keeperTitle', { name: selAgentProject.name }) : selAgent.name}>{detail}</Overlay>
       )}
       <ConfirmDialog open={confirm} danger title={t('console.stopAll.title')} body={t('console.stopAll.body', { n: activeN })}
         confirmLabel={t('console.stopAll')} onClose={() => setConfirm(false)} onConfirm={stopAll} />
       {reassign && (
         <Overlay open onClose={() => setReassign(null)} title={t('console.task.reassign')}>
-          <ReassignList currentId={allTasks.find((x) => x.id === reassign)?.agentId} onPick={(a) => { patchTask(reassign, { agentId: a.id, state: 'queued' }, t('console.task.reassigned', { name: a.name })); setReassign(null) }} />
+          <ReassignList currentId={allTasks.find((x) => x.id === reassign)?.agentId} projectBotIds={projectBotIds} onPick={(a) => { patchTask(reassign, { agentId: a.id, state: 'queued' }, t('console.task.reassigned', { name: a.name })); setReassign(null) }} />
         </Overlay>
       )}
     </>
@@ -155,28 +173,33 @@ function Summary({ onStopAll, activeN }: { onStopAll: () => void; activeN: numbe
 }
 
 /* ---------------- agents ---------------- */
-function AgentRow({ agent: a, selected, onOpen, go }: { agent: Agent; selected: boolean; onOpen: () => void; go: PageProps['go'] }) {
+export function AgentRow({ agent: a, project, selected, onOpen, go }: { agent: Agent; project?: ProjectView; selected: boolean; onOpen: () => void; go: PageProps['go'] }) {
   const { devices, stopAgent } = useStore()
   const t = useT()
-  const dev = devices.find((d) => d.id === a.deviceId)
+  const dev = devices.find((d) => d.id === (project?.deviceId ?? a.deviceId))
+  const displayName = project ? t('projects.console.keeperTitle', { name: project.name }) : a.name
+  const roleLabel = project ? t('projects.sidebar.keeper') : a.role
+  const deviceText = project
+    ? t('projects.console.isolationMeta', { device: project.deviceName ?? dev?.name ?? project.deviceId, root: project.rootPath })
+    : (dev ? t('console.agent.onDevice', { name: dev.name }) : t('console.agent.server'))
   return (
     <li className={cx('console-row', selected && 'is-sel')} data-state={a.state}>
-      <button className="console-row-main" onClick={onOpen} aria-label={t('console.agent.open', { name: a.name })} aria-expanded={selected}>
+      <button className="console-row-main" onClick={onOpen} aria-label={t('console.agent.open', { name: displayName })} aria-expanded={selected}>
         <AgentTile agent={a} size="sm" />
         <span className="console-row-body">
-          <span className="console-row-top"><b className="clamp-1">{a.name}</b><StatusLabel state={a.state} /></span>
+          <span className="console-row-top"><b className="clamp-1">{displayName}</b><StatusLabel state={a.state} /></span>
           <span className="console-doing clamp-1">{a.doing ?? t('console.agent.noTask')}</span>
           <span className="console-meta">
-            <span>{a.role}</span>
-            <span>{dev ? t('console.agent.onDevice', { name: dev.name }) : t('console.agent.server')}</span>
+            <span>{roleLabel}</span>
+            <span>{deviceText}</span>
             <span>{t('console.agent.tokens', { n: fmtTokens(a.tokensToday) })}</span>
             <span className="console-model">{a.model}</span>
           </span>
         </span>
       </button>
       <div className="console-row-actions">
-        <IconButton icon={Square} label={t('console.agent.stop', { name: a.name })} disabled={!canStop(a)} onClick={() => stopAgent(a.id)} />
-        <Button variant="ghost" size="sm" icon={MessageCircle} onClick={() => go('chat', a.id)}>{t('console.agent.chat')}</Button>
+        <IconButton icon={Square} label={t('console.agent.stop', { name: displayName })} disabled={!canStop(a)} onClick={() => stopAgent(a.id)} />
+        <Button variant="ghost" size="sm" icon={MessageCircle} onClick={() => go('chat', project?.botSessionId || a.id)}>{t('console.agent.chat')}</Button>
       </div>
     </li>
   )
@@ -189,21 +212,30 @@ function ToolNames({ tier, names }: { tier: Tier; names: string[] }) {
 
 const TIERS: Tier[] = ['read', 'act', 'control', 'never']
 
-function AgentDetail({ agent: a, onClose, go, onPause, panel }: { agent: Agent; onClose: () => void; go: PageProps['go']; onPause: () => void; panel: boolean }) {
+export function AgentDetail({ agent: a, project, onClose, go, onPause, panel }: { agent: Agent; project?: ProjectView; onClose: () => void; go: PageProps['go']; onPause: () => void; panel: boolean }) {
   const { devices } = useStore()
   const live = useLiveMode()
   const t = useT(); const lang = useLang()
-  const dev = devices.find((d) => d.id === a.deviceId)
+  const dev = devices.find((d) => d.id === (project?.deviceId ?? a.deviceId))
+  const displayName = project ? t('projects.console.keeperTitle', { name: project.name }) : a.name
+  const roleLabel = project ? t('projects.sidebar.keeper') : a.role
+  const readScope = project ? (project.docPath ? `${project.docPath}/**` : t('projects.console.docUnboundScope')) : a.docScope.read
+  const writeScope = project ? (project.docPath ? `${project.docPath}/**` : t('projects.console.docUnboundScope')) : a.docScope.write
   const steps = live ? [] : (activity(lang)[a.id] ?? []).slice(0, 5)
   const counts = dev ? TIERS.map((k) => ({ k, n: dev.tools.filter((x) => x.tier === k).length })).filter((x) => x.n) : []
   const body = (
     <div className="stack gap-5 console-detail">
-      <div className="row gap-3"><AgentTile agent={a} size="lg" /><div className="grow stack"><b>{a.name}</b><span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{a.role}</span></div><StatusLabel state={a.state} /></div>
+      <div className="row gap-3"><AgentTile agent={a} size="lg" /><div className="grow stack"><b>{displayName}</b><span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{roleLabel}</span></div><StatusLabel state={a.state} /></div>
       {a.doing && <p>{a.doing}</p>}
       <section className="stack gap-2"><div className="eyebrow">{t('console.detail.scope')}</div>
-        <dl className="console-dl"><dt>{t('console.detail.read')}</dt><dd><code>{a.docScope.read}</code></dd><dt>{t('console.detail.write')}</dt><dd><code>{a.docScope.write}</code></dd></dl>
+        <dl className="console-dl"><dt>{t('console.detail.read')}</dt><dd><code>{readScope}</code></dd><dt>{t('console.detail.write')}</dt><dd><code>{writeScope}</code></dd></dl>
       </section>
       <section className="stack gap-2"><div className="eyebrow">{t('console.detail.perm')}</div>
+        {project && (
+          <p className="muted" style={{ fontSize: 'var(--fs-sm)', margin: 0 }}>
+            {t('projects.console.boundDeviceScope', { device: project.deviceName ?? dev?.name ?? project.deviceId, root: project.rootPath })}
+          </p>
+        )}
         {dev ? (<>
           <div className="row gap-2"><DeviceTile platform={dev.platform} size="sm" /><span>{dev.name}</span></div>
           <p className="console-counts">{counts.map((c, i) => <span key={c.k} className={cx(c.k === 'never' && 'console-tools-never')}>{i > 0 && <span className="console-sep" aria-hidden> · </span>}{t(`console.tier.${c.k}`)} {c.n}</span>)}</p>
@@ -216,13 +248,13 @@ function AgentDetail({ agent: a, onClose, go, onPause, panel }: { agent: Agent; 
       </section>
       <div className="row gap-2 wrap">
         <Button icon={Square} disabled={!canStop(a)} onClick={onPause} title={canStop(a) ? t('console.detail.pauseHint') : undefined}>{t('console.detail.pause')}</Button>
-        <Button variant="ghost" icon={MessageCircle} onClick={() => go('chat', a.id)}>{t('console.agent.chat')}</Button>
+        <Button variant="ghost" icon={MessageCircle} onClick={() => go('chat', project?.botSessionId || a.id)}>{t('console.agent.chat')}</Button>
       </div>
     </div>
   )
   if (!panel) return body
   return (<>
-    <div className="panel-head"><b className="clamp-1">{a.name}</b><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
+    <div className="panel-head"><b className="clamp-1">{displayName}</b><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
     <div className="panel-body">{body}</div>
   </>)
 }
@@ -335,10 +367,10 @@ function TaskRow({ task: x, live, onRetry, onReassign, onManual }: { task: BTask
   )
 }
 
-function ReassignList({ currentId, onPick }: { currentId?: string; onPick: (a: Agent) => void }) {
+export function ReassignList({ currentId, projectBotIds, onPick }: { currentId?: string; projectBotIds?: ReadonlySet<string>; onPick: (a: Agent) => void }) {
   const { agents } = useStore()
   const t = useT()
-  const list = agents.filter((a) => a.id !== currentId && a.state !== 'offline')
+  const list = agents.filter((a) => a.id !== currentId && a.state !== 'offline' && !isBuiltinWorkerBot(a) && !isProjectBotAgent(a, projectBotIds))
   return (
     <div className="stack gap-3">
       <p className="muted">{t('console.task.reassignHint')}</p>

@@ -8,6 +8,8 @@
  * instead of opening a second empty session.
  */
 
+import { isPathWithinRoot, sameWorkspacePath, tryNormalizeProjectPath } from '../../lib/api/projects'
+
 /** One row of the workspace menu. */
 export interface WorkspaceRow {
   /** The directory (row identity). */
@@ -51,7 +53,9 @@ export function workspaceRows(
   currentCwd: string | undefined,
 ): WorkspaceRow[] {
   const paths: string[] = []
-  const add = (path: string | undefined): void => { if (path && !paths.includes(path)) paths.push(path) }
+  const add = (path: string | undefined): void => {
+    if (path && !paths.some((existing) => sameWorkspacePath(existing, path))) paths.push(path)
+  }
   add(defaultCwd)
   for (const path of recentProjects) add(path)
   const current = currentCwd ?? defaultCwd
@@ -59,8 +63,8 @@ export function workspaceRows(
     path,
     name: basenameOf(path),
     suffix: parentPath(path),
-    isDefault: path === defaultCwd,
-    current: path === current,
+    isDefault: sameWorkspacePath(path, defaultCwd),
+    current: sameWorkspacePath(path, current),
   }))
 }
 
@@ -110,12 +114,85 @@ export function resolveNewSessionTarget<T extends BlankSessionInput & { readonly
   return sessions.find((session) => session.agentId === agentId && session.id !== selectedId && isBlankSession(session))
 }
 
-/** Route prefix for the unsaved "new session" composer page: `#/chat/new~<agent ui id>`. Nothing is created until the first message. */
+/** Filter workspace rows to remain strictly within `rootPath`, ensuring `rootPath` itself is always offered. */
+export function filterLockedWorkspaces(
+  rows: readonly WorkspaceRow[],
+  rootPath: string,
+  currentCwd?: string,
+): WorkspaceRow[] {
+  const clean = tryNormalizeProjectPath(rootPath) ?? rootPath
+  const kept: WorkspaceRow[] = []
+  for (const row of rows) {
+    if (!isPathWithinRoot(row.path, rootPath)) continue
+    const dupIdx = kept.findIndex((existing) => sameWorkspacePath(existing.path, row.path))
+    if (dupIdx >= 0) {
+      if (currentCwd === undefined && row.current && !kept[dupIdx]!.current) {
+        kept[dupIdx] = { ...kept[dupIdx]!, current: true }
+      }
+      continue
+    }
+    kept.push(
+      currentCwd !== undefined
+        ? { ...row, current: sameWorkspacePath(row.path, currentCwd) }
+        : row,
+    )
+  }
+  if (!kept.some((row) => sameWorkspacePath(row.path, clean) || sameWorkspacePath(row.path, rootPath))) {
+    kept.unshift({
+      path: clean,
+      name: basenameOf(clean),
+      suffix: parentPath(clean),
+      isDefault: false,
+      current: currentCwd !== undefined && (sameWorkspacePath(currentCwd, clean) || sameWorkspacePath(currentCwd, rootPath)),
+    })
+  }
+  return kept
+}
+
+/** Route prefix for the unsaved "new session" composer page: `#/chat/new~<agent ui id>[~prj~<projectId>]`. Nothing is created until the first message. */
 export const DRAFT_PREFIX = 'new~'
-export function draftParamOf(agentId: string): string { return DRAFT_PREFIX + agentId }
+const DRAFT_PROJ_SEP = '~prj~'
+export function draftParamOf(agentId: string, projectId?: string): string {
+  return projectId ? `${DRAFT_PREFIX}${agentId}${DRAFT_PROJ_SEP}${projectId}` : DRAFT_PREFIX + agentId
+}
 /** The agent id carried by a draft route param, or undefined for a real session/agent route. */
 export function draftAgentOf(param: string | undefined): string | undefined {
   if (!param?.startsWith(DRAFT_PREFIX)) return undefined
-  const id = param.slice(DRAFT_PREFIX.length)
+  const body = param.slice(DRAFT_PREFIX.length)
+  const sep = body.indexOf(DRAFT_PROJ_SEP)
+  const id = sep >= 0 ? body.slice(0, sep) : body
   return id.length > 0 ? id : undefined
+}
+/** Optional project id carried by a draft route param. */
+export function draftProjectOf(param: string | undefined): string | undefined {
+  if (!param?.startsWith(DRAFT_PREFIX)) return undefined
+  const body = param.slice(DRAFT_PREFIX.length)
+  const sep = body.indexOf(DRAFT_PROJ_SEP)
+  if (sep < 0) return undefined
+  const pid = body.slice(sep + DRAFT_PROJ_SEP.length)
+  return pid.length > 0 ? pid : undefined
+}
+
+/** Route prefix for mobile Level 2 pushed Project Detail: `#/chat/prj~<projectId>`. */
+export const PROJECT_PARAM_PREFIX = 'prj~'
+export function projectParamOf(projectId: string): string {
+  return `${PROJECT_PARAM_PREFIX}${projectId}`
+}
+export function projectIdOfParam(param: string | undefined): string | undefined {
+  if (!param) return undefined
+  if (param.startsWith(PROJECT_PARAM_PREFIX)) {
+    const id = param.slice(PROJECT_PARAM_PREFIX.length)
+    return id.length > 0 ? id : undefined
+  }
+  return undefined
+}
+export function deepLinkProjectIdOf(param: string | undefined): string | undefined {
+  if (!param) return undefined
+  const byPrj = projectIdOfParam(param)
+  if (byPrj) return byPrj
+  if (param.startsWith('project:')) {
+    const id = param.slice('project:'.length)
+    return id.length > 0 ? id : undefined
+  }
+  return undefined
 }

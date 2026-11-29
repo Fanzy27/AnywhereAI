@@ -76,6 +76,9 @@ export const AgentCapabilitiesSchema = looseObject({
   approvalEnforcement: z.boolean().optional(),
   imagePrompts: z.boolean().optional(),
   dialect: z.string().max(60).optional(),
+  commands: z.boolean().optional(),
+  skills: z.boolean().optional(),
+  planMode: z.boolean().optional(),
 })
 export type AgentCapabilities = z.infer<typeof AgentCapabilitiesSchema>
 

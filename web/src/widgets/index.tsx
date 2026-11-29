@@ -13,7 +13,10 @@ import { useStore } from '../lib/store'
 import { docBackend, useLiveMode } from '../lib/api'
 import { docSync } from '../features/live/docSync'
 import { errText } from '../features/live/errors'
-import { openLiveSession } from '../features/live/useLive'
+import { openLiveSession, useLiveProjects } from '../features/live/useLive'
+import { normalizeProjectDocPath } from '../lib/api/projects'
+import { sessionTitle } from '../features/chat/sessionTitle'
+import { isNonNormalPrivacy } from '../features/chat/sessionPreview'
 import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
 import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
 import { openDailyDoc } from '../lib/dailyDoc'
@@ -320,12 +323,53 @@ export function WidgetAgents({ go }: { go: PageProps['go'] }) {
 // ---- WidgetProjects --------------------------------------------------------
 
 export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings?: Record<string, unknown> }) {
-  const { docs, todos, documentBodies, lang } = useStore()
+  const { docs, todos, documentBodies, lang, sessions } = useStore()
+  const live = useLiveMode()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: true })
   const t = useT()
 
   const limit = numSetting('projects', settings, 'limit')
   const files = useMemo(() => documentFiles(docs), [docs])
-  const projects = useMemo(() => {
+
+  const liveRows = useMemo(() => {
+    if (!live) return []
+    return liveProjects.data
+      .filter((p) => p.status !== 'archived')
+      .slice()
+      .sort((a, b) => {
+        const wa = a.stats?.pendingApprovals ?? 0
+        const wb = b.stats?.pendingApprovals ?? 0
+        if ((wa > 0) !== (wb > 0)) return wa > 0 ? -1 : 1
+        if (a.hasBot !== b.hasBot) return a.hasBot ? -1 : 1
+        return b.updatedAt - a.updatedAt || a.name.localeCompare(b.name)
+      })
+      .slice(0, limit)
+      .map((p) => {
+        const childSessions = sessions
+          .filter((s) => s.projectId === p.id && s.state !== 'archived' && s.id !== p.botSessionId)
+          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+        const latest = childSessions[0]
+        const latestTitle = latest
+          ? (isNonNormalPrivacy(latest.privacy) ? t('inbox.extract.confirm.privateTitle') : sessionTitle(latest.title, t))
+          : undefined
+        return {
+          project: p,
+          pending: p.stats?.pendingApprovals ?? 0,
+          activeCount: p.stats ? p.stats.totalSessions : childSessions.length,
+          latestSession: latest,
+          latestTitle,
+        }
+      })
+  }, [live, liveProjects.data, limit, sessions, t])
+
+  const boundDocPaths = useMemo(
+    () => new Set(liveRows.map((r) => (r.project.docPath ? normalizeProjectDocPath(r.project.docPath) : '')).filter(Boolean)),
+    [liveRows],
+  )
+
+  const docRows = useMemo(() => {
+    const remainingLimit = Math.max(0, limit - liveRows.length)
+    if (remainingLimit === 0) return []
     const enriched = files.map((n) => {
       const body = documentBodies[n.path] ?? BODIES[lang]?.[n.path] ?? ''
       const fm = parseFrontmatter(body)
@@ -333,7 +377,7 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       return { ...n, status, order: n.order ?? orderFromBody(body) }
     })
     const roots = buildProjectTree(enriched)
-      .filter((entry) => !isClosedProjectStatus(entry.doc.status))
+      .filter((entry) => !isClosedProjectStatus(entry.doc.status) && !boundDocPaths.has(normalizeProjectDocPath(entry.doc.path)))
     // Sort: active > paused > other, then explicit order, then latest activity across the whole project subtree.
     roots.sort((a, b) => {
       const sr = projectStatusRank(a.doc.status) - projectStatusRank(b.doc.status)
@@ -345,7 +389,7 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       const bu = latestSubtreeUpdatedAt(b, (d) => d.updatedAt)
       return bu.localeCompare(au) || a.doc.path.localeCompare(b.doc.path)
     })
-    return roots.slice(0, limit).map((entry) => {
+    return roots.slice(0, remainingLimit).map((entry) => {
       const rootPath = entry.doc.path
       const subCount = countSubtreeProjects(entry, { activeOnly: true })
       const openTodos = todos.filter((x) => !x.done && (
@@ -355,7 +399,7 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       )).length
       return { node: entry.doc, status: entry.doc.status, subCount, openTodos }
     })
-  }, [files, todos, documentBodies, lang, limit])
+  }, [files, todos, documentBodies, lang, limit, liveRows.length, boundDocPaths])
 
   const nextAction = useCallback(
     (path: string): string => {
@@ -366,7 +410,7 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
     [documentBodies, lang],
   )
 
-  if (!projects.length) return (
+  if (!liveRows.length && !docRows.length) return (
     <WidgetShell id="projects" title={t('home.widget.projects')}>
       <p className="faint wb-empty">{t('home.projects.empty')}</p>
     </WidgetShell>
@@ -377,13 +421,56 @@ export function WidgetProjects({ go, settings }: { go: PageProps['go']; settings
       id="projects"
       title={t('home.widget.projects')}
       action={
-        <button className="wb-link" onClick={() => go('docs', '@projects')} aria-label={t('docs.hub.projects')}>
+        <button className="wb-link" onClick={() => go(liveRows.length > 0 ? 'chat' : 'docs', liveRows.length > 0 ? undefined : '@projects')} aria-label={t('docs.hub.projects')}>
           <ChevronRightIc size={16} aria-hidden />
         </button>
       }
     >
       <ul className="wb-proj-list">
-        {projects.map(({ node, status, subCount, openTodos }) => {
+        {liveRows.map(({ project: p, pending, activeCount, latestSession, latestTitle }) => {
+          const offline = p.deviceOnline === false
+          const summary = p.hasBot
+            ? (p.statusSummary.trim() || t('projects.today.managedNoSummary', { n: activeCount }))
+            : (latestTitle ? t('projects.today.plainLatest', { title: latestTitle }) : t('projects.today.plainNoSession', { root: p.rootPath }))
+          const targetChatParam = p.hasBot
+            ? (p.botSessionId || `project:${p.id}`)
+            : (latestSession?.id ?? `project:${p.id}`)
+          return (
+            <li key={p.id} className="wb-proj-item">
+              <button
+                type="button"
+                className="wb-proj-row wb-proj-row-main"
+                onClick={() => (p.docPath ? go('docs', p.docPath) : go('chat', targetChatParam))}
+              >
+                <span className="wb-proj-head">
+                  <span className="wb-proj-title-wrap">
+                    <span className="wb-proj-title">{p.name}</span>
+                    <span className="wb-proj-dev">{p.deviceName ?? p.deviceId}</span>
+                    {offline && (
+                      <span className="wb-proj-off">
+                        <span className="wb-proj-off-dot" aria-hidden />
+                        {t('projects.today.offline')}
+                      </span>
+                    )}
+                    {pending > 0 && (
+                      <span className="wb-proj-wait">{t('projects.today.pendingBadge', { n: pending })}</span>
+                    )}
+                  </span>
+                </span>
+                <span className="wb-proj-next clamp-1">{summary}</span>
+              </button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="wb-proj-act"
+                onClick={() => go('chat', targetChatParam)}
+              >
+                {t(p.hasBot ? 'projects.today.askKeeper' : 'projects.today.viewSession')}
+              </Button>
+            </li>
+          )
+        })}
+        {docRows.map(({ node, status, subCount, openTodos }) => {
           const next = nextAction(node.path)
           const metaParts: string[] = []
           if (isPausedProjectStatus(status)) metaParts.push(t('home.projects.paused'))

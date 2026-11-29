@@ -19,7 +19,25 @@ export interface DigestSessionInput {
   createdAt: number | null
   lastAt: number | null
   cwd?: string | null
+  projectId?: string | null | undefined
+  projectName?: string | null | undefined
+  projectTag?: string | null | undefined
   entries: DigestTurnInput[]
+}
+
+export interface DigestManagedProjectGroup {
+  projectId: string
+  name: string
+  slug: string
+  deviceName?: string | null | undefined
+  rootPath: string
+  docPath?: string | null | undefined
+  botAgentId: string
+  botSessionId?: string | null | undefined
+  statusSummary?: string | null | undefined
+  statusMeta?: Record<string, unknown> | undefined
+  botSession?: DigestSessionInput | undefined
+  childSessions: DigestSessionInput[]
 }
 
 export interface DigestTurnInput {
@@ -100,27 +118,28 @@ function renderSession(
   limits: { q: number; r: number; tailTurns: number; maxMilestones: number },
 ): { block: string; compressed: boolean } {
   const agentLabel = s.agentId === 'chief' ? 'Anywhere（总管）' : s.agentId
-  const title = s.title.trim() || '未命名会话'
+  const priv = s.privacy !== 'normal'
+  const title = priv ? '隐私会话' : (s.title.trim() || '未命名会话')
   const first = fmtTime(s.createdAt)
   const last = fmtTime(s.lastAt)
   const span = first && last && first !== last ? `${first}–${last}` : (last || first || '')
-  const cwdTag = s.cwd ? ` · ${shortPath(s.cwd)}` : ''
-  const priv = s.privacy !== 'normal'
+  const cwdTag = !priv && s.cwd ? ` · ${shortPath(s.cwd)}` : ''
+  const projSuffix = s.projectTag ? ` · ${s.projectTag}` : ''
 
   if (tier === 3) {
-    if (priv) return { block: `- [${s.sessionId}] ${agentLabel} · 「${title}」· ${String(s.turnCount)} 轮${span ? ' · ' + span : ''} · （隐私会话，仅元数据）`, compressed: false }
+    if (priv) return { block: `- [${s.sessionId}] ${agentLabel} · 「${title}」${projSuffix} · ${String(s.turnCount)} 轮${span ? ' · ' + span : ''} · （隐私会话，仅元数据）`, compressed: false }
     const lastTurn = s.entries[s.entries.length - 1]
     const allFiles = mergeFiles(s.entries)
     const outcome = lastTurn ? compressText(lastTurn.reply || s.rollingSummary || '', limits.r, 0.55) : compressText(s.rollingSummary ?? '', limits.r, 0.55)
     const fileNote = allFiles.length > 0 ? ` · 改${String(allFiles.length)}文件(${allFiles.slice(0, 2).map(shortPath).join('、')})` : ''
     return {
-      block: `- [${s.sessionId}] ${agentLabel} · 「${title}」· ${String(s.turnCount)}轮${span ? ' · ' + span : ''}${fileNote}${outcome ? `｜${outcome}` : ''}`,
+      block: `- [${s.sessionId}] ${agentLabel} · 「${title}」${projSuffix} · ${String(s.turnCount)}轮${span ? ' · ' + span : ''}${fileNote}${outcome ? `｜${outcome}` : ''}`,
       compressed: s.entries.length > 0,
     }
   }
 
   const lines: string[] = [
-    `- 会话「${title}」 [sessionId=${s.sessionId}] · ${agentLabel}${cwdTag} · ${String(s.turnCount)} 轮${span ? ' · ' + span : ''} · ${priv ? '隐私' : '普通'}`,
+    `- 会话「${title}」 [sessionId=${s.sessionId}] · ${agentLabel}${cwdTag}${projSuffix} · ${String(s.turnCount)} 轮${span ? ' · ' + span : ''} · ${priv ? '隐私' : '普通'}`,
   ]
   if (priv) {
     lines.push('  - （隐私会话，仅保留元数据）')
@@ -201,15 +220,69 @@ function renderSession(
   return { block: lines.join('\n'), compressed }
 }
 
-/**
- * Render all sessions within `maxChars` using 4 progressive compression tiers.
- * Never drops an agent or session silently; shrinks per-session verbosity uniformly until every session fits.
- */
-export function buildCompressedSessionsBriefing(
+function renderManagedGroup(
+  g: DigestManagedProjectGroup,
+  level: 0 | 1 | 2 | 3,
+  fmtTime: (ms: number | null) => string,
+): { block: string; sessionIds: string[] } {
+  const sessionIds: string[] = []
+  const lines: string[] = [
+    `### [托管折叠] ${g.name}（${g.deviceName ?? '?'}:${shortPath(g.rootPath)} · 管家 ${g.botAgentId}${g.docPath ? ` · [[${g.docPath}]]` : ''}）`,
+  ]
+  if (g.statusSummary?.trim()) {
+    lines.push(`- 最新状态：${compressText(g.statusSummary.trim(), level === 0 ? 300 : level === 1 ? 180 : 90, 0.5)}`)
+  }
+  if (level <= 1 && g.statusMeta) {
+    const focus = typeof g.statusMeta['focus'] === 'string' ? g.statusMeta['focus'].trim() : ''
+    const blockers = Array.isArray(g.statusMeta['blockers']) ? (g.statusMeta['blockers'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+    const nextSteps = Array.isArray(g.statusMeta['nextSteps']) ? (g.statusMeta['nextSteps'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+    if (focus) lines.push(`- 当前焦点：${compressText(focus, 120, 0.5)}`)
+    if (blockers.length > 0) lines.push(`- 阻塞：${blockers.slice(0, 3).join('；')}`)
+    if (nextSteps.length > 0) lines.push(`- 下一步：${nextSteps.slice(0, 3).join('；')}`)
+  }
+  if (g.botSession) {
+    sessionIds.push(g.botSession.sessionId)
+    const priv = g.botSession.privacy !== 'normal'
+    const lastReply = g.botSession.entries.at(-1)?.reply || g.botSession.rollingSummary || ''
+    const botText = priv
+      ? '（隐私管家会话，仅元数据）'
+      : lastReply
+        ? compressText(lastReply, level === 0 ? 360 : level === 1 ? 200 : 80, 0.5)
+        : '（本周期有管家交互）'
+    lines.push(`- 项目管家摘要 [sessionId=${g.botSession.sessionId}]（${String(g.botSession.turnCount)} 轮）：${botText}`)
+  } else if (g.botSessionId) {
+    lines.push(`- 项目管家会话：${g.botSessionId}（本周期无新轮次）`)
+  }
+  if (g.childSessions.length === 0) {
+    lines.push('- 本周期无活跃子会话')
+  } else {
+    lines.push(`- 子会话清单（共 ${String(g.childSessions.length)} 个，按需用 session_outline / session_read / session_grep 下钻）：`)
+    for (const s of g.childSessions) {
+      sessionIds.push(s.sessionId)
+      const priv = s.privacy !== 'normal'
+      const title = priv ? '隐私会话' : (s.title.trim() || '未命名会话')
+      const first = fmtTime(s.createdAt)
+      const last = fmtTime(s.lastAt)
+      const span = first && last && first !== last ? `${first}–${last}` : (last || first || '')
+      if (priv) {
+        lines.push(`  - [${s.sessionId}] ${s.agentId} · 「隐私会话」· ${String(s.turnCount)}轮${span ? ' · ' + span : ''} · 隐私（内容已隐藏）`)
+      } else if (level >= 2) {
+        lines.push(`  - [${s.sessionId}] ${s.agentId} · 「${title}」(${String(s.turnCount)}轮)`)
+      } else {
+        const summary = s.entries.at(-1)?.reply || s.rollingSummary || ''
+        const note = summary ? `｜${compressText(summary, level === 0 ? 140 : 72, 0.5)}` : ''
+        lines.push(`  - [${s.sessionId}] ${s.agentId} · 「${title}」· ${String(s.turnCount)}轮${span ? ' · ' + span : ''}${note}`)
+      }
+    }
+  }
+  return { block: lines.join('\n'), sessionIds }
+}
+
+function compressNormalSessions(
   sessions: readonly DigestSessionInput[],
-  opts: { maxChars?: number; fmtTime: (ms: number | null) => string; periodLabel?: string },
+  opts: { maxChars: number; fmtTime: (ms: number | null) => string; periodLabel?: string },
 ): CompressedBriefingResult {
-  const maxChars = Math.max(2_000, opts.maxChars ?? 28_000)
+  const maxChars = Math.max(1_200, opts.maxChars)
   const ordered = fairOrder(sessions)
   if (ordered.length === 0) {
     return {
@@ -270,7 +343,9 @@ export function buildCompressedSessionsBriefing(
   const compressedIds: string[] = []
   for (const s of ordered) {
     const agent = s.agentId === 'chief' ? 'Anywhere' : s.agentId
-    const raw = `- [${s.sessionId}] ${agent} · ${s.title.trim() || '未命名'} (${String(s.turnCount)}轮)`
+    const projSuffix = s.projectTag ? ` · ${s.projectTag}` : ''
+    const title = s.privacy !== 'normal' ? '隐私会话' : (s.title.trim() || '未命名')
+    const raw = `- [${s.sessionId}] ${agent} · ${title}${projSuffix} (${String(s.turnCount)}轮)`
     lines.push(raw.length <= perLine ? raw : compressText(raw, perLine, 0.35))
     compressedIds.push(s.sessionId)
   }
@@ -282,6 +357,76 @@ export function buildCompressedSessionsBriefing(
     sessionsTotal: ordered.length,
     sessionsIncluded: ordered.length,
     compressedSessionIds: compressedIds,
+    chars: text.length,
+  }
+}
+
+/**
+ * Render all sessions within `maxChars` using 4 progressive compression tiers (with optional Managed Project folding).
+ * Never drops an agent or session silently; shrinks per-session verbosity uniformly until every session fits.
+ */
+export function buildCompressedSessionsBriefing(
+  sessions: readonly DigestSessionInput[],
+  opts: {
+    maxChars?: number
+    fmtTime: (ms: number | null) => string
+    periodLabel?: string
+    managedProjects?: readonly DigestManagedProjectGroup[]
+  },
+): CompressedBriefingResult {
+  const maxChars = Math.max(2_000, opts.maxChars ?? 28_000)
+  const managedProjects = (opts.managedProjects ?? []).filter((g) => g.botSession !== undefined || g.childSessions.length > 0)
+  if (managedProjects.length === 0) {
+    return compressNormalSessions(sessions, {
+      maxChars,
+      fmtTime: opts.fmtTime,
+      ...(opts.periodLabel ? { periodLabel: opts.periodLabel } : {}),
+    })
+  }
+
+  const managedBudget = sessions.length === 0 ? maxChars : Math.max(1_200, Math.floor(maxChars * 0.55))
+  let managedText = ''
+  let managedIds: string[] = []
+  for (const level of [0, 1, 2, 3] as const) {
+    const parts: string[] = []
+    const ids: string[] = []
+    for (const g of managedProjects) {
+      const rendered = renderManagedGroup(g, level, opts.fmtTime)
+      parts.push(rendered.block)
+      ids.push(...rendered.sessionIds)
+    }
+    const header = `## 托管项目（默认折叠：管家摘要 + 最新状态 + 1 行/会话清单，已覆盖全部子会话）\n\n`
+    managedText = header + parts.join('\n\n')
+    managedIds = ids
+    if (managedText.length <= managedBudget) break
+  }
+
+  const managedTotalSessions = managedIds.length
+  if (sessions.length === 0) {
+    return {
+      text: managedText,
+      tier: 1,
+      sessionsTotal: managedTotalSessions,
+      sessionsIncluded: managedTotalSessions,
+      compressedSessionIds: managedIds,
+      chars: managedText.length,
+    }
+  }
+
+  const remainingBudget = Math.max(1_200, maxChars - managedText.length - 60)
+  const normal = compressNormalSessions(sessions, {
+    maxChars: remainingBudget,
+    fmtTime: opts.fmtTime,
+    ...(opts.periodLabel ? { periodLabel: opts.periodLabel } : {}),
+  })
+  const text = `${managedText}\n\n## 其他会话（纯目录项目不折叠 + 散会话）\n${normal.text}`
+  const totalSessions = managedTotalSessions + normal.sessionsTotal
+  return {
+    text,
+    tier: normal.tier,
+    sessionsTotal: totalSessions,
+    sessionsIncluded: totalSessions,
+    compressedSessionIds: [...managedIds, ...normal.compressedSessionIds],
     chars: text.length,
   }
 }

@@ -5,13 +5,13 @@
  * De-noise (DESIGN.md §5.1): cards are the only framed surfaces, everything inside is text + thin rules;
  * the diff is a grey rule + monospace lines, not a nested box; purple is reserved for the agent-write mark.
  */
-import { useEffect, useState, type ReactNode } from 'react'
-import { Quote } from 'lucide-react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Folder, Quote } from 'lucide-react'
 import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { Button, Card, Check_, Skeleton, cx } from '../../ui'
+import { BotAvatar, Button, Card, Check_, Skeleton, cx, isQuietCatAgent } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
@@ -20,6 +20,10 @@ import {
   type Proposal, type ProposalDecisionBody, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { isApiError } from '../../lib/api/client'
+import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
+import { wireAgentId } from '../../lib/api/mappers'
+import { collectProjectBotIds, isDeviceExecutionAgent } from '../chat/botUi'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
@@ -144,6 +148,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
 }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const [detail, setDetail] = useState<CandidateDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(true)
   const [detailError, setDetailError] = useState<string | null>(null)
@@ -177,6 +182,19 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
   const hits = visibleDedupeHits(candidate.dedupe)
   const quote = candidate.evidence[0]?.quote
   const occurredAt = candidate.evidence[0]?.occurredAt
+  const candidateProject = useMemo(() => {
+    const normTarget = target?.path ? normalizeProjectDocPath(target.path) : ''
+    const tag = todo?.line.project?.trim()
+    return liveProjects.data.find((p) => {
+      if (p.status === 'archived') return false
+      if (normTarget && p.docPath) {
+        const np = normalizeProjectDocPath(p.docPath)
+        if (np && (normTarget === np || normTarget.startsWith(np + '/'))) return true
+      }
+      if (tag && (p.slug === tag || p.id === tag || p.name.toLowerCase() === tag.toLowerCase())) return true
+      return false
+    })
+  }, [liveProjects.data, target?.path, todo?.line.project])
 
   const approve = async (): Promise<void> => {
     if (busy || !payloadKnown) return
@@ -226,6 +244,12 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
         <span className="ext-time">{relTime(new Date(candidate.createdAt).toISOString(), lang)}</span>
       </div>
       <h3 className="ext-title">{candidate.title}</h3>
+      {candidateProject && (
+        <p className="ext-proj-badge">
+          <Folder size={13} aria-hidden />
+          <span>{t('projects.inbox.badge', { name: candidateProject.name, device: candidateProject.deviceName ?? candidateProject.deviceId, root: candidateProject.rootPath })}</span>
+        </p>
+      )}
       {target && (
         <p className="ext-target">
           {target.section
@@ -410,6 +434,9 @@ function DiffView({ diff }: { diff: CandidateDiff }) {
 export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphasized }: { proposal: Proposal; onChanged: () => Promise<void>; onDispatchFailed: (p: Proposal, code: string) => void; emphasized?: boolean }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const liveAgents = useLiveAgents()
+  const liveDevices = useLiveDevices()
   const [message, setMessage] = useState(proposal.message)
   const [showMessage, setShowMessage] = useState(false)
   const [autoAccept, setAutoAccept] = useState(false)
@@ -420,28 +447,151 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
   const [note, setNote] = useState('')
   const [pick, setPick] = useState<ModelEffortValue>({ ...(proposal.target.model ? { model: proposal.target.model } : {}), ...(proposal.target.effort ? { effort: proposal.target.effort } : {}) })
   const view = proposalTargetView(proposal.target)
-  const canPick = proposal.target.mode === 'new' && !!proposal.target.agentId && !!proposal.target.deviceId
+
+  const proposalProject = useMemo(() => {
+    if (view.projectId) {
+      const byId = liveProjects.data.find((p) => p.id === view.projectId && p.status !== 'archived')
+      if (byId) return byId
+    }
+    if (view.deviceId && view.cwd) {
+      const pool = liveProjects.data.filter((p) => p.status !== 'archived' && p.deviceId === view.deviceId)
+      return pickDeepestProject(pool, view.cwd)
+    }
+    return undefined
+  }, [liveProjects.data, view.projectId, view.deviceId, view.cwd])
+
+  const projectBotIds = useMemo(() => collectProjectBotIds(liveProjects.data), [liveProjects.data])
+  const deviceClis = useMemo(() => {
+    if (!proposalProject) return []
+    return liveAgents.data.filter((a) => isDeviceExecutionAgent(a, proposalProject.deviceId, projectBotIds))
+  }, [proposalProject, liveAgents.data, projectBotIds])
+
+  const botAgent = useMemo(() => {
+    if (!proposalProject?.hasBot || !proposalProject.botAgentId) return undefined
+    return liveAgents.data.find((a) =>
+      a.projectId === proposalProject.id
+      || a.id === proposalProject.botAgentId
+      || (a.deviceId ? wireAgentId(a.deviceId, a.id) === proposalProject.botAgentId : false),
+    )
+  }, [proposalProject, liveAgents.data])
+
+  const canProjectBot = Boolean(
+    proposalProject?.hasBot
+    && (view.mode === 'project_bot' || (proposalProject.botAgentId && view.mode !== 'reuse')),
+  )
+  const [routeMode, setRouteMode] = useState<'project_bot' | 'direct_cli'>(() =>
+    canProjectBot && view.mode === 'project_bot' ? 'project_bot' : 'direct_cli',
+  )
+  const defaultCliAgentId = useMemo(() => {
+    if (!proposalProject) return view.agentId ?? ''
+    const sameDeviceTarget = !view.deviceId || view.deviceId === proposalProject.deviceId
+    const matchTarget = sameDeviceTarget && view.agentId
+      ? deviceClis.find((a) => a.id === view.agentId || wireAgentId(proposalProject.deviceId, a.id) === view.agentId)
+      : undefined
+    if (matchTarget) return matchTarget.id
+    const matchDefault = proposalProject.defaultAgentId
+      ? deviceClis.find((a) => a.id === proposalProject.defaultAgentId || wireAgentId(proposalProject.deviceId, a.id) === proposalProject.defaultAgentId)
+      : undefined
+    return matchDefault?.id ?? deviceClis[0]?.id ?? ''
+  }, [proposalProject, deviceClis, view.agentId, view.deviceId])
+
+  const [overrideAgentId, setOverrideAgentId] = useState<string>('')
+  const [overrideCwd, setOverrideCwd] = useState<string>('')
+  useEffect(() => {
+    setRouteMode(canProjectBot && view.mode === 'project_bot' ? 'project_bot' : 'direct_cli')
+    setOverrideAgentId('')
+    setOverrideCwd('')
+  }, [proposal.id, view.mode, canProjectBot])
+
+  const validatedOverrideAgentId = proposalProject && overrideAgentId
+    ? (deviceClis.some((a) => a.id === overrideAgentId) ? overrideAgentId : '')
+    : overrideAgentId
+  const effectiveCliAgentId = validatedOverrideAgentId || defaultCliAgentId
+  const effectiveCliCwd = overrideCwd || (
+    proposalProject && view.cwd && isPathWithinRoot(view.cwd, proposalProject.rootPath)
+      ? view.cwd
+      : proposalProject?.rootPath ?? view.cwd ?? ''
+  )
+  const cwdWithinProject = !proposalProject || !effectiveCliCwd.trim() || isPathWithinRoot(effectiveCliCwd, proposalProject.rootPath)
+
+  const effectiveMode: 'reuse' | 'new' | 'project_bot' =
+    canProjectBot && routeMode === 'project_bot'
+      ? 'project_bot'
+      : view.mode === 'reuse'
+        ? 'reuse'
+        : 'new'
+
+  const missingBoundCli = Boolean(proposalProject && effectiveMode === 'new' && !effectiveCliAgentId)
+  const effectiveDeviceId = proposalProject?.deviceId ?? proposal.target.deviceId
+  const effectiveAgentForPicker = effectiveMode === 'new' ? (proposalProject ? (effectiveCliAgentId || undefined) : proposal.target.agentId) : undefined
+  const canPick = effectiveMode === 'new' && Boolean(effectiveAgentForPicker) && Boolean(effectiveDeviceId)
   const edited = message !== proposal.message
   const messageEmpty = edited && message.trim() === ''
   const autoAllowed = canAutoAccept(proposal.sideEffects)
+  const boundDeviceName = proposalProject?.deviceName
+    ?? liveDevices.data.find((d) => d.id === (proposalProject?.deviceId ?? view.deviceId))?.name
+    ?? proposalProject?.deviceId
+    ?? view.deviceId
+    ?? t('inbox.extract.proposal.unknownDevice')
+  const keeperLabel = botAgent?.name ?? (proposalProject ? `${proposalProject.name} ${t('projects.modal.keeperSuffix')}` : t('projects.docs.botLabel'))
 
-  const targetLine = view.mode === 'reuse'
-    ? t('inbox.extract.proposal.targetReuse', { session: view.sessionShort ?? view.sessionId ?? t('inbox.extract.proposal.unknownSession') })
-    : t('inbox.extract.proposal.targetNew', {
-        device: view.deviceId ?? t('inbox.extract.proposal.unknownDevice'),
-        agent: view.agentId ?? t('inbox.extract.proposal.unknownAgent'),
-        cwd: view.cwd ?? t('inbox.extract.proposal.unknownCwd'),
-      })
+  const resolvedCliAgentLabel = proposalProject
+    ? (deviceClis.find((a) => a.id === effectiveCliAgentId)?.name ?? t('inbox.extract.proposal.unknownAgent'))
+    : ((effectiveCliAgentId || view.agentId) ?? t('inbox.extract.proposal.unknownAgent'))
+
+  const targetLine = effectiveMode === 'project_bot'
+    ? t('projects.inbox.keeperAutoRoute', { bot: keeperLabel, device: boundDeviceName })
+    : effectiveMode === 'reuse'
+      ? t('inbox.extract.proposal.targetReuse', { session: view.sessionShort ?? view.sessionId ?? t('inbox.extract.proposal.unknownSession') })
+      : t('inbox.extract.proposal.targetNew', {
+          device: boundDeviceName,
+          agent: resolvedCliAgentLabel,
+          cwd: effectiveCliCwd || t('inbox.extract.proposal.unknownCwd'),
+        })
 
   const approve = async (): Promise<void> => {
-    if (busy) return
+    if (busy || messageEmpty || (effectiveMode === 'new' && (!cwdWithinProject || missingBoundCli))) return
     setBusy('approve'); setError(null)
     try {
+      let targetOverride: ProposalDecisionBody['target']
+      if (proposalProject) {
+        if (effectiveMode === 'new') {
+          const normCwd = tryNormalizeProjectPath(effectiveCliCwd) ?? proposalProject.rootPath
+          const wireAg = wireAgentId(proposalProject.deviceId, effectiveCliAgentId)
+          const origWireAg = proposal.target.agentId ? wireAgentId(proposal.target.deviceId ?? proposalProject.deviceId, proposal.target.agentId) : undefined
+          if (
+            proposal.target.mode !== 'new'
+            || wireAg !== origWireAg
+            || normCwd !== proposal.target.cwd
+            || proposal.target.deviceId !== proposalProject.deviceId
+            || proposal.target.projectId !== proposalProject.id
+          ) {
+            targetOverride = {
+              mode: 'new',
+              projectId: proposalProject.id,
+              deviceId: proposalProject.deviceId,
+              agentId: wireAg,
+              cwd: normCwd,
+              permission: proposal.target.permission ?? proposalProject.defaultPermission,
+            }
+          }
+        } else if (canProjectBot && proposal.target.mode !== 'project_bot') {
+          targetOverride = {
+            mode: 'project_bot',
+            projectId: proposalProject.id,
+            ...(proposalProject.botAgentId ? { botAgentId: proposalProject.botAgentId } : {}),
+            deviceId: proposalProject.deviceId,
+            cwd: proposalProject.rootPath,
+          }
+        }
+      }
+
       const body: ProposalDecisionBody = {
         action: 'approve',
         acceptance: autoAccept ? 'auto' : 'user',
         ...(edited ? { message } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
+        ...(targetOverride ? { target: targetOverride } : {}),
         // only what the user changed away from the proposal; the hub re-checks it against the device catalogue
         ...(canPick && pick.model !== proposal.target.model ? { model: pick.model } : {}),
         ...(canPick && pick.effort !== proposal.target.effort ? { effort: pick.effort } : {}),
@@ -474,23 +624,98 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         <span className="ext-time">{relTime(new Date(proposal.createdAt).toISOString(), lang)}</span>
       </div>
       <h3 className="ext-title">{proposal.title}</h3>
+      {proposalProject && (
+        <p className="ext-proj-badge">
+          <Folder size={13} aria-hidden />
+          <span>{t('projects.inbox.badge', { name: proposalProject.name, device: boundDeviceName, root: proposalProject.rootPath })}</span>
+        </p>
+      )}
       {proposal.goal && <p className="ext-why">{t('inbox.extract.proposal.goal')}：{proposal.goal}</p>}
 
       <div className="ext-block">
-        <div className="eyebrow">{t('inbox.extract.proposal.handoff')}</div>
-        <p className="ext-target-line">{targetLine}</p>
-        {view.mode === 'reuse' && (view.contextTurns !== undefined || view.contextSummary) && (
+        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+          <span className="eyebrow">{t(canProjectBot && proposalProject ? 'projects.inbox.routeMode' : 'inbox.extract.proposal.handoff')}</span>
+          {canProjectBot && proposalProject && !dispatchFail && (
+            <div className="ext-route-seg" role="tablist" aria-label={t('projects.inbox.routeMode')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={routeMode === 'project_bot'}
+                className={cx('ext-route-tab', routeMode === 'project_bot' && 'is-active')}
+                disabled={busy !== null}
+                onClick={() => setRouteMode('project_bot')}
+              >
+                {t('projects.inbox.modeKeeper')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={routeMode === 'direct_cli'}
+                className={cx('ext-route-tab', routeMode === 'direct_cli' && 'is-active')}
+                disabled={busy !== null}
+                onClick={() => setRouteMode('direct_cli')}
+              >
+                {t('projects.inbox.modeDirectCli')}
+              </button>
+            </div>
+          )}
+        </div>
+        {effectiveMode === 'project_bot' ? (
+          <div className="ext-keeper-line">
+            {botAgent && isQuietCatAgent(botAgent) ? <BotAvatar agent={botAgent} size={17} /> : null}
+            <span>{targetLine}</span>
+          </div>
+        ) : (
+          <p className="ext-target-line">{targetLine}</p>
+        )}
+        {effectiveMode === 'new' && canProjectBot && proposalProject ? (
+          proposalProject && routeMode === 'direct_cli' && !dispatchFail && (
+            <div className="ext-cli-override">
+              <label className="ext-cli-field">
+                <span className="field-label">{t('projects.inbox.directCliAgent')}</span>
+                {deviceClis.length > 0 ? (
+                  <select
+                    className="select"
+                    value={effectiveCliAgentId}
+                    disabled={busy !== null}
+                    onChange={(e) => { setOverrideAgentId(e.target.value); setPick({}) }}
+                  >
+                    {deviceClis.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                ) : (
+                  <span className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</span>
+                )}
+              </label>
+              <label className="ext-cli-field">
+                <span className="field-label">{t('projects.inbox.directCliCwd', { root: proposalProject.rootPath })}</span>
+                <input
+                  className="input ext-cli-cwd"
+                  value={effectiveCliCwd}
+                  disabled={busy !== null}
+                  spellCheck={false}
+                  onChange={(e) => setOverrideCwd(e.target.value)}
+                />
+              </label>
+              {!cwdWithinProject && (
+                <p className="ext-error" role="alert">{t('projects.inbox.directCliCwdErr', { root: proposalProject.rootPath })}</p>
+              )}
+            </div>
+          )
+        ) : missingBoundCli && !dispatchFail ? (
+          <p className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</p>
+        ) : null}
+        {effectiveMode === 'reuse' && (view.contextTurns !== undefined || view.contextSummary) && (
           <p className="ext-faint">
             {view.contextTurns !== undefined ? t('inbox.extract.proposal.contextTurns', { n: view.contextTurns }) : ''}
             {view.contextSummary ? `${view.contextTurns !== undefined ? ' · ' : ''}${view.contextSummary}` : ''}
           </p>
         )}
-        {view.mode === 'new' && (view.title || view.permission) && (
+        {effectiveMode === 'new' && (view.title || view.permission) && (
           <p className="ext-faint">
             {view.title ?? ''}{view.title && view.permission ? ' · ' : ''}{view.permission ? t(`inbox.extract.proposal.permission.${view.permission}`) : ''}
           </p>
         )}
-        {canPick && !dispatchFail && <ModelEffortPicker idPrefix={`ext-prop-${proposal.id}`} agentId={proposal.target.agentId} deviceId={proposal.target.deviceId} value={pick} onChange={setPick} disabled={busy !== null} />}
+        {canPick && !dispatchFail && <ModelEffortPicker idPrefix={`ext-prop-${proposal.id}`} agentId={effectiveAgentForPicker} deviceId={effectiveDeviceId} value={pick} onChange={setPick} disabled={busy !== null} />}
       </div>
 
       <div className="ext-block">
@@ -578,7 +803,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         </div>
       ) : (
         <div className="ext-actions">
-          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null || messageEmpty} onClick={() => void approve()}>
+          <Button size="sm" variant={emphasized ? 'primary' : 'secondary'} disabled={busy !== null || messageEmpty || (effectiveMode === 'new' && (!cwdWithinProject || missingBoundCli))} onClick={() => void approve()}>
             {busy === 'approve' ? t('common.loading') : t('inbox.extract.proposal.approve')}
           </Button>
           <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setRejecting(true)}>{t('inbox.extract.proposal.reject')}</Button>
@@ -671,10 +896,16 @@ export function SessionConfirmCard({
 }) {
   const t = useT(), lang = useLang()
   const { toast, agents } = useStore()
+  const liveSessions = useLiveSessions()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const [busy, setBusy] = useState<'approve' | 'reject' | null>(null)
   const [rejecting, setRejecting] = useState(false)
   const [reason, setReason] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const sessionProject = useMemo(() => {
+    const sess = liveSessions.data.find((s) => s.id === confirmation.sessionId)
+    return sess?.projectId ? liveProjects.data.find((p) => p.id === sess.projectId) : undefined
+  }, [liveSessions.data, liveProjects.data, confirmation.sessionId])
 
   const actionLabel = t(confirmation.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive')
   const safeTitle = confirmation.privacy !== 'normal'
@@ -727,6 +958,12 @@ export function SessionConfirmCard({
         <span className="ext-time">{relTime(new Date(confirmation.createdAt).toISOString(), lang)}</span>
       </div>
       <h3 className="ext-title">{safeTitle}</h3>
+      {sessionProject && (
+        <p className="ext-proj-badge">
+          <Folder size={13} aria-hidden />
+          <span>{t('projects.inbox.badge', { name: sessionProject.name, device: sessionProject.deviceName ?? sessionProject.deviceId, root: sessionProject.rootPath })}</span>
+        </p>
+      )}
       <p className="ext-target-line">{t('inbox.extract.confirm.agentDevice', { agent: agentName, device: deviceName })}</p>
       {confirmation.reason.trim() !== '' && (
         <p className="ext-why">{t('inbox.extract.confirm.reasonLabel')}：{confirmation.reason}</p>

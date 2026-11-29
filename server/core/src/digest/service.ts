@@ -52,13 +52,13 @@ export interface EntryView {
   snippet?: string; rank?: number
 }
 export interface HeadView {
-  sessionId: string; agentId: string; deviceId: string | null; engineRef: string | null; cwd: string | null; title: string | null; startedBy: string | null; taskId: string | null
+  sessionId: string; agentId: string; deviceId: string | null; engineRef: string | null; cwd: string | null; title: string | null; startedBy: string | null; taskId: string | null; projectId: string | null
   privacy: 'normal' | 'private' | 'sensitive'; state: string | null; turnCount: number; rollingSummary: string | null; topics: string[] | null
   lastTurnAt: number | null; lastEventSeq: number; digestState: 'fresh' | 'stale' | 'degraded'; freshness: Freshness
 }
 export interface DigestItem { head: HeadView; entries: EntryView[]; /** private session: only the head is readable */ private: boolean }
 export interface DigestQuery {
-  session?: string | undefined; agent?: string | undefined; device?: string | undefined; cwd?: string | undefined; task?: string | undefined; q?: string | undefined
+  session?: string | undefined; agent?: string | undefined; device?: string | undefined; cwd?: string | undefined; task?: string | undefined; project?: string | undefined; excludeProjects?: string[] | undefined; excludeSessions?: string[] | undefined; q?: string | undefined
   state?: string | undefined; since?: number | undefined; limit: number; detail: 'head' | 'entries' | 'full'; entriesPerSession?: number | undefined
 }
 export interface DigestResult { items: DigestItem[]; asOf: number; stale: string[]; mode?: 'fts' | 'substring' }
@@ -82,7 +82,7 @@ export interface DigestDeps {
 }
 
 interface HeadRow {
-  session_id: string; agent_id: string; device_id: string | null; engine_ref: string | null; cwd: string | null; title: string | null; started_by: string | null; task_id: string | null
+  session_id: string; agent_id: string; device_id: string | null; engine_ref: string | null; cwd: string | null; title: string | null; started_by: string | null; task_id: string | null; project_id: string | null
   privacy: 'normal' | 'private' | 'sensitive'; state: string | null; turn_count: number; rolling_summary: string | null; topics: string[] | null; last_turn_at: number | null
   last_event_seq: number; digest_state: 'fresh' | 'stale' | 'degraded'; live_query: string | null; live_since: number | null; s_state: string; turn_active: boolean; s_last_at: number
 }
@@ -151,12 +151,12 @@ export class DigestService {
   /** Create / refresh the head from the sessions row (the hub's session row is authoritative for every mirrored field). */
   private async upsertHead(sessionId: string, patch: { lastTurnAt?: number | undefined; lastEventSeq?: number | undefined; digestState?: 'fresh' | 'stale' | 'degraded' | undefined; rolling?: string | undefined; topics?: string[] | undefined; clearLive?: boolean | undefined } = {}): Promise<void> {
     await this.d.db.query(
-      `INSERT INTO session_digest_head AS h (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, privacy, state, turn_count, last_turn_at, last_event_seq, digest_state, rolling_summary, topics)
-       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.privacy, s.state, s.turn_count, $2::bigint, COALESCE($3::bigint, 0), COALESCE($4::text, 'fresh'), $5::text, $6::jsonb
-         FROM sessions s WHERE s.id = $1
+      `INSERT INTO session_digest_head AS h (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, project_id, privacy, state, turn_count, last_turn_at, last_event_seq, digest_state, rolling_summary, topics)
+       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.project_id, s.privacy, s.state, s.turn_count, $2::bigint, COALESCE($3::bigint, 0), COALESCE($4::text, 'fresh'), $5::text, $6::jsonb
+         FROM sessions s WHERE s.id = $1 FOR SHARE
        ON CONFLICT (session_id) DO UPDATE SET
          agent_id = EXCLUDED.agent_id, device_id = EXCLUDED.device_id, engine_ref = EXCLUDED.engine_ref, cwd = EXCLUDED.cwd, title = EXCLUDED.title, started_by = EXCLUDED.started_by,
-         task_id = EXCLUDED.task_id, privacy = EXCLUDED.privacy, state = EXCLUDED.state, turn_count = GREATEST(h.turn_count, EXCLUDED.turn_count),
+         task_id = EXCLUDED.task_id, project_id = EXCLUDED.project_id, privacy = EXCLUDED.privacy, state = EXCLUDED.state, turn_count = GREATEST(h.turn_count, EXCLUDED.turn_count),
          last_turn_at = CASE WHEN $2::bigint IS NULL THEN h.last_turn_at ELSE GREATEST(COALESCE(h.last_turn_at, 0), $2::bigint) END,
          last_event_seq = CASE WHEN $3::bigint IS NULL THEN h.last_event_seq ELSE GREATEST(h.last_event_seq, $3::bigint) END,
          digest_state = COALESCE($4::text, h.digest_state), rolling_summary = COALESCE($5::text, h.rolling_summary), topics = COALESCE($6::jsonb, h.topics),
@@ -190,8 +190,10 @@ export class DigestService {
   /** Heads for sessions that predate the digest feature (boot). */
   async backfillHeads(): Promise<number> {
     const r = await this.d.db.query(
-      `INSERT INTO session_digest_head (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, privacy, state, turn_count)
-       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.privacy, s.state, s.turn_count FROM sessions s WHERE s.kind = 'normal' AND s.worker = false ON CONFLICT DO NOTHING`)
+      `INSERT INTO session_digest_head (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, project_id, privacy, state, turn_count)
+       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.project_id, s.privacy, s.state, s.turn_count FROM sessions s WHERE s.kind = 'normal' AND s.worker = false ON CONFLICT DO NOTHING`)
+    await this.d.db.query(
+      `UPDATE session_digest_head h SET project_id = s.project_id FROM sessions s WHERE h.session_id = s.id AND h.project_id IS DISTINCT FROM s.project_id`)
     return r.rowCount ?? 0
   }
 
@@ -405,7 +407,7 @@ export class DigestService {
   private headView(h: HeadRow): HeadView {
     const priv = h.privacy !== 'normal'
     return {
-      sessionId: h.session_id, agentId: h.agent_id, deviceId: h.device_id, engineRef: h.engine_ref, cwd: h.cwd, title: h.title, startedBy: h.started_by, taskId: h.task_id,
+      sessionId: h.session_id, agentId: h.agent_id, deviceId: h.device_id, engineRef: h.engine_ref, cwd: h.cwd, title: h.title, startedBy: h.started_by, taskId: h.task_id, projectId: h.project_id,
       privacy: h.privacy, state: h.s_state, turnCount: h.turn_count, rollingSummary: priv ? null : h.rolling_summary, topics: priv ? null : h.topics, lastTurnAt: h.last_turn_at,
       lastEventSeq: h.last_event_seq, digestState: h.digest_state, freshness: this.freshness(priv ? { ...h, live_query: null } : h),
     }
@@ -429,11 +431,20 @@ export class DigestService {
     if (q.agent) add('h.agent_id = ?', q.agent)
     if (q.device) add('h.device_id = ?', q.device)
     if (q.task) add('h.task_id = ?', q.task)
+    if (q.project) add('h.project_id = ?', q.project)
+    if (q.excludeProjects && q.excludeProjects.length > 0) {
+      args.push(q.excludeProjects)
+      w.push(`(h.project_id IS NULL OR NOT (h.project_id = ANY($${String(args.length)}::text[])))`)
+    }
+    if (q.excludeSessions && q.excludeSessions.length > 0) {
+      args.push(q.excludeSessions)
+      w.push(`NOT (h.session_id = ANY($${String(args.length)}::text[]))`)
+    }
     if (q.cwd) add(`h.cwd LIKE ? ESCAPE '\\'`, likeEscape(q.cwd) + '%')
     if (q.state) add('s.state = ?', q.state)
     return w.join(' AND ')
   }
-  private static readonly HEAD_COLS = `h.session_id, h.agent_id, h.device_id, h.engine_ref, h.cwd, h.title, h.started_by, h.task_id, h.privacy, h.state, h.turn_count, h.rolling_summary, h.topics,
+  private static readonly HEAD_COLS = `h.session_id, h.agent_id, h.device_id, h.engine_ref, h.cwd, h.title, h.started_by, h.task_id, h.project_id, h.privacy, h.state, h.turn_count, h.rolling_summary, h.topics,
     h.last_turn_at, h.last_event_seq, h.digest_state, h.live_query, h.live_since, s.state AS s_state, s.turn_active, s.last_at AS s_last_at`
 
   /** Heads (+ entries) by filters; with `q` it is a full-text search over the entries' query/reply text (private sessions never match). */

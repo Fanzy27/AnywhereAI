@@ -1,5 +1,6 @@
 /**
- * HOME / 首页 — a calm, READ-ONLY personal workbench.
+ * HOME / 首页 — 「今天有哪些事需要我推进、注意或拍板？」
+ * A calm, READ-ONLY personal workbench.
  * Route id stays 'today'; nav label is "首页 / Home".
  *
  * Design contract (DESIGN.md):

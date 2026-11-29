@@ -13,6 +13,7 @@ import { buildSshBaseArgs, shellQuote, sshDestination, type SshTransport } from 
 import { importClaudeTranscript, importCodexRollout } from '../discovery/transcript-import.ts'
 import type { DeviceTool, RemoteDiscoveryBridge, RemoteFsBridge, TerminalController } from '../node.ts'
 import type { ImportedHistoryBatch } from '../adapters/types.ts'
+import { sanitizeSegment, type RemoteAttachmentStager } from '../attachments.ts'
 
 const MAX_READ_BYTES = 1_048_576
 const MAX_WRITE_BYTES = 1_048_576
@@ -263,6 +264,45 @@ export function buildRemoteDeviceTools(transport: SshTransport, remoteHome: stri
       },
     },
   ]
+}
+
+/** Remote attachment stager over `ssh -T`: uploads binary blobs atomically to `${remoteHome}/.anywhereai/attachments/<sessionId>/`. */
+export function createRemoteAttachmentStager(transport: SshTransport, remoteHome: string): RemoteAttachmentStager {
+  const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
+  return {
+    async stage(opts): Promise<string> {
+      const safeSession = sanitizeSegment(opts.sessionId, 80, 'session')
+      const safeId = sanitizeSegment(opts.attachmentId, 80, 'att')
+      const safeName = sanitizeSegment(opts.fileName, 120, 'file')
+      const sessionDir = posix.join(cleanHome, '.anywhereai', 'attachments', safeSession)
+      const dest = posix.join(sessionDir, `${safeId}_${safeName}`)
+      const qDest = shellQuote(dest)
+      const check = await transport.execShell(
+        `[ -f ${qDest} ] && sz=$(wc -c < ${qDest} | tr -d ' ') && [ "$sz" = "${String(opts.data.length)}" ] && echo __AA_OK__`,
+        { timeoutMs: 10_000 },
+      ).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+      if (check.code === 0 && check.stdout.includes('__AA_OK__')) {
+        return dest
+      }
+      const tmp = `${dest}.aa-tmp-${randomUUID().slice(0, 8)}`
+      const qTmp = shellQuote(tmp)
+      const qDir = shellQuote(sessionDir)
+      const b64 = opts.data.toString('base64')
+      const script = `mkdir -p -m 700 ${qDir} && (base64 -d 2>/dev/null || base64 -D) > ${qTmp} && chmod 600 ${qTmp} && mv -f ${qTmp} ${qDest}`
+      const res = await transport.execShell(script, { timeoutMs: 30_000, stdin: b64 })
+      if (res.code !== 0) {
+        await transport.execShell(`rm -f ${qTmp}`, { timeoutMs: 5_000 }).catch(() => undefined)
+        throw new ProtocolError('E_AGENT_UNAVAILABLE', res.stderr.trim() || 'failed to stage remote attachment')
+      }
+      return dest
+    },
+
+    async cleanupSession(sessionId: string): Promise<void> {
+      const safeSession = sanitizeSegment(sessionId, 80, 'session')
+      const sessionDir = posix.join(cleanHome, '.anywhereai', 'attachments', safeSession)
+      await transport.execShell(`rm -rf ${shellQuote(sessionDir)}`, { timeoutMs: 10_000 }).catch(() => undefined)
+    },
+  }
 }
 
 /** Remote external session discovery and lossless full-history import over `ssh -T`. */

@@ -2,8 +2,8 @@
 // Own code. Conventions follow packages/docs/src/mdTodos.ts: the trailing `<!-- todo:… -->` / `<!-- event:… -->` comment and the
 // agent provenance marker `<!-- agent:name@35m -->` are machine data, so the editor hides them and puts them back on save.
 
-/** Trailing machine comments of one line (todo / event / agent marker), with the whitespace before them. */
-const HIDDEN_TAIL_RE = /(?:\s*<!--\s*(?:todo|event|agent)\s*:(?:(?!-->)[\s\S])*-->)+\s*$/
+/** Trailing machine comments of one line (todo / event / agent / project-bot marker), with the whitespace before them. */
+const HIDDEN_TAIL_RE = /(?:\s*<!--\s*(?:(?:todo|event|agent)\s*:|from\s*:\s*project-bot\s*:)(?:(?!-->)[\s\S])*-->)+\s*$/
 
 export interface Hidden { text: string; tail: string }
 /** Split a line into what the person edits and the machine tail. `text + tail === line` always holds. */

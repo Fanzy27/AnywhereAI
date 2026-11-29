@@ -18,7 +18,7 @@ import { createRegisteredAdapter } from '../adapters/registry.ts'
 import { getAcpAgentSpec, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import { readJsonFile, writeFileAtomic } from '../fsutil.ts'
 import { SshTransport, validateSshTarget, type RemoteHostProbeResult, type SshTargetConfig } from './ssh-transport.ts'
-import { buildRemoteDeviceTools, createRemoteDiscoveryBridge, createRemoteFsBridge, RemoteTerminalRegistry } from './ssh-remote-fs.ts'
+import { buildRemoteDeviceTools, createRemoteAttachmentStager, createRemoteDiscoveryBridge, createRemoteFsBridge, RemoteTerminalRegistry } from './ssh-remote-fs.ts'
 
 export interface SshRelayProfile {
   id: string
@@ -310,6 +310,7 @@ export class SshRelayManager {
       remoteFs: createRemoteFsBridge(transport, remoteHome),
       remoteTerminals: new RemoteTerminalRegistry(transport),
       remoteDiscovery: createRemoteDiscoveryBridge(transport, remoteHome, effectiveIds),
+      remoteAttachments: createRemoteAttachmentStager(transport, remoteHome),
       nodeMeta: {
         transport: 'ssh-relay',
         sshHost: profile.host,

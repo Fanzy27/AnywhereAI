@@ -2,8 +2,8 @@
  * Orca-style memoized message rows (User, Assistant with smooth streaming + Bot Personal skin, Hub activity,
  * Document undo receipt, TurnHeader). Every row is strictly memoized on COW `TNode` references.
  */
-import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { Activity, Reply } from 'lucide-react'
+import { memo, useCallback, useContext, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { Activity, Pencil, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
@@ -15,7 +15,8 @@ import type { TNode, Transcript as FoldedTranscript, UserAttachment } from '../.
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { chatBreakTime, fullDate } from '../../lib/format'
-import { BrandIcon, Dot, Overlay, cx, platformIcon } from '../../ui'
+import { BotAvatar, BrandIcon, Dot, Overlay, cx, platformIcon } from '../../ui'
+import { ProjectTranscriptContext } from './projectReceipts'
 import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
@@ -103,6 +104,10 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   const isImg = a.kind === 'image'
 
   useEffect(() => {
+    setFailed(false)
+  }, [a.id, a.ref, a.preview])
+
+  useEffect(() => {
     if (!isImg || a.preview || (!a.ref && !a.id)) return
     let dead = false
     setFailed(false)
@@ -112,7 +117,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
     return () => { dead = true }
   }, [isImg, a.preview, a.ref, a.id])
 
-  const src = a.preview || (!failed ? blobUrl : null)
+  const src = !failed ? (a.preview || blobUrl) : null
   const handleClick = async () => {
     if (isImg && src) {
       onPreview(src, a.name)
@@ -133,7 +138,7 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
 
   return (
     <button type="button" className="cx-att-chip cx-att-link" onClick={() => void handleClick()} title={a.name}>
-      {src ? <img src={src} alt={a.name} /> : <FileText size={13} aria-hidden />}
+      {src ? <img src={src} alt={a.name} onError={() => setFailed(true)} /> : <FileText size={13} aria-hidden />}
       <span className="clamp-1">{a.name}</span>
     </button>
   )
@@ -141,13 +146,31 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
 
 export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number }) {
   const t = useT()
+  const projectEnv = useContext(ProjectTranscriptContext)
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
   if (n.from === 'chief') {
+    const isBotProject = Boolean(projectEnv?.botProject)
     return (
-      <div className="chat-msg chat-msg-chief" data-orca-gidx={groupIndex}>
+      <div className={cx('chat-msg chat-msg-chief', isBotProject && 'is-agent')} data-orca-gidx={groupIndex}>
         <div className="chat-who">
           <BrandIcon brand="anywhere" size={14} />
-          <b>{t('chat.from.chief')}</b>
+          <b>{isBotProject ? t('projects.receipt.anywhereDispatch') : t('chat.from.chief')}</b>
+        </div>
+        <div className="chat-text">{n.text}</div>
+      </div>
+    )
+  }
+  if (n.from === 'project_bot') {
+    const owner = projectEnv?.ownerProject
+    const botAgent = owner?.botAgentId
+      ? projectEnv?.agents.find((a) => a.id === owner.botAgentId || a.id === `${owner.botDeviceId ?? ''}:${owner.botAgentId}`)
+      : undefined
+    const botName = botAgent?.name ?? (owner ? `${owner.name} ${t('projects.modal.keeperSuffix')}` : t('projects.sidebar.keeper'))
+    return (
+      <div className="chat-msg chat-msg-chief is-agent" data-orca-gidx={groupIndex}>
+        <div className="chat-who">
+          <BotAvatar agent={botAgent} size={14} />
+          <b>{t('projects.receipt.botDispatch', { name: botName })}</b>
         </div>
         <div className="chat-text">{n.text}</div>
       </div>
@@ -303,11 +326,14 @@ export const DocumentReceipt = memo(function DocumentReceipt({
   go: PageProps['go']
 }) {
   const t = useT()
+  const projectEnv = useContext(ProjectTranscriptContext)
   const [busy, setBusy] = useState(false)
   const [undone, setUndone] = useState(false)
+  const isProjectBot = Boolean(projectEnv?.botProject)
   return (
-    <div className="chat-line chat-write">
-      <FileText size={14} aria-hidden />
+    <div className={cx('chat-line chat-write aa-receipt is-agent', undone && 'chat-write-undone')}>
+      <Pencil size={13} aria-hidden className="chat-write-ic" />
+      {isProjectBot && <span className="faint">{t('projects.receipt.docUpdated')}</span>}
       <button className="chat-doc-link" onClick={() => go('docs', n.path)}>{n.path}</button>
       <span className="faint">{t('cx.doc.revision', { n: n.revision })}</span>
       {undone ? (

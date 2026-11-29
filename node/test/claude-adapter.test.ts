@@ -94,7 +94,7 @@ test('claude adapter: detect on a missing binary is found:false', async () => {
 
 test('claude adapter: static catalogue fallback (aliases + effort levels) and real tool arguments (never an empty {})', async () => {
   const missing = createClaudeAdapter({ command: '/nonexistent/claude' })
-  const fallback = await missing.catalog()
+  const fallback = await missing.catalog!()
   assert.equal(fallback.source, 'static')
   assert.deepEqual(fallback.models.map((m) => m.id), ['default', 'opus', 'sonnet', 'haiku'])
   assert.deepEqual(fallback.models.find((m) => m.id === 'sonnet')!.efforts, ['low', 'medium', 'high', 'max'])
@@ -119,7 +119,7 @@ test('claude adapter: static catalogue fallback (aliases + effort levels) and re
 test('claude adapter: catalogue comes from the CLI list_models and shows concrete model versions', async () => {
   const a = createClaudeAdapter(spec)
   try {
-    const cat = await a.catalog()
+    const cat = await a.catalog!()
     assert.equal(cat.source, 'runtime', 'the CLI answered list_models; this is a live capability, not the static fallback')
     const opus = cat.models.find((m) => m.id === 'opus')
     assert.ok(opus, 'opus alias present: ' + JSON.stringify(cat.models))

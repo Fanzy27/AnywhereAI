@@ -23,9 +23,11 @@ import {
   deriveDiffs,
   utf8ByteLength,
   type AgentCapabilities,
+  type AgentModeDecl,
   type DiffFile,
   type InputOrigin,
   type SessionEventDraft,
+  type SlashCommandDecl,
 } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
@@ -57,6 +59,10 @@ import type {
   SideAskResult,
   RemoteSpawnTransport,
   LocalAttachment,
+  CommandListResult,
+  ConfigureSessionOptions,
+  ExecuteCommandOptions,
+  ExecuteCommandResult,
 } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
@@ -111,6 +117,105 @@ const toolKind = (k: unknown): 'read' | 'edit' | 'run' | 'search' | 'web' | 'oth
 
 const isRec = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v)
+
+const isPlanModeId = (id: string | undefined): boolean =>
+  typeof id === 'string' && /(^|[_:-])plan($|[_:-])/i.test(id.trim())
+
+const ACP_MODE_ACTIONS = new Map<string, string>([
+  ['plan', 'plan'],
+  ['compact', 'compact'],
+  ['review', 'review'],
+])
+
+function normalizeAcpCommands(raw: unknown): SlashCommandDecl[] {
+  if (!Array.isArray(raw)) return []
+  const out: SlashCommandDecl[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!isRec(item)) continue
+    const rawName = typeof item['name'] === 'string' ? item['name'].trim().replace(/^\/+/, '') : ''
+    const name = rawName.slice(0, 120)
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    const description = typeof item['description'] === 'string' ? item['description'].slice(0, 2_000) : ''
+    const input = isRec(item['input']) ? item['input'] : undefined
+    const hint = typeof input?.['hint'] === 'string' && input['hint'].trim() !== '' ? input['hint'].trim().slice(0, 500) : undefined
+    const modeAction = ACP_MODE_ACTIONS.get(name.toLowerCase())
+    out.push({
+      name,
+      description,
+      ...(hint ? { argumentHint: hint } : {}),
+      source: 'native',
+      scope: 'builtin',
+      ...(modeAction ? { modeAction } : {}),
+    })
+    if (out.length >= 500) break
+  }
+  return out
+}
+
+function parseAcpModes(
+  reply: Record<string, unknown> | undefined,
+  config: readonly ConfigOption[],
+): { availableModes: AgentModeDecl[]; currentModeId?: string } {
+  const modesObj = isRec(reply?.['modes']) ? reply!['modes'] : undefined
+  const rawList = Array.isArray(modesObj?.['availableModes'])
+    ? modesObj!['availableModes']
+    : Array.isArray(reply?.['availableModes'])
+      ? reply!['availableModes']
+      : undefined
+  const availableModes: AgentModeDecl[] = []
+  const seen = new Set<string>()
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (!isRec(item)) continue
+      const id = typeof item['id'] === 'string' && item['id'].trim() !== '' ? item['id'].trim().slice(0, 120) : ''
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      const label = typeof item['name'] === 'string' && item['name'].trim() !== ''
+        ? item['name'].trim().slice(0, 200)
+        : typeof item['label'] === 'string' && item['label'].trim() !== ''
+          ? item['label'].trim().slice(0, 200)
+          : id.slice(0, 200)
+      const description = typeof item['description'] === 'string' && item['description'].trim() !== ''
+        ? item['description'].trim().slice(0, 2_000)
+        : undefined
+      availableModes.push({ id, label, ...(description ? { description } : {}) })
+      if (availableModes.length >= 64) break
+    }
+  }
+  let currentModeId = typeof modesObj?.['currentModeId'] === 'string' && modesObj['currentModeId'].trim() !== ''
+    ? modesObj['currentModeId'].trim().slice(0, 120)
+    : typeof reply?.['currentModeId'] === 'string' && reply['currentModeId'].trim() !== ''
+      ? reply['currentModeId'].trim().slice(0, 120)
+      : undefined
+  const modeOpt = findOption(config, 'mode')
+  if (availableModes.length === 0 && modeOpt?.options) {
+    for (const o of modeOpt.options) {
+      const id = o.value.trim().slice(0, 120)
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      availableModes.push({ id, label: (o.name ?? id).slice(0, 200) })
+    }
+  }
+  if (!currentModeId && modeOpt?.currentValue) {
+    currentModeId = modeOpt.currentValue.trim().slice(0, 120) || undefined
+  }
+  return { availableModes, ...(currentModeId ? { currentModeId } : {}) }
+}
+
+function modesFromDialect(dialect: AcpDialectHooks | undefined): AgentModeDecl[] {
+  const pm = dialect?.permissionModes
+  if (!pm) return []
+  const out: AgentModeDecl[] = []
+  const seen = new Set<string>()
+  for (const id of [pm.read, pm.write, pm.full]) {
+    if (typeof id !== 'string' || !id.trim() || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: id })
+  }
+  return out
+}
 
 /** One `configOptions` entry the agent advertises (ACP session config: model / thought_level / mode …). */
 interface ConfigOption {
@@ -181,17 +286,24 @@ class AcpSession implements AdapterSession {
   running = false
   /** Suppress replayed `session/update` frames while `session/load` is re-attaching an existing session. */
   suppressReplay = false
+  pendingCommandsUpdate = false
+  pendingModeId: string | undefined
+  pendingModeEvent = false
   mode: PermissionTier = 'write'
   readonly pending = new Map<string, PendingAcpAnswer>()
   readonly calls = new Set<string>()
   model: string | undefined
   effort: string | undefined
   config: ConfigOption[] = []
+  commands: SlashCommandDecl[] = []
+  availableModes: AgentModeDecl[] = []
+  modeId: string | undefined
+  planMode = false
   private readonly host: AcpHost
 
   constructor(sessionId: string, host: AcpHost) {
     this.sessionId = sessionId
-    this.emitter = new DraftEmitter(sessionId)
+    this.emitter = new DraftEmitter(sessionId, Date.now, { bufferEarly: true })
     this.host = host
   }
 
@@ -209,7 +321,7 @@ class AcpSession implements AdapterSession {
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     this.emitter.emit({ kind: 'turn_started' })
-    const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised !== false)
+    const promptBlocks = buildAcpPromptBlocks(text, attachments, this.host.imageAdvertised === true)
     void this.host.peer().request('session/prompt', { sessionId: this.acpId, prompt: promptBlocks }, { timeoutMs: null }).then(
       (r) => {
         this.running = false
@@ -258,6 +370,64 @@ class AcpSession implements AdapterSession {
     return Promise.resolve(true)
   }
 
+  async listCommands(): Promise<CommandListResult> {
+    const cmds = this.commands.length > 0 ? this.commands : this.host.cachedCommands
+    const modes = this.availableModes.length > 0 ? this.availableModes : this.host.cachedModes
+    return {
+      commands: cmds,
+      ...(modes.length > 0 ? { modes } : {}),
+      planMode: this.planMode,
+      ...(this.modeId ? { modeId: this.modeId } : {}),
+      source: 'runtime',
+    }
+  }
+
+  async executeCommand(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult> {
+    if (this.dead) return { ok: false, error: 'ACP session is closed' }
+    const cmd = opts.command.trim().replace(/^\/+/, '')
+    const cleanArgs = opts.args?.trim() ?? ''
+    if (!cmd) return { ok: false, error: 'Command must not be empty' }
+
+    if (cmd === 'plan') {
+      const isFlag = !cleanArgs || /^(on|off|enter|exit|true|false)$/i.test(cleanArgs)
+      const nextPlan = !cleanArgs ? !this.planMode : isFlag ? /^(on|enter|true)$/i.test(cleanArgs) : true
+      const targetModeId = nextPlan ? this.host.resolvePlanModeId(this) : this.host.resolveDefaultModeId(this)
+      try {
+        await this.host.applyModeId(this, targetModeId)
+        if (!isFlag && cleanArgs) {
+          await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+        }
+        return {
+          ok: true,
+          handled: true,
+          planMode: this.planMode,
+          ...(this.modeId ? { modeId: this.modeId } : {}),
+          output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
+        }
+      } catch (err) {
+        const hasSlashPlan = this.commands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
+          || this.host.cachedCommands.some((c) => c.name === 'plan' || c.aliases?.includes('plan'))
+        if (hasSlashPlan) {
+          const slashText = cleanArgs ? `/plan ${cleanArgs}` : '/plan'
+          await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+          this.planMode = nextPlan
+          return { ok: true, handled: true, planMode: this.planMode }
+        }
+        return { ok: false, error: err instanceof Error ? err.message : 'Failed to toggle plan mode' }
+      }
+    }
+
+    const advertised = this.commands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
+      || this.host.cachedCommands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
+    if (advertised) {
+      const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
+      await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+      return { ok: true, handled: true }
+    }
+
+    return { ok: false, error: `Unknown ACP command: /${cmd}` }
+  }
+
   close(): Promise<void> {
     if (this.dead) return Promise.resolve()
     this.dead = true
@@ -299,6 +469,11 @@ class AcpHost {
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
   readonly sideAskCaptures = new Map<string, SideAskCapture>()
+  readonly commandProbeCaptures = new Map<string, { commands?: SlashCommandDecl[]; resolve?: () => void }>()
+  readonly earlySessionCommands = new Map<string, SlashCommandDecl[]>()
+  readonly earlySessionModes = new Map<string, string>()
+  cachedCommands: SlashCommandDecl[] = []
+  cachedModes: AgentModeDecl[] = []
   listed: Listed = { models: [], config: [] }
   forkAdvertised: boolean | undefined
   loadAdvertised = false
@@ -331,11 +506,11 @@ class AcpHost {
     this.cancelIdleReclaim()
     const ms = this.opts.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS
     if (ms <= 0) return
-    if (this.sessions.size > 0 || this.historyCaptures.size > 0 || this.sideAskCaptures.size > 0) return
+    if (this.sessions.size > 0 || this.historyCaptures.size > 0 || this.sideAskCaptures.size > 0 || this.commandProbeCaptures.size > 0) return
     if (!this.proc) return
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (this.sessions.size === 0 && this.historyCaptures.size === 0 && this.sideAskCaptures.size === 0) {
+      if (this.sessions.size === 0 && this.historyCaptures.size === 0 && this.sideAskCaptures.size === 0 && this.commandProbeCaptures.size === 0) {
         void this.close()
       }
     }, ms)
@@ -451,7 +626,7 @@ class AcpHost {
       this.deleteAdvertised = sessionCaps?.['delete'] !== undefined && sessionCaps['delete'] !== false
       this.closeAdvertised = sessionCaps?.['close'] !== undefined && sessionCaps['close'] !== false
       const promptCaps = isRec(caps?.['promptCapabilities']) ? caps!['promptCapabilities'] : undefined
-      this.imageAdvertised = promptCaps?.['image'] === true ? true : promptCaps?.['image'] === false ? false : undefined
+      this.imageAdvertised = promptCaps?.['image'] === true
 
       // Some ACP servers advertise models/configOptions directly on `initialize` (e.g. Grok / custom servers)
       this.rememberModels(init)
@@ -619,9 +794,198 @@ class AcpHost {
     const configId = mapping.configId ?? 'mode'
     try {
       await this.setOption(s, configId, nativeMode)
+      s.modeId = nativeMode
+      s.planMode = isPlanModeId(nativeMode)
     } catch {
       // Best-effort: older versions may not advertise mode switching
     }
+  }
+
+  resolvePlanModeId(s: AcpSession): string {
+    const modes = s.availableModes.length > 0 ? s.availableModes : this.cachedModes
+    const byId = modes.find((m) => isPlanModeId(m.id))
+    if (byId) return byId.id
+    const byLabel = modes.find((m) => /plan/i.test(m.label))
+    if (byLabel) return byLabel.id
+    const opt = findOption(s.config, 'mode')?.options?.find((o) => isPlanModeId(o.value))
+    if (opt) return opt.value
+    const dialectRead = this.opts.dialect?.permissionModes?.read
+    if (dialectRead) return dialectRead
+    return 'plan'
+  }
+
+  resolveDefaultModeId(s: AcpSession): string {
+    const modes = s.availableModes.length > 0 ? s.availableModes : this.cachedModes
+    const dialectMode = this.opts.dialect?.permissionModes?.[s.mode]
+    if (dialectMode && !isPlanModeId(dialectMode)) return dialectMode
+    for (const pref of ['default', 'code', 'auto', 'write', 'acceptEdits', 'autoEdit', 'yolo']) {
+      const m = modes.find((x) => x.id === pref)
+      if (m) return m.id
+    }
+    const nonPlan = modes.find((m) => !isPlanModeId(m.id))
+    if (nonPlan) return nonPlan.id
+    const opt = findOption(s.config, 'mode')?.options?.find((o) => !isPlanModeId(o.value))
+    if (opt) return opt.value
+    return dialectMode ?? 'default'
+  }
+
+  async applyModeId(s: AcpSession, modeId: string): Promise<void> {
+    if (!s.acpId || s.dead) return
+    const rpc = this.peer()
+    const modeOpt = findOption(s.config, 'mode')
+    const preferSetMode = s.availableModes.length > 0 || modeOpt === undefined
+    let applied = false
+    if (preferSetMode) {
+      try {
+        await rpc.request('session/set_mode', { sessionId: s.acpId, modeId }, { timeoutMs: 15_000 })
+        applied = true
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String((err as { message?: unknown } | undefined)?.message ?? '')
+        const code = (err as { code?: unknown } | undefined)?.code
+        if (code !== -32601 && !/method not found/i.test(msg)) {
+          throw err
+        }
+      }
+    }
+    if (!applied) {
+      const reply = (await rpc.request(
+        'session/set_config_option',
+        { sessionId: s.acpId, configId: modeOpt?.id ?? 'mode', value: modeId },
+        { timeoutMs: 15_000 },
+      )) as Record<string, unknown> | undefined
+      const next = configOptionsOf(reply?.['configOptions'])
+      if (next.length > 0) {
+        s.config = next
+        this.listed.config = next
+      }
+    }
+    const nextPlan = isPlanModeId(modeId)
+    if (s.modeId !== modeId || s.planMode !== nextPlan) {
+      s.modeId = modeId
+      s.planMode = nextPlan
+      s.emitter.emit({ kind: 'mode_changed', modeId, planMode: nextPlan })
+    }
+  }
+
+  async probeCommandsIfNeeded(cwd?: string): Promise<void> {
+    for (const s of this.sessions) {
+      if (!s.dead && (s.commands.length > 0 || s.availableModes.length > 0)) {
+        if (s.commands.length > 0) this.cachedCommands = s.commands
+        if (s.availableModes.length > 0) this.cachedModes = s.availableModes
+        return
+      }
+    }
+    if (this.cachedCommands.length > 0) return
+    if (this.opts.agentSpec?.keepsEverySession) {
+      if (this.cachedModes.length === 0) this.cachedModes = modesFromDialect(this.opts.dialect)
+      return
+    }
+    let probeId: string | undefined
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const rpc = await this.ensure()
+      const reply = (await rpc.request(
+        'session/new',
+        { cwd: cwd ?? this.opts.defaultCwd ?? process.cwd(), mcpServers: [] },
+        { timeoutMs: 25_000 },
+      )) as Record<string, unknown> | undefined
+      this.rememberModels(reply)
+      const config = configOptionsOf(reply?.['configOptions'])
+      const { availableModes } = parseAcpModes(reply, config)
+      if (availableModes.length > 0) this.cachedModes = availableModes
+      probeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
+      if (probeId) {
+        const early = this.earlySessionCommands.get(probeId)
+        this.earlySessionCommands.delete(probeId)
+        if (early && early.length > 0) {
+          this.cachedCommands = early
+        } else {
+          const cap: { commands?: SlashCommandDecl[]; resolve?: () => void } = {}
+          const arrived = new Promise<void>((resolve) => {
+            cap.resolve = resolve
+            timer = setTimeout(resolve, 500)
+            timer.unref()
+          })
+          this.commandProbeCaptures.set(probeId, cap)
+          await arrived
+          clearTimeout(timer)
+          this.commandProbeCaptures.delete(probeId)
+          if (cap.commands && cap.commands.length > 0) {
+            this.cachedCommands = cap.commands
+          }
+        }
+        if (this.deleteAdvertised) {
+          await rpc.request('session/delete', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+        } else if (this.closeAdvertised) {
+          await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+        }
+      }
+    } catch {
+      clearTimeout(timer)
+      if (probeId) this.commandProbeCaptures.delete(probeId)
+    } finally {
+      this.scheduleIdleReclaim()
+    }
+  }
+
+  private handleSessionMetaUpdate(s: AcpSession | undefined, sid: string, u: Record<string, unknown>): boolean {
+    const kind = u['sessionUpdate']
+    if (kind === 'available_commands_update') {
+      const cmds = normalizeAcpCommands(u['availableCommands'])
+      const probe = this.commandProbeCaptures.get(sid)
+      if (probe) {
+        probe.commands = cmds
+        probe.resolve?.()
+        return true
+      }
+      if (s) {
+        s.commands = cmds
+        if (s.suppressReplay) {
+          s.pendingCommandsUpdate = true
+        } else {
+          this.cachedCommands = cmds
+          s.emitter.emit({
+            kind: 'commands_updated',
+            commands: cmds,
+            ...(s.availableModes.length > 0 ? { modes: s.availableModes } : {}),
+          })
+        }
+        return true
+      }
+      this.earlySessionCommands.set(sid, cmds)
+      if (this.earlySessionCommands.size > 32) {
+        const oldest = this.earlySessionCommands.keys().next().value
+        if (oldest !== undefined) this.earlySessionCommands.delete(oldest)
+      }
+      this.cachedCommands = cmds
+      return true
+    }
+    if (kind === 'current_mode_update') {
+      const currentModeId = typeof u['currentModeId'] === 'string' && u['currentModeId'].trim() !== ''
+        ? u['currentModeId'].trim().slice(0, 120)
+        : undefined
+      if (s && currentModeId) {
+        if (s.suppressReplay) {
+          s.pendingModeId = currentModeId
+          s.pendingModeEvent = true
+        } else {
+          const nextPlan = isPlanModeId(currentModeId)
+          if (s.modeId !== currentModeId || s.planMode !== nextPlan) {
+            s.modeId = currentModeId
+            s.planMode = nextPlan
+            s.emitter.emit({ kind: 'mode_changed', modeId: currentModeId, planMode: nextPlan })
+          }
+        }
+      } else if (currentModeId) {
+        this.earlySessionModes.set(sid, currentModeId)
+        if (this.earlySessionModes.size > 32) {
+          const oldest = this.earlySessionModes.keys().next().value
+          if (oldest !== undefined) this.earlySessionModes.delete(oldest)
+        }
+      }
+      return true
+    }
+    return false
   }
 
   private captureHistoryUpdate(cap: HistoryCapture, u: Record<string, unknown>): void {
@@ -771,13 +1135,20 @@ class AcpHost {
     }
 
     const s = this.byAcpId(sid)
+    if (this.handleSessionMetaUpdate(s, sid, u)) return
     if (s === undefined) return
 
     // Suppress historical replay frames while `session/load` attaches an already-imported live session
     if (s.suppressReplay) {
       if (u['sessionUpdate'] === 'config_option_update') {
         const next = configOptionsOf(u['configOptions'])
-        if (next.length > 0) { s.config = next; this.listed.config = next }
+        if (next.length > 0) {
+          s.config = next
+          const modeVal = findOption(next, 'mode')?.currentValue?.trim()
+          if (modeVal) {
+            s.pendingModeId = modeVal.slice(0, 120)
+          }
+        }
       }
       return
     }
@@ -895,6 +1266,16 @@ class AcpHost {
         if (model !== undefined && model !== s.model) { s.model = model; s.emitter.emit({ kind: 'model', model }) }
         const effort = (findOption(next, 'thought_level') ?? findOption(next, 'effort'))?.currentValue
         if (effort !== undefined && effort !== s.effort) { s.effort = effort; s.emitter.emit({ kind: 'effort', effort }) }
+        const modeVal = findOption(next, 'mode')?.currentValue?.trim()
+        if (modeVal) {
+          const clean = modeVal.slice(0, 120)
+          const nextPlan = isPlanModeId(clean)
+          if (clean !== s.modeId || nextPlan !== s.planMode) {
+            s.modeId = clean
+            s.planMode = nextPlan
+            s.emitter.emit({ kind: 'mode_changed', modeId: clean, planMode: nextPlan })
+          }
+        }
         break
       }
       case 'compaction_update': {
@@ -1132,7 +1513,23 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         transport: 'acp',
         contextUsage: true,
         approvalEnforcement: true,
+        commands: true,
+        planMode: true,
+        ...(host.imageAdvertised !== undefined ? { imagePrompts: host.imageAdvertised } : {}),
         ...(options.dialectId ? { dialect: options.dialectId } : {}),
+      }
+    },
+    async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
+      if (opts?.sessionId) {
+        const active = [...host.sessions].find((s) => s.sessionId === opts.sessionId && !s.dead)
+        if (active) return active.listCommands()
+      }
+      await host.probeCommandsIfNeeded(opts?.cwd)
+      const modes = host.cachedModes.length > 0 ? host.cachedModes : modesFromDialect(options.dialect)
+      return {
+        commands: host.cachedCommands,
+        ...(modes.length > 0 ? { modes } : {}),
+        source: 'runtime',
       }
     },
     async listSessions(cwd?: string): Promise<EngineSessionMeta[]> {
@@ -1277,9 +1674,19 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         host.scheduleIdleReclaim()
       }
     },
-    async configure(opts: { sessionId: string; model?: string | null; effort?: string | null }): Promise<unknown> {
+    async configure(opts: ConfigureSessionOptions): Promise<unknown> {
       const s = [...host.sessions].find((x) => x.sessionId === opts.sessionId)
       if (!s || s.dead) return { hotSwitched: false }
+      if (opts.permissionMode !== undefined) {
+        await host.applyPermissionMode(s, opts.permissionMode)
+      }
+      if (opts.modeId !== undefined) {
+        const target = opts.modeId === null ? host.resolveDefaultModeId(s) : opts.modeId
+        await host.applyModeId(s, target)
+      } else if (opts.planMode !== undefined) {
+        const target = opts.planMode === true ? host.resolvePlanModeId(s) : host.resolveDefaultModeId(s)
+        await host.applyModeId(s, target)
+      }
       if (opts.model && opts.model !== 'default' && opts.model !== s.model) {
         await host.setOption(s, 'model', opts.model)
         s.model = opts.model
@@ -1288,13 +1695,19 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         await host.setOption(s, 'thought_level', opts.effort)
         s.effort = opts.effort
       }
-      return { hotSwitched: true }
+      return {
+        hotSwitched: true,
+        planMode: s.planMode,
+        ...(s.modeId ? { modeId: s.modeId } : {}),
+        ...(s.availableModes.length > 0 ? { availableModes: s.availableModes } : {}),
+      }
     },
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const rpc = await host.ensure()
       const s = new AcpSession(opts.sessionId, host)
       s.mode = opts.mode ?? 'write'
       let reply: Record<string, unknown> | undefined
+      let loadedExisting = false
       if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
         const method = host.resumeAdvertised ? 'session/resume' : 'session/load'
         // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
@@ -1306,9 +1719,22 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         try {
           reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
           s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
+          loadedExisting = true
         } catch {
           host.sessions.delete(s)
           s.acpId = undefined
+          s.commands = []
+          s.pendingCommandsUpdate = false
+          s.pendingModeId = undefined
+          s.pendingModeEvent = false
+          s.modeId = undefined
+          s.planMode = false
+          s.availableModes = []
+          s.config = []
+          if (opts.engineRef) {
+            host.earlySessionCommands.delete(opts.engineRef)
+            host.earlySessionModes.delete(opts.engineRef)
+          }
           reply = undefined
         } finally {
           s.suppressReplay = false
@@ -1325,13 +1751,79 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         s.acpId = String(reply['sessionId'])
       }
       host.rememberModels(reply)
-      s.config = configOptionsOf(reply?.['configOptions'])
+      const replyConfig = configOptionsOf(reply?.['configOptions'])
+      if (replyConfig.length > 0) {
+        s.config = replyConfig
+      } else if (loadedExisting && s.config.length > 0) {
+        host.listed.config = s.config
+      }
       s.model = findOption(s.config, 'model')?.currentValue
       s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
+      const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
+      if (availableModes.length > 0) {
+        s.availableModes = availableModes
+        host.cachedModes = availableModes
+      } else if (host.cachedModes.length === 0) {
+        const dModes = modesFromDialect(options.dialect)
+        if (dModes.length > 0) host.cachedModes = dModes
+      }
+      if (s.pendingModeId) {
+        const pendingModeId = s.pendingModeId
+        const shouldEmit = s.pendingModeEvent
+        s.pendingModeId = undefined
+        s.pendingModeEvent = false
+        const nextPlan = isPlanModeId(pendingModeId)
+        if (s.modeId !== pendingModeId || s.planMode !== nextPlan) {
+          s.modeId = pendingModeId
+          s.planMode = nextPlan
+          if (shouldEmit) {
+            s.emitter.emit({ kind: 'mode_changed', modeId: pendingModeId, planMode: nextPlan })
+          }
+        }
+      }
+      if (currentModeId && !s.modeId) {
+        s.modeId = currentModeId
+        s.planMode = isPlanModeId(currentModeId)
+      }
+      const earlyMode = host.earlySessionModes.get(s.acpId)
+      if (earlyMode) {
+        host.earlySessionModes.delete(s.acpId)
+        s.modeId = earlyMode
+        s.planMode = isPlanModeId(earlyMode)
+      }
+      const earlyCmds = host.earlySessionCommands.get(s.acpId)
+      if (earlyCmds) {
+        host.earlySessionCommands.delete(s.acpId)
+        s.commands = earlyCmds
+        host.cachedCommands = earlyCmds
+      }
+      if (loadedExisting && s.commands.length > 0) {
+        host.cachedCommands = s.commands
+      }
+      if (s.pendingCommandsUpdate) {
+        s.pendingCommandsUpdate = false
+        s.emitter.emit({
+          kind: 'commands_updated',
+          commands: s.commands,
+          ...(s.availableModes.length > 0 ? { modes: s.availableModes } : {}),
+        })
+      }
       host.sessions.add(s)
 
-      // Apply permission mode via ACP mode/config_option when dialect defines mode mappings
-      await host.applyPermissionMode(s, s.mode)
+      // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId)
+      if (opts.modeId) {
+        await host.applyModeId(s, opts.modeId).catch(() => undefined)
+      } else if (opts.planMode === true) {
+        await host.applyModeId(s, host.resolvePlanModeId(s)).catch(() => undefined)
+      } else if (opts.planMode === false) {
+        if (s.planMode) {
+          await host.applyModeId(s, host.resolveDefaultModeId(s)).catch(() => undefined)
+        } else if (!loadedExisting || !s.modeId) {
+          await host.applyPermissionMode(s, s.mode)
+        }
+      } else if (!loadedExisting || !s.modeId) {
+        await host.applyPermissionMode(s, s.mode)
+      }
 
       if (opts.model !== undefined && opts.model !== 'default' && opts.model !== s.model) {
         try {

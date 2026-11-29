@@ -23,6 +23,7 @@ export const DEFAULT_KINDS: Record<string, KindRule> = {
   weekly_review: { enabled: true },
   monthly_review: { enabled: true },
   report_handoff: { enabled: true },
+  project_escalation: { enabled: true, cooldownSec: 60 },
   reminder_due: { enabled: true, leadMin: 0 },
   todo_due: { enabled: true, leadMin: 1440 },
   calendar_soon: { enabled: true, leadMin: 15 },

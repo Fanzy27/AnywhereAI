@@ -6,7 +6,7 @@
  */
 import { existsSync, readFileSync, appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
+import { SessionEventDraftSchema, utf8ByteLength, type SessionEventDraft } from '@anywhereai/protocol'
 import { writeFileAtomic } from '../fsutil.ts'
 
 export interface OutboxEntry { sessionId: string; draft: SessionEventDraft }
@@ -77,14 +77,19 @@ export class Outbox {
     if (dropped > 0) { this.droppedCount += dropped; this.rewrite() }
   }
 
-  /** Next batch (same session, in order) up to `max` entries without removing it. */
-  nextBatch(max: number): { sessionId: string; drafts: SessionEventDraft[] } | undefined {
+  /** Next batch (same session, in order) up to `max` entries and optional UTF-8 JSON byte budget without removing it. */
+  nextBatch(max: number, maxBytes?: number): { sessionId: string; drafts: SessionEventDraft[] } | undefined {
     const first = this.entries[0]
-    if (first === undefined) return undefined
+    if (first === undefined || max <= 0) return undefined
     const drafts: SessionEventDraft[] = []
+    let bytes = 2 // JSON array brackets `[]`
     for (const e of this.entries) {
       if (e.sessionId !== first.sessionId) break
+      const itemBytes = maxBytes !== undefined ? utf8ByteLength(JSON.stringify(e.draft)) : 0
+      const nextBytes = bytes + itemBytes + (drafts.length > 0 ? 1 : 0)
+      if (maxBytes !== undefined && drafts.length > 0 && nextBytes > maxBytes) break
       drafts.push(e.draft)
+      bytes = nextBytes
       if (drafts.length >= max) break
     }
     return { sessionId: first.sessionId, drafts }

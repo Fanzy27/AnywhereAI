@@ -36,6 +36,40 @@ export const REPORT_KIND_LABEL: Record<ReportKind, string> = {
   monthly_review: '月复盘',
 }
 
+interface ReportBriefSpec {
+  lengthRange: string
+  structure: string
+  exclude: string
+}
+
+export const REPORT_BRIEF_SPEC: Record<ReportKind, ReportBriefSpec> = {
+  morning_brief: {
+    lengthRange: '200–450 字',
+    structure: '一句话加粗今日主线 → 最紧的 2–4 项到期/逾期/日程（每条 1–2 句短句） → 需拍板事项（如有，最多 3 条）',
+    exclude: '不复述昨日已完成细节、不展开无截止琐事或长方案、不编造逐小时日程表；无会无提醒用一句话带过',
+  },
+  evening_brief: {
+    lengthRange: '250–550 字',
+    structure: '一句话加粗今日结论 → 3–5 条核心完成与未完阻塞（每条 1–2 句短句） → 明日第一步与需拍板事项（最多 3 条）',
+    exclude: '详细背景、排错命令与完整过程留在日记里，简报只保留结论、影响与行动项',
+  },
+  daily_digest: {
+    lengthRange: '250–600 字',
+    structure: '一句话加粗今日主线结论 → 3–5 条关键进展/阻塞（每条 1–2 句短句） → 需拍板或明日第一步（最多 3 条） → 已更新文档链接',
+    exclude: '详细来龙去脉、完整技术方案、命令行参数、排错过程、已放行/跳过的群聊噪声明细及完整会话列表全部沉淀在日记与详情文档里，简报绝不照搬',
+  },
+  weekly_review: {
+    lengthRange: '400–800 字',
+    structure: '一句话加粗本周主线 → 3–5 条核心成果/项目变化 → 1–3 条卡点与下周主线 → 复盘文档链接',
+    exclude: '不写逐日流水账，具体数据与过程细节留在周复盘文档中',
+  },
+  monthly_review: {
+    lengthRange: '400–800 字',
+    structure: '一句话加粗本月主线 → 3–5 条阶段性里程碑与趋势 → 1–3 条瓶颈与下月优先级 → 复盘文档链接',
+    exclude: '不写逐周逐日流水账，展开细节留在月复盘文档中',
+  },
+}
+
 export interface PriorReportContext {
   reportKind: ReportKind
   headline: string | null
@@ -72,27 +106,39 @@ function renderPriorReports(priors: PriorReportContext[] | undefined): string {
   return parts.join('\n\n')
 }
 
+function morningToolNote(): string {
+  return [
+    '## 工具使用指引（轻查快报）',
+    '- **文档阅读（只读）**：用原生 `read` / `glob` / `grep` 查阅 Vault 文档（`inbox/tasks`、`calendar/*`、昨日/今日日记及关键待办详情），禁止写入或使用 shell。',
+    '- **任务与提醒核对**：结合 `task_list`、`reminder_list`、`candidates_pending` 核对今日待办、提醒与待确认项即可；早间简报**无需**逐一翻查历史会话原文，仅在某条高优阻塞项确实缺少状态结论时按需点查。',
+  ].join('\n')
+}
+
 function drilldownNote(): string {
   return [
     '## 工具与下钻指引',
-    '- **会话探索**：下方会话简报已覆盖本周期全部 Agent 与全部会话；凡标注折叠/压缩或涉及关键细节的会话，可直接调用 `session_outline(session)` 看每轮目录、`session_read(session, turn=..., char_offset=...)` 分页读完整正文或 `session_read(session, call_id=...)` 查工具输入输出、`session_grep(pattern=...)` 跨会话搜索。',
-    '- **文档阅读与写入**：用原生 `read` / `glob` / `grep` 读 Vault 文档；写文档时**只能**用原生 `write` / `edit` / `apply_patch`（限 Vault 内），严禁使用 shell。',
+    '- **会话探索与项目折叠规则**：下方会话简报已覆盖本周期全部 Agent 与全部会话——其中带 **`[托管折叠]`** 的托管项目已默认折叠为「项目管家摘要 + 最新实时状态 + 1 行/会话极简清单」（覆盖全部子会话），带 **`[纯目录项目 · 不折叠]`** 的无管家项目不做折叠、直接展示完整 4-tier 摘要。凡标注折叠/压缩或涉及关键细节的会话，可直接调用 `session_outline(session)` 看每轮目录、`session_read(session, turn=..., char_offset=...)` 分页读完整正文或 `session_read(session, call_id=...)` 查工具输入输出、`session_grep(pattern=...)` 跨会话搜索。',
+    '- **文档阅读与写入**：用原生 `read` / `glob` / `grep` 读 Vault 文档；写文档时**只能**用原生 `write` / `edit` / `apply_patch`（限 Vault 内），严禁使用 shell。若托管项目的项目管家已同步更新关联项目文档，注意核对去重，绝不重复写入。',
     '- **任务与待办核对**：可结合 `task_list`、`reminder_list`、`candidates_pending`、`source_windows_list` 补充上下文。',
   ].join('\n')
 }
 
 function deliverRequirement(runId: string, reportKind: ReportKind, targetDocPath: string, readOnly: boolean): string {
   const label = REPORT_KIND_LABEL[reportKind]
+  const spec = REPORT_BRIEF_SPEC[reportKind]
   return [
     `## 交付要求（必须调用 \`report_deliver\`，严禁省略）`,
-    `完成${readOnly ? '整理' : 'Vault 文档更新'}后，**必须**调用一次 MCP 工具 \`report_deliver\`：`,
+    readOnly
+      ? `完成盘点后，**必须**调用一次 MCP 工具 \`report_deliver\` 交付面向聊天快读的精炼简报：`
+      : `**文档存档与聊天简报明确分层**：完整来龙去脉、技术参数、排错过程与会话清单写入 Vault 文档（如 \`${targetDocPath}\`）；完成 Vault 文档更新后，**必须**调用一次 MCP 工具 \`report_deliver\`，交付一份给用户在聊天窗口 30 秒扫完的精炼简报（**绝不要把整篇文档再抄一遍**）：`,
     `- \`run_id\`: \`"${runId}"\``,
-    `- \`headline\`: 一句话精准概括本次${label}的核心结论（不超过 120 字）`,
-    `- \`handoff_markdown\`: **充分、结构清晰、可直接给用户阅读的完整简报**（建议 400–3,000 字，最多 16,000 字）。Super Agent 会直接依据这份内容向用户详细转述，因此**绝不能只写两三句话敷衍**！每个重要事项都要说清来龙去脉、具体结果、关键数字/结论以及需要用户关注的下一步；引用已更新文档时写 \`[[路径|标题]]\`，不要贴裸文件路径或内部 session_id。`,
-    `- \`docs_updated\`: ${readOnly ? '传空数组 `[]`（本次为只读简报，禁止修改文档）' : `本次实际创建或更新的 Vault 文档列表 \`[{ path, title, change_summary }]\`（至少包含 \`${targetDocPath}\` 如已写入，以及任何顺手同步的项目文档）`}`,
-    `- \`key_highlights\`: 3–8 条最值得用户记住的亮点/进展/风险`,
-    `- \`follow_ups\`: 后续待跟进事项列表（可含负责人/截止时间/关联文档）`,
-    `- \`needs_user_decision\`: 需要用户拍板或确认的事项列表（无则空数组）`,
+    `- \`headline\`: 一句话精准概括本次${label}的核心结论（不超过 80 字，同时用作通知摘要）`,
+    `- \`handoff_markdown\`: **简洁、结论前置、可直接给用户阅读的聊天简报（建议 ${spec.lengthRange}，一屏内 30 秒扫完）**。结构建议：${spec.structure}。既不能敷衍成“已完成，请看日记”两句话，也**绝不能写成千字长文**；${spec.exclude}；引用已更新或详情文档时写 \`[[路径|标题]]\` 引导按需展开，不要贴裸文件路径、内部 session_id 或工具名。`,
+    `- \`docs_updated\`: ${readOnly ? '传空数组 `[]`（本次为只读简报，禁止修改文档）' : `本次实际创建或更新的 Vault 文档列表 \`[{ path, title, change_summary }]\`（\`change_summary\` 一句话概括；至少包含 \`${targetDocPath}\` 如已写入，以及任何顺手同步的项目文档）`}`,
+    `- \`key_highlights\`: 精简元数据（2–5 条，每条一句话 ≤ 50 字，供系统索引，无需长篇展开）`,
+    `- \`follow_ups\`: 精简元数据（0–5 条真正待跟进事项，每条一句话）`,
+    `- \`needs_user_decision\`: 真正需要用户明确拍板或回复的事项（0–4 条，每条一句话，无则传 \`[]\`）`,
+    `- 调用完 \`report_deliver\` 后，本工作会话的收尾回复只需 2–3 句简要说明已处理文档与交付完成即可，无需把简报正文再复述一遍。`,
   ].join('\n')
 }
 
@@ -114,14 +160,14 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
       '',
       '## 任务目标',
       `1. **严格只读，不要修改任何文档（尤其不要创建或编辑 \`${todayPath}\` 或任何 journal/projects 文档）。**`,
-      `2. 用原生 \`read\` 补读 \`journal/AGENTS.md\`、今天/昨天日记（若下方已折叠）、\`inbox/tasks\` 以及近期日程文档（\`calendar/*\`），结合 \`reminder_list\`、\`task_list\`、\`candidates_pending\` 盘点今天（${date}）的全局安排。`,
-      '3. 在 `report_deliver` 的 `handoff_markdown` 中交出一份**清晰、信息充分、拿来就能开始一天工作**的早间简报：',
+      `2. 用原生 \`read\` 补读 \`inbox/tasks\`、近期日程文档（\`calendar/*\`）与昨天/今天日记（若下方已折叠），结合 \`reminder_list\`、\`task_list\`、\`candidates_pending\` 快速盘点今天（${date}）的安排。`,
+      '3. 在 `report_deliver` 的 `handoff_markdown` 中交出一份**简洁、结论前置、30 秒扫完（建议 200–450 字）**的早间简报：',
       '   - 先用一句话加粗给出今日主线重点；',
-      '   - 按优先级分点梳理今天到期、已逾期和最关键的推进项（注明背景、截止时间和相关项目 `[[路径|标题]]`）；',
-      '   - 列出今日日程/定时提醒与昨日遗留待收尾事项；',
-      '   - 若有待用户拍板的候选/待确认事项单独标出；若今天确实轻松无紧要事，也简洁说明整体状态并给出轻量建议。',
+      '   - 按优先级分点只列今天最紧的 **2–4 项**（已逾期、今天/近两天到期、今日日程），每条 1–2 句短句，关联详情文档用 `[[路径|标题]]`（不要把详情文档里的长方案搬进简报）；',
+      '   - 若有待用户拍板事项单独列出（最多 3 条，一条一行）；',
+      '   - 今日无会无提醒用一句话带过，不要罗列所有无截止琐事、不要复述昨日已完成细节或整周历史、不要编造逐小时时间表；若今天确实轻松无紧要事，2–3 句轻量说明即可。',
       '',
-      drilldownNote(),
+      morningToolNote(),
       '',
       deliverRequirement(runId, reportKind, targetDocPath, true),
       '',
@@ -164,8 +210,8 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
     const sections = [
       `[报告员任务 · ${label} · ${date}（时区 ${timezone}）]`,
       isEvening
-        ? `现在是今日（${date}）晚间收尾阶段。如果本会话今天上午已做过早间简报，请自然对照早间重点核盘：哪些完成了、哪些推进了一半、哪些需要顺延到明天。`
-        : `现在是今日（${date}）每日日报阶段。请综合全天所有设备与 Agent 的真实会话进展（并承接本会话今日早间/晚间已有脉络，避免重复），为没有逐一盯盘的用户沉淀一份清晰易懂的完整日报。`,
+        ? `现在是今日（${date}）晚间收尾阶段。如果本会话今天上午已做过早间简报，请自然对照早间重点核盘：哪些完成了、哪些推进了一半、哪些需要顺延到明天。完整记录写入今日日记，交付给主助理的聊天简报保持精炼易读。`
+        : `现在是今日（${date}）每日日报阶段。请综合全天所有设备与 Agent 的真实会话进展（并承接本会话今日早间/晚间已有脉络，避免重复）：完整上下文与细节沉淀到今日日记文档中，交付给主助理的聊天简报控制在 250–600 字、让用户 30 秒看懂今日全局。`,
       '',
       '## 文档写作与去重规范（严格遵守）',
       `1. **先读后写**：修改文档前用原生 \`read\` 完整读取根 \`AGENTS.md\`、\`journal/AGENTS.md\` 与目标日记 \`${todayPath}\`（存在时）。`,
@@ -223,7 +269,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
 
     const sections = [
       `[报告员任务 · 周复盘 · ${weekKey}（${weekDates[0]} 至 ${weekDates[6]}，时区 ${timezone}）]`,
-      `这是一个独立的周复盘报告工作会话。请综合本周 7 天的日记、全量 Agent 会话轨迹、任务/待办状态与项目文档，为用户生成一份高质量的周复盘并交付充分的转述简报。`,
+      `这是一个独立的周复盘报告工作会话。请综合本周 7 天的日记、全量 Agent 会话轨迹、任务/待办状态与项目文档，在复盘文档中沉淀完整周复盘，并通过 \`report_deliver\` 交付简洁易读（400–800 字）的聊天简报。`,
       '',
       '## 文档写作与去重规范',
       `1. 先用原生 \`read\` 读取根 \`AGENTS.md\`、\`journal/AGENTS.md\` 与目标周复盘 \`${targetPath}\`（若已存在），必要时用原生 \`read\` 查阅关键项目文档或被折叠的日记全文。`,
@@ -293,7 +339,7 @@ export async function buildReportWorkerPrompt(input: BuildReportPromptInput): Pr
 
   const sections = [
     `[报告员任务 · 月复盘 · ${ym}（${monthDates[0]} 至 ${monthDates[monthDates.length - 1]}，时区 ${timezone}）]`,
-    `这是一个独立的月复盘报告工作会话。请综合本月的周复盘、全月日记、项目演进、待办完成度与全月会话轨迹，为用户沉淀一份高屋建瓴又有据可查的月度复盘，并交付充分的转述简报。`,
+    `这是一个独立的月复盘报告工作会话。请综合本月的周复盘、全月日记、项目演进、待办完成度与全月会话轨迹，在复盘文档中沉淀完整月度复盘，并通过 \`report_deliver\` 交付简洁易读（400–800 字）的聊天简报。`,
     '',
     '## 文档写作与去重规范',
     `1. 先用原生 \`read\` 读取根 \`AGENTS.md\`、\`journal/AGENTS.md\` 与目标月复盘 \`${targetPath}\`（若已存在），按需原生 \`read\` 重要项目文档或具体某日日记。`,
@@ -339,17 +385,22 @@ export interface HandoffWakeInput {
   needsUserDecision: string[]
 }
 
-/** Build the rich `report_handoff` wake text handed to Super Agent for user presentation. */
+/** Build the concise, non-duplicated `report_handoff` wake text handed to Super Agent for user presentation. */
 export function buildReportHandoffWakeText(input: HandoffWakeInput): string {
   const label = REPORT_KIND_LABEL[input.reportKind]
+  const spec = REPORT_BRIEF_SPEC[input.reportKind]
   const chip = input.workerSessionId
     ? `[[worker:${input.workerSessionId}|查看本次${label}工作过程]]`
     : ''
   const docsBlock = input.docsUpdated.length === 0
     ? '（本次未修改文档）'
     : input.docsUpdated.map((d) => `- [[${d.path}|${d.title || d.path}]]${d.change_summary ? `：${d.change_summary}` : ''}`).join('\n')
-  const hlBlock = input.keyHighlights.length > 0 ? input.keyHighlights.map((x) => `- ${x}`).join('\n') : ''
-  const fuBlock = input.followUps.length > 0 ? input.followUps.map((x) => `- ${x}`).join('\n') : ''
+  const handoff = input.handoffMarkdown.trim().slice(0, 16_000)
+  // Avoid duplicating key_highlights / follow_ups when handoffMarkdown already carries the briefing body;
+  // only fall back to them if handoffMarkdown is unexpectedly sparse (< 80 chars).
+  const needFallbackMeta = handoff.length < 80
+  const hlBlock = needFallbackMeta && input.keyHighlights.length > 0 ? input.keyHighlights.map((x) => `- ${x}`).join('\n') : ''
+  const fuBlock = needFallbackMeta && input.followUps.length > 0 ? input.followUps.map((x) => `- ${x}`).join('\n') : ''
   const decBlock = input.needsUserDecision.length > 0 ? input.needsUserDecision.map((x) => `- ${x}`).join('\n') : ''
 
   const lines = [
@@ -357,20 +408,21 @@ export function buildReportHandoffWakeText(input: HandoffWakeInput): string {
     `核心结论：${input.headline}`,
     ...(chip ? [`工作过程浮窗链接（请保留在回复末尾，方便用户随时点开查看完整分析过程）：${chip}`] : []),
     '',
-    '## 转述要求（重要）',
-    `1. 报告员已经完成了本次${label}的收集、核对与文档更新，请直接把下面有价值的完整信息用自然、清晰、结构化的中文呈现给用户。`,
-    '2. **禁止把整份报告重新压缩成两三句话敷衍了事**：保留每个关键进展的背景、结果、待办/风险与需要用户拍板的点，让没看会话的用户单看你的消息就能完全明白今天/本周期发生了什么。',
-    '3. 引用已更新文档时使用 `[[路径|标题]]` 链接；不要在正文里泄露内部 `run_id`、工具名或裸文件路径。',
-    ...(chip ? [`4. 在回复末尾附上 \`${chip}\` 让用户可一键浮窗查看报告员的工作轨迹。`] : []),
+    '## 转述要求（重要：简洁可读，宁精勿长）',
+    `1. **篇幅与结构（目标 ${spec.lengthRange}，一屏 30 秒扫完）**：直接给用户输出自然、结论前置、易扫读的聊天简报（${spec.structure}）；每条用 1–2 句短句说清结果或影响，避免大段文字墙。`,
+    `2. **把握好度——既不敷衍、也不照搬长文**：不要缩成“已完成，请看日记”两句话，但也**绝不要**把整篇日记或长方案原样搬进聊天（${spec.exclude}）；细节留在文档里，用 \`[[路径|标题]]\` 引导用户按需点开。`,
+    '3. **主动精简与去重**：若下方报告员简报偏长、分段过碎或与待拍板项重复，请直接浓缩合并；若今天早些时候你已在对话里向用户汇报过相同背景，不要整段重讲，只衔接新变化与当前行动项。无需为了扩写再去读文档库。',
+    '4. **去技术化**：引用已更新或详情文档时使用 `[[路径|标题]]`；正文不要泄露内部 `run_id`、工具名、裸文件路径或内部状态词。',
+    ...(chip ? [`5. 在回复末尾附上 \`${chip}\` 让用户可一键浮窗查看报告员的工作轨迹。`] : []),
     '',
     '## 已更新的文档',
     docsBlock,
     '',
-    '## 报告员交付正文',
-    input.handoffMarkdown.slice(0, 16_000),
-    ...(hlBlock ? ['', '## 核心亮点 / 重点', hlBlock] : []),
-    ...(fuBlock ? ['', '## 待跟进事项', fuBlock] : []),
-    ...(decBlock ? ['', '## 需要用户确认 / 拍板', decBlock] : []),
+    '## 报告员交付简报',
+    handoff,
+    ...(hlBlock ? ['', '## 补充重点（仅在简报过短时合并）', hlBlock] : []),
+    ...(fuBlock ? ['', '## 补充待跟进（仅在简报过短时合并）', fuBlock] : []),
+    ...(decBlock ? ['', '## 需要用户确认 / 拍板（若正文已提请合并去重，勿列两遍）', decBlock] : []),
   ]
   return lines.join('\n')
 }

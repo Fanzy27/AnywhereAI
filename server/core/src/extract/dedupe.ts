@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 import type { DedupeHit } from '@anywhereai/protocol'
 import type { DocQ } from '../docs/types.ts'
+import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 import { searchTargets } from './structure.ts'
 
 /** Lowercase, strip whitespace/punctuation, normalize dates so "11月17日" and "2026-11-17" compare equal. */
@@ -59,10 +60,10 @@ export async function findSimilarDocs(q: DocQ, text: string, opts: { limit?: num
     for (const h of hits) paths.add(h.path)
   } catch { /* FTS is best-effort; the paragraph scan below is the source of truth */ }
   const bodies = new Map((await q.query<{ path: string; body: string }>(
-    `SELECT path, left(body, 20000) AS body FROM documents WHERE path NOT LIKE 'system/%' ORDER BY updated_at DESC LIMIT $1`, [scan])).rows.map((r) => [r.path, r.body]))
+    `SELECT path, left(body, 20000) AS body FROM documents WHERE path NOT LIKE 'system/%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT $1`, [scan])).rows.map((r) => [r.path, r.body]))
   for (const p of paths) {
     if (bodies.has(p)) continue
-    const row = (await q.query<{ path: string; body: string }>(`SELECT path, left(body, 20000) AS body FROM documents WHERE path=$1`, [p])).rows[0]
+    const row = (await q.query<{ path: string; body: string }>(`SELECT path, left(body, 20000) AS body FROM documents WHERE path=$1 AND ${AGENT_VISIBLE_DOC_SQL}`, [p])).rows[0]
     if (row !== undefined) bodies.set(row.path, row.body)
   }
   const out: SimilarDocHit[] = []

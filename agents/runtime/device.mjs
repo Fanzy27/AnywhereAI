@@ -79,7 +79,7 @@ const url = new URL(process.env.ANYWHERE_HUB_URL); url.protocol = url.protocol =
 const locations = { home: location('home'), workspace: location('workspace'), vault: location('vault'), shellData: location('shell') }
 // The built-in Super Agent is shown as `Anywhere`; DS-Bot keeps calling it Chief internally (host.mjs finds it by that name).
 const agents = [{ id: isChief ? 'chief' : 'dsh', name: isChief ? 'Anywhere' : 'DSH', kind: isChief ? 'super' : 'local', model, eagerResume: true, adapter }]
-const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.0' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host'], log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
+const node = new DeviceNode({ hubUrl: url.toString(), stateDir: join(root, 'node'), homeDir: join(root, 'home'), locations, store, tools: buildDeviceTools({ locations, homeDir: join(root, 'home'), env: process.env, exec: process.env.AA_DEVICE_EXEC === '1' }), device: { name: isChief ? 'AnywhereAI Super Agent' : 'AnywhereAI DSH', platform: process.platform === 'darwin' ? 'macos' : 'linux', os: { name: process.platform }, app: { name: isChief ? 'AnywhereAI Chief' : 'AnywhereAI DSH', version: '0.1.0' } }, agents, ...(botHost ? { botHost } : {}), capabilities: [isChief ? 'chief' : 'dsh', 'dsh-host'], monitorAgentId: process.env.ANYWHERE_BOT_AGENT_ID, reporterAgentId: process.env.ANYWHERE_REPORTER_AGENT_ID, onMcpSync: async (payload) => { if (!stopping) await channel.request('mcp.sync', payload) }, log: (level, message, fields = {}) => { const line = JSON.stringify({ level, message, ...fields }); if (!issuedSecrets.some(secret => line.includes(secret))) console.log(line) } })
 // DS-Bot keeps every created Bot in its own state, so the node mirrors that list into `node.hello`:
 // a Bot missing from the agent list is added, a renamed one is updated, and only a real change refreshes.
 const refreshAgents = async () => {
@@ -113,6 +113,10 @@ try {
   delete process.env.AA_PAIR_CODE
   await ready
   await node.start()
+  const cachedMcpSync = node.getLatestMcpSync()
+  if (cachedMcpSync && !stopping) {
+    await channel.request('mcp.sync', cachedMcpSync).catch(() => undefined)
+  }
   console.log(JSON.stringify({ level: 'info', message: 'Chief DeviceNode started', hostname: hostname(), model }))
 } catch (error) {
   console.error(JSON.stringify({ level: 'error', code: 'E_CHIEF_RUNTIME_START', error: error instanceof Error ? error.message : String(error) }))

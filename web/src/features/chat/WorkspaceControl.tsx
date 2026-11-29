@@ -5,20 +5,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Menu, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
 import { FolderOpen } from 'lucide-react'
-import { Check, ChevronDown, Folder, House } from '../../ui/icons'
+import { Check, ChevronDown, Folder, House, Lock } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
+import { isPathWithinRoot, sameWorkspacePath } from '../../lib/api/projects'
 import { errText } from '../live/errors'
 import { cx } from '../../ui'
 import { DirectoryBrowser } from './DirectoryBrowser'
-import { basenameOf, parentPath, workspaceRows } from './workspaces'
+import { basenameOf, filterLockedWorkspaces, parentPath, workspaceRows } from './workspaces'
 import './workspace.css'
 export type WorkspaceMode = 'read' | 'write' | 'full'
 type Defaults = { defaultCwd: string; permissionMode: WorkspaceMode; recentProjects: string[]; home?: string }
-export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onChange }: {
+export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, lockedProject, onChange }: {
   /** The device of THIS session's agent; absent = no device, so the control stays disabled (never a fallback device). */
-  deviceId?: string; cwd?: string; disabled: boolean; disabledReason?: string; onChange: (cwd: string) => void
+  deviceId?: string; cwd?: string; disabled: boolean; disabledReason?: string
+  /** When bound to a Project, restrict workspace selection and DirectoryBrowser to `lockedProject.rootPath`. */
+  lockedProject?: { name: string; rootPath: string; deviceId?: string }
+  onChange: (cwd: string) => void
 }) {
   const t = useT()
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null)
@@ -50,28 +54,32 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onCh
     document.addEventListener('pointerdown', outside)
     return () => document.removeEventListener('pointerdown', outside)
   }, [open, close])
-  const current = cwd ?? defaults?.defaultCwd
+  const current = cwd ?? (lockedProject ? lockedProject.rootPath : defaults?.defaultCwd)
   // Nothing to list until the device answered once: the menu shows the loading line instead of a lone current row.
-  const rows = defaults ? workspaceRows(defaults.defaultCwd, defaults.recentProjects, current) : []
+  const baseRows = defaults ? workspaceRows(defaults.defaultCwd, defaults.recentProjects, current) : []
+  const rows = lockedProject ? filterLockedWorkspaces(baseRows, lockedProject.rootPath, current) : baseRows
   // A directory the session already runs in must stay visible (and checked) even when the device did not
   // report it in `recentProjects` yet: the row is the truth, the recents list is only an index.
-  if (current && !rows.some((row) => row.path === current)) rows.push({ path: current, name: basenameOf(current), suffix: parentPath(current), isDefault: false, current: true })
-  const triggerTitle = [disabled ? disabledReason : cwd ?? t('chat.workspace.default'), cwd && disabled ? cwd : undefined].filter(Boolean).join(' · ')
-  const choose = (path: string) => { close(true); if (path !== current) onChange(path) }
+  if (current && !rows.some((row) => sameWorkspacePath(row.path, current))) rows.push({ path: current, name: basenameOf(current), suffix: parentPath(current), isDefault: false, current: true })
+  const lockHint = lockedProject ? t('projects.workspace.locked', { name: lockedProject.name }) : undefined
+  const triggerTitle = [disabled ? disabledReason : lockHint, cwd ?? t('chat.workspace.default')].filter(Boolean).join(' · ')
+  const choose = (path: string) => { close(true); if (!current || !sameWorkspacePath(path, current)) onChange(path) }
   const toggle = () => { if (disabled || !deviceId) return; if (open) close(true); else { setOpen(true); setError(undefined) } }
+  const defaultAllowed = Boolean(defaults?.defaultCwd && (!current || !sameWorkspacePath(defaults.defaultCwd, current)) && (!lockedProject || isPathWithinRoot(defaults.defaultCwd, lockedProject.rootPath)))
   const status = loading && !defaults ? <p className="aa-project-empty" role="status">{t('chat.workspace.loading')}</p>
     : !rows.length && error ? <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p> : null
   return <div className="aa-workspace-bar" ref={root}>
     <button ref={trigger} type="button" className="aa-project-trigger" disabled={disabled} title={triggerTitle || undefined}
-      aria-expanded={open} aria-controls="aa-project-picker" aria-haspopup="dialog" aria-label={disabled && disabledReason ? `${t('chat.workspace.menu')} — ${disabledReason}` : t('chat.workspace.menu')} onClick={toggle}>
-      <Folder size={14} strokeWidth={1.75} className="aa-project-trigger-icon" aria-hidden />
-      <span className="aa-project-trigger-name">{cwd ? basenameOf(cwd) : t('chat.workspace.default')}</span>
+      aria-expanded={open} aria-controls="aa-project-picker" aria-haspopup="dialog" aria-label={disabled && disabledReason ? `${t('chat.workspace.menu')} — ${disabledReason}` : lockHint ?? t('chat.workspace.menu')} onClick={toggle}>
+      {lockedProject ? <Lock size={12} strokeWidth={1.85} className="aa-project-trigger-icon" aria-hidden /> : <Folder size={14} strokeWidth={1.75} className="aa-project-trigger-icon" aria-hidden />}
+      <span className="aa-project-trigger-name">{cwd ? basenameOf(cwd) : lockedProject ? lockedProject.name : t('chat.workspace.default')}</span>
       {!disabled && <ChevronDown size={12} strokeWidth={1.85} className={cx('aa-project-trigger-chev', open && 'is-open')} aria-hidden />}
     </button>
     {open && <MenuSurface id="aa-project-picker" className="aa-project-picker" role="dialog" aria-label={t('chat.workspace.menu')} onKeyDown={e=>{
       if(e.key==='Escape'){e.preventDefault();close(true)}
       if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...root.current!.querySelectorAll<HTMLButtonElement>('[data-project-row]:not(:disabled)')],at=items.indexOf(document.activeElement as HTMLButtonElement);items[(at+(e.key==='ArrowDown'?1:items.length-1)+items.length)%items.length]?.focus()}
     }}>
+      {lockedProject && <div className="aa-project-empty" style={{ padding: '4px 8px 6px', textAlign: 'left', fontSize: 11 }}>{lockHint}</div>}
       {status}
       {rows.length > 0 && <div className="aa-project-list">{rows.map(row=><button type="button" data-project-row key={row.path}
         className={cx('aa-project-row', row.current && 'is-current')} title={row.path} aria-pressed={row.current} onClick={()=>choose(row.path)}>
@@ -82,10 +90,10 @@ export function WorkspaceControl({ deviceId, cwd, disabled, disabledReason, onCh
       {error && rows.length > 0 && <p className="aa-project-error" role="alert">{t('chat.workspace.failed')} · {error}</p>}
       <div className="aa-project-actions">
         <button type="button" data-project-row onClick={()=>{close();setBrowser(true)}}><FolderOpen size={16}/>{t('chat.workspace.open')}</button>
-        <button type="button" data-project-row disabled={!defaults?.defaultCwd || defaults.defaultCwd===current} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={15}/>{t('chat.workspace.defaultAction')}</button>
+        {!lockedProject && <button type="button" data-project-row disabled={!defaultAllowed} onClick={()=>{if(defaults?.defaultCwd)choose(defaults.defaultCwd)}}><House size={15}/>{t('chat.workspace.defaultAction')}</button>}
       </div>
     </MenuSurface>}
-    <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? defaults?.defaultCwd}
+    <DirectoryBrowser open={browser} deviceId={deviceId} startPath={cwd ?? lockedProject?.rootPath ?? defaults?.defaultCwd} minRootPath={lockedProject?.rootPath}
       onClose={()=>{setBrowser(false);trigger.current?.focus()}} onOpen={(path)=>{setBrowser(false);choose(path)}}/>
   </div>
 }

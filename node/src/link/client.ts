@@ -51,6 +51,7 @@ interface Pending { method: string; resolve: (v: unknown) => void; reject: (e: u
 interface Settled { id: string; method: string; idempotencyKey?: string | undefined; ok: boolean; result?: unknown; error?: ErrorObject; at: number }
 
 const LEDGER_MAX = 500
+const OUTBOX_BATCH_MAX_BYTES = 768 * 1024
 
 export class HubLink {
   private ws: WebSocket | undefined
@@ -258,15 +259,38 @@ export class HubLink {
   async flush(): Promise<void> {
     if (this.flushing || this.st !== 'online') return
     this.flushing = true
+    let batchBytes: number = OUTBOX_BATCH_MAX_BYTES
     try {
       for (;;) {
-        const batch = this.outbox.nextBatch(LIMITS.maxBatchEvents)
+        const batch = this.outbox.nextBatch(LIMITS.maxBatchEvents, batchBytes)
         if (batch === undefined) break
         try {
           await this.request('core.events.append', { sessionId: batch.sessionId, events: batch.drafts })
           this.outbox.ack(batch.drafts)
+          batchBytes = OUTBOX_BATCH_MAX_BYTES
         } catch (e) {
-          if (e instanceof ProtocolError && e.code === 'E_VALIDATION') { this.log('error', 'hub rejected a batch; dropped', { sessionId: batch.sessionId, n: batch.drafts.length }); this.outbox.ack(batch.drafts); continue }
+          if (e instanceof ProtocolError && e.code === 'E_VALIDATION') {
+            this.log('error', 'hub rejected a batch; dropped', { sessionId: batch.sessionId, n: batch.drafts.length })
+            this.outbox.ack(batch.drafts)
+            batchBytes = OUTBOX_BATCH_MAX_BYTES
+            continue
+          }
+          const payloadTooLarge =
+            (e instanceof RangeError && e.message === 'E_PAYLOAD_TOO_LARGE') ||
+            (e instanceof ProtocolError && e.code === 'E_PAYLOAD_TOO_LARGE')
+          if (payloadTooLarge) {
+            if (batch.drafts.length > 1) {
+              batchBytes = Math.max(1, Math.floor(batchBytes / 2))
+              continue
+            }
+            this.log('error', 'oversized outbox event exceeds maxFrameBytes; dropped', {
+              sessionId: batch.sessionId,
+              kind: batch.drafts[0]?.kind,
+            })
+            this.outbox.ack(batch.drafts)
+            batchBytes = OUTBOX_BATCH_MAX_BYTES
+            continue
+          }
           break // offline / timeout: stays in the outbox, hello after reconnect prunes by cursor, re-send is idempotent
         }
       }

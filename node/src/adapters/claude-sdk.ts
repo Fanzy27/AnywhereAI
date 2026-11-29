@@ -36,14 +36,16 @@ import {
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   type InputOrigin,
   type SessionEventDraft,
+  type SlashCommandDecl,
 } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
+import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AdapterSession, AdapterSessionState, AnswerInput, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
+import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
 const CLAUDE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -227,6 +229,7 @@ class UserMessageQueue {
 export interface ClaudeSdkSessionDeps {
   spec: LaunchSpec
   idleReclaimMs: number
+  claudeRoot?: string
   ownership?: ProviderOwnershipJournal
   queryImpl?: typeof ClaudeSdkModule.query
 }
@@ -297,6 +300,16 @@ export class ClaudeSdkSession implements AdapterSession {
   private ownershipHandle: OwnershipHandle | undefined
   private engineId: string | undefined
   private mode: PermissionTier = 'write'
+  private planMode = false
+  private modeId = 'acceptEdits'
+  private effort: string | undefined
+  private cwd = ''
+  private discoveredCommands: SlashCommandDecl[] = []
+  private sdkCommands: RawClaudeSdkCommand[] = []
+  private fsCommands: SlashCommandDecl[] = []
+  private initSlashCommands: string[] = []
+  private initSkills: string[] = []
+  private lastCommandsKey = ''
   private running = false
   private dead = false
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -307,6 +320,9 @@ export class ClaudeSdkSession implements AdapterSession {
     this.deps = deps
     this.emitter = new DraftEmitter(sessionId)
   }
+
+  isPlanMode(): boolean { return this.planMode }
+  currentModeId(): string { return this.modeId }
 
   engineRef(): string | undefined { return this.engineId }
   whenEngineRef(): Promise<string | undefined> {
@@ -321,6 +337,9 @@ export class ClaudeSdkSession implements AdapterSession {
 
   async start(opts: OpenOptions): Promise<void> {
     this.mode = opts.mode ?? 'write'
+    this.cwd = opts.cwd
+    this.effort = opts.effort
+    this.planMode = opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read'
     const bin = findExecutable(this.deps.spec.command)
     if (!bin && !this.deps.queryImpl) {
       throw Object.assign(new Error(`${this.deps.spec.command}: not found`), { code: 'NOT_FOUND' })
@@ -329,7 +348,13 @@ export class ClaudeSdkSession implements AdapterSession {
 
     const queryFn = this.deps.queryImpl ?? (await loadClaudeAgentSdk()).query
     const env = cleanEnv(process.env, this.deps.spec.env ?? {})
-    const permMode = mapPermissionTierToClaudeMode(this.mode)
+    const validSdkModes = new Set(['default', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto', 'plan'])
+    const permMode: ClaudePermissionMode = this.planMode
+      ? 'plan'
+      : opts.modeId && validSdkModes.has(opts.modeId)
+        ? (opts.modeId as ClaudePermissionMode)
+        : mapPermissionTierToClaudeMode(this.mode)
+    this.modeId = permMode
 
     const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
 
@@ -372,6 +397,8 @@ export class ClaudeSdkSession implements AdapterSession {
       env,
       includePartialMessages: true,
       permissionMode: permMode,
+      settingSources: ['user', 'project', 'local'],
+      skills: 'all',
       ...(permMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
       ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
       ...(opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
@@ -388,6 +415,7 @@ export class ClaudeSdkSession implements AdapterSession {
     })
 
     void this.pumpStream(this.queryHandle)
+    void this.refreshSdkCommands()
     this.bumpIdle()
   }
 
@@ -405,7 +433,7 @@ export class ClaudeSdkSession implements AdapterSession {
     const path = ctx.agentID ? [ctx.agentID] : []
     const mustAsk = NEVER_AUTO_APPROVE_TOOLS.has(toolName)
 
-    if (!mustAsk && (this.mode === 'full' || (this.mode === 'read' && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
+    if (!mustAsk && ((this.mode === 'full' && !this.planMode) || ((this.mode === 'read' || this.planMode) && CLAUDE_SDK_READ_TOOLS.has(toolName)))) {
       return { behavior: 'allow', updatedInput: input, toolUseID: ctx.toolUseID }
     }
 
@@ -556,8 +584,42 @@ export class ClaudeSdkSession implements AdapterSession {
       if (sub === 'init') {
         if (typeof msg['session_id'] === 'string' && msg['session_id']) this.resolveEngineId(msg['session_id'])
         if (typeof msg['model'] === 'string' && msg['model']) this.emitter.emit({ kind: 'model', model: msg['model'] })
+        const hasSlash = Array.isArray(msg['slash_commands'])
+        const hasSkills = Array.isArray(msg['skills'])
+        if (hasSlash) {
+          this.initSlashCommands = (msg['slash_commands'] as unknown[]).filter((x): x is string => typeof x === 'string')
+        }
+        if (hasSkills) {
+          this.initSkills = (msg['skills'] as unknown[]).filter((x): x is string => typeof x === 'string')
+        }
+        if (hasSlash || hasSkills) {
+          this.rebuildCommands(true)
+        }
+        if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
+          const perm = msg['permissionMode']
+          const nextPlan = perm === 'plan'
+          if (perm !== this.modeId || nextPlan !== this.planMode) {
+            this.modeId = perm
+            this.planMode = nextPlan
+            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+          }
+        }
       } else if (sub === 'status') {
         if (msg['status'] === 'compacting') this.emitter.emit({ kind: 'compaction_started' })
+        if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
+          const perm = msg['permissionMode']
+          const nextPlan = perm === 'plan'
+          if (perm !== this.modeId || nextPlan !== this.planMode) {
+            this.modeId = perm
+            this.planMode = nextPlan
+            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+          }
+        }
+      } else if (sub === 'local_command_output') {
+        if (typeof msg['content'] === 'string' && msg['content'] !== '') {
+          if (this.running) this.emitter.emit({ kind: 'text_delta', text: msg['content'] })
+          else this.emitter.emit({ kind: 'notice', tone: 'info', text: msg['content'].slice(0, 2_000) })
+        }
       } else if (sub === 'compact_boundary') {
         this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
       } else if (sub === 'task_started' && typeof msg['task_id'] === 'string') {
@@ -698,6 +760,28 @@ export class ClaudeSdkSession implements AdapterSession {
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     if (this.dead) throw new Error('Claude SDK session is closed')
     clearTimeout(this.idleTimer)
+    const trimmed = text.trim()
+    const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
+    if (planMatch) {
+      const arg = (planMatch[1] ?? '').trim()
+      const wireAtts = stripLocalAttachments(attachments)
+      if (!arg || /^(on|off|enter|exit|true|false)$/i.test(arg)) {
+        const nextPlan = !arg ? !this.planMode : /^(on|enter|true)$/i.test(arg)
+        this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+        this.emitter.emit({ kind: 'turn_started' })
+        await this.setPlanMode(nextPlan)
+        this.emitter.emit({ kind: 'text_delta', text: nextPlan ? 'Plan mode enabled.' : 'Plan mode disabled.' })
+        this.emitter.emit({ kind: 'turn_ended', outcome: { kind: 'completed' } })
+        this.bumpIdle()
+        return
+      }
+      await this.setPlanMode(true)
+      this.running = true
+      this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+      this.emitter.emit({ kind: 'turn_started' })
+      this.inbox.push(buildClaudeUserContent(arg, attachments), { ...(this.engineId ? { sessionId: this.engineId } : {}) })
+      return
+    }
     this.running = true
     const wireAtts = stripLocalAttachments(attachments)
     this.emitter.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
@@ -764,8 +848,171 @@ export class ClaudeSdkSession implements AdapterSession {
   /** Live permission tier switching without restarting the process. */
   async setPermissionTier(tier: PermissionTier): Promise<void> {
     this.mode = tier
-    if (!this.queryHandle || this.dead) return
-    await this.queryHandle.setPermissionMode(mapPermissionTierToClaudeMode(tier))
+    if (this.planMode) return
+    const target = mapPermissionTierToClaudeMode(tier)
+    this.modeId = target
+    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
+      await this.queryHandle.setPermissionMode(target)
+    }
+    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
+  }
+
+  /** Live plan mode toggle without dropping the session or write lease. */
+  async setPlanMode(enabled: boolean): Promise<void> {
+    this.planMode = enabled
+    const target: ClaudePermissionMode = enabled ? 'plan' : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
+    this.modeId = target
+    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
+      await this.queryHandle.setPermissionMode(target)
+    }
+    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target })
+  }
+
+  /** Live Claude permissionMode switch by mode id (`plan`, `acceptEdits`, `default`, `bypassPermissions`, ...). */
+  async setModeId(modeId: string | null): Promise<void> {
+    if (modeId === 'plan') {
+      await this.setPlanMode(true)
+      return
+    }
+    if (modeId === null) {
+      await this.setPlanMode(false)
+      return
+    }
+    this.planMode = false
+    this.modeId = modeId
+    if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
+      await this.queryHandle.setPermissionMode(modeId as ClaudePermissionMode)
+    }
+    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId })
+  }
+
+  /** Live reasoning effort switch via `applyFlagSettings({ effortLevel })`. */
+  async setEffort(effort: string | null | undefined): Promise<void> {
+    this.effort = effort ?? undefined
+    const q = this.queryHandle as unknown as { applyFlagSettings?: (settings: { effortLevel?: string | null }) => Promise<void> } | undefined
+    if (q && !this.dead && typeof q.applyFlagSettings === 'function') {
+      await q.applyFlagSettings({ effortLevel: effort ?? null })
+    }
+    if (effort) this.emitter.emit({ kind: 'effort', effort })
+  }
+
+  private rebuildCommands(emitIfChanged: boolean): void {
+    const merged = mergeClaudeCommands({
+      sdkCommands: this.sdkCommands,
+      initSlashCommands: this.initSlashCommands,
+      initSkills: this.initSkills,
+      fsCommands: this.fsCommands,
+    })
+    this.discoveredCommands = merged
+    if (!emitIfChanged) return
+    const hasRuntimeDiscovery = this.sdkCommands.length > 0 || this.fsCommands.length > 0 || this.initSlashCommands.length > 0 || this.initSkills.length > 0
+    if (!hasRuntimeDiscovery) return
+    const key = JSON.stringify(merged.map((c) => [c.name, c.source, c.scope, c.description]))
+    if (key !== this.lastCommandsKey) {
+      this.lastCommandsKey = key
+      this.emitter.emit({ kind: 'commands_updated', commands: merged, modes: [...CLAUDE_MODES] })
+    }
+  }
+
+  private async refreshSdkCommands(timeoutMs = 3_000): Promise<void> {
+    if (this.dead) return
+    const q = this.queryHandle as unknown as {
+      initializationResult?: () => Promise<{ commands?: RawClaudeSdkCommand[]; current_permission_mode?: string }>
+      supportedCommands?: () => Promise<RawClaudeSdkCommand[]>
+    } | undefined
+    const withTimeout = <T>(p: Promise<T>): Promise<T | undefined> =>
+      Promise.race([p.catch(() => undefined), new Promise<undefined>((r) => { const t = setTimeout(() => r(undefined), timeoutMs); t.unref() })])
+
+    const [initRes, supCmds, fsCmds] = await Promise.all([
+      q && typeof q.initializationResult === 'function' ? withTimeout(q.initializationResult()) : Promise.resolve(undefined),
+      q && typeof q.supportedCommands === 'function' ? withTimeout(q.supportedCommands()) : Promise.resolve(undefined),
+      discoverClaudeFilesystemCommands({ claudeConfigDir: this.deps.claudeRoot ?? claudeConfigDirFor(this.deps.spec), cwd: this.cwd }).catch(() => [] as SlashCommandDecl[]),
+    ])
+    if (this.dead) return
+    if (Array.isArray(supCmds) && supCmds.length > 0) {
+      this.sdkCommands = supCmds
+    } else if (Array.isArray(initRes?.commands) && initRes.commands.length > 0) {
+      this.sdkCommands = initRes.commands
+    }
+    this.fsCommands = fsCmds
+    if (typeof initRes?.current_permission_mode === 'string' && initRes.current_permission_mode !== '') {
+      const perm = initRes.current_permission_mode
+      const nextPlan = perm === 'plan'
+      if (perm !== this.modeId || nextPlan !== this.planMode) {
+        this.modeId = perm
+        this.planMode = nextPlan
+      }
+    }
+    this.rebuildCommands(true)
+  }
+
+  async listCommands(): Promise<CommandListResult> {
+    await this.refreshSdkCommands(3_000)
+    if (this.discoveredCommands.length === 0) {
+      this.rebuildCommands(false)
+    }
+    return {
+      commands: this.discoveredCommands,
+      modes: [...CLAUDE_MODES],
+      planMode: this.planMode,
+      modeId: this.modeId,
+      source: 'runtime',
+    }
+  }
+
+  async executeCommand(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult> {
+    if (this.dead) return { ok: false, error: 'Claude SDK session is closed' }
+    const cmd = opts.command.trim().replace(/^\/+/, '')
+    const cleanArgs = opts.args?.trim() ?? ''
+    if (!cmd) return { ok: false, error: 'Command must not be empty' }
+
+    if (cmd === 'plan') {
+      if (!cleanArgs) {
+        await this.setPlanMode(!this.planMode)
+      } else if (/^(on|enter|true)$/i.test(cleanArgs)) {
+        await this.setPlanMode(true)
+      } else if (/^(off|exit|false)$/i.test(cleanArgs)) {
+        await this.setPlanMode(false)
+      } else {
+        await this.setPlanMode(true)
+        if (this.running) {
+          const steered = await this.steer(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+          if (!steered) {
+            await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+          }
+        } else {
+          await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+        }
+      }
+      return {
+        ok: true,
+        handled: true,
+        planMode: this.planMode,
+        modeId: this.modeId,
+        output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
+      }
+    }
+
+    if (cmd === 'model' && cleanArgs !== '') {
+      await this.setModel(cleanArgs)
+      return { ok: true, handled: true, output: `Switched model to ${cleanArgs}` }
+    }
+
+    if (cmd === 'effort' && cleanArgs !== '') {
+      await this.setEffort(cleanArgs)
+      return { ok: true, handled: true, output: `Effort set to ${cleanArgs}` }
+    }
+
+    const slashText = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
+    if (this.running) {
+      const steered = await this.steer(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+      if (!steered) {
+        await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+      }
+    } else {
+      await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+    }
+    return { ok: true, handled: true }
   }
 
   /** Query live model catalogue from the active SDK session (`supportedModels()`). */

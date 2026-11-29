@@ -23,7 +23,7 @@ import {
   type Acceptance, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
-import { useLiveAgents, useLiveSessions } from '../../features/live/useLive'
+import { useLiveAgents, useLiveProjects, useLiveSessions } from '../../features/live/useLive'
 import type { ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { errText } from '../../features/live/errors'
 import { DecisionPanel, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
@@ -84,6 +84,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const calSync = useCalendarSync()
   const agents = useLiveAgents()
   const liveSessions = useLiveSessions()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
   const [done, setDone] = useState<Set<string>>(() => new Set())
   const [reviews, setReviews] = useState<ReviewNotif[]>([])
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
@@ -128,6 +129,11 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
     return agents.data.find((a) => a.id === ui || a.id === i.agentId)?.name ?? i.agentId ?? i.deviceId ?? '—'
   }
+  const projectForSession = (sessionId?: string) => {
+    if (!sessionId) return undefined
+    const s = liveSessions.data.find((x) => x.id === sessionId)
+    return s?.projectId ? liveProjects.data.find((p) => p.id === s.projectId) : undefined
+  }
   const noteDispatchFailure = (p: Proposal, code: string): void => {
     setDispatchNotices((list) => (list.some((n) => n.id === p.id) ? list : [...list, { id: p.id, title: p.title, code }]))
   }
@@ -140,12 +146,13 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const allEntries = useMemo<LiveEntry[]>(() => {
     const out: LiveEntry[] = []
     for (const item of items) {
+      const proj = projectForSession(item.sessionId)
       out.push({
         key: `dec:${inboxItemKey(item)}`,
         group: 'decisions',
         blocking: true,
         kindLabel: t(`inbox.live.kind.${item.kind}`),
-        meta: agentLabel(item),
+        meta: proj ? `${proj.name} · ${agentLabel(item)}` : agentLabel(item),
         title: item.title?.trim() || t('inbox.live.untitled'),
         time: relTime(new Date(item.askedAt).toISOString(), lang),
         item,
@@ -154,6 +161,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     for (const c of confirmations) {
       const ui = c.deviceId ? `${c.deviceId}:${c.agentId}` : c.agentId
       const agName = agents.data.find((a) => a.id === ui || a.id === c.agentId)?.name ?? (c.agentId || '—')
+      const proj = projectForSession(c.sessionId)
       const safeTitle = c.privacy !== 'normal'
         ? t('inbox.extract.confirm.privateTitle')
         : c.sessionTitle.trim() || t('inbox.live.untitled')
@@ -162,7 +170,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
         group: 'decisions',
         blocking: true,
         kindLabel: t(c.action === 'agent_stop' ? 'inbox.extract.confirm.agentStop' : 'inbox.extract.confirm.sessionArchive'),
-        meta: agName,
+        meta: proj ? `${proj.name} · ${agName}` : agName,
         title: safeTitle,
         time: relTime(new Date(c.createdAt).toISOString(), lang),
         confirmation: c,
@@ -216,12 +224,14 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       })
     }
     for (const p of ext.data.proposals) {
+      const proj = p.target.projectId ? liveProjects.data.find((x) => x.id === p.target.projectId) : undefined
+      const riskStr = t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${p.risk}`) })
       out.push({
         key: `prop:${p.id}`,
         group: 'proposals',
         blocking: p.risk === 'high',
         kindLabel: t('inbox.extract.group.proposals'),
-        meta: t('inbox.extract.proposal.riskValue', { level: t(`inbox.extract.proposal.risk.${p.risk}`) }),
+        meta: proj ? `${proj.name} · ${riskStr}` : riskStr,
         title: p.title,
         time: relTime(new Date(p.createdAt).toISOString(), lang),
         proposal: p,
@@ -252,7 +262,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     }
     return out
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, confirmations, calendarConflicts, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, lang, t])
+  }, [items, confirmations, calendarConflicts, reviews, candidates, failedTaskCandidates, ext.data.proposals, lingering, ext.data.acceptances, agents.data, liveSessions.data, liveProjects.data, lang, t])
 
   const filteredEntries = useMemo(
     () => (filter === 'all' ? allEntries : allEntries.filter((e) => e.group === filter)),
@@ -466,6 +476,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const card = (item: InboxPending) => {
     const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
     const ui = item.kind === 'unknown' ? { ...base, busy: false } : base
+    const proj = projectForSession(item.sessionId)
     const handlers: DecisionHandlers = {
       ui: () => ui,
       decide: (_node, decision, optionId, message) => void answers.submit(item, { decision, ...(optionId ? { optionId } : {}), ...(message ? { message } : {}) }),
@@ -475,7 +486,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       <DecisionPanel key={inboxItemKey(item)} item={toDecisionItem(item, t)} surface="inbox" handlers={handlers}
         eyebrow={`${t(`inbox.live.kind.${item.kind}`)} · ${t('inbox.live.asked', { when: relTime(new Date(item.askedAt).toISOString(), lang) })}`}
         sessionTitle={item.title?.trim() || t('inbox.live.untitled')}
-        detailLine={t('inbox.live.agent', { id: agentLabel(item) })}
+        detailLine={proj ? `${proj.name} · ${t('inbox.live.agent', { id: agentLabel(item) })}` : t('inbox.live.agent', { id: agentLabel(item) })}
         onOpenSession={() => go('chat', item.sessionId)} />
     )
   }

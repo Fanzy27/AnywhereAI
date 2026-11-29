@@ -6,6 +6,8 @@ import { AnywhereBridge } from '../../../agents/src/bridge.ts'
 import { resolveConfig } from '../../../agents/src/config.ts'
 import { StaticChiefLocator } from '../../../agents/src/locator.ts'
 import { recoverDispatches } from '../src/chief/receipts.ts'
+import { emitTaskCandidate } from '../src/extract/notify.ts'
+import { commit, SYSTEM_SESSION } from '../src/docs/commit.ts'
 
 test('ordinary turns maintain queryable digest without waking Chief; explicit completion delivers once', async () => {
   const env = await makeEnv()
@@ -68,4 +70,91 @@ test('ordinary turns maintain queryable digest without waking Chief; explicit co
     assert.match(JSON.stringify(digest), /Unsolicited user conversation reply/)
     assert.match(JSON.stringify(digest), /Explicit task delivery/)
   } finally { await bridge.stop(); device.close(); await env.close(); await stopShared() }
+})
+
+test('RC-6 + NR-7 + RC-1 chief-side: quiet-hours urgency inversion fixed, Rule.quiet & bot turn_done bypass, projectAliases matching, and sealed/ blocked in locateTodo', async () => {
+  // 23:30 Asia/Shanghai (inside default quiet hours 23:00–07:30)
+  const quietNow = Date.parse('2026-11-29T23:30:00+08:00')
+  const env = await makeEnv({}, { chiefNow: () => quietNow, docNow: () => quietNow })
+  try {
+    await env.core.chief.proactivity.update({
+      enabled: true, timezone: 'Asia/Shanghai', quietStart: '23:00', quietEnd: '07:30', quietMinPriority: 80,
+    })
+
+    // 1) RC-6: critical (90) & urgent (82) task_candidates pierce quiet hours; normal (70) is deferred
+    const baseCand = {
+      sourceId: 'src_1', kind: 'task' as const, confidence: 0.92, evidence: [], status: 'pending' as const, createdAt: quietNow,
+    }
+    emitTaskCandidate(env.core.chief.events, { ...baseCand, id: 'cnd_crit', title: 'SEV-1 API down', payload: { goal: 'Mitigate', urgency: 'critical', project: 'pulse-api' } })
+    emitTaskCandidate(env.core.chief.events, { ...baseCand, id: 'cnd_urg', title: 'Urgent blocker', payload: { goal: 'Unblock', urgency: 'urgent' } })
+    emitTaskCandidate(env.core.chief.events, { ...baseCand, id: 'cnd_norm', title: 'Low prio typo', payload: { goal: 'Fix typo', urgency: 'normal' } })
+    await new Promise((r) => setTimeout(r, 60))
+
+    const wakes = (await env.db.query<{ dedupe_key: string; priority: number; available_at: number }>(
+      `SELECT dedupe_key, priority, available_at FROM chief_wakes WHERE kind = 'task_candidate' ORDER BY priority DESC`,
+    )).rows
+    const byKey = new Map(wakes.map((w) => [w.dedupe_key, w]))
+    assert.equal(byKey.get('task_candidate:cnd_crit')?.priority, 90)
+    assert.equal(Number(byKey.get('task_candidate:cnd_crit')?.available_at), quietNow, 'critical task_candidate must pierce quiet hours')
+    assert.equal(byKey.get('task_candidate:cnd_urg')?.priority, 82)
+    assert.equal(Number(byKey.get('task_candidate:cnd_urg')?.available_at), quietNow, 'urgent task_candidate must pierce quiet hours')
+    assert.equal(byKey.get('task_candidate:cnd_norm')?.priority, 70)
+    assert.ok(Number(byKey.get('task_candidate:cnd_norm')?.available_at) > quietNow, 'normal task_candidate must be deferred during quiet hours')
+
+    // 2) NR-7: Rule with quiet=true & condition.project='pulse-api' fires on task_candidate and bypasses quiet hours even at priority=60
+    const rule = await env.core.chief.rules.create({
+      name: 'PulseAPI incident watch',
+      triggerKind: 'event',
+      condition: { kinds: ['task_candidate'], project: 'pulse-api' },
+      action: { kind: 'wake', text: 'Immediate PulseAPI check' },
+      quiet: true,
+      priority: 60,
+    })
+    emitTaskCandidate(env.core.chief.events, { ...baseCand, id: 'cnd_rule_hit', title: 'PulseAPI alert', payload: { goal: 'Check', project: 'pulse-api', urgency: 'normal' } })
+    await new Promise((r) => setTimeout(r, 80))
+    const ruleWake = (await env.db.query<{ priority: number; available_at: number }>(
+      `SELECT priority, available_at FROM chief_wakes WHERE kind = 'custom_rule' AND payload->>'ruleId' = $1`,
+      [rule.id],
+    )).rows[0]
+    assert.ok(ruleWake, 'NR-7 event rule matching project slug must fire on task_candidate')
+    assert.equal(Number(ruleWake!.available_at), quietNow, 'Rule.quiet=true must bypass quiet-hours deferral even with priority=60')
+
+    // 3) Quiet-hours bypass for internal Project Bot turn_done receipt (targetAgentId !== null, priority=50)
+    const botReceiptId = await env.core.chief.wakes.enqueue({
+      kind: 'turn_done',
+      priority: 50,
+      text: 'Child receipt for bot',
+      targetAgentId: 'bot_prj_quiet',
+      dedupeKey: 'quiet-bot-receipt-1',
+    })
+    assert.ok(botReceiptId)
+    const claimedBot = await env.core.chief.wakes.claim({ targetAgentId: 'bot_prj_quiet' })
+    assert.ok(claimedBot, 'internal bot turn_done receipt must bypass quiet hours')
+
+    // 4) RC-1 chief-side: locateTodo rejects sealed/ doc_path and hides sealed/ todos from fallback scan
+    const c = await commit(
+      {
+        session: SYSTEM_SESSION,
+        lang: 'zh',
+        source: 'human',
+        writes: [{ path: 'sealed/private-todos', body: '---\ntype: note\ncreated: 2026-11-29\n---\n# Sealed\n\n- [ ] Secret sealed task <!-- todo:td_sealed_secret -->\n', base_revision: 0 }],
+      },
+      { db: env.db, now: () => quietNow },
+    )
+    assert.equal(c.ok, true)
+    const launchExplicit = await env.http('POST', '/api/v1/mcp', {
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'todo_launch', arguments: { todo_id: 'td_sealed_secret', doc_path: 'sealed/private-todos' } } },
+    })
+    assert.equal(launchExplicit.body.result.structuredContent.ok, false)
+    assert.equal(launchExplicit.body.result.structuredContent.code, 'E_FORBIDDEN')
+
+    const launchScan = await env.http('POST', '/api/v1/mcp', {
+      body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'todo_launch', arguments: { todo_id: 'td_sealed_secret' } } },
+    })
+    assert.equal(launchScan.body.result.structuredContent.ok, false)
+    assert.equal(launchScan.body.result.structuredContent.code, 'E_TODO_NOT_FOUND')
+  } finally {
+    await env.close()
+    await stopShared()
+  }
 })

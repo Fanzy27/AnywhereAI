@@ -4,7 +4,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { Id, ProtocolError, issuesOf, type JsonValue } from '@anywhereai/protocol'
+import { Id, ProtocolError, ATTACHMENT_LIMITS, httpStatusOf, issuesOf, type JsonValue } from '@anywhereai/protocol'
 import type { Principal } from '../auth/service.ts'
 import { AttachmentStore, SAFE_INLINE_IMAGE_MIMES, type AttachmentKind } from './store.ts'
 
@@ -40,6 +40,31 @@ export async function registerAttachmentRoutes(
   const { store, clientAuth, anyAuth } = opts
 
   await app.register(async (scoped) => {
+    scoped.setErrorHandler((err: unknown, req, reply) => {
+      if (err instanceof ProtocolError) {
+        void reply.status(httpStatusOf(err.code)).send({ error: err.toObject() })
+        return
+      }
+      const fe = err as { statusCode?: number; code?: string }
+      if (fe.statusCode === 413 || fe.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+        const pe = new ProtocolError(
+          'E_PAYLOAD_TOO_LARGE',
+          `attachment exceeds ${String(ATTACHMENT_LIMITS.maxBytes)} byte limit`,
+          { maxBytes: ATTACHMENT_LIMITS.maxBytes, reason: 'exceeds_max_bytes' },
+        )
+        void reply.status(413).send({ error: pe.toObject() })
+        return
+      }
+      if (typeof fe.statusCode === 'number' && fe.statusCode >= 400 && fe.statusCode < 500) {
+        const pe = new ProtocolError('E_VALIDATION', 'bad request', { reason: 'bad_request' })
+        void reply.status(fe.statusCode).send({ error: pe.toObject() })
+        return
+      }
+      req.log.error({ err: (err as Error).stack }, 'unhandled attachment route error')
+      const pe = new ProtocolError('E_INTERNAL', 'internal error')
+      void reply.status(500).send({ error: pe.toObject() })
+    })
+
     // Replace inherited JSON/text parsers inside this plugin so raw binary uploads (including .json / .txt / .md)
     // always reach the handler as an untouched Buffer.
     scoped.removeAllContentTypeParsers()
@@ -47,11 +72,20 @@ export async function registerAttachmentRoutes(
       done(null, body)
     })
 
-    scoped.post('/api/v1/attachments', { bodyLimit: 26_214_400 }, async (req, reply) => {
+    scoped.post('/api/v1/attachments', {
+      bodyLimit: ATTACHMENT_LIMITS.maxBytes,
+      // Normalize explicit empty/whitespace-only Content-Type before Fastify's media-type parser throws 415.
+      onRequest: async (req) => {
+        const ct = req.headers['content-type']
+        if (typeof ct === 'string' && ct.trim() === '') {
+          delete req.headers['content-type']
+        }
+      },
+    }, async (req, reply) => {
       const p = await clientAuth(req, 'write')
       const body = req.body
       if (!Buffer.isBuffer(body)) {
-        throw new ProtocolError('E_VALIDATION', 'request body must be raw binary bytes')
+        throw new ProtocolError('E_VALIDATION', 'request body must be raw binary bytes', { reason: 'invalid_body' })
       }
 
       const rawKind = req.headers['x-attachment-kind']
@@ -59,7 +93,7 @@ export async function registerAttachmentRoutes(
       if (typeof rawKind === 'string' && rawKind.trim() !== '') {
         const parsedKind = KindSchema.safeParse(rawKind.trim())
         if (!parsedKind.success) {
-          throw new ProtocolError('E_VALIDATION', 'invalid X-Attachment-Kind header', { issues: issuesOf(parsedKind.error) as unknown as JsonValue })
+          throw new ProtocolError('E_VALIDATION', 'invalid X-Attachment-Kind header', { reason: 'invalid_kind', issues: issuesOf(parsedKind.error) as unknown as JsonValue })
         }
         kind = parsedKind.data
       }
@@ -69,7 +103,7 @@ export async function registerAttachmentRoutes(
       if (typeof rawSession === 'string' && rawSession.trim() !== '') {
         const parsedSid = Id.safeParse(rawSession.trim())
         if (!parsedSid.success) {
-          throw new ProtocolError('E_VALIDATION', 'invalid X-Session-Id header')
+          throw new ProtocolError('E_VALIDATION', 'invalid X-Session-Id header', { reason: 'invalid_session_id' })
         }
         sessionId = parsedSid.data
       }

@@ -7,7 +7,9 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { Cloud, PlugZap, Plus, RefreshCw, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
+import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
+import type { Agent } from '../../data/types'
 import { AgentTile, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -19,12 +21,28 @@ import {
 } from '../../lib/setup'
 import { useLiveMode, hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { wireAgentId } from '../../lib/api/mappers'
+import { mcpWireAgentId } from '../../lib/api/mappers'
+import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
 import { isBuiltinWorkerBot } from '../../features/chat/botUi'
 import { useLiveAgents } from '../../features/live/useLive'
 import { errText } from '../../features/live/errors'
+import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
+import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { ModelConfiguration } from './ModelConfiguration'
+
+export function isAgentManageRowMcpEligible(
+  a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
+  eligibleIdSet: ReadonlySet<string>,
+  monitorAgentId?: string | null,
+): boolean {
+  const rawId = mcpWireAgentId(a)
+  return (
+    isMcpEligibleBot({ id: rawId, kind: a.kind, name: a.name }, { monitorId: monitorAgentId ?? undefined }) &&
+    !isBuiltinWorkerBot(a, monitorAgentId) &&
+    eligibleIdSet.has(rawId)
+  )
+}
 
 export function Agents({ go }: { go?: PageProps['go'] }) {
   const t = useT()
@@ -32,6 +50,11 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const liveOn = useLiveMode()
   const liveAgents = useLiveAgents()
   const monitorAgentId = useMonitor().data?.agentId ?? null
+  const { agents: eligibleMcpAgents, refresh: refreshEligibleMcp } = useMcpEligibleAgents(monitorAgentId, liveOn)
+  const botBindingsByAgent = useMcpStore((s) => s.botBindingsByAgent)
+  const eligibleIdSet = useMemo(() => new Set(eligibleMcpAgents.map((x) => x.id)), [eligibleMcpAgents])
+
+  const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
 
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [busy, setBusy] = useState(false)
@@ -110,6 +133,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       toast(t('chat.bot.deleted'))
       setBotDeleteTarget(null)
       await liveAgents.refresh()
+      void refreshEligibleMcp()
     } catch (e) {
       toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
     } finally {
@@ -218,6 +242,9 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           {!liveAgents.loading && liveAgents.data.length === 0 && <p className="settings-hint">{t('settings.agents.manage.empty')}</p>}
           {liveAgents.data.map((a) => {
             const row = manageRow(a)
+            const rawId = mcpWireAgentId(a)
+            const mcpEligible = isAgentManageRowMcpEligible(a, eligibleIdSet, monitorAgentId)
+            const boundCount = botBindingsByAgent[rawId]?.filter((b) => b.enabled).length ?? 0
             return (
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
@@ -225,9 +252,14 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
                   <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
                   <span className="row gap-2 wrap settings-hint"><StatusLabel state={a.state} kind="agent" />{(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}</span>
                 </span>
+                {mcpEligible && (
+                  <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
+                    {boundCount > 0 ? t('settings.agents.mcpCount', { n: boundCount }) : t('settings.agents.mcp')}
+                  </Button>
+                )}
                 {row.action === 'delete' && (
                   <Button variant="danger" size="sm" icon={Trash2} disabled={manageBusy}
-                    onClick={() => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: a.deviceId ? wireAgentId(a.deviceId, a.id) : a.id })}>
+                    onClick={() => setBotDeleteTarget({ id: a.id, name: a.name, ...(a.deviceId ? { deviceId: a.deviceId } : {}), agentId: rawId })}>
                     {t('chat.bot.delete')}
                   </Button>
                 )}
@@ -421,6 +453,16 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             <Button variant="primary" disabled={customBusy || !customForm.id.trim() || !customForm.name.trim() || !customForm.command.trim()} onClick={() => void saveCustomAcp()}>
               {t('settings.acp.custom.save')}
             </Button>
+          </div>
+        </div>
+      </Overlay>
+
+      <Overlay open={mcpTarget !== null} onClose={() => setMcpTarget(null)} title={t('mcp.botModal.title', { name: mcpTarget?.name ?? '' })} wide>
+        <div className="stack gap-3">
+          <p className="settings-hint">{t('mcp.botModal.sub')}</p>
+          {mcpTarget && <BotMcpBindingPicker mode="live" agentId={mcpTarget.id} />}
+          <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+            <Button variant="primary" onClick={() => setMcpTarget(null)}>{t('common.done')}</Button>
           </div>
         </div>
       </Overlay>

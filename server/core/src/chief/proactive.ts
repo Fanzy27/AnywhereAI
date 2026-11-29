@@ -11,6 +11,7 @@ import type { PeriodicReportRunner } from '../reports/runner.ts'
 import type { PushService } from '../push/service.ts'
 import { isLastDayOfMonth, isoWeekKey, localParts, localDayStart, monthKey } from '../digest/daily.ts'
 import { fmValue } from '../docs/module.ts'
+import { AGENT_VISIBLE_DOC_SQL } from '../docs/query.ts'
 
 export interface LinkedCalendarDoc {
   path: string
@@ -311,50 +312,84 @@ export class ProactiveScheduler {
         await this.reports.dispatchReport({ reportKind: 'monthly_review', date: today, timezone: tz, dedupeKey: `monthly_review:${ym}` })
       } else {
         await this.wakes.enqueue({ kind: 'monthly_review', priority: 65, hidden: true, dedupeKey: `brief:${ym}:monthly`, expiresAt: now + 8 * 3_600_000,
-          text: `月复盘（系统定时任务，不是用户的话）：请先用原生 read 读取根 AGENTS.md、journal/AGENTS.md、本月周复盘与关键项目文档，生成本月（${ym}）复盘文档（type: review-month），总结本月核心成果、项目演进、关键洞察与下月重点，并用结构清晰的内容向用户完整呈现，引用文档用 [[路径|标题]]。`,
+          text: `月复盘（系统定时任务，不是用户的话）：请先用原生 read 读取根 AGENTS.md、journal/AGENTS.md、本月周复盘与关键项目文档，生成本月（${ym}）复盘文档（type: review-month），总结本月核心成果、项目演进、关键洞察与下月重点，完成后用简洁清晰的结构（约 400–800 字，一屏可读）向用户总结核心成果与下月重点，细节留在复盘文档中并用 [[路径|标题]] 链接。`,
           payload: { date: today, timezone: tz, periodKey: ym } })
       }
     }
   }
 
-  /** P1-4: a session waiting for an answer for > 10 minutes gets one (cooldown-bounded) wake. */
+  /** P1-4: a session waiting for an answer for > 10 minutes gets one (cooldown-bounded) wake.
+   * Human-blocking approvals intentionally stay on Chief (`targetAgentId: null`) so they always penetrate folding. */
   private async approvalTick(settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
     const now = this.now()
     const cutoff = now - 10 * 60_000
     const staleLimit = now - 7 * 86_400_000
-    const rows = (await this.db.query<{ id: string; title: string | null; privacy: string; last_at: number }>(
-      `SELECT id,title,privacy,last_at FROM sessions
-        WHERE state='waiting_user' AND kind='normal' AND agent_id <> 'chief' AND worker=false
-          AND last_at < $1 AND last_at > $2
+    const rows = (await this.db.query<{ id: string; title: string | null; privacy: string; last_at: number; project_id: string | null; project_name: string | null }>(
+      `SELECT s.id, s.title, s.privacy, s.last_at, s.project_id, p.name AS project_name
+         FROM sessions s
+         LEFT JOIN projects p ON p.id = s.project_id AND p.status <> 'archived'
+        WHERE s.state='waiting_user' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false
+          AND s.last_at < $1 AND s.last_at > $2
         LIMIT 20`, [cutoff, staleLimit])).rows
     for (const r of rows) {
-      const label = r.privacy === 'normal' && r.title ? `「${r.title}」` : '一个会话'
+      const projTag = r.privacy === 'normal' && r.project_name ? `（项目「${r.project_name}」）` : ''
+      const label = r.privacy === 'normal' && r.title ? `「${r.title}」${projTag}` : '一个会话'
       await this.wakes.enqueue({
         kind: 'approval_waiting', priority: 60, hidden: true,
         dedupeKey: `approval-timeout:${r.id}:${Number(r.last_at)}`,
         expiresAt: now + 4 * 3_600_000,
         text: `会话${label}已等待用户回复超过 10 分钟，请简明扼要地提醒用户需要确认的事项，或询问是否取消；不要在回复中暴露内部会话编号。`,
-        payload: { sessionId: r.id, title: r.privacy === 'normal' ? (r.title ?? null) : null, timeout: true, waitingSince: Number(r.last_at) },
+        payload: {
+          sessionId: r.id,
+          title: r.privacy === 'normal' ? (r.title ?? null) : null,
+          ...(r.project_id ? { projectId: r.project_id } : {}),
+          ...(r.privacy === 'normal' && r.project_name ? { projectName: r.project_name } : {}),
+          timeout: true,
+          waitingSince: Number(r.last_at),
+        },
       })
     }
   }
 
-  /** P1-3: running tasks with no update for > 4h get a follow-up wake (one per hour bucket). */
+  /** P1-3: running tasks with no update for > 4h get a follow-up wake (one per hour bucket).
+   * Managed Project tasks fold to the owning Project Bot unless the Project Bot's own session is stalled > 4h. */
   private async taskStallTick(settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     if (settings?.enabled === false) return
     const now = this.now()
     const cutoff = now - 4 * 3_600_000
-    const rows = (await this.db.query<{ id: string; title: string; state: string; updated_at: number }>(
-      `SELECT id,title,state,updated_at FROM tasks WHERE origin='chief' AND state IN ('running','waiting_user','waiting_device') AND updated_at < $1 LIMIT 20`, [cutoff])).rows
+    const rows = (await this.db.query<{ id: string; title: string; state: string; updated_at: number; session_ids: string[] | null }>(
+      `SELECT id,title,state,updated_at,session_ids FROM tasks WHERE origin IN ('chief','bot') AND state IN ('running','waiting_user','waiting_device') AND updated_at < $1 LIMIT 20`, [cutoff])).rows
     for (const t of rows) {
       const bucket = Math.floor(Number(t.updated_at) / 3_600_000)
+      let targetAgentId: string | undefined
+      let projectId: string | undefined
+      const sids = Array.isArray(t.session_ids) ? t.session_ids.filter((x): x is string => typeof x === 'string') : []
+      if (sids.length > 0) {
+        const projHit = (await this.db.query<{
+          project_id: string; bot_agent_id: string | null; bot_session_id: string | null; bot_last_at: number | null; bot_state: string | null
+        }>(
+          `SELECT p.id AS project_id, p.bot_agent_id, p.bot_session_id, bs.last_at AS bot_last_at, bs.state AS bot_state
+             FROM sessions s
+             JOIN projects p ON p.id = s.project_id AND p.status <> 'archived' AND p.bot_agent_id IS NOT NULL
+             LEFT JOIN sessions bs ON bs.id = p.bot_session_id
+            WHERE s.id = ANY($1::text[]) AND s.id <> COALESCE(p.bot_session_id, '')
+            ORDER BY s.last_at DESC LIMIT 1`,
+          [sids],
+        )).rows[0]
+        if (projHit?.bot_agent_id) {
+          projectId = projHit.project_id
+          const botItselfStalled = projHit.bot_state === 'running' && projHit.bot_last_at !== null && Number(projHit.bot_last_at) < cutoff
+          if (!botItselfStalled) targetAgentId = projHit.bot_agent_id
+        }
+      }
       await this.wakes.enqueue({
         kind: 'task_stall', priority: 55, hidden: true,
         dedupeKey: `task-stall:${t.id}:${bucket}`,
         expiresAt: now + 6 * 3_600_000,
+        ...(targetAgentId ? { targetAgentId } : {}),
         text: `任务「${t.title}」（内部编号 ${t.id}，仅供工具查询，回复用户时勿提及）已超过 4 小时没有进展，请检查对应会话进展并决定是否追问执行 Agent 或提醒用户调整安排。`,
-        payload: { taskId: t.id, title: t.title, state: t.state, updatedAt: Number(t.updated_at) },
+        payload: { taskId: t.id, title: t.title, state: t.state, updatedAt: Number(t.updated_at), ...(projectId ? { projectId } : {}) },
       })
     }
   }
@@ -362,7 +397,7 @@ export class ProactiveScheduler {
   private async calendarTick(tz: string, settings?: import('./proactivity.ts').ProactivityData): Promise<void> {
     const now = this.now()
     const rows = (await this.db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%' ORDER BY updated_at DESC LIMIT 300`)).rows
+      `SELECT path, body FROM documents WHERE (body LIKE '%<!-- event:%' OR body LIKE '%@event%' OR path LIKE 'calendar/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`)).rows
     let contextDocs: Array<{ path: string; body: string }> | undefined
     for (const d of rows) {
       for (const ev of parseEvents(d.path, d.body)) {
@@ -376,7 +411,7 @@ export class ProactiveScheduler {
         if (minutes < 0 || minutes > lead) continue
         if (contextDocs === undefined) {
           contextDocs = (await this.db.query<{ path: string; body: string }>(
-            `SELECT path, body FROM documents WHERE path LIKE 'projects/%' OR path LIKE 'people/%' ORDER BY updated_at DESC LIMIT 300`,
+            `SELECT path, body FROM documents WHERE (path LIKE 'projects/%' OR path LIKE 'people/%') AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 300`,
           )).rows
         }
         const linkedDocs = resolveCalendarLinkedDocs(ev, contextDocs)
@@ -424,7 +459,7 @@ export class ProactiveScheduler {
 
     // Markdown is the source of truth; bound the scan to docs that carry a due tag and have changed recently.
     const rows = (await this.db.query<{ path: string; body: string }>(
-      `SELECT path, body FROM documents WHERE body LIKE '%@due(%' ORDER BY updated_at DESC LIMIT 500`)).rows
+      `SELECT path, body FROM documents WHERE body LIKE '%@due(%' AND ${AGENT_VISIBLE_DOC_SQL} ORDER BY updated_at DESC LIMIT 500`)).rows
     const leadDays = Math.max(0, Math.ceil((settings?.kinds['todo_due']?.leadMin ?? 1440) / 1440))
     const tomorrow = new Date(Date.parse(today + 'T00:00:00Z') + leadDays * 86_400_000).toISOString().slice(0, 10)
     const overdue: Array<{ text: string; due: string; path: string; project?: string }> = []

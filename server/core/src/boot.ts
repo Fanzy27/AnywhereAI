@@ -29,8 +29,14 @@ import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
 import { CalendarSyncService } from './calendar-sync/service.ts'
 import { AnalyticsService } from './analytics/service.ts'
+import { McpRegistryService } from './mcp/store.ts'
+import { McpOAuthService } from './mcp/oauth.ts'
+import { McpProbeService } from './mcp/probe.ts'
+import { McpRelayService } from './mcp/relay.ts'
+import { McpSyncService } from './mcp/sync.ts'
+import { ProjectsService } from './projects/service.ts'
 
-export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
+export interface Core { db: Db; auth: AuthService; store: SessionStore; hub: Hub; chief: ChiefService; monitor: ExtractionWorker; reports: PeriodicReportRunner; sources: SourceConnectorManager; calendarSync: CalendarSyncService; analytics: AnalyticsService; mcp: McpRegistryService; mcpOAuth: McpOAuthService; mcpProbe: McpProbeService; mcpRelay: McpRelayService; mcpSync: McpSyncService; projects: ProjectsService; app: FastifyInstance; maint: Maintenance; setupTokenPrinted: boolean; vault?: MarkdownVault; memoryAtlas?: MemoryAtlasMaintainer; docEmbedder?: DocEmbedder; stop(): Promise<void> }
 
 /** Print the one-time setup token. Goes to the server log exactly once; nothing else ever logs it. */
 export function printSetupToken(log: Log, raw: string): void {
@@ -106,7 +112,59 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   hub.calendarSync = calendarSync
   const analytics = new AnalyticsService({ db, cfg, log, store, ...(opts.chiefNow ? { now: opts.chiefNow } : {}) })
   hub.analytics = analytics
-  const app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder })
+  const mcp = new McpRegistryService({ db, hub, cfg, log, vault: sources.service.vault })
+  hub.mcp = mcp
+  let app: FastifyInstance | undefined
+  const getHubBaseUrl = (deviceId?: string): string => {
+    if (cfg.AA_PUBLIC_URL) return cfg.AA_PUBLIC_URL.replace(/\/+$/, '')
+    const linkOrigin = deviceId ? hub.linkOrigin(deviceId) : undefined
+    if (linkOrigin) return linkOrigin.replace(/\/+$/, '')
+    const addr = app?.server.address()
+    const port = addr && typeof addr === 'object' ? addr.port : cfg.AA_PORT
+    const host = cfg.AA_HOST === '0.0.0.0' || cfg.AA_HOST === '::' ? '127.0.0.1' : cfg.AA_HOST
+    return `http://${host}:${port}`
+  }
+  const mcpSync = new McpSyncService({ db, hub, cfg, log, vault: sources.service.vault, getHubBaseUrl })
+  const mcpOAuth = new McpOAuthService({
+    db,
+    hub,
+    cfg,
+    log,
+    vault: sources.service.vault,
+    onSyncNeeded: (agentIds) => mcpSync.syncForAgents(agentIds),
+  })
+  const mcpProbe = new McpProbeService({
+    db,
+    hub,
+    cfg,
+    log,
+    vault: sources.service.vault,
+    registry: mcp,
+    oauth: mcpOAuth,
+  })
+  const mcpRelay = new McpRelayService({
+    db,
+    hub,
+    cfg,
+    log,
+    vault: sources.service.vault,
+    registry: mcp,
+    oauth: mcpOAuth,
+  })
+  mcp.setHooks({
+    onSyncNeeded: (agentIds) => mcpSync.syncForAgents(agentIds),
+    onTokensCleared: (snapshot) => mcpOAuth.revokeTokensBestEffort(snapshot),
+  })
+  hub.mcpSync = mcpSync
+  hub.mcpOAuth = mcpOAuth
+  hub.mcpProbe = mcpProbe
+  hub.mcpRelay = mcpRelay
+  const offMcpOnline = hub.onOnlineChange((deviceId, online) => {
+    if (online) void mcpSync.syncDevice(deviceId).catch(() => undefined)
+  })
+  const projects = new ProjectsService({ db, hub, cfg, log, tokenize })
+  hub.projects = projects
+  app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder, projects })
   proactive.start()
   monitor.start()
   await sources.start()
@@ -115,7 +173,7 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   if (opts.listen !== false) await app.listen({ host: cfg.AA_HOST, port: cfg.AA_PORT })
   let stopped = false
   return {
-    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
-    async stop() { if (stopped) return; stopped = true; await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await analytics.stop(); await db.close() },
+    db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
+    async stop() { if (stopped) return; stopped = true; offMcpOnline(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
   }
 }

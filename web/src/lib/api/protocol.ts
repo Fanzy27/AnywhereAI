@@ -8,8 +8,25 @@
  */
 export type {
   StreamMsg, SessionEvent, SessionMeta, SessionState, SnapshotResponse, EventsAfterResponse, SessionQueueState, DeliverResult, ErrorObject, AgentDecl, Presence,
+  SlashCommandDecl, AgentModeDecl, CommandSource, CommandScope, AgentCommandsResult, SessionCommandsResult, SessionCommandResult, AgentCapabilities,
 } from '../../../../packages/protocol/src/index.ts'
 export type { AgentEvent as ProtocolAgentEvent } from '../../../../packages/protocol/src/agent-event.ts'
+export type {
+  McpTransport, McpAuthType, McpOAuthMode, McpAuthStatus, McpConnectionStatus,
+  McpSecretRowView, McpSecretRowInput, McpSingleSecretInput, McpServerCredentialsInput, McpServerCredentialsView,
+  McpCachedTool, McpServerInfo, McpAuthConfig, McpServerView, McpServerSummary,
+  McpServerCreate, McpServerPatch, McpParsedCandidate, McpParseResponse,
+  McpAgentBinding, McpAgentBindingPut, McpEligibleAgentLike, McpEligibilityOpts, SlugValidationResult,
+} from '../../../../packages/protocol/src/mcp.ts'
+export type {
+  Project, ProjectView, ProjectBoard, ProjectStats, ProjectStatus, ProjectPermission,
+  ProjectAutonomyMode, ProjectPin, ProjectDocMode, ProjectStatusMeta,
+  CreateProjectInput, PatchProjectInput, ProjectBotAction,
+  CollectProjectSessionsInput, PatchSessionProjectInput,
+} from '../../../../packages/protocol/src/project.ts'
+import type { StreamMsg } from '../../../../packages/protocol/src/index.ts'
+export type McpChangedStreamMsg = Extract<StreamMsg, { type: 'mcp_changed' }>
+export type ProjectStreamMsg = Extract<StreamMsg, { type: 'project_created' | 'project_updated' | 'project_archived' | 'project_status_updated' }>
 
 type Index = typeof import('../../../../packages/protocol/src/index.ts')
 type Bridge = typeof import('../../../../packages/protocol/src/web-bridge.ts')

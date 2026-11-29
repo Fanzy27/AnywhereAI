@@ -11,7 +11,7 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Check_, cx } from '../../ui'
-import { MARK_RE, parseFrontmatter } from './validate'
+import { parseFrontmatter } from './validate'
 import { fenceClose, fenceOpen } from '../../lib/mdCore'
 
 export interface MdCtx {
@@ -25,14 +25,32 @@ export interface MdCtx {
   onUndoAgent?: (from: number, to: number, agent: string) => void
 }
 
-interface Mark { name: string; min: number }
+interface Mark { name: string; min: number; isProjectBot?: boolean }
 const UNIT: Record<string, number> = { m: 1, h: 60, d: 1440 }
 // machine comments of Markdown-native todos / events (lib/mdTodos.ts, lib/mdEvents.ts) are data, not prose: never rendered
 const MACHINE_RE = /\s*<!--\s*(?:todo|event):[\s\S]*?-->/g
+const AGENT_MARKER_RE = /\s*<!--\s*agent:\s*([^@>]+?)\s*@(\d+)\s*([mhd])\s*-->/g
+const BOT_MARKER_RE = /\s*<!--\s*from\s*:\s*project-bot\s*:(?:(?!-->)[\s\S])*-->/g
 const takeMark = (line: string): { text: string; mark?: Mark } => {
-  line = line.replace(MACHINE_RE, '')
-  const m = line.match(MARK_RE)
-  return m ? { text: line.replace(MARK_RE, ''), mark: { name: m[1], min: +m[2] * UNIT[m[3]] } } : { text: line }
+  let text = line.replace(MACHINE_RE, '')
+  let mark: Mark | undefined
+
+  if (BOT_MARKER_RE.test(text)) {
+    BOT_MARKER_RE.lastIndex = 0
+    text = text.replace(BOT_MARKER_RE, '')
+    mark = { name: 'project_bot', min: 0, isProjectBot: true }
+  }
+
+  const agMatches = [...text.matchAll(AGENT_MARKER_RE)]
+  if (agMatches.length > 0) {
+    text = text.replace(AGENT_MARKER_RE, '')
+    if (!mark) {
+      const last = agMatches[agMatches.length - 1]
+      mark = { name: last[1].trim(), min: +last[2] * UNIT[last[3]] }
+    }
+  }
+
+  return mark ? { text: text.trimEnd(), mark } : { text }
 }
 
 /* ============================== parsing ============================== */
@@ -157,6 +175,7 @@ function AgentWrap({ as: Tag = 'div', mark, from, to, ctx, className, data, chil
   const [hover, setHover] = useState(false)
   const [pin, setPin] = useState(false)
   const open = hover || pin
+  const who = mark.isProjectBot ? t('projects.docs.botLabel') : mark.name
   const when = relTime(new Date(NOW.getTime() - mark.min * 60000).toISOString(), lang)
   return (
     <Tag className={cx('docs-ab', className, open && 'is-open')} tabIndex={0} {...data}
@@ -165,11 +184,11 @@ function AgentWrap({ as: Tag = 'div', mark, from, to, ctx, className, data, chil
       onKeyDown={(e) => { if (e.key === 'Escape') setPin(false); else if (e.key === 'Enter' && e.target === e.currentTarget) setPin((p) => !p) }}
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setPin(false) }}>
       {children}
-      <span className="sr-only"> ({t('docs.ab.by', { agent: mark.name, when })})</span>
+      <span className="sr-only"> ({t('docs.ab.by', { agent: who, when })})</span>
       {open && (
-        <span className="docs-abpop" role="group" aria-label={t('docs.ab.by', { agent: mark.name, when })}>
-          <span className="agent-mark"><AiMark size={12} aria-hidden /> {t('docs.ab.by', { agent: mark.name, when })}</span>
-          {ctx.onUndoAgent && <Button size="sm" variant="secondary" icon={Undo2} onClick={() => ctx.onUndoAgent!(from, to, mark.name)}>{t('docs.ab.undo')}</Button>}
+        <span className="docs-abpop" role="group" aria-label={t('docs.ab.by', { agent: who, when })}>
+          <span className="agent-mark"><AiMark size={12} aria-hidden /> {t('docs.ab.by', { agent: who, when })}</span>
+          {ctx.onUndoAgent && <Button size="sm" variant="secondary" icon={Undo2} onClick={() => ctx.onUndoAgent!(from, to, who)}>{t('docs.ab.undo')}</Button>}
         </span>
       )}
     </Tag>

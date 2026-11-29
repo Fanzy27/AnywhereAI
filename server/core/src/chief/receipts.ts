@@ -7,7 +7,22 @@ import type { MessageLedger } from './ledger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 const deliveries = new WeakMap<Hub, KeyedQueue>()
 
-interface Dispatch { actor: string; request_id: string; session_id: string; input_id: string; from_session: string | null; reply_to: 'chief'|'user'; agent_id: string; device_id: string | null; task_id: string | null; intent_id: number; completion: EntryEvent | null; delivered_at: number | null }
+interface Dispatch {
+  actor: string
+  request_id: string
+  session_id: string
+  input_id: string
+  from_session: string | null
+  reply_to: 'chief' | 'bot' | 'user'
+  project_id: string | null
+  dispatch_depth: number
+  agent_id: string
+  device_id: string | null
+  task_id: string | null
+  intent_id: number
+  completion: EntryEvent | null
+  delivered_at: number | null
+}
 export async function completeDispatches(hub: Hub, event: EntryEvent, feed: ChiefEvents, ledger: MessageLedger): Promise<number> {
   const rows = (await hub.db.query<Dispatch>(`SELECT * FROM agent_dispatch_receipts WHERE session_id=$1 AND completed_at IS NULL ORDER BY created_at`,[event.sessionId])).rows
   for (const row of rows) {
@@ -16,7 +31,9 @@ export async function completeDispatches(hub: Hub, event: EntryEvent, feed: Chie
     await hub.db.tx(async (q) => {
       const claim = await q.query(`UPDATE agent_dispatch_receipts SET completed_turn=$3,completed_at=$4,completion=$5::jsonb WHERE actor=$1 AND request_id=$2 AND completed_at IS NULL RETURNING request_id`,[row.actor,row.request_id,event.turn,event.endedAt,JSON.stringify(event)])
       if (!claim.rowCount) return
-      await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,reply(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
+      if (row.intent_id > 0) {
+        await ledger.outcome({actor:row.actor,tool:'agent_send',sessionId:row.session_id,agentId:row.agent_id,requestId:row.request_id,...(row.from_session?{fromSession:row.from_session}:{}),...(row.task_id?{taskId:row.task_id}:{})},'answered',row.intent_id,reply(event),{turn:event.turn,outcome:event.outcome,input_id:row.input_id},q)
+      }
     })
   }
   return deliverReceipts(hub, feed)
@@ -32,7 +49,36 @@ export async function deliverReceipts(hub: Hub, feed: ChiefEvents): Promise<numb
     const event=row.completion; if (!event) continue
     const text=reply(event)
     if (row.from_session && await hub.store.getRow(row.from_session)) await hub.store.append(null,row.from_session,[{kind:'message',id:'receipt:'+row.request_id,role:'agent',agentId:row.agent_id,text,sessionId:row.from_session,agentPath:[],receivedAt:event.endedAt,source:{streamId:'dispatch-receipts',seq:row.intent_id},...(row.device_id?{executedOn:{deviceId:row.device_id,summary:`${row.agent_id}: ${event.outcome}`}}:{})}])
-    feed.emit({kind:'turn_done',sessionId:event.sessionId,...(row.device_id?{deviceId:row.device_id}:{}),...(row.task_id?{taskId:row.task_id}:{}),summary:`Delivery ${row.request_id} completed (${event.outcome})`,replySummary:text.slice(0,1000),details:{requestId:row.request_id,intentId:row.intent_id,replyTo:row.reply_to,...(row.from_session?{recipientSessionId:row.from_session}:{}),turn:event.turn,outcome:event.outcome,receipt:true}})
+    let targetAgentId: string | undefined
+    if (row.reply_to === 'bot' && row.project_id) {
+      const proj = (await hub.db.query<{ bot_agent_id: string | null; status: string }>(
+        `SELECT bot_agent_id, status FROM projects WHERE id = $1`,
+        [row.project_id],
+      )).rows[0]
+      if (proj && proj.status !== 'archived' && proj.bot_agent_id) {
+        targetAgentId = proj.bot_agent_id
+      }
+    }
+    feed.emit({
+      kind:'turn_done',
+      sessionId:event.sessionId,
+      ...(row.device_id?{deviceId:row.device_id}:{}),
+      ...(row.task_id?{taskId:row.task_id}:{}),
+      summary:`Delivery ${row.request_id} completed (${event.outcome})`,
+      replySummary:text.slice(0,1000),
+      details:{
+        requestId:row.request_id,
+        intentId:row.intent_id,
+        replyTo:row.reply_to,
+        ...(row.from_session?{recipientSessionId:row.from_session}:{}),
+        ...(row.project_id?{projectId:row.project_id}:{}),
+        dispatchDepth:row.dispatch_depth,
+        ...(targetAgentId?{targetAgentId}:{}),
+        turn:event.turn,
+        outcome:event.outcome,
+        receipt:true,
+      },
+    })
     await hub.db.query(`UPDATE agent_dispatch_receipts SET delivered_at=$3 WHERE actor=$1 AND request_id=$2 AND delivered_at IS NULL`,[row.actor,row.request_id,Date.now()]); n++
   }
   return n

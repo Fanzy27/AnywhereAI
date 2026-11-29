@@ -9,7 +9,8 @@
     "preview": "vite preview --host 127.0.0.1",
     "check:i18n": "node scripts/check-i18n.mjs",
     "check:guides": "node scripts/check-guides.mjs",
-    "check:presets": "node scripts/check-presets.mjs"
+    "check:presets": "node scripts/check-presets.mjs",
+    "test": "node --test test/*.test.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh-client-store": "0.2.2-rc.1",

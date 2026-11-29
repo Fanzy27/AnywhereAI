@@ -6,7 +6,7 @@
  *  - failures per IP and globally are rate limited; unknown/revoked/expired are distinguishable only for revoked tokens (E_TOKEN_REVOKED).
  */
 import { ProtocolError, negotiateVersion, scopeAtLeast, DEFAULT_TOKEN_SCOPE, type PairParams, type PairResult, type TokenScope } from '@anywhereai/protocol'
-import type { Db } from '../db/pool.ts'
+import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { randomBytes } from 'node:crypto'
 import { FailureLimiter } from '../util/ratelimit.ts'
@@ -15,7 +15,7 @@ import { newId, sha256hex, safeEqual, randomCode, normalizeCode, formatCode } fr
 export type Role = 'device' | 'client'
 export type Principal =
   | { kind: 'admin' }
-  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope; /** the Chief runtime's token: only usable where an endpoint opts in (`authenticate(..., {allowAgent:true})`) */ agent?: boolean; /** which server bot this agent token belongs to (null for the built-in Chief) */ agentId?: string }
+  | { kind: 'token'; role: Role; deviceId: string; tokenId: string; scope: TokenScope; /** the Chief runtime's token: only usable where an endpoint opts in (`authenticate(..., {allowAgent:true})`) */ agent?: boolean; /** which server bot this agent token belongs to (null for the built-in Chief) */ agentId?: string; /** project this Project Bot token is hard-scoped to */ projectId?: string }
 
 /** The admin token is always `full`. */
 export const scopeOf = (p: Principal): TokenScope => p.kind === 'admin' ? 'full' : p.scope
@@ -216,6 +216,71 @@ export class AuthService {
     return { token: tok.raw, tokenId, deviceId }
   }
 
+  /**
+   * Issue or rotate an agent-scoped read token hard-bound to `(agentId, projectId)` for a Managed Project's Project Bot.
+   * Revokes any prior active tokens for the same `agentId` or `projectId`.
+   * Accepts an optional outer `tx` so callers can bind token issuance atomically with project/policy updates.
+   */
+  async issueProjectBotToken(
+    by: Principal,
+    opts: { agentId: string; projectId: string; deviceId?: string | undefined; tx?: Tx | undefined },
+    tx?: Tx,
+  ): Promise<{ token: string; tokenId: string; deviceId: string }> {
+    const t = this.now()
+    const tok = this.mintToken()
+    const tokenId = newId('tok')
+    const run = async (c: Tx): Promise<string> => {
+      let devId: string | undefined
+      if (opts.deviceId) {
+        const hit = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE id=$1 AND revoked_at IS NULL`,
+          [opts.deviceId],
+        )).rows[0]
+        if (hit) devId = hit.id
+      }
+      if (!devId && by.kind === 'token') {
+        devId = by.deviceId
+      }
+      if (!devId) {
+        const existing = (await c.query<{ id: string }>(
+          `SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY (node_hello IS NOT NULL) DESC, created_at ASC LIMIT 1`,
+        )).rows[0]
+        if (existing) {
+          devId = existing.id
+        } else {
+          devId = 'dev_project_bot_internal'
+          await c.query(
+            `INSERT INTO devices(id, name, platform, info, created_at) VALUES ($1, 'Project Bot Internal', 'linux', '{"internal":true}', $2)
+               ON CONFLICT (id) DO UPDATE SET revoked_at=NULL, revoked_reason=NULL`,
+            [devId, t],
+          )
+        }
+      }
+      await c.query(
+        `UPDATE device_tokens SET revoked_at=$3, revoked_reason='rotated'
+          WHERE agent_scope=true AND (agent_id=$1 OR project_id=$2) AND revoked_at IS NULL`,
+        [opts.agentId, opts.projectId, t],
+      )
+      await c.query(
+        `INSERT INTO device_tokens(id, device_id, role, hash, prefix, issued_at, scope, agent_scope, agent_id, project_id)
+         VALUES ($1,$2,'client',$3,$4,$5,'read',true,$6,$7)`,
+        [tokenId, devId, tok.hash, tok.prefix, t, opts.agentId, opts.projectId],
+      )
+      return devId
+    }
+    const existingTx = tx ?? opts.tx
+    const deviceId = existingTx ? await run(existingTx) : await this.db.tx(run)
+    return { token: tok.raw, tokenId, deviceId }
+  }
+
+  async revokeProjectBotTokens(projectId: string, reason = 'project_bot_disabled'): Promise<number> {
+    const r = await this.db.query(
+      `UPDATE device_tokens SET revoked_at=$2, revoked_reason=$3 WHERE project_id=$1 AND revoked_at IS NULL`,
+      [projectId, this.now(), reason],
+    )
+    return r.rowCount ?? 0
+  }
+
   // ── token verification ──────────────────────────────────────────────────────────────────────────────────────
   private mintToken(): { raw: string; hash: string; prefix: string } {
     const raw = 'aat_' + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
@@ -229,18 +294,23 @@ export class AuthService {
     const h = sha256hex(secret)
     if (this.adminHash !== undefined && safeEqual(h, this.adminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
     if (this.dbAdminHash !== undefined && safeEqual(h, this.dbAdminHash)) { this.failures.ok('auth:' + ip); return { kind: 'admin' } }
-    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; agent_id: string | null; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
-      `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.agent_id, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
+    const r = await this.db.query<{ id: string; device_id: string; role: Role; scope: TokenScope; agent_scope: boolean; agent_id: string | null; project_id: string | null; hash: string; expires_at: number | null; revoked_at: number | null; dev_revoked: number | null }>(
+      `SELECT t.id, t.device_id, t.role, t.scope, t.agent_scope, t.agent_id, t.project_id, t.hash, t.expires_at, t.revoked_at, d.revoked_at AS dev_revoked
          FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.hash = $1`, [h])
     const row = r.rows[0]
     if (!row || !safeEqual(row.hash, h)) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'invalid token') }
     if (row.revoked_at !== null || row.dev_revoked !== null) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_TOKEN_REVOKED', 'token was revoked') }
     if (row.expires_at !== null && row.expires_at < this.now()) { this.failures.fail('auth:' + ip); throw new ProtocolError('E_UNAUTHENTICATED', 'token expired') }
     this.failures.ok('auth:' + ip)
-    // default-deny: an agent-scope token is only valid on endpoints that explicitly opt in
-    if (row.agent_scope && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
+    // default-deny: an agent-scope (or project-scoped) token is only valid on endpoints that explicitly opt in
+    if ((row.agent_scope || row.project_id !== null) && opts.allowAgent !== true) throw new ProtocolError('E_FORBIDDEN', 'an agent token may only be used on the agent endpoints')
     this.touch(row.id)
-    return { kind: 'token', role: row.role, deviceId: row.device_id, tokenId: row.id, scope: row.scope, ...(row.agent_scope ? { agent: true } : {}), ...(row.agent_id !== null ? { agentId: row.agent_id } : {}) }
+    return {
+      kind: 'token', role: row.role, deviceId: row.device_id, tokenId: row.id, scope: row.scope,
+      ...(row.agent_scope || row.project_id !== null ? { agent: true } : {}),
+      ...(row.agent_id !== null ? { agentId: row.agent_id } : {}),
+      ...(row.project_id !== null ? { projectId: row.project_id } : {}),
+    }
   }
 
   /** last_used_at is best-effort and written at most once a minute per token. */

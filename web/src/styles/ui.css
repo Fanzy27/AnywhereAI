@@ -75,7 +75,7 @@
 .switch::after { content: ""; position: absolute; top: 2.5px; left: 2.5px; width: 17px; height: 17px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.22); transition: transform var(--t-panel) var(--ease); }
 .switch[aria-checked="true"] { background: var(--accent); }
 .switch[aria-checked="true"]::after { transform: translateX(16px); }
-.switch::before { content: ""; position: absolute; inset: -9px -4px; } /* enlarged hit area */
+.switch::before { content: ""; position: absolute; inset: -11px -4px; } /* enlarged hit area (>=44px vertically) */
 
 /* ---------- Inputs ---------- */
 .input, .textarea, .select { width: 100%; min-height: 32px; padding: 0 10px; font-size: var(--fs-md); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--r-control); transition: border-color var(--t-micro), box-shadow var(--t-micro); }
@@ -157,6 +157,7 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .toast button { color: var(--bg); font-weight: 400; text-decoration: underline; text-underline-offset: 3px; min-height: 30px; padding: 0 var(--s2); }
 .toast-ok::before { content: "✓"; font-weight: 500; color: #7fc498; }
 :root[data-theme="dark"] .toast-ok::before { color: var(--ok); }
+.toast-danger { background: var(--danger, #c0392b); color: #fff; }
 
 /* ---------- Agent mark: muted violet "written/proposed by an agent" label ---------- */
 .agent-mark { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); font-weight: 400; color: var(--agent); }
@@ -189,7 +190,10 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
 .bot-pose-btn { height: 36px; border-radius: var(--r2); display: inline-flex; align-items: center; justify-content: center; color: var(--text-2); background: var(--surface); border: 1px solid transparent; transition: background var(--t-micro), color var(--t-micro), border-color var(--t-micro); }
 .bot-pose-btn:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
 .bot-pose-btn.is-sel { color: var(--text); background: var(--surface); border-color: var(--text); box-shadow: 0 1px 2px rgba(10, 10, 10, 0.06); }
-@media (pointer: coarse) {
-  .bot-pose-btn { min-height: var(--tap); }
-  .bot-tone-swatch { width: 24px; height: 24px; }
+@media (pointer: coarse), (max-width: 719px) {
+  .bot-pose-grid { grid-template-columns: repeat(auto-fill, minmax(var(--tap), 1fr)); }
+  .bot-pose-btn { min-width: var(--tap); min-height: var(--tap); }
+  .bot-tone-row { gap: 12px; }
+  .bot-tone-swatch { position: relative; width: 24px; height: 24px; }
+  .bot-tone-swatch::before { content: ""; position: absolute; inset: -12px; } /* 20px padding box + 24px = 44x44px hit area */
 }

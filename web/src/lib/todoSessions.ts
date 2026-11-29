@@ -1,6 +1,8 @@
 // Public API for todo ⇄ session binding. Spec: platform/docs/todo-sessions.md (exports listed at the top).
 import { useCallback, useMemo } from 'react'
 import type { Session, SessionState, TodoItem, TodoState } from '../data/types'
+import { useLiveMode } from './api'
+import { useLiveProjects } from '../features/live/useLive'
 import { useStore } from './store'
 import { useT } from './i18n'
 import { buildFirstPrompt, resolveLaunchPreview, todoStateOf, TODO_ACTIVE, TODO_LAUNCHABLE, type LaunchOptions, type LaunchPreview, type LaunchResult } from './todoLaunchCore'
@@ -13,9 +15,12 @@ export const todoDot = (s: TodoState): 'working' | 'waiting_user' | 'intermitten
 
 export function useTodoLaunch() {
   const store = useStore()
+  const live = useLiveMode()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const projects = live ? liveProjects.data : []
   const t = useT()
   const { agents, devices, sessions, todos, launchTodo, launchTodoLive, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult } = store
-  const ctx = useMemo(() => ({ agents, devices, sessions, todos }), [agents, devices, sessions, todos])
+  const ctx = useMemo(() => ({ agents, devices, sessions, todos, projects }), [agents, devices, sessions, todos, projects])
   const find = useCallback((todo: TodoItem | string) => typeof todo === 'string' ? todos.find((x) => x.id === todo) : todo, [todos])
 
   /** Resolved defaults (recommended agent + ranking, device/online, cwd, lease conflict, mode, approval, budget). Pure; call on every render of the popover. */

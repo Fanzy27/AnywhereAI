@@ -310,3 +310,411 @@ test('a worker open forwards worker:true to the DSH host; every other open stays
   assert.equal('worker' in opens[1]!.params, false, 'a normal open carries no worker flag')
   await a.dispose()
 })
+
+test('DshAdapter exposes commands, skills, planMode capabilities, listCommands, executeCommand, and 1-arg configure', async () => {
+  const { AgentCommandsResultSchema, SessionCommandsResultSchema, SessionCommandResultSchema, EVENT_BODY_SCHEMAS } = await import('@anywhereai/protocol')
+  let observer: (m: any) => void = () => {}
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { observer = cb; return () => {} },
+    async request(method: string, params: any) {
+      calls.push({ method, params })
+      if (method === 'open') {
+        return { engineRef: 'native:' + params.platformSessionId, planMode: Boolean(params.planMode), modeId: params.planMode ? 'plan' : 'default' }
+      }
+      if (method === 'commands.list') {
+        return {
+          commands: [
+            { name: 'plan', description: 'Enter or leave plan mode', argumentHint: '[off|message]', source: 'native', scope: 'builtin', acceptsAttachments: true, modeAction: 'plan' },
+            { name: 'my-skill', description: 'Project skill', source: 'skill', scope: 'project' },
+          ],
+          modes: [{ id: 'default', label: 'Default' }, { id: 'plan', label: 'Plan' }],
+          ...(params.platformSessionId ? { planMode: true, modeId: 'plan' } : {}),
+        }
+      }
+      if (method === 'commands.execute') {
+        if (params.command === 'plan' && params.args === 'queued-mid-turn') {
+          // Simulate queued mid-turn: command/run + command/done arrive, plan/mode deferred until pre-step.
+          observer({ type: 'session-event', id: 'native:s1', event: { type: 'command/run', seq: 1, data: { commandId: 'cmd-1', name: 'plan', args: 'queued-mid-turn', source: { kind: 'user' } } } })
+          observer({ type: 'session-event', id: 'native:s1', event: { type: 'command/done', seq: 2, data: { commandId: 'cmd-1', kind: 'success', text: 'Entering plan mode (applies from the next step).' } } })
+          return { ok: true, handled: true, command: 'plan', commandId: 'cmd-1', output: 'Entering plan mode (applies from the next step).', planMode: true, modeId: 'plan' }
+        }
+        return { ok: false, handled: true, command: params.command, error: '/goal is not available in Bot chats' }
+      }
+      if (method === 'configure') {
+        return { planMode: Boolean(params.planMode), modeId: params.modeId ?? (params.planMode ? 'plan' : 'default') }
+      }
+      return { questions: {}, work: { approvals: [] } }
+    },
+    async dispose() {},
+  }
+
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief', fixedBotId: 'bot-9' })
+  const caps = a.capabilities()
+  assert.equal(caps.commands, true)
+  assert.equal(caps.skills, true)
+  assert.equal(caps.planMode, true)
+  assert.equal(caps.compact, true)
+  assert.equal(caps.imagePrompts, true)
+
+  const coldCmds = await a.listCommands!({ cwd: '/tmp/proj' })
+  assert.equal(AgentCommandsResultSchema.safeParse(coldCmds).success, true)
+  assert.equal(calls.find((c) => c.method === 'commands.list')!.params.botId, 'bot-9')
+  assert.equal(calls.find((c) => c.method === 'commands.list')!.params.cwd, '/tmp/proj')
+
+  const s = await a.open({ sessionId: 's1', cwd: '/tmp/proj', planMode: true, modeId: 'plan' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  const openCall = calls.find((c) => c.method === 'open')!
+  assert.equal(openCall.params.planMode, true)
+  assert.equal(openCall.params.modeId, 'plan')
+  assert.deepEqual(
+    drafts.filter((d) => d.kind === 'mode_changed').map((d: any) => ({ planMode: d.planMode, modeId: d.modeId })),
+    [{ planMode: true, modeId: 'plan' }],
+  )
+
+  const liveCmds = await s.listCommands!()
+  assert.equal(SessionCommandsResultSchema.safeParse(liveCmds).success, true)
+  assert.equal(liveCmds.planMode, true)
+
+  // Configure off (1-arg signature preserved)
+  await a.configure!({ sessionId: 's1', planMode: false, modeId: 'default', permissionMode: 'read' } as any)
+  const confCall = calls.find((c) => c.method === 'configure')!
+  assert.equal(confCall.params.platformSessionId, 's1')
+  assert.equal(confCall.params.planMode, false)
+  assert.equal(confCall.params.permissionMode, 'read')
+  assert.equal(drafts.filter((d) => d.kind === 'mode_changed').length, 2)
+
+  // Queued mid-turn /plan emits mode_changed once (even when delayed plan/mode { active: true } later fires)
+  // and executeCommand() emits 0 command_result drafts so DeviceNode emits the single command_result.
+  const execRes = await s.executeCommand!({ command: 'plan', args: 'queued-mid-turn' })
+  assert.equal(SessionCommandResultSchema.safeParse(execRes).success, true)
+  assert.equal(execRes.ok, true)
+  assert.equal(execRes.planMode, true)
+  assert.equal(drafts.filter((d) => d.kind === 'command_result').length, 0, 'executeCommand must not emit command_result (DeviceNode emits it)')
+  assert.equal(drafts.filter((d) => d.kind === 'mode_changed').length, 3)
+
+  // Delayed plan/mode { active: true } from queued mid-turn /plan at agent/pre-step must NOT duplicate mode_changed
+  observer({ type: 'session-event', id: 'native:s1', event: { type: 'plan/mode', seq: 3, data: { active: true } } })
+  assert.equal(drafts.filter((d) => d.kind === 'mode_changed').length, 3, 'delayed plan/mode with same active=true must be deduplicated')
+
+  // Genuine subsequent transition (active: false from exit_plan_mode) STILL emits
+  observer({ type: 'session-event', id: 'native:s1', event: { type: 'plan/mode', seq: 4, data: { active: false } } })
+  assert.equal(drafts.filter((d) => d.kind === 'mode_changed').length, 4)
+  const lastMode = drafts.filter((d) => d.kind === 'mode_changed').at(-1) as any
+  assert.deepEqual(
+    { kind: lastMode.kind, planMode: lastMode.planMode, modeId: lastMode.modeId },
+    { kind: 'mode_changed', planMode: false, modeId: 'default' },
+  )
+
+  // Host-intercepted command without commandId returns error in SessionCommandResult without emitting duplicate command_result
+  const blockedRes = await s.executeCommand!({ command: 'goal' })
+  assert.equal(blockedRes.ok, false)
+  assert.equal(blockedRes.handled, true)
+  assert.match(blockedRes.error!, /not available in Bot chats/)
+  assert.equal(drafts.filter((d) => d.kind === 'command_result').length, 0)
+
+  // Unsolicited native command/done (when executeCommand is NOT active) still emits 1 command_result
+  observer({ type: 'session-event', id: 'native:s1', event: { type: 'command/run', seq: 5, data: { commandId: 'native-cmd-1', name: 'compact', source: { kind: 'user' } } } })
+  observer({ type: 'session-event', id: 'native:s1', event: { type: 'command/done', seq: 6, data: { commandId: 'native-cmd-1', kind: 'success', text: 'Compacted natively.' } } })
+  assert.equal(drafts.filter((d) => d.kind === 'command_result').length, 1)
+
+  for (const e of drafts) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+  await a.dispose()
+})
+
+test('DshSession.prompt forwards attachments, strips local fields from user_message, and clears expectedInput on error or command', async () => {
+  const { EVENT_BODY_SCHEMAS } = await import('@anywhereai/protocol')
+  let observer: (m: any) => void = () => {}
+  const calls: Array<{ method: string; params: any }> = []
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { observer = cb; return () => {} },
+    async request(method: string, params: any) {
+      calls.push({ method, params })
+      if (method === 'open') return { engineRef: 'native:' + params.platformSessionId }
+      if (method === 'send') {
+        if (params.text === 'fail-now') throw new Error('E_NETWORK')
+        if (params.text === '/compact') {
+          observer({ type: 'session-event', id: 'native:s-att', event: { type: 'command/run', seq: 1, data: { commandId: 'c1', name: 'compact', source: { kind: 'user' } } } })
+          observer({ type: 'session-event', id: 'native:s-att', event: { type: 'command/done', seq: 2, data: { commandId: 'c1', kind: 'success', text: 'Done' } } })
+          return { handledAsCommand: true, ok: true, handled: true, command: 'compact', commandId: 'c1', output: 'Done' }
+        }
+        return { accepted: true }
+      }
+      return { questions: {}, work: { approvals: [] } }
+    },
+    async dispose() {},
+  }
+
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'agent' })
+  const s = await a.open({ sessionId: 's-att', cwd: '/tmp/p' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  const localAtt = {
+    id: 'att-1',
+    name: 'diagram.png',
+    kind: 'image' as const,
+    mediaType: 'image/png',
+    size: 2048,
+    ref: '/api/v1/attachments/att-1',
+    localPath: '/tmp/local/diagram.png',
+    base64Image: 'iVBORw0KGgo=',
+  }
+
+  // 1. Failed send clears expectedInput so a later unrelated user/message does not steal inputId
+  await assert.rejects(() => s.prompt('in-fail', 'fail-now', { kind: 'user' }, [localAtt]), /E_NETWORK/)
+  observer({ type: 'session-event', id: 'native:s-att', event: { type: 'user/message', seq: 10, data: { id: 'm10', source: { kind: 'user' }, content: [{ type: 'text', text: 'fail-now' }] } } })
+  const afterFail = drafts.find((d) => d.kind === 'user_message') as any
+  assert.equal(afterFail?.inputId, undefined)
+  assert.equal(afterFail?.evidence, 'conversation')
+
+  // 2. handledAsCommand clears expectedInput cleanly
+  await s.prompt('in-cmd', '/compact', { kind: 'user' })
+  assert.equal((s as any).projector.expectedInput, undefined)
+
+  // 3. Attachment-only prompt forwards IPC attachment and strips localPath/base64Image from emitted user_message
+  await s.prompt('in-img', '', { kind: 'user' }, [localAtt])
+  const sendCall = calls.filter((c) => c.method === 'send').at(-1)!
+  assert.equal(sendCall.params.attachments[0].localPath, '/tmp/local/diagram.png')
+  assert.equal(sendCall.params.attachments[0].base64Image, 'iVBORw0KGgo=')
+
+  observer({
+    type: 'session-event',
+    id: 'native:s-att',
+    event: {
+      type: 'user/message',
+      seq: 11,
+      data: { id: 'm11', source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'native-img', mediaType: 'image/png', bytes: 2048 } }] },
+    },
+  })
+
+  const echoed = drafts.filter((d) => d.kind === 'user_message').at(-1) as any
+  assert.equal(echoed.input, '')
+  assert.equal(echoed.inputId, 'in-img')
+  assert.equal(echoed.evidence, 'acknowledged')
+  assert.deepEqual(echoed.attachments, [{
+    id: 'att-1',
+    name: 'diagram.png',
+    kind: 'image',
+    mediaType: 'image/png',
+    size: 2048,
+    ref: '/api/v1/attachments/att-1',
+  }])
+  assert.equal('localPath' in echoed.attachments[0], false)
+  assert.equal('base64Image' in echoed.attachments[0], false)
+
+  for (const e of drafts) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+  await a.dispose()
+})
+
+test('DshSession.prompt("/compact") handledAsCommand emits 1 command_result while late command/done after executeCommand stays suppressed', async () => {
+  let observer: (m: any) => void = () => {}
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { observer = cb; return () => {} },
+    async request(method: string, params: any) {
+      if (method === 'open') return { engineRef: 'native:' + params.platformSessionId }
+      if (method === 'commands.execute') {
+        // Resolve BEFORE command/done arrives (late arrival test)
+        return { ok: true, handled: true, command: 'compact', commandId: 'cmd-late', output: 'Compacted.' }
+      }
+      if (method === 'send' && params.text === '/compact') {
+        observer({ type: 'session-event', id: 'native:s-late', event: { type: 'command/run', seq: 1, data: { commandId: 'c-prompt', name: 'compact', source: { kind: 'user' } } } })
+        observer({ type: 'session-event', id: 'native:s-late', event: { type: 'command/done', seq: 2, data: { commandId: 'c-prompt', kind: 'success', text: 'Done via prompt' } } })
+        return { handledAsCommand: true, ok: true, handled: true, command: 'compact', commandId: 'c-prompt', output: 'Done via prompt' }
+      }
+      return { questions: {}, work: { approvals: [] } }
+    },
+    async dispose() {},
+  }
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'agent' })
+  const s = await a.open({ sessionId: 's-late', cwd: '/tmp/p' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  const execRes = await s.executeCommand!({ command: 'compact' })
+  assert.equal(execRes.ok, true)
+  observer({ type: 'session-event', id: 'native:s-late', event: { type: 'command/run', seq: 3, data: { commandId: 'cmd-late', name: 'compact', source: { kind: 'user' } } } })
+  observer({ type: 'session-event', id: 'native:s-late', event: { type: 'command/done', seq: 4, data: { commandId: 'cmd-late', kind: 'success', text: 'Compacted.' } } })
+  assert.equal(drafts.filter((d) => d.kind === 'command_result').length, 0, 'late command/done for executeCommand must be suppressed')
+
+  await s.prompt('in-prompt-cmd', '/compact', { kind: 'user' })
+  assert.equal(drafts.filter((d) => d.kind === 'command_result').length, 1, 'prompt(/compact) still emits 1 command_result')
+  await a.dispose()
+})
+
+test('DshAdapter + DeviceNode node.session.command emits exactly 1 command_result and hot-switches permissionMode', async () => {
+  const { mkdtempSync, mkdirSync, realpathSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { DeviceNode } = await import('../../node/src/node.ts')
+  const { resolveLocations } = await import('../../node/src/locations/resolve.ts')
+  const { fileTokenStore } = await import('../../node/src/link/token-store.ts')
+  const { FakeHub, waitFor } = await import('../../node/test/helpers/fake-hub.ts')
+
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aa-dsh-node-')))
+  const homeDir = join(root, 'home'); mkdirSync(homeDir)
+  const workspace = join(root, 'workspace'); mkdirSync(workspace)
+  const hub = await FakeHub.start()
+  let observer: (m: any) => void = () => {}
+  let openCount = 0
+
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { observer = cb; return () => {} },
+    async request(method: string, params: any) {
+      if (method === 'open') {
+        openCount += 1
+        return { engineRef: 'native:' + params.platformSessionId, planMode: false, modeId: 'default' }
+      }
+      if (method === 'commands.execute') {
+        observer({ type: 'session-event', id: 'native:' + params.platformSessionId, event: { type: 'command/run', seq: 1, data: { commandId: 'node-cmd-1', name: params.command, source: { kind: 'user' } } } })
+        observer({ type: 'session-event', id: 'native:' + params.platformSessionId, event: { type: 'command/done', seq: 2, data: { commandId: 'node-cmd-1', kind: 'success', text: 'Compacted via node.' } } })
+        return { ok: true, handled: true, command: params.command, commandId: 'node-cmd-1', output: 'Compacted via node.' }
+      }
+      if (method === 'configure') {
+        return {
+          ...(params.permissionMode !== undefined ? { permissionMode: params.permissionMode, hotSwitched: true } : {}),
+          ...(params.planMode !== undefined ? { planMode: params.planMode, modeId: params.planMode ? 'plan' : 'default' } : {}),
+        }
+      }
+      if (method === 'state') return { nativeRequests: [] }
+      return {}
+    },
+    async dispose() {},
+  }
+
+  const adapter = createDshAdapter({ channel, DraftEmitter, role: 'agent' })
+  const locations = resolveLocations({ homeDir, userDataDir: join(root, 'shell'), args: { home: join(root, 'data'), vault: join(root, 'vault'), workspace } })
+  const node = new DeviceNode({
+    hubUrl: hub.url, homeDir, stateDir: join(root, 'state'), locations,
+    store: fileTokenStore(join(root, 'state', 'token')),
+    device: { name: 'test', platform: 'linux', os: { name: 'test' }, app: { name: 'test', version: '0' } },
+    agents: [{ id: 'dsh-ord', name: 'DSH', adapter: adapter as any }],
+    backoff: { baseMs: 20, capMs: 100 },
+  })
+
+  try {
+    hub.pairCodes.add('dsh-node-pair')
+    await node.link.pair('dsh-node-pair')
+    await node.start()
+    await waitFor(() => !!hub.conn, 4000, 'node connected')
+
+    await hub.call('node.session.open', { sessionId: 'S-DSH-1', agentId: 'dsh-ord', mode: 'new', cwd: workspace, writes: true })
+    assert.equal(openCount, 1)
+
+    const cmdRes = await hub.call('node.session.command', { sessionId: 'S-DSH-1', command: 'compact' })
+    assert.equal(cmdRes.ok, true)
+    assert.equal(cmdRes.output, 'Compacted via node.')
+
+    await new Promise((r) => setTimeout(r, 30))
+    const sessionDrafts = (hub.events.get('S-DSH-1') ?? []).map((ev) => ev.draft)
+    const cmdEvents = sessionDrafts.filter((e) => e.kind === 'command_result')
+    assert.equal(cmdEvents.length, 1, 'DeviceNode + DshAdapter must emit exactly 1 command_result event')
+    assert.equal((cmdEvents[0] as any).output, 'Compacted via node.')
+
+    const cfgRes = await hub.call('node.session.configure', { sessionId: 'S-DSH-1', permissionMode: 'read' })
+    assert.equal(cfgRes.session.permissionMode, 'read')
+    assert.equal(openCount, 1, 'hotSwitched: true prevents tearing down and reopening the session')
+  } finally {
+    await node.stop()
+    await hub.close()
+    await adapter.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DshAdapter and DshSession enforce @anywhereai/protocol bounds on oversized command lists, modes, results, and handledAsCommand', async () => {
+  const { AgentCommandsResultSchema, SessionCommandsResultSchema, SessionCommandResultSchema, EVENT_BODY_SCHEMAS } = await import('@anywhereai/protocol')
+  const oversizedCommands = Array.from({ length: 520 }, (_, i) => ({
+    name: i === 0 ? 'c'.repeat(180) : `cmd-${i}`,
+    description: 'd'.repeat(2_500),
+    argumentHint: 'h'.repeat(700),
+    source: 'native',
+    aliases: Array.from({ length: 25 }, (__, j) => `alias-${j}-` + 'a'.repeat(130)),
+    modeAction: 'm'.repeat(100),
+  }))
+  const oversizedModes = Array.from({ length: 65 }, (_, i) => ({
+    id: i === 0 ? 'mode-'.padEnd(160, 'x') : `mode-${i}`,
+    label: 'L'.repeat(260),
+    description: 'D'.repeat(2_500),
+  }))
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage() { return () => {} },
+    async request(method: string, params: any) {
+      if (method === 'open') return { engineRef: 'native:' + params.platformSessionId }
+      if (method === 'commands.list') {
+        return {
+          commands: oversizedCommands,
+          modes: oversizedModes,
+          planMode: true,
+          modeId: 'p'.repeat(180),
+        }
+      }
+      if (method === 'commands.execute') {
+        return {
+          ok: false,
+          handled: true,
+          command: 'x'.repeat(250),
+          output: 'O'.repeat(1_050_000),
+          error: 'E'.repeat(2_500),
+          planMode: true,
+          modeId: 'p'.repeat(180),
+          reason: 'R'.repeat(2_500),
+        }
+      }
+      if (method === 'send') {
+        return {
+          handledAsCommand: true,
+          ok: false,
+          handled: true,
+          command: 'y'.repeat(250),
+          args: 'A'.repeat(105_000),
+          error: 'E'.repeat(2_500),
+          planMode: false,
+          modeId: 'd'.repeat(180),
+          reason: 'R'.repeat(2_500),
+        }
+      }
+      return { questions: {}, work: { approvals: [] } }
+    },
+    async dispose() {},
+  }
+
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'agent' })
+  const agentList = await a.listCommands!()
+  assert.equal(AgentCommandsResultSchema.safeParse(agentList).success, true)
+  assert.equal(agentList.commands.length, 500)
+  assert.equal(agentList.modes!.length, 50)
+  assert.equal(agentList.modeId!.length, 120)
+
+  const s = await a.open({ sessionId: 's-bounds', cwd: '/tmp/b' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  const sessionList = await s.listCommands!()
+  assert.equal(SessionCommandsResultSchema.safeParse(sessionList).success, true)
+  assert.equal(sessionList.commands.length, 500)
+  assert.equal(sessionList.modes!.length, 50)
+
+  const execRes = await s.executeCommand!({ command: 'test' })
+  assert.equal(SessionCommandResultSchema.safeParse(execRes).success, true)
+  assert.equal(execRes.error!.length, 2_000)
+  assert.equal(execRes.modeId!.length, 120)
+  assert.ok(execRes.output!.length <= 1_000_000)
+
+  await s.prompt('in-bounds', '/huge', { kind: 'user' })
+  for (const e of drafts) {
+    assert.ok(EVENT_BODY_SCHEMAS.some((schema) => schema.safeParse(e).success), JSON.stringify(e))
+  }
+  await a.dispose()
+})

@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { FolderOpen, RotateCcw, WifiOff } from 'lucide-react'
+import { Folder, FolderOpen, RotateCcw, WifiOff } from 'lucide-react'
 import { Info } from '../../ui/icons'
 import type { TodoApproval, TodoItem, TodoLaunchMode } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
+import { isPathWithinRoot } from '../../lib/api/projects'
 import { useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'
 import { DirectoryBrowser, type WorkspaceListing } from '../chat/DirectoryBrowser'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
@@ -74,26 +75,31 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
   }, [open, todo.id])
 
   const pv = tl.preview(todo, { agentId, cwd, mode, sessionId, approval, writes: writesOverride })
-  const isCli = pv.agent?.kind === 'cli'
+  const isProjectBot = Boolean(pv.isProjectBotTarget)
+  const isCli = pv.agent?.kind === 'cli' && !isProjectBot
   const best = pv.candidates.find((c) => !c.excluded)?.agent.id
   const defaultPrompt = tl.previewPrompt(todo, pv)
   const promptText = customPrompt ?? defaultPrompt
+  const typedCwdInvalid = Boolean(
+    isCli && pv.project && cwd !== undefined && cwd.trim() !== '' && !isPathWithinRoot(cwd, pv.project.rootPath),
+  )
+  const shownCwd = cwd ?? pv.cwd
 
   const [busy, setBusy] = useState(false)
   const go = async () => {
-    if (busy) return
+    if (busy || typedCwdInvalid) return
     const launch = live ? tl.launchLive : (x: TodoItem, o: Parameters<typeof tl.launch>[1]) => Promise.resolve(tl.launch(x, o))
     setBusy(true)
     const r = await launch(todo, {
       agentId: pv.agent?.id,
-      cwd: pv.cwd || undefined,
+      cwd: isProjectBot ? undefined : (pv.cwd || undefined),
       mode: pv.mode,
       sessionId: pv.mode === 'new' ? undefined : (sessionId ?? (pv.mode === 'resume' ? pv.boundSession?.id : undefined)),
       approval: pv.approval,
       writes: pv.writes,
       // model / effort only apply to a session this launch opens, and only when the device's catalogue offered them
-      ...(pv.mode === 'new' && live && pick.model ? { model: pick.model } : {}),
-      ...(pv.mode === 'new' && live && pick.effort ? { effort: pick.effort } : {}),
+      ...(!isProjectBot && pv.mode === 'new' && live && pick.model ? { model: pick.model } : {}),
+      ...(!isProjectBot && pv.mode === 'new' && live && pick.effort ? { effort: pick.effort } : {}),
       prompt: promptText.trim(),
       startedBy,
     }).finally(() => setBusy(false))
@@ -102,17 +108,31 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
   }
 
   const modeOptions: { value: TodoLaunchMode; label: string }[] = [{ value: 'new', label: t('todoLaunch.mode.new') }]
-  if (pv.boundSession) modeOptions.push({ value: 'resume', label: t('todoLaunch.mode.resume') })
-  if (pv.attachable.length) modeOptions.push({ value: 'attach', label: t('todoLaunch.mode.attach') })
-  const blocked = !!pv.blocker || (pv.mode === 'attach' && !sessionId) || !promptText.trim()
+  if (!isProjectBot && pv.boundSession) modeOptions.push({ value: 'resume', label: t('todoLaunch.mode.resume') })
+  if (!isProjectBot && pv.attachable.length) modeOptions.push({ value: 'attach', label: t('todoLaunch.mode.attach') })
+  const blocked = !!pv.blocker || typedCwdInvalid || (pv.mode === 'attach' && !sessionId) || !promptText.trim()
 
-  const deviceId = pv.agent?.deviceId ?? pv.device?.id
+  const deviceId = pv.project ? pv.project.deviceId : (pv.agent?.deviceId ?? pv.device?.id)
 
   return (
     <>
     <Overlay open={open && !browsing} onClose={onClose} title={t('todoLaunch.title')}>
       <div className="tl">
         <p className="tl-todo">{todo.text}</p>
+
+        {pv.project && (
+          <div className="tl-note tl-note-info">
+            <Folder size={14} aria-hidden />
+            <span>{t('todoLaunch.projectBound', { name: pv.project.name, device: pv.device?.name ?? pv.project.deviceName ?? pv.project.deviceId, root: pv.project.rootPath })}</span>
+          </div>
+        )}
+
+        {pv.blocker === 'E_DEVICE_OFFLINE' && pv.project && (
+          <div className="tl-note" role="status">
+            <WifiOff size={14} aria-hidden />
+            <span>{t('todoLaunch.projectDeviceOffline', { device: pv.device?.name ?? pv.project.deviceName ?? pv.project.deviceId })}</span>
+          </div>
+        )}
 
         {pv.activeSession && <div className="tl-note tl-note-info"><Info size={14} aria-hidden />{t('todoLaunch.activeNote')}</div>}
 
@@ -131,8 +151,15 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           </div>
         </div>
 
-        {modeOptions.length > 1 && <div className="tl-row"><span className="tl-label">{t('todoLaunch.mode')}</span><Segmented label={t('todoLaunch.mode')} value={pv.mode} options={modeOptions} onChange={(m) => { setMode(m); if (m !== 'attach') setSessionId(undefined) }} /></div>}
-        {pv.mode === 'attach' && (
+        {isProjectBot && pv.project && (
+          <div className="tl-note tl-note-info">
+            <Info size={14} aria-hidden />
+            <span>{t('todoLaunch.projectBotHint', { device: pv.device?.name ?? pv.project.deviceName ?? pv.project.deviceId })}</span>
+          </div>
+        )}
+
+        {!isProjectBot && modeOptions.length > 1 && <div className="tl-row"><span className="tl-label">{t('todoLaunch.mode')}</span><Segmented label={t('todoLaunch.mode')} value={pv.mode} options={modeOptions} onChange={(m) => { setMode(m); if (m !== 'attach') setSessionId(undefined) }} /></div>}
+        {!isProjectBot && pv.mode === 'attach' && (
           <div className="tl-row"><span className="tl-label">{t('todoLaunch.pickSession')}</span>
             <div className="tl-sessions">{pv.attachable.map((s) => <button key={s.id} type="button" className={cx('tl-agent')} aria-pressed={sessionId === s.id} onClick={() => setSessionId(s.id)}><span className="tl-agent-main"><span className="tl-agent-name">{s.title}</span><span className="tl-agent-why">{s.cwd ?? ''}</span></span></button>)}</div>
           </div>
@@ -142,14 +169,16 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           <div className="tl-row">
             <label className="tl-label" htmlFor="tl-cwd">{t('todoLaunch.dir')}</label>
             <div className="tl-dir-row">
-              <input id="tl-cwd" className="tl-input" value={pv.cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} />
-              <Button type="button" icon={FolderOpen} disabled={!deviceId} onClick={() => setBrowsing(true)}>{t('todoLaunch.dir.browse')}</Button>
+              <input id="tl-cwd" className="tl-input" value={shownCwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} />
+              <Button type="button" icon={FolderOpen} disabled={!deviceId || pv.blocker === 'E_DEVICE_OFFLINE'} onClick={() => setBrowsing(true)}>{t('todoLaunch.dir.browse')}</Button>
             </div>
+            {pv.project && <span className="tl-agent-why">{t('todoLaunch.cwdLockedHint', { root: pv.project.rootPath })}</span>}
+            {typedCwdInvalid && pv.project && <span className="tl-err" role="alert">{t('todoLaunch.cwdOutOfRoot', { root: pv.project.rootPath })}</span>}
             {pv.cwdSuggestions.length > 0 && <div className="tl-dirs">{pv.cwdSuggestions.map((d) => <button key={d} type="button" className="tl-dir" onClick={() => setCwd(d)}>{d}</button>)}</div>}
           </div>
         )}
 
-        {live && pv.mode === 'new' && pv.agent && deviceId && (
+        {!isProjectBot && live && pv.mode === 'new' && pv.agent && deviceId && (
           <div className="tl-row">
             <ModelEffortPicker idPrefix="tl-pick" agentId={pv.agent.id} deviceId={deviceId} value={pick} onChange={setPick} disabled={busy} />
           </div>
@@ -168,10 +197,12 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
         )}
         {pv.willQueue && <div className="tl-note tl-note-info"><WifiOff size={14} aria-hidden />{t('todoLaunch.offlineNote')}</div>}
 
-        <div className="tl-row">
-          <span className="tl-label">{t('todoLaunch.approval')}</span>
-          <Segmented label={t('todoLaunch.approval')} value={pv.approval} options={(['ask', 'edits', 'auto'] as TodoApproval[]).map((v) => ({ value: v, label: t(`todoLaunch.approval.${v}`) }))} onChange={setApproval} />
-        </div>
+        {!isProjectBot && (
+          <div className="tl-row">
+            <span className="tl-label">{t('todoLaunch.approval')}</span>
+            <Segmented label={t('todoLaunch.approval')} value={pv.approval} options={(['ask', 'edits', 'auto'] as TodoApproval[]).map((v) => ({ value: v, label: t(`todoLaunch.approval.${v}`) }))} onChange={setApproval} />
+          </div>
+        )}
 
         <div className="tl-row">
           <div className="tl-prompt-head">
@@ -202,10 +233,19 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
     <DirectoryBrowser
       open={open && browsing}
       deviceId={deviceId}
-      startPath={pv.cwd || undefined}
+      startPath={pv.cwd || pv.project?.rootPath || undefined}
+      minRootPath={pv.project?.rootPath}
       source={live ? undefined : (path) => Promise.resolve(demoWorkspaceListing(path, [pv.cwd, ...pv.cwdSuggestions]))}
       onClose={() => setBrowsing(false)}
-      onOpen={(path) => { setCwd(path); setBrowsing(false) }}
+      onOpen={(path) => {
+        if (pv.project && !isPathWithinRoot(path, pv.project.rootPath)) {
+          setError(t('todoLaunch.cwdOutOfRoot', { root: pv.project.rootPath }))
+          setBrowsing(false)
+          return
+        }
+        setCwd(path)
+        setBrowsing(false)
+      }}
     />
     </>
   )

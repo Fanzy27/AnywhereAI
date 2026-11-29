@@ -32,6 +32,8 @@ export interface SessionEntry {
   folder: TranscriptFolder | null
   transcript: Transcript
   meta: SessionMeta | null
+  /** Partial command/mode patches received before the first full `SessionMeta` arrives (never fabricates `state: 'idle'`). */
+  pendingMeta: Partial<SessionMeta> | null
   queue: SessionQueueState | null
   pending: PendingRequestSummary[]
   lastSeq: number
@@ -329,7 +331,7 @@ export function storeEnsure(hub: string, sid: string): SessionEntry {
   if (!entry) {
     entry = {
       hub, id: sid, events: [], web: [], tl: null, folder: null, transcript: EMPTY_TRANSCRIPT,
-      meta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
+      meta: null, pendingMeta: null, queue: null, pending: [], lastSeq: 0, fetchedAt: 0, lastFrameAt: 0, lastError: null,
       hasMoreBefore: false, beforeSeq: null, chunk: null, chunkRest: [], chunkHasMore: false, chunkCursor: null,
       carry: [], carryHasMore: false, loadingOlder: false, revealing: false, hydrated: false, stale: false,
       space: stableHubKey(getHub()),
@@ -352,6 +354,8 @@ export interface SessionView {
   /** Pre-folded, reference-stable Transcript (0ms switch, zero O(N) re-fold per streaming delta). */
   transcript: Transcript
   meta: SessionMeta | null
+  /** Partial command/mode patches received before the first full `SessionMeta` arrives (never fabricates `state: 'idle'`). */
+  pendingMeta: Partial<SessionMeta> | null
   queue: SessionQueueState | null
   pending: PendingRequestSummary[]
   lastSeq: number
@@ -373,6 +377,7 @@ export function storeView(hub: string, sid: string): SessionView | undefined {
     events: entry.web,
     transcript: entry.transcript,
     meta: entry.meta,
+    pendingMeta: entry.pendingMeta,
     queue: entry.queue,
     pending: entry.pending,
     lastSeq: entry.lastSeq,
@@ -385,9 +390,57 @@ export function storeView(hub: string, sid: string): SessionView | undefined {
   }
 }
 
+function applyMetaPatch(
+  entry: SessionEntry,
+  patch: Partial<SessionMeta>,
+  opts: { clearPlanModeId?: boolean } = {},
+): void {
+  const target: Partial<SessionMeta> = entry.meta ?? entry.pendingMeta ?? {}
+  const next: Partial<SessionMeta> = { ...target, ...patch }
+  if (opts.clearPlanModeId && patch.planMode === false && !('modeId' in patch) && target.modeId === 'plan') {
+    delete next.modeId
+  }
+  if ('modeId' in patch && patch.modeId === undefined) {
+    delete next.modeId
+  }
+  if (entry.meta) {
+    entry.meta = next as SessionMeta
+  } else {
+    entry.pendingMeta = next
+  }
+}
+
+function mergePendingMeta(base: SessionMeta, pending: Partial<SessionMeta>): SessionMeta {
+  const merged: SessionMeta = { ...base, ...pending }
+  if (pending.planMode === false && !('modeId' in pending) && merged.modeId === 'plan') {
+    delete merged.modeId
+  }
+  return merged
+}
+
+export function resolveEffectiveModeId(
+  effectiveMeta: Partial<SessionMeta> | null | undefined,
+  sessionCmdsModeId: string | undefined,
+  sessionModeId: string | undefined,
+): string | undefined {
+  const rawModeId = effectiveMeta?.modeId ?? sessionCmdsModeId ?? sessionModeId
+  if (effectiveMeta?.planMode === false && effectiveMeta.modeId === undefined && rawModeId === 'plan') {
+    return undefined
+  }
+  return rawModeId
+}
+
 export function storeSetMeta(hub: string, sid: string, meta: SessionMeta): void {
   const entry = storeEnsure(hub, sid)
-  entry.meta = meta
+  const pending = entry.meta === null ? entry.pendingMeta : null
+  entry.meta = pending ? mergePendingMeta(meta, pending) : meta
+  entry.pendingMeta = null
+  notify(hub, sid)
+}
+
+export function storePatchMeta(hub: string, sid: string, patch: Partial<SessionMeta>): void {
+  const entry = storeEnsure(hub, sid)
+  applyMetaPatch(entry, patch, { clearPlanModeId: true })
   notify(hub, sid)
 }
 
@@ -427,8 +480,48 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
   switch (msg.type) {
     case 'event': {
       const changed = applyEvents(entry, [msg.event])
-      if (changed) notify(hub, sid)
-      return changed
+      let metaChanged = false
+      if ((msg.event.agentPath?.length ?? 0) === 0) {
+        const curMeta = entry.meta ?? entry.pendingMeta
+        if (msg.event.kind === 'commands_updated') {
+          applyMetaPatch(entry, {
+            commands: msg.event.commands,
+            ...(msg.event.modes !== undefined ? { availableModes: msg.event.modes } : {}),
+          })
+          metaChanged = true
+        } else if (msg.event.kind === 'mode_changed') {
+          const nextPlan = msg.event.planMode !== undefined
+            ? msg.event.planMode
+            : (msg.event.modeId !== undefined ? msg.event.modeId === 'plan' : curMeta?.planMode)
+          applyMetaPatch(
+            entry,
+            {
+              ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
+              ...(msg.event.modeId !== undefined ? { modeId: msg.event.modeId } : {}),
+              ...(msg.event.permissionMode !== undefined ? { permissionMode: msg.event.permissionMode } : {}),
+            },
+            { clearPlanModeId: true },
+          )
+          metaChanged = true
+        } else if (msg.event.kind === 'command_result') {
+          if (msg.event.planMode !== undefined || msg.event.modeId !== undefined) {
+            const nextPlan = msg.event.planMode !== undefined
+              ? msg.event.planMode
+              : (msg.event.modeId !== undefined ? msg.event.modeId === 'plan' : curMeta?.planMode)
+            applyMetaPatch(
+              entry,
+              {
+                ...(nextPlan !== undefined ? { planMode: nextPlan } : {}),
+                ...(msg.event.modeId !== undefined ? { modeId: msg.event.modeId } : {}),
+              },
+              { clearPlanModeId: true },
+            )
+            metaChanged = true
+          }
+        }
+      }
+      if (changed || metaChanged) notify(hub, sid)
+      return changed || metaChanged
     }
     case 'meta': storeSetMeta(hub, sid, msg.session); return true
     case 'queue': storeSetQueue(hub, sid, msg.queue); return true
@@ -518,7 +611,10 @@ export function applySnapshot(entry: SessionEntry, snap: SnapshotResponse, opts:
   const prevLastSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : entry.lastSeq
   const snapIsBehind = !opts.authoritative && prevLastSeq > snap.asOfSeq
 
-  if (!snapIsBehind || entry.meta === null) entry.meta = snap.session
+  if (!snapIsBehind || entry.meta === null) {
+    entry.meta = entry.pendingMeta ? mergePendingMeta(snap.session, entry.pendingMeta) : snap.session
+    entry.pendingMeta = null
+  }
   if (!snapIsBehind || entry.queue === null) entry.queue = snap.queue ?? null
   const snapPending = snap.pendingRequestDetails ?? (snap.pendingRequests ?? []).map((rid) => ({ id: rid, kind: 'unknown' as const }))
   applyEvents(entry, snap.events)

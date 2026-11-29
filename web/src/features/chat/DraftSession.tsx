@@ -8,14 +8,15 @@
  * (the shared window bar focuses this draft instead of creating another; switching agents opens that agent's own draft).
  */
 import { useMemo, useState } from 'react'
-import { Send } from 'lucide-react'
-import type { Agent } from '../../data/types'
+import { Folder, Send } from 'lucide-react'
+import type { Agent, ProjectView } from '../../data/types'
 import type { Effort } from '../../lib/agentAdapter'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { errText } from '../live/errors'
 import { useAgentCatalog } from '../../lib/api/catalog'
+import { useAgentCommands } from '../../lib/api/commands'
 import { Composer } from './Composer'
 import { PermissionControl, WorkspaceControl } from './WorkspaceControl'
 import { defaultPrefs, type Draft } from './useChatRuns'
@@ -23,13 +24,33 @@ import { Dot, cx, platformIcon } from '../../ui'
 import './chat-draft.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
-export interface DraftStart { cwd?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string }
+export interface DraftStart { cwd?: string; projectId?: string; permissionMode: 'read' | 'write' | 'full'; model?: string; effort?: string; planMode?: boolean; modeId?: string }
 
-export function DraftSession({ agent, initialText, initialAttachments, onStart }: {
+export function DraftSession({
+  agent,
+  lockedProject,
+  initialText,
+  initialAttachments,
+  initialCwd,
+  initialPermissionMode,
+  initialModel,
+  initialEffort,
+  initialPlanMode,
+  initialModeId,
+  onStart,
+}: {
   agent: Agent
+  /** When launched from a Project (`+` or Project Context Bar), lock device & root path to this project. */
+  lockedProject?: ProjectView
   /** A first message whose session failed to open: handed back so it is not lost. */
   initialText?: string
   initialAttachments?: UserAttachment[]
+  initialCwd?: string
+  initialPermissionMode?: 'read' | 'write' | 'full'
+  initialModel?: string
+  initialEffort?: string
+  initialPlanMode?: boolean
+  initialModeId?: string
   /** Send pressed: the chat page enters the conversation at once, then creates the session and delivers the message. */
   onStart: (start: DraftStart, firstMessage: string, attachments?: UserAttachment[]) => void
 }) {
@@ -39,17 +60,59 @@ export function DraftSession({ agent, initialText, initialAttachments, onStart }
   const deviceOnline = online && device?.state !== 'offline' && agent.state !== 'offline'
   const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
   const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
-  const [cwd, setCwd] = useState<string | undefined>(undefined)
-  const [mode, setMode] = useState<'read' | 'write' | 'full'>(agent.defaultPermission ?? 'write')
-  const [model, setModel] = useState<string | undefined>(undefined)
-  const [effort, setEffort] = useState<string | undefined>(undefined)
+  const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
+  const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialPermissionMode ?? lockedProject?.defaultPermission ?? agent.defaultPermission ?? 'write')
+  const [model, setModel] = useState<string | undefined>(initialModel ?? lockedProject?.defaultModel ?? undefined)
+  const [effort, setEffort] = useState<string | undefined>(initialEffort ?? lockedProject?.defaultEffort ?? undefined)
+  const [planMode, setPlanMode] = useState(initialPlanMode !== undefined ? initialPlanMode : initialModeId === 'plan')
+  const [modeId, setModeId] = useState<string | undefined>(initialModeId)
+  const cmdState = useAgentCommands(
+    deviceOnline && agent.deviceId ? agent.id : undefined,
+    agent.deviceId ?? undefined,
+    cwd && !cwd.startsWith('~') ? cwd : undefined,
+  )
 
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const DevIcon = device ? platformIcon[device.platform] : undefined
   const presence = agent.state === 'offline' ? 'offline' : device?.state === 'intermittent' ? 'intermittent' : 'online'
   const presenceLabel = t(`status.device.${presence}`)
   const liveModel = model ?? catalog.data?.model ?? agent.model
-  const prefs = useMemo(() => ({ ...defaultPrefs(mode !== 'read'), permission: mode, ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}) }), [mode, model, effort])
+  const commands = cmdState.data?.commands ?? []
+  const modes = cmdState.data?.modes ?? []
+  const supportsPlan = Boolean(
+    planMode
+    || agent.planMode === true
+    || commands.some((c) => c.name === 'plan' || c.modeAction === 'plan')
+    || modes.some((m) => m.id === 'plan'),
+  )
+  const includeDocsSkills = agent.kind === 'super' || agent.kind === 'server-bot'
+  const prefs = useMemo(() => ({ ...defaultPrefs(mode !== 'read'), permission: mode, plan: planMode, ...(model ? { model } : {}), ...(effort ? { effort: effort as Effort } : {}) }), [mode, planMode, model, effort])
+
+  const togglePlan = (next: boolean) => {
+    setPlanMode(next)
+    if (next && modes.some((m) => m.id === 'plan')) setModeId('plan')
+    else if (!next && modeId === 'plan') setModeId(undefined)
+  }
+
+  const executeDraftCommand = (command: string, args: string) => {
+    const lower = command.toLowerCase()
+    const matched = commands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
+    if (lower === 'plan' || matched?.modeAction === 'plan') {
+      if (!deviceOnline) {
+        toast(!online ? t('chat.netOffline', { name: agent.name }) : t('live.err.E_DEVICE_OFFLINE'), { tone: 'danger' })
+        return
+      }
+      const argMode = args ? modes.find((m) => m.id.toLowerCase() === args.toLowerCase()) : undefined
+      if (argMode) {
+        setModeId(argMode.id)
+        setPlanMode(argMode.id === 'plan')
+      } else {
+        togglePlan(!planMode)
+      }
+      return
+    }
+    toast(t('cx.cmd.needsSession', { command: '/' + command }), { tone: 'danger' })
+  }
 
   const submit = (text: string, attachments: UserAttachment[]) => {
     const body = text.trim()
@@ -57,13 +120,22 @@ export function DraftSession({ agent, initialText, initialAttachments, onStart }
     if (!agent.deviceId) { toast(t('live.chat.noDevice'), { tone: 'danger' }); return }
     // No waiting here: the chat page opens the conversation immediately, so there is no intermediate "opening" screen.
     onStart(
-      { ...(cwd && !cwd.startsWith('~') ? { cwd } : {}), permissionMode: mode, ...(model ? { model } : {}), ...(effort ? { effort } : {}) },
+      {
+        ...(cwd && !cwd.startsWith('~') ? { cwd } : {}),
+        ...(lockedProject ? { projectId: lockedProject.id } : {}),
+        permissionMode: mode,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(planMode ? { planMode: true } : {}),
+        ...(modeId ? { modeId } : {}),
+      },
       body,
       attachments.length ? attachments : undefined,
     )
   }
 
-  const notes = deviceOnline ? [] : [t('live.chat.offline', { name: agent.name })]
+  const offlineReason = !online ? t('chat.netOffline', { name: agent.name }) : !deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined
+  const notes = offlineReason ? [offlineReason] : []
 
   return (
     <section className="chat-draft" aria-label={t('chat.draft.label', { name: agent.name })}>
@@ -72,6 +144,12 @@ export function DraftSession({ agent, initialText, initialAttachments, onStart }
           <span className={cx('chat-draft-icon')} aria-hidden><Send size={18} /></span>
           <h1>{t('chat.draft.title')}</h1>
           <p>{t('chat.draft.body', { name: agent.name })}</p>
+          {lockedProject && (
+            <span className="chat-draft-device" title={lockedProject.rootPath}>
+              <Folder size={12} aria-hidden />
+              <span className="chat-draft-device-name">{lockedProject.name}</span>
+            </span>
+          )}
           {(device || agent.deviceName) && <span className={cx('chat-draft-device', agent.state === 'offline' && 'is-offline')} title={`${device?.name ?? agent.deviceName ?? ''} · ${presenceLabel} · ${t(`status.agent.${agent.state}`)}`}>
             <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span>
           </span>}
@@ -91,17 +169,29 @@ export function DraftSession({ agent, initialText, initialAttachments, onStart }
           onSend={submit}
           onStop={() => undefined}
           onCommand={() => undefined}
-          catalog={catalog.data ? { ...catalog.data, loading: catalog.loading } : undefined}
+          catalog={catalog.data ? { ...catalog.data, model: liveModel ?? catalog.data.model, effort: effort ?? catalog.data.effort, loading: catalog.loading } : undefined}
           catalogNote={!deviceOnline ? t('pick.offline') : catalog.error ? errText(t, catalog.error.code) : undefined}
-          onConfigure={(patch) => { if (patch.model !== undefined) setModel(patch.model); if (patch.effort !== undefined) setEffort(patch.effort) }}
+          onConfigure={(patch) => {
+            if (patch.model !== undefined) setModel(patch.model)
+            if (patch.effort !== undefined) setEffort(patch.effort)
+            if (patch.modeId !== undefined) { setModeId(patch.modeId); setPlanMode(patch.modeId === 'plan') }
+          }}
+          commands={commands}
+          modes={modes}
+          planMode={planMode}
+          modeId={modeId}
+          supportsPlan={supportsPlan}
+          includeDocsSkills={includeDocsSkills}
+          onTogglePlan={togglePlan}
+          onExecuteCommand={executeDraftCommand}
           runtime={{
             model: liveModel,
             permission: t('cx.perm.' + mode),
             hint: t('cx.model.current'),
           }}
           permissionControl={<PermissionControl mode={mode} disabled={false} onChange={setMode} />}
-          footerControls={agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} onChange={setCwd} /> : undefined}
-          attachDisabled={!deviceOnline ? t('live.chat.offline', { name: agent.name }) : undefined}
+          footerControls={agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}
+          attachDisabled={offlineReason}
           allowNew={false}
         />
         <p className="chat-draft-note" role="note">{t('chat.draft.notCreated')}</p>

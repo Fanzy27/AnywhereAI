@@ -52,6 +52,10 @@ test('subscribe: reconnects with backoff and resumes with Last-Event-ID, stops o
   const connects: Array<string | undefined> = []
   const hub: HubClient = {
     fetchBoard: () => { throw new Error('unused') },
+    nextWake: async () => ({}),
+    ackWake: async () => {},
+    dailyRun: async () => ({}),
+    userTimezone: async () => undefined,
     async openEvents(_signal, lastId) {
       connects.push(lastId)
       if (connects.length === 1) return streamOf('id: 5\ndata: {"type":"a"}\n\n')

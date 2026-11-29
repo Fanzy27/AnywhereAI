@@ -8,6 +8,7 @@ const path = require('node:path')
 const fs = require('node:fs')
 const { registerDeviceIpc } = require('./device-node.cjs')
 const { createSetupRuntime } = require('./setup.cjs')
+const { applyPackagedUiCsp, resolveDevOrigin } = require('./csp.cjs')
 
 // The UI keeps polling the hub's waiting list while the window is hidden/minimised (that is when a reminder matters).
 // Chromium throttles background timers and backgrounds occluded renderers by default — turn both off for this shell.
@@ -169,7 +170,8 @@ ipcMain.on('aa:open-external', (_e, url) => openExternal(url))
 // Copy buttons fall back to this when the renderer's async clipboard API is unavailable.
 ipcMain.on('aa:clipboard-write', (_e, text) => { try { if (typeof text === 'string' && text.length <= 20000) clipboard.writeText(text) } catch { /* ignore */ } })
 // Device node + storage locations (aa.device.* / aa.storage.*): strict allow-list, main-window origin only; see device-node.cjs.
-const setup = createSetupRuntime({ app, safeStorage, webIndex: WEB_INDEX, getManager: () => deviceIpc.manager() })
+const devOrigin = DEV ? resolveDevOrigin({ dev: DEV, devUrl: DEV_URL }) : undefined
+const setup = createSetupRuntime({ app, safeStorage, webIndex: WEB_INDEX, getManager: () => deviceIpc.manager(), dev: DEV, devUrl: DEV_URL, devOrigin })
 const deviceIpc = registerDeviceIpc({ app, ipcMain, dialog, shell, getWindow: () => win, isAppUrl, setup })
 const trusted = e => { if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame || !isAppUrl(e.senderFrame.url)) throw new Error('forbidden') }
 // Separate, sandboxed webpage guests for the right-side workspace. No app preload or credentials are shared.
@@ -227,8 +229,8 @@ app.whenReady().then(async () => {
   // Notifications are the only requested permission the UI needs; clipboard writes are granted separately so
   // copy buttons work inside the shell (Electron asks for clipboard-sanitized-write, not notifications).
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'notifications' || permission === 'clipboard-sanitized-write'))
-  // Tight CSP for the packaged (file://) UI: only own files, inline styles (React style props), data: images.
-  if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: { ...d.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss:"] } }))
+  // Tight CSP for the packaged UI: only own files, inline styles (React style props), data:/blob: images; preserve existing CSP & /api/ responses.
+  if (!DEV) session.defaultSession.webRequest.onHeadersReceived((d, cb) => cb({ responseHeaders: applyPackagedUiCsp(d.responseHeaders, d.url) }))
   buildMenu(); createWindow(); createTray()
   globalShortcut.register(SHORTCUT, capture)
   app.on('activate', () => showWindow())

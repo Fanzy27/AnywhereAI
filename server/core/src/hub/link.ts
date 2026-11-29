@@ -45,9 +45,10 @@ export class DeviceLink {
   private readonly ws: WebSocket
   private readonly hub: Hub
   private readonly ip: string
+  readonly upgradeOrigin: string | undefined
 
-  constructor(ws: WebSocket, hub: Hub, ip: string) {
-    this.ws = ws; this.hub = hub; this.ip = ip
+  constructor(ws: WebSocket, hub: Hub, ip: string, upgradeOrigin?: string) {
+    this.ws = ws; this.hub = hub; this.ip = ip; this.upgradeOrigin = upgradeOrigin
     this.log = hub.log.child({ connId: this.connectionId })
   }
 
@@ -137,6 +138,9 @@ export class DeviceLink {
       const result = await this.dispatch(parsed.value.method, parsed.value.params)
       if (f.idempotencyKey !== undefined && did !== undefined) await this.remember(did, f.idempotencyKey, f.method, f.params, result)
       this.sendOk(f.id, result)
+      if (parsed.value.method === 'core.hello' && this.deviceId && !this.closed) {
+        this.hub.emitDeviceOnline(this, this.deviceId)
+      }
     } catch (e) {
       const pe = e instanceof ProtocolError ? e : new ProtocolError('E_INTERNAL', 'internal error')
       if (!(e instanceof ProtocolError)) this.log.error({ err: (e as Error).stack, method: f.method }, 'unhandled request error')
@@ -208,10 +212,10 @@ export class DeviceLink {
     const selected = negotiateVersion(p.protocolVersions)
     if (selected === null) throw new ProtocolError('E_UNSUPPORTED_VERSION', 'no common protocol version', { supported: [...SUPPORTED_PROTOCOL_VERSIONS] })
     // A fresh connection's hello is authoritative: a restarted node starts its revision counter over.
-    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true })
+    this.nodeRevision = await this.hub.saveNodeHello(who.deviceId, p.node, { force: true, skipMcpSync: true })
     this.deviceId = who.deviceId; this.tokenId = who.tokenId; this.scope = who.scope
     if (this.helloTimer) clearTimeout(this.helloTimer)
-    this.hub.attach(this, who.deviceId)
+    this.hub.attach(this, who.deviceId, { emitOnline: false })
     // A device that reconnects after being offline with a DIFFERENT runtime boot cannot still be running a turn: the
     // old host process (DSH/CLI) is gone. Finalize those turns instead of leaving the UI "running" forever.
     if (!wasOnline && prevRow !== undefined) {

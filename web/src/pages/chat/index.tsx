@@ -11,11 +11,11 @@
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { copyText } from '../../lib/clipboard'
-import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, Layers, List, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Square, Undo2 } from 'lucide-react'
+import { ArrowLeft, Circle, CornerDownRight, Cpu, Download, FolderGit2, FolderPlus, Layers, List, ListFilter, Loader2, Menu, PanelRight, PinOff, RefreshCw, Send, Settings2, Square, Trash2, Undo2 } from 'lucide-react'
 import { AlertCircle, Archive, Bot, Check, ChevronRight, Copy, FileText, Folder, GitFork, Inbox, Laptop, Lock, MoreHorizontal, Pin, Plus, Server, Terminal } from '../../ui/icons'
 import './chat.css'
 import type { PageProps } from '../../App'
-import type { Agent, ChatMsg, Session } from '../../data/types'
+import type { Agent, ChatMsg, ProjectView, Session } from '../../data/types'
 import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
@@ -23,7 +23,7 @@ import { relTime, fullDate } from '../../lib/format'
 import { useBreakpoint } from '../../lib/router'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
-import { BotAvatar, BrandIcon, Button, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
+import { BotAvatar, BrandIcon, Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
@@ -35,13 +35,19 @@ import { Composer } from '../../features/chat/Composer'
 import { DraftSession, type DraftStart } from '../../features/chat/DraftSession'
 import type { PendingSend } from '../../features/chat/OptimisticSend'
 import { WorkspaceControl, PermissionControl } from '../../features/chat/WorkspaceControl'
-import { draftAgentOf, draftParamOf } from '../../features/chat/workspaces'
+import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { ImportSessionModal } from '../../features/chat/ImportSession'
-import { chatListSessions, isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
+import { ProjectModal } from '../../features/chat/ProjectModal'
+import { ProjectContextBar } from '../../features/chat/ProjectContextBar'
+import { computeProjectSidebarModel, parseSidebarViewPref, type SidebarFilterMode, type SidebarGroupMode } from '../../features/chat/projectSidebar'
+import { chatListSessions, collectProjectBotIds, isBot, isBuiltinWorkerBot, isDeviceExecutionAgent, isProjectBotAgent } from '../../features/chat/botUi'
 import { useAgentCatalog } from '../../lib/api/catalog'
+import { executeSessionCommand, useAgentCommands, useSessionCommands } from '../../lib/api/commands'
+import { projectsApi } from '../../lib/api/projects'
+import { uiAgentId } from '../../lib/api/mappers'
 import { QueueDock, ReadOnlyDock, TodoStrip } from '../../features/chat/docks'
 import { PendingDecisions, type DecisionHandlers, type DecisionItem } from '../../features/chat/decisionCards'
 import { orderPending } from '../../features/chat/decisionRules'
@@ -52,14 +58,15 @@ import { extraChat, reply } from './data'
 import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
-import { useLiveAgents, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch } from '../../features/live/useLive'
+import { useLiveAgents, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch } from '../../features/live/useLive'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
-import { prefetchSession, ensureSnapshot, storeGet } from '../../features/live/sessionStore'
+import { prefetchSession, ensureSnapshot, resolveEffectiveModeId, storeGet, storePatchMeta } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
-import { PhoneChatList, PhoneConvBar, PhonePush } from './PhoneChat'
+import { ProjectInspector } from '../../features/inspector/ProjectInspector'
+import { PhoneChatList, PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
 import { useInspector } from '../../features/inspector/useInspector'
 
 type SavedChatState = { created: Session[]; archived: string[]; activity: Record<string, string> }
@@ -79,7 +86,9 @@ export default function Page({ param, go }: PageProps) {
   const activePage = useActivePage()
   const liveOn = useLiveMode()
   const hub = useHub()
-  const liveAgents = useLiveAgents(), liveSessions = useLiveSessions()
+  const liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'active', includeStats: true })
+  const projects = liveOn ? liveProjects.data : []
+  const projectBotIds = useMemo(() => collectProjectBotIds(projects), [projects])
   // Built-in background worker bots (`监控员` / `报告员`) never appear in the main chat sidebar.
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const hiddenWorkerIds = useMemo(
@@ -128,7 +137,18 @@ export default function Page({ param, go }: PageProps) {
   /** Draft hand-over: the first message was painted optimistically before the real session existed. */
   const [draftPendingSend, setDraftPendingSend] = useState<{ sid: string; text: string; attachments?: UserAttachment[]; at: number } | null>(null)
   /** The first message of a draft whose session could not be opened: restored into the draft composer. */
-  const [draftRetry, setDraftRetry] = useState<{ agentId: string; text: string; attachments?: UserAttachment[]; sessionId: string } | null>(null)
+  const [draftRetry, setDraftRetry] = useState<{
+    agentId: string
+    text: string
+    attachments?: UserAttachment[]
+    sessionId: string
+    cwd?: string
+    permissionMode?: 'read' | 'write' | 'full'
+    model?: string
+    effort?: string
+    planMode?: boolean
+    modeId?: string
+  } | null>(null)
   /** A first message whose session opened but whose delivery failed: clear the optimistic send before returning it to the composer. */
   const [draftAbort, setDraftAbort] = useState<{ sid: string; at: number } | null>(null)
   const [archived, setArchived] = useState<string[]>(() => saved.archived ?? [])
@@ -151,6 +171,8 @@ export default function Page({ param, go }: PageProps) {
   const [unattachedAgent, setUnattachedAgent] = useState<Agent | null>(null)
   const [botOpen, setBotOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+  const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
+  const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
   const archiving = useRef(false)
 
   const syncExternalSession = useCallback(async (sid: string) => {
@@ -188,6 +210,7 @@ export default function Page({ param, go }: PageProps) {
     return () => window.clearTimeout(id)
   }, [draftPendingSend])
   const ordered = useMemo(() => [...agents].sort((a, b) => (a.kind === 'super' ? -1 : b.kind === 'super' ? 1 : 0)), [agents])
+  const sidebarAgents = useMemo(() => ordered.filter((a) => !isProjectBotAgent(a, projectBotIds)), [ordered, projectBotIds])
 
   const base = useCallback((s: Session): ChatMsg[] => {
     const all = [...chat, ...(!liveOn && s.id === 'se_chief' ? extraChat(lang) : [])].filter((m) => (m.sessionId ?? 'se_chief') === s.id)
@@ -290,11 +313,26 @@ export default function Page({ param, go }: PageProps) {
     }
   }, [sessions, runs.data.events, syncSession])
 
-  // route param: a session id, or an agent id (→ its most recent session)
+  // route param: a session id, a project deep-link (`project:<id>` / `prj~<id>`), or an agent id (→ its most recent session)
+  const deepLinkProjId = deepLinkProjectIdOf(param)
+  const deepLinkProject = useMemo(
+    () => (deepLinkProjId ? projects.find((p) => p.id === deepLinkProjId && p.status !== 'archived') : undefined),
+    [deepLinkProjId, projects],
+  )
+  const byProjectLink = useMemo(() => {
+    if (phone || !deepLinkProject) return undefined
+    if (deepLinkProject.hasBot && deepLinkProject.botSessionId) {
+      const bs = sessions.find((s) => s.id === deepLinkProject.botSessionId && s.state !== 'archived')
+      if (bs) return bs
+    }
+    return sessions
+      .filter((s) => s.projectId === deepLinkProject.id && s.state !== 'archived' && !projectBotIds.has(s.agentId))
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+  }, [phone, deepLinkProject, sessions, projectBotIds])
   const bySession = sessions.find((s) => s.id === param)
-  const byAgent = !bySession && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
+  const byAgent = !bySession && !byProjectLink && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
   const byChiefAlias = liveOn && param === CHIEF_SESSION ? chiefSession : undefined
-  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byAgent ?? byChiefAlias ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byProjectLink ?? byAgent ?? byChiefAlias ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
   const selAgent = selected ? agents.find((a) => a.id === selected.agentId) : undefined
   /** Seed messages of the selected session, cached by id: `base(selected)` returns a fresh array on every call, which made
    *  `foldEvents([...chatToEvents(base), ...events])` re-fold the whole transcript on every render. */
@@ -307,6 +345,10 @@ export default function Page({ param, go }: PageProps) {
     const id = draftAgentOf(param)
     return id ? agents.find((a) => a.id === id) ?? ordered.find((a) => a.id === id) : undefined
   }, [param, agents, ordered])
+  const draftLockedProject = useMemo(() => {
+    const pid = draftProjectOf(param)
+    return pid ? projects.find((p) => p.id === pid && p.status !== 'archived') : undefined
+  }, [param, projects])
   const isDraft = draftAgent !== undefined
   const { markRead } = runs
   const selId = selected?.id
@@ -426,9 +468,10 @@ export default function Page({ param, go }: PageProps) {
     // idempotent open, so a session that was actually created is not duplicated behind the user's back.
     const sessionId = draftRetry?.agentId === a.id ? draftRetry.sessionId : `ses_${crypto.randomUUID().replace(/-/g, '')}`
     const optimistic: Session = {
-      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), state: 'idle', startedBy: 'you',
+      id: sessionId, agentId: a.id, title: '', ...(start.cwd ? { cwd: start.cwd } : {}), ...(start.projectId ? { projectId: start.projectId, projectPin: 'manual' } : {}), state: 'idle', startedBy: 'you',
       writes: start.permissionMode !== 'read', permissionMode: start.permissionMode, lastAt: localIso(new Date(sentAt)),
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+      ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
     }
     setDraftRetry(null)
     setDraftAbort(null)
@@ -439,14 +482,28 @@ export default function Page({ param, go }: PageProps) {
     const fail = (e: unknown) => {
       setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
       setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
-      setDraftRetry({ agentId: a.id, text: firstMessage, ...(attachments?.length ? { attachments } : {}), sessionId }) // give the message back instead of losing it
-      go('chat', draftParamOf(a.id))
+      setDraftRetry({
+        agentId: a.id,
+        text: firstMessage,
+        ...(attachments?.length ? { attachments } : {}),
+        sessionId,
+        ...(start.cwd ? { cwd: start.cwd } : {}),
+        permissionMode: start.permissionMode,
+        ...(start.model ? { model: start.model } : {}),
+        ...(start.effort ? { effort: start.effort } : {}),
+        ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
+        ...(start.modeId ? { modeId: start.modeId } : {}),
+      }) // give the message back instead of losing it
+      go('chat', draftParamOf(a.id, start.projectId))
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
     void openLiveSession({
       deviceId: a.deviceId, agentId: a.id, sessionId,
-      ...(start.cwd ? { cwd: start.cwd } : {}), permissionMode: start.permissionMode,
+      ...(start.cwd ? { cwd: start.cwd } : {}),
+      ...(start.projectId ? { projectId: start.projectId } : {}),
+      permissionMode: start.permissionMode,
       ...(start.model ? { model: start.model } : {}), ...(start.effort ? { effort: start.effort } : {}),
+      ...(start.planMode !== undefined ? { planMode: start.planMode } : {}), ...(start.modeId ? { modeId: start.modeId } : {}),
     }).then(() => {
       void liveSessions.refresh()
       if (hub) void ensureSnapshot(hubKey(hub), sessionId, { history: false }).catch(() => { /* the live stream fills it in */ })
@@ -576,18 +633,115 @@ export default function Page({ param, go }: PageProps) {
   const inView = !!selected || isDraft
   const windowAgent = draftAgent ?? selAgent ?? newSessionAgent
 
+  const openedProjectLinkRef = useRef<string | null>(null)
+  const returnProjectIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!param) returnProjectIdRef.current = null
+  }, [param])
+
+  const openNewProjectSession = useCallback((project: ProjectView) => {
+    if (!liveOn) { toast(t('chat.soon')); return }
+    const dev = devices.find((d) => d.id === project.deviceId)
+    if (dev?.state === 'offline' || project.deviceOnline === false) {
+      toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' })
+      return
+    }
+    const candidates = ordered.filter((a) => isDeviceExecutionAgent(a, project.deviceId, projectBotIds))
+    const preferred = project.defaultAgentId
+      ? candidates.find((a) => a.id === project.defaultAgentId || a.id === uiAgentId(project.deviceId, project.defaultAgentId!))
+      : undefined
+    const target = preferred ?? candidates[0]
+    if (!target) {
+      toast(t('projects.modal.noDeviceAgents'), { tone: 'danger' })
+      return
+    }
+    setShowNavigation(false)
+    setUnattachedAgent(null)
+    go('chat', draftParamOf(target.id, project.id))
+  }, [liveOn, devices, ordered, projectBotIds, go, toast, t])
+
+  useEffect(() => {
+    if (phone || !liveOn || !activePage || !deepLinkProject || byProjectLink || liveProjects.loading || liveSessions.loading) {
+      if (!deepLinkProject || byProjectLink) openedProjectLinkRef.current = null
+      return
+    }
+    if (openedProjectLinkRef.current === param) return
+    openedProjectLinkRef.current = param ?? null
+    if (deepLinkProject.hasBot && deepLinkProject.botAgentId) {
+      const bot = ordered.find((a) =>
+        a.projectId === deepLinkProject.id
+        || a.id === deepLinkProject.botAgentId
+        || (deepLinkProject.botDeviceId && a.id === uiAgentId(deepLinkProject.botDeviceId, deepLinkProject.botAgentId!)),
+      )
+      if (bot) {
+        createLiveSession({ deviceId: bot.deviceId ?? deepLinkProject.botDeviceId ?? deepLinkProject.deviceId, agentId: bot.id }, bot)
+        return
+      }
+    }
+    openNewProjectSession(deepLinkProject)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, liveOn, activePage, param, deepLinkProject?.id, byProjectLink?.id, liveProjects.loading, liveSessions.loading])
+
+  const assignSessionProject = useCallback(async (sessionId: string, projectId: string | null) => {
+    if (!liveOn) return
+    try {
+      await projectsApi.setSessionProject(sessionId, { projectId, pin: projectId ? 'manual' : 'detached' })
+      await Promise.all([liveSessions.refresh(), liveProjects.refresh()])
+      toast(t(projectId ? 'projects.menu.movedIn' : 'projects.menu.movedOut'), { tone: 'ok' })
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+    }
+  }, [liveOn, liveSessions, liveProjects, toast, t])
+
+  const renameProjectById = useCallback(async (project: ProjectView, nextName: string) => {
+    if (!liveOn) return
+    try {
+      await projectsApi.patch(project.id, { name: nextName })
+      await liveProjects.refresh()
+      toast(t('chat.renamed.toast'))
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+    }
+  }, [liveOn, liveProjects, toast, t])
+
+  const confirmArchiveProject = useCallback(async () => {
+    const target = archiveProjTarget
+    if (!target || !liveOn) return
+    try {
+      await projectsApi.archive(target.id)
+      setArchiveProjTarget(null)
+      await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+      toast(t('projects.modal.archivedToast', { name: target.name }))
+      if (selected?.id === target.botSessionId || selected?.projectId === target.id || projectIdOfParam(param) === target.id || deepLinkProjId === target.id) go('chat')
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+    }
+  }, [archiveProjTarget, liveOn, liveProjects, liveSessions, liveAgents, selected?.id, selected?.projectId, param, deepLinkProjId, go, toast, t])
+
+  const retryForDraft = draftAgent && draftRetry?.agentId === draftAgent.id ? draftRetry : undefined
   const draftEl = draftAgent ? (
-        <DraftSession agent={draftAgent}
-          initialText={draftRetry?.agentId === draftAgent.id ? draftRetry.text : undefined}
-          initialAttachments={draftRetry?.agentId === draftAgent.id ? draftRetry.attachments : undefined}
+        <DraftSession
+          key={draftAgent.id + (draftLockedProject ? ':' + draftLockedProject.id : '')}
+          agent={draftAgent}
+          lockedProject={draftLockedProject}
+          initialText={retryForDraft?.text}
+          initialAttachments={retryForDraft?.attachments}
+          initialCwd={retryForDraft?.cwd}
+          initialPermissionMode={retryForDraft?.permissionMode}
+          initialModel={retryForDraft?.model}
+          initialEffort={retryForDraft?.effort}
+          initialPlanMode={retryForDraft?.planMode}
+          initialModeId={retryForDraft?.modeId}
           onStart={(start, firstMessage, attachments) => startFromDraft(draftAgent, start, firstMessage, attachments)} />
   ) : null
   const convEl = selected && selAgent ? (
-        <Conversation key={selected.id} session={selected} agent={selAgent} sessions={sessions} base={baseMsgs} runs={runs} loading={loading} phone={phone}
+        <Conversation key={selected.id} session={selected} agent={selAgent} allAgents={ordered} sessions={sessions} projects={projects} base={baseMsgs} runs={runs} loading={loading} phone={phone}
           initialPendingSend={draftPendingSend?.sid === selected.id ? { text: draftPendingSend.text, attachments: draftPendingSend.attachments, at: draftPendingSend.at } : undefined}
           pendingOpen={createdPending?.id === selected.id}
           abortSendAt={draftAbort?.sid === selected.id ? draftAbort.at : undefined}
           onNew={() => quickNew(selAgent)}
+          onNewProjectSession={openNewProjectSession}
+          onOpenProjectSettings={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
           onCwd={(cwd) => {
             void patchSession(selected.id, { cwd, noProject: false })
               .then(() => { void liveSessions.refresh() })
@@ -608,6 +762,37 @@ export default function Page({ param, go }: PageProps) {
   ) : null
   const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
     onCreated={async () => { await Promise.all([liveAgents.refresh(), liveSessions.refresh()]) }} />
+  const projectModalEl = liveOn ? (
+    <ProjectModal
+      open={projectModal.open}
+      mode={projectModal.mode}
+      project={projectModal.project}
+      onClose={() => setProjectModal((cur) => ({ ...cur, open: false }))}
+      onCreated={async (p) => {
+        await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+        if (phone) go('chat', projectParamOf(p.id))
+        else if (p.hasBot && p.botSessionId) go('chat', p.botSessionId)
+      }}
+      onUpdated={async () => {
+        await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+      }}
+      onArchived={async (pid) => {
+        await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
+        if (selected?.projectId === pid || selected?.id === projectModal.project?.botSessionId || projectIdOfParam(param) === pid || deepLinkProjId === pid) go('chat')
+      }}
+    />
+  ) : null
+  const archiveProjDialog = archiveProjTarget ? (
+    <ConfirmDialog
+      open={true}
+      danger
+      title={t('projects.archive.title', { name: archiveProjTarget.name })}
+      body={t('projects.archive.body', { name: archiveProjTarget.name })}
+      confirmLabel={t('projects.menu.archive')}
+      onConfirm={() => void confirmArchiveProject()}
+      onClose={() => setArchiveProjTarget(null)}
+    />
+  ) : null
   const importModal = liveOn ? (
     <ImportSessionModal
       open={importOpen}
@@ -621,32 +806,136 @@ export default function Page({ param, go }: PageProps) {
     />
   ) : null
 
-  /* Phone: the list is the page; a conversation (or the unsaved draft) is pushed over it full-screen (PhoneChat.tsx). */
+  /* Phone: the list is the page; Level 2 Project Detail (`prj~<id>`) or a conversation (or unsaved draft) is pushed over it full-screen. */
   if (phone) {
+    const pushedProject = deepLinkProject
     const pushed = inView && (isDraft ? draftEl : convEl)
+    const phoneInView = Boolean(pushedProject || pushed)
+    const phoneSessions = projectBotIds.size > 0 ? sessions.filter((s) => !projectBotIds.has(s.agentId)) : sessions
+    const convBack = () => {
+      const rp = returnProjectIdRef.current
+      returnProjectIdRef.current = null
+      go('chat', rp ? projectParamOf(rp) : undefined)
+    }
+    const activeSessionProject =
+      draftLockedProject
+      ?? (selected?.projectId ? projects.find((p) => p.id === selected.projectId && p.status !== 'archived') : undefined)
+      ?? (selected ? projects.find((p) => p.status !== 'archived' && p.botSessionId === selected.id) : undefined)
+
+    const projectChildSessions = pushedProject
+      ? sessions
+          .filter((s) => s.projectId === pushedProject.id && s.state !== 'archived' && !projectBotIds.has(s.agentId) && s.id !== pushedProject.botSessionId)
+          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+      : []
+    const pushedProjectBotAgent = pushedProject?.hasBot && pushedProject.botAgentId
+      ? ordered.find((a) =>
+          a.projectId === pushedProject.id
+          || a.id === pushedProject.botAgentId
+          || (pushedProject.botDeviceId ? a.id === uiAgentId(pushedProject.botDeviceId, pushedProject.botAgentId!) : false),
+        )
+      : undefined
+    const pushedProjectDeviceOnline = pushedProject
+      ? (pushedProject.deviceOnline !== false && devices.find((d) => d.id === pushedProject.deviceId)?.state !== 'offline')
+      : true
+
     return (
-      <div className={cx('page page-full chat chat-phone', inView && 'chat-in-view')}>
-        <PhoneChatList agents={ordered} sessions={sessions} unread={unreadMap} previews={previews}
+      <div className={cx('page page-full chat chat-phone', phoneInView && 'chat-in-view')}>
+        <PhoneChatList
+          agents={sidebarAgents}
+          allAgents={ordered}
+          projects={projects}
+          projectBotIds={projectBotIds}
+          sessions={phoneSessions}
+          unread={unreadMap}
+          previews={previews}
           liveOn={liveOn}
+          loading={loading || (liveOn && liveProjects.loading)}
+          projectsError={liveOn && liveProjects.error ? errText(t, liveProjects.error.code) : null}
+          onRetryProjects={() => void liveProjects.refresh()}
+          onCreateProject={() => {
+            if (!liveOn) { toast(t('chat.soon')); return }
+            setProjectModal({ open: true, mode: 'create' })
+          }}
+          onPickProject={(pid) => {
+            setUnattachedAgent(null)
+            returnProjectIdRef.current = null
+            go('chat', projectParamOf(pid))
+          }}
           noDeviceAgent={unattachedAgent}
           onDismissNoDevice={() => setUnattachedAgent(null)}
           onConnectDevices={() => go('settings', 'devices')}
           onConnectServer={() => go('settings', 'server')}
           onAddBot={() => setBotOpen(true)}
-          onNew={windowAgent ? () => quickNew(windowAgent) : undefined} newDisabled={creating}
-          onPick={(id) => { setUnattachedAgent(null); go('chat', id) }}
-          onPickAgent={(agent) => { setUnattachedAgent(null); if (isBot(agent)) { quickNew(agent); return } const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]; if (latest) go('chat', latest.id); else { go('chat', agent.id); quickNew(agent) } }} />
-        {pushed && (
-          <PhonePush pushKey={param ?? ''} onBack={() => go('chat')}>
-            <PhoneConvBar title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''} agent={isDraft ? draftAgent : selAgent} onBack={() => go('chat')}
+          onNew={windowAgent ? () => quickNew(windowAgent) : undefined}
+          newDisabled={creating}
+          onPick={(id) => {
+            setUnattachedAgent(null)
+            returnProjectIdRef.current = null
+            go('chat', id)
+          }}
+          onPickAgent={(agent) => {
+            setUnattachedAgent(null)
+            returnProjectIdRef.current = null
+            if (isBot(agent)) { quickNew(agent); return }
+            const latest = sessions.filter((session) => session.agentId === agent.id && session.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+            if (latest) go('chat', latest.id)
+            else { go('chat', agent.id); quickNew(agent) }
+          }}
+        />
+        {pushedProject ? (
+          <PhonePush pushKey={param ?? ''} onBack={() => { returnProjectIdRef.current = null; go('chat') }}>
+            <PhoneProjectDetail
+              project={pushedProject}
+              botAgent={pushedProjectBotAgent}
+              sessions={projectChildSessions}
+              agents={ordered}
+              unread={unreadMap}
+              previews={previews}
+              deviceOnline={pushedProjectDeviceOnline}
+              onBack={() => { returnProjectIdRef.current = null; go('chat') }}
+              onPickSession={(sid) => {
+                returnProjectIdRef.current = pushedProject.id
+                go('chat', sid)
+              }}
+              onOpenBot={() => {
+                returnProjectIdRef.current = pushedProject.id
+                if (pushedProject.botSessionId) {
+                  go('chat', pushedProject.botSessionId)
+                } else if (pushedProjectBotAgent) {
+                  createLiveSession({ deviceId: pushedProjectBotAgent.deviceId ?? pushedProject.botDeviceId ?? pushedProject.deviceId, agentId: pushedProjectBotAgent.id }, pushedProjectBotAgent)
+                }
+              }}
+              onNewSession={() => {
+                returnProjectIdRef.current = pushedProject.id
+                openNewProjectSession(pushedProject)
+              }}
+              onEditProject={() => setProjectModal({ open: true, mode: 'edit', project: pushedProject })}
+              onOpenDoc={pushedProject.docPath ? (docPath) => go('docs', docPath) : undefined}
+              onArchiveProject={() => setArchiveProjTarget(pushedProject)}
+            />
+          </PhonePush>
+        ) : pushed ? (
+          <PhonePush pushKey={param ?? ''} onBack={convBack}>
+            <PhoneConvBar
+              title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''}
+              agent={isDraft ? draftAgent : selAgent}
+              onBack={convBack}
               actions={!isDraft && selected && selAgent ? [
-                ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => quickNew(selAgent) }] : []),
+                ...(activeSessionProject ? [
+                  { label: t('projects.phone.viewProject'), onClick: () => { returnProjectIdRef.current = null; go('chat', projectParamOf(activeSessionProject.id)) } },
+                  { label: t('projects.menu.settings'), onClick: () => setProjectModal({ open: true, mode: 'edit', project: activeSessionProject }) },
+                  ...(activeSessionProject.docPath ? [{ label: t('projects.menu.openDoc'), onClick: () => go('docs', activeSessionProject.docPath!) }] : []),
+                ] : []),
+                ...(!isBot(selAgent) ? [{ label: t('chat.new.button'), onClick: () => (activeSessionProject ? openNewProjectSession(activeSessionProject) : quickNew(selAgent)) }] : []),
                 ...(!isBot(selAgent) ? [{ label: t('chat.menu.archive'), onClick: () => void archiveSelected(), danger: true }] : []),
-              ] : undefined} />
+              ] : undefined}
+            />
             {pushed}
           </PhonePush>
-        )}
+        ) : null}
         {botCreate}
+        {projectModalEl}
+        {archiveProjDialog}
       </div>
     )
   }
@@ -663,7 +952,27 @@ export default function Page({ param, go }: PageProps) {
       </WindowBarContent>}
       {(!phone || !inView || showNavigation) && (
         <>
-        <SessionList agents={ordered} sessions={sessions} unread={unreadMap} selectedId={selected?.id} selectedAgentId={selectedAgentId} loading={loading} onAddBot={() => setBotOpen(true)}
+        <SessionList
+          agents={sidebarAgents}
+          allAgents={ordered}
+          projects={projects}
+          projectBotIds={projectBotIds}
+          sessions={sessions}
+          unread={unreadMap}
+          selectedId={selected?.id}
+          selectedAgentId={selectedAgentId}
+          loading={loading}
+          onAddBot={() => setBotOpen(true)}
+          onCreateProject={() => {
+            if (!liveOn) { toast(t('chat.soon')); return }
+            setProjectModal({ open: true, mode: 'create' })
+          }}
+          onNewProjectSession={openNewProjectSession}
+          onEditProject={(p) => setProjectModal({ open: true, mode: 'edit', project: p })}
+          onOpenProjectDoc={(docPath) => go('docs', docPath)}
+          onRenameProject={(p, next) => void renameProjectById(p, next)}
+          onArchiveProject={(p) => setArchiveProjTarget(p)}
+          onSetSessionProject={liveOn ? (sid, pid) => void assignSessionProject(sid, pid) : undefined}
           onImportExternal={liveOn ? () => setImportOpen(true) : undefined}
           onSyncExternal={liveOn ? (sid) => void syncExternalSession(sid) : undefined}
           pinned={pinned}
@@ -721,15 +1030,65 @@ export default function Page({ param, go }: PageProps) {
       {/* `+` in the Agents heading: create a Bot / find a device's already-declared CLIs (contract bot-feature §6.1). */}
       {botCreate}
       {importModal}
+      {projectModalEl}
+      {archiveProjDialog}
     </div>
   )
 }
 
-/* ---------------- Compact Agent picker + one globally time-sorted session list ---------------- */
-function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, loading, pinned, onPick, onPickAgent, onAddBot, onImportExternal, onSyncExternal, onHoverSession, onPin, onRename, onArchive, onFork }: {
-  agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; selectedId?: string; selectedAgentId?: string; loading: boolean
+/* ---------------- Compact Agent picker + Projects / Sessions list ---------------- */
+function SessionList({
+  agents,
+  allAgents,
+  projects,
+  projectBotIds,
+  sessions,
+  unread,
+  selectedId,
+  selectedAgentId,
+  loading,
+  pinned,
+  onPick,
+  onPickAgent,
+  onAddBot,
+  onCreateProject,
+  onNewProjectSession,
+  onEditProject,
+  onOpenProjectDoc,
+  onRenameProject,
+  onArchiveProject,
+  onSetSessionProject,
+  onImportExternal,
+  onSyncExternal,
+  onHoverSession,
+  onPin,
+  onRename,
+  onArchive,
+  onFork,
+}: {
+  agents: Agent[]
+  allAgents: Agent[]
+  projects: ProjectView[]
+  projectBotIds: ReadonlySet<string>
+  sessions: Session[]
+  unread: Record<string, boolean>
+  selectedId?: string
+  selectedAgentId?: string
+  loading: boolean
   pinned: Set<string>
-  onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void; onImportExternal?: () => void; onSyncExternal?: (id: string) => void; onHoverSession?: (id: string) => void
+  onPick: (id: string) => void
+  onPickAgent: (agent: Agent) => void
+  onAddBot: () => void
+  onCreateProject: () => void
+  onNewProjectSession: (project: ProjectView) => void
+  onEditProject: (project: ProjectView) => void
+  onOpenProjectDoc: (docPath: string) => void
+  onRenameProject: (project: ProjectView, name: string) => void
+  onArchiveProject: (project: ProjectView) => void
+  onSetSessionProject?: (sessionId: string, projectId: string | null) => void
+  onImportExternal?: () => void
+  onSyncExternal?: (id: string) => void
+  onHoverSession?: (id: string) => void
   onPin: (id: string) => void
   onRename: (id: string, title: string) => void
   onArchive: (id: string) => void
@@ -739,24 +1098,29 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   const [editingId, setEditingId] = useState<string | null>(null)
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
+  const [projMenuFor, setProjMenuFor] = useState<string | null>(null)
+  const [renamingProjId, setRenamingProjId] = useState<string | null>(null)
+  const [projEditText, setProjEditText] = useState('')
   // The session-list scrollbar is deliberately quiet: shown on hover, then faded out 5s after the pointer leaves.
   const [scrollbarVisible, setScrollbarVisible] = useState(false)
   const scrollbarTimer = useRef<number | undefined>(undefined)
   const showScrollbar = () => { window.clearTimeout(scrollbarTimer.current); setScrollbarVisible(true) }
   const hideScrollbar = () => { window.clearTimeout(scrollbarTimer.current); scrollbarTimer.current = window.setTimeout(() => setScrollbarVisible(false), 5000) }
   useEffect(() => () => window.clearTimeout(scrollbarTimer.current), [])
-  // View options (persisted): grouping (all / by agent / by workspace) and which state of sessions to list.
-  const [groupMode, setGroupMode] = useState<'all' | 'agent' | 'workspace'>(() => viewPref().group)
-  const [filterMode, setFilterMode] = useState<'all' | 'active' | 'archived'>(() => viewPref().filter)
+  // View options (persisted): grouping (project / all / by agent) and which state of sessions to list.
+  const [groupMode, setGroupMode] = useState<SidebarGroupMode>(() => viewPref().group)
+  const [filterMode, setFilterMode] = useState<SidebarFilterMode>(() => viewPref().filter)
   const [viewMenu, setViewMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-collapsed.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
-  // The two top sections (pinned / all sessions) collapse independently and remember it.
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-projects-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
+  // The pinned section collapses independently and remembers it.
   const [sectionsOpen, setSectionsOpen] = useState<{ pinned: boolean; all: boolean }>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-sections-open.v1') || '{}'); return { pinned: v?.pinned !== false, all: v?.all !== false } } catch { return { pinned: true, all: true } } })
   // Non-bot agents are grouped by device and collapsed by default; store only expanded device keys.
   const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.chat-agent-devices-expanded.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
   const viewMenuRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => { try { localStorage.setItem('aa.chat-list-view.v1', JSON.stringify({ group: groupMode, filter: filterMode })) } catch { /* storage blocked */ } }, [groupMode, filterMode])
   useEffect(() => { try { localStorage.setItem('aa.chat-list-collapsed.v1', JSON.stringify(collapsedGroups)) } catch { /* storage blocked */ } }, [collapsedGroups])
+  useEffect(() => { try { localStorage.setItem('aa.chat-projects-expanded.v1', JSON.stringify(expandedProjects)) } catch { /* storage blocked */ } }, [expandedProjects])
   useEffect(() => { try { localStorage.setItem('aa.chat-sections-open.v1', JSON.stringify(sectionsOpen)) } catch { /* storage blocked */ } }, [sectionsOpen])
   useEffect(() => { try { localStorage.setItem('aa.chat-agent-devices-expanded.v1', JSON.stringify(expandedDevices)) } catch { /* storage blocked */ } }, [expandedDevices])
   useEffect(() => {
@@ -781,17 +1145,31 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [menuFor])
 
+  useEffect(() => {
+    if (projMenuFor === null) return
+    const outside = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.closest('.chat-proj-menu') || target.closest('.chat-proj-actions'))) return
+      setProjMenuFor(null)
+    }
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setProjMenuFor(null) }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+  }, [projMenuFor])
+
   if (loading) return <nav className="chat-list" aria-label={t('chat.list.label')}><div className="stack gap-3" style={{ padding: 'var(--s4)' }}>{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} w={85 - i * 9 + '%'} />)}</div></nav>
 
-  const filtered = sessions.filter((session) => filterMode === 'all' ? true : filterMode === 'active' ? session.state !== 'archived' : session.state === 'archived')
-  // Bots have exactly one conversation each; they belong to the agent rows above, not to the global session list (§6.3).
-  const listedSessions = chatListSessions(filtered, agents)
   const byRecent = (items: Session[]) => [...items].sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-  // Pinned sessions move out of the grouped list into their own section at the top.
-  const pinnedSessions = byRecent(listedSessions.filter((session) => pinned.has(session.id)))
-  const restSessions = listedSessions.filter((session) => !pinned.has(session.id))
-  const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? t('chat.group.unknownAgent')
-  const workspaceName = (cwd?: string) => cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd : t('chat.group.noWorkspace')
+  const sidebarModel = computeProjectSidebarModel({
+    projects,
+    sessions,
+    agents: allAgents,
+    pinned,
+    filterMode,
+    projectBotIds,
+  })
+  const { pinnedSessions, restSessions, projectGroups, unassignedSessions } = sidebarModel
   // An agent lives on exactly one device; the session headings show that device on the right so agents of the same machine stay together.
   const deviceOfAgent = (agent: Agent) => (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
   const deviceKeyOf = (agent: Agent) => deviceOfAgent(agent)?.id ?? agent.deviceId ?? '__other__'
@@ -813,17 +1191,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
     groups = entries.map(({ agent, items }) => ({ key: 'a:' + agent.id, label: agent.name, items, agent, deviceKey: deviceKeyOf(agent), deviceName: deviceNameOf(agent) }))
     const leftovers = restSessions.filter((session) => !seen.has(session.agentId))
     if (leftovers.length > 0) groups.push({ key: 'a:?', label: t('chat.group.unknownAgent'), items: byRecent(leftovers) })
-  } else if (groupMode === 'workspace') {
-    const map = new Map<string, Session[]>()
-    for (const session of restSessions) {
-      const key = session.cwd ?? ''
-      const bucket = map.get(key)
-      if (bucket) bucket.push(session)
-      else map.set(key, [session])
-    }
-    groups = [...map.entries()].map(([cwd, items]) => ({ key: 'w:' + cwd, label: workspaceName(cwd || undefined), items: byRecent(items) }))
-      .sort((a, b) => (b.items[0]?.lastAt ?? '').localeCompare(a.items[0]?.lastAt ?? ''))
-  } else {
+  } else if (groupMode === 'all') {
     groups = [{ key: 'all', label: '', items: byRecent(restSessions) }]
   }
   // Agent rows still show the latest conversation of each agent; archived ones do not count.
@@ -851,12 +1219,15 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
   }
   // One row renderer feeds both the pinned section and the grouped list (the pinned mark lives on the section, not the title).
   const renderSessionRow = (session: Session, grouped: boolean) => {
-    const agent = agents.find((item) => item.id === session.agentId)
+    const agent = allAgents.find((item) => item.id === session.agentId)
     const isPinned = pinned.has(session.id)
     const canFork = agent?.fork === 'native'
     const runningNow = session.state === 'running'
     const interrupted = !runningNow && (session.lastTurnReason === 'cancelled' || session.lastTurnReason === 'error' || session.lastTurnReason === 'overflow')
     const statusKind: 'running' | 'interrupted' | 'unread' | 'idle' = runningNow ? 'running' : interrupted ? 'interrupted' : unread[session.id] ? 'unread' : 'idle'
+    const sameDeviceProjects = onSetSessionProject
+      ? projects.filter((p) => p.status !== 'archived' && p.id !== session.projectId && (agent?.deviceId === p.deviceId || session.agentId.startsWith(p.deviceId + ':')))
+      : []
     return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
       onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
       {editingId === session.id ? (
@@ -899,13 +1270,23 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
           {onSyncExternal && session.engineRef && (
             <button role="menuitem" onClick={() => { setMenuFor(null); onSyncExternal(session.id) }}><RefreshCw size={13} aria-hidden />{t('chat.menu.syncExternal')}</button>
           )}
+          {onSetSessionProject && sameDeviceProjects.map((p) => (
+            <button key={p.id} role="menuitem" onClick={() => { setMenuFor(null); onSetSessionProject(session.id, p.id) }}>
+              <Folder size={13} aria-hidden />{t('projects.menu.moveInto', { name: p.name })}
+            </button>
+          ))}
+          {onSetSessionProject && session.projectId && (
+            <button role="menuitem" onClick={() => { setMenuFor(null); onSetSessionProject(session.id, null) }}>
+              <Folder size={13} aria-hidden />{t('projects.menu.moveOut')}
+            </button>
+          )}
           <button role="menuitem" onClick={() => { setMenuFor(null); copyId(session.id) }}><Copy size={13} aria-hidden />{t('chat.copyId')}</button>
         </div>
       )}
     </li>
   }
   const allCount = groups.reduce((n, group) => n + group.items.length, 0)
-  // Top-level Bots stay immediately visible; non-bot agents are grouped under their device and collapsed by default.
+  // Top-level Bots stay immediately visible (Project Bots excluded); non-bot agents are grouped under their device and collapsed by default.
   const botAgents = agents.filter((agent) => isBot(agent))
   const deviceAgents = agents.filter((agent) => !isBot(agent))
   const deviceGroupMap = new Map<string, { key: string; name: string; device: (typeof devices)[number] | undefined; agents: Agent[] }>()
@@ -940,6 +1321,12 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
       {latest && <span className="chat-agent-session-dot"><StateDot s={latest} /></span>}
     </button>
   }
+  const sectionHeading = groupMode === 'project'
+    ? t('projects.sidebar.title')
+    : groupMode === 'agent'
+      ? t('projects.group.agent')
+      : t('chat.sessions.all')
+
   return (
     <nav className="chat-list" aria-label={t('chat.list.label')}>
       <section className="chat-agent-section" aria-label={t('chat.agents')}>
@@ -983,7 +1370,7 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
           )}
         </div>
       </section>
-      <section className="chat-session-section" aria-label={t('chat.sessions.all')}>
+      <section className="chat-session-section" aria-label={sectionHeading}>
         <div className={cx('chat-sessions-scroll', scrollbarVisible && 'is-scrollbar-visible')} onMouseEnter={showScrollbar} onMouseLeave={hideScrollbar}>
           {pinnedSessions.length > 0 && (
             <section className="chat-pinned-section" aria-label={t('chat.sessions.pinned')}>
@@ -999,54 +1386,215 @@ function SessionList({ agents, sessions, unread, selectedId, selectedAgentId, lo
               {sectionsOpen.pinned && <ul className="chat-sessions-all is-pinned-list">{pinnedSessions.map((session) => renderSessionRow(session, false))}</ul>}
             </section>
           )}
-          <section className="chat-all-section" aria-label={t('chat.sessions.all')}>
-            <div className="chat-list-heading">
-              <button type="button" className="chat-section-toggle" aria-expanded={sectionsOpen.all}
-                data-collapsed={!sectionsOpen.all || undefined}
-                onClick={() => setSectionsOpen((current) => ({ ...current, all: !current.all }))}>
-                <span className="chat-agent-icon" aria-hidden><List size={13} strokeWidth={1.65} /></span>
-                <span className="chat-section-title">{t('chat.sessions.all')}</span>
-                <span className="chat-section-count">{allCount}</span>
-              </button>
-          <div className="row gap-1" style={{ alignItems: 'center' }}>
-          {onImportExternal && (
-            <IconButton icon={Download} size={15} label={t('chat.import.open')} onClick={onImportExternal} />
-          )}
-          <div className="chat-view-wrap" ref={viewMenuRef}>
-            <IconButton icon={MoreHorizontal} size={16} label={t('chat.list.options')} aria-expanded={viewMenu} onClick={() => setViewMenu((v) => !v)} />
-            {viewMenu && (
-              <div className="chat-view-menu" role="dialog" aria-label={t('chat.list.options')}>
-                <div className="chat-view-section">
-                  <div className="chat-view-label">{t('chat.group.title')}</div>
-                  {(['all', 'agent', 'workspace'] as const).map((mode) => (
-                    <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
-                      className={cx('chat-view-option', groupMode === mode && 'is-on')}
-                      onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
-                      {mode === 'all' ? <List size={14} aria-hidden /> : mode === 'agent' ? <Bot size={14} aria-hidden /> : <Folder size={14} aria-hidden />}
-                      <span className="chat-view-option-label">{t('chat.group.' + mode)}</span>
-                      {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                    </button>
-                  ))}
+          <section className="chat-all-section" aria-label={sectionHeading}>
+            <div className="chat-list-heading chat-proj-header">
+              <h3 className="chat-proj-heading-title">{sectionHeading}</h3>
+              <div className="chat-proj-header-btns">
+                <div className="chat-view-wrap" ref={viewMenuRef}>
+                  <IconButton
+                    icon={ListFilter}
+                    size={15}
+                    label={t('chat.list.options')}
+                    aria-expanded={viewMenu}
+                    onClick={() => setViewMenu((v) => !v)}
+                  />
+                  {viewMenu && (
+                    <div className="chat-view-menu" role="dialog" aria-label={t('chat.list.options')}>
+                      <div className="chat-view-section">
+                        <div className="chat-view-label">{t('chat.group.title')}</div>
+                        {(['project', 'all', 'agent'] as const).map((mode) => (
+                          <button key={mode} type="button" role="menuitemradio" aria-checked={groupMode === mode}
+                            className={cx('chat-view-option', groupMode === mode && 'is-on')}
+                            onClick={() => { setGroupMode(mode); setViewMenu(false) }}>
+                            {mode === 'project' ? <Folder size={14} aria-hidden /> : mode === 'all' ? <List size={14} aria-hidden /> : <Bot size={14} aria-hidden />}
+                            <span className="chat-view-option-label">{t('projects.group.' + mode)}</span>
+                            {groupMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="chat-view-sep" />
+                      <div className="chat-view-section">
+                        <div className="chat-view-label">{t('chat.filter.title')}</div>
+                        {(['active', 'all', 'archived'] as const).map((mode) => (
+                          <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
+                            className={cx('chat-view-option', filterMode === mode && 'is-on')}
+                            onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
+                            {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
+                            <span className="chat-view-option-label">{t('projects.filter.' + mode)}</span>
+                            {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
+                          </button>
+                        ))}
+                      </div>
+                      {onImportExternal && (
+                        <>
+                          <div className="chat-view-sep" />
+                          <div className="chat-view-section">
+                            <button type="button" className="chat-view-option" onClick={() => { setViewMenu(false); onImportExternal() }}>
+                              <Download size={14} aria-hidden />
+                              <span className="chat-view-option-label">{t('projects.sidebar.importExternal')}</span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div className="chat-view-sep" />
-                <div className="chat-view-section">
-                  <div className="chat-view-label">{t('chat.filter.title')}</div>
-                  {(['all', 'active', 'archived'] as const).map((mode) => (
-                    <button key={mode} type="button" role="menuitemradio" aria-checked={filterMode === mode}
-                      className={cx('chat-view-option', filterMode === mode && 'is-on')}
-                      onClick={() => { setFilterMode(mode); setViewMenu(false) }}>
-                      {mode === 'all' ? <Layers size={14} aria-hidden /> : mode === 'active' ? <Inbox size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
-                      <span className="chat-view-option-label">{t('chat.filter.' + mode)}</span>
-                      {filterMode === mode && <Check size={13} aria-hidden className="chat-view-check" />}
-                    </button>
-                  ))}
-                </div>
+                <IconButton
+                  icon={FolderPlus}
+                  size={15}
+                  label={t('projects.sidebar.create')}
+                  onClick={onCreateProject}
+                />
               </div>
-            )}
-          </div>
-          </div>
             </div>
-            {sectionsOpen.all && (
+
+            {groupMode === 'project' ? (
+              <div className="chat-proj-list">
+                {projectGroups.map((g) => {
+                  const p = g.project
+                  const open = expandedProjects[p.id] ?? (p.hasBot || g.sessions.some((s) => s.id === selectedId) || p.botSessionId === selectedId)
+                  const selectedInside = (p.hasBot && p.botSessionId === selectedId) || g.sessions.some((s) => s.id === selectedId)
+                  const botAgent = p.botAgentId
+                    ? allAgents.find((a) => a.id === p.botAgentId || a.id === `${p.botDeviceId ?? ''}:${p.botAgentId}`)
+                    : undefined
+                  const menuOpen = projMenuFor === p.id
+
+                  return (
+                    <div key={p.id} className="chat-proj-item" data-project={p.id}>
+                      {renamingProjId === p.id ? (
+                        <form className="chat-session-rename" onSubmit={(e) => {
+                          e.preventDefault()
+                          const next = projEditText.trim()
+                          if (!next) return
+                          onRenameProject(p, next)
+                          setRenamingProjId(null)
+                        }}>
+                          <input
+                            className="input"
+                            autoFocus
+                            value={projEditText}
+                            aria-label={t('projects.menu.rename')}
+                            onChange={(e) => setProjEditText(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === 'Escape') setRenamingProjId(null) }}
+                            onBlur={() => setRenamingProjId(null)}
+                          />
+                        </form>
+                      ) : (
+                        <div className="chat-proj-row-wrap">
+                          <button
+                            type="button"
+                            className={cx('chat-proj-row', !open && selectedInside && 'is-sel')}
+                            aria-expanded={open}
+                            title={`${p.name} · ${p.rootPath}`}
+                            onClick={() => setExpandedProjects((cur) => ({ ...cur, [p.id]: !open }))}
+                          >
+                            <Folder size={15} strokeWidth={1.7} className="chat-proj-ic" aria-hidden />
+                            <span className="chat-proj-name">{p.name}</span>
+                            {!open && (
+                              <span className="chat-proj-status">
+                                {g.pendingApprovals > 0 ? (
+                                  <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: g.pendingApprovals })}>
+                                    {g.pendingApprovals}
+                                  </span>
+                                ) : g.runningCount > 0 ? (
+                                  <Loader2 size={13} className="cx-spin chat-proj-spin" aria-label={t('chat.s.running')} />
+                                ) : (
+                                  <span className="chat-proj-count">{g.totalCount}</span>
+                                )}
+                              </span>
+                            )}
+                          </button>
+                          <div className="chat-proj-actions" role="group" aria-label={p.name}>
+                            <button
+                              type="button"
+                              className="chat-session-act"
+                              aria-label={t('projects.menu.newSession')}
+                              title={t('projects.menu.newSession')}
+                              onClick={(e) => { e.stopPropagation(); onNewProjectSession(p) }}
+                            >
+                              <Plus size={14} aria-hidden />
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-session-act"
+                              aria-label={t('common.more')}
+                              title={t('common.more')}
+                              aria-expanded={menuOpen}
+                              onClick={(e) => { e.stopPropagation(); setProjMenuFor(menuOpen ? null : p.id) }}
+                            >
+                              <MoreHorizontal size={14} aria-hidden />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {menuOpen && (
+                        <div className="chat-proj-menu" role="menu">
+                          <button role="menuitem" onClick={() => { setProjMenuFor(null); onNewProjectSession(p) }}>
+                            <Plus size={13} aria-hidden />{t('projects.menu.newSession')}
+                          </button>
+                          <button role="menuitem" onClick={() => { setProjMenuFor(null); onEditProject(p) }}>
+                            <Settings2 size={13} aria-hidden />{t(p.hasBot ? 'projects.menu.settings' : 'projects.menu.enableBot')}
+                          </button>
+                          {p.docPath && (
+                            <button role="menuitem" onClick={() => { setProjMenuFor(null); onOpenProjectDoc(p.docPath!) }}>
+                              <FileText size={13} aria-hidden />{t('projects.menu.openDoc')}
+                            </button>
+                          )}
+                          <button role="menuitem" onClick={() => { setProjMenuFor(null); setRenamingProjId(p.id); setProjEditText(p.name) }}>
+                            {t('projects.menu.rename')}
+                          </button>
+                          <div className="chat-view-sep" />
+                          <button role="menuitem" className="is-danger" onClick={() => { setProjMenuFor(null); onArchiveProject(p) }}>
+                            <Trash2 size={13} aria-hidden />{t('projects.menu.archive')}
+                          </button>
+                        </div>
+                      )}
+
+                      {open && (
+                        <div className="chat-proj-children">
+                          {p.hasBot && p.botSessionId && (
+                            <button
+                              type="button"
+                              className={cx('chat-session-row chat-proj-keeper-row', p.botSessionId === selectedId && 'is-sel')}
+                              aria-current={p.botSessionId === selectedId ? 'true' : undefined}
+                              onClick={() => onPick(p.botSessionId!)}
+                            >
+                              <span className="chat-proj-keeper-ic" aria-hidden>
+                                <BotAvatar agent={botAgent} size={16} />
+                              </span>
+                              <span className="chat-proj-keeper-label">{t('projects.sidebar.keeper')}</span>
+                              <span className="chat-proj-route-tag">{t('projects.sidebar.route')}</span>
+                            </button>
+                          )}
+                          {g.sessions.length > 0 && (
+                            <ul className="chat-sessions-all">
+                              {g.sessions.map((session) => renderSessionRow(session, true))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+
+                {unassignedSessions.length > 0 && (
+                  <div className="chat-proj-other">
+                    <div className="chat-proj-other-head">
+                      <span>{t('projects.sidebar.otherSessions')}</span>
+                      <span>{unassignedSessions.length}</span>
+                    </div>
+                    <ul className="chat-sessions-all">
+                      {unassignedSessions.map((session) => renderSessionRow(session, false))}
+                    </ul>
+                  </div>
+                )}
+
+                {projectGroups.length === 0 && unassignedSessions.length === 0 && pinnedSessions.length === 0 && (
+                  <p className="chat-none">{t('chat.list.none')}</p>
+                )}
+              </div>
+            ) : (
               <ul className="chat-sessions-all">
                 {groups.map((group, index) => (
                   <Fragment key={group.key}>
@@ -1101,7 +1649,7 @@ function StateDot({ s }: { s: Session }) {
 
 /* ---------------- resizable panes ---------------- */
 const LAYOUT_KEY = 'aa.chat-layout.v1'
-const viewPref = (): { group: 'all' | 'agent' | 'workspace'; filter: 'all' | 'active' | 'archived' } => { try { const v = JSON.parse(localStorage.getItem('aa.chat-list-view.v1') || '{}'); return { group: v.group === 'agent' || v.group === 'workspace' ? v.group : 'all', filter: v.filter === 'all' || v.filter === 'archived' ? v.filter : 'active' } } catch { return { group: 'all', filter: 'active' } } }
+const viewPref = () => parseSidebarViewPref(localStorage.getItem('aa.chat-list-view.v1'))
 const clampWidth = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
 const defaultInspectorWidth = (): number => (typeof window === 'undefined' ? 380 : Math.round(Math.min(400, Math.max(360, window.innerWidth * 0.3))))
 
@@ -1164,9 +1712,9 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, sessions, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
-  session: Session; agent: Agent; sessions: Session[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
-  onNew: () => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
+function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
+  session: Session; agent: Agent; allAgents: Agent[]; sessions: Session[]; projects: ProjectView[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
+  onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
   onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
   /** Drag handle for the right inspector width (kept on the desktop panes). */
@@ -1177,11 +1725,23 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   /** The first-message delivery failed: drop the optimistic bubble/working header and return the text to the composer. */ abortSendAt?: number }) {
   const t = useT(); const lang = useLang()
   const { toast, online, devices } = useStore()
+  const hub = useHub()
+  const hk = hub ? hubKey(hub) : ''
   const agentDeviceOffline = agent.state === 'offline' || (!!agent.deviceId && devices.find((d) => d.id === agent.deviceId)?.state === 'offline')
   const deviceOnline = online && !agentDeviceOffline
   const tl = useTodoLaunch()
   const patchSession = useSessionPatch()
   const sid = session.id
+  const botProject = useMemo(() => projects.find((p) => p.status !== 'archived' && p.botSessionId === session.id), [projects, session.id])
+  const ownerProject = useMemo(
+    () => (!botProject && session.projectId ? projects.find((p) => p.status !== 'archived' && p.id === session.projectId) : undefined),
+    [botProject, projects, session.projectId],
+  )
+  const isAnywhereSession = agent.kind === 'super'
+  const projectTranscriptEnv = useMemo(
+    () => ({ projects, sessions, agents: allAgents, devices, botProject, ownerProject, isAnywhereSession, go }),
+    [projects, sessions, allAgents, devices, botProject, ownerProject, isAnywhereSession, go],
+  )
   // Composer takeover: which pending request the user folded away (null = expanded). A new request expands.
   const [foldedDecision, setFoldedDecision] = useState<string | null>(null)
   // Optimistic send: bubble + ticking "working" header appear the instant send is pressed, before the hub/device react.
@@ -1191,6 +1751,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     text: string
     attachments?: UserAttachment[]
     at: number
+    inputId?: string
     turnBase: number
     priorTurns: ReadonlySet<number>
     anchorNodeId: string | null
@@ -1216,7 +1777,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const lastTurnNumber = useMemo(() => Math.max(0, ...Object.keys(tr.turns).map((k) => Number(k))), [tr.turns])
   // Right-hand inspector (contract §2): subagent catalog + files the agent opened. Enabled in demo mode too — the
   // pure derivation works on whatever events this conversation has; the hub API calls are inert without a hub.
-  const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, deviceOnline, cwd: ls.meta?.cwd ?? session.cwd })
+  const inspector = useInspector({ sessionId: sid, events: events ?? [], enabled: !phone, deviceOnline, cwd: (ls.meta ?? ls.pendingMeta)?.cwd ?? session.cwd })
   // Legacy Chief-started sessions did not store delivery provenance: label their first user message as the Chief's kickoff.
   const viewNodes = useMemo(() => markChiefKickoff(tr.nodes, session.startedBy), [tr.nodes, session.startedBy])
   // Detect the echoed user message synchronously during render (never a post-paint effect) so the optimistic bubble
@@ -1233,12 +1794,24 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     for (let i = startIdx; i < viewNodes.length; i++) {
       const n = viewNodes[i]!
       if (n.k !== 'user' || n.from !== 'you') continue
+      if (sendMark.inputId && n.id === sendMark.inputId) return true
       const textMatch = n.text.trim() === needle && (!hasAtt || (n.attachments?.length ?? 0) > 0)
       if (!textMatch) continue
       if (startIdx > 0 || sendMark.anchorNodeId === null || n.at >= sendMark.at - 60_000) return true
     }
     return false
   }, [sendMark, viewNodes])
+  // Revoke optimistic `blob:` URLs once the real user message has echoed into the transcript.
+  const revokedMarkAtRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!liveOn || !echoed || !sendMark?.attachments?.length) return
+    if (revokedMarkAtRef.current === sendMark.at) return
+    revokedMarkAtRef.current = sendMark.at
+    if (typeof URL.revokeObjectURL !== 'function') return
+    for (const a of sendMark.attachments) {
+      if (a.preview?.startsWith('blob:')) URL.revokeObjectURL(a.preview)
+    }
+  }, [liveOn, echoed, sendMark])
   // Resolve the turn number created by this send: prefer `turnBase`, falling back to any new turn not in `priorTurns`
   // (covers engine restarts / non-contiguous turn numbering without spawning a duplicate running header).
   const matchedTurn = useMemo(() => {
@@ -1285,7 +1858,31 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const bareAgentId = (session.agentId.split(':').pop() ?? '').toLowerCase()
   const supportsLiveSteer = agent.steer !== undefined ? agent.steer : (bareAgentId === 'claude' || bareAgentId === 'codex')
   const isBusy = running || extBusy || showPendingHeader
-  const canLiveCompact = agent.compact === true && !running && !showPendingHeader
+  const effectiveMeta = ls.meta ?? ls.pendingMeta
+  const sessionCwd = effectiveMeta?.cwd ?? session.cwd
+  const sessionCmds = useSessionCommands(liveOn ? sid : undefined, { enabled: liveOn && deviceOnline && !pendingOpen, hubKey: hk || undefined })
+  const agentCmds = useAgentCommands(
+    liveOn && agent.deviceId && deviceOnline && !(effectiveMeta?.commands?.length || sessionCmds.data?.commands?.length) ? agent.id : undefined,
+    agent.deviceId,
+    sessionCwd && !sessionCwd.startsWith('~') ? sessionCwd : undefined,
+  )
+  const liveCommands = effectiveMeta?.commands ?? sessionCmds.data?.commands ?? session.commands ?? agentCmds.data?.commands ?? []
+  const liveModes = effectiveMeta?.availableModes ?? sessionCmds.data?.modes ?? session.availableModes ?? agentCmds.data?.modes ?? []
+  const liveModeId = resolveEffectiveModeId(effectiveMeta, sessionCmds.data?.modeId, session.modeId)
+  const livePlanMode = effectiveMeta?.planMode !== undefined
+    ? effectiveMeta.planMode
+    : (effectiveMeta?.modeId !== undefined
+        ? effectiveMeta.modeId === 'plan'
+        : (sessionCmds.data?.planMode ?? session.planMode ?? (liveModeId === 'plan')))
+  const supportsPlan = liveOn
+    ? Boolean(
+        livePlanMode
+        || agent.planMode === true
+        || liveCommands.some((c) => c.name === 'plan' || c.modeAction === 'plan')
+        || liveModes.some((m) => m.id === 'plan'),
+      )
+    : agent.kind === 'cli' || agent.kind === 'device-bot'
+  const canLiveCompact = (agent.compact === true || liveCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact')) && !isBusy
   const queue = liveOn
     ? (ls.queue?.items ?? []).map((item) => ({
         id: item.inputId,
@@ -1304,6 +1901,8 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   }, [tr.nodes])
   const actualModel = runtimeInfo?.k==='info'&&runtimeInfo.model ? runtimeInfo.model : agent.model
   const draft = runs.data.drafts[sid] ?? { text: '', attachments: [] }
+  const draftRef = useRef(draft)
+  draftRef.current = draft
   const todos = tl.todosOf(sid)
   // A Bot (super | server-bot) runs on the platform runtime, not a CLI: permission tiers, the workspace directory and
   // "read-only" do not apply to it — it still switches model/effort through the same catalogue (§6.4).
@@ -1316,13 +1915,21 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     : cli ? { used: estimateTokens(tr.nodes), window: window_, real: false } : undefined
   // Live model / effort: the device catalogue is the only source of options; the session meta is the current truth.
   const catalog = useAgentCatalog(liveOn && agent.deviceId && deviceOnline ? agent.id : undefined, agent.deviceId)
-  const liveModelValue = ls.meta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
-  const liveEffortValue = ls.meta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
+  const liveModelValue = effectiveMeta?.model ?? session.model ?? (runtimeInfo?.k === 'info' ? runtimeInfo.model : undefined)
+  const liveEffortValue = effectiveMeta?.effort ?? session.effort ?? (runtimeInfo?.k === 'info' ? runtimeInfo.effort : undefined)
   const catalogNote = !deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : catalog.data && !catalog.data.canSwitch ? t('cx.model.nextSession') : undefined
-  const configureSession = (patch: { model?: string; effort?: string }) => {
-    if (catalog.data && !catalog.data.canSwitch) { toast(t('cx.model.nextSession')); return }
+  const configureSession = (patch: { model?: string; effort?: string; modeId?: string }) => {
+    if ((patch.model !== undefined || patch.effort !== undefined) && catalog.data && !catalog.data.canSwitch) { toast(t('cx.model.nextSession')); return }
     void patchSession(sid, patch)
-      .then(() => { void catalog.refresh(); onSessionsChanged() })
+      .then(() => { if (patch.model !== undefined || patch.effort !== undefined) void catalog.refresh(); onSessionsChanged() })
+      .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
+  }
+  const togglePlan = (next: boolean) => {
+    if (!liveOn) { runs.setPrefs(sid, !!session.writes, { plan: next }); return }
+    if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
+    if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
+    void patchSession(sid, { planMode: next, ...(!next && liveModeId === 'plan' ? { modeId: null } : {}) })
+      .then(() => onSessionsChanged())
       .catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }))
   }
   const offline = agentDeviceOffline
@@ -1398,6 +2005,7 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
     if (!liveOn && isUntitled(session.title)) onTitle?.(body.replace(/\s+/g, ' ').trim().slice(0, 28))
     if (liveOn) {
       const sentAt = Date.now()
+      const inputId = crypto.randomUUID()
       const markOptimistic = !running && !showPendingHeader && when !== 'after_turn'
       if (markOptimistic) {
         // Paint the bubble + "working" header now; the mark lives until the created turn ends, so the
@@ -1411,28 +2019,80 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
           text: body,
           ...(attachments.length ? { attachments } : {}),
           at: sentAt,
+          inputId,
           turnBase: lastTurnNumber + 1,
           priorTurns,
           anchorNodeId: viewNodes.at(-1)?.id ?? null,
         })
       }
-      ls.send(body, when ?? 'now', wireAttachments.length ? wireAttachments : undefined).then((r) => {
+      const restoreDraftOnFail = () => {
+        if (when === 'after_turn') return
+        const curDraft = draftRef.current
+        if (!curDraft.text.trim() && curDraft.attachments.length === 0) {
+          runs.setDraft(sid, { text: body || text, attachments })
+        }
+      }
+      ls.send(body, when ?? 'now', wireAttachments.length ? wireAttachments : undefined, inputId).then((r) => {
         if (r.landed === 'queue') {
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('chat.queued.toast'))
         } else if (r.landed === 'rejected') {
+          restoreDraftOnFail()
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(t('live.chat.rejected', { reason: r.reason ?? r.code ?? '' }), { tone: 'danger' })
         }
         onSessionsChanged()
       })
         .catch((e) => {
+          restoreDraftOnFail()
           if (markOptimistic) setSendMark((cur) => (cur?.at === sentAt ? undefined : cur))
           toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
         })
       return
     }
     if (runs.send(sid, body, attachments.length ? attachments : undefined) === 'queued') toast(t('chat.queued.toast'))
+  }
+  const executeCommand = async (command: string, args: string, attachments: UserAttachment[]) => {
+    const lower = command.toLowerCase()
+    const matched = liveCommands.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
+    if (!liveOn) {
+      if (lower === 'plan') { runs.setPrefs(sid, !!session.writes, { plan: !prefs.plan }); return }
+      if (lower === 'compact') { if (canLiveCompact) runs.compact(sid); return }
+      toast(t('cx.cmd.unknown', { command: '/' + command }), { tone: 'danger' })
+      return
+    }
+    if (!online) { toast(t('chat.netOffline', { name: agent.name }), { tone: 'danger' }); return }
+    if (agentDeviceOffline) { toast(errText(t, 'E_DEVICE_OFFLINE'), { tone: 'danger' }); return }
+    if ((lower === 'compact' || matched?.modeAction === 'compact') && isBusy) {
+      toast(t('cx.compact.busyUnavailable'), { tone: 'danger' })
+      return
+    }
+    const wireAttachments = attachments.length ? toWireAttachments(attachments) : []
+    try {
+      const res = await executeSessionCommand(sid, {
+        command: matched?.name ?? command,
+        ...(args ? { args } : {}),
+        ...(wireAttachments.length ? { attachments: wireAttachments } : {}),
+      })
+      if (res.handled === false) {
+        send(args ? `/${command} ${args}` : `/${command}`, attachments)
+        return
+      }
+      if (hk && (res.planMode !== undefined || res.modeId !== undefined)) {
+        storePatchMeta(hk, sid, {
+          ...(res.planMode !== undefined ? { planMode: res.planMode } : {}),
+          ...(res.modeId !== undefined ? { modeId: res.modeId } : {}),
+        })
+      }
+      if (!res.ok) {
+        toast(res.error || t('cx.cmd.failed', { command: '/' + command }), { tone: 'danger' })
+      } else if (res.output) {
+        toast(res.output, { tone: 'ok' })
+      }
+      onSessionsChanged()
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK', isApiError(e) ? e.details : undefined), { tone: 'danger' })
+    }
   }
   const stop = () => { if (liveOn) { void ls.stop().catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) } else if (running) runs.stop(sid); else if (extBusy) onStopExternal() }
   const editQueuedItem = (id: string, text: string) => {
@@ -1462,32 +2122,55 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
   const composer = (
     <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
       // Bot: platform tools granted per device — never the CLI "read-only" line (§6.4). Model/effort still come from the catalogue.
-      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
+      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: isBotAgent ? '' : t('cx.perm.' + (effectiveMeta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read'))), hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
       onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
-      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) send('/compact', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+      onSend={send} onStop={stop} onCommand={(c) => { if (c === 'compact') { if (!liveOn) runs.compact(sid); else if (canLiveCompact) void executeCommand('compact', '', []) } else if (c === 'stop') stop(); else if (c === 'new') onNew() }} usage={usage}
+      commands={liveOn ? liveCommands : undefined}
+      modes={liveOn ? liveModes : undefined}
+      planMode={liveOn ? livePlanMode : undefined}
+      modeId={liveOn ? liveModeId : undefined}
+      supportsPlan={supportsPlan}
+      includeDocsSkills={!liveOn || isBotAgent}
+      onTogglePlan={togglePlan}
+      onExecuteCommand={executeCommand}
       allowNew={!isBotAgent}
-      permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={ls.meta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
+      permissionControl={liveOn && !isBotAgent ? <PermissionControl mode={effectiveMeta?.permissionMode ?? session.permissionMode ?? (session.writes ? 'write' : 'read')} disabled={running || offline}
         onChange={(mode) => { void patchSession(sid, { permissionMode: mode }).then(onSessionsChanged).catch((e) => toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })) }} /> : undefined}
-      footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={ls.meta?.cwd ?? session.cwd}
+      footerControls={liveOn && !isBotAgent ? <WorkspaceControl deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd}
         disabled={workspaceDisabled} disabledReason={workspaceReason}
+        lockedProject={ownerProject ? { name: ownerProject.name, rootPath: ownerProject.rootPath, deviceId: ownerProject.deviceId } : undefined}
         // Switch the working directory *in place* (PATCH cwd); a new session is never created from here.
         onChange={(cwd) => onCwd(cwd)} /> : undefined}
-      attachDisabled={liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
+      attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
+  const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
     <>
     <WindowBarContent slot="tools">
-      {liveConn && liveConn !== 'live' && <ConnBadge state={liveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
+      {effectiveConn && effectiveConn !== 'live' && <ConnBadge state={effectiveConn} lastLiveAt={liveLastLiveAt ?? undefined} onRetry={() => ls.retry()} />}
     </WindowBarContent>
     <WindowBarContent slot="panel">
       {inspector.wide && <IconButton className="strip-action" size={18} icon={PanelRight} label={t('insp.toggle')}
         aria-expanded={inspector.visible} aria-pressed={inspector.visible} onClick={inspector.togglePanel} />}
     </WindowBarContent>
     <section className="chat-conv" aria-label={t('chat.conv.label', { name: isBotAgent ? agent.name : sessionTitle(session.title, t) })}>
+      {!phone && (botProject || ownerProject) && (
+        <ProjectContextBar
+          botProject={botProject}
+          ownerProject={ownerProject}
+          session={session}
+          agent={agent}
+          devices={devices}
+          go={go}
+          onNewProjectSession={onNewProjectSession}
+          onOpenProjectSettings={onOpenProjectSettings}
+        />
+      )}
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
+        projectEnv={projectTranscriptEnv}
         onOpenFile={inspector.openFile}
         onOpenSubagent={inspector.openSubagent}
         onOpenDiff={inspector.openDiff}
@@ -1536,7 +2219,19 @@ function Conversation({ session, agent, sessions, base, runs, loading, phone, in
       </Overlay>
     </section>
     {inspector.visible && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}
-    {inspector.wide && !phone && <Inspector store={inspector} sessionId={sid} sessionEngineRef={ls.meta?.engineRef ?? session.engineRef} agentId={session.agentId} deviceId={agent.deviceId ?? undefined} cwd={ls.meta?.cwd ?? session.cwd} events={events ?? []} go={go} />}
+    {inspector.wide && !phone && (botProject ? (
+      <ProjectInspector
+        project={botProject}
+        sessions={sessions}
+        agents={allAgents}
+        devices={devices}
+        visible={inspector.visible}
+        onOpenSettings={onOpenProjectSettings}
+        go={go}
+      />
+    ) : (
+      <Inspector store={inspector} sessionId={sid} sessionEngineRef={effectiveMeta?.engineRef ?? session.engineRef} agentId={session.agentId} deviceId={agent.deviceId ?? undefined} cwd={effectiveMeta?.cwd ?? session.cwd} events={events ?? []} go={go} />
+    ))}
     </>
   )
 }

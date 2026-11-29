@@ -22,6 +22,7 @@ interface LlmModule { createUserMessage(input: { content: Array<{ type: 'text'; 
 
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const MCP_MOUNT_TIMEOUT_MS = 10_000
+const inFlightMounts = new WeakMap<object, Map<string, Promise<void>>>()
 
 export function createDshHost(ctx: DshCtx, llm: LlmModule): BridgeHost {
   let pluginPromise: Promise<unknown> | undefined
@@ -42,17 +43,34 @@ export function createDshHost(ctx: DshCtx, llm: LlmModule): BridgeHost {
       return llm.createUserMessage({ content: [{ type: 'text', text }], source })
     },
     async mountMcp(agent, server: ReturnType<typeof mcpServerConfig>) {
-      const plugin = await loadMcpPlugin()
-      const fiber = (agent as DshAgent).ctx.plugin(plugin, server)
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          fiber.await(),
-          new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('hub MCP mount timed out')), MCP_MOUNT_TIMEOUT_MS) }),
-        ])
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
+      let byServer = inFlightMounts.get(agent)
+      if (byServer === undefined) {
+        byServer = new Map()
+        inFlightMounts.set(agent, byServer)
       }
+      const existing = byServer.get(server.serverName)
+      if (existing !== undefined) {
+        await existing
+        return
+      }
+      const run = (async () => {
+        const plugin = await loadMcpPlugin()
+        const fiber = (agent as DshAgent).ctx.plugin(plugin, server)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Promise.race([
+            fiber.await(),
+            new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('hub MCP mount timed out')), MCP_MOUNT_TIMEOUT_MS) }),
+          ])
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      })().catch((err) => {
+        if (byServer?.get(server.serverName) === run) byServer.delete(server.serverName)
+        throw err
+      })
+      byServer.set(server.serverName, run)
+      await run
     },
     async agentOf(sessionId) {
       const controller = ctx.get('sessionController') as DshSessionController | undefined

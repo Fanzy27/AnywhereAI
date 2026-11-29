@@ -19,12 +19,14 @@ import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-node-att-')))
 const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 
-test('AttachmentCache downloads with device token, sanitizes traversal paths, enforces size/origin caps, and generates base64Image <= 5 MiB', async () => {
+test('AttachmentCache downloads with device token, sanitizes traversal paths, enforces size/origin caps, and aligns 10 MiB base64Image limit', async () => {
   const root = tmp()
   const blobs = new Map<string, { data: Buffer; contentType: string }>([
     ['/api/v1/attachments/att_img', { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), contentType: 'image/png' }],
     ['/api/v1/attachments/att_doc', { data: Buffer.from('hello file', 'utf8'), contentType: 'text/plain' }],
     ['/api/v1/attachments/att_big', { data: Buffer.alloc(6 * 1024 * 1024, 0x41), contentType: 'image/png' }],
+    ['/api/v1/attachments/att_gif', { data: Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(6 * 1024 * 1024, 0x42)]), contentType: 'image/gif' }],
+    ['/api/v1/attachments/att_huge', { data: Buffer.alloc(11 * 1024 * 1024, 0x43), contentType: 'image/png' }],
   ])
   const authSeen: string[] = []
   const srv = createServer((req: IncomingMessage, res) => {
@@ -43,25 +45,33 @@ test('AttachmentCache downloads with device token, sanitizes traversal paths, en
       rootDir: join(root, 'attachments'),
       hubUrl: `ws://127.0.0.1:${String(port)}/api/v1/link`,
       getToken: () => 'dev-tok-123',
-      maxBytes: 7 * 1024 * 1024,
+      maxBytes: 12 * 1024 * 1024,
     })
 
     // Traversal names stay inside cache.rootDir
+    const gifSize = 6 * 1024 * 1024 + 6
     const prepared = await cache.prepare('../../evil/ses_1', [
       { id: '../att_img', name: '../../../shot.png', kind: 'image', mediaType: 'image/png', size: 7, ref: '/api/v1/attachments/att_img' },
       { id: 'att_doc', name: 'notes.txt', kind: 'file', mediaType: 'text/plain', size: 10, ref: '/api/v1/attachments/att_doc' },
       { id: 'att_big', name: 'big.png', kind: 'image', mediaType: 'image/png', size: 6 * 1024 * 1024, ref: '/api/v1/attachments/att_big' },
+      { id: 'att_gif', name: 'anim.gif', kind: 'image', mediaType: 'image/gif', size: gifSize, ref: '/api/v1/attachments/att_gif' },
+      { id: 'att_huge', name: 'huge.png', kind: 'image', mediaType: 'image/png', size: 11 * 1024 * 1024, ref: '/api/v1/attachments/att_huge' },
     ])
-    assert.equal(prepared.length, 3)
-    assert.deepEqual(authSeen, ['Bearer dev-tok-123', 'Bearer dev-tok-123', 'Bearer dev-tok-123'])
+    assert.equal(prepared.length, 5)
+    assert.deepEqual(authSeen, ['Bearer dev-tok-123', 'Bearer dev-tok-123', 'Bearer dev-tok-123', 'Bearer dev-tok-123', 'Bearer dev-tok-123'])
     for (const p of prepared) {
       assert.ok(resolve(p.localPath).startsWith(cache.rootDir + sep), `path escaped root: ${p.localPath}`)
       assert.equal(existsSync(p.localPath), true)
     }
     assert.equal(prepared[0]!.base64Image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]).toString('base64'))
     assert.equal(prepared[1]!.base64Image, undefined)
-    assert.equal(prepared[2]!.base64Image, undefined, 'images > 5 MiB must not compute base64Image')
+    assert.ok(prepared[2]!.base64Image, 'images 5-10 MiB must compute base64Image under aligned 10 MiB cap')
+    assert.equal(prepared[3]!.mediaType, 'image/gif', 'GIF animation must not be transcoded')
+    assert.equal(prepared[3]!.base64Image, blobs.get('/api/v1/attachments/att_gif')!.data.toString('base64'))
+    assert.equal(prepared[4]!.base64Image, undefined, 'images > 10 MiB must not compute base64Image')
     assert.equal(readFileSync(prepared[1]!.localPath, 'utf8'), 'hello file')
+    await cache.cleanupSession('../../evil/ses_1')
+    assert.equal(existsSync(prepared[0]!.localPath), false, 'cleanupSession removes cached session directory')
 
     // Rejects off-origin ref URLs (no bearer token leak)
     await assert.rejects(
@@ -83,7 +93,7 @@ test('AttachmentCache downloads with device token, sanitizes traversal paths, en
 
     // stripLocalAttachments drops localPath and base64Image
     const stripped = stripLocalAttachments(prepared)!
-    assert.equal(stripped.length, 3)
+    assert.equal(stripped.length, 5)
     assert.equal('localPath' in stripped[0]!, false)
     assert.equal('base64Image' in stripped[0]!, false)
   } finally {

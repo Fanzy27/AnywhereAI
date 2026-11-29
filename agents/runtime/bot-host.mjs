@@ -8,6 +8,8 @@ export const MONITOR_BOT_NAME = '监控员'
 export const MONITOR_BOT_BRIEF = '信息源监控员'
 export const REPORTER_BOT_NAME = '报告员'
 export const REPORTER_BOT_BRIEF = '定期报告员'
+export const PROJECT_BOT_BRIEF = '项目管家'
+export const PROJECT_BOT_ROLE = 'project-bot'
 /** The platform tools every Bot must see once its Anywhere MCP server is mounted. */
 export const ANYWHERE_MCP_TOOL = 'mcp__anywhere__agent_list'
 
@@ -118,10 +120,12 @@ export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needs
   return bot
 }
 
+const inFlightBotMounts = new WeakMap()
+
 /**
  * Mount the platform MCP server on one Bot's agent scope (idempotent: an agent that already publishes
- * `mcp__anywhere__*` is left alone). The Chief and every Bot share this mount path, so a Bot created at
- * runtime has the same tools as the built-in one.
+ * `mcp__anywhere__*` is left alone, and concurrent calls for the same agent serialize cleanly).
+ * The Chief and every Bot share this mount path, so a Bot created at runtime has the same tools as the built-in one.
  */
 export async function ensureBotTools({ sessionController, mcpClient, bot, config, requiredTool = ANYWHERE_MCP_TOOL }) {
   const sessionId = typeof bot?.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : bot?.id
@@ -130,7 +134,22 @@ export async function ensureBotTools({ sessionController, mcpClient, bot, config
   const agent = resolved?.agent
   if (agent === undefined || agent === null) throw new Error('E_BOT_AGENT_UNAVAILABLE')
   const toolNames = () => agent.ctx.get('tools').definitions(agent).map(tool => tool.name)
-  if (!toolNames().includes(requiredTool)) await agent.ctx.plugin(mcpClient, config).await()
+  if (!toolNames().includes(requiredTool)) {
+    let pending = inFlightBotMounts.get(agent)
+    if (pending === undefined) {
+      pending = Promise.resolve()
+        .then(async () => {
+          if (!toolNames().includes(requiredTool)) {
+            await agent.ctx.plugin(mcpClient, config).await()
+          }
+        })
+        .finally(() => {
+          if (inFlightBotMounts.get(agent) === pending) inFlightBotMounts.delete(agent)
+        })
+      inFlightBotMounts.set(agent, pending)
+    }
+    await pending
+  }
   const names = toolNames()
   if (!names.includes(requiredTool)) throw new Error('E_BOT_TOOLS_UNAVAILABLE')
   return { agent, toolNames: names }
@@ -141,13 +160,21 @@ export async function ensureBotTools({ sessionController, mcpClient, bot, config
  * its agent scope, then the host state is refreshed so every device sees the new Bot. Returns the
  * identity the device node needs to declare its `server-bot` agent.
  */
-export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, workDir }) {
+export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, projectBotInstructions, projectWorkDir, workDir }) {
   return async function createBot(input = {}) {
+    const isProjBot = input.role === PROJECT_BOT_BRIEF || input.role === PROJECT_BOT_ROLE
+    const effectiveInstructions = isProjBot && typeof projectBotInstructions === 'string' && projectBotInstructions !== ''
+      ? projectBotInstructions
+      : platformInstructions
+    const effectiveWorkDir = isProjBot && typeof projectWorkDir === 'string' && projectWorkDir !== ''
+      ? projectWorkDir
+      : workDir
     let bot
     try {
       bot = await api('create-bot', buildCreateBotPayload({
         name: input.name, role: input.role, color: input.color, instructions: input.instructions,
-        model: input.model, effort: input.effort, provider, defaultModel, platformInstructions, workDir,
+        model: input.model, effort: input.effort, provider, defaultModel,
+        platformInstructions: effectiveInstructions, workDir: effectiveWorkDir,
       }))
     } catch (error) {
       // DS-Bot refuses duplicate Bot names; surface that as a conflict instead of a generic runtime failure.
@@ -320,18 +347,131 @@ export async function ensureReporterBot({
       platformInstructions: reporterInstructions,
       workDir,
     }))
-  } else if (typeof defaultModel === 'string' && defaultModel !== '') {
-    const fallbackModel = modelRef(provider, defaultModel)
-    const currentModel = typeof bot.model === 'string' ? bot.model : ''
-    if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
-      await api('update-bot', { id: bot.id, model: fallbackModel })
-      bot.model = fallbackModel
+  } else {
+    const patch = {}
+    if (typeof defaultModel === 'string' && defaultModel !== '') {
+      const fallbackModel = modelRef(provider, defaultModel)
+      const currentModel = typeof bot.model === 'string' ? bot.model : ''
+      if (fallbackModel !== undefined && (currentModel === '' || (provider !== '' && !currentModel.startsWith(provider + '/')))) {
+        patch.model = fallbackModel
+      }
+    }
+    // Keep the built-in reporter Bot's editable instructions synced with the latest platform role line across upgrades.
+    const desiredInstructions = typeof reporterInstructions === 'string' && reporterInstructions.trim() !== ''
+      ? joinInstructions(reporterInstructions, `职责：${REPORTER_BOT_BRIEF}`)
+      : ''
+    if (desiredInstructions !== '' && bot.instructions !== desiredInstructions) {
+      patch.instructions = desiredInstructions
+    }
+    if (Object.keys(patch).length > 0) {
+      await api('update-bot', { id: bot.id, ...patch })
+      Object.assign(bot, patch)
     }
   }
   const token = (typeof configuredToken === 'string' && configuredToken !== '')
     ? configuredToken
     : await provisionReporterBotToken({ hubUrl, chiefToken, agentId: bot.id, fetchImpl })
   return { bot, reporterAgentId: bot.id, reporterToken: token }
+}
+
+function hasKnownBotId(knownProjectBotIds, bot) {
+  if (!knownProjectBotIds) return false
+  const id = typeof bot?.id === 'string' && bot.id !== '' ? bot.id : undefined
+  const botId = typeof bot?.botId === 'string' && bot.botId !== '' ? bot.botId : undefined
+  const sid = typeof bot?.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : undefined
+  if (knownProjectBotIds instanceof Map || knownProjectBotIds instanceof Set) {
+    return (id !== undefined && knownProjectBotIds.has(id))
+      || (botId !== undefined && knownProjectBotIds.has(botId))
+      || (sid !== undefined && knownProjectBotIds.has(sid))
+  }
+  if (Array.isArray(knownProjectBotIds)) {
+    return (id !== undefined && knownProjectBotIds.includes(id))
+      || (botId !== undefined && knownProjectBotIds.includes(botId))
+      || (sid !== undefined && knownProjectBotIds.includes(sid))
+  }
+  return false
+}
+
+/**
+ * Identify a Managed Project Bot fail-closed from Core's registry or DS-Bot's role/brief/instructions markers
+ * (including during `create-bot` before Core commits `projects.bot_agent_id` to Postgres, and on session bindings).
+ */
+export function isProjectBot(bot, knownProjectBotIds) {
+  if (bot === undefined || bot === null || typeof bot !== 'object') return false
+  if (hasKnownBotId(knownProjectBotIds, bot)) return true
+  if (bot.brief === PROJECT_BOT_BRIEF || bot.role === PROJECT_BOT_ROLE) return true
+  if (bot.botBrief === PROJECT_BOT_BRIEF || bot.botRole === PROJECT_BOT_ROLE || bot.isProjectBotHint === true) return true
+  if (typeof bot.projectId === 'string' && bot.projectId.trim() !== '') return true
+  if (typeof bot.instructions === 'string' && bot.instructions.includes(`职责：${PROJECT_BOT_BRIEF}`)) return true
+  return false
+}
+
+/**
+ * Fetch active/paused Managed Project Bot descriptors from Core (`GET /api/v1/chief/project-bots`).
+ * Best-effort: returns `undefined` on 404/network/parse errors so callers can degrade fail-closed.
+ */
+export async function fetchProjectBots({ hubUrl, chiefToken, fetchImpl = fetch } = {}) {
+  if (typeof hubUrl !== 'string' || hubUrl === '' || typeof chiefToken !== 'string' || chiefToken === '') {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/project-bots`, {
+      method: 'GET',
+      headers: { authorization: 'Bearer ' + chiefToken },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    const rawList = Array.isArray(out?.projectBots)
+      ? out.projectBots
+      : (Array.isArray(out?.bots) ? out.bots : (Array.isArray(out) ? out : undefined))
+    if (!Array.isArray(rawList)) return undefined
+    return rawList.filter((item) =>
+      item !== null && typeof item === 'object'
+      && typeof item.projectId === 'string' && item.projectId !== ''
+      && typeof item.botAgentId === 'string' && item.botAgentId !== '')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Request a restricted project-bot MCP token (and 14-tool policy registration) from Core using the Chief's token.
+ * Best-effort: returns `undefined` when Core is unreachable or the project binding is not committed yet.
+ */
+export async function provisionProjectBot({ hubUrl, chiefToken, agentId, projectId, fetchImpl = fetch } = {}) {
+  if (
+    typeof hubUrl !== 'string' || hubUrl === ''
+    || typeof chiefToken !== 'string' || chiefToken === ''
+    || typeof agentId !== 'string' || agentId === ''
+    || typeof projectId !== 'string' || projectId === ''
+  ) {
+    return undefined
+  }
+  try {
+    const r = await fetchImpl(`${hubUrl.replace(/\/+$/, '')}/api/v1/chief/project-bot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + chiefToken },
+      body: JSON.stringify({ agentId, projectId }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!r.ok) return undefined
+    const out = await r.json().catch(() => null)
+    if (typeof out?.token !== 'string' || out.token === '') return undefined
+    return {
+      agentId: typeof out.agentId === 'string' && out.agentId !== '' ? out.agentId : agentId,
+      projectId: typeof out.projectId === 'string' && out.projectId !== '' ? out.projectId : projectId,
+      token: out.token,
+      tools: Array.isArray(out.tools) ? out.tools.filter((t) => typeof t === 'string') : [],
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export async function provisionProjectBotToken(opts = {}) {
+  const provisioned = await provisionProjectBot(opts)
+  return provisioned?.token
 }
 
 /**
@@ -360,11 +500,55 @@ export function selectMonitorWorkerBot({ bots, botId, monitorAgentId, monitorNam
 
 /**
  * The reporter Bot a periodic report worker-session request addresses.
+ * Strictly returns only a Reporter bot (never hijacks 监控员 or another bot if `botId` belongs to them).
  */
 export function selectReporterWorkerBot({ bots, botId, reporterAgentId, reporterName = REPORTER_BOT_NAME, defaultRole = DEFAULT_BOT_ROLE } = {}) {
   const list = botList(bots)
-  const byId = (id) => (typeof id === 'string' && id !== '' ? list.find(bot => bot.id === id) : undefined)
-  return byId(botId) ?? byId(reporterAgentId) ?? list.find(bot => bot.name === reporterName && bot.role === defaultRole)
+  const isReporter = (bot) => Boolean(
+    bot && typeof bot === 'object' && (
+      (typeof reporterAgentId === 'string' && reporterAgentId !== '' && (bot.id === reporterAgentId || bot.sessionId === reporterAgentId)) ||
+      (bot.name === reporterName && bot.role === defaultRole)
+    )
+  )
+  const reporters = list.filter(isReporter)
+  if (typeof botId === 'string' && botId !== '') {
+    const exactReporter = reporters.find(bot => bot.id === botId || bot.sessionId === botId)
+    if (exactReporter !== undefined) return exactReporter
+    const nonReporterMatch = list.find(bot => bot.id === botId || bot.sessionId === botId)
+    if (nonReporterMatch !== undefined) return undefined
+    if (botId !== reporterName) return undefined
+  }
+  const byId = (id) => (typeof id === 'string' && id !== '' ? reporters.find(bot => bot.id === id) : undefined)
+  return byId(reporterAgentId) ?? reporters[0]
+}
+
+/**
+ * Determine whether a worker `open` request explicitly targets the built-in Reporter bot.
+ * Requires a non-empty string `requestedBotId` so `undefined === undefined` can never hijack
+ * a default monitor worker `open` when `reporterAgentId` or `targetReporter.sessionId` is unset.
+ */
+export function shouldUseReporterWorker({
+  requestedBotId,
+  targetReporter,
+  reporterAgentId,
+  reporterName = REPORTER_BOT_NAME,
+  defaultRole = DEFAULT_BOT_ROLE,
+} = {}) {
+  const hasRequestedBotId = typeof requestedBotId === 'string' && requestedBotId !== ''
+  if (!hasRequestedBotId || targetReporter === undefined || targetReporter === null || typeof targetReporter !== 'object') {
+    return false
+  }
+  const hasReporterAgentId = typeof reporterAgentId === 'string' && reporterAgentId !== ''
+  const targetIsReporter =
+    (hasReporterAgentId && (targetReporter.id === reporterAgentId || targetReporter.sessionId === reporterAgentId)) ||
+    (targetReporter.name === reporterName && targetReporter.role === defaultRole)
+  if (!targetIsReporter) return false
+  return (
+    requestedBotId === targetReporter.id ||
+    requestedBotId === targetReporter.sessionId ||
+    (hasReporterAgentId && requestedBotId === reporterAgentId) ||
+    requestedBotId === reporterName
+  )
 }
 
 /**

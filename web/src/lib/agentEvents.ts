@@ -8,6 +8,7 @@
  * `foldEvents(events)` remains pure and delegates to `TranscriptFolder`.
  */
 import type { ChatMsg } from '../data/types'
+import type { AgentModeDecl, SlashCommandDecl } from './api/protocol'
 import { classifyTool, deriveDiffs, deriveTodos, formatAgentName, type ToolSemantic, type DerivedTodo } from '../../../packages/protocol/src/tool-semantics.ts'
 
 export type ToolKind = 'read' | 'edit' | 'run' | 'search' | 'web' | 'other'
@@ -32,8 +33,8 @@ export interface ApprovalOption { id: string; kind: ApprovalDecision; name: stri
 
 export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; absent/empty = root agent */ agentPath?: string[] } & (
   | { t:'doc.write'; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; /** writer label: `agent:<device>` / `vault-files` = observer mirror (hidden), anything else = explicit receipt */ session?:string }
-  | { t: 'user'; id: string; text: string; from?: 'you' | 'chief'; attachments?: UserAttachment[]; origin?: { kind: 'user' | 'automation'; source?: string } }
-  | { t: 'message'; id: string; role: 'user' | 'agent'; text: string; agentId?: string; from?: 'you' | 'chief'; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn'] }
+  | { t: 'user'; id: string; text: string; from?: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; origin?: { kind: 'user' | 'automation'; source?: string } }
+  | { t: 'message'; id: string; role: 'user' | 'agent'; text: string; agentId?: string; from?: 'you' | 'chief' | 'project_bot'; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn'] }
   | { t: 'turn.start'; turn: number }
   | { t: 'turn.end'; turn: number; reason: 'done' | 'cancelled' | 'error' | 'overflow'; error?: string }
   | { t: 'text.delta'; id: string; text: string }
@@ -61,11 +62,14 @@ export type AgentEvent = { at: number; seq?: number; /** sub-agent lineage; abse
   | { t: 'task.update'; taskId: string; status?: string; description?: string; error?: string; model?: string; effort?: string; cwd?: string }
   | { t: 'task.end'; taskId: string; status: 'completed' | 'failed' | 'stopped'; summary?: string }
   | { t: 'request.cancel'; requestId: string }
+  | { t: 'commands.updated'; commands: SlashCommandDecl[]; modes?: AgentModeDecl[] }
+  | { t: 'mode.changed'; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full'; reason?: string }
+  | { t: 'command.result'; command: string; args?: string; ok: boolean; output?: string; error?: string; planMode?: boolean; modeId?: string }
 )
 
 export type TNode =
   | { k:'doc'; id:string; path:string; revision:number; changesetId:string; change:'create'|'update'|'delete'|'revert'; at:number }
-  | { k: 'user'; id: string; text: string; from: 'you' | 'chief'; attachments?: UserAttachment[]; at: number }
+  | { k: 'user'; id: string; text: string; from: 'you' | 'chief' | 'project_bot'; attachments?: UserAttachment[]; at: number }
   /** A hub/runtime injection (wake batch, agent message, sub-agent settlement) — activity, not the human's own words. */
   | { k: 'hub'; id: string; text: string; source?: string; at: number; turn: number }
   | { k: 'assistant'; id: string; text: string; streaming: boolean; stopped?: boolean; at: number; agentId?: string; result?: boolean; card?: ChatMsg['card']; executedOn?: ChatMsg['executedOn']; turn: number }
@@ -82,6 +86,8 @@ export type TNode =
   | { k: 'input'; id: string; state: 'queued' | 'handled' | 'dropped' | 'withdrawn'; reason?: string; at: number }
   /** The session itself was parked or archived (hub `session.state`, not a turn state). */
   | { k: 'session'; id: string; state: 'queued' | 'archived'; at: number }
+  /** Structured output/error from an executed slash command. */
+  | { k: 'command'; id: string; command: string; args?: string; ok: boolean; output?: string; error?: string; at: number }
   /** An event kind this build does not know yet: shown as one grey line, never dropped. */
   | { k: 'unknown'; id: string; name: string; data?: unknown; at: number }
   | AgentGroupNode
@@ -288,10 +294,11 @@ class FlatFolder {
       }
       case 'user': {
         const fromChief = ev.from === 'chief' || ev.origin?.source === 'chief'
-        if (ev.origin?.kind === 'automation' && !fromChief) {
+        const fromProjectBot = ev.from === 'project_bot' || ev.origin?.source === 'project_bot'
+        if (ev.origin?.kind === 'automation' && !fromChief && !fromProjectBot) {
           this.put({ k: 'hub', id: ev.id, text: ev.text, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turn })
         } else {
-          this.put({ k: 'user', id: ev.id, text: ev.text, from: fromChief ? 'chief' : 'you', attachments: ev.attachments, at: ev.at })
+          this.put({ k: 'user', id: ev.id, text: ev.text, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
         }
         break
       }
@@ -486,6 +493,22 @@ class FlatFolder {
       case 'task.start':
       case 'task.update':
       case 'task.end':
+      case 'commands.updated':
+      case 'mode.changed':
+        break
+      case 'command.result':
+        if (!ev.ok || ev.error || ev.output) {
+          this.put({
+            k: 'command',
+            id: `cmd_${ev.seq ?? this.nodes.length}`,
+            command: ev.command,
+            ...(ev.args ? { args: ev.args } : {}),
+            ok: ev.ok,
+            ...(ev.output ? { output: ev.output } : {}),
+            ...(ev.error ? { error: ev.error } : {}),
+            at: ev.at,
+          })
+        }
         break
       case 'state':
         this.explicit = ev.state
@@ -786,7 +809,7 @@ export function markChiefKickoff(nodes: TNode[], startedBy?: string): TNode[] {
   const at = nodes.findIndex((n) => n.k === 'user')
   if (at < 0) return nodes
   const first = nodes[at]!
-  if (first.k !== 'user' || first.from === 'chief') return nodes
+  if (first.k !== 'user' || first.from === 'chief' || first.from === 'project_bot') return nodes
   return nodes.map((n, i) => (i === at && n.k === 'user' ? { ...n, from: 'chief' as const } : n))
 }
 

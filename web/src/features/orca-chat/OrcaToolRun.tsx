@@ -25,6 +25,7 @@ import { cx } from '../../ui'
 import { isQuestionTool, questionToolDetails } from '../chat/questionPresentation'
 import { TurnDiffRollup } from '../chat/TurnDiffRollup'
 import { Rich } from './OrcaRichText'
+import { ProjectReceiptRow, ProjectTranscriptContext, parseProjectToolReceipt } from './projectReceipts'
 
 /** threadId -> display name of that sub-agent (derived from the folded agent groups), so a `collab.wait` row can name them. */
 export const SubagentNames = createContext<ReadonlyMap<string, string>>(new Map())
@@ -891,11 +892,25 @@ export const ProcessGroup = memo(function ProcessGroup({
   live: boolean
 } & SidebarLinks) {
   const links: SidebarLinks = { onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl }
+  const projectEnv = useContext(ProjectTranscriptContext)
+  const isBotProj = Boolean(projectEnv?.botProject)
+  const isAnywhere = Boolean(projectEnv?.isAnywhereSession)
+
+  const receiptById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof parseProjectToolReceipt>>()
+    for (const n of nodes) {
+      if (n.k !== 'tool') continue
+      const parsed = parseProjectToolReceipt(n, { isProjectBotSession: isBotProj, isAnywhereSession: isAnywhere })
+      if (parsed) map.set(n.id, parsed)
+    }
+    return map
+  }, [nodes, isBotProj, isAnywhere])
 
   const grouped = useMemo(() => {
     const isSubTool = (n: ProcNode): boolean => n.k === 'tool' && subagentCallOf(n.name, n.input) !== undefined
+    const isReceipt = (n: ProcNode): boolean => n.k === 'tool' && receiptById.has(n.id)
     const isWorkStep = (n: ProcNode): n is WorkStepNode =>
-      (n.k === 'tool' && !isQuestionTool(n.name) && !isSubTool(n)) || n.k === 'thought' || n.k === 'plan'
+      (n.k === 'tool' && !isQuestionTool(n.name) && !isSubTool(n) && !isReceipt(n)) || n.k === 'thought' || n.k === 'plan'
 
     const out: Array<ProcNode[] | { workflow: AgentGroupNode[]; calls: ToolNode[] }> = []
     let i = 0
@@ -933,10 +948,12 @@ export const ProcessGroup = memo(function ProcessGroup({
       i++
     }
     return out
-  }, [nodes])
+  }, [nodes, receiptById])
+
+  const onlyReceipts = nodes.length > 0 && nodes.every((n) => n.k === 'tool' && receiptById.has(n.id))
 
   return (
-    <div className="cx-group">
+    <div className={cx('cx-group', onlyReceipts && 'is-receipts-only')}>
       {grouped.map((g, idx) =>
         !Array.isArray(g) ? (
           <Fragment key={g.workflow[0]!.id}>
@@ -946,11 +963,16 @@ export const ProcessGroup = memo(function ProcessGroup({
         ) : g.length > 1 ? (
           <ToolGroup key={g[0]!.id} nodes={g as WorkStepNode[]} live={live && idx === grouped.length - 1} {...links} />
         ) : (
-          g.map((n) =>
-            n.k === 'tool' ? <ToolRow key={n.id} n={n} {...links} />
-              : n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
-                : n.k === 'agent' ? <AgentRow key={n.id} n={n} {...links} />
-                  : <PlanRow key={n.id} n={n} />)
+          g.map((n) => {
+            if (n.k === 'tool') {
+              const receipt = receiptById.get(n.id)
+              if (receipt) return <ProjectReceiptRow key={n.id} n={n} parsed={receipt} />
+              return <ToolRow key={n.id} n={n} {...links} />
+            }
+            return n.k === 'thought' ? <ThoughtRow key={n.id} n={n} />
+              : n.k === 'agent' ? <AgentRow key={n.id} n={n} {...links} />
+                : <PlanRow key={n.id} n={n} />
+          })
         ),
       )}
       <TurnDiffRollup nodes={nodes} onOpenFile={onOpenFile} onOpenDiff={onOpenDiff} />

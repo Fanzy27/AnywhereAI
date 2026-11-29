@@ -359,7 +359,15 @@ export function globToRegExp(glob: string): RegExp {
 }
 
 export interface DocChangeEvent { path: string; project?: string }
-export interface ProactiveEvent { kind: string; project?: string }
+export interface ProactiveEvent {
+  kind: string
+  project?: string | undefined
+  projectAliases?: string[] | undefined
+  sourceId?: string | undefined
+  sourceName?: string | undefined
+  text?: string | undefined
+  urgency?: string | undefined
+}
 
 // ── service ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -581,7 +589,13 @@ export class Rules {
     if (rule.triggerKind !== 'event' || !rule.enabled) return false
     const c = rule.condition as EventCondition
     if (c.kinds !== undefined && !c.kinds.includes(ev.kind)) return false
-    if (c.project !== undefined && ev.project !== c.project) return false
+    if (c.project !== undefined) {
+      const want = c.project.trim().toLowerCase()
+      const candidates = [ev.project, ...(ev.projectAliases ?? [])]
+        .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+        .map((x) => x.trim().toLowerCase())
+      if (!candidates.includes(want)) return false
+    }
     return true
   }
 

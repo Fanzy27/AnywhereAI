@@ -5,6 +5,7 @@ import { nativeQuestionReply, canonicalizeToolStart, deriveDiffs, boundText } fr
 const KNOWN_EVENT_TYPES = new Set([
   'user/message', 'turn/start', 'assistant/message', 'assistant/attempt', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
   'compaction/start', 'compaction/end', 'tool/call', 'tool/result', 'turn/end',
+  'command/run', 'command/done', 'plan/mode',
 ])
 /**
  * DSH core + plugin events that are runtime bookkeeping, not conversation:
@@ -16,15 +17,95 @@ const KNOWN_EVENT_TYPES = new Set([
 const QUIET_EVENT_TYPES = new Set([
   'step/start', 'step/end', 'request/header', 'request/context', 'system/message', 'developer/message',
   'session/end-seed', 'agent/inbox/spliced', 'model/selection', 'sandbox/mode', 'agent-preset/selected',
-  'job/registered', 'job/settled', 'command/run', 'command/done', 'image/offload',
+  'job/registered', 'job/settled', 'image/offload',
   'session/title', 'session/title-llm-request', 'todo/write', 'working-directory/change',
   'approval/asked', 'approval/decided', 'approval/policy', 'permission/preset',
   'subagent/descriptor', 'subagent/catalog', 'subagent/model-selection-policy',
   'compaction/summary', 'compaction/prune', 'feedback/record', 'feedback/message-put', 'feedback/message-delete',
   'llm/retry', 'llm/retry-started', 'team/member', 'team/task', 'team/message/queued', 'team/message/delivered',
-  'goal/change', 'plan/mode', 'schedule/change', 'session-log-deepseek/delivery-accepted', 'workspace/changes',
+  'goal/change', 'schedule/change', 'session-log-deepseek/delivery-accepted', 'workspace/changes',
   'usage', 'model/settings', 'turn/step', 'stream/start', 'stream/end',
 ])
+const VALID_ATTACHMENT_KINDS = new Set(['image', 'file', 'paste'])
+function normalizeWireAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return []
+  const out = []
+  for (const a of attachments) {
+    if (!a || typeof a !== 'object') continue
+    const id = typeof a.id === 'string' && a.id !== '' ? a.id.slice(0, 200) : undefined
+    const name = typeof a.name === 'string' ? a.name.slice(0, 500) : undefined
+    if (!id || name === undefined) continue
+    const kind = VALID_ATTACHMENT_KINDS.has(a.kind) ? a.kind : 'file'
+    out.push({
+      id,
+      name,
+      kind,
+      ...(typeof a.mediaType === 'string' && a.mediaType !== '' ? { mediaType: a.mediaType.slice(0, 100) } : {}),
+      ...(typeof a.size === 'number' && Number.isFinite(a.size) && a.size >= 0 ? { size: a.size } : {}),
+      ...(typeof a.ref === 'string' && a.ref !== '' ? { ref: a.ref.slice(0, 2_000) } : {}),
+    })
+    if (out.length >= 50) break
+  }
+  return out
+}
+export function attachmentsOf(content) {
+  if (!Array.isArray(content)) return []
+  const out = []
+  for (const b of content) {
+    if (!b || typeof b !== 'object') continue
+    if (b.type === 'image' && b.attachment && typeof b.attachment === 'object') {
+      const att = b.attachment
+      const id = String(att.attachmentId ?? att.id ?? `img-${out.length + 1}`).slice(0, 200)
+      const name = String(att.name || 'image').slice(0, 500)
+      const size = typeof att.bytes === 'number' && att.bytes >= 0 ? att.bytes : (typeof att.size === 'number' && att.size >= 0 ? att.size : undefined)
+      out.push({
+        id,
+        name,
+        kind: 'image',
+        ...(typeof att.mediaType === 'string' && att.mediaType !== '' ? { mediaType: att.mediaType.slice(0, 100) } : {}),
+        ...(size !== undefined ? { size } : {}),
+      })
+    } else if (b.type === 'file' && b.attachment && typeof b.attachment === 'object') {
+      const att = b.attachment
+      const id = String(att.attachmentId ?? att.id ?? `file-${out.length + 1}`).slice(0, 200)
+      const name = String(att.name || 'file').slice(0, 500)
+      const size = typeof att.bytes === 'number' && att.bytes >= 0 ? att.bytes : (typeof att.size === 'number' && att.size >= 0 ? att.size : undefined)
+      out.push({
+        id,
+        name,
+        kind: 'file',
+        ...(size !== undefined ? { size } : {}),
+      })
+    }
+    if (out.length >= 50) break
+  }
+  return out
+}
+const HOST_FALLBACK_ATTACHMENT_RE = /^\[Attached (?:image|file): .+ \(unavailable on host\)\]$/
+function extractCleanedUserText(content, maxStripCount) {
+  if (typeof content === 'string') {
+    return maxStripCount > 0 && HOST_FALLBACK_ATTACHMENT_RE.test(content.trim()) ? '' : content
+  }
+  if (!Array.isArray(content)) return ''
+  const skip = new Set()
+  let stripped = 0
+  for (let i = content.length - 1; i >= 0 && stripped < maxStripCount; i--) {
+    const b = content[i]
+    if (!b || typeof b !== 'object' || b.type !== 'text') continue
+    if (typeof b.text === 'string' && HOST_FALLBACK_ATTACHMENT_RE.test(b.text.trim())) {
+      skip.add(i)
+      stripped += 1
+    } else {
+      break
+    }
+  }
+  let out = ''
+  for (let i = 0; i < content.length; i++) {
+    const b = content[i]
+    if (!skip.has(i) && b?.type === 'text') out += b.text ?? ''
+  }
+  return out
+}
 const commonPrefix=(a,b)=>{let i=0;while(i<a.length&&i<b.length&&a[i]===b[i])i++;return i}
 export class DshProjector {
   constructor(emit) {
@@ -33,12 +114,45 @@ export class DshProjector {
     this.tools = new Set()
     /** Track started DSH tool calls so tool/result can attach derived diffs & exitCode consistently with Claude/Codex/ACP. */
     this.toolMeta = new Map()
+    /** Track active DSH command/run entries by commandId so command/done correlates name/args/planMode. */
+    this.pendingCommands = new Map()
+    /** Track projected commandIds so adapter does not emit duplicate command_result drafts. */
+    this.projectedCommandIds = new Set()
+    /** Track commandIds whose command_result is emitted by DeviceNode from executeCommand() return value. */
+    this.suppressedCommandIds = new Set()
+    /** Last projected planMode from `plan/mode` events. */
+    this.lastPlanMode = undefined
     /** Current DSH turn (from `turn/start`); used to keep native attempt ids unique across turns. */
     this.turn = 0
     /** Unknown event types already reported for this session: one row per kind, never one per occurrence. */
     this.unknown = new Set()
   }
-  expectInput(inputId,text,origin) { this.expectedInput = {inputId,text,...(origin?{origin}:{})} }
+  expectInput(inputId, text, origin, attachments) {
+    const cleanAtts = normalizeWireAttachments(attachments)
+    this.expectedInput = {
+      inputId,
+      text: typeof text === 'string' ? text : '',
+      ...(origin ? { origin } : {}),
+      ...(cleanAtts.length > 0 ? { attachments: cleanAtts } : {}),
+    }
+  }
+  clearExpectedInput(inputId) {
+    if (!inputId || this.expectedInput?.inputId === inputId) this.expectedInput = undefined
+  }
+  hasCommandResult(commandId) {
+    return typeof commandId === 'string' && commandId !== '' && this.projectedCommandIds.has(commandId)
+  }
+  suppressCommandResult(commandId) {
+    if (typeof commandId !== 'string' || commandId === '') return
+    if (this.suppressedCommandIds.size >= 500) {
+      const oldest = this.suppressedCommandIds.values().next().value
+      if (oldest !== undefined) this.suppressedCommandIds.delete(oldest)
+    }
+    this.suppressedCommandIds.add(commandId)
+  }
+  syncPlanMode(planMode) {
+    if (typeof planMode === 'boolean') this.lastPlanMode = planMode
+  }
   notice(code, details) { this.emit({ kind: 'notice', tone: 'error', code, ...(details ? { details } : {}) }) }
   stream(frame) {
     if (frame?.type === 'start') {
@@ -89,20 +203,48 @@ export class DshProjector {
       const source = message.source?.kind
       // Board/time/guide injections are context, never another human prompt.
       if (source !== undefined && source !== 'user' && source !== 'anywhere-event' && source !== 'user-question-reply' && source !== 'bot' && source !== 'agent-message' && source !== 'subagent-settled') return
-      const input = textOf(message.content)
-      const reply=nativeQuestionReply(input)
-      if(reply){this.emit({kind:'user_message',input,evidence:'conversation',...(message.id?{nativeMessageId:String(message.id)}:{})});return}
-      if (input) {
+      const rawInput = textOf(message.content)
+      const nativeAtts = attachmentsOf(message.content)
+      const reply = nativeQuestionReply(rawInput)
+      const safeNativeId = message.id ? String(message.id).slice(0, 200) : undefined
+      if (reply) {
+        this.emit({
+          kind: 'user_message',
+          input: boundText(rawInput, 1_000_000, { mode: 'head-tail' }).text,
+          evidence: 'conversation',
+          ...(safeNativeId ? { nativeMessageId: safeNativeId } : {}),
+        })
+        return
+      }
+      if (rawInput !== '' || nativeAtts.length > 0) {
         const expected = source === undefined || source === 'user' ? this.expectedInput : undefined
         if (expected) this.expectedInput = undefined
-        const matched = expected !== undefined && expected.text === input
+        let matched = expected !== undefined && (expected.text === rawInput || expected.text.trim() === rawInput.trim())
+        let resolvedInput = rawInput
+        if (!matched && expected !== undefined && (expected.attachments?.length ?? 0) > 0) {
+          const cleanedInput = extractCleanedUserText(message.content, expected.attachments.length)
+          if (expected.text === cleanedInput || expected.text.trim() === cleanedInput.trim()) {
+            matched = true
+            resolvedInput = expected.text === cleanedInput ? cleanedInput : expected.text
+          }
+        }
+        const attachments = matched && expected?.attachments?.length ? expected.attachments : nativeAtts
         // Delivery provenance wins (a Chief-sent message carries {kind:'automation',source:'chief'}); otherwise derive it
         // from the engine's own source so hub wake batches and agent-to-agent messages keep their identity.
         const origin = matched && expected?.origin !== undefined ? expected.origin
           : source === 'anywhere-event' ? { kind: 'automation', source: 'chief-events' }
           : ['bot', 'agent-message', 'subagent-settled'].includes(source) ? { kind: 'automation', source: 'agent:' + String(message.source?.senderName ?? message.source?.senderSessionId ?? source).slice(0, 150) }
           : { kind: 'user' }
-        this.emit({ kind: 'user_message', input, ...(matched ? { inputId: expected.inputId } : {}), ...(message.id ? { nativeMessageId: String(message.id) } : {}), evidence: matched ? 'acknowledged' : 'conversation', origin })
+        const safeInputId = matched && typeof expected.inputId === 'string' && expected.inputId !== '' ? expected.inputId.slice(0, 200) : undefined
+        this.emit({
+          kind: 'user_message',
+          input: boundText(resolvedInput, 1_000_000, { mode: 'head-tail' }).text,
+          ...(safeInputId ? { inputId: safeInputId } : {}),
+          ...(safeNativeId ? { nativeMessageId: safeNativeId } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+          evidence: matched ? 'acknowledged' : 'conversation',
+          origin,
+        })
       }
     }
     if (event.type === 'turn/start') { this.running = true; this.turn = Number.isSafeInteger(d.turn) ? d.turn : this.turn + 1; this.emit({ kind: 'turn_started' }) }
@@ -161,6 +303,72 @@ export class DshProjector {
     if (event.type === 'tool/result') {
       const id = d.callId ?? d.message?.toolCallId
       if (id !== undefined) emitToolEnd(id, Boolean(d.error || d.message?.isError === true), d.message?.content, d.exitCode ?? d.message?.exitCode)
+    }
+    if (event.type === 'command/run') {
+      const commandId = typeof d.commandId === 'string' && d.commandId !== '' ? d.commandId : undefined
+      const rawCmd = typeof d.name === 'string' ? d.name.trim().replace(/^\/+/, '').trim().slice(0, 200) : ''
+      const command = rawCmd !== '' ? rawCmd : 'command'
+      const rawArgs = typeof d.args === 'string' ? d.args.trim() : ''
+      const args = rawArgs !== '' ? rawArgs.slice(0, 100_000) : undefined
+      if (commandId) {
+        if (this.pendingCommands.size >= 200) {
+          const oldest = this.pendingCommands.keys().next().value
+          if (oldest !== undefined) this.pendingCommands.delete(oldest)
+        }
+        this.pendingCommands.set(commandId, { command, ...(args !== undefined ? { args } : {}) })
+      }
+      return
+    }
+    if (event.type === 'plan/mode') {
+      const planMode = Boolean(d.active)
+      const modeId = planMode ? 'plan' : 'default'
+      // Tag the latest pending `plan` command (if one is executing) so command_result also reflects the transition.
+      let lastPlanEntry
+      for (const entry of this.pendingCommands.values()) {
+        if (entry.command === 'plan') lastPlanEntry = entry
+      }
+      if (lastPlanEntry) {
+        lastPlanEntry.planMode = planMode
+        lastPlanEntry.modeId = modeId
+      }
+      if (this.lastPlanMode !== planMode) {
+        this.lastPlanMode = planMode
+        const reason = typeof d.reason === 'string' && d.reason.trim() !== '' ? d.reason.trim().slice(0, 2_000) : undefined
+        this.emit({ kind: 'mode_changed', planMode, modeId, ...(reason !== undefined ? { reason } : {}) })
+      }
+      return
+    }
+    if (event.type === 'command/done') {
+      const commandId = typeof d.commandId === 'string' && d.commandId !== '' ? d.commandId : undefined
+      const pending = commandId ? this.pendingCommands.get(commandId) : undefined
+      if (commandId) {
+        this.pendingCommands.delete(commandId)
+        if (this.projectedCommandIds.size >= 500) {
+          const oldest = this.projectedCommandIds.values().next().value
+          if (oldest !== undefined) this.projectedCommandIds.delete(oldest)
+        }
+        this.projectedCommandIds.add(commandId)
+        if (this.suppressedCommandIds.has(commandId)) {
+          this.suppressedCommandIds.delete(commandId)
+          return
+        }
+      }
+      const rawCmd = typeof d.name === 'string' ? d.name.trim().replace(/^\/+/, '').trim().slice(0, 200) : ''
+      const command = pending?.command ?? (rawCmd !== '' ? rawCmd : 'command')
+      const ok = d.kind !== 'error'
+      const rawText = typeof d.text === 'string' ? d.text : undefined
+      const modeId = typeof pending?.modeId === 'string' && pending.modeId.trim() !== '' ? pending.modeId.trim().slice(0, 120) : undefined
+      this.emit({
+        kind: 'command_result',
+        command,
+        ...(pending?.args !== undefined ? { args: pending.args } : {}),
+        ok,
+        ...(ok && rawText !== undefined ? { output: boundText(rawText, 1_000_000, { mode: 'head-tail' }).text } : {}),
+        ...(!ok ? { error: (rawText && rawText.trim() !== '' ? rawText : 'Command failed').slice(0, 2_000) } : {}),
+        ...(pending?.planMode !== undefined ? { planMode: pending.planMode } : {}),
+        ...(modeId !== undefined ? { modeId } : {}),
+      })
+      return
     }
     if (event.type === 'turn/end') { this.running = false; this.tools.clear(); this.toolMeta.clear(); this.attempt = undefined; this.emit({ kind: 'turn_ended', outcome: outcomeOf(d.reason) }); return }
     // Runtime bookkeeping stays out of the transcript entirely (its user-visible effects are mapped above).

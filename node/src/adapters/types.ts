@@ -13,7 +13,7 @@
  *    `prompt` (start a turn), optional `steer` and `cancel`;
  *  - `answer` takes the protocol decision (and optionId / question answers) instead of a bare string.
  */
-import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry } from '@anywhereai/protocol'
+import type { SessionEventDraft, ApprovalDecision, AgentCapabilities, InputOrigin, SubagentEntry, SlashCommandDecl, AgentModeDecl } from '@anywhereai/protocol'
 import type { SupervisedProcess } from '../runtime/supervisor.ts'
 
 export interface LocalAttachment {
@@ -150,6 +150,51 @@ export interface OpenOptions {
    * session with its own context instead of binding the agent's permanent conversation. `server-bot` agents only.
    */
   worker?: boolean | undefined
+  /** Initial plan mode / agent mode selection. */
+  planMode?: boolean | undefined
+  modeId?: string | undefined
+}
+
+export interface CommandListResult {
+  commands: SlashCommandDecl[]
+  modes?: AgentModeDecl[] | undefined
+  planMode?: boolean | undefined
+  modeId?: string | undefined
+  source?: 'runtime' | 'static' | undefined
+}
+
+export interface ExecuteCommandOptions {
+  command: string
+  args?: string | undefined
+  attachments?: readonly LocalAttachment[] | undefined
+  signal?: AbortSignal | undefined
+}
+
+export interface ExecuteCommandResult {
+  ok: boolean
+  handled?: boolean | undefined
+  output?: string | undefined
+  error?: string | undefined
+  planMode?: boolean | undefined
+  modeId?: string | undefined
+  stateDelta?: Record<string, unknown> | undefined
+}
+
+export interface ConfigureSessionOptions {
+  sessionId: string
+  permissionMode?: PermissionTier | undefined
+  model?: string | null | undefined
+  effort?: string | null | undefined
+  planMode?: boolean | null | undefined
+  modeId?: string | null | undefined
+}
+
+export interface ConfigureSessionResult {
+  hotSwitched?: boolean | undefined
+  planMode?: boolean | undefined
+  modeId?: string | undefined
+  permissionMode?: PermissionTier | undefined
+  availableModes?: AgentModeDecl[] | undefined
 }
 
 export interface AnswerInput {
@@ -205,6 +250,10 @@ export interface AdapterSession {
   close(): Promise<void>
   /** Native fork of this session's engine conversation (a NEW engine session id); absent = the runtime cannot fork. */
   fork?(boundary: 'last_turn_end' | 'now'): Promise<{ forkRef: string }>
+  /** List slash commands, skills, and modes available in this live session. */
+  listCommands?(): Promise<CommandListResult>
+  /** Execute a slash command or skill inside this live session. */
+  executeCommand?(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult>
 }
 
 /** One no-tools side question that must not disturb the target session (super-agent-tools §5). */
@@ -242,12 +291,14 @@ export interface AgentAdapter {
   askSide?(opts: SideAskOptions): Promise<SideAskResult>
   /** Refresh capabilities that need the engine (e.g. an ACP agent's advertised fork). Failures are ignored. */
   probeCapabilities?(): Promise<void>
+  /** Discover slash commands, skills, and modes available for this agent (optionally scoped to `cwd` or `sessionId`). */
+  listCommands?(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult>
   open(opts: OpenOptions): Promise<AdapterSession>
   /**
-   * Change model / reasoning effort of an OPEN session without reopening it (hosts that store it as a setting, e.g. DSH).
-   * Absent => the node reopens the engine session at the turn boundary instead.
+   * Change model / reasoning effort / permission / mode of an OPEN session without reopening it when supported.
+   * Absent or `{ hotSwitched: false }` => the node reopens the engine session at the turn boundary instead.
    */
-  configure?(opts: { sessionId: string; model?: string | null; effort?: string | null }): Promise<unknown>
+  configure?(opts: ConfigureSessionOptions): Promise<ConfigureSessionResult | unknown>
   /**
    * Ask the engine's OWN model for a short conversation title (no session/transcript is disturbed). Used only when the
    * engine did not name the session itself and the platform must not fall back to the first user message. Optional.

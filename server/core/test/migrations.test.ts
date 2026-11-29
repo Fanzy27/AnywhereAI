@@ -37,6 +37,13 @@ test('migrations apply from scratch, are idempotent, and create the expected sch
     const u = (await db.query<{ indexdef: string }>(`SELECT indexdef FROM pg_indexes WHERE tablename='session_events'`)).rows.map((r) => r.indexdef).join('\n')
     assert.match(u, /UNIQUE.*\(session_id, seq\)/)
     assert.match(u, /UNIQUE.*\(session_id, source_stream, source_seq, source_index\)/)
+    // 0050_extraction_run_outcomes: allows 'passed' and 'rejected' while rejecting unknown outcomes
+    await db.query(`INSERT INTO extraction_runs(id, window_id, stage, model, tokens_in, tokens_out, outcome, started_at, ended_at) VALUES ('exr_pass', NULL, 'screen', 'm', 1, 1, 'passed', 1, 2)`)
+    await db.query(`INSERT INTO extraction_runs(id, window_id, stage, model, tokens_in, tokens_out, outcome, started_at, ended_at) VALUES ('exr_rej', NULL, 'extract', 'm', 1, 1, 'rejected', 1, 2)`)
+    await assert.rejects(
+      db.query(`INSERT INTO extraction_runs(id, window_id, stage, model, tokens_in, tokens_out, outcome, started_at, ended_at) VALUES ('exr_bad', NULL, 'screen', 'm', 1, 1, 'bogus', 1, 2)`),
+      /extraction_runs_outcome_check|check constraint/i,
+    )
   } finally { await db.close() }
 })
 

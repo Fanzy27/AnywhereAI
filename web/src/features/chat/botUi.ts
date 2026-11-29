@@ -5,8 +5,8 @@
  * permanent conversation: the hub returns the same session for every open and refuses to archive it. CLI agents
  * (`cli` / `device-bot` / `external`) keep the normal multi-session behaviour. Contract: bot-feature §2/§4/§6.
  */
-import type { Agent, Session } from '../../data/types'
-import { wireAgentId } from '../../lib/api/mappers'
+import type { Agent, ProjectView, Session } from '../../data/types'
+import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 
 const BOT_KINDS: ReadonlySet<string> = new Set(['super', 'server-bot'])
 
@@ -40,6 +40,54 @@ export function isBuiltinWorkerBot(
   return isMonitorAgent(agent, monitorAgentId) || isReporterAgent(agent)
 }
 
+export function isProjectBotRole(role?: string | null): boolean {
+  const clean = typeof role === 'string' ? role.trim().toLowerCase() : ''
+  return clean === 'project-bot' || clean === '项目管家'
+}
+
+/** Collect both raw wire IDs and UI-prefixed IDs of all non-archived Project Bots. */
+export function collectProjectBotIds(
+  projects: readonly (Pick<ProjectView, 'status' | 'botAgentId' | 'botDeviceId'> & Partial<Pick<ProjectView, 'deviceId'>>)[],
+): Set<string> {
+  const ids = new Set<string>()
+  for (const p of projects) {
+    if (p.status === 'archived' || !p.botAgentId) continue
+    ids.add(p.botAgentId)
+    const devId = p.botDeviceId ?? p.deviceId
+    if (devId) ids.add(uiAgentId(devId, p.botAgentId))
+  }
+  return ids
+}
+
+export function isProjectBotAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'>,
+  projectBotIds?: ReadonlySet<string>,
+): boolean {
+  if (agent.projectId && agent.projectId.length > 0) return true
+  if (isProjectBotRole(agent.role)) return true
+  if (!projectBotIds || projectBotIds.size === 0) return false
+  const raw = agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+  return projectBotIds.has(agent.id) || projectBotIds.has(raw)
+}
+
+export function isHiddenSidebarAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'name' | 'role' | 'projectId'>,
+  monitorAgentId?: string | null,
+  projectBotIds?: ReadonlySet<string>,
+): boolean {
+  return isBuiltinWorkerBot(agent, monitorAgentId) || isProjectBotAgent(agent, projectBotIds)
+}
+
+/** `true` when an agent is an execution CLI/device agent belonging to `deviceId` (excludes all Bots & Project Bots). */
+export function isDeviceExecutionAgent(
+  agent: Pick<Agent, 'id' | 'deviceId' | 'kind' | 'role' | 'projectId'>,
+  deviceId: string,
+  projectBotIds?: ReadonlySet<string>,
+): boolean {
+  if (!deviceId || isBotKind(agent.kind) || isProjectBotAgent(agent, projectBotIds)) return false
+  return agent.deviceId === deviceId || agent.id.startsWith(deviceId + ':')
+}
+
 /** `true` for the kinds that are Bots. `kind` is an open string in the protocol, so anything unknown is never a Bot. */
 export function isBotKind(kind: string | null | undefined): boolean {
   return typeof kind === 'string' && BOT_KINDS.has(kind)
@@ -56,11 +104,18 @@ export function botAgentIds(agents: readonly Pick<Agent, 'id' | 'kind'>[]): Set<
 }
 
 /**
- * Sessions shown under 「全部会话」: Bot conversations are excluded by design — they stay reachable only through the
- * Bot's agent row (one Bot = one conversation). Sessions whose agent is unknown are kept: a missing agent row is no
- * evidence of a Bot. Returns a shallow copy in every case, so callers may sort the result.
+ * Sessions shown under 「全部会话」/「项目」: Bot conversations are excluded by design — they stay reachable only through
+ * the Bot's agent row or Project Keeper row (one Bot = one conversation). Sessions whose agent is unknown are kept:
+ * a missing agent row is no evidence of a Bot. Returns a shallow copy in every case, so callers may sort the result.
  */
-export function chatListSessions<T extends Pick<Session, 'agentId'>>(sessions: readonly T[], agents: readonly Pick<Agent, 'id' | 'kind'>[]): T[] {
+export function chatListSessions<T extends Pick<Session, 'agentId'>>(
+  sessions: readonly T[],
+  agents: readonly Pick<Agent, 'id' | 'kind'>[],
+  extraExcludedAgentIds?: ReadonlySet<string>,
+): T[] {
   const bots = botAgentIds(agents)
+  if (extraExcludedAgentIds) {
+    for (const id of extraExcludedAgentIds) bots.add(id)
+  }
   return bots.size ? sessions.filter((session) => !bots.has(session.agentId)) : sessions.slice()
 }

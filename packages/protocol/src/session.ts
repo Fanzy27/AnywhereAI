@@ -1,6 +1,8 @@
 /** Session metadata (platform/docs/sessions.md §2 + web `Session`). Own work. */
 import { z } from 'zod'
 import { looseObject, Id, EpochMs, Seq } from './common.ts'
+import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
+import { ProjectPinSchema } from './project.ts'
 
 /** Closed state machine (version.ts rule 4): unknown values are rejected. */
 export const SessionStateSchema = z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived'])
@@ -55,5 +57,17 @@ export const SessionMetaSchema = looseObject({
   lastTurnReason: z.enum(['done', 'cancelled', 'error', 'overflow']).optional(),
   /** Short collapsed preview of the latest visible message (populated only when privacy === 'normal'). */
   lastPreview: z.string().max(300).optional(),
+  /** Whether plan mode is currently active on this session. */
+  planMode: z.boolean().optional(),
+  /** Current engine/agent mode id (e.g. 'plan', 'code', 'architect'). */
+  modeId: z.string().min(1).max(120).optional(),
+  /** Available modes declared by the runtime for this session. */
+  availableModes: z.array(AgentModeDeclSchema).max(64).optional(),
+  /** Discovered slash commands/skills available in this session. */
+  commands: z.array(SlashCommandDeclSchema).max(500).optional(),
+  /** Project ownership (`null` = unattributed / other sessions). */
+  projectId: Id.nullable().optional(),
+  /** How `projectId` is maintained (`auto` | `manual` | `detached`). */
+  projectPin: ProjectPinSchema.optional(),
 })
 export type SessionMeta = z.infer<typeof SessionMetaSchema>

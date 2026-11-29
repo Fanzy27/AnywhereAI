@@ -78,7 +78,10 @@ export interface TaskPayload { goal: string; doneWhen: string[]; sideEffectsHint
 
 export interface ProposalContext { turns?: number; cwd?: string; taskId?: string; summary?: string }
 export interface ProposalTarget {
-  mode: 'reuse' | 'new'
+  mode: 'reuse' | 'new' | 'project_bot'
+  projectId?: string
+  botAgentId?: string
+  fallbackMode?: 'reuse' | 'new'
   sessionId?: string
   context?: ProposalContext
   agentId?: string
@@ -249,6 +252,8 @@ export interface ProposalDecisionBody {
   note?: string
   /** approve, new-session proposals: model / effort picked from the device catalogue */
   model?: string; effort?: string
+  /** optional target override (e.g. switch project_bot -> direct CLI on bound device or back) */
+  target?: ProposalTarget
 }
 /** `ok:false` + `code` = approved but dispatch failed (worker retries); the proposal is still approved. */
 export interface ProposalDecisionResult { ok: boolean; proposal: Proposal | null; code?: string }
@@ -395,10 +400,11 @@ export function taskPayloadOf(payload: unknown): TaskPayload | undefined {
   return { goal, doneWhen, sideEffectsHint: parseSideEffects(payload.sideEffectsHint), why: typeof payload.why === 'string' ? payload.why : '' }
 }
 
-function parseProposalTarget(raw: unknown): ProposalTarget | undefined {
+export function parseProposalTarget(raw: unknown): ProposalTarget | undefined {
   if (!isObj(raw)) return undefined
-  const mode = raw.mode === 'reuse' || raw.mode === 'new' ? raw.mode : undefined
+  const mode = raw.mode === 'reuse' || raw.mode === 'new' || raw.mode === 'project_bot' ? raw.mode : undefined
   if (!mode) return undefined
+  const fallbackMode = raw.fallbackMode === 'reuse' || raw.fallbackMode === 'new' ? raw.fallbackMode : undefined
   const c = raw.context
   const context: ProposalContext | undefined = isObj(c)
     ? {
@@ -411,6 +417,9 @@ function parseProposalTarget(raw: unknown): ProposalTarget | undefined {
   const permission = permissionOf(raw.permission)
   return {
     mode,
+    ...(str(raw.projectId) ? { projectId: str(raw.projectId) as string } : {}),
+    ...(str(raw.botAgentId) ? { botAgentId: str(raw.botAgentId) as string } : {}),
+    ...(fallbackMode ? { fallbackMode } : {}),
     ...(str(raw.sessionId) ? { sessionId: str(raw.sessionId) as string } : {}),
     ...(context ? { context } : {}),
     ...(str(raw.agentId) ? { agentId: str(raw.agentId) as string } : {}),
@@ -694,7 +703,10 @@ export function shortId(id: string, keep = 6): string {
 }
 
 export interface ProposalTargetView {
-  mode: 'reuse' | 'new'
+  mode: 'reuse' | 'new' | 'project_bot'
+  projectId?: string
+  botAgentId?: string
+  fallbackMode?: 'reuse' | 'new'
   sessionId?: string
   sessionShort?: string
   contextSummary?: string
@@ -707,10 +719,13 @@ export interface ProposalTargetView {
   model?: string
   effort?: string
 }
-/** "Reuse this session" vs "new session on device/agent" — the one thing the approval is about (design §6.0). */
+/** "Reuse this session" vs "new session on device/agent" vs "project keeper bot" — the one thing the approval is about (design §6.0). */
 export function proposalTargetView(target: ProposalTarget): ProposalTargetView {
   return {
     mode: target.mode,
+    ...(target.projectId ? { projectId: target.projectId } : {}),
+    ...(target.botAgentId ? { botAgentId: target.botAgentId } : {}),
+    ...(target.fallbackMode ? { fallbackMode: target.fallbackMode } : {}),
     ...(target.sessionId ? { sessionId: target.sessionId, sessionShort: shortId(target.sessionId) } : {}),
     ...(target.context?.summary ? { contextSummary: target.context.summary } : {}),
     ...(target.context?.turns !== undefined ? { contextTurns: target.context.turns } : {}),

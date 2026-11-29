@@ -22,10 +22,13 @@ import { useExtractionInbox } from './api/extraction'
 import { deriveLiveAgents, mapLiveInbox, mergeLiveTasks, wireAgentId } from './api/mappers'
 import { withBodyNodes, withFolderNodes } from './allFiles'
 import { rewriteWikilinks } from '../pages/docs/userDocs'
-import { openLiveSession, useLiveDevices, useLiveAgents, useLiveSessions, useLiveSources, useLiveTasks } from '../features/live/useLive'
+import { openLiveSession, useLiveDevices, useLiveAgents, useLiveProjects, useLiveSessions, useLiveSources, useLiveTasks } from '../features/live/useLive'
+import { isPathWithinRoot } from './api/projects'
 import { errText } from '../features/live/errors'
 import { hubClient } from './api'
 import { isApiError } from './api/client'
+import { clientStream, type ClientStreamState } from './api/clientStream'
+import { computeOnlineState } from './connectivity'
 
 export interface Toast { id: number; text: string; undo?: () => void; tone?: 'default' | 'ok' | 'danger' }
 interface ApproveOptions { edited?: boolean; title?: string; agentId?: string; events?: CalEvent[] }
@@ -177,13 +180,35 @@ const initialAccent = (): AccentId => {
 export function StoreProvider({ children }: { children: ReactNode }) {
   const hub = useHub(), live = Boolean(hub)
   const liveRef = useRef(live); liveRef.current = live
-  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveSources = useLiveSources(), liveTasks = useLiveTasks(), liveInbox = useLiveInbox(), liveExtraction = useExtractionInbox()
+  const liveDevices = useLiveDevices(), liveAgents = useLiveAgents(), liveSessions = useLiveSessions(), liveProjects = useLiveProjects({ status: 'active', includeStats: false }), liveSources = useLiveSources(), liveTasks = useLiveTasks(), liveInbox = useLiveInbox(), liveExtraction = useExtractionInbox()
   const liveAgentsRef = useRef(liveAgents.data); liveAgentsRef.current = liveAgents.data
   const clockNow = () => liveRef.current ? new Date() : NOW
   const emptyData = (): Mock => ({devices:[],agents:[],tasks:[],inbox:[],events:[],todos:[],settled:[],docs:[],sources:[],chat:[],sessions:[]})
   const [lang, setLangState] = useState<Lang>(initialLang)
   const [theme, setThemeState] = useState<ThemePref>(initialTheme)
   const [accent, setAccentState] = useState<AccentId>(initialAccent)
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onOnline = () => setBrowserOnline(true)
+    const onOffline = () => setBrowserOnline(false)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [])
+  const [streamState, setStreamState] = useState<ClientStreamState>(() => (live ? clientStream().state : 'idle'))
+  useEffect(() => {
+    if (!live) { setStreamState('idle'); return }
+    const cs = clientStream()
+    setStreamState(cs.state)
+    return cs.onState((st) => setStreamState(st))
+  }, [live])
+  const online = computeOnlineState(browserOnline, live, streamState)
   const [documentMeta, setDocumentMeta] = useState(readDocumentMeta)
   const [documentBodies, setDocumentBodies] = useState<Record<string, string>>(() => {
     try { if (live) return cachedLibraryBodies() ?? {}; return JSON.parse(localStorage.getItem('aa.documentBodies') || '{}') } catch { return {} }
@@ -831,18 +856,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!todo) return { ok: false, code: 'E_TODO_NOT_FOUND' }
     if (launching.current.has(todoId)) return { ok: false, code: 'E_ALREADY_LAUNCHED', sessionId: todo.activeSessionId }
     const sessions = liveSessions.data, agents = liveAgents.data
-    const pv = resolveLaunchPreview({ agents, devices: liveDevices.data, sessions, todos }, todo, o)
+    const pv = resolveLaunchPreview({ agents, devices: liveDevices.data, sessions, todos, projects: liveProjects.data }, todo, o)
     if (pv.blocker) return { ok: false, code: pv.blocker, sessionId: pv.activeSession?.id }
     const agent = pv.agent!
-    if (!agent.deviceId) return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
+    if (!agent.deviceId && !pv.isProjectBotTarget) return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
     const mode = pv.mode
     const target = mode === 'attach' ? sessions.find((x) => x.id === o.sessionId) : mode === 'resume' ? sessions.find((x) => x.id === (o.sessionId ?? pv.boundSession?.id)) : undefined
     if (mode !== 'new' && (!target || target.state === 'archived')) return { ok: false, code: 'E_SESSION_NOT_FOUND' }
+    if (pv.project && !pv.isProjectBotTarget && pv.cwd && !isPathWithinRoot(pv.cwd, pv.project.rootPath)) {
+      return { ok: false, code: 'E_LAUNCH_FAILED', detail: 'E_FORBIDDEN' }
+    }
     const text = o.prompt?.trim() || buildFirstPrompt(todo, tr, { cwd: pv.cwd, writes: pv.writes, ...(pv.budget ? { budget: pv.budget } : {}), mode })
     launching.current.add(todoId)
     try {
+      if (pv.isProjectBotTarget && pv.project) {
+        const botDeviceId = pv.project.botDeviceId ?? agent.deviceId ?? pv.project.deviceId
+        const botAgentId = pv.project.botAgentId ?? agent.id
+        if (!botDeviceId || !botAgentId) return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
+        // CRITICAL: Never pass `projectId` when opening a single-session Project Bot (`hub.ts:512` throws 403 E_FORBIDDEN).
+        const sessionId = pv.project.botSessionId || (await openLiveSession({ deviceId: botDeviceId, agentId: botAgentId })).id
+        const inputId = crypto.randomUUID()
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { text, when: 'after_turn', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
+        // Do NOT lock `todo.activeSessionId = botSessionId`, so the Project Bot can call `todo_launch` for an execution session.
+        void liveSessions.refresh()
+        toast(tr('todoLaunch.toast.routedKeeper', { agent: agent.name }), { tone: 'ok' })
+        return { ok: true, sessionId, queued: false, mode: 'attach' }
+      }
+      const targetDeviceId = pv.project ? pv.project.deviceId : agent.deviceId!
       const sessionId = target?.id ?? (await openLiveSession({
-        deviceId: agent.deviceId, agentId: agent.id, title: todoSessionTitle(todo),
+        deviceId: targetDeviceId, agentId: agent.id, title: todoSessionTitle(todo),
+        ...(pv.project ? { projectId: pv.project.id } : {}),
         ...(pv.cwd ? { cwd: pv.cwd } : {}), permissionMode: pv.writes ? 'write' : 'read', writes: pv.writes,
         ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}),
       })).id
@@ -851,17 +894,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { text, when: target ? 'after_turn' : 'now', inputId, clientMessageId: `cm_${inputId}`, origin: { kind: 'user' } })
       }
       // the binding lives in the todo's machine comment; the session state is read live from the hub (no doc write per turn)
-      editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: agent.deviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval } })])
+      editDocs([todoEdit(todo, { done: false, state: 'launching', activeSessionId: sessionId, blockedReason: undefined, sessionIds: Array.from(new Set([...(todo.sessionIds ?? []), sessionId])), launch: { ...todo.launch, agentId: agent.id, deviceId: targetDeviceId, cwd: pv.cwd || undefined, writes: pv.writes, approval: pv.approval } })])
       void liveSessions.refresh()
       toast(tr(mode === 'attach' ? 'todoLaunch.toast.attached' : 'todoLaunch.toast.started', { agent: agent.name }), { tone: 'ok' })
       return { ok: true, sessionId, queued: false, mode }
     } catch (e) {
       const code = isApiError(e) ? e.code : 'E_NETWORK'
       if (code === 'E_WRITE_LEASE_TAKEN') return { ok: false, code }
-      if (code === 'E_DEVICE_OFFLINE' || code === 'E_AGENT_NOT_FOUND') return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
+      if (code === 'E_DEVICE_OFFLINE') return { ok: false, code: pv.project ? 'E_DEVICE_OFFLINE' : 'E_AGENT_UNAVAILABLE' }
+      if (code === 'E_AGENT_NOT_FOUND') return { ok: false, code: 'E_AGENT_UNAVAILABLE' }
       return { ok: false, code: 'E_LAUNCH_FAILED', detail: code }
     } finally { launching.current.delete(todoId) }
-  }, [liveIndex, liveSessions, liveAgents.data, liveDevices.data, tr, editDocs, todoEdit, toast])
+  }, [liveIndex, liveSessions, liveAgents.data, liveDevices.data, liveProjects.data, tr, editDocs, todoEdit, toast])
 
   const bindSession = useCallback((todoId: string, sessionId: string) => {
     const s = data.sessions.find((x) => x.id === sessionId), todo = liveIndex().todos.find((x) => x.id === todoId)
@@ -948,8 +992,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
-    commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+    commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online,
+  }), [live, online, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

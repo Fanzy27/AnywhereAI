@@ -106,6 +106,8 @@ export const TodoDraft = z
 export const SideEffectKind = z.enum(['doc_write', 'external_send', 'device_tool', 'spend', 'delete'])
 export const SideEffect = z.object({ kind: SideEffectKind, detail: z.string().max(1000).default('') }).strict()
 export type SideEffect = z.infer<typeof SideEffect>
+export const TaskUrgency = z.enum(['normal', 'urgent', 'critical'])
+export type TaskUrgency = z.infer<typeof TaskUrgency>
 export const TaskDraft = z
   .object({
     kind: z.literal('task'),
@@ -113,6 +115,8 @@ export const TaskDraft = z
     goal: z.string().trim().min(1).max(20000),
     doneWhen: z.array(z.string().trim().min(1).max(2000)).min(1).max(50),
     sideEffectsHint: z.array(SideEffect).max(10).default([]),
+    urgency: TaskUrgency.default('normal'),
+    project: z.string().max(200).optional(),
     why: z.string().max(2000).default(''),
   })
   .strict()
@@ -146,13 +150,17 @@ export type Candidate = z.infer<typeof CandidateSchema>
 export const ProposalRisk = z.enum(['low', 'medium', 'high'])
 export const ProposalTarget = z
   .object({
-    mode: z.enum(['reuse', 'new']),
+    mode: z.enum(['reuse', 'new', 'project_bot']),
     /** reuse */
     sessionId: Id.optional(),
     context: z
       .object({ turns: z.number().int().min(0).optional(), cwd: z.string().max(4096).optional(), taskId: Id.optional(), summary: z.string().max(1000).optional() })
       .strict()
       .optional(),
+    /** project_bot */
+    projectId: Id.optional(),
+    botAgentId: Id.optional(),
+    fallbackMode: z.enum(['reuse', 'new']).optional(),
     /** new */
     agentId: Id.optional(),
     deviceId: Id.optional(),
@@ -227,7 +235,8 @@ export type Acceptance = z.infer<typeof AcceptanceSchema>
 /** L0 off · L1 every candidate needs approval (default) · L2 auto-apply appends · L3 auto-apply (template creates allowed). */
 export const PolicyLevel = z.enum(['off', 'approve', 'auto_append', 'auto_all'])
 export type PolicyLevel = z.infer<typeof PolicyLevel>
-export const PolicyZone = z.enum(['journal', 'knowledge', 'inbox', 'project', 'people', 'other', 'any'])
+export const PolicyZone = z.enum(['journal', 'knowledge', 'inbox', 'project', 'people', 'calendar', 'areas', 'other', 'any'])
+export type PolicyZone = z.infer<typeof PolicyZone>
 export const PolicyRule = z
   .object({
     candidateKind: CandidateKind.optional(),
@@ -329,4 +338,6 @@ export const ProposalDecision = z.object({
   /** approve (new-session proposals): the user's model / effort choice, validated against the device catalogue */
   model: z.string().max(200).optional(),
   effort: z.string().max(100).optional(),
+  /** approve: optional target override (e.g. switching from project_bot to direct_cli new/reuse within project bounds) */
+  target: ProposalTarget.optional(),
 })

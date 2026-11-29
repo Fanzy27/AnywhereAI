@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeEnv, TestDevice, ev, waitFor, type Env } from './helpers.ts'
-import { attachmentBlobPath, purgeExpiredAttachments } from '../src/attachments/store.ts'
+import { attachmentBlobPath, purgeExpiredAttachments, resolveAttachmentMime } from '../src/attachments/store.ts'
 
 let tmpDir: string
 let env: Env
@@ -48,23 +48,59 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
   })
   assert.equal(forbidden.status, 403)
 
-  // Empty body rejected (400)
+  // Empty body rejected (400) with structured details
   const emptyRes = await fetch(`${env.base}/api/v1/attachments`, {
     method: 'POST',
     headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'image/png', 'x-attachment-name': 'empty.png' },
     body: Buffer.alloc(0),
   })
   assert.equal(emptyRes.status, 400)
+  const emptyJson = (await emptyRes.json()) as { error: any }
+  assert.equal(emptyJson.error?.code, 'E_VALIDATION')
+  assert.equal(emptyJson.error?.details?.reason, 'empty_body')
 
-  // Dangerous MIME types rejected (400)
-  for (const badMime of ['text/html', 'image/svg+xml']) {
+  // Invalid header validation returns structured details
+  const badKindRes = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'image/png', 'x-attachment-kind': 'video' },
+    body: pngBytes,
+  })
+  assert.equal(badKindRes.status, 400)
+  assert.equal(((await badKindRes.json()) as { error: any }).error?.details?.reason, 'invalid_kind')
+
+  const badSidRes = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'image/png', 'x-session-id': 'a'.repeat(250) },
+    body: pngBytes,
+  })
+  assert.equal(badSidRes.status, 400)
+  assert.equal(((await badSidRes.json()) as { error: any }).error?.details?.reason, 'invalid_session_id')
+
+  // Dangerous MIME types rejected (400) even with benign filename
+  for (const badMime of ['text/html', 'image/svg+xml', 'application/xhtml+xml']) {
     const bad = await fetch(`${env.base}/api/v1/attachments`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': badMime, 'x-attachment-name': 'bad' },
+      headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': badMime, 'x-attachment-name': 'safe.txt' },
       body: Buffer.from('<svg/>'),
     })
     assert.equal(bad.status, 400, `expected 400 for ${badMime}`)
+    const body = (await bad.json()) as { error: any }
+    assert.equal(body.error?.code, 'E_VALIDATION')
+    assert.equal(body.error?.details?.mime, badMime)
+    assert.equal(body.error?.details?.reason, 'blocked_mime')
   }
+
+  // Unsupported MIME returns structured details
+  const unsupportedRes = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${clientWrite.token}`, 'content-type': 'application/x-msdownload', 'x-attachment-name': 'app.exe' },
+    body: Buffer.from('MZ'),
+  })
+  assert.equal(unsupportedRes.status, 400)
+  const unsupportedBody = (await unsupportedRes.json()) as { error: any }
+  assert.equal(unsupportedBody.error?.code, 'E_VALIDATION')
+  assert.equal(unsupportedBody.error?.details?.mime, 'application/x-msdownload')
+  assert.equal(unsupportedBody.error?.details?.reason, 'unsupported_mime')
 
   // Upload > 25 MiB rejected (413)
   const tooBig = Buffer.alloc(25 * 1024 * 1024 + 1, 0x61)
@@ -131,6 +167,8 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
   })
   assert.equal(bigRes.status, 413)
   assert.equal(bigRes.body?.error?.code, 'E_PAYLOAD_TOO_LARGE')
+  assert.equal(bigRes.body?.error?.details?.maxBytes, 26_214_400)
+  assert.equal(bigRes.body?.error?.details?.reason, 'exceeds_max_bytes')
 
   // Upload PNG + duplicate PNG (SHA-256 deduplicated on disk)
   const up1 = await fetch(`${env.base}/api/v1/attachments`, {
@@ -276,6 +314,124 @@ test('Attachments: upload, SHA-256 dedupe, MIME/size validation, auth (client+de
   assert.equal(purged, 2)
   assert.equal(existsSync(blobFile), true, 'shared sha256 blob kept while att1 still references it')
   assert.equal(existsSync(attachmentBlobPath(join(tmpDir, 'attachments'), attJson.sha256)), false, 'unreferenced blob must be unlinked')
+})
+
+test('Attachments: expanded MIME allowlist, .ts video/mp2t fallback, and strict attachment-disposition for non-raster/html filenames', async () => {
+  const clientWrite = await env.pairDevice('att-mime-write', 'client', 'write')
+  const clientRead = await env.pairDevice('att-mime-read', 'client', 'read')
+
+  const cases: { name: string; contentType?: string; expectedMime: string; expectedKind: 'image' | 'file'; payload: string }[] = [
+    { name: 'app.ts', contentType: 'video/mp2t', expectedMime: 'text/typescript', expectedKind: 'file', payload: 'export const x: number = 1\n' },
+    { name: 'App.tsx', contentType: 'video/mp2t', expectedMime: 'text/tsx', expectedKind: 'file', payload: 'export const App = () => null\n' },
+    { name: 'fallback.ts', contentType: 'application/octet-stream', expectedMime: 'text/typescript', expectedKind: 'file', payload: 'export const y = 2\n' },
+    { name: 'index.js', contentType: 'text/javascript', expectedMime: 'text/javascript', expectedKind: 'file', payload: 'console.log(1)\n' },
+    { name: 'script.py', contentType: 'application/octet-stream', expectedMime: 'text/x-python', expectedKind: 'file', payload: 'print(1)\n' },
+    { name: 'config.yaml', contentType: 'application/octet-stream', expectedMime: 'application/yaml', expectedKind: 'file', payload: 'a: 1\n' },
+    { name: 'bundle.zip', contentType: 'application/zip', expectedMime: 'application/zip', expectedKind: 'file', payload: 'PK\x03\x04dummy' },
+    { name: 'report.docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', expectedMime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', expectedKind: 'file', payload: 'docx-bytes' },
+    { name: 'photo.heic', contentType: 'image/heic', expectedMime: 'image/heic', expectedKind: 'image', payload: 'heic-bytes' },
+    { name: 'photo2.heif', contentType: 'image/heif', expectedMime: 'image/heif', expectedKind: 'image', payload: 'heif-bytes' },
+    // .html/.svg under application/octet-stream must NEVER escalate to text/html or image/svg+xml
+    { name: 'page.html', contentType: 'application/octet-stream', expectedMime: 'application/octet-stream', expectedKind: 'file', payload: '<script>alert(1)</script>' },
+  ]
+
+  for (const c of cases) {
+    const up = await fetch(`${env.base}/api/v1/attachments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${clientWrite.token}`,
+        ...(c.contentType ? { 'content-type': c.contentType } : {}),
+        'x-attachment-name': c.name,
+      },
+      body: Buffer.from(c.payload, 'utf8'),
+    })
+    assert.equal(up.status, 201, `expected 201 for ${c.name} (${c.contentType})`)
+    const att = ((await up.json()) as { attachment: any }).attachment
+    assert.equal(att.mediaType, c.expectedMime, c.name)
+    assert.equal(att.kind, c.expectedKind, c.name)
+
+    const dl = await fetch(`${env.base}${att.ref}`, { headers: { authorization: `Bearer ${clientRead.token}` } })
+    assert.equal(dl.status, 200)
+    assert.equal(dl.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(dl.headers.get('content-security-policy'), "default-src 'none'")
+    assert.match(dl.headers.get('content-disposition') ?? '', /^attachment;/, `${c.name} must never be inline`)
+  }
+})
+
+test('Attachments: dotfile .env extension fallback and empty Content-Type header handling', async () => {
+  const clientWrite = await env.pairDevice('att-edge-write', 'client', 'write')
+  const clientRead = await env.pairDevice('att-edge-read', 'client', 'read')
+
+  // Unit-level MIME resolution for .env and blocked/unmapped dotfiles
+  assert.equal(resolveAttachmentMime('', '.env'), 'text/plain')
+  assert.equal(resolveAttachmentMime('application/octet-stream', '.env'), 'text/plain')
+  assert.equal(resolveAttachmentMime('application/octet-stream', 'config/.env'), 'text/plain')
+  assert.equal(resolveAttachmentMime('application/octet-stream', '.html'), 'application/octet-stream')
+  assert.equal(resolveAttachmentMime('application/octet-stream', '.svg'), 'application/octet-stream')
+  assert.equal(resolveAttachmentMime('text/html', '.env'), 'text/html')
+
+  // Upload .env with application/octet-stream -> 201 text/plain
+  const envUpload = await fetch(`${env.base}/api/v1/attachments`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${clientWrite.token}`,
+      'content-type': 'application/octet-stream',
+      'x-attachment-name': '.env',
+    },
+    body: Buffer.from('FOO=bar\n', 'utf8'),
+  })
+  assert.equal(envUpload.status, 201)
+  const envAtt = ((await envUpload.json()) as { attachment: any }).attachment
+  assert.equal(envAtt.mediaType, 'text/plain')
+  assert.equal(envAtt.kind, 'file')
+
+  const envDl = await fetch(`${env.base}${envAtt.ref}`, { headers: { authorization: `Bearer ${clientRead.token}` } })
+  assert.equal(envDl.status, 200)
+  assert.match(envDl.headers.get('content-disposition') ?? '', /^attachment;/)
+
+  // Raw HTTP request with explicit empty Content-Type: "" -> 201 text/x-python (not 415)
+  const emptyCtRes = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+    const req = httpRequest(`${env.base}/api/v1/attachments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${clientWrite.token}`,
+        'content-type': '',
+        'x-attachment-name': 'script.py',
+      },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => {
+        resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+      })
+    })
+    req.on('error', reject)
+    req.end(Buffer.from('print("hi")\n', 'utf8'))
+  })
+  assert.equal(emptyCtRes.status, 201, JSON.stringify(emptyCtRes.body))
+  assert.equal(emptyCtRes.body.attachment.mediaType, 'text/x-python')
+  assert.equal(emptyCtRes.body.attachment.kind, 'file')
+
+  // Malformed non-empty Content-Type still rejected with 415
+  const badCtRes = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+    const req = httpRequest(`${env.base}/api/v1/attachments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${clientWrite.token}`,
+        'content-type': 'not-a-media-type',
+        'x-attachment-name': 'script.py',
+      },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => {
+        resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+      })
+    })
+    req.on('error', reject)
+    req.end(Buffer.from('print("hi")\n', 'utf8'))
+  })
+  assert.equal(badCtRes.status, 415)
 })
 
 test('SessionMeta.lastPreview tracks normal sessions and masks private/sensitive sessions', async () => {

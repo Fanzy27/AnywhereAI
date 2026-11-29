@@ -28,7 +28,7 @@ test('projects, canonical leases and full permission retain native session ident
   const defaults=await hub.call('node.workspace.list',{});assert.equal(defaults.permissionMode,'full');assert.ok(defaults.recentProjects.includes(project.cwd))
   const restored=new DeviceNode(options);assert.equal(restored.buildHello().workspaceDefaults?.permissionMode,'full');assert.equal(restored.sessionMeta('workspace-session')?.permissionMode,'full')
   // hello carries a per-process bootId: the hub uses it to finalize turns that died with the previous process.
-  const bootOf=n=>String((n.buildHello().meta as Record<string,unknown>)['bootId'])
+  const bootOf=(n: DeviceNode)=>String((n.buildHello().meta as Record<string,unknown>)['bootId'])
   assert.equal(typeof bootOf(node),'string');assert.ok(bootOf(node).length>10);assert.notEqual(bootOf(restored),bootOf(node),'a new process has a new bootId')
  }finally{await node.stop();await hub.close();rmSync(root,{recursive:true,force:true})}
 })

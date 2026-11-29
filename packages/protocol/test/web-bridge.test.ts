@@ -78,6 +78,9 @@ describe('web AgentEvent → protocol → AgentEvent', () => {
       A({ t: 'request.cancel', requestId: 'r' }), A({ t: 'notice', tone: 'warn', code: 'x', text: 'y' }), A({ t: 'session.state', state: 'queued' }),
       A({ t: 'turn.end', turn: 2, reason: 'error', error: 'quota', failure: { class: 'quota', resetsAt: '2026-12-01T00:00:00Z' } }),
       A({ t: 'approval.resolve', requestId: 'r', decision: 'cancelled', by: 'auto' }), A({ t: 'approval.resolve', requestId: 'r2', decision: 'deny', by: 'chief' }),
+      A({ t: 'commands.updated', commands: [{ name: 'plan', description: 'Toggle plan mode', source: 'native', modeAction: 'plan' }], modes: [{ id: 'plan', label: 'Plan Mode' }] }),
+      A({ t: 'mode.changed', planMode: true, modeId: 'plan', permissionMode: 'read', reason: 'user command' }),
+      A({ t: 'command.result', command: 'plan', args: 'on', ok: true, output: 'Plan mode enabled', planMode: true, modeId: 'plan' }),
     ]
     for (const a of v2) {
       const back = toAgentEvents(fromAgentEvent(a, { sessionId: SID }).map((d, i) => sealEvent(d, i + 1)))

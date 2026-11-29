@@ -4,6 +4,9 @@ import {
   CandidateBatchDecision,
   CandidateBatchItemResult,
   CandidateBatchDecideResponse,
+  PolicyZone,
+  TaskDraft,
+  TaskUrgency,
 } from '../src/index.ts'
 
 test('CandidateBatchDecision defaults and bounds', () => {
@@ -67,4 +70,33 @@ test('CandidateBatchItemResult and CandidateBatchDecideResponse round-trip', () 
   assert.equal(resp.total, 2)
   assert.equal(resp.results[0]?.changesetId, 'cs_1')
   assert.equal(resp.results[1]?.error?.code, 'E_CANDIDATE_TARGET')
+})
+
+test('TaskDraft supports urgency and project while remaining strict', () => {
+  const base = {
+    kind: 'task' as const,
+    title: 'SEV-1 API outage',
+    confidence: 0.95,
+    evidence: [{ sourceId: 'src_1', externalId: 'ev_1', quote: 'prod API down' }],
+    goal: 'Mitigate prod outage',
+    doneWhen: ['Error rate < 0.1%'],
+  }
+  const defaulted = TaskDraft.parse(base)
+  assert.equal(defaulted.urgency, 'normal')
+  assert.equal(defaulted.project, undefined)
+
+  const urgent = TaskDraft.parse({ ...base, urgency: 'critical', project: 'proj_payments' })
+  assert.equal(urgent.urgency, 'critical')
+  assert.equal(urgent.project, 'proj_payments')
+
+  assert.equal(TaskUrgency.safeParse('urgent').success, true)
+  assert.equal(TaskUrgency.safeParse('p0').success, false)
+  assert.equal(TaskDraft.safeParse({ ...base, unknownField: 1 }).success, false)
+})
+
+test('PolicyZone includes calendar and areas alongside existing zones', () => {
+  for (const z of ['journal', 'knowledge', 'inbox', 'project', 'people', 'calendar', 'areas', 'other', 'any']) {
+    assert.equal(PolicyZone.safeParse(z).success, true, `expected zone ${z} to parse`)
+  }
+  assert.equal(PolicyZone.safeParse('sealed').success, false)
 })

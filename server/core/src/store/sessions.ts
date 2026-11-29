@@ -10,13 +10,15 @@
  *  - Reads (snapshot / after / history) run in one REPEATABLE READ READ ONLY transaction so the watermark and the rows agree.
  */
 import { ProtocolError, LIMITS, QUEUE_LIMIT, formatCursor, type SessionEvent, type SessionEventDraft, type SessionMeta, type SessionQueueState,
-  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary, type ApprovalOption, type AppQuestion } from '@anywhereai/protocol'
+  type SnapshotResponse, type EventsAfterResponse, type SnapshotRequiredReason, type JsonValue, type PendingRequestSummary, type ApprovalOption, type AppQuestion,
+  type SlashCommandDecl, type AgentModeDecl } from '@anywhereai/protocol'
 import type { Db, Tx } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { newId } from '../util/ids.ts'
 import { rowToEvent, rowToMeta, sourceKey, splitDraft, isEngineTitle, type EventRow, type SessionRow, type TitleSource } from './rows.ts'
 import { applyEvent, deriveState, type DerivedState } from './derive.ts'
+import { pickDeepestProject } from '../projects/paths.ts'
 
 export interface CommitInfo { sessionId: string; events: SessionEvent[]; meta: SessionMeta }
 export interface StoreListener {
@@ -30,12 +32,13 @@ export interface StoreConfig { catchupMaxEvents: number; now?: () => number }
 
 export interface AppendResult { lastSeq: number; accepted: number; duplicates: number }
 
-export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined
+export interface SessionListFilter { deviceId?: string | undefined; agentId?: string | undefined; projectId?: string | undefined; state?: string | undefined; includeHidden?: boolean | undefined; limit: number; before?: number | undefined
   /** Worker sessions are extra conversations: they never appear in an ordinary list unless explicitly asked for. */
   includeWorker?: boolean | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason, last_preview`
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason, last_preview,
+  plan_mode, mode_id, available_modes, commands, project_id, project_pin`
 
 const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
 
@@ -90,16 +93,77 @@ export class SessionStore {
     return r
   }
 
+  /** Resolve deepest matching non-archived project on `deviceId` for a normal non-worker non-bot session. */
+  async resolveAutoProjectInTx(
+    c: Tx,
+    deviceId: string,
+    agentId: string,
+    cwd: string | null,
+    noProject: boolean,
+    kind: string,
+    worker: boolean,
+    lockedProjects?: Array<{ id: string; root_path: string }>,
+  ): Promise<string | null> {
+    if (worker || kind !== 'normal' || noProject || !cwd) return null
+    if (agentId === 'chief' || agentId === 'ag_monitor' || agentId === 'ag_reporter') return null
+    const dev = (await c.query<{ node_hello: { agents?: { id: string; kind: string }[] } | null }>(
+      `SELECT node_hello FROM devices WHERE id=$1`,
+      [deviceId],
+    )).rows[0]
+    const decl = dev?.node_hello?.agents?.find((a) => a.id === agentId)
+    if (decl && (decl.kind === 'super' || decl.kind === 'server-bot')) return null
+    const botCheck = (await c.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_agent_id=$1 LIMIT 1`,
+      [agentId],
+    )).rows[0]
+    if (botCheck) return null
+    const projects = lockedProjects ?? (await c.query<{ id: string; root_path: string }>(
+      `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+      [deviceId],
+    )).rows
+    return pickDeepestProject(projects, cwd)?.id ?? null
+  }
+
   /**
    * Create/update a session reported by its device. State is derived by the hub; only an explicit device-side `archived` is honoured.
    * Titles: the hub owns them (bugfix-contract §3.7) - a device may only propose one while the title is still `default`/`auto`; it is then adopted as
    * `engine`. A user-renamed title (`user`) is never overwritten by a device. `model`/`effort` are runtime facts and are stored when reported.
    */
-  async upsertSession(deviceId: string, m: SessionMeta, leases?: { acquire(c: Tx, deviceId: string, cwd: string, sessionId: string, title: string): Promise<void>; release(c: Tx, sessionId: string, reason: string): Promise<void> }): Promise<SessionMeta> {
+  async upsertSession(
+    deviceId: string,
+    m: SessionMeta,
+    leases?: { acquire(c: Tx, deviceId: string, cwd: string, sessionId: string, title: string): Promise<void>; release(c: Tx, sessionId: string, reason: string): Promise<void> },
+    configure?: { title?: string | undefined; permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined },
+    projectOverride?: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' },
+  ): Promise<SessionMeta> {
     const t = this.now()
     const engineTitle = isEngineTitle(m.title) ? m.title : undefined
     const incomingSource: TitleSource | undefined = m.titleSource
     const out = await this.lanes.run(m.id, () => this.db.tx(async (c) => {
+      // Maintain strict `projects -> sessions` lock order to prevent AB-BA deadlocks with project archival.
+      let lockedProjects: Array<{ id: string; root_path: string }> | undefined
+      if (projectOverride !== undefined) {
+        if (projectOverride.projectId !== null) {
+          const proj = (
+            await c.query<{ id: string; status: string }>(
+              `SELECT id, status FROM projects WHERE id = $1 FOR SHARE`,
+              [projectOverride.projectId],
+            )
+          ).rows[0]
+          if (!proj || proj.status === 'archived') {
+            throw new ProtocolError('E_CONFLICT', 'project is archived or not found', {
+              projectId: projectOverride.projectId,
+            })
+          }
+        }
+      } else {
+        lockedProjects = (
+          await c.query<{ id: string; root_path: string }>(
+            `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+            [deviceId],
+          )
+        ).rows
+      }
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [m.id])).rows[0]
       if (cur && cur.device_id !== deviceId) throw new ProtocolError('E_SESSION_BOUND_ELSEWHERE', 'session belongs to another device')
       const wantWrites = m.writes && m.cwd !== undefined
@@ -107,10 +171,13 @@ export class SessionStore {
         const src: TitleSource = incomingSource ?? (engineTitle !== undefined ? 'engine' : 'default')
         const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
         await c.query(
-          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, worker)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17)`,
+          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, worker, plan_mode, mode_id, available_modes, commands)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17,$18,$19,$20::jsonb,$21::jsonb)`,
           [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
-            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t, m.worker === true])
+            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t, m.worker === true,
+            typeof m.planMode === 'boolean' ? m.planMode : null, m.modeId || null,
+            m.availableModes !== undefined ? JSON.stringify(m.availableModes) : null,
+            m.commands !== undefined ? JSON.stringify(m.commands) : null])
       } else {
         const archived = cur.state === 'archived' || m.state === 'archived'
         const curSource: TitleSource = cur.title_source ?? 'default'
@@ -123,9 +190,14 @@ export class SessionStore {
         await c.query(
           `UPDATE sessions SET agent_id=$2, title=$3, title_source=$4, cwd=COALESCE($5,cwd), engine_ref=COALESCE($6,engine_ref), task_id=COALESCE($7,task_id), privacy=$8,
                   last_preview=CASE WHEN $8 = 'normal' THEN last_preview ELSE NULL END,
-                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12), worker=worker OR $13 WHERE id=$1`,
+                  model=COALESCE($9,model), effort=COALESCE($10,effort), state=$11, last_at=GREATEST(last_at,$12), worker=worker OR $13,
+                  plan_mode=COALESCE($14::boolean, plan_mode), mode_id=COALESCE($15::text, mode_id),
+                  available_modes=COALESCE($16::jsonb, available_modes), commands=COALESCE($17::jsonb, commands) WHERE id=$1`,
           [m.id, m.agentId, title, titleSource, m.cwd ?? null, m.engineRef ?? null, m.taskId ?? null, nextPrivacy,
-            m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at, m.worker === true])
+            m.model ?? null, m.effort ?? null, archived ? 'archived' : cur.state, m.lastAt ?? cur.last_at, m.worker === true,
+            typeof m.planMode === 'boolean' ? m.planMode : null, m.modeId || null,
+            m.availableModes !== undefined ? JSON.stringify(m.availableModes) : null,
+            m.commands !== undefined ? JSON.stringify(m.commands) : null])
       }
       if(m.noProject!==undefined)await c.query('UPDATE sessions SET no_project=$2 WHERE id=$1',[m.id,m.noProject])
       if(m.permissionMode)await c.query('UPDATE sessions SET permission_mode=$2 WHERE id=$1',[m.id,m.permissionMode])
@@ -134,6 +206,42 @@ export class SessionStore {
         if (wantWrites && !archivedNow) { await leases.acquire(c, deviceId, m.cwd as string, m.id, m.title); await c.query(`UPDATE sessions SET writes=true WHERE id=$1`, [m.id]) }
         else { await leases.release(c, m.id, archivedNow ? 'archived' : 'manual'); await c.query(`UPDATE sessions SET writes=false WHERE id=$1`, [m.id]) }
       }
+      if (configure) {
+        const sets: string[] = []; const v: unknown[] = []
+        const put = (sql: string, val: unknown): void => { v.push(val); sets.push(sql.replace('?', `$${v.length + 1}`)) }
+        if (configure.title !== undefined) { put('title = ?', configure.title); put('title_source = ?', 'user') }
+        if (configure.model !== undefined) put('model = ?', configure.model)
+        if (configure.effort !== undefined) put('effort = ?', configure.effort)
+        if (configure.cwd !== undefined) put('cwd = ?', configure.cwd)
+        if (configure.noProject !== undefined) put('no_project = ?', configure.noProject)
+        if (configure.permissionMode !== undefined) put('permission_mode = ?', configure.permissionMode)
+        if (configure.planMode !== undefined) put('plan_mode = ?', configure.planMode)
+        if (configure.modeId !== undefined && configure.modeId !== '') put('mode_id = ?', configure.modeId)
+        if (sets.length > 0) await c.query(`UPDATE sessions SET ${sets.join(', ')} WHERE id=$1`, [m.id, ...v])
+      }
+      const after = (await this.getRow(m.id, c)) as SessionRow
+      let nextProjectId = after.project_id ?? null
+      let nextProjectPin = after.project_pin ?? 'auto'
+      if (projectOverride !== undefined) {
+        nextProjectId = projectOverride.projectId
+        nextProjectPin = projectOverride.pin
+        await c.query(`UPDATE sessions SET project_id=$2, project_pin=$3 WHERE id=$1`, [m.id, nextProjectId, nextProjectPin])
+      } else if (!cur || nextProjectPin === 'auto') {
+        nextProjectId = await this.resolveAutoProjectInTx(
+          c,
+          deviceId,
+          after.agent_id,
+          after.cwd,
+          after.no_project === true,
+          after.kind,
+          after.worker === true,
+          lockedProjects,
+        )
+        if (nextProjectId !== (after.project_id ?? null)) {
+          await c.query(`UPDATE sessions SET project_id=$2 WHERE id=$1`, [m.id, nextProjectId])
+        }
+      }
+      await c.query(`UPDATE session_digest_head SET project_id=$2 WHERE session_id=$1`, [m.id, nextProjectId])
       return rowToMeta((await this.getRow(m.id, c)) as SessionRow)
     }))
     this.emit('onMeta', out)
@@ -156,7 +264,7 @@ export class SessionStore {
    * Persist the outcome of `node.session.configure` (bugfix-contract §3.2): the fields the user asked for are authoritative, so `null` clears a value
    * back to the engine default instead of being ignored (an upsert can only fill values in).
    */
-  async applyConfigure(sessionId: string, f: { permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined }, meta?: SessionMeta): Promise<SessionMeta> {
+  async applyConfigure(sessionId: string, f: { permissionMode?: 'read'|'write'|'full'|undefined; model?: string | null | undefined; effort?: string | null | undefined; cwd?: string | null | undefined; noProject?: boolean | undefined; planMode?: boolean | null | undefined; modeId?: string | null | undefined }, meta?: SessionMeta): Promise<SessionMeta> {
     const sets: string[] = []; const v: unknown[] = []
     const put = (sql: string, val: unknown): void => { v.push(val); sets.push(sql.replace('?', `$${v.length + 1}`)) }
     if (f.model !== undefined) put('model = ?', f.model)
@@ -164,15 +272,88 @@ export class SessionStore {
     if (f.cwd !== undefined) put('cwd = ?', f.cwd)
     if (f.noProject !== undefined) put('no_project = ?', f.noProject)
     if (f.permissionMode !== undefined) put('permission_mode = ?', f.permissionMode)
+    if (f.planMode !== undefined) put('plan_mode = ?', f.planMode)
+    if (f.modeId !== undefined && f.modeId !== '') put('mode_id = ?', f.modeId)
     if (sets.length === 0 && meta === undefined) return this.require(sessionId).then((r) => rowToMeta(r))
     const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      let lockedProjects: Array<{ id: string; root_path: string }> | undefined
+      if (f.cwd !== undefined || f.noProject !== undefined) {
+        const pre = (await c.query<{ device_id: string | null }>(`SELECT device_id FROM sessions WHERE id=$1`, [sessionId])).rows[0]
+        if (pre?.device_id) {
+          lockedProjects = (
+            await c.query<{ id: string; root_path: string }>(
+              `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id FOR SHARE`,
+              [pre.device_id],
+            )
+          ).rows
+        }
+      }
       const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
       if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
       if (sets.length > 0) await c.query(`UPDATE sessions SET ${sets.join(', ')} WHERE id=$1`, [sessionId, ...v])
+      if ((f.cwd !== undefined || f.noProject !== undefined) && (cur.project_pin ?? 'auto') === 'auto') {
+        const after = (await this.getRow(sessionId, c)) as SessionRow
+        const nextProjectId = after.device_id
+          ? await this.resolveAutoProjectInTx(
+              c,
+              after.device_id,
+              after.agent_id,
+              after.cwd,
+              after.no_project === true,
+              after.kind,
+              after.worker === true,
+              lockedProjects,
+            )
+          : null
+        if (nextProjectId !== (after.project_id ?? null)) {
+          await c.query(`UPDATE sessions SET project_id=$2 WHERE id=$1`, [sessionId, nextProjectId])
+        }
+        await c.query(`UPDATE session_digest_head SET project_id=$2 WHERE session_id=$1`, [sessionId, nextProjectId])
+      }
       return rowToMeta((await this.getRow(sessionId, c)) as SessionRow)
     }))
     this.emit('onMeta', out)
     return out
+  }
+
+  /** Persist discovered commands, available modes, and mode flags returned by `node.session.commands`. */
+  async updateCommandsAndModes(
+    sessionId: string,
+    patch: {
+      commands?: SlashCommandDecl[] | undefined
+      modes?: AgentModeDecl[] | undefined
+      planMode?: boolean | undefined
+      modeId?: string | undefined
+    },
+  ): Promise<SessionMeta> {
+    const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      const sets: string[] = []; const v: unknown[] = []
+      const put = (sql: string, val: unknown): void => { v.push(val); sets.push(sql.replace('?', `$${v.length + 1}`)) }
+      let changed = false
+      if (patch.commands !== undefined && JSON.stringify(cur.commands ?? null) !== JSON.stringify(patch.commands)) {
+        put('commands = ?::jsonb', JSON.stringify(patch.commands))
+        changed = true
+      }
+      if (patch.modes !== undefined && JSON.stringify(cur.available_modes ?? null) !== JSON.stringify(patch.modes)) {
+        put('available_modes = ?::jsonb', JSON.stringify(patch.modes))
+        changed = true
+      }
+      if (patch.planMode !== undefined && cur.plan_mode !== patch.planMode) {
+        put('plan_mode = ?', patch.planMode)
+        changed = true
+      }
+      if (patch.modeId !== undefined && patch.modeId !== '' && cur.mode_id !== patch.modeId) {
+        put('mode_id = ?', patch.modeId)
+        changed = true
+      }
+      if (!changed) return { changed: false, meta: rowToMeta(cur) }
+      await c.query(`UPDATE sessions SET ${sets.join(', ')} WHERE id=$1`, [sessionId, ...v])
+      return { changed: true, meta: rowToMeta((await this.getRow(sessionId, c)) as SessionRow) }
+    }))
+    if (out.changed) this.emit('onMeta', out.meta)
+    return out.meta
   }
 
   async list(f: SessionListFilter): Promise<{ sessions: SessionMeta[]; nextBefore: number | null }> {
@@ -180,6 +361,7 @@ export class SessionStore {
     const add = (sql: string, val: unknown) => { v.push(val); where.push(sql.replace('?', `$${v.length}`)) }
     if (f.deviceId) add('device_id = ?', f.deviceId)
     if (f.agentId) add('agent_id = ?', f.agentId)
+    if (f.projectId) add('project_id = ?', f.projectId)
     if (f.state) add('state = ?', f.state)
     if (!f.includeHidden) where.push(`kind = 'normal'`)
     // A worker session is an extra, short-lived conversation of a Bot; ordinary lists never include one (the UI
@@ -260,12 +442,18 @@ export class SessionStore {
         }
         const toInsert = fresh.filter((d) => { const k = sourceKey(d.source); return !k || !stored.has(`${k.stream}\u0000${k.seq}\u0000${k.index}`) })
         const duplicates = drafts.length - toInsert.length
-        if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0 }
+        if (toInsert.length === 0) return { cur, events: [] as SessionEvent[], duplicates, meta: rowToMeta(cur), accepted: 0, titled: false, metaChanged: false }
 
         // 2) assign seq + fold derived state
         const ds: DerivedState = { turnActive: cur.turn_active, turnCount: cur.turn_count, pending: [...cur.pending_requests], lastTurnReason: (cur.last_turn_reason as DerivedState['lastTurnReason']) ?? null }
         let seq = cur.last_seq
         let nextPreview: string | null = cur.privacy === 'normal' ? (cur.last_preview ?? null) : null
+        let nextPlanMode: boolean | null = cur.plan_mode ?? null
+        let nextModeId: string | null = cur.mode_id ?? null
+        let nextPermissionMode = cur.permission_mode
+        let nextAvailableModes: AgentModeDecl[] | null = cur.available_modes ?? null
+        let nextCommands: SlashCommandDecl[] | null = cur.commands ?? null
+        let metaChanged = false
         const events: SessionEvent[] = []
         const cols = { seq: [] as number[], ap: [] as string[], kind: [] as string[], payload: [] as string[], src: [] as (string | null)[], ss: [] as (string | null)[], sq: [] as (number | null)[], ix: [] as (number | null)[], ra: [] as number[] }
         for (const d of toInsert) {
@@ -280,6 +468,21 @@ export class SessionStore {
             reason: (d as { reason?: unknown }).reason,
             outcome: (d as { outcome?: unknown }).outcome,
           })
+          if (d.agentPath.length === 0) {
+            if (d.kind === 'mode_changed') {
+              if (typeof d.planMode === 'boolean' && d.planMode !== nextPlanMode) { nextPlanMode = d.planMode; metaChanged = true }
+              if (typeof d.modeId === 'string' && d.modeId !== '' && d.modeId !== nextModeId) { nextModeId = d.modeId; metaChanged = true }
+              if ((d.permissionMode === 'read' || d.permissionMode === 'write' || d.permissionMode === 'full') && d.permissionMode !== nextPermissionMode) {
+                nextPermissionMode = d.permissionMode; metaChanged = true
+              }
+            } else if (d.kind === 'commands_updated') {
+              if (Array.isArray(d.commands) && JSON.stringify(d.commands) !== JSON.stringify(nextCommands)) { nextCommands = d.commands; metaChanged = true }
+              if (Array.isArray(d.modes) && JSON.stringify(d.modes) !== JSON.stringify(nextAvailableModes)) { nextAvailableModes = d.modes; metaChanged = true }
+            } else if (d.kind === 'command_result') {
+              if (typeof d.planMode === 'boolean' && d.planMode !== nextPlanMode) { nextPlanMode = d.planMode; metaChanged = true }
+              if (typeof d.modeId === 'string' && d.modeId !== '' && d.modeId !== nextModeId) { nextModeId = d.modeId; metaChanged = true }
+            }
+          }
           if (cur.privacy === 'normal' && d.agentPath.length === 0) {
             if (d.kind === 'turn_started' || d.kind === 'tool_call_started') {
               this.textStreams.delete(sessionId)
@@ -327,15 +530,30 @@ export class SessionStore {
           `UPDATE sessions SET last_seq=$2, last_at=GREATEST(last_at,$3), last_source=$4, turn_active=$5, turn_count=$6, pending_requests=$7, state=$8,
                   last_turn_reason=$9, last_preview=$11,
                   title=CASE WHEN $10::text IS NULL THEN title ELSE $10::text END,
-                  title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END WHERE id=$1`,
-          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview])
+                  title_source=CASE WHEN $10::text IS NULL THEN title_source ELSE 'auto' END,
+                  plan_mode=CASE WHEN $12::boolean THEN $13::boolean ELSE plan_mode END,
+                  mode_id=CASE WHEN $12::boolean THEN $14::text ELSE mode_id END,
+                  permission_mode=CASE WHEN $12::boolean THEN COALESCE($15::text, permission_mode) ELSE permission_mode END,
+                  available_modes=CASE WHEN $12::boolean THEN $16::jsonb ELSE available_modes END,
+                  commands=CASE WHEN $12::boolean THEN $17::jsonb ELSE commands END WHERE id=$1`,
+          [sessionId, seq, t, lastSource ? JSON.stringify(lastSource) : null, ds.turnActive, ds.turnCount, JSON.stringify(ds.pending), state, nextLastTurnReason, autoTitle ?? null, nextPreview,
+            metaChanged, nextPlanMode, nextModeId, nextPermissionMode ?? null,
+            nextAvailableModes !== null ? JSON.stringify(nextAvailableModes) : null,
+            nextCommands !== null ? JSON.stringify(nextCommands) : null])
         const meta = rowToMeta({ ...cur, last_seq: seq, last_at: Math.max(cur.last_at, t), turn_active: ds.turnActive, turn_count: ds.turnCount, pending_requests: ds.pending, state, last_turn_reason: nextLastTurnReason, last_preview: nextPreview,
+          ...(metaChanged ? {
+            plan_mode: nextPlanMode,
+            mode_id: nextModeId,
+            ...(nextPermissionMode ? { permission_mode: nextPermissionMode } : {}),
+            available_modes: nextAvailableModes,
+            commands: nextCommands,
+          } : {}),
           ...(autoTitle !== undefined ? { title: autoTitle, title_source: 'auto' as TitleSource } : {}) })
-        return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined }
+        return { cur, events, duplicates, meta, accepted: events.length, titled: autoTitle !== undefined, metaChanged }
       })
       this.stats.appendBatches++; this.stats.appended += res.accepted; this.stats.duplicates += res.duplicates
       if (res.events.length > 0) this.emit('onEvents', { sessionId, events: res.events, meta: res.meta })
-      if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state)) this.emit('onMeta', res.meta)
+      if (res.events.length > 0 && (res.titled || res.meta.state !== res.cur.state || res.metaChanged)) this.emit('onMeta', res.meta)
       return { lastSeq: res.meta.lastSeq ?? res.cur.last_seq, accepted: res.accepted, duplicates: res.duplicates }
     })
   }

@@ -16,6 +16,7 @@ import { looseObject, Id, EpochMs, Seq, AgentPath, Json, LongText, ShortText } f
 import { ApprovalOptionSchema, AppQuestionSchema, PlanEntrySchema, AppRequestKindSchema } from './events.ts'
 import { FailureClassSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
+import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
 
 export const ToolKindSchema = z.enum(['read', 'edit', 'run', 'search', 'web', 'other'])
 export type ToolKind = z.infer<typeof ToolKindSchema>
@@ -82,5 +83,8 @@ export const AgentEventSchema = z.discriminatedUnion('t', [
   ev('info', { model: z.string().optional(), effort: z.string().optional(), serviceTier: z.string().optional(), goal: z.record(z.string(), Json).nullable().optional() }),
   ev('notice', { tone: z.enum(['info', 'warn', 'error', 'stopped', 'overflow']), code: z.string().optional(), text: z.string().optional() }),
   ev('session.state', { state: SessionStateSchema }),
+  ev('commands.updated', { commands: z.array(SlashCommandDeclSchema).max(500), modes: z.array(AgentModeDeclSchema).max(64).optional() }),
+  ev('mode.changed', { planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(), permissionMode: z.enum(['read', 'write', 'full']).optional(), reason: ShortText.optional() }),
+  ev('command.result', { command: z.string().min(1).max(200), args: z.string().max(100_000).optional(), ok: z.boolean(), output: LongText.optional(), error: ShortText.optional(), planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional() }),
 ])
 export type AgentEvent = z.infer<typeof AgentEventSchema>

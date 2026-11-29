@@ -72,6 +72,7 @@ export function createDeviceManager(o: ManagerOptions) {
       // read/act tool set here (the hub still checks the declaration and the node re-validates every path).
       tools: buildDeviceTools({ locations, homeDir, ...(o.env ? { env: o.env } : {}) }),
       ...(resolvedDiscovery ? { discovery: resolvedDiscovery } : {}), capabilities: o.dsh ? ['dsh-host'] : [], ...(o.log ? { log: o.log } : {}),
+      onMcpSync: async (payload) => { await dsh?.sendMcpSync(payload) },
     })
   }
 
@@ -115,6 +116,12 @@ export function createDeviceManager(o: ManagerOptions) {
       const l = storage.resolve()
       dsh ??= new DshHost({ ...o.dsh, dataDir: l.home.path, workspaceDir: l.workspace.path })
       await dsh.start()
+      const cachedSync = node?.getLatestMcpSync()
+      if (cachedSync) {
+        await dsh.sendMcpSync(cachedSync).catch((err) => {
+          o.log?.('warn', 'failed to replay cached MCP sync on DSH start', { error: err instanceof Error ? err.message : String(err) })
+        })
+      }
       return this.status()
     },
     async dshStop(): Promise<DeviceStatus> { await dsh?.stop(); return this.status() },

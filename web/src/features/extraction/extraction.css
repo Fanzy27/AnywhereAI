@@ -107,3 +107,19 @@
 }
 
 .ext-note { display: flex; flex-direction: column; gap: var(--s2); }
+
+/* Project binding & ProposalCard mode override (DESIGN.md §5.1: neutral track, zero extra accent fills) */
+.ext-proj-badge { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: var(--fs-xs); color: var(--text-2); font-family: var(--mono); overflow-wrap: anywhere; }
+.ext-proj-badge svg { flex: none; color: var(--text-3); }
+.ext-route-seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.ext-route-tab { min-height: 26px; padding: 2px 9px; border-radius: 6px; font-size: var(--fs-xs); color: var(--text-3); cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
+.ext-route-tab:hover { color: var(--text); }
+.ext-route-tab.is-active { background: var(--surface); color: var(--text); font-weight: 500; box-shadow: var(--shadow-card); }
+.ext-keeper-line { display: flex; align-items: center; gap: 7px; font-size: var(--fs-sm); color: var(--text); }
+.ext-cli-override { display: flex; flex-direction: column; gap: var(--s2); padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+.ext-cli-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-xs); }
+.ext-cli-cwd { font-family: var(--mono); font-size: var(--fs-xs); }
+@media (max-width: 719px) {
+  .ext-route-tab { min-height: var(--tap); padding: 4px 12px; }
+  .ext-cli-cwd { font-size: 16px; min-height: var(--tap); }
+}

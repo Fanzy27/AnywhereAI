@@ -7,13 +7,16 @@ import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { EFFORTS, PERMISSIONS, ENGINES, PLATFORM_ENGINE, type Effort, type PermissionMode } from '../../lib/agentAdapter'
 import { effortOf, effortsOf, type AgentCatalog } from '../../lib/api/catalog'
-import { compressImageIfNeeded, uploadAttachment } from '../../lib/api/attachments'
+import { compressImageIfNeeded, fetchAttachmentBlobUrl, uploadAttachment } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
+import type { AgentModeDecl, SlashCommandDecl } from '../../lib/api/protocol'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
 import { Button, IconButton, Overlay, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
+import { deleteDraftBlob, loadDraftBlob, saveDraftBlob } from './draftBlobStore'
+import { buildSlashEntries, parseSlashInvocation, type SlashEntryDesc } from './slashCommands'
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
 import './chat-ext.css'
@@ -27,18 +30,72 @@ let seq = 0
 const aid = () => `at_${Date.now().toString(36)}_${seq++}`
 
 export interface SlashCmd { id: 'plan' | 'compact' | 'stop' | 'new'; labelKey: string }
-interface Entry { key: string; labelKey: string; label?: string; run: () => void }
+interface Entry extends SlashEntryDesc { run: () => void }
 type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: (() => void) | null; start(): void; stop(): void }
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
 
+function DraftAttachmentChip({ att, onRetry, onRemove }: {
+  att: UserAttachment
+  onRetry: () => void
+  onRemove: () => void
+}) {
+  const t = useT()
+  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null)
+  const [imgFailed, setImgFailed] = useState(false)
 
-export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote }: {
+  useEffect(() => {
+    setImgFailed(false)
+  }, [att.id, att.ref, att.preview])
+
+  useEffect(() => {
+    if (att.kind !== 'image' || att.preview) {
+      setFallbackUrl(null)
+      return
+    }
+    let dead = false
+    let localCreated: string | null = null
+    if (att.ref) {
+      void fetchAttachmentBlobUrl(att.id, att.ref)
+        .then((u) => { if (!dead) setFallbackUrl(u) })
+        .catch(() => { if (!dead) setImgFailed(true) })
+    } else {
+      void loadDraftBlob(att.id).then((rec) => {
+        if (dead || !rec || typeof URL.createObjectURL !== 'function') return
+        localCreated = URL.createObjectURL(rec.blob)
+        setFallbackUrl(localCreated)
+      })
+    }
+    return () => {
+      dead = true
+      if (localCreated && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(localCreated)
+    }
+  }, [att.id, att.kind, att.preview, att.ref])
+
+  const src = !imgFailed ? (att.preview || fallbackUrl) : null
+  return (
+    <span className={cx('cx-att-chip', att.status === 'uploading' && 'is-uploading', att.status === 'error' && 'is-error')} title={att.error || att.name}>
+      {src ? <img src={src} alt="" onError={() => setImgFailed(true)} /> : <FileText size={13} aria-hidden />}
+      <span className="clamp-1">{att.name}</span>
+      {att.status === 'uploading' && <span className="cx-att-pct">{att.progress ?? 0}%</span>}
+      {att.status === 'error' && (
+        <button type="button" className="cx-att-retry" aria-label={t('cx.att.retry')} title={att.error || t('cx.att.retry')} onClick={onRetry}>
+          <RotateCw size={12} aria-hidden />
+        </button>
+      )}
+      <button type="button" aria-label={t('cx.att.remove', { name: att.name })} onClick={onRemove}>
+        <X size={12} aria-hidden />
+      </button>
+    </span>
+  )
+}
+
+export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
   name: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; canSteer: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
   usage?: { used: number; window: number; real?: boolean }
-  /** When set, the attachment button, drag-drop and paste-of-files are disabled with this string as the tooltip/reason. Long paste→card is not affected. */
+  /** When set, the attachment button, drag-drop, paste-of-files, and long text paste (>2000 chars → card) are disabled with this string as the tooltip/reason. */
   attachDisabled?: string
   /** Live session: the facts the hub reports (current model + permission). Never a source of selectable options. */
   runtime?: { model: string; permission: string; hint: string }
@@ -46,7 +103,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   catalog?: AgentCatalog & { loading?: boolean }
   /** Shown next to the seats when the engine cannot switch now (e.g. `canSwitch: false` → "next session"). */
   catalogNote?: string
-  onConfigure?: (patch: { model?: string; effort?: string }) => void
+  onConfigure?: (patch: { model?: string; effort?: string; modeId?: string }) => void
   /** Native DSH-style directory controls supplied by the session owner, seated below the input. */
   workspace?: ReactNode
   /** Alias accepted by the session page while moving its existing controls into the composer. */
@@ -55,6 +112,15 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   allowNew?: boolean
   /** Quoted message currently being replied to; rendered inside the input box and removable with Backspace. */
   quote?: { text: string; id?: string; onClear: () => void }
+  /** Adaptive commands & modes discovered for the active agent/session. */
+  commands?: readonly SlashCommandDecl[]
+  modes?: readonly AgentModeDecl[]
+  planMode?: boolean
+  modeId?: string
+  supportsPlan?: boolean
+  includeDocsSkills?: boolean
+  onTogglePlan?: (next: boolean) => void
+  onExecuteCommand?: (command: string, args: string, attachments: UserAttachment[]) => void | Promise<void>
 }) {
   const t = useT()
   const { toast, agents, sessions, lang } = useStore()
@@ -71,11 +137,26 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const { text, attachments } = draft
   const draftRef = useRef(draft)
   draftRef.current = draft
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const sessionKey = sessionId ?? '__draft__'
+  const sessionDraftsRef = useRef(new Map<string, { draft: Draft; onDraft: (d: Draft) => void }>())
+  sessionDraftsRef.current.set(sessionKey, { draft, onDraft })
   const rawBlobs = useRef(new Map<string, { blob: Blob; kind: 'image' | 'file' | 'paste'; name: string; mediaType?: string; isFile?: File }>())
+  const ownedBlobUrls = useRef(new Set<string>())
   const uploadControllers = useRef(new Map<string, AbortController>())
   const isLiveUpload = liveUpload ?? Boolean(runtime)
   const engine = engineId === PLATFORM_ENGINE.id ? PLATFORM_ENGINE : ENGINES.find((e) => e.id === engineId) ?? ENGINES[0]
-  const set = (p: Partial<Draft>) => onDraft({ ...draftRef.current, ...p })
+  const commitDraft = (nextDraft: Draft) => {
+    draftRef.current = nextDraft
+    sessionDraftsRef.current.set(sessionKey, { draft: nextDraft, onDraft })
+    onDraft(nextDraft)
+  }
+  const set = (p: Partial<Draft>) => commitDraft({ ...draftRef.current, ...p })
+  const planActive = runtime ? (planMode !== undefined ? planMode : modeId === 'plan') : prefs.plan
+  const showPlanControl = runtime ? Boolean(supportsPlan || planActive) : cli
+  const attachUnavailable = disabled || !!attachDisabled
+  const attachReason = attachDisabled || (disabled ? t('cx.att.unavailableOffline') : undefined)
 
   const fit = () => { const el = ta.current; if (!el) return; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 152)}px` }
   useEffect(fit, [text])
@@ -84,23 +165,71 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
 
   const allowCompact = canCompact ?? !runtime
   const slash = useMemo<Entry[]>(() => {
-    if (!text.startsWith('/')) return []
-    const q = text.slice(1).toLowerCase()
-    const all: Entry[] = [
-      ...(!runtime ? [{ key: 'plan', labelKey: 'cx.cmd.plan', run: () => onPrefs({ plan: !prefs.plan }) }] : []),
-      ...(allowCompact ? [{ key: 'compact', labelKey: 'cx.cmd.compact', run: () => onCommand('compact') }] : []),
-      { key: 'stop', labelKey: 'cx.cmd.stop', run: () => onCommand('stop') },
-      ...(allowNew ? [{ key: 'new', labelKey: 'cx.cmd.new', run: () => onCommand('new') }] : []),
-    ]
-    // skills: `/customize-docs …` — picking one puts the invocation prefix in the draft; the message is sent as `/<id> <your text>`
-    for (const sk of SKILLS) all.push({ key: sk.id, labelKey: '', label: sk.label[lang as 'zh' | 'en'] ?? sk.label.en, run: () => set({ text: `/${sk.id} ` }) })
-    if (!runtime) {
-      for (const m of engine.models) all.push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', run: () => onPrefs({ model: m.id }) })
-      if (engine.efforts) for (const x of EFFORTS) all.push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', run: () => onPrefs({ effort: x }) })
-      if (cli) for (const x of PERMISSIONS) all.push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', run: () => { if (x === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: x }) } })
-    }
-    return all.filter((c) => c.key.startsWith(q))
-  }, [text, cli, engine, prefs.plan, prefs.permission, lang, runtime, allowCompact, allowNew]) // eslint-disable-line react-hooks/exhaustive-deps
+    const descs = buildSlashEntries({
+      text,
+      runtime: Boolean(runtime),
+      cli,
+      commands,
+      includeDocsSkills: includeDocsSkills ?? !runtime,
+      lang,
+      allowCompact,
+      allowNew,
+      showPlanToggle: showPlanControl,
+      engineModels: engine.models,
+      engineEfforts: Boolean(engine.efforts),
+    })
+    return descs.map((d): Entry => ({
+      ...d,
+      run: () => {
+        switch (d.actionKind) {
+          case 'skill':
+          case 'docs_skill':
+            set({ text: `/${d.key} ` })
+            ta.current?.focus()
+            break
+          case 'plan':
+            set({ text: '' })
+            if (runtime) {
+              if (onExecuteCommand) void onExecuteCommand(d.key, '', [])
+              else onTogglePlan?.(!planActive)
+            } else {
+              onPrefs({ plan: !prefs.plan })
+            }
+            break
+          case 'compact':
+            set({ text: '' })
+            if (runtime && onExecuteCommand) void onExecuteCommand(d.key, '', [])
+            else onCommand('compact')
+            break
+          case 'stop':
+            set({ text: '' })
+            onCommand('stop')
+            break
+          case 'new':
+            set({ text: '' })
+            onCommand('new')
+            break
+          case 'runtime':
+            set({ text: '' })
+            if (onExecuteCommand) void onExecuteCommand(d.key, '', [])
+            break
+          case 'demo_model':
+            set({ text: '' })
+            if (d.payload) onPrefs({ model: d.payload })
+            break
+          case 'demo_effort':
+            set({ text: '' })
+            if (d.payload) onPrefs({ effort: d.payload as Effort })
+            break
+          case 'demo_perm':
+            set({ text: '' })
+            if (d.payload === 'full' && prefs.permission !== 'full') setConfirmFull(true)
+            else if (d.payload) onPrefs({ permission: d.payload as PermissionMode })
+            break
+        }
+      },
+    }))
+  }, [text, runtime, cli, commands, includeDocsSkills, lang, allowCompact, allowNew, showPlanControl, engine, planActive, prefs.plan, prefs.permission]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // @ menu: agents and recent sessions; inserts a plain "@name " reference.
   const mention = useMemo(() => {
@@ -129,35 +258,81 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     try { r.start() } catch { setRecording(false) }
   }
   useEffect(() => () => rec.current?.stop(), [])
-  useEffect(() => () => {
-    for (const ac of uploadControllers.current.values()) ac.abort()
-    uploadControllers.current.clear()
-  }, [])
+  useEffect(() => {
+    const activeSessionId = sessionId
+    const activeKey = activeSessionId ?? '__draft__'
+    return () => {
+      const abortedIds: string[] = []
+      for (const [id, ac] of uploadControllers.current.entries()) {
+        ac.abort()
+        abortedIds.push(id)
+      }
+      uploadControllers.current.clear()
+      if (abortedIds.length > 0 && activeSessionId) {
+        const snap = sessionDraftsRef.current.get(activeKey)
+        if (snap) {
+          const abortedSet = new Set(abortedIds)
+          let changed = false
+          const nextAtts = snap.draft.attachments.map((a) => {
+            if (abortedSet.has(a.id) && a.status === 'uploading' && !a.ref) {
+              changed = true
+              return { ...a, status: 'error' as const, progress: undefined, error: t('cx.att.uploadFailed') }
+            }
+            return a
+          })
+          if (changed) {
+            const nextDraft = { ...snap.draft, attachments: nextAtts }
+            sessionDraftsRef.current.set(activeKey, { draft: nextDraft, onDraft: snap.onDraft })
+            snap.onDraft(nextDraft)
+          }
+        }
+      }
+      sessionDraftsRef.current.delete(activeKey)
+      if (!activeSessionId && typeof URL.revokeObjectURL === 'function') {
+        for (const u of ownedBlobUrls.current) URL.revokeObjectURL(u)
+      }
+      ownedBlobUrls.current.clear()
+    }
+  }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setSlashIdx(0), [text])
 
   const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
     const cur = draftRef.current
     if (!cur.attachments.some((x) => x.id === targetId)) return
     const next = cur.attachments.map((x) => (x.id === targetId ? { ...x, ...patch } : x))
-    const nextDraft = { ...cur, attachments: next }
-    draftRef.current = nextDraft
-    onDraft(nextDraft)
+    commitDraft({ ...cur, attachments: next })
   }
 
   const runLiveUpload = async (localId: string) => {
-    const entry = rawBlobs.current.get(localId)
-    if (!entry) return
+    const runSessionId = sessionId
     uploadControllers.current.get(localId)?.abort()
     const ac = new AbortController()
     uploadControllers.current.set(localId, ac)
     patchAttachment(localId, { status: 'uploading', progress: 0, error: undefined })
     try {
+      let entry = rawBlobs.current.get(localId)
+      if (!entry) {
+        const saved = await loadDraftBlob(localId)
+        if (ac.signal.aborted || sessionIdRef.current !== runSessionId) return
+        if (!saved) {
+          patchAttachment(localId, { status: 'error', progress: undefined, error: t('cx.att.retryUnavailable') })
+          toast(t('cx.att.retryUnavailable'), { tone: 'danger' })
+          return
+        }
+        const isFile = saved.kind === 'image'
+          ? (saved.blob instanceof File
+            ? saved.blob
+            : (typeof File !== 'undefined' ? new File([saved.blob], saved.name, { type: saved.mediaType || saved.blob.type || 'image/png' }) : undefined))
+          : undefined
+        entry = { blob: saved.blob, kind: saved.kind, name: saved.name, mediaType: saved.mediaType, isFile }
+        rawBlobs.current.set(localId, entry)
+      }
       let blob = entry.blob
       let mediaType = entry.mediaType
       let uploadName = entry.name
       if (entry.kind === 'image' && entry.isFile) {
         const compressed = await compressImageIfNeeded(entry.isFile)
-        if (ac.signal.aborted) return
+        if (ac.signal.aborted || sessionIdRef.current !== runSessionId) return
         blob = compressed.blob
         mediaType = compressed.mediaType
         uploadName = compressed.name
@@ -167,12 +342,16 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
         name: uploadName,
         kind: entry.kind,
         mediaType,
-        sessionId,
+        sessionId: runSessionId,
         signal: ac.signal,
-        onProgress: (pct) => patchAttachment(localId, { progress: pct }),
+        onProgress: (pct) => {
+          if (ac.signal.aborted || sessionIdRef.current !== runSessionId) return
+          patchAttachment(localId, { progress: pct })
+        },
       })
-      if (ac.signal.aborted || !draftRef.current.attachments.some((x) => x.id === localId)) return
+      if (ac.signal.aborted || sessionIdRef.current !== runSessionId || !draftRef.current.attachments.some((x) => x.id === localId)) return
       rawBlobs.current.delete(localId)
+      void deleteDraftBlob(localId)
       patchAttachment(localId, {
         id: uploaded.id,
         name: uploaded.name,
@@ -184,10 +363,10 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
         error: undefined,
       })
     } catch (e) {
-      if (ac.signal.aborted || (isApiError(e) && e.code === 'E_ABORTED')) return
+      if (ac.signal.aborted || sessionIdRef.current !== runSessionId || (isApiError(e) && e.code === 'E_ABORTED')) return
       if (!draftRef.current.attachments.some((x) => x.id === localId)) return
-      const msg = isApiError(e) ? errText(t, e.code) : t('cx.att.uploadFailed')
-      patchAttachment(localId, { status: 'error', error: msg })
+      const msg = isApiError(e) ? errText(t, e.code, e.details) : t('cx.att.uploadFailed')
+      patchAttachment(localId, { status: 'error', progress: undefined, error: msg })
       toast(msg, { tone: 'danger' })
     } finally {
       if (uploadControllers.current.get(localId) === ac) uploadControllers.current.delete(localId)
@@ -206,27 +385,32 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
       for (const f of list) {
         const isImg = f.type.startsWith('image/')
         const limit = isImg ? MAX_LIVE_IMAGE : MAX_LIVE_FILE
-        if (f.size > limit) { toast(t('cx.att.tooBig', { name: f.name })); continue }
+        if (f.size > limit) { toast(t('cx.att.tooBig', { name: f.name }), { tone: 'danger' }); continue }
         const id = aid()
         const name = f.name || (isImg ? 'image' : 'file')
         const kind = isImg ? 'image' : 'file'
-        rawBlobs.current.set(id, { blob: f, kind, name, mediaType: f.type || 'application/octet-stream', isFile: isImg ? f : undefined })
+        const mediaType = f.type || 'application/octet-stream'
+        rawBlobs.current.set(id, { blob: f, kind, name, mediaType, isFile: isImg ? f : undefined })
+        void saveDraftBlob(id, { blob: f, kind, name, mediaType })
+        let preview: string | undefined
+        if (isImg && typeof URL.createObjectURL === 'function') {
+          preview = URL.createObjectURL(f)
+          ownedBlobUrls.current.add(preview)
+        }
         staged.push({
           id,
           name,
           kind,
-          mediaType: f.type || 'application/octet-stream',
+          mediaType,
           size: f.size,
-          ...(isImg ? { preview: URL.createObjectURL(f) } : {}),
+          ...(preview ? { preview } : {}),
           status: 'uploading',
           progress: 0,
         })
         toUpload.push(id)
       }
       if (staged.length) {
-        const nextDraft = { ...cur, attachments: [...cur.attachments, ...staged] }
-        draftRef.current = nextDraft
-        onDraft(nextDraft)
+        commitDraft({ ...cur, attachments: [...cur.attachments, ...staged] })
         for (const id of toUpload) void runLiveUpload(id)
       }
       return
@@ -235,11 +419,19 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     const next: UserAttachment[] = []
     for (const f of list) {
       const isImg = f.type.startsWith('image/')
-      if (isImg) { next.push({ id: aid(), name: f.name || 'image', kind: 'image', size: f.size, preview: URL.createObjectURL(f) }); continue }
-      if (f.size > MAX_FILE) { toast(t('cx.att.tooBig', { name: f.name })); continue }
+      if (isImg) {
+        const preview = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(f) : undefined
+        if (preview) ownedBlobUrls.current.add(preview)
+        next.push({ id: aid(), name: f.name || 'image', kind: 'image', size: f.size, ...(preview ? { preview } : {}) })
+        continue
+      }
+      if (f.size > MAX_FILE) { toast(t('cx.att.tooBig', { name: f.name }), { tone: 'danger' }); continue }
       next.push({ id: aid(), name: f.name, kind: 'file', size: f.size, content: await f.text().catch(() => '') })
     }
-    if (next.length) onDraft({ text, attachments: [...attachments, ...next] })
+    if (next.length) {
+      const latest = draftRef.current
+      commitDraft({ ...latest, attachments: [...latest.attachments, ...next] })
+    }
   }
 
   const addLivePaste = (s: string) => {
@@ -253,16 +445,15 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
       return
     }
     if (!isLiveUpload) {
-      onDraft({ ...cur, attachments: [...cur.attachments, { id, name, kind: 'paste', size: s.length, content: s }] })
+      commitDraft({ ...cur, attachments: [...cur.attachments, { id, name, kind: 'paste', size: s.length, content: s }] })
       return
     }
     rawBlobs.current.set(id, { blob, kind: 'paste', name, mediaType: 'text/plain' })
-    const nextDraft: Draft = {
+    void saveDraftBlob(id, { blob, kind: 'paste', name, mediaType: 'text/plain' })
+    commitDraft({
       ...cur,
       attachments: [...cur.attachments, { id, name, kind: 'paste', mediaType: 'text/plain', size: blob.size, content: s, status: 'uploading', progress: 0 }],
-    }
-    draftRef.current = nextDraft
-    onDraft(nextDraft)
+    })
     void runLiveUpload(id)
   }
 
@@ -270,16 +461,24 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     uploadControllers.current.get(att.id)?.abort()
     uploadControllers.current.delete(att.id)
     rawBlobs.current.delete(att.id)
+    void deleteDraftBlob(att.id)
     if (att.preview && att.preview.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+      ownedBlobUrls.current.delete(att.preview)
       URL.revokeObjectURL(att.preview)
     }
     const cur = draftRef.current
-    const nextDraft = { ...cur, attachments: cur.attachments.filter((x) => x.id !== att.id) }
-    draftRef.current = nextDraft
-    onDraft(nextDraft)
+    commitDraft({ ...cur, attachments: cur.attachments.filter((x) => x.id !== att.id) })
   }
 
-  const run = (e: Entry) => { set({ text: '' }); e.run() }
+  const releaseSentAttachments = (sent: UserAttachment[]) => {
+    for (const a of sent) {
+      if (a.preview) ownedBlobUrls.current.delete(a.preview)
+      void deleteDraftBlob(a.id)
+    }
+    rawBlobs.current.clear()
+  }
+
+  const run = (e: Entry) => { e.run() }
   const isLiteralCompact = (s: string) => /^\/compact$/i.test(s.trim())
   const hasUploading = attachments.some((a) => a.status === 'uploading')
   const hasUploadError = attachments.some((a) => a.status === 'error')
@@ -287,18 +486,65 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     const v = text.trim()
     if (isLiteralCompact(v) && !disabled) {
       if (!allowCompact) {
-        toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'))
+        toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'), { tone: 'danger' })
         return
       }
       set({ text: '' })
-      onCommand('compact')
+      if (runtime && onExecuteCommand) void onExecuteCommand('compact', '', [])
+      else onCommand('compact')
       return
     }
-    if (slash.length && !disabled) { run(slash[slashIdx] ?? slash[0]); return }
+    if (slash.length && !disabled) {
+      const chosen = slash[slashIdx] ?? slash[0]!
+      if (!(chosen.isSkill && v.slice(1).toLowerCase() === chosen.key.toLowerCase())) {
+        run(chosen)
+        return
+      }
+    }
+    if (v.startsWith('/') && !disabled) {
+      const inv = parseSlashInvocation(v)
+      if (inv) {
+        const lower = inv.command.toLowerCase()
+        const matched = commands?.find((c) => c.name.toLowerCase() === lower || c.aliases?.some((a) => a.toLowerCase() === lower))
+        const isSkillCmd = matched?.source === 'skill' || ((includeDocsSkills ?? !runtime) && SKILLS.some((s) => s.id === lower))
+        if (lower === 'stop') { set({ text: '' }); onCommand('stop'); return }
+        if (lower === 'new' && allowNew) { set({ text: '' }); onCommand('new'); return }
+        if (lower === 'compact' || matched?.modeAction === 'compact') {
+          if (!allowCompact) {
+            toast(t(busy ? 'cx.compact.busyUnavailable' : 'cx.compact.unavailable'), { tone: 'danger' })
+            return
+          }
+          set({ text: '' })
+          if (runtime && onExecuteCommand) void onExecuteCommand(matched?.name ?? inv.command, inv.args, [])
+          else onCommand('compact')
+          return
+        }
+        if (!isSkillCmd) {
+          if (onExecuteCommand) {
+            const canAttach = matched?.acceptsAttachments === true && attachments.length > 0
+            if (canAttach && (hasUploading || hasUploadError)) return
+            const passed = canAttach ? attachments : []
+            if (canAttach) {
+              releaseSentAttachments(passed)
+              commitDraft({ text: '', attachments: [] })
+            } else {
+              set({ text: '' })
+            }
+            void onExecuteCommand(matched?.name ?? inv.command, inv.args, passed)
+            return
+          }
+          if (!runtime && lower === 'plan') {
+            set({ text: '' })
+            onPrefs({ plan: !prefs.plan })
+            return
+          }
+        }
+      }
+    }
     if ((!v && !attachments.length) || disabled || hasUploading || hasUploadError) return
+    releaseSentAttachments(attachments)
     onSend(v, attachments, when ?? (busy && !canSteer ? 'after_turn' : undefined))
-    rawBlobs.current.clear()
-    onDraft({ text: '', attachments: [] })
+    commitDraft({ text: '', attachments: [] })
   }
   const canSend = !disabled && !hasUploading && !hasUploadError && (!!text.trim() || attachments.length > 0)
 
@@ -328,6 +574,36 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const demoEffort = engine.efforts ? <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select> : null
   const demoPermission = <select className="cx-select" aria-label={t('cx.pref.permission')} value={prefs.permission} onChange={(e) => { const v = e.target.value as PermissionMode; if (v === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: v }) }}>{PERMISSIONS.map((x) => <option key={x} value={x}>{t(`cx.perm.${x}`)}</option>)}</select>
   const demoPlan = <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
+  const planToggle = (
+    <button
+      type="button"
+      className={cx('cx-toggle cx-plan-badge', planActive && 'is-on is-active')}
+      aria-pressed={planActive}
+      data-plan-mode={planActive ? 'true' : undefined}
+      disabled={disabled}
+      onClick={() => {
+        if (runtime) onTogglePlan?.(!planActive)
+        else onPrefs({ plan: !prefs.plan })
+      }}
+    >
+      {t('cx.pref.plan')}
+    </button>
+  )
+  const modeSelect = runtime && modes && modes.length > 0 ? (
+    <select
+      className="cx-select cx-mode-badge"
+      aria-label={t('cx.pref.mode')}
+      value={modeId ?? ''}
+      disabled={disabled}
+      onChange={(e) => {
+        const nextMode = e.target.value
+        if (nextMode) onConfigure?.({ modeId: nextMode })
+      }}
+    >
+      {!modeId && <option value="">{t('cx.pref.mode')}</option>}
+      {modes.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+    </select>
+  ) : null
 
   /* Desktop bottom-right Cursor-style model / effort / context pill popover data. */
   const desktopModelId = runtime ? (liveModel ?? '') : (prefs.model ?? engine.models[0].id)
@@ -370,7 +646,19 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
 
   const lists = (<>
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
-      {slash.length > 0 && <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>{slash.map((c, i) => <li key={c.key} role="option" aria-selected={i === slashIdx}><button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}><code>/{c.key}</code><span>{c.label ?? t(c.labelKey)}</span></button></li>)}</ul>}
+      {slash.length > 0 && (
+        <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>
+          {slash.map((c, i) => (
+            <li key={c.key} role="option" aria-selected={i === slashIdx}>
+              <button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}>
+                <code>/{c.key}</code>
+                <span>{c.label ?? t(c.labelKey)}</span>
+                {c.hint ? <span className="faint cx-slash-hint">{c.hint}</span> : null}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
   </>)
   const quoteAndFiles = (<>
@@ -383,19 +671,12 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
         {attachments.length > 0 && (
           <div className="cx-att-row cx-att-draft">
             {attachments.map((a) => (
-              <span key={a.id} className={cx('cx-att-chip', a.status === 'uploading' && 'is-uploading', a.status === 'error' && 'is-error')} title={a.error || a.name}>
-                {a.preview ? <img src={a.preview} alt="" /> : <FileText size={13} aria-hidden />}
-                <span className="clamp-1">{a.name}</span>
-                {a.status === 'uploading' && <span className="cx-att-pct">{a.progress ?? 0}%</span>}
-                {a.status === 'error' && (
-                  <button type="button" className="cx-att-retry" aria-label={t('cx.att.retry')} title={a.error || t('cx.att.retry')} onClick={() => void runLiveUpload(a.id)}>
-                    <RotateCw size={12} aria-hidden />
-                  </button>
-                )}
-                <button type="button" aria-label={t('cx.att.remove', { name: a.name })} onClick={() => removeAttachment(a)}>
-                  <X size={12} aria-hidden />
-                </button>
-              </span>
+              <DraftAttachmentChip
+                key={a.id}
+                att={a}
+                onRetry={() => void runLiveUpload(a.id)}
+                onRemove={() => removeAttachment(a)}
+              />
             ))}
           </div>
         )}
@@ -404,12 +685,26 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
 <textarea ref={ta} className="chat-input" rows={1} value={text} disabled={disabled} aria-label={t('chat.input.label', { name })} placeholder={t('chat.workspace.placeholder')}
           onChange={(e) => set({ text: e.target.value })}
           onPaste={(e) => {
-            const files = Array.from(e.clipboardData.files); if (files.length) { if (attachDisabled) { e.preventDefault(); return }; e.preventDefault(); void addFiles(files); return }
-            const s = e.clipboardData.getData('text'); if (s.length > PASTE_AS_ATTACHMENT) { e.preventDefault(); addLivePaste(s) }
+            const files = Array.from(e.clipboardData.files)
+            if (files.length) {
+              e.preventDefault()
+              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+              void addFiles(files)
+              return
+            }
+            const s = e.clipboardData.getData('text')
+            if (s.length > PASTE_AS_ATTACHMENT) {
+              e.preventDefault()
+              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+              addLivePaste(s)
+            }
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return
-            if (slash.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
+            if (slash.length) {
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
+              if (e.key === 'Tab') { e.preventDefault(); run(slash[slashIdx] ?? slash[0]!); return }
+            }
             if (mention && !slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : mention.items.length - 1)) % mention.items.length); return }
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pickMention((mention.items[mentionIdx] ?? mention.items[0]).label); return }
@@ -439,15 +734,41 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
       ? (efforts.find((x) => x.id === effortValue) ? effortLabel(efforts.find((x) => x.id === effortValue)!) : '')
       : engine.efforts ? t(`cx.effort.${prefs.effort}`) : ''
     const permName = runtime ? runtime.permission : cli ? t(`cx.perm.${prefs.permission}`) : ''
-    const summary = [modelName, effortName, permName, !runtime && cli && prefs.plan ? t('cx.pref.plan') : ''].filter(Boolean).join(' · ')
+    const modeLabel = modeId && modes?.find((m) => m.id === modeId)?.label
+    const summary = [modelName, effortName, permName, planActive ? t('cx.pref.plan') : '', modeLabel && modeId !== 'plan' ? modeLabel : ''].filter(Boolean).join(' · ')
     const optRow = (label: string, control: ReactNode) => <div className="ph-opt-row"><span className="ph-opt-label">{label}</span><span className="ph-opt-control">{control}</span></div>
     return (
-      <div className="chat-composer cx-composer ph-composer">
+      <div className="chat-composer cx-composer ph-composer" data-plan-mode={planActive ? 'true' : undefined} data-mode={modeId ?? (planActive ? 'plan' : undefined)}>
         {lists}
         <div className="ph-input-row">
-          <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
-          <button type="button" className="ph-round" aria-label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.ph.attach')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled}><Plus size={22} strokeWidth={2} aria-hidden /></button>
+          <input
+            ref={file}
+            type="file"
+            multiple
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => {
+              const picked = e.target.files ? Array.from(e.target.files) : []
+              e.target.value = ''
+              if (picked.length) void addFiles(picked)
+            }}
+          />
+          <button
+            type="button"
+            className="ph-round"
+            aria-label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.ph.attach')}
+            title={attachReason || t('cx.ph.attach')}
+            aria-disabled={attachUnavailable || undefined}
+            onClick={() => {
+              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+              file.current?.click()
+            }}
+          >
+            <Plus size={22} strokeWidth={2} aria-hidden />
+          </button>
           <div className={cx('ph-field chat-box', text && 'has-text', drag && 'cx-drop')}>
+            {planActive && <span className="cx-plan-pill" data-plan-mode="true">{t('cx.pref.plan')}</span>}
             {quoteAndFiles}
             <div className="ph-field-row">
               {input}
@@ -473,6 +794,8 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
               {optRow(t('cx.ph.model'), modelSelect ?? <span className="ph-opt-static">{liveModel ?? '—'}</span>)}
               {effortSelect && optRow(t('cx.ph.effort'), effortSelect)}
               {permissionControl ? optRow(t('cx.ph.permission'), permissionControl) : runtime.permission ? optRow(t('cx.ph.permission'), <span className="ph-opt-static">{runtime.permission}</span>) : null}
+              {showPlanControl && optRow(t('cx.ph.plan'), planToggle)}
+              {modeSelect && optRow(t('cx.ph.mode'), modeSelect)}
             </> : <>
               {optRow(t('cx.ph.model'), demoModel)}
               {demoEffort && optRow(t('cx.ph.effort'), demoEffort)}
@@ -489,18 +812,55 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   }
 
   return (
-    <div className="chat-composer cx-composer" onDragOver={(e) => { if (attachDisabled) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }} onDragLeave={() => setDrag(false)}
-      onDrop={(e) => { e.preventDefault(); setDrag(false); if (!attachDisabled && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files) }}>
+    <div
+      className="chat-composer cx-composer"
+      data-plan-mode={planActive ? 'true' : undefined}
+      data-mode={modeId ?? (planActive ? 'plan' : undefined)}
+      onDragOver={(e) => { if (attachUnavailable) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }}
+      onDragLeave={() => setDrag(false)}
+      onDrop={(e) => {
+        e.preventDefault()
+        setDrag(false)
+        if (!e.dataTransfer.files.length) return
+        if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+        void addFiles(e.dataTransfer.files)
+      }}
+    >
       {lists}
       <div className={cx('chat-box', text && 'has-text', drag && 'cx-drop')}>
         {quoteAndFiles}
         {input}
         <div className="chat-box-row cx-box-row">
-          <input ref={file} type="file" multiple hidden onChange={(e) => { if (e.target.files) void addFiles(e.target.files); e.target.value = '' }} />
-          <IconButton icon={Plus} label={attachDisabled ? (attachDisabled + ' — ' + t('cx.att.add')) : t('cx.att.add')} title={attachDisabled || t('cx.att.add')} onClick={() => { if (!attachDisabled) file.current?.click() }} disabled={disabled || !!attachDisabled} />
+          <input
+            ref={file}
+            type="file"
+            multiple
+            className="sr-only"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => {
+              const picked = e.target.files ? Array.from(e.target.files) : []
+              e.target.value = ''
+              if (picked.length) void addFiles(picked)
+            }}
+          />
+          <IconButton
+            icon={Plus}
+            label={attachReason ? (attachReason + ' — ' + t('cx.att.add')) : t('cx.att.add')}
+            title={attachReason || t('cx.att.add')}
+            aria-disabled={attachUnavailable || undefined}
+            onClick={() => {
+              if (attachUnavailable) { toast(attachReason ?? t('cx.att.unavailableOffline'), { tone: 'danger' }); return }
+              file.current?.click()
+            }}
+          />
           {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
           {runtime ? (
-            permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null)
+            <>
+              {permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null)}
+              {showPlanControl && planToggle}
+              {modeSelect}
+            </>
           ) : cli ? (
             <>
               {demoPermission}

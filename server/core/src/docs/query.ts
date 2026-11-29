@@ -4,6 +4,8 @@ import type { DocRow } from './types.ts'
 import { detectPgvectorReady, vectorLiteral, type EmbeddingClient } from './embeddings.ts'
 
 const likeEscape = (s: string): string => s.replace(/[\\%_]/g, (m) => '\\' + m)
+/** Shared SQL predicate restricting queries to documents visible to agents (excludes `sealed/` and `agent_access='none'`). */
+export const AGENT_VISIBLE_DOC_SQL = "agent_access <> 'none' AND path <> 'sealed' AND path NOT LIKE 'sealed/%'"
 export type DocMeta = Omit<DocRow, 'body'>
 const META = 'path, session, lang, revision, body_hash, created_at, updated_at'
 
@@ -25,7 +27,7 @@ export async function listDocs(q: Queryable, o: ListOpts = {}): Promise<{ docs: 
   if (o.prefix) { args.push(likeEscape(o.prefix) + '%'); where.push(`path LIKE $${String(args.length)} ESCAPE '\\'`) }
   if (o.lang) { args.push(o.lang); where.push(`lang = $${String(args.length)}`) }
   if (o.after !== undefined) { args.push(o.after); where.push(`path > $${String(args.length)}`) }
-  if (o.excludeSealed) { where.push(`agent_access <> 'none' AND path NOT LIKE 'sealed/%'`) }
+  if (o.excludeSealed) { where.push(AGENT_VISIBLE_DOC_SQL) }
   args.push(limit + 1)
   const r = await q.query<DocMeta>(`SELECT ${META} FROM documents ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY path COLLATE "C" LIMIT $${String(args.length)}`, args)
   const more = r.rows.length > limit
@@ -98,7 +100,7 @@ function filterClause(startIndex: number, o: Pick<SearchOpts, 'prefix' | 'lang' 
     filt.push(`AND lang = $${String(idx)}`)
   }
   if (o.excludeSealed) {
-    filt.push(`AND agent_access <> 'none' AND path NOT LIKE 'sealed/%'`)
+    filt.push(`AND ${AGENT_VISIBLE_DOC_SQL}`)
   }
   return { sql: filt.join(' '), args }
 }

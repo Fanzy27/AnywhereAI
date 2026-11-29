@@ -1,0 +1,130 @@
+/**
+ * Top 38px context header inside desktop Conversation (Feature 20):
+ *  - Project Bot view: Quiet Cat avatar + BotName · Device: …/Root · [Shield] scope · [Doc] · [+ New Session]
+ *  - Project Child Session view: 📁 ProjectName › Title · Agent @ Device · [Back to Project Bot | Plain-dir badge]
+ */
+import { FileText, Folder, Plus, Shield } from 'lucide-react'
+import type { Agent, Device, ProjectView, Session } from '../../data/types'
+import type { PageProps } from '../../App'
+import { BotAvatar } from '../../ui'
+import { useT } from '../../lib/i18n'
+import { basenameOfPath } from '../../lib/api/projects'
+import { sessionTitle } from './sessionTitle'
+
+export function ProjectContextBar({
+  botProject,
+  ownerProject,
+  session,
+  agent,
+  devices,
+  go,
+  onNewProjectSession,
+  onOpenProjectSettings,
+}: {
+  botProject?: ProjectView
+  ownerProject?: ProjectView
+  session: Session
+  agent: Agent
+  devices: readonly Device[]
+  go: PageProps['go']
+  onNewProjectSession: (project: ProjectView) => void
+  onOpenProjectSettings: (project: ProjectView) => void
+}) {
+  const t = useT()
+
+  if (botProject) {
+    const dev = devices.find((d) => d.id === botProject.deviceId)
+    const devName = botProject.deviceName ?? dev?.name ?? botProject.deviceId
+    const rootTail = basenameOfPath(botProject.rootPath)
+    const docScope = botProject.docPath
+      ? t('projects.ctx.scopeDocWrite')
+      : t('projects.ctx.scopeTodoOnly')
+
+    return (
+      <header className="chat-ctx-bar" aria-label={botProject.name}>
+        <div className="chat-ctx-left">
+          <BotAvatar agent={agent} size={17} />
+          <span className="chat-ctx-title">{agent.name}</span>
+          <span className="chat-ctx-sep" aria-hidden>·</span>
+          <span className="chat-ctx-path" title={`${devName}: ${botProject.rootPath}`}>
+            {devName}: …/{rootTail}
+          </span>
+          <span className="chat-ctx-shield">
+            <Shield size={12} strokeWidth={1.75} aria-hidden />
+            <span>{t('projects.ctx.shieldLine', { docScope })}</span>
+          </span>
+        </div>
+        <div className="chat-ctx-right">
+          {botProject.docPath && (
+            <button
+              type="button"
+              className="chat-ctx-btn"
+              onClick={() => go('docs', botProject.docPath!)}
+              title={botProject.docPath}
+            >
+              <FileText size={13} strokeWidth={1.75} aria-hidden />
+              <span className="chat-ctx-btn-doc">{botProject.docPath}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="chat-ctx-btn"
+            onClick={() => onNewProjectSession(botProject)}
+          >
+            <Plus size={13} strokeWidth={1.9} aria-hidden />
+            <span>{t('chat.new.button')}</span>
+          </button>
+        </div>
+      </header>
+    )
+  }
+
+  if (ownerProject) {
+    const dev = devices.find((d) => d.id === ownerProject.deviceId)
+    const devName = ownerProject.deviceName ?? dev?.name ?? agent.deviceName ?? ownerProject.deviceId
+    const title = sessionTitle(session.title, t)
+    const onProjectClick = () => {
+      if (ownerProject.hasBot && ownerProject.botSessionId) {
+        go('chat', ownerProject.botSessionId)
+      } else {
+        onOpenProjectSettings(ownerProject)
+      }
+    }
+
+    return (
+      <header className="chat-ctx-bar" aria-label={ownerProject.name}>
+        <div className="chat-ctx-left">
+          <button
+            type="button"
+            className="chat-ctx-proj-crumb"
+            onClick={onProjectClick}
+            title={ownerProject.rootPath}
+          >
+            <Folder size={13} strokeWidth={1.75} aria-hidden />
+            <span>{ownerProject.name}</span>
+          </button>
+          <span className="chat-ctx-sep" aria-hidden>›</span>
+          <span className="chat-ctx-title">{title}</span>
+          <span className="chat-ctx-meta">
+            · {agent.name}{devName ? ` @ ${devName}` : ''}
+          </span>
+        </div>
+        <div className="chat-ctx-right">
+          {ownerProject.hasBot && ownerProject.botSessionId ? (
+            <button
+              type="button"
+              className="chat-ctx-btn"
+              onClick={() => go('chat', ownerProject.botSessionId!)}
+            >
+              {t('projects.ctx.backToKeeper')}
+            </button>
+          ) : (
+            <span className="chat-ctx-plain-note">{t('projects.ctx.plainBadge')}</span>
+          )}
+        </div>
+      </header>
+    )
+  }
+
+  return null
+}

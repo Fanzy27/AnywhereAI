@@ -15,6 +15,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, TestDevice, nodeHello, type Env } from './helpers.ts'
 import { PeriodicReportRunner, REPORTER_BOT_NAME, REPORTER_BOT_TOOLS } from '../src/reports/runner.ts'
+import { buildReportHandoffWakeText } from '../src/reports/prompts.ts'
 import { ProactiveScheduler } from '../src/chief/proactive.ts'
 import { localDayStart } from '../src/digest/daily.ts'
 
@@ -122,6 +123,8 @@ test('same-day morning -> evening -> daily_digest share ONE worker session; repo
   assert.ok(m.workerSessionId)
   assert.equal(openedSessions.at(-1)?.['worker'], true)
   assert.match(deliveredMessages.at(-1)!.text, /严格只读，不要修改任何文档/)
+  assert.match(deliveredMessages.at(-1)!.text, /200–450 字/)
+  assert.doesNotMatch(deliveredMessages.at(-1)!.text, /session_outline\(session\)/, 'morning_brief must not prompt full session transcript drilldown')
 
   // Duplicate dispatch is idempotent
   const mDup = await runner.dispatchReport({ reportKind: 'morning_brief', date: '2026-11-30', timezone: 'Asia/Shanghai' })
@@ -179,7 +182,8 @@ test('same-day morning -> evening -> daily_digest share ONE worker session; repo
   assert.equal(ddDel2.ok, true)
   assert.equal(ddDel2.already_delivered, true)
 
-  // Verify the enqueued chief_wakes row preserved >14k rich handoff AND includes [[worker:...|...]] chip
+  // Verify the enqueued chief_wakes row preserved >14k rich handoff, carries [[worker:...]] chip,
+  // enforces concise presentation, and avoids duplicating key_highlights/follow_ups when handoff is substantive.
   const wakeRow = (await env.db.query<{ kind: string; text: string; hidden: boolean; payload: Record<string, unknown> }>(
     `SELECT kind, text, hidden, payload FROM chief_wakes WHERE id=$1`,
     [ddDel.wake_id],
@@ -189,6 +193,20 @@ test('same-day morning -> evening -> daily_digest share ONE worker session; repo
   assert.equal(wakeRow.hidden, true)
   assert.ok(wakeRow.text.includes('TAIL_RICH_HANDOFF_OK'), 'rich >14k handoff must NOT be truncated at 12k')
   assert.ok(wakeRow.text.includes(`[[worker:${m.workerSessionId}|`), 'wake must carry worker chip link')
+  assert.match(wakeRow.text, /250–600 字/)
+  assert.match(wakeRow.text, /主动精简与去重/)
+  assert.ok(wakeRow.text.includes('确认月报默认时间 20:30'), 'needs_user_decision stays surfaced for actionability')
+  assert.ok(!wakeRow.text.includes('无损压缩上线'), 'key_highlights must not be duplicated into wake when handoff_markdown is substantive')
+  assert.ok(!wakeRow.text.includes('观察线上运行'), 'follow_ups must not be duplicated into wake when handoff_markdown is substantive')
+
+  // Metadata arrays are still persisted intact in periodic_report_runs.meta
+  const runMeta = (await env.db.query<{ meta: { key_highlights: string[]; follow_ups: string[]; needs_user_decision: string[] } }>(
+    `SELECT meta FROM periodic_report_runs WHERE id=$1`,
+    [dd.runId],
+  )).rows[0]?.meta
+  assert.deepEqual(runMeta?.key_highlights, ['无损压缩上线', '报告员 worker 隔离'])
+  assert.deepEqual(runMeta?.follow_ups, ['观察线上运行'])
+  assert.deepEqual(runMeta?.needs_user_decision, ['确认月报默认时间 20:30'])
 
   // Verify /api/v1/reports/workers?doc_path=... works for BOTH the journal AND the synced project doc
   const byJournal = await env.http('GET', '/api/v1/reports/workers?doc_path=journal/2026/11/2026-11-30')
@@ -292,4 +310,39 @@ test('ProactiveScheduler falls back to legacy wakes.enqueue when AA_REPORT_WORKE
     `SELECT kind, dedupe_key FROM chief_wakes WHERE kind='monthly_review' AND dedupe_key='brief:2026-11:monthly'`,
   )).rows[0]
   assert.ok(moWake, 'monthly_review should enqueue via fallback when AA_REPORT_WORKER_SESSIONS=false')
+})
+
+test('buildReportHandoffWakeText falls back to keyHighlights/followUps only when handoffMarkdown is sparse (<80 chars)', () => {
+  const sparse = buildReportHandoffWakeText({
+    runId: 'rpt_sparse',
+    reportKind: 'daily_digest',
+    periodKey: '2026-11-29',
+    workerSessionId: 'ses_w_sparse',
+    headline: '完成核心修复',
+    handoffMarkdown: '已完成今日日报整理。',
+    docsUpdated: [{ path: 'journal/2026/11/2026-11-29', title: '2026-11-29 日记' }],
+    keyHighlights: ['修复了日报过长问题'],
+    followUps: ['明天观察线上效果'],
+    needsUserDecision: ['是否现在发版'],
+  })
+  assert.ok(sparse.includes('修复了日报过长问题'), 'sparse handoff should surface keyHighlights as fallback')
+  assert.ok(sparse.includes('明天观察线上效果'), 'sparse handoff should surface followUps as fallback')
+  assert.ok(sparse.includes('是否现在发版'))
+
+  const normal = buildReportHandoffWakeText({
+    runId: 'rpt_normal',
+    reportKind: 'weekly_review',
+    periodKey: '2026-W48',
+    workerSessionId: 'ses_w_normal',
+    headline: '本周完成收口',
+    handoffMarkdown: '**本周主线**：完成定期报告链路瘦身与去重，并完成全量回归测试验证。关键成果包括精简早间简报与日报篇幅、消除转交字段重复，详细记录见 [[journal/2026/2026-W48|2026-W48 周复盘]]。',
+    docsUpdated: [{ path: 'journal/2026/2026-W48', title: '2026-W48 周复盘' }],
+    keyHighlights: ['重复高亮内容'],
+    followUps: ['重复跟进内容'],
+    needsUserDecision: ['确认下周主线'],
+  })
+  assert.match(normal, /400–800 字/)
+  assert.ok(!normal.includes('重复高亮内容'), 'substantive handoff must not duplicate keyHighlights')
+  assert.ok(!normal.includes('重复跟进内容'), 'substantive handoff must not duplicate followUps')
+  assert.ok(normal.includes('确认下周主线'), 'needsUserDecision remains visible with dedupe hint')
 })

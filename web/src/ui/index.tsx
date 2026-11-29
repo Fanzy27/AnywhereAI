@@ -85,7 +85,7 @@ export function Segmented<T extends string>({ value, options, onChange, label }:
   )
 }
 export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return <button className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />
+  return <button type="button" className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />
 }
 export function Check_({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
   return <button className="check" role="checkbox" aria-checked={checked} aria-label={label} onClick={onChange}>{checked && <Check size={14} strokeWidth={3} aria-hidden />}</button>
@@ -175,7 +175,7 @@ export function Toasts({ items, onDismiss }: { items: { id: number; text: string
   return (
     <div className="toasts" role="status" aria-live="polite">
       {items.map((x) => (
-        <div key={x.id} className={cx('toast', x.tone === 'ok' && 'toast-ok')}>
+        <div key={x.id} className={cx('toast', x.tone === 'ok' && 'toast-ok', x.tone === 'danger' && 'toast-danger')}>
           <span className="grow">{x.text}</span>
           {x.undo && <button onClick={() => { x.undo!(); onDismiss(x.id) }}>{t('common.undo')}</button>}
         </div>

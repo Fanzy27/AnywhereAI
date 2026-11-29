@@ -1,29 +1,168 @@
 /**
  * Wake-up notifications of the extraction pipeline. Own work.
  * A task candidate is handed to Anywhere (the Super Agent) and wakes it so that Anywhere reads relevant Vault
- * documents for full context first, then decides whether to add a todo, execute it directly, or propose delegating
- * it to another agent.
+ * documents for full context first, then decides whether to delegate to a Managed Project Bot, add a todo,
+ * execute directly, or propose delegating to another agent.
  */
-import type { Candidate } from '@anywhereai/protocol'
+import type { Candidate, CandidateKind, PolicyLevel, TaskUrgency } from '@anywhereai/protocol'
+import type { Db } from '../db/pool.ts'
 import type { ChiefEvents } from '../chief/events.ts'
+
+/** High-precision production emergency detector used as a fallback when Monitor omits `urgency="critical"`. */
+const EMERGENCY_RE = /\b(sev-?1|p0|production\s+down|outage|security\s+breach)\b|生产故障|核心故障|线上故障|安全入侵/i
+
+function resolveTaskUrgency(candidate: Candidate, payload: { goal?: unknown; urgency?: unknown }): TaskUrgency {
+  const raw = typeof payload.urgency === 'string' ? payload.urgency.trim().toLowerCase() : ''
+  if (raw === 'critical' || raw === 'urgent') return raw
+  const goalText = typeof payload.goal === 'string' ? payload.goal : ''
+  if (candidate.confidence >= 0.85 && EMERGENCY_RE.test(`${candidate.title}\n${goalText}`)) {
+    return 'critical'
+  }
+  return 'normal'
+}
 
 /** Emit one `task_candidate` wake event (batched by the bridge, deduped by candidate id on the consumer side). */
 export function emitTaskCandidate(events: ChiefEvents | undefined, candidate: Candidate, sourceName?: string): void {
   if (events === undefined) return
-  const payload = (candidate.payload ?? {}) as { goal?: unknown }
-  const goal = typeof payload.goal === 'string' && payload.goal.trim() !== '' && payload.goal.trim() !== candidate.title.trim()
-    ? `；目标：${payload.goal.trim().slice(0, 120)}`
+  const payload = (candidate.payload ?? {}) as { goal?: unknown; urgency?: unknown; project?: unknown }
+  const goalText = typeof payload.goal === 'string' ? payload.goal.trim() : ''
+  const goal = goalText !== '' && goalText !== candidate.title.trim()
+    ? `；目标：${goalText.slice(0, 120)}`
     : ''
   const src = sourceName === undefined ? '' : `（来源：${sourceName}）`
+  const urgency = resolveTaskUrgency(candidate, payload)
+  const project = typeof payload.project === 'string' && payload.project.trim() !== '' ? payload.project.trim() : undefined
   const summary = [
     `监控员提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
     '请调用 candidates_pending 一次看完当前所有待处理候选与证据（若该候选已处理或列表为空，简短带过勿重复展开；必要时用 source_query 补看前后消息）；',
-    '【决策前必须先查文档库】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档（如 inbox/tasks、projects/、people/、knowledge/），核实是否与用户相关、已有进度及是否重复；',
-    '再决定：加入待办（candidate_to_todo(..., apply=true) 或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（含复杂知识/文档沉淀，完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
+    '【决策前必须先查文档库与托管项目】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档，核实是否与用户相关、已有进度及是否重复；',
+    '若归属看板中的托管项目（Managed Projects），优先调用 project_dispatch(project, goal, done_when, context, candidate=候选id, request_id) 交给项目管家判断与路由（高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})），切勿绕过管家直改其项目文档或重复 agent_send；',
+    '非托管/个人事项再决定：加入待办（candidate_to_todo(..., apply=true) 或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
   ].join('').slice(0, 1_000)
   events.emit({
     kind: 'task_candidate',
     summary,
-    details: { candidateId: candidate.id, sourceId: candidate.sourceId, kind: candidate.kind, confidence: candidate.confidence },
+    details: {
+      candidateId: candidate.id,
+      sourceId: candidate.sourceId,
+      ...(sourceName !== undefined ? { sourceName } : {}),
+      kind: candidate.kind,
+      confidence: candidate.confidence,
+      urgency,
+      ...(project !== undefined ? { project } : {}),
+      text: `${candidate.title}${goalText ? ' ' + goalText : ''}`.slice(0, 500),
+    },
   })
+}
+
+export interface PendingPatchHandoffCandidate {
+  id: string
+  kind: CandidateKind
+  title: string
+  confidence: number
+  sourceId: string
+  status: string
+  payload: Record<string, unknown>
+  ruleLevel: PolicyLevel
+  threshold: number
+  blockedReason?: string | undefined
+}
+
+/**
+ * Zero-flood RC-4 safety net: emit at most ONE deduplicated `task_candidate` wake for a window when:
+ *   1) the window emitted 0 `task` candidates (prevents double-waking Chief),
+ *   2) the source's resolved rule authorizes autonomous handling (`ruleLevel` is `auto_append` or `auto_all` —
+ *      strictly NEVER fires under `conservative` / `approve` / `off`),
+ *   3) at least one high-confidence (`>= threshold`) pending `doc_patch` fell back to `approve` solely because
+ *      `op` is `replace_text`/`set_field` OR its target `path` belongs to an active Managed Project's `doc_path`.
+ */
+export async function maybeEmitPendingPatchHandoff(
+  db: Db,
+  events: ChiefEvents | undefined,
+  opts: {
+    windowId: string
+    sourceId: string
+    sourceName?: string | undefined
+    hasTaskCandidate: boolean
+    pendingPatches: PendingPatchHandoffCandidate[]
+  },
+): Promise<boolean> {
+  if (events === undefined || opts.hasTaskCandidate || opts.pendingPatches.length === 0) return false
+
+  const managedRows = (await db.query<{ id: string; slug: string; name: string; doc_path: string }>(
+    `SELECT id, slug, name, doc_path FROM projects
+      WHERE bot_agent_id IS NOT NULL AND status <> 'archived' AND doc_path IS NOT NULL`,
+  ).catch(() => ({ rows: [] as Array<{ id: string; slug: string; name: string; doc_path: string }> }))).rows
+
+  const policyRow = (await db.query<{ default_level: string; rules: Array<{ level?: string }> | null }>(
+    `SELECT default_level, rules FROM extraction_policies WHERE source_id = $1`,
+    [opts.sourceId],
+  ).catch(() => ({ rows: [] as Array<{ default_level: string; rules: Array<{ level?: string }> | null }> }))).rows[0]
+  const sourceAllowsAuto =
+    policyRow !== undefined &&
+    policyRow.default_level !== 'off' &&
+    (policyRow.default_level === 'auto_append' ||
+      policyRow.default_level === 'auto_all' ||
+      (Array.isArray(policyRow.rules) &&
+        policyRow.rules.some((r) => r?.level === 'auto_append' || r?.level === 'auto_all')))
+
+  const matchManagedProject = (path: string | undefined): { id: string; slug: string; name: string; doc_path: string } | undefined => {
+    if (!path) return undefined
+    const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').replace(/\.md$/i, '')
+    return managedRows
+      .filter((p) => norm === p.doc_path || norm.startsWith(p.doc_path + '/'))
+      .sort((a, b) => b.doc_path.length - a.doc_path.length)[0]
+  }
+
+  const eligible: Array<{
+    cand: PendingPatchHandoffCandidate
+    managed: { id: string; slug: string; name: string; doc_path: string } | undefined
+    isInPlaceOp: boolean
+    targetPath: string | undefined
+  }> = []
+
+  for (const c of opts.pendingPatches) {
+    if (c.status !== 'pending' || c.kind !== 'doc_patch') continue
+    if (c.confidence < c.threshold) continue
+    const target = c.payload['target'] as { path?: unknown } | undefined
+    const patch = c.payload['patch'] as { op?: unknown } | undefined
+    const targetPath = typeof target?.path === 'string' ? target.path : undefined
+    const op = typeof patch?.op === 'string' ? patch.op : undefined
+    const isInPlaceOp = op === 'replace_text' || op === 'set_field'
+    const managed = matchManagedProject(targetPath)
+    const ruleAuto = c.ruleLevel === 'auto_append' || c.ruleLevel === 'auto_all'
+    // In-place ops require the matched zone rule to allow auto; Managed Project targets also fire on
+    // `daily`-style sources (which have auto rules elsewhere while keeping `project` zone out of silent auto-apply),
+    // but NEVER under `conservative` (zero auto rules) or `off`.
+    const allowed = (isInPlaceOp && ruleAuto) || (managed !== undefined && (ruleAuto || sourceAllowsAuto))
+    if (!allowed) continue
+    eligible.push({ cand: c, managed, isInPlaceOp, targetPath })
+  }
+
+  if (eligible.length === 0) return false
+  eligible.sort((a, b) => Number(b.managed !== undefined) - Number(a.managed !== undefined) || b.cand.confidence - a.cand.confidence)
+  const top = eligible[0]!
+  const src = opts.sourceName ? `（来源：${opts.sourceName}）` : ''
+  const hint = top.managed
+    ? `目标属于托管项目「${top.managed.name}」（${top.managed.id} / ${top.managed.slug}），请优先调用 project_dispatch(project="${top.managed.id}", ..., candidate="${top.cand.id}", request_id=...) 交给项目管家落地。`
+    : `该候选涉及原地修改（${top.targetPath ?? '文档'}），请查阅文档库上下文后用原生工具安全更新（待办完成用 state=review，勿改 - [x]），或经用户确认。`
+  const summary = `监控员提交待处理文档变更候选 ${top.cand.id}「${top.cand.title}」${src}（未能自动应用，共 ${String(eligible.length)} 条）。请调用 candidates_pending 核对证据与上下文；${hint}`.slice(0, 1_000)
+
+  events.emit({
+    kind: 'task_candidate',
+    summary,
+    details: {
+      candidateId: top.cand.id,
+      windowId: opts.windowId,
+      sourceId: opts.sourceId,
+      ...(opts.sourceName !== undefined ? { sourceName: opts.sourceName } : {}),
+      kind: top.cand.kind,
+      confidence: top.cand.confidence,
+      urgency: 'normal',
+      ...(top.managed !== undefined ? { project: top.managed.id } : {}),
+      handoffDedupeKey: `doc_patch_handoff:${opts.windowId}`,
+      text: top.cand.title.slice(0, 500),
+    },
+  })
+  return true
 }

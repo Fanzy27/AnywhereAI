@@ -2,10 +2,15 @@
  * Hub wire shapes -> the UI types in data/types.ts. Pure functions (no React, no zod), unit-tested by scripts/live-api.mjs.
  * Hub shapes: GET /devices, /agents, /sessions (server/core/src/http/server.ts); SessionMeta in packages/protocol/src/session.ts.
  */
-import type { Agent, AgentState, Device, DeviceState, InboxItem, Platform, Session, Task, TaskState, Tier } from '../../data/types'
-import type { SessionMeta } from './protocol'
+import type {
+  Agent, AgentState, Device, DeviceState, InboxItem, McpEligibleAgent, Platform,
+  ProjectAutonomyMode, ProjectBoard, ProjectPermission, ProjectPin, ProjectStats, ProjectStatus, ProjectStatusMeta, ProjectView,
+  Session, Task, TaskState, Tier,
+} from '../../data/types'
+import type { AgentModeDecl, SessionMeta, SlashCommandDecl } from './protocol'
 import { inboxItemKey, type InboxPending } from './inbox'
 import { candidateCardsOf, failedTaskCandidatesOf, type ExtractionInboxData } from './extraction'
+import { filterEligibleMcpBots, type HubBotEntry } from './mcp'
 
 const PLATFORMS: readonly Platform[] = ['macos', 'windows', 'linux', 'android', 'ios', 'web']
 /** Tool tiers a device may declare in `node.hello`; anything else is dropped instead of being shown as a guess. */
@@ -23,13 +28,13 @@ export interface HubDeviceMeta {
   remoteHome?: string
   [k: string]: unknown
 }
-export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; compact?: boolean; steer?: boolean } }
+export interface HubAgent { id: string; deviceId: string; deviceName: string; deviceOnline: boolean; deviceMeta?: HubDeviceMeta; kind: string; name?: string; role?: string; projectId?: string; state: string; defaultPermission?: 'read' | 'write' | 'full'; engine?: { runtime?: string; version?: string; model?: string }; capabilities?: { fork?: 'native' | 'snapshot' | 'none'; compact?: boolean; steer?: boolean; commands?: boolean; skills?: boolean; planMode?: boolean } }
 /** `presence` / `tools` / `meta` are what the device declared in `node.hello` (GET /devices passes them through). */
 export interface HubDevice { id: string; name: string; platform: string; createdAt: number; revoked: boolean; online: boolean; role?: 'device' | 'client'; clientKind?: string; lastUsedAt?: number; presence?: { state?: string; lastActivityAt?: number; focusApp?: string; battery?: number; active?: boolean } | null; tools?: { name?: string; tier?: string; description?: string }[]; agents: unknown[]; meta?: HubDeviceMeta }
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
-export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow' }
+export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin }
 export type MappedSession = Session & SessionExtras
 
 /** Declared tools as the UI `Device` can hold them (`{name, tier}`); unknown/blank entries are dropped. */
@@ -64,11 +69,21 @@ const READINESS: Record<string, AgentState> = { ready: 'idle', busy: 'working', 
 /** Agent identifiers in the protocol are unique within a device. UI identifiers span devices. */
 export const uiAgentId = (deviceId: string | null | undefined, agentId: string): string => deviceId ? `${deviceId}:${agentId}` : agentId
 export const wireAgentId = (deviceId: string, uiId: string): string => uiId.startsWith(deviceId + ':') ? uiId.slice(deviceId.length + 1) : uiId
+/** Resolve raw wire agent ID for MCP binding endpoints (never send `deviceId:agentId`). */
+export const mcpWireAgentId = (agent: { id: string; deviceId?: string | null }): string =>
+  agent.deviceId ? wireAgentId(agent.deviceId, agent.id) : agent.id
+
+export type { HubBotEntry }
+export function mapMcpEligibleAgents(bots: readonly HubBotEntry[], monitorAgentId?: string | null): McpEligibleAgent[] {
+  return filterEligibleMcpBots(bots, monitorAgentId)
+}
 export function mapAgent(a: HubAgent): Agent {
   const rt = a.engine?.runtime ?? 'agent'
   const kind: Agent['kind'] = a.kind === 'device-bot' ? 'device-bot' : a.kind === 'external' ? 'external' : a.kind === 'server-bot' ? 'server-bot' : a.kind === 'super' ? 'super' : 'cli'
+  const fallbackRole = [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' ')
   return {
-    id: uiAgentId(a.deviceId, a.id), name: a.name ?? rt, role: [a.deviceName, rt, a.engine?.version].filter(Boolean).join(' '), kind, deviceId: a.deviceId, ...(a.deviceName ? { deviceName: a.deviceName } : {}),
+    id: uiAgentId(a.deviceId, a.id), name: a.name ?? rt, role: a.role ?? fallbackRole, kind, deviceId: a.deviceId, ...(a.deviceName ? { deviceName: a.deviceName } : {}),
+    ...(a.projectId ? { projectId: a.projectId } : {}),
     // Older/partial `/agents` payloads omit deviceOnline; only an explicit false means offline.
     state: a.deviceOnline === false ? 'offline' : (READINESS[a.state] ?? 'idle'),
     ...(a.defaultPermission ? { defaultPermission: a.defaultPermission } : {}),
@@ -78,6 +93,9 @@ export function mapAgent(a: HubAgent): Agent {
     ...(a.capabilities?.fork ? { fork: a.capabilities.fork } : {}),
     ...(a.capabilities?.compact !== undefined ? { compact: a.capabilities.compact } : {}),
     ...(a.capabilities?.steer !== undefined ? { steer: a.capabilities.steer } : {}),
+    ...(a.capabilities?.commands !== undefined ? { commands: a.capabilities.commands } : {}),
+    ...(a.capabilities?.skills !== undefined ? { skills: a.capabilities.skills } : {}),
+    ...(a.capabilities?.planMode !== undefined ? { planMode: a.capabilities.planMode } : {}),
   }
 }
 
@@ -85,12 +103,19 @@ export function mapAgent(a: HubAgent): Agent {
 export function mapSession(s: SessionMeta): MappedSession {
   return {
     id: s.id, agentId: uiAgentId(s.deviceId, s.agentId), title: s.title ?? '', ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.engineRef ? { engineRef: s.engineRef } : {}),
-    noProject: s.noProject ?? false, state: s.state, startedBy: s.startedBy, writes: s.writes, permissionMode: s.permissionMode ?? (s.writes ? 'write' : 'read'), ...(s.taskId ? { taskId: s.taskId } : {}),
+    noProject: s.noProject ?? false,
+    ...(s.projectId !== undefined ? { projectId: s.projectId } : {}),
+    ...(s.projectPin ? { projectPin: s.projectPin } : {}),
+    state: s.state, startedBy: s.startedBy, writes: s.writes, permissionMode: s.permissionMode ?? (s.writes ? 'write' : 'read'), ...(s.taskId ? { taskId: s.taskId } : {}),
     lastAt: iso(s.lastAt ?? s.createdAt), ...(s.queued ? { queued: s.queued } : {}),
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),
     ...(s.privacy ? { privacy: s.privacy } : {}),
     ...(s.lastPreview && (!s.privacy || s.privacy === 'normal') ? { lastPreview: s.lastPreview } : {}),
+    ...(s.planMode !== undefined ? { planMode: s.planMode } : {}),
+    ...(s.modeId ? { modeId: s.modeId } : {}),
+    ...(Array.isArray(s.availableModes) ? { availableModes: s.availableModes } : {}),
+    ...(Array.isArray(s.commands) ? { commands: s.commands } : {}),
   }
 }
 
@@ -271,4 +296,154 @@ export function mapLiveInbox(pending: readonly InboxPending[], ext: ExtractionIn
     })
   }
   return out
+}
+
+const PROJECT_STATUSES: readonly ProjectStatus[] = ['active', 'paused', 'archived']
+const PROJECT_PERMS: readonly ProjectPermission[] = ['read', 'write', 'full']
+const PROJECT_AUTONOMY: readonly ProjectAutonomyMode[] = ['ask_all', 'auto_low_risk', 'auto_all']
+const PROJECT_PINS: readonly ProjectPin[] = ['auto', 'manual', 'detached']
+const PROJECT_TIERS = new Set(['none', 'read', 'act'])
+
+function mapProjectStats(raw: unknown): ProjectStats | undefined {
+  if (!isObj(raw)) return undefined
+  return {
+    totalSessions: Math.max(0, Math.trunc(num(raw.totalSessions) ?? 0)),
+    runningSessions: Math.max(0, Math.trunc(num(raw.runningSessions) ?? 0)),
+    waitingSessions: Math.max(0, Math.trunc(num(raw.waitingSessions) ?? 0)),
+    pendingApprovals: Math.max(0, Math.trunc(num(raw.pendingApprovals) ?? 0)),
+  }
+}
+
+function mapStatusMeta(raw: unknown): ProjectStatusMeta {
+  if (!isObj(raw)) return {}
+  const out: ProjectStatusMeta = {}
+  if (typeof raw.focus === 'string') out.focus = raw.focus
+  if (Array.isArray(raw.blockers)) out.blockers = raw.blockers.filter((x): x is string => typeof x === 'string')
+  if (Array.isArray(raw.nextSteps)) out.nextSteps = raw.nextSteps.filter((x): x is string => typeof x === 'string')
+  if (typeof raw.updatedBy === 'string') out.updatedBy = raw.updatedBy
+  if (num(raw.updatedAt) !== undefined) out.updatedAt = num(raw.updatedAt)!
+  return out
+}
+
+/** Defensive ProjectView mapper from Hub HTTP JSON. Drops malformed records cleanly. */
+export function mapProjectView(raw: unknown): ProjectView | null {
+  if (!isObj(raw)) return null
+  const id = str(raw.id), name = str(raw.name), slug = str(raw.slug), deviceId = str(raw.deviceId), rootPath = str(raw.rootPath)
+  if (!id || !name || !slug || !deviceId || !rootPath) return null
+  const statusRaw = str(raw.status)
+  const status: ProjectStatus = statusRaw && (PROJECT_STATUSES as readonly string[]).includes(statusRaw) ? (statusRaw as ProjectStatus) : 'active'
+  const permRaw = str(raw.defaultPermission)
+  const defaultPermission: ProjectPermission = permRaw && (PROJECT_PERMS as readonly string[]).includes(permRaw) ? (permRaw as ProjectPermission) : 'write'
+  const autoRaw = str(raw.autonomyMode)
+  const autonomyMode: ProjectAutonomyMode = autoRaw && (PROJECT_AUTONOMY as readonly string[]).includes(autoRaw) ? (autoRaw as ProjectAutonomyMode) : 'auto_low_risk'
+  const botAgentId = str(raw.botAgentId) ?? null
+  const stats = mapProjectStats(raw.stats)
+  return {
+    id,
+    name,
+    slug,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    status,
+    deviceId,
+    rootPath,
+    docPath: str(raw.docPath) ?? null,
+    botAgentId,
+    botDeviceId: str(raw.botDeviceId) ?? null,
+    botSessionId: str(raw.botSessionId) ?? null,
+    defaultAgentId: str(raw.defaultAgentId) ?? null,
+    defaultPermission,
+    defaultModel: str(raw.defaultModel) ?? null,
+    defaultEffort: str(raw.defaultEffort) ?? null,
+    routingHint: typeof raw.routingHint === 'string' ? raw.routingHint : '',
+    autonomyMode,
+    statusSummary: typeof raw.statusSummary === 'string' ? raw.statusSummary : '',
+    statusMeta: mapStatusMeta(raw.statusMeta),
+    createdAt: num(raw.createdAt) ?? 0,
+    updatedAt: num(raw.updatedAt) ?? 0,
+    archivedAt: num(raw.archivedAt) ?? null,
+    ...(str(raw.deviceName) ? { deviceName: str(raw.deviceName)! } : {}),
+    ...(typeof raw.deviceOnline === 'boolean' ? { deviceOnline: raw.deviceOnline } : {}),
+    hasBot: typeof raw.hasBot === 'boolean' ? raw.hasBot : Boolean(botAgentId),
+    ...(stats ? { stats } : {}),
+  }
+}
+
+export function parseProjectsResponse(raw: unknown): ProjectView[] {
+  const list = Array.isArray(raw) ? raw : isObj(raw) && Array.isArray(raw.projects) ? raw.projects : null
+  if (!list) return []
+  const out: ProjectView[] = []
+  for (const item of list) {
+    const p = mapProjectView(item)
+    if (p) out.push(p)
+  }
+  return out
+}
+
+export function mapProjectBoard(raw: unknown): ProjectBoard | null {
+  if (!isObj(raw)) return null
+  const project = mapProjectView(raw.project)
+  if (!project) return null
+  const tierRaw = str(raw.effectiveTier)
+  const effectiveTier = (tierRaw && PROJECT_TIERS.has(tierRaw) ? tierRaw : 'none') as ProjectBoard['effectiveTier']
+  const agents = Array.isArray(raw.agents)
+    ? raw.agents.flatMap((a) => {
+        if (!isObj(a)) return []
+        const id = str(a.id), kind = str(a.kind)
+        if (!id || !kind) return []
+        return [{ id, kind, ...(str(a.name) ? { name: str(a.name)! } : {}), ...(str(a.state) ? { state: str(a.state)! } : {}) }]
+      })
+    : []
+  const sessions = Array.isArray(raw.sessions)
+    ? raw.sessions.flatMap((s) => {
+        if (!isObj(s)) return []
+        const id = str(s.id), agentId = str(s.agentId)
+        if (!id || !agentId) return []
+        const pinRaw = str(s.projectPin)
+        const projectPin: ProjectPin = pinRaw && (PROJECT_PINS as readonly string[]).includes(pinRaw) ? (pinRaw as ProjectPin) : 'auto'
+        return [{
+          id,
+          agentId,
+          title: typeof s.title === 'string' ? s.title : '',
+          cwd: str(s.cwd) ?? null,
+          state: str(s.state) ?? 'idle',
+          writes: s.writes === true,
+          lastAt: num(s.lastAt) ?? 0,
+          pendingCount: Math.max(0, Math.trunc(num(s.pendingCount) ?? 0)),
+          projectPin,
+        }]
+      })
+    : []
+  const waitingApprovals = Array.isArray(raw.waitingApprovals)
+    ? raw.waitingApprovals.flatMap((w) => {
+        if (!isObj(w)) return []
+        const sessionId = str(w.sessionId), requestId = str(w.requestId), kind = str(w.kind)
+        if (!sessionId || !requestId || !kind) return []
+        return [{
+          sessionId,
+          requestId,
+          kind,
+          ...(str(w.title) ? { title: str(w.title)! } : {}),
+          ...(str(w.action) ? { action: str(w.action)! } : {}),
+          ...(str(w.detail) ? { detail: str(w.detail)! } : {}),
+          askedAt: num(w.askedAt) ?? 0,
+        }]
+      })
+    : []
+  const docRaw = isObj(raw.docOverview) ? raw.docOverview : {}
+  return {
+    project,
+    deviceOnline: raw.deviceOnline === true,
+    effectiveTier,
+    agents,
+    sessions,
+    waitingApprovals,
+    docOverview: {
+      path: str(docRaw.path) ?? null,
+      exists: docRaw.exists === true,
+      ...(num(docRaw.revision) !== undefined ? { revision: num(docRaw.revision)! } : {}),
+      ...(typeof docRaw.summary === 'string' ? { summary: docRaw.summary } : {}),
+      ...(num(docRaw.openTodos) !== undefined ? { openTodos: num(docRaw.openTodos)! } : {}),
+      ...(typeof docRaw.redacted === 'boolean' ? { redacted: docRaw.redacted } : {}),
+    },
+  }
 }

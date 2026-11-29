@@ -9,7 +9,7 @@ import { createCodexAdapter, codexSubagentMetaFromThread, isCodexRootAgentPath }
 const FAKE = fileURLToPath(new URL('./fake/fake-codex.mjs', import.meta.url))
 const cwd = () => realpathSync(mkdtempSync(join(tmpdir(), 'aa-cx-')))
 const spec = { command: process.execPath, args: [FAKE] }
-const waitFor = async (pred: () => boolean, ms = 4000) => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 15)) } }
+const waitFor = async (pred: () => boolean, ms = 4000, label = 'timeout') => { const t = Date.now(); while (!pred()) { if (Date.now() - t > ms) throw new Error(label); await new Promise((r) => setTimeout(r, 15)) } }
 
 test('codex adapter: prompt -> events validate; discovery', async () => {
   const a = createCodexAdapter(spec)
@@ -177,7 +177,7 @@ test('codex adapter: request_user_input_async (questions on the agentMessage ite
     assert.equal(q?.allowOther, true)
     // Answering is a normal next user message in the same thread (that is how Codex's async tool is settled).
     assert.equal(await s.answer(req.requestId, { decision: 'allow_once', answers: { [q!.id]: 'English' } }), true)
-    await waitFor(() => readFileSync(log, 'utf8').includes('English'), 'answer delivered as a user message', 5000)
+    await waitFor(() => readFileSync(log, 'utf8').includes('English'), 5000, 'answer delivered as a user message')
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { method: string; params: any })
     const turn = calls.filter((c) => c.method === 'turn/start').at(-1)
     assert.equal(JSON.stringify(turn?.params?.input ?? '').includes('English'), true, 'the chosen label must be sent to Codex as the next input: ' + JSON.stringify(turn?.params?.input))
@@ -240,7 +240,7 @@ test('codex adapter: suggestTitle / fork / second root session on shared app-ser
     const s2 = await a.open({ sessionId: 's-no-phantom-2', cwd: d })
     const evs2: SessionEventDraft[] = []
     s2.onEvent((e) => evs2.push(e))
-    const sideFork = await a.askSide!({ mode: 'fork', engineRef: s1.engineRef()!, cwd: d, question: 'what did we talk about?' })
+    const sideFork = await a.askSide!({ mode: 'fork', engineRef: s1.engineRef()!, cwd: d, question: 'what did we talk about?', timeoutMs: 10_000, maxReplyChars: 500 })
     assert.ok(typeof sideFork.text === 'string' && sideFork.text.length > 0, 'forked side-ask succeeded: ' + JSON.stringify(sideFork))
     await s2.prompt('00000000-0000-4000-8000-0000000000e2', 'hello from session 2')
     await waitFor(() => evs2.some((e) => e.kind === 'turn_ended'))

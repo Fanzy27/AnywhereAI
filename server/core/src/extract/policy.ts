@@ -8,7 +8,16 @@ import type { Db } from '../db/pool.ts'
 import { PolicyLevel, type CandidateKind, type ExtractionPolicy, type PolicyRule } from '@anywhereai/protocol'
 import { zoneOf } from './structure.ts'
 
-export interface ResolvedPolicy { level: 'off' | 'approve' | 'auto_append' | 'auto_all'; threshold: number; dailyCap: number; rule?: PolicyRule | undefined }
+export interface ResolvedPolicy {
+  level: 'off' | 'approve' | 'auto_append' | 'auto_all'
+  /** Matched rule/default level before guardrails downgraded it to `approve`. */
+  ruleLevel?: 'off' | 'approve' | 'auto_append' | 'auto_all' | undefined
+  /** Why an auto rule downgraded to `approve` (undefined when applied or rule itself is off/approve). */
+  blockedReason?: string | undefined
+  threshold: number
+  dailyCap: number
+  rule?: PolicyRule | undefined
+}
 
 const DEFAULT: ResolvedPolicy = { level: 'approve', threshold: 0.8, dailyCap: 20 }
 
@@ -35,27 +44,39 @@ function matchingRule(policy: ExtractionPolicy, kind: CandidateKind, zone: strin
     ?? rules.find((r) => r.candidateKind === undefined && r.zone === zone)
 }
 
-export interface CandidateFacts { kind: CandidateKind; zone: string; confidence: number; op?: string | undefined; create?: boolean | undefined; hasEvidence: boolean }
+export interface CandidateFacts { kind: CandidateKind; zone: string; path?: string | undefined; confidence: number; op?: string | undefined; create?: boolean | undefined; hasEvidence: boolean }
 
 /** Resolve the effective level for one candidate. Auto levels fall back to `approve` when a guard fails. */
 export function resolveLevel(policy: ExtractionPolicy, facts: CandidateFacts, autoCountToday: number): ResolvedPolicy {
   const policyCap = typeof policy.dailyCap === 'number' ? policy.dailyCap : 20
-  if (policy.defaultLevel === 'off') return { ...DEFAULT, dailyCap: policyCap, level: 'off' }
+  if (policy.defaultLevel === 'off') return { ...DEFAULT, dailyCap: policyCap, level: 'off', ruleLevel: 'off' }
   const rule = matchingRule(policy, facts.kind, facts.zone)
-  const level = rule?.level ?? policy.defaultLevel
+  const ruleLevel = rule?.level ?? policy.defaultLevel
   const threshold = rule?.threshold ?? 0.8
   const dailyCap = Math.min(policyCap, rule?.dailyCap ?? policyCap)
-  if (level === 'off') return { level: 'off', threshold, dailyCap, ...(rule ? { rule } : {}) }
-  if (level === 'approve') return { level, threshold, dailyCap, ...(rule ? { rule } : {}) }
+  if (ruleLevel === 'off') return { level: 'off', ruleLevel, threshold, dailyCap, ...(rule ? { rule } : {}) }
+  if (ruleLevel === 'approve') return { level: 'approve', ruleLevel, blockedReason: 'policy_approve', threshold, dailyCap, ...(rule ? { rule } : {}) }
   // hard exceptions that can never auto-apply
   const hardNo = facts.zone === 'system' || !facts.hasEvidence || facts.kind === 'task'
   const op = facts.op
-  const appendOnly = op === 'append' && facts.create !== true
-  const autoOk = level === 'auto_all' ? (op === 'append' || facts.create === true || op === 'set_field') : appendOnly
+  const normPath = (facts.path ?? '').trim().replace(/^(?:\.\/|\/)+/, '')
+  const additiveLeafCreate = facts.create === true && (
+    facts.zone === 'journal' ||
+    (facts.zone === 'knowledge' && normPath.startsWith('knowledge/papers/'))
+  )
+  const appendOnly = (op === 'append' && facts.create !== true) || additiveLeafCreate
+  const autoOk = ruleLevel === 'auto_all' ? (op === 'append' || facts.create === true || op === 'set_field') : appendOnly
   if (hardNo || !autoOk || facts.confidence < threshold || autoCountToday >= dailyCap) {
-    return { level: 'approve', threshold, dailyCap, ...(rule ? { rule } : {}) }
+    const blockedReason = hardNo
+      ? (facts.kind === 'task' ? 'task_requires_chief' : !facts.hasEvidence ? 'missing_evidence' : 'forbidden_zone')
+      : !autoOk
+        ? (op === 'replace_text' || op === 'set_field' ? 'replace_text_requires_task_or_approval' : facts.create === true ? 'create_requires_approval' : 'op_requires_approval')
+        : facts.confidence < threshold
+          ? 'below_confidence_threshold'
+          : 'daily_cap_reached'
+    return { level: 'approve', ruleLevel, blockedReason, threshold, dailyCap, ...(rule ? { rule } : {}) }
   }
-  return { level, threshold, dailyCap, ...(rule ? { rule } : {}) }
+  return { level: ruleLevel, ruleLevel, threshold, dailyCap, ...(rule ? { rule } : {}) }
 }
 
 /** Count candidates this source auto-applied today (daily cap accounting). */
@@ -89,7 +110,7 @@ export function presetRules(preset: 'conservative' | 'daily' | 'hands_off', dail
     return {
       defaultLevel: 'approve',
       dailyCap: cap,
-      rules: (['journal', 'knowledge', 'inbox'] as const).map((zone) => ({ zone, level: 'auto_append', threshold: 0.85, dailyCap: cap })),
+      rules: (['journal', 'knowledge', 'inbox', 'calendar', 'areas'] as const).map((zone) => ({ zone, level: 'auto_append', threshold: 0.85, dailyCap: cap })),
     }
   }
   if (preset === 'hands_off') {

@@ -10,18 +10,60 @@
  */
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, type AgentCapabilities, type InputOrigin, type SessionEventDraft } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
 import type { ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
-import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment } from './types.ts'
+import type { AgentAdapter, OpenOptions, AnswerInput, AdapterSession, DetectResult, ModelInfo, LaunchSpec, EngineSessionMeta, SideAskOptions, SideAskResult, CatalogInfo, SubagentListOutcome, RemoteSpawnTransport, LocalAttachment, CommandListResult, ConfigureSessionOptions, ExecuteCommandOptions, ExecuteCommandResult } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
 
-export function buildCodexUserInputs(text: string, attachments?: readonly LocalAttachment[]): Array<Record<string, unknown>> {
+export interface CodexSkillEntry {
+  name: string
+  description: string
+  shortDescription?: string | undefined
+  interface?: { displayName?: string | undefined; shortDescription?: string | undefined } | undefined
+  path: string
+  scope?: string | undefined
+  pluginId?: string | null | undefined
+}
+
+export const CODEX_NATIVE_COMMANDS: readonly SlashCommandDecl[] = [
+  { name: 'plan', description: 'Toggle or enter Codex plan collaboration mode', argumentHint: '[on|off|<task>]', source: 'native', scope: 'builtin', modeAction: 'plan' },
+  { name: 'compact', description: 'Compact thread context history', source: 'native', scope: 'builtin', modeAction: 'compact' },
+  { name: 'review', description: 'Review changes in this repository', argumentHint: '[--base <branch> | --commit <sha> | <instructions>]', source: 'native', scope: 'builtin', modeAction: 'review' },
+]
+
+function mapCodexScope(rawScope: unknown, pluginId: unknown): CommandScope | undefined {
+  if (typeof pluginId === 'string' && pluginId !== '') return 'plugin'
+  if (rawScope === 'repo' || rawScope === 'project') return 'project'
+  if (rawScope === 'user') return 'user'
+  if (rawScope === 'system' || rawScope === 'admin' || rawScope === 'builtin') return 'builtin'
+  return undefined
+}
+
+export function buildCodexUserInputs(
+  text: string,
+  attachments?: readonly LocalAttachment[],
+  skills?: readonly CodexSkillEntry[],
+): Array<Record<string, unknown>> {
   let enriched = text
+  const skillInputs: Array<Record<string, unknown>> = []
+  if (skills && skills.length > 0) {
+    const trimmed = text.trimStart()
+    const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+    if (match) {
+      const cmdName = match[1]!
+      const rest = (match[2] ?? '').trim()
+      const skill = skills.find((s) => s.name === cmdName && s.path)
+      if (skill) {
+        skillInputs.push({ type: 'skill', name: skill.name, path: skill.path })
+        enriched = rest || `Use the $${skill.name} skill.`
+      }
+    }
+  }
   const images: Array<Record<string, unknown>> = []
   for (const att of attachments ?? []) {
     const isImg = att.kind === 'image' || att.mediaType?.toLowerCase().startsWith('image/') === true
@@ -32,8 +74,8 @@ export function buildCodexUserInputs(text: string, attachments?: readonly LocalA
       enriched = enriched ? `${enriched}\n${note}` : note
     }
   }
-  const input: Array<Record<string, unknown>> = []
-  if (enriched !== '' || images.length === 0) {
+  const input: Array<Record<string, unknown>> = [...skillInputs]
+  if (enriched !== '' || (images.length === 0 && skillInputs.length === 0)) {
     input.push({ type: 'text', text: enriched, text_elements: [] })
   }
   input.push(...images)
@@ -184,6 +226,8 @@ class CodexSession implements AdapterSession {
   readonly childCatalog = new Map<string, ChildCatalogEntry>()
   model: string | undefined
   effort: string | undefined
+  planMode = false
+  modeId: string | undefined
   /** Sub-agent lane: this session shares its parent's emitter and tags every event with its nested `agentPath`. */
   readonly childOf: CodexSession | undefined
   /** The synthetic parent-side "spawn subagent" tool row that owns this child lane. */
@@ -227,13 +271,37 @@ class CodexSession implements AdapterSession {
 
   async prompt(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<void> {
     clearTimeout(this.idleTimer)
+    const trimmed = text.trim()
+    const planMatch = /^\/plan(?:\s+([\s\S]+))?$/i.exec(trimmed)
+    let promptText = text
+    if (planMatch) {
+      const arg = (planMatch[1] ?? '').trim()
+      if (!arg || /^(on|off|enter|exit|true|false)$/i.test(arg)) {
+        const nextPlan = !arg ? !this.planMode : /^(on|enter|true)$/i.test(arg)
+        const wireAtts = stripLocalAttachments(attachments)
+        this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+        this.emit({ kind: 'turn_started' })
+        await this.host.applyCollaborationMode(this, nextPlan ? 'plan' : 'default')
+        this.emit({ kind: 'text_delta', text: nextPlan ? 'Plan mode enabled.' : 'Plan mode disabled.' })
+        this.emit({ kind: 'turn_ended', outcome: { kind: 'completed' } })
+        this.scheduleIdle()
+        return
+      }
+      await this.host.applyCollaborationMode(this, 'plan')
+      promptText = arg
+    }
     if (this.model !== undefined) this.emit({ kind: 'model', model: this.model })
     const wireAtts = stripLocalAttachments(attachments)
     this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
+    const skills = promptText.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
+    const collab = this.planMode || this.modeId === 'plan' || this.modeId === 'default'
+      ? await this.host.buildCollaborationMode(this, this.planMode ? 'plan' : 'default')
+      : undefined
     const reply = (await this.host.peer().request('turn/start', {
-      threadId: this.threadId, input: buildCodexUserInputs(text, attachments),
+      threadId: this.threadId, input: buildCodexUserInputs(promptText, attachments, skills),
       // Effort is a per-turn override in the real TurnStartParams; the model is fixed by the thread.
       ...(this.effort !== undefined ? { effort: this.effort } : {}),
+      ...(collab !== undefined ? { collaborationMode: collab } : {}),
     }, { timeout: 0 })) as { turn?: { id?: string }; id?: string } | undefined
     const id = reply?.turn?.id ?? reply?.id
     if (id !== undefined && !this.host.completed.has(id)) this.turnId = id
@@ -241,11 +309,94 @@ class CodexSession implements AdapterSession {
   async steer(inputId: string, text: string, origin?: InputOrigin, attachments?: readonly LocalAttachment[]): Promise<boolean> {
     if (this.turnId === undefined) return false
     try {
-      await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments) }, { timeout: 15_000 })
+      const skills = text.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
+      await this.host.peer().request('turn/steer', { threadId: this.threadId, expectedTurnId: this.turnId, input: buildCodexUserInputs(text, attachments, skills) }, { timeout: 15_000 })
       const wireAtts = stripLocalAttachments(attachments)
       this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
       return true
     } catch { return false }
+  }
+  async listCommands(): Promise<CommandListResult> {
+    const res = await this.host.listCommandsForCwd(this.cwd)
+    return {
+      ...res,
+      planMode: this.planMode,
+      ...(this.modeId ? { modeId: this.modeId } : {}),
+      source: 'runtime',
+    }
+  }
+  async executeCommand(opts: ExecuteCommandOptions): Promise<ExecuteCommandResult> {
+    if (this.dead) return { ok: false, error: 'Codex session is closed' }
+    const cmd = opts.command.trim().replace(/^\/+/, '')
+    const cleanArgs = opts.args?.trim() ?? ''
+    if (!cmd) return { ok: false, error: 'Command must not be empty' }
+
+    if (cmd === 'plan') {
+      const isFlag = !cleanArgs || /^(on|off|enter|exit|true|false)$/i.test(cleanArgs)
+      const nextPlan = !cleanArgs ? !this.planMode : isFlag ? /^(on|enter|true)$/i.test(cleanArgs) : true
+      await this.host.applyCollaborationMode(this, nextPlan ? 'plan' : 'default')
+      if (!isFlag && cleanArgs) {
+        await this.prompt(randomUUID(), cleanArgs, { kind: 'user' }, opts.attachments)
+      }
+      return {
+        ok: true,
+        handled: true,
+        planMode: this.planMode,
+        ...(this.modeId ? { modeId: this.modeId } : {}),
+        output: this.planMode ? 'Plan mode enabled' : 'Plan mode disabled',
+      }
+    }
+
+    if (cmd === 'compact') {
+      if (this.turnId !== undefined) {
+        return { ok: false, error: 'Finish the active turn before running /compact' }
+      }
+      try {
+        await this.host.peer().request('thread/compact/start', { threadId: this.threadId }, { timeout: 30_000 })
+        return { ok: true, handled: true }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, handled: false, error: msg.slice(0, 2_000) }
+      }
+    }
+
+    if (cmd === 'review') {
+      if (this.turnId !== undefined) {
+        return { ok: false, error: 'Finish the active turn before running /review' }
+      }
+      let target: Record<string, unknown>
+      const baseMatch = /^--base\s+(\S+)$/.exec(cleanArgs)
+      const commitMatch = /^--commit\s+(\S+)$/.exec(cleanArgs)
+      if (!cleanArgs) {
+        target = { type: 'uncommittedChanges' }
+      } else if (baseMatch) {
+        target = { type: 'baseBranch', branch: baseMatch[1]! }
+      } else if (commitMatch) {
+        target = { type: 'commit', sha: commitMatch[1]!, title: null }
+      } else {
+        target = { type: 'custom', instructions: cleanArgs }
+      }
+      try {
+        const r = (await this.host.peer().request('review/start', { threadId: this.threadId, target, delivery: 'inline' }, { timeout: 60_000 })) as { turn?: { id?: string } } | undefined
+        if (r?.turn?.id && !this.host.completed.has(r.turn.id)) {
+          this.turnId = r.turn.id
+        }
+        return { ok: true, handled: true }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, handled: false, error: msg.slice(0, 2_000) }
+      }
+    }
+
+    const skills = await this.host.listSkills(this.cwd)
+    const skill = skills.find((s) => s.name === cmd)
+    if (skill) {
+      const msg = cleanArgs ? `/${cmd} ${cleanArgs}` : `/${cmd}`
+      await this.prompt(randomUUID(), msg, { kind: 'user' }, opts.attachments)
+      return { ok: true, handled: true }
+    }
+
+    return { ok: false, error: `Unknown Codex command: /${cmd}` }
   }
   async cancel(): Promise<void> {
     if (this.turnId === undefined) return
@@ -368,11 +519,179 @@ class CodexHost {
   private unroutedSweep: NodeJS.Timeout | undefined
   /** Closed / unsubscribed / forked thread ids whose late notifications must be dropped without creating lanes. */
   private readonly retired = new Set<string>()
+  private readonly skillsCache = new Map<string, { skills: CodexSkillEntry[]; fetchedAt: number }>()
+  private modesCache: AgentModeDecl[] | undefined
+  private defaultModelCache: string | undefined
   private readonly spec: LaunchSpec
   private readonly pool: CodexSharedServerPool
   constructor(spec: LaunchSpec, pool: CodexSharedServerPool) {
     this.spec = spec
     this.pool = pool
+  }
+
+  async listSkills(cwd?: string, forceReload = false): Promise<CodexSkillEntry[]> {
+    const key = cwd ?? ''
+    const cached = this.skillsCache.get(key)
+    if (!forceReload && cached !== undefined && Date.now() - cached.fetchedAt < 60_000) {
+      return cached.skills
+    }
+    try {
+      const rpc = await this.ensure()
+      const r = (await rpc.request('skills/list', {
+        ...(cwd ? { cwds: [cwd] } : {}),
+        ...(forceReload ? { forceReload: true } : {}),
+      }, { timeout: 15_000 })) as {
+        data?: Array<{ cwd?: unknown; skills?: unknown[] }>
+        skills?: unknown[]
+      } | undefined
+      const rawSkills = Array.isArray(r?.data)
+        ? r.data.flatMap((d) => (Array.isArray(d?.skills) ? d.skills : []))
+        : Array.isArray(r?.skills)
+          ? r.skills
+          : []
+      const parsed: CodexSkillEntry[] = []
+      const seen = new Set<string>()
+      for (const raw of rawSkills) {
+        const s = recOf(raw)
+        if (!s || s.enabled === false) continue
+        const name = nonEmptyStr(s.name)?.replace(/^\/+/, '').slice(0, 120)
+        if (!name || seen.has(name)) continue
+        seen.add(name)
+        const iface = recOf(s.interface)
+        const desc = nonEmptyStr(s.shortDescription) ?? nonEmptyStr(iface?.shortDescription) ?? (typeof s.description === 'string' ? s.description : '')
+        parsed.push({
+          name,
+          description: desc.slice(0, 2_000),
+          ...(nonEmptyStr(s.shortDescription) ? { shortDescription: nonEmptyStr(s.shortDescription) } : {}),
+          ...(iface ? { interface: { ...(nonEmptyStr(iface.displayName) ? { displayName: nonEmptyStr(iface.displayName) } : {}), ...(nonEmptyStr(iface.shortDescription) ? { shortDescription: nonEmptyStr(iface.shortDescription) } : {}) } } : {}),
+          path: typeof s.path === 'string' ? s.path : '',
+          ...(typeof s.scope === 'string' ? { scope: s.scope } : {}),
+          ...(typeof s.pluginId === 'string' || s.pluginId === null ? { pluginId: s.pluginId } : {}),
+        })
+      }
+      this.skillsCache.set(key, { skills: parsed, fetchedAt: Date.now() })
+      return parsed
+    } catch {
+      return []
+    }
+  }
+
+  async listCollaborationModes(): Promise<AgentModeDecl[]> {
+    if (this.modesCache !== undefined) return this.modesCache
+    const fallback: AgentModeDecl[] = [
+      { id: 'default', label: 'Default' },
+      { id: 'plan', label: 'Plan' },
+    ]
+    try {
+      const rpc = await this.ensure()
+      const r = (await rpc.request('collaborationMode/list', {}, { timeout: 10_000 })) as {
+        data?: unknown[]
+        modes?: unknown[]
+      } | undefined
+      const rawModes = Array.isArray(r?.data) ? r.data : Array.isArray(r?.modes) ? r.modes : []
+      const out: AgentModeDecl[] = []
+      const seen = new Set<string>()
+      for (const raw of rawModes) {
+        const m = recOf(raw)
+        if (!m) continue
+        const id = nonEmptyStr(m.mode) ?? nonEmptyStr(m.id)
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        const label = nonEmptyStr(m.name) ?? nonEmptyStr(m.label) ?? id
+        const desc = nonEmptyStr(m.description)
+        out.push({ id: id.slice(0, 120), label: label.slice(0, 200), ...(desc ? { description: desc.slice(0, 2_000) } : {}) })
+      }
+      this.modesCache = out.length > 0 ? out : fallback
+      return this.modesCache
+    } catch {
+      return fallback
+    }
+  }
+
+  async listCommandsForCwd(cwd?: string, forceReload = false): Promise<{ commands: SlashCommandDecl[]; modes: AgentModeDecl[] }> {
+    const [skills, modes] = await Promise.all([
+      this.listSkills(cwd, forceReload),
+      this.listCollaborationModes(),
+    ])
+    const commands: SlashCommandDecl[] = [...CODEX_NATIVE_COMMANDS]
+    const seen = new Set(commands.map((c) => c.name))
+    for (const s of skills) {
+      if (seen.has(s.name)) continue
+      seen.add(s.name)
+      const scope = mapCodexScope(s.scope, s.pluginId)
+      commands.push({
+        name: s.name,
+        description: s.description,
+        source: 'skill',
+        ...(scope ? { scope } : {}),
+      })
+    }
+    return { commands, modes }
+  }
+
+  private async broadcastCommandsUpdated(): Promise<void> {
+    const byCwd = new Map<string, CodexSession[]>()
+    for (const t of this.threads) {
+      if (t.dead || t.childOf !== undefined) continue
+      const key = t.cwd ?? ''
+      const list = byCwd.get(key)
+      if (list) list.push(t)
+      else byCwd.set(key, [t])
+    }
+    for (const [cwd, sessions] of byCwd) {
+      const { commands, modes } = await this.listCommandsForCwd(cwd || undefined, true)
+      for (const s of sessions) {
+        if (!s.dead) s.emit({ kind: 'commands_updated', commands, modes })
+      }
+    }
+  }
+
+  private async resolveDefaultModel(): Promise<string | undefined> {
+    if (this.defaultModelCache) return this.defaultModelCache
+    try {
+      const cat = await readCodexModels(this)
+      const resolved = cat.model ?? cat.models[0]?.id
+      if (resolved) this.defaultModelCache = resolved
+      return resolved
+    } catch {
+      return undefined
+    }
+  }
+
+  async buildCollaborationMode(s: CodexSession, mode: 'plan' | 'default'): Promise<{
+    mode: 'plan' | 'default'
+    settings: { model: string; reasoning_effort: string | null; developer_instructions: null }
+  }> {
+    const model = s.model ?? (await this.resolveDefaultModel()) ?? 'default'
+    return {
+      mode,
+      settings: {
+        model,
+        reasoning_effort: s.effort ?? null,
+        developer_instructions: null,
+      },
+    }
+  }
+
+  async applyCollaborationMode(s: CodexSession, mode: 'plan' | 'default'): Promise<void> {
+    const prevPlan = s.planMode
+    const prevModeId = s.modeId
+    s.planMode = mode === 'plan'
+    s.modeId = mode
+    if (s.threadId) {
+      try {
+        const rpc = await this.ensure()
+        await rpc.request('thread/settings/update', {
+          threadId: s.threadId,
+          collaborationMode: await this.buildCollaborationMode(s, mode),
+        }, { timeout: 15_000 })
+      } catch {
+        // Older Codex CLIs may not implement thread/settings/update; turn/start still passes collaborationMode
+      }
+    }
+    if (prevPlan !== s.planMode || prevModeId !== mode) {
+      s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: mode })
+    }
   }
 
   peer(): JsonRpcPeer {
@@ -620,6 +939,11 @@ class CodexHost {
       }
       return
     }
+    if (method === 'skills/changed') {
+      this.skillsCache.clear()
+      void this.broadcastCommandsUpdated()
+      return
+    }
     const tid = nonEmptyStr(p.threadId) ?? nonEmptyStr(recOf(p.thread)?.id)
     const t = tid !== undefined ? this.byThreadId(tid) : undefined
     if (t === undefined) {
@@ -821,12 +1145,23 @@ class CodexHost {
         break
       }
       case 'thread/settings/updated': {
-        // The engine's own read-back of the model/effort in effect (not an echo of our request).
+        // The engine's own read-back of the model/effort/collaborationMode in effect (not an echo of our request).
         const settings = (p.threadSettings ?? p.settings ?? {}) as Record<string, unknown>
         const model = typeof settings.model === 'string' ? settings.model : typeof p.model === 'string' ? p.model : undefined
         const effort = typeof settings.effort === 'string' ? settings.effort : typeof p.effort === 'string' ? p.effort : undefined
         if (model !== undefined) { t.model = model; t.emit({ kind: 'model', model }) }
         if (effort !== undefined) { t.effort = effort; t.emit({ kind: 'effort', effort }) }
+        const rawMode = settings.collaborationMode ?? p.collaborationMode
+        const modeId = typeof rawMode === 'string'
+          ? rawMode
+          : typeof recOf(rawMode)?.mode === 'string'
+            ? String(recOf(rawMode)!.mode)
+            : undefined
+        if (modeId !== undefined && (modeId !== t.modeId || (modeId === 'plan') !== t.planMode)) {
+          t.modeId = modeId
+          t.planMode = modeId === 'plan'
+          t.emit({ kind: 'mode_changed', planMode: t.planMode, modeId })
+        }
         break
       }
       case 'thread/tokenUsage/updated': {
@@ -1072,6 +1407,64 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
         forkProbe: 'schema_confirmed_turn_unverified',
         transport: 'app-server', contextUsage: true, subagents: true,
         terminalHandoff: true, approvalEnforcement: true,
+        commands: true, skills: true, planMode: true, compact: true,
+      }
+    },
+    async listCommands(opts?: { cwd?: string | undefined; sessionId?: string | undefined }): Promise<CommandListResult> {
+      if (opts?.sessionId) {
+        const s = [...host.threads].find((t) => t.sessionId === opts.sessionId && !t.dead)
+        if (s) return s.listCommands()
+      }
+      await host.ensure()
+      const res = await host.listCommandsForCwd(opts?.cwd)
+      return { ...res, source: 'runtime' }
+    },
+    async configure(opts: ConfigureSessionOptions): Promise<unknown> {
+      if (opts.permissionMode !== undefined) return { hotSwitched: false }
+      const s = [...host.threads].find((t) => t.sessionId === opts.sessionId && !t.dead && t.threadId !== undefined)
+      if (!s || !s.threadId) return { hotSwitched: false }
+      const rpc = await host.ensure()
+      const updateParams: Record<string, unknown> = { threadId: s.threadId }
+      if (opts.model !== undefined) {
+        const nextModel = opts.model && opts.model !== 'default' ? opts.model : undefined
+        if (nextModel !== s.model) {
+          s.model = nextModel
+          updateParams.model = nextModel ?? null
+          if (nextModel) s.emit({ kind: 'model', model: nextModel })
+        }
+      }
+      if (opts.effort !== undefined) {
+        const nextEffort = opts.effort ?? undefined
+        if (nextEffort !== s.effort) {
+          s.effort = nextEffort
+          updateParams.effort = nextEffort ?? null
+          if (nextEffort) s.emit({ kind: 'effort', effort: nextEffort })
+        }
+      }
+      let modeChanged = false
+      if (opts.planMode !== undefined || opts.modeId !== undefined) {
+        const target: 'plan' | 'default' = opts.planMode === true || opts.modeId === 'plan' ? 'plan' : 'default'
+        if (s.planMode !== (target === 'plan') || s.modeId !== target) {
+          s.planMode = target === 'plan'
+          s.modeId = target
+          modeChanged = true
+        }
+        updateParams.collaborationMode = await host.buildCollaborationMode(s, target)
+      }
+      if (Object.keys(updateParams).length > 1) {
+        try {
+          await rpc.request('thread/settings/update', updateParams, { timeout: 15_000 })
+        } catch {
+          // Graceful fallback on older Codex CLI builds; turn/start carries overrides
+        }
+      }
+      if (modeChanged && s.modeId) {
+        s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: s.modeId })
+      }
+      return {
+        hotSwitched: true,
+        planMode: s.planMode,
+        ...(s.modeId ? { modeId: s.modeId } : {}),
       }
     },
     async listSessions(cwd?: string): Promise<EngineSessionMeta[]> {
@@ -1134,11 +1527,31 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
       s.effort = opts.effort
       s.cwd = opts.cwd
+      if (opts.planMode === true || opts.modeId === 'plan') {
+        s.planMode = true
+        s.modeId = 'plan'
+      } else if (opts.modeId === 'default' || opts.planMode === false) {
+        s.planMode = false
+        s.modeId = 'default'
+      }
       if (opts.engineRef !== undefined) {
         s.threadId = opts.engineRef
         try {
-          await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 })
+          const resumed = (await rpc.request('thread/resume', { threadId: opts.engineRef, ...params }, { timeout: 30_000 })) as { collaborationMode?: unknown } | undefined
+          if (opts.planMode === undefined && opts.modeId === undefined && resumed?.collaborationMode !== undefined) {
+            const rawMode = resumed.collaborationMode
+            const modeId = typeof rawMode === 'string'
+              ? rawMode
+              : typeof recOf(rawMode)?.mode === 'string'
+                ? String(recOf(rawMode)!.mode)
+                : undefined
+            if (modeId) {
+              s.modeId = modeId
+              s.planMode = modeId === 'plan'
+            }
+          }
           host.claimRootThread(s, opts.engineRef)
+          if (s.planMode) await host.applyCollaborationMode(s, 'plan')
           return s
         } catch (err) {
           s.threadId = undefined
@@ -1164,6 +1577,7 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const id = r?.thread?.id ?? r?.threadId
       if (id === undefined) { host.forget(s); throw new Error('thread/start returned no id') }
       host.claimRootThread(s, id)
+      if (s.planMode) await host.applyCollaborationMode(s, 'plan')
       if (opts.title && opts.title.trim()) {
         void rpc.request('thread/name/set', { threadId: id, name: opts.title.trim().slice(0, 200) }, { timeout: 10_000 }).catch(() => undefined)
       }

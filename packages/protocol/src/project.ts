@@ -1,0 +1,207 @@
+/** Project Mechanism DTOs, schemas & Project Bot tool contract (v2.1). Own work. */
+import { z } from 'zod'
+import { EpochMs, Id, looseObject } from './common.ts'
+
+export const ProjectStatusSchema = z.enum(['active', 'paused', 'archived'])
+export type ProjectStatus = z.infer<typeof ProjectStatusSchema>
+
+export const ProjectPermissionSchema = z.enum(['read', 'write', 'full'])
+export type ProjectPermission = z.infer<typeof ProjectPermissionSchema>
+
+export const ProjectAutonomyModeSchema = z.enum(['ask_all', 'auto_low_risk', 'auto_all'])
+export type ProjectAutonomyMode = z.infer<typeof ProjectAutonomyModeSchema>
+
+export const ProjectPinSchema = z.enum(['auto', 'manual', 'detached'])
+export type ProjectPin = z.infer<typeof ProjectPinSchema>
+
+export const ProjectDocModeSchema = z.enum(['existing', 'create_template', 'none'])
+export type ProjectDocMode = z.infer<typeof ProjectDocModeSchema>
+
+/** Exact 14 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
+export const PROJECT_BOT_TOOLS = [
+  'project_board',
+  'project_sessions',
+  'agent_list',
+  'agent_digest',
+  'session_outline',
+  'session_read',
+  'session_grep',
+  'agent_send',
+  'session_open',
+  'agent_stop',
+  'proposal_create',
+  'project_status_update',
+  'project_todo_add',
+  'project_escalate',
+] as const
+export type ProjectBotToolName = (typeof PROJECT_BOT_TOOLS)[number]
+export const PROJECT_BOT_MCP_TOOLS: readonly string[] = PROJECT_BOT_TOOLS.map((t) => `mcp__anywhere__${t}`)
+
+export const ProjectStatusMetaSchema = looseObject({
+  focus: z.string().max(500).optional(),
+  blockers: z.array(z.string().max(500)).max(20).optional(),
+  nextSteps: z.array(z.string().max(500)).max(20).optional(),
+  updatedBy: z.string().max(200).optional(),
+  updatedAt: EpochMs.optional(),
+})
+export type ProjectStatusMeta = z.infer<typeof ProjectStatusMetaSchema>
+
+export const ProjectStatsSchema = looseObject({
+  totalSessions: z.number().int().min(0),
+  runningSessions: z.number().int().min(0),
+  waitingSessions: z.number().int().min(0),
+  pendingApprovals: z.number().int().min(0),
+})
+export type ProjectStats = z.infer<typeof ProjectStatsSchema>
+
+export const ProjectSchema = looseObject({
+  id: Id,
+  name: z.string().min(1).max(200),
+  slug: z.string().min(1).max(160),
+  description: z.string().max(2_000),
+  status: ProjectStatusSchema,
+  deviceId: Id,
+  rootPath: z.string().min(1).max(4_096),
+  docPath: z.string().max(400).nullable(),
+  botAgentId: Id.nullable(),
+  botDeviceId: Id.nullable(),
+  botSessionId: Id.nullable(),
+  defaultAgentId: Id.nullable(),
+  defaultPermission: ProjectPermissionSchema,
+  defaultModel: z.string().max(200).nullable(),
+  defaultEffort: z.string().max(100).nullable(),
+  routingHint: z.string().max(2_000),
+  autonomyMode: ProjectAutonomyModeSchema,
+  statusSummary: z.string().max(2_000),
+  statusMeta: ProjectStatusMetaSchema,
+  createdAt: EpochMs,
+  updatedAt: EpochMs,
+  archivedAt: EpochMs.nullable(),
+})
+export type Project = z.infer<typeof ProjectSchema>
+
+export const ProjectViewSchema = ProjectSchema.extend({
+  deviceName: z.string().max(200).optional(),
+  deviceOnline: z.boolean().optional(),
+  hasBot: z.boolean(),
+  stats: ProjectStatsSchema.optional(),
+})
+export type ProjectView = z.infer<typeof ProjectViewSchema>
+
+export const CreateProjectInputSchema = looseObject({
+  name: z.string().trim().min(1).max(200).optional(),
+  slug: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(2_000).optional(),
+  deviceId: Id,
+  rootPath: z.string().trim().min(1).max(4_096),
+  docPath: z.string().trim().min(1).max(400).nullable().optional(),
+  docMode: ProjectDocModeSchema.optional(),
+  defaultAgentId: Id.nullable().optional(),
+  defaultPermission: ProjectPermissionSchema.default('write'),
+  defaultModel: z.string().max(200).nullable().optional(),
+  defaultEffort: z.string().max(100).nullable().optional(),
+  routingHint: z.string().max(2_000).optional(),
+  autonomyMode: ProjectAutonomyModeSchema.default('auto_low_risk'),
+  enableBot: z.boolean().default(false),
+  botName: z.string().trim().min(1).max(120).optional(),
+  botColor: z.string().max(40).optional(),
+  collectExisting: z.boolean().default(true),
+})
+export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>
+
+export const PatchProjectInputSchema = looseObject({
+  name: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2_000).optional(),
+  status: ProjectStatusSchema.optional(),
+  docPath: z.string().trim().min(1).max(400).nullable().optional(),
+  defaultAgentId: Id.nullable().optional(),
+  defaultPermission: ProjectPermissionSchema.optional(),
+  defaultModel: z.string().max(200).nullable().optional(),
+  defaultEffort: z.string().max(100).nullable().optional(),
+  routingHint: z.string().max(2_000).optional(),
+  autonomyMode: ProjectAutonomyModeSchema.optional(),
+  statusSummary: z.string().max(2_000).optional(),
+  statusMeta: ProjectStatusMetaSchema.optional(),
+})
+export type PatchProjectInput = z.infer<typeof PatchProjectInputSchema>
+
+export const ProjectBotActionSchema = looseObject({
+  enabled: z.boolean(),
+  docMode: ProjectDocModeSchema.optional(),
+  docPath: z.string().trim().min(1).max(400).nullable().optional(),
+  botName: z.string().trim().min(1).max(120).optional(),
+  botColor: z.string().max(40).optional(),
+  defaultAgentId: Id.nullable().optional(),
+  defaultModel: z.string().max(200).nullable().optional(),
+  defaultEffort: z.string().max(100).nullable().optional(),
+  autonomyMode: ProjectAutonomyModeSchema.optional(),
+  routingHint: z.string().max(2_000).optional(),
+})
+export type ProjectBotAction = z.infer<typeof ProjectBotActionSchema>
+
+export const CollectProjectSessionsInputSchema = looseObject({
+  sessionId: Id.optional(),
+  action: z.enum(['attach', 'detach']).optional(),
+})
+export type CollectProjectSessionsInput = z.infer<typeof CollectProjectSessionsInputSchema>
+
+export const PatchSessionProjectInputSchema = looseObject({
+  projectId: Id.nullable(),
+  pin: ProjectPinSchema.optional(),
+})
+export type PatchSessionProjectInput = z.infer<typeof PatchSessionProjectInputSchema>
+
+export const ProvisionProjectBotInputSchema = looseObject({
+  agentId: Id,
+  projectId: Id,
+})
+export type ProvisionProjectBotInput = z.infer<typeof ProvisionProjectBotInputSchema>
+
+export const ProvisionProjectBotResultSchema = looseObject({
+  agentId: Id,
+  projectId: Id,
+  token: z.string().min(1),
+  tools: z.array(z.string()),
+})
+export type ProvisionProjectBotResult = z.infer<typeof ProvisionProjectBotResultSchema>
+
+export const ProjectBoardSchema = looseObject({
+  project: ProjectViewSchema,
+  deviceOnline: z.boolean(),
+  effectiveTier: z.enum(['none', 'read', 'act']),
+  agents: z.array(looseObject({
+    id: Id,
+    name: z.string().optional(),
+    kind: z.string(),
+    state: z.string().optional(),
+  })),
+  sessions: z.array(looseObject({
+    id: Id,
+    agentId: Id,
+    title: z.string(),
+    cwd: z.string().nullable(),
+    state: z.string(),
+    writes: z.boolean(),
+    lastAt: EpochMs,
+    pendingCount: z.number().int().min(0),
+    projectPin: ProjectPinSchema,
+  })),
+  waitingApprovals: z.array(looseObject({
+    sessionId: Id,
+    requestId: z.string(),
+    kind: z.string(),
+    title: z.string().optional(),
+    action: z.string().optional(),
+    detail: z.string().optional(),
+    askedAt: EpochMs,
+  })),
+  docOverview: looseObject({
+    path: z.string().nullable(),
+    exists: z.boolean(),
+    revision: z.number().int().min(0).optional(),
+    summary: z.string().optional(),
+    openTodos: z.number().int().min(0).optional(),
+    redacted: z.boolean().optional(),
+  }),
+})
+export type ProjectBoard = z.infer<typeof ProjectBoardSchema>

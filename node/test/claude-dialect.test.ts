@@ -100,7 +100,7 @@ test('claude native fork clones the persisted transcript to a fresh engine id', 
     await waitFor(() => evs.some((e) => e.kind === 'app_request'))
     await s.answer((evs.find((e) => e.kind === 'app_request') as any).requestId, { decision: 'allow_once' })
     await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
-    const { forkRef } = await s.fork('last_turn_end')
+    const { forkRef } = await s.fork!('last_turn_end')
     assert.match(forkRef, /^[0-9a-f-]{36}$/)
     const target = readFileSync(join(project, forkRef + '.jsonl'), 'utf8')
     assert.ok(target.includes('"sessionId":"' + forkRef + '"'))

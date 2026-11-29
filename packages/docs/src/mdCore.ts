@@ -15,6 +15,7 @@ export type MdIssueCode =
 export interface MdIssue { code: MdIssueCode; line: number; params: Record<string, string | number>; expected: string; fix: string }
 
 export const MARKER_RE = /\s*<!--\s*agent:\s*([^@>]+?)\s*@(\d+)\s*([mhd])\s*-->\s*$/
+export const PROJECT_BOT_MARKER_RE = /\s*<!--\s*from:project-bot:[^\s>]+\s*-->\s*$/
 export const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 export const isRealDate = (s: string) => {
   if (!DATE_RE.test(s)) return false
@@ -159,11 +160,15 @@ export function editTags(content: string, want: Record<string, string | null>): 
 }
 export const stripTags = (content: string, names: string[]) => content.replace(tagRe(names), '').replace(/\s{2,}/g, ' ').trim()
 
-/** Split `<content> [<comment>] [<agent marker>]` into its parts (comment may sit anywhere; the marker is anchored at the end). */
+/** Split `<content> [<comment>] [<agent marker>]` into its parts (comment may sit anywhere; trailing markers are anchored at the end). */
 export function splitTail(rest: string, kind: 'todo' | 'event'): { content: string; comment: MetaComment | null; marker: string } {
   let marker = ''
-  const mm = MARKER_RE.exec(rest)
-  if (mm) { marker = rest.slice(mm.index); rest = rest.slice(0, mm.index) }
+  for (;;) {
+    const mm = MARKER_RE.exec(rest) ?? PROJECT_BOT_MARKER_RE.exec(rest)
+    if (!mm) break
+    marker = rest.slice(mm.index) + marker
+    rest = rest.slice(0, mm.index)
+  }
   const comment = findComment(rest, kind)
   let content = rest
   if (comment) content = (rest.slice(0, comment.start).replace(/\s+$/, '') + ' ' + rest.slice(comment.end).replace(/^\s+/, '')).replace(/\s+$/, '')

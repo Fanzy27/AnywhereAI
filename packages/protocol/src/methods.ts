@@ -12,6 +12,7 @@ import { SessionEventDraftSchema } from './events.ts'
 import {
   SessionQueueStateSchema, DeliverParamsSchema, DeliverResultSchema, WithdrawParamsSchema, WithdrawResultSchema,
   QueueEditParamsSchema, QueueEditResultSchema, QueueSteerParamsSchema, QueueSteerResultSchema,
+  InputAttachmentSchema,
 } from './deliver.ts'
 import { LeaseAcquireParamsSchema, LeaseAcquireResultSchema, LeaseReleaseParamsSchema, LeaseReleaseResultSchema } from './lease.ts'
 import { DigestPullParamsSchema, DigestPullResultSchema, DigestPushParamsSchema } from './digest.ts'
@@ -19,9 +20,14 @@ import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParam
 import { FileListParamsSchema, FileListResultSchema, FileReadParamsSchema, FileReadResultSchema } from './files.ts'
 import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
 import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
+import { NodeMcpTestParamsSchema, NodeMcpTestResultSchema, NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema } from './mcp.ts'
 import { PairParamsSchema, PairResultSchema, HelloParamsSchema, HelloResultSchema, PairingCreateParamsSchema, PairingCreateResultSchema, AuthRevokedParamsSchema } from './handshake.ts'
 import { PresenceSchema, AskModeSchema, AgentDeclSchema } from './node-hello.ts'
 import { AgentCatalogSchema } from './agent-model.ts'
+import {
+  AgentCommandsParamsSchema, AgentCommandsResultSchema,
+  SessionCommandsParamsSchema, SessionCommandsResultSchema, SessionCommandResultSchema,
+} from './commands.ts'
 import { LIMITS } from './limits.ts'
 import { EventsAfterRequestSchema, EventsAfterResponseSchema } from './recovery.ts'
 
@@ -49,6 +55,9 @@ export const SessionOpenParamsSchema = looseObject({
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
   /** Open one extra worker conversation for a `server-bot` agent (its own engine context, not the Bot's permanent one). */
   worker: z.boolean().optional(),
+  /** Initial plan mode / agent mode selection. */
+  planMode: z.boolean().optional(),
+  modeId: z.string().min(1).max(120).optional(),
 })
 export const SessionOpenResultSchema = looseObject({ session: SessionMetaSchema, engineRef: z.string().max(500).optional() })
 
@@ -63,9 +72,20 @@ export const SessionConfigureParamsSchema = looseObject({
   noProject: z.boolean().optional(),
   /** Sync a renamed title back to the native engine / desktop app store when supported. */
   title: z.string().min(1).max(500).optional(),
+  /** Toggle plan mode or switch active mode id (`null` clears back to engine default). */
+  planMode: z.boolean().nullable().optional(),
+  modeId: z.string().min(1).max(120).nullable().optional(),
 })
 /** `null` means "leave unchanged"; the hub fills it before forwarding, so devices see a plain value. */
 export type SessionConfigureParams = z.infer<typeof SessionConfigureParamsSchema>
+
+export const SessionCommandParamsSchema = looseObject({
+  sessionId: Id,
+  command: z.string().min(1).max(200),
+  args: z.string().max(100_000).optional(),
+  attachments: z.array(InputAttachmentSchema).max(50).optional(),
+})
+export type SessionCommandParams = z.infer<typeof SessionCommandParamsSchema>
 
 // ── external session discovery & full-history import (session interoperability) ──────────────────────────────────
 export const ExternalSessionItemSchema = looseObject({
@@ -257,11 +277,14 @@ export const METHODS = {
   /** Create one directory on the device: under `parent` (the folder the browser shows) or the device's default workspace root. */
   'node.workspace.create': m('hub_to_device', WorkspaceCreateParamsSchema, z.object({ cwd: z.string().max(4_096) }), 'device', true),
   'node.agent.catalog': m('hub_to_device', looseObject({ agentId: Id }), AgentCatalogSchema, 'device', false),
+  'node.agent.commands': m('hub_to_device', AgentCommandsParamsSchema, AgentCommandsResultSchema, 'device', false),
   /** Create one Bot on the device's runtime (a side effect: never auto-retried after a disconnect). */
   'node.bot.create': m('hub_to_device', BotCreateParamsSchema, BotCreateResultSchema, 'device', true),
   /** Delete one Bot runtime object (a side effect: never auto-retried after a disconnect). */
   'node.bot.delete': m('hub_to_device', BotDeleteParamsSchema, BotDeleteResultSchema, 'device', true),
   'node.session.configure': m('hub_to_device', SessionConfigureParamsSchema, SessionOpenResultSchema, 'device', true),
+  'node.session.commands': m('hub_to_device', SessionCommandsParamsSchema, SessionCommandsResultSchema, 'device', false),
+  'node.session.command': m('hub_to_device', SessionCommandParamsSchema, SessionCommandResultSchema, 'device', true),
   'node.ping': m('hub_to_device', PingParamsSchema, PingResultSchema, 'device', false),
   'node.session.list': m('hub_to_device', SessionListParamsSchema, SessionListResultSchema, 'device', false),
   'node.session.discover': m('hub_to_device', SessionDiscoverParamsSchema, SessionDiscoverResultSchema, 'device', false),
@@ -298,6 +321,9 @@ export const METHODS = {
   'node.source.probe': m('hub_to_device', NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, 'device', false),
   'node.source.sync': m('hub_to_device', NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, 'device', false),
   'node.source.watch': m('hub_to_device', NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, 'device', false),
+  // ── MCP servers (probe stdio on host, push effective mounts per Super Agent) ────────────────────────────────
+  'node.mcp.test': m('hub_to_device', NodeMcpTestParamsSchema, NodeMcpTestResultSchema, 'device', false),
+  'node.mcp.sync': m('hub_to_device', NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, 'device', false),
 } as const satisfies Record<string, MethodSpec>
 export type MethodName = keyof typeof METHODS
 export const METHOD_NAMES = Object.keys(METHODS) as MethodName[]

@@ -38,6 +38,19 @@ test('outbox: dedupe by source, persistence across restart, torn last line toler
   assert.equal(small.size(), 5); assert.equal(small.dropped(), 4)
   assert.equal(small.nextBatch(10)!.drafts[0]!.source!.seq, 4, 'oldest dropped first')
   assert.equal(new Outbox({ file: join(dir, 'small.jsonl') }).size(), 5, 'cap persisted')
+
+  // Byte-budgeted nextBatch respects maxBytes while allowing a singleton oversized event
+  const byteBox = new Outbox()
+  const big1: SessionEventDraft = { kind: 'text_delta', text: 'A'.repeat(200), sessionId: 'S', agentPath: [], receivedAt: 1, source: { streamId: 'st', seq: 1, index: 0 } }
+  const big2: SessionEventDraft = { kind: 'text_delta', text: 'B'.repeat(120), sessionId: 'S', agentPath: [], receivedAt: 1, source: { streamId: 'st', seq: 2, index: 0 } }
+  const big3: SessionEventDraft = { kind: 'text_delta', text: 'C'.repeat(120), sessionId: 'S', agentPath: [], receivedAt: 1, source: { streamId: 'st', seq: 3, index: 0 } }
+  byteBox.add(big1); byteBox.add(big2); byteBox.add(big3)
+  const b1 = byteBox.nextBatch(10, 250)!
+  assert.equal(b1.drafts.length, 1, 'singleton event exceeding maxBytes is still returned alone')
+  assert.equal(b1.drafts[0]!.source!.seq, 1)
+  byteBox.ack(b1.drafts)
+  const b2 = byteBox.nextBatch(10, 500)!
+  assert.equal(b2.drafts.length, 2, 'two smaller events fit within byte budget')
 })
 
 async function setup(tools: ConstructorParameters<typeof DeviceNode>[0]['tools'] = []) {

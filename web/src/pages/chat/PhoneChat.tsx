@@ -1,21 +1,25 @@
 /**
- * Phone (iOS-first) chat chrome — 2026-11-25 redesign (docs/frontend/mobile-redesign-2026-11-25.md §3.2).
- *  - PhoneChatList: Messages-style list — large title, search, a row of Agent avatars, two-line session rows.
- *  - PhonePush: the conversation is pushed over the list (slide-in) and can be dismissed by an edge swipe.
- *  - PhoneConvBar: the conversation's own navigation bar ("‹ Chat", centred title + Agent · device, "…").
- *  - PhoneActionSheet: an iOS action sheet for the "…" menu.
+ * Phone (iOS-first) chat chrome — 「我想找哪个助手/项目说话，或直接进入该项目里的哪个会话？」
+ *  - PhoneChatList: Messages-style list — large title (+ FolderPlus & SquarePen), search, global Agent avatar rail
+ *    (no Project Bots), 3-way segmented filter (`全部 / 项目 / 其他`), Managed & Plain Project rows, standalone sessions.
+ *  - PhoneProjectDetail: Level 2 pushed Project Detail (`< 对话` | `<Project> · <Device>` | `⋯` ActionSheet),
+ *    pinned Keeper card (managed) or quiet plain caption, child sessions, sticky bottom dock (<=1 primary button).
+ *  - PhonePush / PhoneConvBar / PhoneActionSheet: full-screen slide-in + edge-swipe back.
  * Desktop/tablet never render these.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Cpu } from 'lucide-react'
+import { ChevronRight, Cpu, Folder, FolderPlus, Loader2 } from 'lucide-react'
 import { Bot, ChevronLeft, Ellipsis, Plus, Search, Server, SquarePen, Terminal, X } from '../../ui/icons'
-import type { Agent, Session } from '../../data/types'
+import type { Agent, ProjectView, Session } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { BotAvatar, BrandIcon, Button, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
-import { chatListSessions, isBot } from '../../features/chat/botUi'
+import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
+import { isBot, isProjectBotAgent } from '../../features/chat/botUi'
+import { buildPhoneProjectActions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
+import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { sessionTitle } from '../../features/chat/sessionTitle'
+import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 import { createPortal } from 'react-dom'
 import './phone-chat.css'
 
@@ -42,32 +46,86 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
 }
 
 /* ---------- list ---------- */
-export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDeviceAgent, onDismissNoDevice, onConnectDevices, onConnectServer, onPick, onPickAgent, onAddBot, onNew, newDisabled }: {
+export function PhoneChatList({
+  agents,
+  sessions,
+  unread,
+  previews,
+  liveOn,
+  noDeviceAgent,
+  onDismissNoDevice,
+  onConnectDevices,
+  onConnectServer,
+  onPick,
+  onPickAgent,
+  onAddBot,
+  onNew,
+  newDisabled,
+  projects = [],
+  allAgents,
+  projectBotIds,
+  loading,
+  projectsError,
+  onRetryProjects,
+  onCreateProject,
+  onPickProject,
+}: {
   agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; previews: Record<string, string>
   liveOn?: boolean; noDeviceAgent?: Agent | null; onDismissNoDevice?: () => void
   onConnectDevices?: () => void; onConnectServer?: () => void
   onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void
   /** "New conversation" on the large-title row (iOS Messages): there is no separate bar above the title. */
   onNew?: () => void; newDisabled?: boolean
+  projects?: readonly ProjectView[]
+  allAgents?: readonly Agent[]
+  projectBotIds?: ReadonlySet<string>
+  loading?: boolean
+  projectsError?: string | null
+  onRetryProjects?: () => void
+  onCreateProject?: () => void
+  onPickProject?: (projectId: string) => void
 }) {
   const t = useT(); const lang = useLang(); const { devices } = useStore()
   const [q, setQ] = useState('')
+  const [filter, setFilter] = useState<PhoneFilterMode>('all')
   const active = useMemo(() => sessions.filter((s) => s.state !== 'archived'), [sessions])
-  const rows = useMemo(() => {
-    const needle = q.trim().toLowerCase()
-    // Bots' single conversations are reached from the avatar row, not listed (same rule as the desktop list).
-    const all = chatListSessions(active, agents).sort((a, b) => b.lastAt.localeCompare(a.lastAt))
-    if (!needle) return all
-    return all.filter((s) => sessionTitle(s.title, t).toLowerCase().includes(needle) || (previews[s.id] ?? '').toLowerCase().includes(needle))
-  }, [active, agents, q, previews, t])
+  const railAgents = useMemo(() => sortPhoneRailAgents(agents.filter((a) => !isProjectBotAgent(a, projectBotIds))), [agents, projectBotIds])
+  const lookupAgents = allAgents ?? agents
+  const model = useMemo(
+    () =>
+      computePhoneChatListModel({
+        projects,
+        sessions: active,
+        agents: lookupAgents,
+        filter,
+        query: q,
+        previews,
+        projectBotIds,
+        translateTitle: (raw) => sessionTitle(raw, t),
+      }),
+    [projects, active, lookupAgents, filter, q, previews, projectBotIds, t],
+  )
   const waitingAgent = (a: Agent) => active.some((s) => s.agentId === a.id && (s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0))
   const deviceOf = (a?: Agent) => (a?.deviceId ? devices.find((d) => d.id === a.deviceId) : undefined) ?? (a ? devices.find((d) => a.id.startsWith(d.id + ':')) : undefined)
+  const showSegmented = projects.length > 0 || Boolean(onCreateProject)
+  const showSectionHeaders = filter === 'all' && model.projectRows.length > 0 && model.standaloneRows.length > 0 && (model.projectRows.length + model.standaloneRows.length) > 7
 
   return (
     <nav className="ph-chat-list" aria-label={t('chat.list.label')}>
       <div className="ph-list-head">
         <h1 className="phone-large-title">{t('nav.chat')}</h1>
-        {onNew && <button type="button" className="ph-icon-btn ph-list-new" onClick={onNew} disabled={newDisabled} aria-label={t('chat.new.button')}><SquarePen size={23} strokeWidth={2} aria-hidden /></button>}
+        <div className="ph-list-head-acts">
+          {onCreateProject && (
+            <button type="button" className="ph-icon-btn ph-list-create-proj" onClick={onCreateProject} aria-label={t('projects.sidebar.create')} title={t('projects.sidebar.create')}>
+              <FolderPlus size={20} strokeWidth={1.85} aria-hidden />
+            </button>
+          )}
+          {onNew && (
+            <button type="button" className="ph-icon-btn ph-list-new" onClick={onNew} disabled={newDisabled} aria-label={t('chat.new.button')}>
+              <SquarePen size={22} strokeWidth={2} aria-hidden />
+            </button>
+          )}
+        </div>
       </div>
       <label className="ph-search">
         <Search size={17} strokeWidth={2} aria-hidden />
@@ -75,7 +133,7 @@ export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDe
         {q && <button type="button" className="ph-search-clear" aria-label={t('common.close')} onClick={() => setQ('')}><X size={14} strokeWidth={2.4} /></button>}
       </label>
       {!q && <div className="ph-agents" role="list" aria-label={t('chat.agents')}>
-        {agents.map((a) => {
+        {railAgents.map((a) => {
           const offline = a.state === 'offline' || deviceOf(a)?.state === 'offline'
           return (
             <button key={a.id} type="button" role="listitem" className="ph-agent" onClick={() => onPickAgent(a)}
@@ -93,6 +151,26 @@ export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDe
           <span className="ph-agent-name">{t('chat.ph.new')}</span>
         </button>
       </div>}
+      {showSegmented && (
+        <div className="ph-seg" role="tablist" aria-label={t('projects.sidebar.title')}>
+          {([
+            ['all', t('projects.phone.filterAll')],
+            ['projects', t('projects.phone.filterProjects', { n: model.totalProjectsCount })],
+            ['standalone', t('projects.phone.filterOther')],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={filter === key}
+              className={cx('ph-seg-btn', filter === key && 'is-active')}
+              onClick={() => setFilter(key)}
+            >
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {noDeviceAgent && (
         <div className="stack gap-2" role="status" style={{ padding: '12px 16px', margin: '0 16px 8px', borderRadius: 12, background: 'var(--bg-2)', border: '1px solid var(--line)' }}>
           <div className="row between gap-2" style={{ alignItems: 'center' }}>
@@ -109,13 +187,75 @@ export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDe
           </div>
         </div>
       )}
+      {projectsError && (
+        <div className="ph-proj-err" role="alert">
+          <span>{projectsError}</span>
+          {onRetryProjects && (
+            <Button size="sm" variant="ghost" onClick={onRetryProjects}>{t('common.retry')}</Button>
+          )}
+        </div>
+      )}
+      {loading && model.projectRows.length === 0 && model.standaloneRows.length === 0 && (
+        <div className="ph-proj-skel" role="status" aria-label={t('common.loading')}>
+          <Skeleton h={52} />
+          <Skeleton h={52} />
+        </div>
+      )}
+      {model.projectRows.length > 0 && (
+        <>
+          {showSectionHeaders && <div className="ph-section-h">{t('projects.sidebar.title')}</div>}
+          <ul className="ph-sessions ph-projects" aria-label={t('projects.sidebar.title')}>
+            {model.projectRows.map((row) => {
+              const p = row.project
+              const summaryText = p.hasBot
+                ? (p.statusSummary.trim()
+                    ? t('projects.phone.managedSub', { n: row.childCount, summary: p.statusSummary.trim() })
+                    : t('projects.phone.managedSubEmpty', { n: row.childCount, root: p.rootPath }))
+                : t('projects.phone.plainSub', { detail: row.latestTitle || p.rootPath })
+              return (
+                <li key={p.id}>
+                  <button
+                    type="button"
+                    className="ph-project-row"
+                    data-project={p.id}
+                    onClick={() => onPickProject?.(p.id)}
+                  >
+                    <span className={cx('ph-proj-tile', p.hasBot && row.botAgent && agentTone(row.botAgent))}>
+                      {p.hasBot
+                        ? <BotAvatar agent={row.botAgent ?? { kind: 'server-bot', name: p.name }} size={22} />
+                        : <Folder size={20} strokeWidth={1.75} aria-hidden />}
+                      {row.pendingApprovals > 0 && (
+                        <span className="ph-proj-badge" aria-label={t('projects.today.pendingBadge', { n: row.pendingApprovals })}>
+                          {row.pendingApprovals > 9 ? '9+' : row.pendingApprovals}
+                        </span>
+                      )}
+                    </span>
+                    <span className="ph-proj-copy">
+                      <span className="ph-proj-l1">
+                        <b>{p.name}</b>
+                        <span className="ph-proj-dev">
+                          {p.deviceOnline === false && <span className="ph-proj-off-dot" aria-hidden />}
+                          {row.deviceShortName}
+                        </span>
+                      </span>
+                      <span className="ph-proj-l2 clamp-1">{summaryText}</span>
+                    </span>
+                    <ChevronRight size={16} className="ph-proj-chev" aria-hidden />
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        </>
+      )}
+      {showSectionHeaders && <div className="ph-section-h">{t('projects.sidebar.otherSessions')}</div>}
       <ul className="ph-sessions">
-        {rows.map((s) => {
-          const a = agents.find((x) => x.id === s.agentId)
+        {model.standaloneRows.map((s) => {
+          const a = lookupAgents.find((x) => x.id === s.agentId)
           const waiting = s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0
           const running = s.state === 'running'
           const status = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : ''
-          const preview = previews[s.id] || a?.name || ''
+          const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || a?.name || '')
           return (
             <li key={s.id}>
               <button type="button" className="ph-session chat-session-item" data-session={s.id} onClick={() => onPick(s.id)}>
@@ -134,9 +274,17 @@ export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDe
             </li>
           )
         })}
-        {rows.length === 0 && (
+        {model.projectRows.length === 0 && model.standaloneRows.length === 0 && !loading && (
           <li className="ph-none">
-            {q ? t('chat.ph.noMatch') : agents.length === 0 ? (
+            {q ? t('chat.ph.noMatch') : filter === 'projects' && model.totalProjectsCount === 0 ? (
+              <div className="ph-proj-empty">
+                <strong>{t('projects.phone.emptyProjectsTitle')}</strong>
+                <span className="settings-hint">{t('projects.phone.emptyProjectsBody')}</span>
+                {onCreateProject && (
+                  <Button size="sm" variant="primary" onClick={onCreateProject}>{t('projects.sidebar.create')}</Button>
+                )}
+              </div>
+            ) : agents.length === 0 ? (
               <div className="stack gap-2" style={{ alignItems: 'center' }}>
                 <strong style={{ color: 'var(--text)' }}>{t('live.chat.empty.noAgents.title')}</strong>
                 <span className="settings-hint">{t('live.chat.empty.noAgents.body')}</span>
@@ -154,6 +302,168 @@ export function PhoneChatList({ agents, sessions, unread, previews, liveOn, noDe
         )}
       </ul>
     </nav>
+  )
+}
+
+/* ---------- pushed Level 2 project detail (<720px) ---------- */
+export function PhoneProjectDetail({
+  project,
+  botAgent,
+  sessions,
+  agents,
+  unread,
+  previews,
+  deviceOnline,
+  onBack,
+  onPickSession,
+  onOpenBot,
+  onNewSession,
+  onEditProject,
+  onOpenDoc,
+  onArchiveProject,
+}: {
+  project: ProjectView
+  botAgent?: Agent
+  sessions: readonly Session[]
+  agents: readonly Agent[]
+  unread: Record<string, boolean>
+  previews: Record<string, string>
+  deviceOnline: boolean
+  onBack: () => void
+  onPickSession: (sessionId: string) => void
+  onOpenBot: () => void
+  onNewSession: () => void
+  onEditProject: () => void
+  onOpenDoc?: (docPath: string) => void
+  onArchiveProject: () => void
+}) {
+  const t = useT()
+  const lang = useLang()
+  const [sheet, setSheet] = useState(false)
+
+  const resolveAgent = (agentId: string) => {
+    const dev = project.deviceId
+    const uiKey = dev ? uiAgentId(dev, agentId) : agentId
+    return agents.find((a) => a.id === agentId || a.id === uiKey || (a.deviceId ? wireAgentId(a.deviceId, a.id) === agentId : false))
+  }
+
+  const sheetActions = useMemo(
+    () =>
+      buildPhoneProjectActions(project, t).map((act) => ({
+        label: act.label,
+        danger: act.danger,
+        onClick: () => {
+          if (act.id === 'newSession') onNewSession()
+          else if (act.id === 'settings') onEditProject()
+          else if (act.id === 'openDoc' && project.docPath) onOpenDoc?.(project.docPath)
+          else if (act.id === 'archive') onArchiveProject()
+        },
+      })),
+    [project, t, onNewSession, onEditProject, onOpenDoc, onArchiveProject],
+  )
+
+  return (
+    <section className="ph-proj-detail" aria-label={project.name}>
+      <header className="ph-conv-bar ph-proj-bar">
+        <button type="button" className="phone-back" onClick={onBack} aria-label={t('chat.back')}>
+          <ChevronLeft size={26} strokeWidth={2.2} aria-hidden />
+          <span>{t('nav.chat')}</span>
+        </button>
+        <div className="ph-conv-title">
+          <b className="clamp-1">{project.name}</b>
+          <span className="clamp-1">
+            <span className={cx('ph-status-dot', deviceOnline && 'is-on')} />
+            {project.deviceName ?? project.deviceId}
+            {!deviceOnline ? ` · ${t('projects.phone.deviceOffline')}` : ''}
+          </span>
+        </div>
+        <div className="ph-conv-end">
+          <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.actions')} onClick={() => setSheet(true)}>
+            <Ellipsis size={24} strokeWidth={2} aria-hidden />
+          </button>
+        </div>
+        <PhoneActionSheet open={sheet} onClose={() => setSheet(false)} title={project.name} actions={sheetActions} />
+      </header>
+
+      <div className="ph-proj-body">
+        {project.hasBot ? (
+          <div className="ph-proj-bot-card" aria-label={t('projects.sidebar.keeper')}>
+            <div className="ph-proj-bot-head">
+              <div className="ph-proj-bot-who">
+                <BotAvatar agent={botAgent ?? { kind: 'server-bot', name: project.name }} size={22} />
+                <strong>{botAgent?.name ?? `${project.name} ${t('projects.modal.keeperSuffix')}`}</strong>
+              </div>
+              <span className="ph-proj-cap-tag">
+                {t(project.docPath ? 'projects.phone.capDocWrite' : 'projects.phone.capTodoOnly')}
+              </span>
+            </div>
+            <p className="ph-proj-bot-sum">{project.statusSummary.trim() || t('projects.inspector.noSummary')}</p>
+          </div>
+        ) : (
+          <p className="ph-proj-plain-cap">{t('projects.phone.plainCaption')}</p>
+        )}
+
+        {sessions.length > 0 ? (
+          <ul className="ph-sessions ph-proj-sess-list" aria-label={t('projects.inspector.tabSessions', { n: sessions.length })}>
+            {sessions.map((s) => {
+              const a = resolveAgent(s.agentId)
+              const waiting = s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0
+              const running = s.state === 'running'
+              const statusText = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : ''
+              const preview = isNonNormalPrivacy(s.privacy)
+                ? t('inbox.extract.confirm.privateTitle')
+                : (previews[s.id] || a?.name || '')
+              return (
+                <li key={s.id}>
+                  <button type="button" className="ph-proj-sess-row" onClick={() => onPickSession(s.id)}>
+                    <span className="ph-proj-sess-dot" aria-hidden>
+                      {waiting
+                        ? <span className="ph-dot-terra" />
+                        : running
+                          ? <Loader2 size={13} className="ph-spin" />
+                          : <span className="ph-dot-idle" />}
+                    </span>
+                    <span className="ph-session-copy">
+                      <span className="ph-session-l1">
+                        <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
+                        <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
+                      </span>
+                      <span className="ph-session-l2">
+                        <span className="ph-session-preview">
+                          {statusText && <em className={cx(waiting ? 'is-waiting' : 'is-running')}>{statusText}</em>}
+                          {statusText && ' · '}
+                          {a?.name ? `${a.name} · ` : ''}{preview}
+                        </span>
+                        {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          <div className="ph-proj-sess-empty">{t('projects.phone.emptySessions')}</div>
+        )}
+      </div>
+
+      <footer className={cx('ph-proj-dock', project.hasBot && 'is-split')}>
+        {project.hasBot ? (
+          <>
+            <Button variant="primary" className="ph-proj-dock-btn" onClick={onOpenBot}>
+              {t('projects.phone.askKeeper')}
+            </Button>
+            <Button variant="secondary" className="ph-proj-dock-btn" onClick={onNewSession}>
+              {t('projects.phone.newSessionHere')}
+            </Button>
+          </>
+        ) : (
+          <Button variant="primary" block className="ph-proj-dock-btn" onClick={onNewSession}>
+            {t('projects.phone.newSessionHere')}
+          </Button>
+        )}
+      </footer>
+    </section>
   )
 }
 

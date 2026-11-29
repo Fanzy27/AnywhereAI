@@ -82,13 +82,81 @@ export class TaskService {
   }
 
   /** A session ended a turn: running -> review (done outcome) / failed. Returns the change, if any. */
-  async onSessionTurn(sessionId: string, outcome: string, resultSummary?: string): Promise<{ task: ReturnType<typeof rowToTask>; from: TaskState } | undefined> {
+  async onSessionTurn(
+    sessionId: string,
+    outcome: string,
+    resultSummary?: string,
+    opts?: { turn?: number | undefined },
+  ): Promise<{ task: ReturnType<typeof rowToTask>; from: TaskState } | undefined> {
+    const isProjectBotSession = Boolean((
+      await this.db.query<{ id: string }>(
+        `SELECT id FROM projects WHERE bot_session_id = $1 AND status <> 'archived' LIMIT 1`,
+        [sessionId],
+      )
+    ).rows[0])
+
+    if (isProjectBotSession && outcome === 'done') {
+      // Do not mark a running task as `review` on an intermediate Project Bot routing turn while child dispatches
+      // are still in flight. Once all child dispatches complete, the Project Bot's wrap-up turn CAN finalize `review`.
+      const openChild = (
+        await this.db.query<{ request_id: string }>(
+          `SELECT request_id FROM agent_dispatch_receipts WHERE from_session = $1 AND completed_at IS NULL LIMIT 1`,
+          [sessionId],
+        )
+      ).rows[0]
+      if (openChild) return undefined
+    }
+
+    let isBotReceiptChildTurn = false
+    if (!isProjectBotSession) {
+      if (opts?.turn !== undefined) {
+        isBotReceiptChildTurn = Boolean((
+          await this.db.query<{ request_id: string }>(
+            `SELECT request_id FROM agent_dispatch_receipts
+              WHERE session_id = $1 AND reply_to = 'bot' AND completed_turn = $2
+              LIMIT 1`,
+            [sessionId, opts.turn],
+          )
+        ).rows[0])
+      } else {
+        isBotReceiptChildTurn = Boolean((
+          await this.db.query<{ reply_to: string }>(
+            `SELECT reply_to FROM agent_dispatch_receipts
+              WHERE session_id = $1 AND completed_at IS NOT NULL
+              ORDER BY completed_at DESC LIMIT 1`,
+            [sessionId],
+          )
+        ).rows[0]?.reply_to === 'bot')
+      }
+    }
+
     const to: TaskState = outcome === 'failed' ? 'failed' : outcome === 'done' ? 'review' : 'waiting_user'
     const fallback = outcome === 'done' && typeof resultSummary === 'string' && resultSummary.trim() !== ''
       ? scrubText(resultSummary).text.slice(0, 20_000)
       : null
+
+    let extraGuard = ''
+    if (isProjectBotSession && outcome === 'done') {
+      // Also wait if any other non-bot child session bound to the task is still running/queued/waiting_user.
+      extraGuard = ` AND NOT EXISTS (
+        SELECT 1 FROM sessions cs
+         WHERE cs.id <> $1 AND cs.kind = 'normal' AND cs.worker = false
+           AND cs.state IN ('running', 'queued', 'waiting_user')
+           AND (tasks.session_ids ? cs.id OR cs.task_id = tasks.id)
+      )`
+    } else if (isBotReceiptChildTurn) {
+      // Keep Chief-dispatched tasks `running` until the owning Project Bot receives the quiet `reply_to='bot'`
+      // receipt and finishes its wrap-up turn. Standalone Project-Bot proposal tasks (bot_session_id NOT in
+      // `tasks.session_ids`, origin='bot') still transition to `review` so Gate 2 `sweepAcceptances()` fires.
+      extraGuard = ` AND NOT EXISTS (
+        SELECT 1 FROM projects p
+         WHERE p.status <> 'archived' AND p.bot_session_id IS NOT NULL
+           AND tasks.session_ids ? p.bot_session_id
+      )`
+    }
+
     const r = await this.db.query<TaskRow>(
-      `UPDATE tasks SET state=$2, result=COALESCE(result, $4), updated_at=$3 WHERE state='running' AND (session_ids ? $1 OR id = (SELECT task_id FROM sessions WHERE id=$1)) RETURNING ${COLS}`,
+      `UPDATE tasks SET state=$2, result=COALESCE(result, $4), updated_at=$3 WHERE state='running' AND (session_ids ? $1 OR id = (SELECT task_id FROM sessions WHERE id=$1))${extraGuard} RETURNING ${COLS}`,
       [sessionId, to, this.now(), fallback])
     return r.rows[0] ? { task: rowToTask(r.rows[0]), from: 'running' } : undefined
   }

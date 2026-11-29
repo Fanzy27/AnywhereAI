@@ -13,6 +13,8 @@
  */
 import type { SessionEvent, SessionEventDraft, ApprovalOption } from './events.ts'
 import type { AgentEvent, ToolKind } from './agent-event.ts'
+export type { SlashCommandDecl, AgentModeDecl, CommandSource, CommandScope } from './commands.ts'
+export type { AgentEvent } from './agent-event.ts'
 import { failureInfoOf } from './failure.ts'
 import { nativeQuestionReply } from './native-question.ts'
 import { canonicalizeToolStart, classifyTool } from './tool-semantics.ts'
@@ -261,6 +263,9 @@ export function createAgentEventProjector(): AgentEventProjector {
       case 'result_marked': out.push({ t: 'result', messageId: e.messageId, on: e.on, ...base }); break
       case 'notice': out.push({ t: 'notice', tone: e.tone, ...(e.code ? { code: e.code } : {}), ...(e.text ? { text: e.text } : {}), ...base }); break
       case 'doc_written': out.push({ t: 'doc.write', path: e.path, revision: e.revision, changesetId: e.changesetId, change: e.change, ...(e.session ? { session: e.session } : {}), ...base }); break
+      case 'commands_updated': out.push({ t: 'commands.updated', commands: e.commands, ...(e.modes ? { modes: e.modes } : {}), ...base }); break
+      case 'mode_changed': out.push({ t: 'mode.changed', ...(e.planMode !== undefined ? { planMode: e.planMode } : {}), ...(e.modeId !== undefined ? { modeId: e.modeId } : {}), ...(e.permissionMode !== undefined ? { permissionMode: e.permissionMode } : {}), ...(e.reason !== undefined ? { reason: e.reason } : {}), ...base }); break
+      case 'command_result': out.push({ t: 'command.result', command: e.command, ...(e.args !== undefined ? { args: e.args } : {}), ok: e.ok, ...(e.output !== undefined ? { output: e.output } : {}), ...(e.error !== undefined ? { error: e.error } : {}), ...(e.planMode !== undefined ? { planMode: e.planMode } : {}), ...(e.modeId !== undefined ? { modeId: e.modeId } : {}), ...base }); break
       case 'unknown_runtime_event': break
     }
     return out
@@ -339,5 +344,8 @@ export function fromAgentEvent(a: AgentEvent, ctx: FromAgentEventContext): Sessi
       ...(a.serviceTier ? one({ kind: 'service_tier', serviceTier: a.serviceTier }) : []), ...(a.goal !== undefined ? one({ kind: 'goal_changed', goal: a.goal }) : []),
     ]
     case 'notice': return one({ kind: 'notice', tone: a.tone === 'stopped' ? 'info' : a.tone === 'overflow' ? 'warn' : a.tone, ...(a.code ? { code: a.code } : {}), ...(a.text ? { text: a.text } : {}) })
+    case 'commands.updated': return one({ kind: 'commands_updated', commands: a.commands, ...(a.modes ? { modes: a.modes } : {}) })
+    case 'mode.changed': return one({ kind: 'mode_changed', ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}), ...(a.permissionMode !== undefined ? { permissionMode: a.permissionMode } : {}), ...(a.reason !== undefined ? { reason: a.reason } : {}) })
+    case 'command.result': return one({ kind: 'command_result', command: a.command, ...(a.args !== undefined ? { args: a.args } : {}), ok: a.ok, ...(a.output !== undefined ? { output: a.output } : {}), ...(a.error !== undefined ? { error: a.error } : {}), ...(a.planMode !== undefined ? { planMode: a.planMode } : {}), ...(a.modeId !== undefined ? { modeId: a.modeId } : {}) })
   }
 }

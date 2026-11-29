@@ -188,7 +188,10 @@ test('Contract A1/A3: GET /api/v1/autonomy/summary returns honest null calibrati
   const srcSummary = sum.body.sources.find((s: any) => s.sourceId === source.id)
   assert.equal(srcSummary.policy.defaultLevel, 'approve')
   assert.equal(srcSummary.policy.dailyCap, 15)
-  assert.equal(srcSummary.policy.rules.length, 3)
+  assert.deepEqual(
+    srcSummary.policy.rules.map((r: any) => r.zone),
+    ['journal', 'knowledge', 'inbox', 'calendar', 'areas'],
+  )
 
   const devSummary = sum.body.devices.find((d: any) => d.deviceId === devId)
   assert.equal(devSummary.chiefTier, 'read')

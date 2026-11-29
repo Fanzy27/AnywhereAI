@@ -2,16 +2,68 @@
  * Device-side attachment cache: downloads Hub-hosted attachment blobs using the device token into an
  * isolated `${AA_HOME}/attachments/<sessionId>/` directory and prepares `LocalAttachment[]` for adapters. Own work.
  */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
 import { ATTACHMENT_LIMITS, ProtocolError, type InputAttachment } from '@anywhereai/protocol'
 import type { LocalAttachment } from './adapters/types.ts'
 
-const MAX_BASE64_IMAGE_BYTES = 5 * 1024 * 1024
+const execFileAsync = promisify(execFile)
+const MAX_BASE64_IMAGE_BYTES = ATTACHMENT_LIMITS.maxImageBytes
+const COMPRESS_TARGET_IMAGE_BYTES = 5 * 1024 * 1024
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10_000
 const RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+export interface RemoteAttachmentStager {
+  stage(opts: { sessionId: string; attachmentId: string; fileName: string; data: Buffer }): Promise<string>
+  cleanupSession?(sessionId: string): Promise<void>
+}
+
+function isGifBytes(data: Buffer): boolean {
+  if (data.length < 6) return false
+  const hdr = data.subarray(0, 6).toString('ascii')
+  return hdr === 'GIF87a' || hdr === 'GIF89a'
+}
+
+export async function maybeCompressRasterImage(
+  filePath: string,
+  data: Buffer,
+  mediaType?: string,
+): Promise<{ data: Buffer; mediaType?: string }> {
+  const mt = mediaType?.toLowerCase()
+  if (data.length <= COMPRESS_TARGET_IMAGE_BYTES || mt === 'image/gif' || isGifBytes(data)) {
+    return { data, ...(mediaType !== undefined ? { mediaType } : {}) }
+  }
+  const tmpOut = `${filePath}.cmp-${randomBytes(6).toString('hex')}.jpg`
+  try {
+    if (process.platform === 'darwin' && existsSync('/usr/bin/sips')) {
+      await execFileAsync('/usr/bin/sips', ['-Z', '2048', '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', filePath, '--out', tmpOut], { timeout: 5_000 })
+    } else {
+      let ok = false
+      try {
+        await execFileAsync('magick', [filePath, '-resize', '2048x2048>', '-quality', '82', tmpOut], { timeout: 5_000 })
+        ok = true
+      } catch { /* fallback to ffmpeg */ }
+      if (!ok) {
+        await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-vf', "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease", '-q:v', '4', tmpOut], { timeout: 5_000 })
+      }
+    }
+    if (existsSync(tmpOut)) {
+      const compressed = await readFile(tmpOut)
+      if (compressed.length > 0 && compressed.length < data.length) {
+        return { data: compressed, mediaType: 'image/jpeg' }
+      }
+    }
+  } catch {
+    // Best-effort: keep original raster bytes if local compression tools are unavailable or fail
+  } finally {
+    await unlink(tmpOut).catch(() => undefined)
+  }
+  return { data, ...(mediaType !== undefined ? { mediaType } : {}) }
+}
 
 export type WireAttachment = {
   id: string
@@ -58,6 +110,7 @@ export class AttachmentCache {
   private readonly getToken: () => string | undefined
   private readonly maxBytes: number
   private readonly timeoutMs: number
+  private readonly remoteStager: RemoteAttachmentStager | undefined
 
   constructor(opts: {
     rootDir: string
@@ -65,12 +118,14 @@ export class AttachmentCache {
     getToken: () => string | undefined
     maxBytes?: number
     timeoutMs?: number
+    remoteStager?: RemoteAttachmentStager
   }) {
     this.rootDir = resolve(opts.rootDir)
     this.hubBaseUrl = hubHttpBaseUrl(opts.hubUrl)
     this.getToken = opts.getToken
     this.maxBytes = opts.maxBytes ?? ATTACHMENT_LIMITS.maxBytes
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS
+    this.remoteStager = opts.remoteStager
   }
 
   private resolveSafePath(sessionId: string, attId: string, fileName: string): string {
@@ -124,7 +179,7 @@ export class AttachmentCache {
         try {
           const st = await stat(dest)
           if (st.isFile() && st.size <= this.maxBytes && (att.size === undefined || st.size === att.size)) {
-            if (isRasterImage(att) && st.size <= MAX_BASE64_IMAGE_BYTES) {
+            if ((isRasterImage(att) && st.size <= MAX_BASE64_IMAGE_BYTES) || this.remoteStager !== undefined) {
               data = await readFile(dest)
             }
           }
@@ -163,24 +218,51 @@ export class AttachmentCache {
       }
 
       const sizeBytes = att.size ?? data?.length ?? (await stat(dest)).size
+      let effectiveData = data
+      let effectiveMediaType = att.mediaType
       let base64Image: string | undefined
       if (isRasterImage(att) && sizeBytes <= MAX_BASE64_IMAGE_BYTES) {
-        data ??= await readFile(dest)
-        base64Image = data.toString('base64')
+        effectiveData ??= await readFile(dest)
+        const compressed = await maybeCompressRasterImage(dest, effectiveData, effectiveMediaType)
+        effectiveData = compressed.data
+        effectiveMediaType = compressed.mediaType ?? effectiveMediaType
+        if (effectiveData.length <= MAX_BASE64_IMAGE_BYTES) {
+          base64Image = effectiveData.toString('base64')
+        }
+      }
+
+      let localPath = dest
+      if (this.remoteStager !== undefined) {
+        effectiveData ??= await readFile(dest)
+        localPath = await this.remoteStager.stage({
+          sessionId,
+          attachmentId: att.id,
+          fileName: att.name,
+          data: effectiveData,
+        })
       }
 
       out.push({
         id: att.id,
         name: att.name,
         kind: att.kind,
-        ...(att.mediaType !== undefined ? { mediaType: att.mediaType } : {}),
+        ...(effectiveMediaType !== undefined ? { mediaType: effectiveMediaType } : {}),
         size: sizeBytes,
         ref: att.ref,
-        localPath: dest,
+        localPath,
         ...(base64Image !== undefined ? { base64Image } : {}),
       })
     }
     return out
+  }
+
+  async cleanupSession(sessionId: string): Promise<void> {
+    const safeSession = sanitizeSegment(sessionId, 80, 'session')
+    const sessionDir = resolve(join(this.rootDir, safeSession))
+    if (sessionDir.startsWith(this.rootDir + sep)) {
+      await rm(sessionDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+    await this.remoteStager?.cleanupSession?.(sessionId)
   }
 
   private async readBounded(res: Response, id: string): Promise<Buffer> {

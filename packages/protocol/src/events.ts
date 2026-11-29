@@ -14,6 +14,7 @@ import { z } from 'zod'
 import { looseObject, Id, Seq, EpochMs, AgentPath, Json, LongText, ShortText } from './common.ts'
 import { FailureClassSchema, TurnOutcomeSchema } from './failure.ts'
 import { SessionStateSchema } from './session.ts'
+import { SlashCommandDeclSchema, AgentModeDeclSchema } from './commands.ts'
 
 // ── pieces ────────────────────────────────────────────────────────────────────────────────────────────────────────
 export const InputOriginSchema = looseObject({ kind: z.enum(['user', 'notification', 'automation']), source: z.string().max(200).optional() })
@@ -195,6 +196,12 @@ export const EVENT_BODY_SCHEMAS = [
   looseObject({ kind: k('text_end'), id: Id }),
   looseObject({ kind: k('result_marked'), messageId: Id, on: z.boolean() }),
   looseObject({ kind: k('notice'), tone: z.enum(['info', 'warn', 'error']), code: z.string().max(100).optional(), text: ShortText.optional(), details: Json.optional() }),
+  /** Adaptive commands/modes discovery update pushed by a runtime or node. */
+  looseObject({ kind: k('commands_updated'), commands: z.array(SlashCommandDeclSchema).max(500), modes: z.array(AgentModeDeclSchema).max(64).optional() }),
+  /** Session mode / plan mode / permission mode transition pushed by a runtime or node. */
+  looseObject({ kind: k('mode_changed'), planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(), permissionMode: z.enum(['read', 'write', 'full']).optional(), reason: ShortText.optional() }),
+  /** Result of executing a `/` command inside a session. */
+  looseObject({ kind: k('command_result'), command: z.string().min(1).max(200), args: z.string().max(100_000).optional(), ok: z.boolean(), output: LongText.optional(), error: ShortText.optional(), planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional() }),
   /** An OAR event kind this version does not know; kept verbatim so nothing is lost (fromOar). */
   looseObject({ kind: k('unknown_runtime_event'), originalKind: z.string().max(100), raw: Json }),
 ] as const

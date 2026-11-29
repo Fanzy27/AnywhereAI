@@ -160,7 +160,7 @@ rl.on('line', (line) => {
     const forked = await session.fork!('last_turn_end')
     assert.equal(forked.forkRef, 'acp-sess-fork-1')
 
-    await session.prompt('in-1', 'run ls and ask', { kind: 'web' })
+    await session.prompt('in-1', 'run ls and ask', { kind: 'user', source: 'web' })
     const deadline = Date.now() + 5000
     while (!events.some((e) => e.kind === 'turn_ended') && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 20))
@@ -175,7 +175,8 @@ rl.on('line', (line) => {
     assert.match(text, /staging/)
 
     const userMsg = events.find((e) => e.kind === 'user_message')
-    assert.equal(userMsg && userMsg.kind === 'user_message' ? userMsg.origin?.kind : undefined, 'web')
+    assert.equal(userMsg && userMsg.kind === 'user_message' ? userMsg.origin?.kind : undefined, 'user')
+    assert.equal(userMsg && userMsg.kind === 'user_message' ? userMsg.origin?.source : undefined, 'web')
 
     await session.close()
   } finally {

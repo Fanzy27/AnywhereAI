@@ -496,3 +496,38 @@ button.docs-live-status:hover { text-decoration: underline; }
 .obsidian-done-card svg { color: var(--ok); flex: none; }
 .obsidian-done-card p { margin: 0; }
 
+/* ---------- Linked project bar, Bot revision receipt & AboutPanel workdir (Feature 22) ---------- */
+.docs-projbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; margin-bottom: var(--s3); border-radius: 10px;
+  border: 1px solid var(--line); background: var(--surface-2); font-size: var(--fs-xs);
+}
+.docs-projbar-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 260px; color: var(--text-2); }
+.docs-projbar-info svg { flex: none; color: var(--text-3); }
+.docs-projbar-name { font-weight: 500; color: var(--text); font-size: var(--fs-sm); }
+.docs-projbar-meta { overflow-wrap: anywhere; }
+.docs-projbar-meta code { font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+.docs-projbar-cap { color: var(--text-3); }
+.docs-projbar-cap.is-agent { color: var(--agent); font-weight: 500; }
+.docs-projbar-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.docs-bot-receipt {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 5px 10px; margin-bottom: var(--s3);
+  border-left: 3px solid var(--agent); border-radius: 0 6px 6px 0;
+  background: var(--surface-2); font-size: var(--fs-xs); color: var(--text-2);
+}
+.docs-bot-receipt svg { color: var(--agent); flex: none; }
+
+.docs-proj-about-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: var(--fs-sm); }
+.docs-proj-about-root { font-family: var(--mono); font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.docs-rev-s { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.docs-rev-undo {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 5px;
+  font-size: 11px; color: var(--text-2); cursor: pointer;
+}
+.docs-rev-undo:hover { background: var(--surface-3); color: var(--text); }
+@media (max-width: 719px) {
+  .docs-projbar-acts .btn-sm, .docs-bot-receipt .btn-sm, .docs-rev-undo { min-height: var(--tap); }
+}
+

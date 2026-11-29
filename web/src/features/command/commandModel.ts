@@ -2,7 +2,7 @@
  * Pure model, global search client, privacy guard, and IME helper for the Cmd+K / Ctrl+K Command Palette.
  * Zero React/DOM dependencies so unit tests and `scripts/live-api.mjs` can exercise every rule directly.
  */
-import type { Agent, CalEvent, DocNode, Lang, Session, Source, ThemePref, TodoItem } from '../../data/types'
+import type { Agent, CalEvent, DocNode, Lang, ProjectView, Session, Source, ThemePref, TodoItem } from '../../data/types'
 import type { TFn } from '../../lib/i18n'
 import type { PageId } from '../../lib/router'
 import { hubClient } from '../../lib/api'
@@ -11,7 +11,7 @@ import type { DocSearchMode } from '../../lib/api/docBackend'
 import { isBuiltinWorkerBot } from '../chat/botUi'
 import { sessionTitle } from '../chat/sessionTitle'
 
-export type CommandGroup = 'nav' | 'action' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
+export type CommandGroup = 'nav' | 'action' | 'project' | 'session' | 'doc' | 'task' | 'todo' | 'event' | 'source'
 
 export interface CommandItem {
   id: string
@@ -97,6 +97,22 @@ export interface GlobalSearchSourceHit {
   state: string
 }
 
+export interface GlobalSearchProjectHit {
+  id: string
+  name: string
+  slug: string
+  description: string
+  status: 'active' | 'paused' | 'archived'
+  deviceId: string
+  deviceName?: string
+  rootPath: string
+  docPath: string | null
+  hasBot: boolean
+  botAgentId: string | null
+  statusSummary: string
+  updatedAt: number
+}
+
 export interface GlobalSearchResponse {
   query: string
   docsMode: DocSearchMode
@@ -107,6 +123,7 @@ export interface GlobalSearchResponse {
   todos: GlobalSearchTodoHit[]
   events: GlobalSearchEventHit[]
   sources: GlobalSearchSourceHit[]
+  projects: GlobalSearchProjectHit[]
 }
 
 /** True while a CJK/IME composition is active or the browser emits keyCode 229. */
@@ -246,6 +263,28 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
     })
   }
 
+  const projects: GlobalSearchProjectHit[] = []
+  for (const item of arr(o.projects)) {
+    if (!isObj(item) || !str(item.id) || !str(item.name)) continue
+    const status: GlobalSearchProjectHit['status'] =
+      item.status === 'paused' || item.status === 'archived' ? item.status : 'active'
+    projects.push({
+      id: item.id as string,
+      name: item.name as string,
+      slug: str(item.slug) ?? '',
+      description: typeof item.description === 'string' ? item.description : '',
+      status,
+      deviceId: str(item.deviceId) ?? '',
+      ...(str(item.deviceName) ? { deviceName: item.deviceName as string } : {}),
+      rootPath: typeof item.rootPath === 'string' ? item.rootPath : '',
+      docPath: str(item.docPath) ?? null,
+      hasBot: item.hasBot === true || Boolean(str(item.botAgentId)),
+      botAgentId: str(item.botAgentId) ?? null,
+      statusSummary: typeof item.statusSummary === 'string' ? item.statusSummary : '',
+      updatedAt: num(item.updatedAt) ?? 0,
+    })
+  }
+
   return {
     query: typeof o.query === 'string' ? o.query : '',
     docsMode,
@@ -256,12 +295,13 @@ export function parseGlobalSearchResponse(raw: unknown): GlobalSearchResponse {
     todos,
     events,
     sources,
+    projects,
   }
 }
 
 export async function globalSearch(
   q: string,
-  opts: { limitPerType?: number; includeArchived?: boolean; includeSealed?: boolean; signal?: AbortSignal } = {},
+  opts: { limitPerType?: number; includeArchived?: boolean; includeSealed?: boolean; types?: string[]; signal?: AbortSignal } = {},
   client: Pick<HubClient, 'get'> = hubClient,
 ): Promise<GlobalSearchResponse> {
   const raw = await client.get<unknown>('/api/v1/search/global', {
@@ -270,6 +310,7 @@ export async function globalSearch(
       ...(opts.limitPerType !== undefined ? { limitPerType: opts.limitPerType } : {}),
       ...(opts.includeArchived !== undefined ? { includeArchived: opts.includeArchived ? 'true' : 'false' } : {}),
       ...(opts.includeSealed !== undefined ? { includeSealed: opts.includeSealed ? 'true' : 'false' } : {}),
+      ...(opts.types?.length ? { types: opts.types.join(',') } : {}),
     },
     ...(opts.signal ? { signal: opts.signal } : {}),
   })
@@ -327,6 +368,7 @@ export interface CommandBuildInput {
   documentBodies: Record<string, string>
   sessions: Session[]
   agents: Agent[]
+  projects?: ProjectView[]
   todos: TodoItem[]
   events: CalEvent[]
   sources: Source[]
@@ -445,6 +487,54 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
     })
   }
   actionItems.sort((a, b) => b.score - a.score)
+
+  // 2.5 Projects (local + remote merged by id)
+  const localProjectById = new Map((input.projects ?? []).map((p) => [p.id, p]))
+  const projectMap = new Map<string, CommandItem>()
+  const latestChildSession = (pid: string) =>
+    input.sessions
+      .filter((s) => s.projectId === pid && s.state !== 'archived')
+      .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+  const projectNavParam = (pid: string, hasBot: boolean, botSessionId?: string | null): string => {
+    if (hasBot && botSessionId) return botSessionId
+    const child = latestChildSession(pid)
+    if (!hasBot && child) return child.id
+    return `project:${pid}`
+  }
+
+  for (const p of input.projects ?? []) {
+    if (p.status === 'archived') continue
+    const sc = scoreMatch(ql, [p.name, p.slug, p.rootPath, p.deviceName, p.statusSummary, p.description])
+    if (ql && sc === 0) continue
+    const subParts = [p.deviceName ?? p.deviceId, p.rootPath, p.statusSummary || undefined].filter(Boolean)
+    projectMap.set(p.id, {
+      id: `project:${p.id}`,
+      group: 'project',
+      title: p.name,
+      subtitle: subParts.join(' · '),
+      badge: p.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
+      score: sc,
+      exec: { kind: 'nav', page: 'chat', param: projectNavParam(p.id, p.hasBot, p.botSessionId) },
+    })
+  }
+  if (input.remote?.projects) {
+    for (const r of input.remote.projects) {
+      if (r.status === 'archived') continue
+      const existing = projectMap.get(r.id)
+      const local = localProjectById.get(r.id)
+      const subParts = [r.deviceName ?? r.deviceId, r.rootPath, r.statusSummary || undefined].filter(Boolean)
+      projectMap.set(r.id, {
+        id: `project:${r.id}`,
+        group: 'project',
+        title: r.name,
+        subtitle: subParts.join(' · '),
+        badge: r.hasBot ? t('projects.sidebar.keeper') : t('projects.cmd.plain'),
+        score: Math.max(existing?.score ?? 0, 62),
+        exec: { kind: 'nav', page: 'chat', param: projectNavParam(r.id, r.hasBot, local?.botSessionId) },
+      })
+    }
+  }
+  const projectItems = [...projectMap.values()].sort((a, b) => b.score - a.score).slice(0, ql ? 6 : 4)
 
   // 3. Sessions (local + remote, with strict privacy !== 'normal' masking)
   const agentMap = new Map(input.agents.map((a) => [a.id, a]))
@@ -664,14 +754,15 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
   // Group ordering: when query strongly matches a navigation page (e.g. '日历' -> calendar), put `nav` first so Enter opens it immediately.
   const navTopScore = navItems[0]?.score ?? 0
   const groupOrder: CommandGroup[] = !ql
-    ? ['action', 'nav', 'session', 'doc']
+    ? ['action', 'nav', 'project', 'session', 'doc']
     : navTopScore >= 80
-      ? ['nav', 'action', 'session', 'doc', 'task', 'todo', 'event', 'source']
-      : ['action', 'nav', 'session', 'doc', 'task', 'todo', 'event', 'source']
+      ? ['nav', 'action', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
+      : ['action', 'nav', 'project', 'session', 'doc', 'task', 'todo', 'event', 'source']
 
   const buckets: Record<CommandGroup, CommandItem[]> = {
     action: actionItems,
     nav: navItems,
+    project: projectItems,
     session: sessionItems,
     doc: docItems,
     task: taskItems,

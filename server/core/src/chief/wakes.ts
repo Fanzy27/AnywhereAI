@@ -11,6 +11,7 @@ export interface WakeRow {
   priority: number
   hidden: boolean
   payload: Record<string, unknown>
+  targetAgentId: string | null
   attempts: number
   createdAt: number
 }
@@ -47,6 +48,7 @@ export interface EnqueueInput {
   availableAt?: number
   hidden?: boolean
   payload?: Record<string, unknown>
+  targetAgentId?: string | null
   expiresAt?: number
 }
 
@@ -67,6 +69,7 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
   report_handoff: { priority: 68, wake: true },
   custom_rule: { priority: 60, wake: true },
   task_done: { priority: 50, wake: false },
+  project_escalation: { priority: 70, wake: true },
   reminder_due: { priority: 80, wake: true },
   todo_due: { priority: 75, wake: true },
   calendar_soon: { priority: 70, wake: true },
@@ -77,30 +80,50 @@ const WAKE_KINDS: Record<string, { priority: number; wake: boolean }> = {
 export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
   const spec = WAKE_KINDS[ev.kind]
   if (!spec?.wake) return undefined
+  const details = (ev.details ?? {}) as Record<string, unknown>
   // A turn_done becomes a wake only for an explicitly routed dispatch receipt; ordinary session completions stay board/digest material.
+  let targetAgentId: string | null | undefined
   if (ev.kind === 'turn_done') {
-    const details = (ev.details ?? {}) as Record<string, unknown>
-    if (details['receipt'] !== true || details['replyTo'] !== 'chief') return undefined
+    if (details['receipt'] !== true) return undefined
+    if (details['replyTo'] === 'chief') {
+      targetAgentId = null
+    } else if (details['replyTo'] === 'bot') {
+      if (typeof details['targetAgentId'] !== 'string' || details['targetAgentId'].length === 0) return undefined
+      targetAgentId = details['targetAgentId']
+    } else {
+      return undefined
+    }
+  } else if (typeof details['targetAgentId'] === 'string' && details['targetAgentId'].length > 0) {
+    // Folded Managed Project events (e.g. `agent_stuck`) route directly to the owning Project Bot.
+    targetAgentId = details['targetAgentId']
   }
   // Approval waiting is an inbox card first; only the 10-minute timeout sweep wakes the Chief.
   if (ev.kind === 'approval_waiting') return undefined
   // Only tasks issued by the built-in Super Agent trigger acceptance/failure wakes; user/bot tasks stay quiet.
   if (ev.kind === 'task_review' || ev.kind === 'task_failed') {
-    const details = (ev.details ?? {}) as Record<string, unknown>
     if (details['origin'] !== 'chief') return undefined
   }
-  const details = (ev.details ?? {}) as Record<string, unknown>
-  const dedupeKey = typeof details['candidateId'] === 'string'
-    ? `task_candidate:${details['candidateId']}`
-    : typeof details['requestId'] === 'string'
-      ? `${ev.kind}:request:${details['requestId']}`
-      : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
+  let priority = spec.priority
+  if (ev.kind === 'task_candidate') {
+    const urgency = details['urgency']
+    if (urgency === 'critical') priority = 90
+    else if (urgency === 'urgent') priority = 82
+    else priority = 70
+  }
+  const dedupeKey = typeof details['handoffDedupeKey'] === 'string' && details['handoffDedupeKey'].length > 0
+    ? details['handoffDedupeKey']
+    : typeof details['candidateId'] === 'string'
+      ? `task_candidate:${details['candidateId']}`
+      : typeof details['requestId'] === 'string'
+        ? `${ev.kind}:request:${details['requestId']}`
+        : `${ev.kind}:${ev.sessionId ?? 'unknown'}:${ev.id}`
   const reply = typeof ev.replySummary === 'string' ? `｜${ev.replySummary}` : ''
   const reviewHint = ev.kind === 'task_review' ? ' 请核对结果后用 review_request 工具给用户收件箱发验收卡；不要让用户直接看到内部摘要。' : ''
   return {
-    kind: ev.kind, priority: spec.priority, dedupeKey,
+    kind: ev.kind, priority, dedupeKey,
     text: `${ev.summary}${reply}${reviewHint}`.slice(0, 24_000),
     payload: { eventId: ev.id, sessionId: ev.sessionId ?? null, deviceId: ev.deviceId ?? null, taskId: ev.taskId ?? null, ...details },
+    ...(targetAgentId !== undefined ? { targetAgentId } : {}),
   }
 }
 
@@ -131,18 +154,22 @@ export class ChiefWakes {
         )
         if (Number(r.rows[0]?.n ?? 0) > 0) { this.log.info({ kind: input.kind }, 'wake skipped: cooldown'); return undefined }
       }
-      availableAt = this.settings.deferForQuiet(s, availableAt, input.priority ?? 50)
+      const bypassQuiet = (input.kind === 'custom_rule' && input.payload?.['quiet'] === true)
+        || (input.kind === 'turn_done' && (input.targetAgentId ?? null) !== null)
+      if (!bypassQuiet) {
+        availableAt = this.settings.deferForQuiet(s, availableAt, input.priority ?? 50)
+      }
     }
     const r = await this.db.query<{ id: number }>(
-      `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,created_at,expires_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+      `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), now, input.expiresAt ?? now + 86_400_000])
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), input.targetAgentId ?? null, now, input.expiresAt ?? now + 86_400_000])
     return r.rows[0]?.id
   }
 
   /** Atomically claim the next due pending wake, skipping stale items and deferring low-priority wakes during quiet hours or active user chat. */
-  async claim(): Promise<WakeRow | undefined> {
+  async claim(opts: { targetAgentId?: string | null | undefined; includeAnyTarget?: boolean | undefined } = {}): Promise<WakeRow | undefined> {
     const settings = this.settings ? await this.settings.get() : undefined
     if (settings && this.settings) {
       if (!settings.enabled) return undefined
@@ -156,11 +183,21 @@ export class ChiefWakes {
       )).rows[0]
       const chiefBusy = chiefActiveRow !== undefined && (chiefActiveRow.state === 'running' || (now - Number(chiefActiveRow.last_at)) < 90_000)
 
+      const args: unknown[] = [now]
+      let targetFilter = 'AND target_agent_id IS NULL'
+      if (opts.includeAnyTarget === true) {
+        targetFilter = ''
+      } else if (typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0) {
+        args.push(opts.targetAgentId)
+        targetFilter = `AND target_agent_id = $${String(args.length)}`
+      }
+
       const candidates = (await c.query<Record<string, unknown>>(
-        `SELECT id,kind,text,priority,hidden,payload,attempts,created_at FROM chief_wakes
+        `SELECT id,kind,text,priority,hidden,payload,target_agent_id,attempts,created_at FROM chief_wakes
           WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
             AND (expires_at IS NULL OR expires_at > $1)
-          ORDER BY priority DESC, id ASC LIMIT 8 FOR UPDATE SKIP LOCKED`, [now])).rows
+            ${targetFilter}
+          ORDER BY priority DESC, id ASC LIMIT 8 FOR UPDATE SKIP LOCKED`, args)).rows
 
       for (const row of candidates) {
         const id = Number(row['id'])
@@ -168,8 +205,11 @@ export class ChiefWakes {
         const priority = Number(row['priority'])
         const payload = (row['payload'] ?? {}) as Record<string, unknown>
 
+        const rowTarget = row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id'])
         // Re-check quiet hours at delivery time (handles quiet-window changes or retries crossing into quiet hours).
-        if (settings && this.settings) {
+        const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true)
+          || (kind === 'turn_done' && rowTarget !== null)
+        if (settings && this.settings && !bypassQuiet) {
           const deferred = this.settings.deferForQuiet(settings, now, priority)
           if (deferred > now) {
             await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [deferred, id])
@@ -208,17 +248,29 @@ export class ChiefWakes {
         }
 
         // Defer low-priority proactive nudges while the user is actively chatting with Chief or Chief is mid-turn;
-        // urgent items (>= 80) still go through. Shorter backoff when Chief is running so queued work picks up promptly.
-        if (chiefBusy && priority < 80) {
-          const deferMs = chiefActiveRow?.state === 'running' ? 20_000 : 90_000
+        // urgent items (>= 80) still go through. Targeted Project Bot wakes are never blocked by Chief's conversation state.
+        // Routine `project_escalation` wakes defer during quiet hours (above) and while Chief is mid-turn, but deliver promptly once Chief is idle.
+        const chiefMidTurn = chiefActiveRow?.state === 'running'
+        if (rowTarget === null && priority < 80 && (kind === 'project_escalation' ? chiefMidTurn : chiefBusy)) {
+          const deferMs = chiefMidTurn ? 20_000 : 90_000
           await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
           continue
+        }
+        if (rowTarget !== null && priority < 80) {
+          const botRow = (await c.query<{ state: string }>(
+            `SELECT state FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+            [rowTarget],
+          )).rows[0]
+          if (botRow?.state === 'running') {
+            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
+            continue
+          }
         }
 
         await c.query(`UPDATE chief_wakes SET status='delivered', attempts=attempts+1, claimed_at=$1, lease_until=$2 WHERE id=$3`, [now, now + 60_000, id])
         return {
           id, kind, text: String(row['text']), priority,
-          hidden: Boolean(row['hidden']), payload, attempts: Number(row['attempts']) + 1,
+          hidden: Boolean(row['hidden']), payload, targetAgentId: rowTarget, attempts: Number(row['attempts']) + 1,
           createdAt: Number(row['created_at']),
         }
       }
@@ -231,7 +283,12 @@ export class ChiefWakes {
     if (ok) {
       const r = await this.db.query(`UPDATE chief_wakes SET status='acked', acked_at=$1, last_error=NULL, lease_until=NULL WHERE id=$2 RETURNING *`, [now, id])
       const row = r.rows[0]
-      return row === undefined ? undefined : { id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']), hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']), createdAt: Number(row['created_at']) }
+      return row === undefined ? undefined : {
+        id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
+        hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>,
+        targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
+        attempts: Number(row['attempts']), createdAt: Number(row['created_at']),
+      }
     }
     // Retry with exponential backoff (10s -> 30s -> 90s -> 270s) up to 5 attempts, otherwise leave failed for observability/UI.
     await this.db.query(
@@ -252,7 +309,9 @@ export class ChiefWakes {
     const r = await this.db.query<Record<string, unknown>>(`SELECT * FROM chief_wakes ORDER BY id DESC LIMIT $1`, [Math.min(Math.max(1, limit), 200)])
     return r.rows.map((row) => ({
       id: Number(row['id']), kind: String(row['kind']), text: String(row['text']), priority: Number(row['priority']),
-      hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>, attempts: Number(row['attempts']),
+      hidden: Boolean(row['hidden']), payload: (row['payload'] ?? {}) as Record<string, unknown>,
+      targetAgentId: row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id']),
+      attempts: Number(row['attempts']),
       createdAt: Number(row['created_at']),
     }))
   }

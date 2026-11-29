@@ -1,12 +1,22 @@
-// In-process fake hub: MCP (streamable HTTP, JSON responses), board, SSE events. Records what it saw.
+// In-process fake hub: MCP (streamable HTTP, JSON responses), board, project-bots, wakes, SSE events. Records what it saw.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { ProjectBoardData, ProjectBotDescriptor } from '../../src/hub-client.ts'
 
 export const HUB_TOOLS = [
   'agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop',
-  'session_open', 'session_resume', 'session_archive',
-  'task_create', 'task_assign', 'task_update', 'task_accept', 'task_reassign', 'task_board',
+  'session_open', 'session_resume', 'session_archive', 'task_board',
+  'task_create', 'task_assign', 'task_update', 'task_accept', 'task_reassign',
 ]
+
+export interface FakeWakeInput {
+  id: number
+  kind: string
+  text: string
+  hidden?: boolean
+  payload?: Record<string, unknown>
+  targetAgentId?: string | null
+}
 
 export interface FakeHub {
   url: string
@@ -17,11 +27,27 @@ export interface FakeHub {
   setVaultOverview(text: string | undefined): void
   /** Make board answer 503 (hub "unreachable"). */
   failBoard(on: boolean): void
+  /** Configure managed project bots served at /api/v1/chief/project-bots. */
+  setProjectBots(bots: ProjectBotDescriptor[]): void
+  /** Configure a project's board JSON served at /api/v1/projects/:id/board. */
+  setProjectBoard(projectId: string, board: ProjectBoardData | string | undefined): void
+  /** Queue durable wakes served by /api/v1/chief/wakes/next. */
+  enqueueWake(wake: FakeWakeInput): void
   /** Push one SSE frame to every connected events client. */
   push(event: { id?: string; event?: string; data: unknown }): void
   /** Drop every events connection (client must reconnect). */
   dropEvents(): void
-  seen: { auth: Array<{ path: string; ok: boolean }>; mcpMethods: string[]; toolCalls: Array<{ name: string; args: unknown }>; boardFetches: number; eventConnects: Array<{ lastEventId: string | undefined }> }
+  seen: {
+    auth: Array<{ path: string; ok: boolean }>
+    mcpMethods: string[]
+    toolCalls: Array<{ name: string; args: unknown }>
+    boardFetches: number
+    projectBoardFetches: string[]
+    projectBotsFetches: number
+    wakePolls: Array<{ targetAgentId: string | null }>
+    wakeAcks: Array<{ id: number; ok: boolean; error?: string }>
+    eventConnects: Array<{ lastEventId: string | undefined }>
+  }
   close(): Promise<void>
 }
 
@@ -29,8 +55,21 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
   let board: string | undefined = 'sessions: none'
   let vaultOverview: string | undefined
   let boardDown = false
+  let projectBots: ProjectBotDescriptor[] = []
+  const projectBoards = new Map<string, ProjectBoardData | string>()
+  const wakeQueue: FakeWakeInput[] = []
   const clients = new Set<ServerResponse>()
-  const seen: FakeHub['seen'] = { auth: [], mcpMethods: [], toolCalls: [], boardFetches: 0, eventConnects: [] }
+  const seen: FakeHub['seen'] = {
+    auth: [],
+    mcpMethods: [],
+    toolCalls: [],
+    boardFetches: 0,
+    projectBoardFetches: [],
+    projectBotsFetches: 0,
+    wakePolls: [],
+    wakeAcks: [],
+    eventConnects: [],
+  }
 
   const readBody = (req: IncomingMessage): Promise<string> => new Promise((resolve) => {
     let raw = ''
@@ -52,6 +91,47 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
     if (url.pathname === '/api/v1/chief/vault-overview') {
       if (boardDown || vaultOverview === undefined) { res.writeHead(404).end('not configured'); return }
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ text: vaultOverview }))
+      return
+    }
+    if (url.pathname === '/api/v1/chief/project-bots') {
+      seen.projectBotsFetches += 1
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ projectBots }))
+      return
+    }
+    const projBoardMatch = /^\/api\/v1\/projects\/([^/]+)\/board$/.exec(url.pathname)
+    if (projBoardMatch) {
+      const projectId = decodeURIComponent(projBoardMatch[1]!)
+      seen.projectBoardFetches.push(projectId)
+      const data = projectBoards.get(projectId)
+      if (boardDown || data === undefined) { res.writeHead(503).end('down'); return }
+      if (typeof data === 'string') {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(data)
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(data))
+      }
+      return
+    }
+    if (url.pathname === '/api/v1/chief/wakes/next') {
+      const target = url.searchParams.get('targetAgentId')
+      seen.wakePolls.push({ targetAgentId: target })
+      let idx = -1
+      if (target === '*') {
+        idx = wakeQueue.length > 0 ? 0 : -1
+      } else if (target === null || target === '') {
+        idx = wakeQueue.findIndex((w) => !w.targetAgentId)
+      } else {
+        idx = wakeQueue.findIndex((w) => w.targetAgentId === target)
+      }
+      const wake = idx >= 0 ? wakeQueue.splice(idx, 1)[0] ?? null : null
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ wake }))
+      return
+    }
+    const ackMatch = /^\/api\/v1\/chief\/wakes\/([^/]+)\/ack$/.exec(url.pathname)
+    if (ackMatch && req.method === 'POST') {
+      const id = Number(decodeURIComponent(ackMatch[1]!))
+      const body = JSON.parse(await readBody(req) || '{}') as { ok?: boolean; error?: string }
+      seen.wakeAcks.push({ id, ok: Boolean(body.ok), ...(typeof body.error === 'string' ? { error: body.error } : {}) })
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: true }))
       return
     }
     if (url.pathname === '/api/v1/chief/events') {
@@ -100,6 +180,12 @@ export async function startFakeHub(token = 'tok-test-0123456789'): Promise<FakeH
     setBoard(text) { board = text },
     setVaultOverview(text) { vaultOverview = text },
     failBoard(on) { boardDown = on },
+    setProjectBots(bots) { projectBots = [...bots] },
+    setProjectBoard(projectId, data) {
+      if (data === undefined) projectBoards.delete(projectId)
+      else projectBoards.set(projectId, data)
+    },
+    enqueueWake(wake) { wakeQueue.push(wake) },
     push({ id, event, data }) {
       const frame = `${id === undefined ? '' : `id: ${id}\n`}${event === undefined ? '' : `event: ${event}\n`}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
       for (const client of clients) client.write(frame)

@@ -18,6 +18,9 @@ const BODIES: Record<string, object> = {
   app_request_cancelled: { requestId: 'r' }, released: { reason: 'dispose', nativeTurnMayContinue: true, workStartedAfterCleanupMayContinue: true }, exited: { code: 0 },
   app_resolved: { requestId: 'r', by: 'user', decision: 'deny' }, doc_written: { path: 'notes/a', revision: 1, changesetId: 'cs_1', change: 'create' }, state_changed: { state: 'idle' }, plan: { entries: [{ text: 'a', status: 'done' }] },
   message: { id: 'm', role: 'agent', text: 't' }, text_end: { id: 'm' }, result_marked: { messageId: 'm', on: true }, notice: { tone: 'info' },
+  commands_updated: { commands: [{ name: 'plan', description: 'Toggle plan mode', source: 'native', modeAction: 'plan' }] },
+  mode_changed: { planMode: true, modeId: 'plan' },
+  command_result: { command: 'plan', ok: true, planMode: true },
   unknown_runtime_event: { originalKind: 'x', raw: { a: [1] } },
 }
 

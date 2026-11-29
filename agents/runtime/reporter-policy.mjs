@@ -8,8 +8,10 @@
 //   3) `tools/pre-execute`: hard-denies any tool outside `REPORTER_NATIVE_TOOLS` / `REPORTER_MCP_TOOLS`, AND verifies
 //      every native write/edit/apply_patch target path resolves strictly inside `vault` (with symlink realpath check).
 // Keep `REPORTER_MCP_TOOLS` in sync with core's `REPORTER_BOT_TOOLS` (`server/core/src/reports/runner.ts`).
-import { realpathSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export const REPORTER_MCP_TOOL = 'mcp__anywhere__report_deliver'
 
@@ -158,6 +160,133 @@ export function validateVaultWriteCall(toolName, rawArgs, vaultRoot, baseDir) {
 }
 
 const guardedAgents = new WeakSet()
+const rootLlmFilters = new WeakMap()
+
+let markAgentLoopRequestFn
+let markAgentLoopRequestPromise
+function ensureMarkAgentLoopRequest() {
+  if (typeof markAgentLoopRequestFn === 'function') return Promise.resolve(markAgentLoopRequestFn)
+  if (markAgentLoopRequestPromise) return markAgentLoopRequestPromise
+
+  const candidates = [
+    import.meta.url,
+    process.env.AA_DSH_INSTALL_ANCHOR,
+    new URL('../../desktop/runtime/package.json', import.meta.url),
+  ]
+  for (const anchor of candidates) {
+    if (!anchor) continue
+    try {
+      if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
+      const req = createRequire(anchor)
+      const mod = req('@deepseek-ai/dsh-llm')
+      if (typeof mod?.markAgentLoopRequest === 'function') {
+        markAgentLoopRequestFn = mod.markAgentLoopRequest
+        markAgentLoopRequestPromise = Promise.resolve(markAgentLoopRequestFn)
+        return markAgentLoopRequestPromise
+      }
+    } catch {
+      // Try next anchor or async ESM fallback.
+    }
+  }
+
+  markAgentLoopRequestPromise = (async () => {
+    for (const anchor of candidates) {
+      if (!anchor) continue
+      try {
+        if (anchor === import.meta.url) {
+          const mod = await import('@deepseek-ai/dsh-llm')
+          if (typeof mod?.markAgentLoopRequest === 'function') {
+            markAgentLoopRequestFn = mod.markAgentLoopRequest
+            return markAgentLoopRequestFn
+          }
+        } else {
+          if (typeof anchor === 'string' && !anchor.startsWith('file:') && !existsSync(anchor)) continue
+          const req = createRequire(anchor)
+          const resolved = req.resolve('@deepseek-ai/dsh-llm')
+          const mod = await import(pathToFileURL(resolved).href)
+          if (typeof mod?.markAgentLoopRequest === 'function') {
+            markAgentLoopRequestFn = mod.markAgentLoopRequest
+            return markAgentLoopRequestFn
+          }
+        }
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return undefined
+  })()
+  return markAgentLoopRequestPromise
+}
+
+function registerSessionLlmToolFilter(agent, predicate) {
+  const rootCtx = agent?.ctx?.root ?? agent?.ctx
+  if (!rootCtx || typeof rootCtx.on !== 'function') return
+  ensureMarkAgentLoopRequest()
+
+  let sessionMap = rootLlmFilters.get(rootCtx)
+  if (!sessionMap) {
+    sessionMap = new Map()
+    rootLlmFilters.set(rootCtx, sessionMap)
+    rootCtx.on('llm/stream', (options, next) => {
+      const sid = options?.sessionId
+      const check = typeof sid === 'string' && sid !== '' ? sessionMap.get(sid) : undefined
+      if (!check || !Array.isArray(options?.tools)) return next()
+      const filtered = options.tools.filter((tool) => {
+        const name = tool?.name ?? tool?.function?.name
+        return check(name)
+      })
+      if (filtered.length === options.tools.length) return next()
+      const llm = (typeof rootCtx.get === 'function' ? rootCtx.get('llm') : undefined) ?? rootCtx.llm
+      if (llm && typeof llm.stream === 'function') {
+        const nextOpts = { ...options, tools: filtered }
+        if (typeof markAgentLoopRequestFn === 'function') {
+          markAgentLoopRequestFn(nextOpts)
+          return llm.stream(nextOpts)
+        }
+        return (async function* () {
+          const mark = await ensureMarkAgentLoopRequest()
+          if (typeof mark === 'function') mark(nextOpts)
+          const stream = llm.stream(nextOpts)
+          if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
+            yield* stream
+          } else {
+            await stream
+          }
+        })()
+      }
+      return next()
+    })
+  }
+
+  const keys = []
+  const sessionId = agent?.session?.id
+  if (typeof sessionId === 'string' && sessionId !== '') keys.push(sessionId)
+  if (typeof agent?.id === 'string' && agent.id !== '' && !keys.includes(agent.id)) keys.push(agent.id)
+  const addedKeys = keys.filter((k) => sessionMap.get(k) !== predicate)
+  for (const k of addedKeys) sessionMap.set(k, predicate)
+  if (addedKeys.length > 0 && typeof agent?.ctx?.effect === 'function') {
+    agent.ctx.effect(() => () => {
+      for (const k of addedKeys) {
+        if (sessionMap.get(k) === predicate) sessionMap.delete(k)
+      }
+    }, 'anywhere: reporter llm tool filter')
+  }
+}
+
+function resolveRestrictableToolNames(agent, scopedTools, globalSource) {
+  const view = typeof scopedTools?.view === 'function' ? scopedTools.view(agent) : undefined
+  if (view && view.restrictableNames && typeof view.restrictableNames[Symbol.iterator] === 'function') {
+    return [...view.restrictableNames].filter((n) => typeof n === 'string' && n !== '' && n !== 'run_code')
+  }
+  const scopedDefs = typeof scopedTools?.definitions === 'function' ? (scopedTools.definitions(agent) ?? []) : []
+  const fallbackDefs =
+    scopedDefs.length > 0
+      ? scopedDefs
+      : (globalSource && globalSource !== scopedTools && typeof globalSource.definitions === 'function'
+          ? (globalSource.definitions() ?? [])
+          : [])
+  return [...new Set(fallbackDefs.map((t) => t?.name).filter((n) => typeof n === 'string' && n !== '' && n !== 'run_code'))]
+}
 
 /**
  * Lock one reporter bot agent scope to native read + Vault-only write + its granted `mcp__anywhere__*` tools.
@@ -167,6 +296,7 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
   if (!agent || !agent.ctx) {
     return { alreadyApplied: false, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: false, guarded: false, promptOverridden: false }
   }
+  registerSessionLlmToolFilter(agent, isReporterToolAllowed)
   if (guardedAgents.has(agent)) {
     return { alreadyApplied: true, allowedGlobal: [], deniedGlobal: [], sandboxConfigured: true, guarded: true, promptOverridden: Boolean(contractText) }
   }
@@ -176,18 +306,36 @@ export function enforceReporterPolicy({ agent, rootTools, setSandboxMode, vault,
   const deniedGlobal = []
   const scopedTools = typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : undefined
   const globalSource = rootTools ?? scopedTools
-  if (scopedTools && typeof scopedTools.restrict === 'function' && globalSource && typeof globalSource.definitions === 'function') {
-    const globalDefs = globalSource.definitions() ?? []
-    const globalNames = [...new Set(globalDefs.map((t) => t?.name).filter((n) => typeof n === 'string' && n !== '' && n !== 'run_code'))]
-    const allow = globalNames.filter((n) => REPORTER_NATIVE_TOOLS.has(n))
-    const deny = globalNames.filter((n) => !REPORTER_NATIVE_TOOLS.has(n))
-    if (allow.length > 0) {
-      scopedTools.restrict({ allow })
-      allowedGlobal.push(...allow)
-      deniedGlobal.push(...deny)
-    } else if (deny.length > 0) {
-      scopedTools.restrict({ deny })
-      deniedGlobal.push(...deny)
+  if (scopedTools && typeof scopedTools.restrict === 'function') {
+    let restrictDisposer
+    let lastKey = ''
+    const applyRestriction = (recordInitial) => {
+      const candidateNames = resolveRestrictableToolNames(agent, scopedTools, globalSource)
+      const allow = candidateNames.filter((n) => REPORTER_NATIVE_TOOLS.has(n)).sort()
+      const deny = candidateNames.filter((n) => !REPORTER_NATIVE_TOOLS.has(n)).sort()
+      const key = allow.length > 0 ? `allow:${allow.join(',')}` : deny.length > 0 ? `deny:${deny.join(',')}` : ''
+      if (key === '' || key === lastKey) return
+      lastKey = key
+      if (typeof restrictDisposer === 'function') {
+        try { restrictDisposer() } catch { /* ignore */ }
+        restrictDisposer = undefined
+      }
+      if (allow.length > 0) {
+        restrictDisposer = scopedTools.restrict({ allow })
+        if (recordInitial) {
+          allowedGlobal.push(...allow)
+          deniedGlobal.push(...deny)
+        }
+      } else if (deny.length > 0) {
+        restrictDisposer = scopedTools.restrict({ deny })
+        if (recordInitial) {
+          deniedGlobal.push(...deny)
+        }
+      }
+    }
+    applyRestriction(true)
+    if (typeof agent.ctx.on === 'function') {
+      agent.ctx.on('tools/change', () => applyRestriction(false))
     }
   }
 

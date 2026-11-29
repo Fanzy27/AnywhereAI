@@ -38,6 +38,9 @@ import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
 import { registerAttachmentRoutes } from '../attachments/routes.ts'
 import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
+import { registerMcpRoutes } from '../mcp/routes.ts'
+import { registerProjectRoutes } from '../projects/routes.ts'
+import { ProjectsService } from '../projects/service.ts'
 import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
@@ -72,12 +75,17 @@ const AnswerBody = z.object({
   idempotencyKey: z.string().min(8).max(128).regex(/^[A-Za-z0-9._:\-]+$/).optional(),
 })
 const OpenBody = z.object({
-  deviceId: Id, agentId: Id, mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
+  deviceId: Id.optional(), agentId: Id.optional(), projectId: Id.optional(), mode: z.enum(['new', 'resume', 'attach']).default('new'), cwd: z.string().min(1).max(4_096).optional(), title: z.string().max(500).optional(),
   noProject:z.boolean().optional(), writes: z.boolean().optional(), permissionMode:z.enum(['read','write','full']).optional(), taskId: Id.optional(), engineRef: z.string().max(500).optional(),
   /** Client-minted id (draft page): core validates the prefix/length so a client cannot pick an arbitrary row id. */
   sessionId: z.string().max(200).regex(/^ses_[A-Za-z0-9_-]{8,}$/).optional(),
   model: z.string().max(200).optional(), effort: z.string().max(100).optional(),
+  planMode: z.boolean().optional(), modeId: z.string().min(1).max(120).optional(),
   privacy: SessionPrivacySchema.optional(),
+}).refine((v) => Boolean(v.deviceId || v.projectId), {
+  message: 'deviceId or projectId is required',
+}).refine((v) => Boolean(v.agentId || v.projectId), {
+  message: 'agentId or projectId is required',
 })
 /** `PATCH /sessions/:id` (bugfix-contract §3.2). `null` clears back to the engine default; an absent field is left alone. */
 const PatchSessionBody = z.object({
@@ -87,6 +95,14 @@ const PatchSessionBody = z.object({
   effort: z.string().max(100).nullable().optional(),
   cwd: z.string().min(1).max(4_096).nullable().optional(),
   noProject: z.boolean().optional(),
+  planMode: z.boolean().nullable().optional(),
+  modeId: z.string().min(1).max(120).nullable().optional(),
+})
+const CommandsQuery = z.object({ deviceId: Id.optional(), cwd: z.string().min(1).max(4_096).optional() })
+const CommandExecBody = z.object({
+  command: z.string().trim().min(1).max(200),
+  args: z.string().max(100_000).optional(),
+  attachments: z.array(InputAttachmentSchema).max(ATTACHMENT_LIMITS.maxCount).optional(),
 })
 const InboxQuery = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) })
 const SetupBody = z.object({ setupToken: z.string().min(8).max(256) })
@@ -99,7 +115,7 @@ const JoinBody = z.object({
   protocolVersions: z.array(z.string().max(20)).min(1).max(20).optional(),
 })
 const TicketBody = z.object({ sessionId: Id })
-const SessionsQuery = z.object({ deviceId: Id.optional(), agentId: Id.optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), before: z.coerce.number().int().min(0).optional(), hidden: z.enum(['true', 'false']).optional() })
+const SessionsQuery = z.object({ deviceId: Id.optional(), agentId: Id.optional(), projectId: Id.optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), before: z.coerce.number().int().min(0).optional(), hidden: z.enum(['true', 'false']).optional() })
 const SnapshotQuery = z.object({ limit: Limit.default(LIMITS.defaultPageEvents) })
 const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.defaultPageEvents) })
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
@@ -109,9 +125,9 @@ const ClientEventsQuery = z.object({ after: z.union([Cursor, z.coerce.number().i
 export interface ServerDeps { hub: Hub; log: Log; cfg: Config; tokenize?: Tokenizer | undefined; /** clock for the document write limiter (tests) */ docNow?: (() => number) | undefined; /** digest + Chief surface; routes are not mounted when absent */ chief?: ChiefService | undefined;
   /** monitor worker (information-source extraction); the analysis endpoints answer E_ANALYSIS_UNAVAILABLE when absent */
   monitor?: ExtractionWorker | undefined; /** platform task store (proposals); derived from `chief` when absent */ tasks?: TaskService | undefined;
-  embedder?: EmbeddingClient | undefined }
+  embedder?: EmbeddingClient | undefined; projects?: ProjectsService | undefined }
 
-export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder }: ServerDeps): Promise<FastifyInstance> {
+export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, monitor, tasks, embedder, projects }: ServerDeps): Promise<FastifyInstance> {
   const app: FastifyInstance = Fastify({ loggerInstance: log as unknown as FastifyBaseLogger, trustProxy: cfg.AA_TRUST_PROXY, bodyLimit: 2_097_152, requestIdHeader: false, genReqId: () => newId('req').slice(0, 20) })
   await app.register(fastifyWebsocket, { options: { maxPayload: cfg.AA_MAX_FRAME_BYTES * 2 } })
   const rest = new RateLimiter(cfg.AA_REST_RATE_PER_MIN, 60_000)
@@ -410,6 +426,13 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const q = parse(CatalogQuery, req.query)
     return { catalog: await hub.agentCatalog(id, q.deviceId) }
   })
+  /** Adaptive `/` commands and modes exposed by one agent (cached 60 s per device + agent + cwd). */
+  app.get('/api/v1/agents/:id/commands', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(CommandsQuery, req.query)
+    return hub.agentCommands(id, { ...(q.deviceId !== undefined ? { deviceId: q.deviceId } : {}), ...(q.cwd !== undefined ? { cwd: q.cwd } : {}) })
+  })
   /** Cross-session approvals/questions, derived from durable state so it survives a restart (bugfix-contract §3.3). */
   app.get('/api/v1/inbox', async (req) => {
     await clientAuth(req)
@@ -477,8 +500,14 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   // ── sessions ──────────────────────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/sessions', async (req) => {
     await clientAuth(req)
-    const q = parse(SessionsQuery, req.query)
-    return hub.store.list({ deviceId: q.deviceId, agentId: q.agentId, state: q.state, limit: q.limit, before: q.before, includeHidden: q.hidden === 'true' })
+    const rawQ = (req.query ?? {}) as Record<string, unknown>
+    const q = parse(SessionsQuery, {
+      ...rawQ,
+      ...(rawQ['deviceId'] === undefined && rawQ['device_id'] !== undefined ? { deviceId: rawQ['device_id'] } : {}),
+      ...(rawQ['agentId'] === undefined && rawQ['agent_id'] !== undefined ? { agentId: rawQ['agent_id'] } : {}),
+      ...(rawQ['projectId'] === undefined && rawQ['project_id'] !== undefined ? { projectId: rawQ['project_id'] } : {}),
+    })
+    return hub.store.list({ deviceId: q.deviceId, agentId: q.agentId, projectId: q.projectId, state: q.state, limit: q.limit, before: q.before, includeHidden: q.hidden === 'true' })
   })
   app.get('/api/v1/sessions/:id', async (req) => { await clientAuth(req); return { session: await hub.store.require(parse(IdParam, req.params).id).then((r) => hub.store.getMeta(r.id)) } })
   /** Rename / switch model, effort, permission or project in place (bugfix-contract §3.2). */
@@ -501,6 +530,19 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     await clientAuth(req, 'write')
     const { permissionMode } = parse(z.object({ permissionMode: z.enum(['read', 'write', 'full']) }), req.body)
     return hub.configureSession(parse(IdParam, req.params).id, permissionMode)
+  })
+  app.get('/api/v1/sessions/:id/commands', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    return hub.sessionCommands(id)
+  })
+  app.post('/api/v1/sessions/:id/commands', async (req) => {
+    const p = await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(CommandExecBody, req.body ?? {})
+    const r = await hub.executeSessionCommand(id, b)
+    await hub.auth.audit(p, 'session.command', 'session', id, { command: b.command, ok: r.ok })
+    return r
   })
   app.get('/api/v1/sessions/:id/snapshot', async (req) => {
     await clientAuth(req)
@@ -618,9 +660,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   })
   app.post('/api/v1/sessions', async (req, reply) => {
     const p = await clientAuth(req, 'write')
-    const b = parse(OpenBody, req.body)
+    const raw = (req.body ?? {}) as Record<string, unknown>
+    const normalized = {
+      ...raw,
+      ...(raw['deviceId'] === undefined && raw['device_id'] !== undefined ? { deviceId: raw['device_id'] } : {}),
+      ...(raw['agentId'] === undefined && raw['agent_id'] !== undefined ? { agentId: raw['agent_id'] } : {}),
+      ...(raw['projectId'] === undefined && raw['project_id'] !== undefined ? { projectId: raw['project_id'] } : {}),
+      ...(raw['noProject'] === undefined && raw['no_project'] !== undefined ? { noProject: raw['no_project'] } : {}),
+      ...(raw['permissionMode'] === undefined && raw['permission_mode'] !== undefined ? { permissionMode: raw['permission_mode'] } : {}),
+    }
+    const b = parse(OpenBody, normalized)
     const r = await hub.openSession({ ...b, startedBy: 'you' })
-    await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: b.deviceId, writes: b.writes })
+    await hub.auth.audit(p, 'session.open', 'session', r.session.id, { deviceId: r.session.deviceId, projectId: r.session.projectId ?? null, writes: b.writes })
     void reply.status(201)
     return r
   })
@@ -837,7 +888,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
 
   // ── device link ───────────────────────────────────────────────────────────────────────────────────────
   await app.register(async (scope) => {
-    scope.get('/api/v1/link', { websocket: true }, (socket, req) => { new DeviceLink(socket, hub, req.ip).start() })
+    scope.get('/api/v1/link', { websocket: true }, (socket, req) => {
+      const xfProto = cfg.AA_TRUST_PROXY && typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0]!.trim()
+        : undefined
+      const xfHost = cfg.AA_TRUST_PROXY && typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0]!.trim()
+        : undefined
+      const proto = xfProto || req.protocol || 'http'
+      const host = xfHost || req.headers.host
+      const upgradeOrigin = host ? `${proto}://${host}` : undefined
+      new DeviceLink(socket, hub, req.ip, upgradeOrigin).start()
+    })
   })
 
   // document write pipeline (docs/): doc_written is appended to the writer session's timeline (durable seq, same path as every other event), so SSE
@@ -892,6 +954,19 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   if (hub.push) registerPushRoutes(app, { push: hub.push, clientAuth })
   if (hub.attachments) await registerAttachmentRoutes(app, { store: hub.attachments, clientAuth, anyAuth })
   if (hub.calendarSync) registerCalendarSyncRoutes(app, { service: hub.calendarSync, clientAuth })
+  if (hub.mcp) {
+    registerMcpRoutes(app, {
+      service: hub.mcp,
+      hub,
+      clientAuth,
+      ...(hub.mcpProbe ? { probe: hub.mcpProbe } : {}),
+      ...(hub.mcpOAuth ? { oauth: hub.mcpOAuth } : {}),
+      ...(hub.mcpRelay ? { relay: hub.mcpRelay } : {}),
+    })
+  }
+  const projectSvc = projects ?? hub.projects ?? new ProjectsService({ db: hub.db, hub, cfg, log, tokenize })
+  hub.projects = projectSvc
+  registerProjectRoutes(app, { hub, projects: projectSvc, rest })
 
   // anyAuth is exported for future endpoints that accept device tokens too
   return app

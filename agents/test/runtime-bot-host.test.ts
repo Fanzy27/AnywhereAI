@@ -1,9 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 // @ts-expect-error production runtime is plain ESM
-import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, makeCreateBot, planBotAgentSync, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot } from '../runtime/bot-host.mjs'
+import { ANYWHERE_MCP_TOOL, DEFAULT_BOT_ROLE, MONITOR_BOT_NAME, PROJECT_BOT_BRIEF, PROJECT_BOT_ROLE, REPORTER_BOT_NAME, closePinnedWorkerSession, createMonitorWorkerSession, ensureBotTools, ensureMonitorBot, ensureReporterBot, fetchProjectBots, isProjectBot, makeCreateBot, planBotAgentSync, provisionProjectBot, provisionProjectBotToken, rememberClosedBinding, removeMissingBotAgents, resolveOpenBot, runBotAgentSync, selectBot, selectMonitorWorkerBot, selectReporterWorkerBot, shouldUseReporterWorker } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { MONITOR_MCP_TOOL } from '../runtime/monitor-policy.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { enforceProjectBotPolicy } from '../runtime/project-bot-policy.mjs'
+// @ts-expect-error production runtime is plain ESM
+import { projectBotContract } from '../runtime/platform-prompt.mjs'
 
 /** Fresh per-test DS-Bot state view: the Chief plus two user Bots (one with an earlier part). */
 const bots = () => [
@@ -203,6 +207,31 @@ test('ensureMonitorBot creates 监控员 once, reuses it on restart, and fetches
   assert.equal(calls.filter(c => c.endpoint === 'create-bot').length, createCountBefore)
 })
 
+test('ensureReporterBot syncs updated role instructions on restart for an existing 报告员 bot', async () => {
+  const stored: any[] = [
+    { id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' },
+    { id: 'bot-rep-1', name: REPORTER_BOT_NAME, role: DEFAULT_BOT_ROLE, sessionId: 'sess-rep-1', model: 'deepseek-official/deepseek-flash', instructions: '旧版长文指令' },
+  ]
+  const calls: Array<{ endpoint: string; payload: any }> = []
+  const api = async (endpoint: string, payload: any = {}) => {
+    calls.push({ endpoint, payload })
+    if (endpoint === 'state') return { bots: stored }
+    return true
+  }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ agentId: 'bot-rep-1', token: 'aat_reporter_restricted' }) })
+  const res = await ensureReporterBot({
+    api, provider: 'deepseek-official', defaultModel: 'deepseek-flash',
+    reporterInstructions: '新版简洁简报指令', workDir: '/tmp/vault',
+    hubUrl: 'http://127.0.0.1:8787', chiefToken: 'aat_chief_main', fetchImpl: fetchImpl as any,
+  })
+  assert.equal(res.reporterAgentId, 'bot-rep-1')
+  const updates = calls.filter(c => c.endpoint === 'update-bot')
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0]!.payload.id, 'bot-rep-1')
+  assert.match(updates[0]!.payload.instructions, /新版简洁简报指令/)
+  assert.match(updates[0]!.payload.instructions, /职责：定期报告员/)
+})
+
 // ── worker sessions (monitor worker round) ─────────────────────────────────────────────────────────────────────
 test('a worker open selects the monitor Bot and starts an isolated native session with the platform tools mounted on it', async () => {
   const list = [
@@ -289,4 +318,185 @@ test('stopping a pinned worker archives its native session and leaves a closed E
   assert.ok(bindings.has('ses_main'), 'active bindings are never evicted')
   assert.ok(bindings.has('ses_c599'), 'the newest tombstone is kept')
 })
+
+test('selectReporterWorkerBot never hijacks 监控员 when both 监控员 and 报告员 exist, and ensureBotTools serializes concurrent mounts per agent', async () => {
+  const list = [
+    { id: 'chief-bot', name: 'Chief', sessionId: 'chief-native' },
+    { id: 'bot-mon', name: MONITOR_BOT_NAME, role: DEFAULT_BOT_ROLE, sessionId: 'mon-native' },
+    { id: 'bot-rep', name: REPORTER_BOT_NAME, role: DEFAULT_BOT_ROLE, sessionId: 'rep-native' },
+    { id: 'bot-user', name: 'Helper', role: DEFAULT_BOT_ROLE, sessionId: 'user-native' },
+  ]
+  assert.equal(selectReporterWorkerBot({ bots: list, botId: 'bot-mon', reporterAgentId: 'bot-rep' }), undefined)
+  assert.equal(selectReporterWorkerBot({ bots: list, botId: 'bot-user', reporterAgentId: 'bot-rep' }), undefined)
+  assert.equal(selectReporterWorkerBot({ bots: list, botId: 'bot-rep', reporterAgentId: 'bot-rep' })?.id, 'bot-rep')
+  assert.equal(selectReporterWorkerBot({ bots: list, botId: REPORTER_BOT_NAME, reporterAgentId: 'bot-rep' })?.id, 'bot-rep')
+  assert.equal(selectReporterWorkerBot({ bots: list, reporterAgentId: 'bot-rep' })?.id, 'bot-rep')
+
+  // Regression: default monitor worker `open` without botId/engineRef (`requestedBotId === undefined`)
+  // must NEVER match `undefined === undefined` against `reporterAgentId` or `targetReporter.sessionId`.
+  const repNoSession = { id: 'bot-rep', name: REPORTER_BOT_NAME, role: DEFAULT_BOT_ROLE }
+  const targetDefault = selectReporterWorkerBot({ bots: [...list.slice(0, 2), repNoSession], botId: undefined, reporterAgentId: undefined })
+  assert.equal(targetDefault?.id, 'bot-rep')
+  assert.equal(shouldUseReporterWorker({ requestedBotId: undefined, targetReporter: targetDefault, reporterAgentId: undefined }), false)
+  assert.equal(shouldUseReporterWorker({ requestedBotId: '', targetReporter: targetDefault, reporterAgentId: '' }), false)
+  assert.equal(shouldUseReporterWorker({ requestedBotId: undefined, targetReporter: list[2], reporterAgentId: undefined }), false)
+  assert.equal(shouldUseReporterWorker({ requestedBotId: 'bot-rep', targetReporter: list[2], reporterAgentId: 'bot-rep' }), true)
+  assert.equal(shouldUseReporterWorker({ requestedBotId: 'rep-native', targetReporter: list[2], reporterAgentId: undefined }), true)
+  assert.equal(shouldUseReporterWorker({ requestedBotId: REPORTER_BOT_NAME, targetReporter: repNoSession, reporterAgentId: undefined }), true)
+
+  // Concurrent ensureBotTools calls on the same agent serialize and mount plugin only once
+  let pluginCalls = 0
+  let mounted = false
+  const agent = {
+    id: 'chief',
+    ctx: {
+      get: () => ({ definitions: () => mounted ? [{ name: ANYWHERE_MCP_TOOL }] : [] }),
+      plugin: () => ({
+        await: async () => {
+          pluginCalls += 1
+          await new Promise((r) => setTimeout(r, 30))
+          mounted = true
+        },
+      }),
+    },
+  }
+  const sessionController = { resolveAgent: async () => ({ agent }) }
+  await Promise.all([
+    ensureBotTools({ sessionController, mcpClient: {}, bot: { id: 'chief' }, config: { serverName: 'anywhere' } }),
+    ensureBotTools({ sessionController, mcpClient: {}, bot: { id: 'chief' }, config: { serverName: 'anywhere' } }),
+  ])
+  assert.equal(pluginCalls, 1)
+})
+
+test('isProjectBot, fetchProjectBots, provisionProjectBotToken, and makeCreateBot Project Bot isolation', async () => {
+  assert.equal(PROJECT_BOT_BRIEF, '项目管家')
+  assert.equal(PROJECT_BOT_ROLE, 'project-bot')
+
+  assert.equal(isProjectBot({ id: 'ag_1', brief: '项目管家' }), true)
+  assert.equal(isProjectBot({ id: 'ag_2', role: 'project-bot' }), true)
+  assert.equal(isProjectBot({ id: 'ag_3', instructions: 'foo\n职责：项目管家\nbar' }), true)
+  assert.equal(isProjectBot({ id: 'ag_4' }, new Map([['ag_4', { projectId: 'prj_1' }]])), true)
+  assert.equal(isProjectBot({ botId: 'ag_4', sessionId: 's_4' }, new Map([['ag_4', { projectId: 'prj_1' }]])), true)
+  assert.equal(isProjectBot({ botId: 'ag_5', botBrief: '项目管家' }), true)
+  assert.equal(isProjectBot({ botId: 'ag_6', botRole: 'project-bot' }), true)
+  assert.equal(isProjectBot({ botId: 'ag_7', isProjectBotHint: true }), true)
+  assert.equal(isProjectBot({ id: 'ag_chief', name: 'Chief' }), false)
+
+  // fetchProjectBots parses { projectBots } and { bots }, and degrades gracefully to undefined on 404/error
+  const botsA = await fetchProjectBots({
+    hubUrl: 'http://hub.local/',
+    chiefToken: 'aat_chief',
+    fetchImpl: (async (url: string, init: any) => {
+      assert.equal(url, 'http://hub.local/api/v1/chief/project-bots')
+      assert.equal(init.headers.authorization, 'Bearer aat_chief')
+      return new Response(JSON.stringify({
+        projectBots: [{ projectId: 'prj_1', name: 'App', slug: 'app', deviceId: 'dev_1', rootPath: '/srv/app', docPath: 'projects/app', botAgentId: 'ag_p1' }],
+      }), { status: 200 })
+    }) as any,
+  })
+  assert.equal(botsA?.length, 1)
+  assert.equal(botsA?.[0]?.projectId, 'prj_1')
+
+  const botsB = await fetchProjectBots({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'aat_chief',
+    fetchImpl: (async () => new Response(JSON.stringify({
+      bots: [{ projectId: 'prj_2', botAgentId: 'ag_p2', docPath: null }],
+    }), { status: 200 })) as any,
+  })
+  assert.equal(botsB?.length, 1)
+  assert.equal(botsB?.[0]?.docPath, null)
+
+  assert.equal(await fetchProjectBots({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'aat_chief',
+    fetchImpl: (async () => new Response('not found', { status: 404 })) as any,
+  }), undefined)
+  assert.equal(await fetchProjectBots({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'aat_chief',
+    fetchImpl: (async () => { throw new Error('ECONNREFUSED') }) as any,
+  }), undefined)
+
+  // provisionProjectBot + provisionProjectBotToken
+  const full = await provisionProjectBot({
+    hubUrl: 'http://hub.local/',
+    chiefToken: 'aat_chief',
+    agentId: 'ag_p1',
+    projectId: 'prj_1',
+    fetchImpl: (async (url: string, init: any) => {
+      assert.equal(url, 'http://hub.local/api/v1/chief/project-bot')
+      assert.deepEqual(JSON.parse(init.body), { agentId: 'ag_p1', projectId: 'prj_1' })
+      return new Response(JSON.stringify({ agentId: 'ag_p1', projectId: 'prj_1', token: 'aat_proj_1', tools: ['project_board'] }), { status: 200 })
+    }) as any,
+  })
+  assert.deepEqual(full, { agentId: 'ag_p1', projectId: 'prj_1', token: 'aat_proj_1', tools: ['project_board'] })
+
+  const tok = await provisionProjectBotToken({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'aat_chief',
+    agentId: 'ag_p1',
+    projectId: 'prj_1',
+    fetchImpl: (async () => new Response(JSON.stringify({ token: 'aat_proj_2' }), { status: 200 })) as any,
+  })
+  assert.equal(tok, 'aat_proj_2')
+  assert.equal(await provisionProjectBotToken({
+    hubUrl: 'http://hub.local',
+    chiefToken: 'aat_chief',
+    agentId: 'ag_p1',
+    projectId: 'prj_1',
+    fetchImpl: (async () => new Response('forbidden', { status: 403 })) as any,
+  }), undefined)
+
+  // makeCreateBot routes Project Bot role to projectBotInstructions + projectWorkDir (Vault), not Chief's cwd
+  const createdPayloads: any[] = []
+  const mountedConfigs: any[] = []
+  const projectBotsMap = new Map<string, any>()
+  const createBot = makeCreateBot({
+    api: async (endpoint: string, payload: any) => {
+      if (endpoint === 'create-bot') {
+        createdPayloads.push(payload)
+        return { id: 'ag_p_new', sessionId: 'sess_p_new', ...payload }
+      }
+      return true
+    },
+    ensureBotTools: async (bot: any) => {
+      // Fail-closed pinBotTools simulation: Project Bot without committed projectId must NEVER mount Chief MCP!
+      if (isProjectBot(bot, projectBotsMap)) {
+        const agent = {
+          id: bot.sessionId,
+          session: { id: bot.sessionId, cwd: '/srv/vault' },
+          ctx: {
+            get: () => ({ definitions: () => [{ name: 'read' }, { name: 'write' }, { name: 'bash' }], restrict: () => {} }),
+            on: () => {},
+            effect: (fn: () => void) => fn(),
+            systemPrompt: { section: () => () => {} },
+          },
+        }
+        enforceProjectBotPolicy({ agent, vault: '/srv/vault', docPath: null, contractText: projectBotContract('/srv/vault', { name: bot.name, docPath: null }) })
+        const meta = projectBotsMap.get(bot.id)
+        if (!meta?.projectId) return { agent, toolNames: [] }
+        mountedConfigs.push({ botId: bot.id, projectId: meta.projectId })
+        return { agent, toolNames: [ANYWHERE_MCP_TOOL] }
+      }
+      mountedConfigs.push({ botId: bot.id, chiefFallback: true })
+      return { agent: undefined, toolNames: [ANYWHERE_MCP_TOOL] }
+    },
+    refresh: () => {},
+    provider: 'openai',
+    defaultModel: 'gpt-5',
+    platformInstructions: 'CHIEF_INSTRUCTIONS',
+    projectBotInstructions: 'PROJECT_BOT_INSTRUCTIONS',
+    workDir: '/srv/code-workspace',
+    projectWorkDir: '/srv/vault',
+  })
+
+  const created = await createBot({ name: 'App 管家', role: '项目管家' })
+  assert.equal(created.botId, 'ag_p_new')
+  assert.equal(createdPayloads[0]!.workDir, '/srv/vault')
+  assert.match(createdPayloads[0]!.instructions, /PROJECT_BOT_INSTRUCTIONS/)
+  assert.doesNotMatch(createdPayloads[0]!.instructions, /CHIEF_INSTRUCTIONS/)
+  assert.equal(mountedConfigs.length, 0, 'fail-closed: Chief MCP is never mounted when projectId is not yet committed')
+})
+
 

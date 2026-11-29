@@ -32,12 +32,45 @@ export type DevicePresenceFrame = {
   reason?: string
 }
 
+export type McpChangedAction = 'created' | 'updated' | 'deleted' | 'tested' | 'auth_changed' | 'binding_changed'
+export type McpChangedEvent = {
+  type: 'mcp_changed'
+  serverId?: string
+  agentId?: string
+  action?: McpChangedAction
+  at?: number
+}
+
+export type ProjectStreamEventType = 'project_created' | 'project_updated' | 'project_archived' | 'project_status_updated'
+export type ProjectStreamEvent = {
+  type: ProjectStreamEventType
+  projectId: string
+  statusSummary?: string
+  at?: number
+}
+
 type FrameListener = (frame: ClientFrame) => void
 type StateListener = (state: ClientStreamState, info: ClientStreamInfo) => void
 type PresenceListener = (frame: DevicePresenceFrame) => void
+type McpChangedListener = (ev: McpChangedEvent) => void
+type ProjectListener = (ev: ProjectStreamEvent) => void
 export type ResetListener = (seq?: number) => void
 
-const FRAME_TYPES = ['event', 'meta', 'queue', 'reset', 'snapshot_required', 'device_presence', 'inbox_changed', 'closing'] as const
+const FRAME_TYPES = [
+  'event',
+  'meta',
+  'queue',
+  'reset',
+  'snapshot_required',
+  'device_presence',
+  'inbox_changed',
+  'mcp_changed',
+  'project_created',
+  'project_updated',
+  'project_archived',
+  'project_status_updated',
+  'closing',
+] as const
 const OFFLINE_AFTER = 3
 
 /** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
@@ -64,6 +97,8 @@ export class ClientEventStream {
   private readonly states = new Set<StateListener>()
   private readonly presenceListeners = new Set<PresenceListener>()
   private readonly inboxListeners = new Set<() => void>()
+  private readonly mcpListeners = new Set<McpChangedListener>()
+  private readonly projectListeners = new Set<ProjectListener>()
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
@@ -155,6 +190,10 @@ export class ClientEventStream {
   subscribePresence(fn: PresenceListener): () => void { this.presenceListeners.add(fn); return () => { this.presenceListeners.delete(fn) } }
   /** The hub says candidates / proposals / acceptances changed (created or decided anywhere); refetch the extraction lists. */
   subscribeInbox(fn: () => void): () => void { this.inboxListeners.add(fn); return () => { this.inboxListeners.delete(fn) } }
+  /** The hub says MCP servers, auth state, or Super Agent bindings changed; listeners should refresh MCP caches. */
+  subscribeMcpChanged(fn: McpChangedListener): () => void { this.mcpListeners.add(fn); return () => { this.mcpListeners.delete(fn) } }
+  /** The hub says a project was created, updated, archived, or reported a new statusSummary. */
+  subscribeProjects(fn: ProjectListener): () => void { this.projectListeners.add(fn); return () => { this.projectListeners.delete(fn) } }
   /** Hub-wide `reset` (no `sessionId`) or `snapshot_required` arrived; listeners should realign caches via snapshots. */
   subscribeReset(fn: ResetListener): () => void { this.resetListeners.add(fn); return () => { this.resetListeners.delete(fn) } }
   onState(fn: StateListener): () => void { this.states.add(fn); return () => { this.states.delete(fn) } }
@@ -258,6 +297,27 @@ export class ClientEventStream {
     }
     if (msg.type === 'inbox_changed') {
       for (const fn of this.inboxListeners) { try { fn() } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'mcp_changed') {
+      const ev: McpChangedEvent = {
+        type: 'mcp_changed',
+        ...(typeof msg.serverId === 'string' ? { serverId: msg.serverId } : {}),
+        ...(typeof msg.agentId === 'string' ? { agentId: msg.agentId } : {}),
+        ...(typeof msg.action === 'string' ? { action: msg.action as McpChangedAction } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.mcpListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
+      return
+    }
+    if (msg.type === 'project_created' || msg.type === 'project_updated' || msg.type === 'project_archived' || msg.type === 'project_status_updated') {
+      const ev: ProjectStreamEvent = {
+        type: msg.type,
+        projectId: msg.projectId,
+        ...('statusSummary' in msg && typeof msg.statusSummary === 'string' ? { statusSummary: msg.statusSummary } : {}),
+        ...(typeof msg.at === 'number' ? { at: msg.at } : {}),
+      }
+      for (const fn of this.projectListeners) { try { fn(ev) } catch { /* isolate bad listener */ } }
       return
     }
     if (msg.type === 'subscribed') return

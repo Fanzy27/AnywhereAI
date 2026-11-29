@@ -4,13 +4,14 @@
  */
 import './command.css'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { Activity, ArrowRight, CheckSquare, Loader2, Moon, Play, Sun, Zap } from 'lucide-react'
+import { Activity, ArrowRight, CheckSquare, Folder, Loader2, Moon, Play, Sun, Zap } from 'lucide-react'
 import { CalendarDays, FileText, MessageCircle, Plus, Radio, RefreshCw, Search, X } from '../../ui/icons'
 import type { PageId } from '../../lib/router'
 import { useBreakpoint } from '../../lib/router'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
+import { useLiveProjects } from '../live/useLive'
 import { parseSnippetSegments } from '../../lib/api/docBackend'
 import { calendarSyncApi, useCalendarSync } from '../../lib/api/calendarSync'
 import { openDailyDoc } from '../../lib/dailyDoc'
@@ -31,6 +32,7 @@ import {
 
 function itemIcon(item: CommandItem) {
   if (item.group === 'nav') return <ArrowRight size={15} strokeWidth={1.8} aria-hidden />
+  if (item.group === 'project') return <Folder size={15} strokeWidth={1.8} aria-hidden />
   if (item.group === 'session') return <MessageCircle size={15} strokeWidth={1.8} aria-hidden />
   if (item.group === 'doc') return <FileText size={15} strokeWidth={1.8} aria-hidden />
   if (item.group === 'task') return <Activity size={15} strokeWidth={1.8} aria-hidden />
@@ -73,6 +75,8 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
   const t = useT()
   const lang = useLang()
   const live = useLiveMode()
+  const liveProjects = useLiveProjects({ status: 'active', includeStats: false })
+  const projects = live ? liveProjects.data : []
   const bp = useBreakpoint()
   const calSync = useCalendarSync()
   const listId = useId()
@@ -133,6 +137,7 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
         documentBodies,
         sessions,
         agents,
+        projects,
         todos,
         events,
         sources,
@@ -140,7 +145,7 @@ export function CommandPalette({ go }: { go: (page: PageId, param?: string) => v
         calendarAccountCount: calSync.accounts.length,
         remote,
       }),
-    [query, lang, t, live, docs, documentBodies, sessions, agents, todos, events, sources, resolvedTheme, calSync.accounts.length, remote],
+    [query, lang, t, live, docs, documentBodies, sessions, agents, projects, todos, events, sources, resolvedTheme, calSync.accounts.length, remote],
   )
 
   useEffect(() => {

@@ -1,0 +1,901 @@
+/**
+ * Create & Edit Project Modal (Feature 21):
+ *  - Step 1: Single Device selector + DirectoryBrowser / recent workspaces + live auto-detect banner (sessions, Vault doc, device agents)
+ *  - Step 2: Optional Management Bot toggle + Bot name/avatar + device-scoped default agent + 3-state Vault doc selector (existing / create_template / none)
+ *  - Step 3: Collapsible advanced governance options (autonomyMode, defaultPermission, model/effort, routingHint)
+ *  - Edit mode: preserves 1:1 (deviceId, rootPath), allows updating metadata/Bot/doc binding, and Archive Project with ConfirmDialog.
+ */
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { ChevronDown, ChevronRight, Folder, FolderOpen, Shield } from 'lucide-react'
+import type {
+  Agent,
+  ProjectAutonomyMode,
+  ProjectDocMode,
+  ProjectPermission,
+  ProjectView,
+} from '../../data/types'
+import { useLang, useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
+import {
+  basenameOfPath,
+  isPathWithinRoot,
+  normalizeProjectDocPath,
+  projectsApi,
+  resolveDocPathOnModeSelect,
+  resolveProjectDocDefault,
+  sameWorkspacePath,
+  slugifyProjectName,
+} from '../../lib/api/projects'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
+import { docSync } from '../live/docSync'
+import { errText } from '../live/errors'
+import {
+  BotAvatarPicker,
+  Button,
+  ConfirmDialog,
+  Overlay,
+  Switch,
+  cx,
+  isQuietCatAgent,
+  resolveBotAvatar,
+  saveBotAvatar,
+  suggestBotAvatar,
+  toneHex,
+  type BotAvatarSpec,
+} from '../../ui'
+import { collectProjectBotIds, isDeviceExecutionAgent } from './botUi'
+import { DirectoryBrowser } from './DirectoryBrowser'
+import './chat-ext.css'
+
+type DeviceWorkspaces = { defaultCwd: string; recentProjects: string[]; home?: string }
+
+export interface ProjectModalProps {
+  open: boolean
+  mode: 'create' | 'edit'
+  project?: ProjectView
+  initialDeviceId?: string
+  initialRootPath?: string
+  initialEnableBot?: boolean
+  onClose: () => void
+  onCreated?: (project: ProjectView) => void | Promise<void>
+  onUpdated?: (project: ProjectView) => void | Promise<void>
+  onArchived?: (projectId: string) => void | Promise<void>
+}
+
+export function ProjectModal({
+  open,
+  mode,
+  project,
+  initialDeviceId,
+  initialRootPath,
+  initialEnableBot,
+  onClose,
+  onCreated,
+  onUpdated,
+  onArchived,
+}: ProjectModalProps) {
+  const t = useT()
+  const lang = useLang()
+  const { documentBodies, docs, toast } = useStore()
+  const devices = useLiveDevices()
+  const agents = useLiveAgents()
+  const sessions = useLiveSessions()
+  const projects = useLiveProjects({ status: 'active', includeStats: false })
+
+  const eligibleDevices = useMemo(() => {
+    const list = devices.raw.filter((d) => !d.revoked && (d.role === 'device' || (Array.isArray(d.agents) && d.agents.length > 0)))
+    return list.sort((a, b) => Number(b.online) - Number(a.online))
+  }, [devices.raw])
+
+  const projectBotIds = useMemo(() => collectProjectBotIds(projects.data), [projects.data])
+
+  const [deviceId, setDeviceId] = useState(() => (mode === 'edit' && project ? project.deviceId : (initialDeviceId || '')))
+  const [rootPath, setRootPath] = useState(() => (mode === 'edit' && project ? project.rootPath : (initialRootPath ?? '')))
+  const rootPathRef = useRef(rootPath)
+  rootPathRef.current = rootPath
+  const rootPathTouchedRef = useRef(mode === 'edit' || Boolean(initialRootPath))
+  const [name, setName] = useState(() => (mode === 'edit' && project ? project.name : (initialRootPath ? basenameOfPath(initialRootPath) : '')))
+  const [nameTouched, setNameTouched] = useState(() => mode === 'edit' && Boolean(project))
+  const [description, setDescription] = useState(() => (mode === 'edit' && project ? (project.description ?? '') : ''))
+  const [workspaces, setWorkspaces] = useState<DeviceWorkspaces | null>(null)
+  const [browserOpen, setBrowserOpen] = useState(false)
+
+  const [enableBot, setEnableBot] = useState(() => (mode === 'edit' && project ? project.hasBot : true))
+  const [botName, setBotName] = useState('')
+  const [botNameTouched, setBotNameTouched] = useState(false)
+  const [defaultAgentId, setDefaultAgentId] = useState(() => (mode === 'edit' && project ? (project.defaultAgentId ?? '') : ''))
+  const [docMode, setDocMode] = useState<ProjectDocMode>(() => (mode === 'edit' && project && project.docPath === null ? 'none' : 'create_template'))
+  const [docModeTouched, setDocModeTouched] = useState(() => mode === 'edit' && project?.docPath === null)
+  const [docPath, setDocPath] = useState(() => (mode === 'edit' && project ? (project.docPath ?? '') : ''))
+
+  const takenAvatars = useMemo(
+    () => agents.data.filter((a) => isQuietCatAgent(a) && a.kind !== 'super').map((a) => resolveBotAvatar(a)),
+    [agents.data],
+  )
+  const [avatar, setAvatar] = useState<BotAvatarSpec>(() => suggestBotAvatar('', '', takenAvatars))
+  const [avatarTouched, setAvatarTouched] = useState(false)
+
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [autonomyMode, setAutonomyMode] = useState<ProjectAutonomyMode>('auto_low_risk')
+  const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('write')
+  const [defaultModel, setDefaultModel] = useState('')
+  const [defaultEffort, setDefaultEffort] = useState('')
+  const [routingHint, setRoutingHint] = useState('')
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [archiveConfirm, setArchiveConfirm] = useState(false)
+
+  // Vault `projects/*` docs available locally
+  const vaultProjectDocs = useMemo(() => {
+    const set = new Set<string>()
+    for (const key of Object.keys(documentBodies)) {
+      const norm = normalizeProjectDocPath(key)
+      if (norm.startsWith('projects/') && norm !== 'projects/AGENTS') set.add(norm)
+    }
+    const walk = (nodes: typeof docs) => {
+      for (const n of nodes) {
+        if (n.type !== 'folder' && !n.virtual) {
+          const norm = normalizeProjectDocPath(n.path)
+          if (norm.startsWith('projects/') && norm !== 'projects/AGENTS') set.add(norm)
+        }
+        if (n.children) {
+          walk(n.children)
+        }
+      }
+    }
+    walk(docs)
+    return [...set].sort()
+  }, [documentBodies, docs])
+
+  // Initialize form state when modal opens
+  useEffect(() => {
+    if (!open) return
+    setError('')
+    setBusy(false)
+    setArchiveConfirm(false)
+    setAdvancedOpen(false)
+
+    if (mode === 'edit' && project) {
+      setDeviceId(project.deviceId)
+      setRootPath(project.rootPath)
+      rootPathTouchedRef.current = true
+      setName(project.name)
+      setNameTouched(true)
+      setDescription(project.description ?? '')
+      setEnableBot(initialEnableBot ?? project.hasBot)
+      const existingBot = project.botAgentId
+        ? agents.data.find((a) => a.id === project.botAgentId || a.id === `${project.botDeviceId ?? ''}:${project.botAgentId}`)
+        : undefined
+      setBotName(existingBot?.name ?? `${project.name} ${t('projects.modal.keeperSuffix')}`)
+      setBotNameTouched(Boolean(existingBot?.name))
+      setDefaultAgentId(project.defaultAgentId ?? '')
+      const resolved = resolveProjectDocDefault({
+        existingDocPath: project.docPath,
+        slug: project.slug,
+        availableDocs: vaultProjectDocs,
+      })
+      if (project.docPath === null) {
+        setDocMode('none')
+        setDocPath('')
+        setDocModeTouched(true)
+      } else {
+        setDocMode(resolved.mode)
+        setDocPath(resolved.targetPath)
+        setDocModeTouched(false)
+      }
+      setAvatar(existingBot ? resolveBotAvatar(existingBot) : suggestBotAvatar(project.name, '', takenAvatars))
+      setAvatarTouched(Boolean(existingBot))
+      setAutonomyMode(project.autonomyMode)
+      setDefaultPermission(project.defaultPermission)
+      setDefaultModel(project.defaultModel ?? '')
+      setDefaultEffort(project.defaultEffort ?? '')
+      setRoutingHint(project.routingHint ?? '')
+      return
+    }
+
+    const firstDevice = initialDeviceId || eligibleDevices[0]?.id || ''
+    setDeviceId(firstDevice)
+    setRootPath(initialRootPath ?? '')
+    rootPathTouchedRef.current = Boolean(initialRootPath)
+    const derivedName = initialRootPath ? basenameOfPath(initialRootPath) : ''
+    setName(derivedName)
+    setNameTouched(false)
+    setDescription('')
+    setEnableBot(true)
+    setBotName(derivedName ? `${derivedName} ${t('projects.modal.keeperSuffix')}` : '')
+    setBotNameTouched(false)
+    setDefaultAgentId('')
+    setDocModeTouched(false)
+    setDocMode('create_template')
+    setDocPath(derivedName ? `projects/${slugifyProjectName(derivedName)}` : '')
+    setAvatar(suggestBotAvatar(derivedName, '', takenAvatars))
+    setAvatarTouched(false)
+    setAutonomyMode('auto_low_risk')
+    setDefaultPermission('write')
+    setDefaultModel('')
+    setDefaultEffort('')
+    setRoutingHint('')
+  }, [open, mode, project?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Fetch workspaces for selected device in create mode
+  useEffect(() => {
+    if (!open || mode !== 'create' || !deviceId) {
+      setWorkspaces(null)
+      return
+    }
+    let dead = false
+    void hubClient.get<DeviceWorkspaces>(`/api/v1/devices/${encodeURIComponent(deviceId)}/workspaces`)
+      .then((res) => {
+        if (dead) return
+        setWorkspaces(res)
+        if (!rootPathRef.current && !rootPathTouchedRef.current) {
+          const candidate = res.recentProjects[0] ?? res.defaultCwd ?? ''
+          if (candidate) setRootPath(candidate)
+        }
+      })
+      .catch(() => { if (!dead) setWorkspaces(null) })
+    return () => { dead = true }
+  }, [open, mode, deviceId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Derive name & botName automatically while untouched
+  useEffect(() => {
+    if (!open || mode !== 'create' || nameTouched) return
+    const nextName = rootPath.trim() ? basenameOfPath(rootPath) : ''
+    setName(nextName)
+  }, [open, mode, rootPath, nameTouched])
+
+  useEffect(() => {
+    if (!open || botNameTouched) return
+    setBotName(name.trim() ? `${name.trim()} ${t('projects.modal.keeperSuffix')}` : '')
+  }, [open, name, botNameTouched, t])
+
+  useEffect(() => {
+    if (!open || avatarTouched) return
+    setAvatar(suggestBotAvatar(botName || name, '', takenAvatars))
+  }, [open, botName, name, avatarTouched, takenAvatars])
+
+  const effectiveSlug = useMemo(
+    () => (mode === 'edit' && project ? project.slug : slugifyProjectName(name.trim() || basenameOfPath(rootPath) || 'project')),
+    [mode, project, name, rootPath],
+  )
+
+  const docDefault = useMemo(
+    () => resolveProjectDocDefault({
+      existingDocPath: mode === 'edit' ? project?.docPath : undefined,
+      slug: effectiveSlug,
+      availableDocs: vaultProjectDocs,
+    }),
+    [mode, project?.docPath, effectiveSlug, vaultProjectDocs],
+  )
+
+  useEffect(() => {
+    if (!open || docModeTouched) return
+    setDocMode(docDefault.mode)
+    setDocPath(docDefault.targetPath)
+  }, [open, docModeTouched, docDefault.mode, docDefault.targetPath])
+
+  useEffect(() => {
+    if (!open || mode !== 'create' || docMode !== 'create_template') return
+    setDocPath(`projects/${effectiveSlug}`)
+  }, [open, mode, docMode, effectiveSlug])
+
+  const plainDocOptions = useMemo(() => {
+    const existing = mode === 'edit' && project?.docPath ? normalizeProjectDocPath(project.docPath) : ''
+    if (!existing || vaultProjectDocs.includes(existing)) return vaultProjectDocs
+    return [existing, ...vaultProjectDocs]
+  }, [mode, project?.docPath, vaultProjectDocs])
+
+  const plainDocValue = docMode === 'none'
+    ? ''
+    : docMode === 'existing'
+      ? docPath
+      : (!docModeTouched && mode === 'edit' && project?.docPath
+          ? normalizeProjectDocPath(project.docPath)
+          : '')
+
+  // Execution agents scoped strictly to `deviceId`
+  const deviceAgents = useMemo<Agent[]>(
+    () => agents.data.filter((a) => isDeviceExecutionAgent(a, deviceId, projectBotIds)),
+    [agents.data, deviceId, projectBotIds],
+  )
+
+  useEffect(() => {
+    if (!open) return
+    if (defaultAgentId && deviceAgents.some((a) => a.id === defaultAgentId || a.id === `${deviceId}:${defaultAgentId}` || a.id.endsWith(':' + defaultAgentId))) return
+    setDefaultAgentId(deviceAgents[0]?.id ?? '')
+  }, [open, deviceId, deviceAgents, defaultAgentId])
+
+  const selectedExecAgent = useMemo(
+    () => deviceAgents.find((a) => a.id === defaultAgentId || a.id.endsWith(':' + defaultAgentId)) ?? deviceAgents[0],
+    [deviceAgents, defaultAgentId],
+  )
+  const devOnline = eligibleDevices.find((d) => d.id === deviceId)?.online ?? true
+  const catalog = useAgentCatalog(
+    open && devOnline && selectedExecAgent?.deviceId ? selectedExecAgent.id : undefined,
+    selectedExecAgent?.deviceId ?? undefined,
+  )
+  const models = catalog.data?.models ?? []
+  const efforts = useMemo(() => effortsOf(catalog.data, defaultModel || undefined), [catalog.data, defaultModel])
+
+  // Auto-detect matching sessions on `deviceId` inside `rootPath`
+  const matchedSessionsCount = useMemo(() => {
+    if (!deviceId || !rootPath.trim()) return 0
+    return sessions.data.filter((s) => {
+      if (s.state === 'archived' || !s.cwd) return false
+      if (!s.agentId.startsWith(deviceId + ':')) return false
+      const ag = agents.data.find((a) => a.id === s.agentId)
+      if (!ag || ag.kind === 'super' || ag.kind === 'server-bot') return false
+      return isPathWithinRoot(s.cwd, rootPath)
+    }).length
+  }, [sessions.data, agents.data, deviceId, rootPath])
+
+  const quickPaths = useMemo(() => {
+    if (!workspaces) return []
+    const out: string[] = []
+    const add = (p?: string) => {
+      if (p && !out.some((existing) => sameWorkspacePath(existing, p))) out.push(p)
+    }
+    for (const p of workspaces.recentProjects) add(p)
+    add(workspaces.defaultCwd)
+    return out.slice(0, 4)
+  }, [workspaces])
+
+  const deviceName = eligibleDevices.find((d) => d.id === deviceId)?.name ?? project?.deviceName ?? deviceId
+  const effectiveDocPath = docMode === 'none'
+    ? null
+    : (docPath.trim() ? normalizeProjectDocPath(docPath) : docDefault.targetPath)
+
+  const wireDefaultAgentId = selectedExecAgent
+    ? (selectedExecAgent.id.startsWith(deviceId + ':') ? selectedExecAgent.id.slice(deviceId.length + 1) : selectedExecAgent.id)
+    : null
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (busy) return
+    const cleanName = name.trim()
+    const cleanRoot = rootPath.trim()
+    if (!deviceId || !cleanRoot || !cleanName) return
+    setBusy(true)
+    setError('')
+    try {
+      if (mode === 'create') {
+        const res = await projectsApi.create({
+          name: cleanName,
+          ...(description.trim() ? { description: description.trim() } : {}),
+          deviceId,
+          rootPath: cleanRoot,
+          enableBot,
+          collectExisting: true,
+          defaultPermission,
+          autonomyMode,
+          ...(wireDefaultAgentId ? { defaultAgentId: wireDefaultAgentId } : {}),
+          ...(defaultModel ? { defaultModel } : {}),
+          ...(defaultEffort ? { defaultEffort } : {}),
+          ...(routingHint.trim() ? { routingHint: routingHint.trim() } : {}),
+          ...(enableBot ? {
+            botName: (botName.trim() || `${cleanName} ${t('projects.modal.keeperSuffix')}`).slice(0, 120),
+            botColor: toneHex(avatar.tone),
+            docMode,
+            ...(effectiveDocPath ? { docPath: effectiveDocPath } : { docPath: null }),
+          } : {
+            ...(docMode === 'existing' && effectiveDocPath ? { docPath: effectiveDocPath } : {}),
+          }),
+        })
+        if (res.project.botAgentId) {
+          saveBotAvatar({ id: res.project.botAgentId, name: botName.trim() || cleanName }, avatar)
+        }
+        if (enableBot && docMode === 'create_template') {
+          void docSync.hydrate().catch(() => undefined)
+        }
+        await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
+        toast(t('projects.modal.createdToast', { name: res.project.name }), { tone: 'ok' })
+        await Promise.resolve(onCreated?.(res.project)).catch(() => undefined)
+        onClose()
+        return
+      }
+
+      if (!project) return
+      let updated = await projectsApi.patch(project.id, {
+        name: cleanName,
+        description: description.trim(),
+        defaultAgentId: wireDefaultAgentId,
+        defaultPermission,
+        defaultModel: defaultModel || null,
+        defaultEffort: defaultEffort || null,
+        routingHint: routingHint.trim(),
+        autonomyMode,
+        ...(!enableBot ? {
+          docPath: docMode === 'existing' && effectiveDocPath
+            ? effectiveDocPath
+            : (!docModeTouched && mode === 'edit' ? project.docPath : null),
+        } : {}),
+      })
+      if (enableBot) {
+        updated = await projectsApi.configureBot(project.id, {
+          enabled: true,
+          docMode,
+          docPath: docMode === 'none' ? null : (effectiveDocPath ?? docDefault.targetPath),
+          botName: (botName.trim() || `${cleanName} ${t('projects.modal.keeperSuffix')}`).slice(0, 120),
+          botColor: toneHex(avatar.tone),
+          defaultAgentId: wireDefaultAgentId,
+          defaultModel: defaultModel || null,
+          defaultEffort: defaultEffort || null,
+          autonomyMode,
+          routingHint: routingHint.trim(),
+        })
+        if (updated.botAgentId) {
+          saveBotAvatar({ id: updated.botAgentId, name: botName.trim() || cleanName }, avatar)
+        }
+        if (docMode === 'create_template') {
+          void docSync.hydrate().catch(() => undefined)
+        }
+      } else if (project.hasBot) {
+        updated = await projectsApi.configureBot(project.id, { enabled: false })
+      }
+      await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
+      toast(t('projects.modal.updatedToast', { name: updated.name }), { tone: 'ok' })
+      await Promise.resolve(onUpdated?.(updated)).catch(() => undefined)
+      onClose()
+    } catch (err) {
+      if (isApiError(err)) {
+        setError(errText(t, err.code, { ...(typeof err.details === 'object' && err.details ? err.details as Record<string, unknown> : {}), scope: 'project' }))
+      } else {
+        setError(errText(t, 'E_NETWORK'))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleArchive = async () => {
+    if (!project || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await projectsApi.archive(project.id)
+      await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
+      toast(t('projects.modal.archivedToast', { name: project.name }))
+      await Promise.resolve(onArchived?.(project.id)).catch(() => undefined)
+      onClose()
+    } catch (err) {
+      setError(errText(t, isApiError(err) ? err.code : 'E_NETWORK', isApiError(err) ? err.details : undefined))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const submitLabel = busy
+    ? t('common.saving')
+    : mode === 'edit'
+      ? t('common.save')
+      : !enableBot
+        ? t('projects.modal.submitPlain')
+        : docMode === 'create_template'
+          ? t('projects.modal.submitTemplate')
+          : t('projects.modal.submitManaged')
+
+  const noExistingDocs = vaultProjectDocs.length === 0
+
+  return (
+    <>
+      <Overlay
+        open={open}
+        onClose={() => !busy && onClose()}
+        title={mode === 'create' ? t('projects.modal.createTitle') : t('projects.modal.editTitle')}
+        wide
+      >
+        <form className="prj-modal-form" onSubmit={(e) => void submit(e)}>
+          <p className="prj-modal-sub">{t('projects.modal.subtitle')}</p>
+
+          {/* Step 1: Single Device + Single Directory */}
+          <div className="prj-modal-section">
+            <div className="prj-modal-row-head">
+              <label className="field-label">{t('projects.modal.step1')}</label>
+              {mode === 'create' ? (
+                <div className="prj-seg" role="tablist" aria-label={t('projects.modal.deviceLabel')}>
+                  {eligibleDevices.map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={deviceId === d.id}
+                      className={cx('prj-seg-btn', deviceId === d.id && 'is-active')}
+                      onClick={() => { rootPathTouchedRef.current = false; setDeviceId(d.id); setRootPath('') }}
+                    >
+                      {d.name}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="prj-modal-readonly-pill">{deviceName}</span>
+              )}
+            </div>
+
+            {mode === 'create' && quickPaths.length > 0 && (
+              <div className="prj-path-picks">
+                {quickPaths.map((p) => {
+                  const selected = sameWorkspacePath(rootPath, p)
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className={cx('prj-path-pick', selected && 'is-active')}
+                      onClick={() => { rootPathTouchedRef.current = true; setRootPath(p) }}
+                    >
+                      <Folder size={14} aria-hidden />
+                      <span className="prj-path-pick-copy">
+                        <strong>{basenameOfPath(p)}</strong>
+                        <span className="prj-mono">{p}</span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            <div className="prj-path-input-row">
+              <input
+                className="input prj-mono"
+                value={rootPath}
+                readOnly={mode === 'edit'}
+                disabled={busy}
+                placeholder="/Users/you/code/project"
+                aria-label={t('projects.modal.rootPath')}
+                onChange={(e) => { rootPathTouchedRef.current = true; setRootPath(e.target.value) }}
+              />
+              {mode === 'create' && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  icon={FolderOpen}
+                  disabled={!deviceId || busy}
+                  onClick={() => setBrowserOpen(true)}
+                >
+                  {t('projects.modal.browse')}
+                </Button>
+              )}
+            </div>
+
+            {deviceId && rootPath.trim() && (
+              <div className="prj-detect-banner" role="status">
+                <span>
+                  {t('projects.modal.detectSummary', {
+                    device: deviceName,
+                    sessions: matchedSessionsCount,
+                    doc: docDefault.matchedPath ? `${docDefault.matchedPath}` : t('projects.modal.detectNoDoc'),
+                    agents: deviceAgents.map((a) => a.name).join(' · ') || t('projects.modal.noDeviceAgents'),
+                  })}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="prj-modal-grid-2">
+            <div className="prj-modal-field">
+              <label className="field-label" htmlFor="prj-name-input">{t('projects.modal.name')}</label>
+              <input
+                id="prj-name-input"
+                className="input"
+                value={name}
+                maxLength={120}
+                disabled={busy}
+                placeholder={t('projects.modal.namePh')}
+                onChange={(e) => { setName(e.target.value); setNameTouched(true) }}
+              />
+            </div>
+            <div className="prj-modal-field">
+              <label className="field-label" htmlFor="prj-desc-input">{t('projects.modal.description')}</label>
+              <input
+                id="prj-desc-input"
+                className="input"
+                value={description}
+                maxLength={500}
+                disabled={busy}
+                placeholder={t('projects.modal.descriptionPh')}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {/* Step 2: Optional Management Bot Toggle + 3-State Vault Doc Selector */}
+          <div className="prj-bot-box">
+            <div className="prj-bot-toggle-head">
+              <div>
+                <div className="prj-bot-toggle-title">{t('projects.modal.enableBot')}</div>
+                <div className="prj-bot-toggle-sub">{t('projects.modal.enableBotSub')}</div>
+              </div>
+              <Switch
+                checked={enableBot}
+                onChange={(v) => setEnableBot(v)}
+                label={t('projects.modal.enableBot')}
+              />
+            </div>
+
+            {enableBot ? (
+              <div className="prj-bot-body">
+                <div className="prj-modal-grid-2">
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-bot-name">{t('projects.modal.botName')}</label>
+                    <input
+                      id="prj-bot-name"
+                      className="input"
+                      value={botName}
+                      maxLength={80}
+                      disabled={busy}
+                      onChange={(e) => { setBotName(e.target.value); setBotNameTouched(true) }}
+                    />
+                  </div>
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-default-agent">{t('projects.modal.defaultAgent', { device: deviceName })}</label>
+                    <select
+                      id="prj-default-agent"
+                      className="select"
+                      value={selectedExecAgent?.id ?? ''}
+                      disabled={busy || deviceAgents.length === 0}
+                      onChange={(e) => setDefaultAgentId(e.target.value)}
+                    >
+                      {deviceAgents.length === 0 && <option value="">{t('projects.modal.noDeviceAgents')}</option>}
+                      {deviceAgents.map((a) => (
+                        <option key={a.id} value={a.id}>{a.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="prj-modal-field">
+                  <span className="field-label">{t('chat.bot.avatar')}</span>
+                  <BotAvatarPicker value={avatar} disabled={busy} onChange={(next) => { setAvatar(next); setAvatarTouched(true) }} />
+                </div>
+
+                {/* 3-State Vault Doc Selector */}
+                <div className="prj-doc-selector">
+                  <label className="field-label">{t('projects.modal.docLabel')}</label>
+                  <div className="prj-doc-tabs" role="radiogroup" aria-label={t('projects.modal.docLabel')}>
+                    {([
+                      ['existing', t('projects.modal.docExisting')],
+                      ['create_template', t('projects.modal.docCreateTemplate')],
+                      ['none', t('projects.modal.docNone')],
+                    ] as const).map(([m, label]) => {
+                      const disabledOpt = m === 'existing' && noExistingDocs
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          role="radio"
+                          aria-checked={docMode === m}
+                          disabled={disabledOpt || busy}
+                          className={cx('prj-doc-tab', docMode === m && 'is-active')}
+                          onClick={() => {
+                            setDocMode(m)
+                            setDocModeTouched(true)
+                            setDocPath(resolveDocPathOnModeSelect({
+                              nextMode: m,
+                              currentDocPath: docPath,
+                              effectiveSlug,
+                              matchedDocPath: docDefault.matchedPath,
+                              availableDocs: vaultProjectDocs,
+                            }))
+                          }}
+                        >
+                          {label}
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {docMode === 'existing' && (
+                    <div className="prj-doc-detail">
+                      <select
+                        className="select prj-mono"
+                        value={docPath || docDefault.matchedPath || vaultProjectDocs[0] || ''}
+                        disabled={busy}
+                        aria-label={t('projects.modal.docExisting')}
+                        onChange={(e) => setDocPath(e.target.value)}
+                      >
+                        {vaultProjectDocs.map((p) => (
+                          <option key={p} value={p}>{p}.md</option>
+                        ))}
+                      </select>
+                      <span className="prj-doc-badge is-ok">{t('projects.modal.docExistingHint')}</span>
+                    </div>
+                  )}
+
+                  {docMode === 'create_template' && (
+                    <div className="prj-doc-detail">
+                      <span className="prj-mono">{(docPath || `projects/${effectiveSlug}`)}.md</span>
+                      <span className="prj-doc-badge is-agent">{t('projects.modal.docTemplateHint')}</span>
+                    </div>
+                  )}
+
+                  {docMode === 'none' && (
+                    <div className="card card-dashed prj-doc-unbound-warn">
+                      {t('projects.modal.docNoneWarning', { slug: effectiveSlug })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="prj-bot-shield-foot">
+                  <Shield size={13} strokeWidth={1.75} aria-hidden />
+                  <span>
+                    {docMode === 'none'
+                      ? t('projects.modal.shieldUnbound', { device: deviceName, autonomy: t(`projects.autonomy.${autonomyMode}`) })
+                      : t('projects.modal.shieldBound', { device: deviceName, doc: effectiveDocPath ?? `projects/${effectiveSlug}`, autonomy: t(`projects.autonomy.${autonomyMode}`) })}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="prj-plain-note">
+                <p>{t('projects.modal.plainDesc')}</p>
+                {plainDocOptions.length > 0 && (
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
+                    <select
+                      id="prj-plain-doc"
+                      className="select prj-mono"
+                      value={plainDocValue}
+                      disabled={busy}
+                      onChange={(e) => {
+                        if (e.target.value) { setDocMode('existing'); setDocPath(e.target.value); setDocModeTouched(true) }
+                        else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
+                      }}
+                    >
+                      <option value="">{t('projects.modal.docNone')}</option>
+                      {plainDocOptions.map((p) => (
+                        <option key={p} value={p}>{p}.md</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Step 3: Collapsible Advanced Governance Options */}
+          <div className="prj-adv-wrap">
+            <button
+              type="button"
+              className="prj-adv-toggle"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((v) => !v)}
+            >
+              {advancedOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+              <span>{t('projects.modal.advancedTitle')}</span>
+            </button>
+            {advancedOpen && (
+              <div className="prj-adv-body">
+                <div className="prj-adv-row">
+                  <div>
+                    <div className="prj-adv-label">{t('projects.modal.autonomyTitle')}</div>
+                    <div className="prj-adv-sub">{t('projects.modal.autonomySub')}</div>
+                  </div>
+                  <div className="prj-seg" role="radiogroup" aria-label={t('projects.modal.autonomyTitle')}>
+                    {(['auto_low_risk', 'ask_all'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        role="radio"
+                        aria-checked={autonomyMode === m}
+                        className={cx('prj-seg-btn', autonomyMode === m && 'is-active')}
+                        onClick={() => setAutonomyMode(m)}
+                      >
+                        {t(`projects.autonomy.${m}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="prj-modal-grid-2">
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
+                    <select
+                      id="prj-perm"
+                      className="select"
+                      value={defaultPermission}
+                      disabled={busy}
+                      onChange={(e) => setDefaultPermission(e.target.value as ProjectPermission)}
+                    >
+                      {(['write', 'read', 'full'] as const).map((perm) => (
+                        <option key={perm} value={perm}>{t(`cx.perm.${perm}`)}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {models.length > 0 && (
+                    <div className="prj-modal-field">
+                      <label className="field-label" htmlFor="prj-model">{t('chat.bot.model')}</label>
+                      <select
+                        id="prj-model"
+                        className="select"
+                        value={defaultModel}
+                        disabled={busy}
+                        onChange={(e) => { setDefaultModel(e.target.value); setDefaultEffort('') }}
+                      >
+                        <option value="">{t('chat.bot.inherit')}</option>
+                        {models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                {efforts.length > 0 && (
+                  <div className="prj-modal-field">
+                    <label className="field-label" htmlFor="prj-effort">{t('chat.bot.effort')}</label>
+                    <select
+                      id="prj-effort"
+                      className="select"
+                      value={defaultEffort}
+                      disabled={busy}
+                      onChange={(e) => setDefaultEffort(e.target.value)}
+                    >
+                      <option value="">{t('chat.bot.inherit')}</option>
+                      {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
+                    </select>
+                  </div>
+                )}
+
+                <div className="prj-modal-field">
+                  <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
+                  <textarea
+                    id="prj-routing-hint"
+                    className="textarea"
+                    rows={2}
+                    maxLength={1000}
+                    disabled={busy}
+                    placeholder={t('projects.modal.routingHintPh')}
+                    value={routingHint}
+                    onChange={(e) => setRoutingHint(e.target.value)}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {error && <p className="chat-bot-error" role="alert">{error}</p>}
+
+          <div className="prj-modal-footer">
+            {mode === 'edit' && project && (
+              <Button type="button" variant="danger" size="sm" disabled={busy} onClick={() => setArchiveConfirm(true)}>
+                {t('projects.menu.archive')}
+              </Button>
+            )}
+            <span className="grow" />
+            <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy || !deviceId || !rootPath.trim() || !name.trim()}
+            >
+              {submitLabel}
+            </Button>
+          </div>
+        </form>
+      </Overlay>
+
+      <DirectoryBrowser
+        open={browserOpen}
+        deviceId={deviceId || undefined}
+        startPath={rootPath || workspaces?.defaultCwd}
+        onClose={() => setBrowserOpen(false)}
+        onOpen={(picked) => { setBrowserOpen(false); rootPathTouchedRef.current = true; setRootPath(picked) }}
+      />
+
+      {mode === 'edit' && project && (
+        <ConfirmDialog
+          open={archiveConfirm}
+          danger
+          title={t('projects.archive.title', { name: project.name })}
+          body={t('projects.archive.body', { name: project.name })}
+          confirmLabel={t('projects.menu.archive')}
+          onConfirm={() => void handleArchive()}
+          onClose={() => setArchiveConfirm(false)}
+        />
+      )}
+    </>
+  )
+}

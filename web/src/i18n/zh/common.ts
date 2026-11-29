@@ -47,6 +47,7 @@ export default {
   "cmd.searching": "正在搜索中枢…",
   "cmd.group.action": "快捷操作",
   "cmd.group.nav": "页面跳转",
+  "cmd.group.project": "项目",
   "cmd.group.session": "对话",
   "cmd.group.doc": "文档",
   "cmd.group.task": "任务",

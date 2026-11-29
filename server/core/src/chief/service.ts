@@ -43,6 +43,7 @@ export class ChiefService {
   private offs: (() => void)[] = []
   private readonly deviceJobs = new Set<Promise<void>>()
   private readonly receiptJobs = new Set<Promise<void>>()
+  private readonly wakeJobs = new Set<Promise<void>>()
   private readonly now: () => number
 
   constructor(o: { hub: Hub; cfg: Config; log: Log; tokenize?: Tokenizer | undefined; summarizer?: Summarizer | undefined; now?: (() => number) | undefined }) {
@@ -52,8 +53,21 @@ export class ChiefService {
     this.rules = new Rules(o.hub.db, o.log, this.now)
     this.wakes = new ChiefWakes(o.hub.db, o.log, this.now, this.proactivity)
     this.events.setSink((ev) => {
-      const input = wakeForEvent(ev); if (input !== undefined) void this.wakes.enqueue(input).catch((err: unknown) => this.log.warn({ err: (err as Error).message, kind: ev.kind }, 'wake enqueue failed'))
-      void this.rules.fireEvent({ kind: ev.kind, ...(ev.taskId !== undefined ? { project: ev.taskId } : {}) }, { at: this.now(), dedupeSuffix: String(ev.id) }).then((actions) => { for (const a of actions) void this.wakes.enqueue(a) }).catch(() => undefined)
+      const track = (p: Promise<unknown>): void => {
+        const wrapped = p.then(() => undefined, () => undefined)
+        this.wakeJobs.add(wrapped)
+        void wrapped.finally(() => this.wakeJobs.delete(wrapped))
+      }
+      const input = wakeForEvent(ev)
+      if (input !== undefined) {
+        track(this.wakes.enqueue(input).catch((err: unknown) => this.log.warn({ err: (err as Error).message, kind: ev.kind }, 'wake enqueue failed')))
+      }
+      track(
+        this.buildProactiveEvent(ev)
+          .then((pe) => this.rules.fireEvent(pe, { at: this.now(), dedupeSuffix: String(ev.id) }))
+          .then((actions) => Promise.allSettled(actions.map((a) => this.wakes.enqueue(a))))
+          .catch(() => undefined),
+      )
     })
     this.ledger = new MessageLedger(o.hub.db, this.now)
     this.tasks = new TaskService(o.hub.db, this.now)
@@ -90,6 +104,7 @@ export class ChiefService {
     await Promise.allSettled([...this.deviceJobs])
     await this.digest.idle()
     await Promise.allSettled([...this.receiptJobs])
+    await Promise.allSettled([...this.wakeJobs])
     await this.events.flush()
     this.events.closeAll('shutdown')
     await this.browser.close()
@@ -98,6 +113,53 @@ export class ChiefService {
   async idle(): Promise<void> {
     await this.digest.idle()
     await Promise.allSettled([...this.receiptJobs])
+    await Promise.allSettled([...this.wakeJobs])
+  }
+
+  private async buildProactiveEvent(ev: import('@anywhereai/protocol').ChiefEvent): Promise<import('./rules.ts').ProactiveEvent> {
+    const details = (ev.details ?? {}) as Record<string, unknown>
+    const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined)
+    const aliases = new Set<string>()
+    let project: string | undefined = str(details['projectId']) ?? str(details['project'])
+    if (project) aliases.add(project)
+    const rawProjectName = str(details['projectName'])
+    if (rawProjectName) aliases.add(rawProjectName)
+
+    try {
+      let projRow: { id: string; slug: string; name: string; doc_path: string | null } | undefined
+      if (project) {
+        projRow = (await this.hub.db.query<{ id: string; slug: string; name: string; doc_path: string | null }>(
+          `SELECT id, slug, name, doc_path FROM projects WHERE id = $1 OR slug = $1 OR lower(name) = lower($1) ORDER BY (id = $1) DESC LIMIT 1`,
+          [project],
+        )).rows[0]
+      } else if (ev.sessionId) {
+        projRow = (await this.hub.db.query<{ id: string; slug: string; name: string; doc_path: string | null }>(
+          `SELECT p.id, p.slug, p.name, p.doc_path FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = $1 LIMIT 1`,
+          [ev.sessionId],
+        )).rows[0]
+      }
+      if (projRow) {
+        project = projRow.id
+        aliases.add(projRow.id)
+        aliases.add(projRow.slug)
+        aliases.add(projRow.name)
+        if (projRow.doc_path) {
+          aliases.add(projRow.doc_path)
+          const tail = projRow.doc_path.split('/').pop()
+          if (tail) aliases.add(tail)
+        }
+      }
+    } catch { /* ignore lookup errors; keep raw metadata */ }
+
+    return {
+      kind: ev.kind,
+      ...(project ? { project } : {}),
+      ...(aliases.size > 0 ? { projectAliases: [...aliases] } : {}),
+      ...(str(details['sourceId']) ? { sourceId: str(details['sourceId']) } : {}),
+      ...(str(details['sourceName']) ? { sourceName: str(details['sourceName']) } : {}),
+      ...(ev.summary ? { text: ev.summary } : {}),
+      ...(str(details['urgency']) ? { urgency: str(details['urgency']) } : {}),
+    }
   }
 
   private onEntry(e: EntryEvent): void {
@@ -110,7 +172,7 @@ export class ChiefService {
           summary: `${e.agentId} finished a turn (${e.outcome})${priv ? '' : e.querySummary ? `: ${e.querySummary}` : ''}`.slice(0, 1_000),
           ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { turn: e.turn, outcome: e.outcome, startedBy: e.startedBy, privacy: e.privacy } })
         this.stuck.delete(e.sessionId)
-        const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined)
+        const ch = await this.tasks.onSessionTurn(e.sessionId, e.outcome, !priv && e.replySummary ? e.replySummary : undefined, { turn: e.turn })
         if (ch) this.events.emit({ kind: ch.task.state === 'failed' ? 'task_failed' : 'task_review', sessionId: e.sessionId, taskId: ch.task.id, summary: `task ${ch.task.id} "${ch.task.title}" -> ${ch.task.state}`.slice(0, 1_000), ...(!priv && e.replySummary ? { replySummary: e.replySummary } : {}), details: { taskId: ch.task.id, origin: ch.task.origin } })
       } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onEntry failed') }
     })()
@@ -143,18 +205,34 @@ export class ChiefService {
     } catch (err) { this.log.error({ err: (err as Error).message }, 'chief onDevice failed') }
   }
 
-  /** Running sessions without a new event for AA_CHIEF_STUCK_MIN minutes (once per stall). Excludes Chief's own session and offline devices. */
+  /** Running sessions without a new event for AA_CHIEF_STUCK_MIN minutes (once per stall). Excludes Chief's own session and offline devices.
+   * Child sessions belonging to an active Managed Project fold their `agent_stuck` wake to the owning Project Bot;
+   * if the Project Bot's own session is stuck, the wake stays on Chief (`targetAgentId: null`). */
   async scanStuck(): Promise<number> {
     const cutoff = this.now() - this.cfg.AA_CHIEF_STUCK_MIN * 60_000
-    const rows = (await this.hub.db.query<{ id: string; device_id: string | null; title: string; privacy: string; last_at: number }>(
-      `SELECT id, device_id, title, privacy, last_at FROM sessions
-        WHERE state='running' AND kind='normal' AND agent_id <> 'chief' AND worker=false AND last_at < $1 LIMIT 200`, [cutoff])).rows
+    const rows = (await this.hub.db.query<{
+      id: string; device_id: string | null; title: string; privacy: string; last_at: number
+      project_id: string | null; bot_agent_id: string | null; bot_session_id: string | null
+    }>(
+      `SELECT s.id, s.device_id, s.title, s.privacy, s.last_at,
+              s.project_id, p.bot_agent_id, p.bot_session_id
+         FROM sessions s
+         LEFT JOIN projects p ON p.id = s.project_id AND p.status <> 'archived'
+        WHERE s.state='running' AND s.kind='normal' AND s.agent_id <> 'chief' AND s.worker=false AND s.last_at < $1
+        LIMIT 200`, [cutoff])).rows
     let n = 0
     for (const r of rows) {
       if (r.device_id !== null && !this.hub.isOnline(r.device_id)) continue
       if (this.stuck.has(r.id)) continue
       this.stuck.add(r.id); n++
-      this.events.emit({ kind: 'agent_stuck', sessionId: r.id, ...(r.device_id ? { deviceId: r.device_id } : {}), summary: `session ${r.id}${r.privacy === 'normal' && r.title ? ` "${r.title}"` : ''} has been running without activity for ${String(Math.round((this.now() - r.last_at) / 60_000))} min` })
+      const foldTarget = r.bot_agent_id && r.id !== r.bot_session_id ? r.bot_agent_id : undefined
+      this.events.emit({
+        kind: 'agent_stuck',
+        sessionId: r.id,
+        ...(r.device_id ? { deviceId: r.device_id } : {}),
+        summary: `session ${r.id}${r.privacy === 'normal' && r.title ? ` "${r.title}"` : ''} has been running without activity for ${String(Math.round((this.now() - r.last_at) / 60_000))} min`,
+        ...((r.project_id || foldTarget) ? { details: { ...(r.project_id ? { projectId: r.project_id } : {}), ...(foldTarget ? { targetAgentId: foldTarget } : {}) } } : {}),
+      })
     }
     return n
   }

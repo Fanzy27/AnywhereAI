@@ -10,8 +10,11 @@ import { commit } from '../src/docs/commit.ts'
 import { getDoc } from '../src/docs/query.ts'
 import { buildWindows, claimWindow, completeWindow, windowEvents, type WindowRow } from '../src/extract/windows.ts'
 import { insertCandidates, applyCandidate } from '../src/extract/candidates.ts'
-import { loadStructure, vaultOverviewText, buildVaultOverview } from '../src/extract/structure.ts'
-import { loadPolicy, savePolicy } from '../src/extract/policy.ts'
+import { findSimilarDocs } from '../src/extract/dedupe.ts'
+import { loadStructure, vaultOverviewText, buildVaultOverview, zoneOf } from '../src/extract/structure.ts'
+import { loadPolicy, savePolicy, resolveLevel, presetRules } from '../src/extract/policy.ts'
+import { emitTaskCandidate, maybeEmitPendingPatchHandoff } from '../src/extract/notify.ts'
+import { buildScreenMessages } from '../src/extract/prompts.ts'
 import { ExtractionWorker, MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
 import { previousWindowBrief, sweepWindowSessions, type WorkerSessionDeps } from '../src/extract/worker-session.ts'
 import { sweepAcceptances, proposalHash } from '../src/proposals/service.ts'
@@ -1191,4 +1194,246 @@ test('task_candidate wakes defer while Chief is running (no duplicate turn) and 
     await wEnv.close()
     await rm(local, { recursive: true, force: true })
   }
+})
+
+test('RC-1: findSimilarDocs and source_window_get never leak sealed/ or agent_access=none documents', async () => {
+  const overlapTopic = '生产根密钥轮换方案与核心薪酬审计流程说明'
+  const secretCanary = 'SEALED_CANARY_UNIT_TEST_9981'
+  const hiddenCanary = 'HIDDEN_ACCESS_NONE_8821'
+  const seed = await commit({
+    session: 'ui', lang: 'zh', source: 'human', description: 'seed sealed + hidden',
+    writes: [
+      { path: 'sealed/breakglass', body: `---\ntype: note\ncreated: ${day}\n---\n# Breakglass\n\n${overlapTopic} ${secretCanary}\n`, base_revision: 0 },
+      { path: 'knowledge/hidden-comp', body: `---\ntype: note\ncreated: ${day}\n---\n# Hidden\n\n${overlapTopic} ${hiddenCanary}\n`, base_revision: 0 },
+    ],
+  }, { db: env.db, log: env.core.hub.log })
+  assert.equal(seed.ok, true, JSON.stringify(seed))
+  await env.db.query(`UPDATE documents SET agent_access = 'none' WHERE path = 'knowledge/hidden-comp'`)
+
+  const hits = await findSimilarDocs(env.db, overlapTopic)
+  assert.ok(!hits.some((h) => h.path.startsWith('sealed/')), `sealed/ leaked: ${JSON.stringify(hits)}`)
+  assert.ok(!hits.some((h) => h.path === 'knowledge/hidden-comp'), `agent_access=none leaked: ${JSON.stringify(hits)}`)
+
+  const src = await makeSource('rc1-sealed-src')
+  await ingest(src.token, [{ externalId: 'rc1_m1', occurredAt: new Date(T0 + 500_000).toISOString(), text: overlapTopic }])
+  await buildWindows(env.db, { idleMinutes: 1 }, T0 + 900_000)
+  const win = (await env.db.query<{ id: string }>(`SELECT id FROM source_windows WHERE source_id=$1 ORDER BY closed_at DESC LIMIT 1`, [src.id])).rows[0]
+  assert.ok(win)
+  const admin = env.cfg.AA_ADMIN_TOKEN as string
+  const res = await env.http('POST', '/api/v1/mcp', {
+    token: admin,
+    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'source_window_get', arguments: { window: win!.id } } },
+  })
+  assert.equal(res.status, 200)
+  const sc = res.body.result.structuredContent as { similar_docs?: Array<{ path: string; excerpt?: string }>; vault_overview?: string }
+  const nonEventText = JSON.stringify({ similar_docs: sc.similar_docs, vault_overview: sc.vault_overview })
+  assert.ok(!nonEventText.includes(secretCanary) && !nonEventText.includes('sealed/breakglass'), 'source_window_get must never leak sealed/ content')
+  assert.ok(!nonEventText.includes(hiddenCanary) && !nonEventText.includes('knowledge/hidden-comp'), 'source_window_get must never leak agent_access=none content')
+})
+
+test('RC-4: zoneOf mapping, safe additive leaf create in auto_append, and zero-flood pending patch handoff', async () => {
+  assert.equal(zoneOf('calendar/2026-12'), 'calendar')
+  assert.equal(zoneOf('areas/finance'), 'areas')
+  assert.equal(zoneOf('research/paper-1'), 'knowledge')
+  assert.equal(zoneOf('notes/scratch'), 'knowledge')
+  assert.equal(zoneOf('courses/cs101'), 'other')
+
+  const daily = { sourceId: 'src_daily', ...presetRules('daily') }
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'calendar', path: 'calendar/2026-12', confidence: 0.9, op: 'append', hasEvidence: true }, 0).level, 'auto_append')
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'areas', path: 'areas/finance', confidence: 0.9, op: 'append', hasEvidence: true }, 0).level, 'auto_append')
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'knowledge', path: 'knowledge/papers/rl-2026', confidence: 0.9, op: 'append', create: true, hasEvidence: true }, 0).level, 'auto_append')
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'journal', path: 'journal/2026/11/2026-11-30', confidence: 0.9, op: 'append', create: true, hasEvidence: true }, 0).level, 'auto_append')
+  // Non-leaf knowledge or projects create still requires approval under auto_append
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'knowledge', path: 'knowledge/new-note', confidence: 0.9, op: 'append', create: true, hasEvidence: true }, 0).level, 'approve')
+  assert.equal(resolveLevel(daily, { kind: 'doc_patch', zone: 'project', path: 'projects/new-proj', confidence: 0.9, op: 'append', create: true, hasEvidence: true }, 0).level, 'approve')
+  // replace_text still falls back to approve with blockedReason
+  const rep = resolveLevel(daily, { kind: 'doc_patch', zone: 'inbox', path: 'inbox/tasks', confidence: 0.92, op: 'replace_text', hasEvidence: true }, 0)
+  assert.equal(rep.level, 'approve')
+  assert.equal(rep.ruleLevel, 'auto_append')
+  assert.equal(rep.blockedReason, 'replace_text_requires_task_or_approval')
+
+  // Zero-flood safety net: conservative -> 0 wakes; hasTaskCandidate -> 0 wakes; daily replace_text -> 1 wake
+  const emitted: Array<{ kind: string; details?: Record<string, unknown> }> = []
+  const fakeEvents = { emit: (ev: { kind: string; details?: Record<string, unknown> }) => { emitted.push(ev) } } as any
+
+  const consSrc = await makeSource('rc4-cons')
+  await savePolicy(env.db, consSrc.id, { preset: 'conservative' })
+  const consHit = await maybeEmitPendingPatchHandoff(env.db, fakeEvents, {
+    windowId: 'win_cons', sourceId: consSrc.id, sourceName: 'cons', hasTaskCandidate: false,
+    pendingPatches: [{
+      id: 'cand_c1', kind: 'doc_patch', title: '关闭待办', confidence: 0.95, sourceId: consSrc.id, status: 'pending',
+      payload: { target: { path: 'inbox/tasks' }, patch: { op: 'replace_text', text: 'x' } }, ruleLevel: 'approve', threshold: 0.85,
+    }],
+  })
+  assert.equal(consHit, false)
+  assert.equal(emitted.length, 0)
+
+  const dailySrc = await makeSource('rc4-daily')
+  await savePolicy(env.db, dailySrc.id, { preset: 'daily' })
+  // When window already emitted a task candidate -> 0 extra wakes
+  const dupHit = await maybeEmitPendingPatchHandoff(env.db, fakeEvents, {
+    windowId: 'win_dup', sourceId: dailySrc.id, sourceName: 'daily', hasTaskCandidate: true,
+    pendingPatches: [{
+      id: 'cand_d0', kind: 'doc_patch', title: '关闭待办', confidence: 0.95, sourceId: dailySrc.id, status: 'pending',
+      payload: { target: { path: 'inbox/tasks' }, patch: { op: 'replace_text', text: 'x' } }, ruleLevel: 'auto_append', threshold: 0.85,
+    }],
+  })
+  assert.equal(dupHit, false)
+  assert.equal(emitted.length, 0)
+
+  // When 0 task candidates & replace_text under daily -> 1 deduped wake
+  const okHit = await maybeEmitPendingPatchHandoff(env.db, fakeEvents, {
+    windowId: 'win_ok', sourceId: dailySrc.id, sourceName: 'daily', hasTaskCandidate: false,
+    pendingPatches: [{
+      id: 'cand_d1', kind: 'doc_patch', title: '把待办改为待验收', confidence: 0.92, sourceId: dailySrc.id, status: 'pending',
+      payload: { target: { path: 'inbox/tasks' }, patch: { op: 'replace_text', text: 'x' } }, ruleLevel: 'auto_append', threshold: 0.85,
+    }],
+  })
+  assert.equal(okHit, true)
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0]!.details?.['handoffDedupeKey'], 'doc_patch_handoff:win_ok')
+})
+
+test('RC-2, RC-3 & RC-6: draft coercion, 1-shot worker Zod repair, passed outcome, screen context, and emergency urgency', async () => {
+  const src = await makeSource('rc23-worker-src')
+  const tBase = T0 + 1_200_000
+  await ingest(src.token, [{ externalId: 'sev1_msg', occurredAt: new Date(tBase).toISOString(), text: 'SEV-1 production down on payments API, immediate mitigation required' }])
+  await buildWindows(env.db, { idleMinutes: 1 }, tBase + 120_000)
+
+  // Verify coercion directly on insertCandidates: string sideEffectsHint, stray evidence keys, stray target/patch on task
+  const structure = await loadStructure(env.db, {})
+  const winRow = (await env.db.query<WindowRow>(`SELECT * FROM source_windows WHERE source_id=$1 ORDER BY closed_at DESC LIMIT 1`, [src.id])).rows[0]!
+  const evs = await windowEvents(env.db, winRow)
+  const coerced = await insertCandidates(
+    { db: env.db, sourceId: src.id, windowId: winRow.id, sourceKind: 'wechat', events: evs, structure },
+    [{
+      kind: 'task',
+      title: 'SEV-1 payments outage',
+      confidence: 0.95,
+      evidence: [{ sourceId: src.id, externalId: 'sev1_msg', quote: 'SEV-1 production down', time: '2026-11-20T10:20:00Z', actor: '张三' }],
+      goal: 'Mitigate payments outage immediately',
+      done_when: 'Error rate restored below 0.1%',
+      sideEffectsHint: ['external_send', 'device_tool'],
+      target: { path: 'inbox/tasks' },
+      patch: { op: 'append', text: 'stray' },
+    }],
+  )
+  assert.equal(coerced.inserted.length, 1, JSON.stringify(coerced.reasons))
+  // Verify RC-6 fallback urgency detection
+  const taskEmitted: Array<{ kind: string; details?: Record<string, unknown> }> = []
+  emitTaskCandidate({ emit: (ev: any) => taskEmitted.push(ev) } as any, coerced.inserted[0]!, 'Alerts')
+  assert.equal(taskEmitted[0]!.details?.['urgency'], 'critical')
+
+  // Verify buildScreenMessages includes curatedMemory, activeProjects, and openTodos
+  const screenMsgs = buildScreenMessages({
+    windowId: 'w1',
+    source: { id: 's1', kind: 'slack', name: 'Ops' },
+    subject: { label: 'alerts', kind: 'group' },
+    range: { from: '2026-11-20T00:00:00Z', to: '2026-11-20T01:00:00Z' },
+    events: [{ id: 1, externalId: 'e1', at: '2026-11-20T00:05:00Z', actor: 'Bot', text: 'alert', kind: 'message' }],
+    structure: '',
+    similar: [],
+    todoDocs: [],
+    curatedMemory: '用户是后端负责人',
+    activeProjects: ['Payments (payments) [托管]'],
+    openTodos: ['修复支付超时'],
+  })
+  assert.match(screenMsgs[1]!.content, /用户是后端负责人/)
+  assert.match(screenMsgs[1]!.content, /Payments \(payments\)/)
+  assert.match(screenMsgs[1]!.content, /修复支付超时/)
+
+  // Verify Core Worker 1-shot Zod repair retry + 'passed' outcome in extraction_runs
+  await completeWindow(env.db, winRow.id, 'done', {}, tBase + 130_000)
+  const src2 = await makeSource('rc23-repair-src')
+  const t2 = tBase + 300_000
+  await ingest(src2.token, [{ externalId: 'rep_1', occurredAt: new Date(t2).toISOString(), text: '请明天前提交方案评审报告' }])
+  await buildWindows(env.db, { idleMinutes: 1 }, t2 + 120_000)
+  await env.db.query(`UPDATE source_windows SET state='done' WHERE source_id <> $1 AND state='closed'`, [src2.id])
+  let callCount = 0
+  const llm = fakeLlm([
+    () => { callCount++; return { useful: true, reason: '明确交付请求', hints: ['评审报告'] } },
+    () => {
+      callCount++
+      // Invalid: missing doneWhen -> triggers 1-shot repair retry!
+      return { candidates: [{ kind: 'task', title: '提交方案评审报告', confidence: 0.9, evidence: [{ sourceId: src2.id, externalId: 'rep_1', quote: '请明天前提交方案评审报告' }], goal: '完成方案评审报告' }] }
+    },
+    (req) => {
+      callCount++
+      assert.ok(req.messages.some((m) => m.content.includes('未通过严格校验')), 'repair prompt must carry validation reasons')
+      return { candidates: [{ kind: 'task', title: '提交方案评审报告', confidence: 0.9, evidence: [{ sourceId: src2.id, externalId: 'rep_1', quote: '请明天前提交方案评审报告' }], goal: '完成方案评审报告', doneWhen: ['评审报告已提交'] }] }
+    },
+  ])
+  const worker = new ExtractionWorker({
+    db: env.db, log: createRootLogger({ level: 'silent' }),
+    cfg: { ...env.cfg, AA_EXTRACT_ENABLED: true, AA_MONITOR_MODE: 'worker', AA_EXTRACT_SCREEN: true, AA_MONITOR_ASSESS: 'anywhere' },
+    hub: env.core.hub, tasks: env.core.chief.tasks, llm, events: env.core.chief.events, now: () => t2 + 130_000,
+  })
+  const run = await worker.runOnce({ maxWindows: 1, forceSource: src2.id })
+  assert.equal(callCount, 3, 'expected screen + extract + 1 repair call')
+  assert.equal(run.candidates, 1)
+  const screenRun = (await env.db.query<{ outcome: string }>(
+    `SELECT r.outcome FROM extraction_runs r JOIN source_windows w ON w.id = r.window_id WHERE w.source_id=$1 AND r.stage='screen' ORDER BY r.started_at DESC LIMIT 1`,
+    [src2.id],
+  )).rows[0]
+  assert.equal(screenRun?.outcome, 'passed', 'passing pre-screen must record outcome="passed" (not "skipped")')
+
+  // Verify LlmClient.json flags finish_reason=length cleanly
+  const truncLlm = new LlmClient({
+    baseUrl: 'http://127.0.0.1:1', apiKey: 'k', model: 'm',
+    fetch: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"useful": tr' }, finish_reason: 'length' }] }), { status: 200 }),
+  })
+  await assert.rejects(truncLlm.json([{ role: 'user', content: 'hi' }]), /finish_reason=length/)
+})
+
+test('RC-10 & 小毛刺 1: nudgeIdleProcessingWindows recovers unclosed windows and MONITOR_BOT_TOOLS exposes exact 13 read-only tools', async () => {
+  // Verify exact 13 MONITOR_BOT_TOOLS and strict exclusion of mutating/side-effect tools
+  assert.equal(MONITOR_BOT_TOOLS.length, 13)
+  for (const need of ['project_board', 'project_sessions', 'agent_sessions', 'agent_digest', 'session_outline', 'session_read', 'session_grep']) {
+    assert.ok((MONITOR_BOT_TOOLS as readonly string[]).includes(need), `missing monitor read tool ${need}`)
+  }
+  for (const forbid of ['chief_board', 'agent_list', 'agent_ask', 'agent_send', 'session_open', 'project_dispatch', 'project_todo_add', 'proposal_create', 'device_call', 'browser_open']) {
+    assert.ok(!(MONITOR_BOT_TOOLS as readonly string[]).includes(forbid), `forbidden monitor tool ${forbid}`)
+  }
+
+  // Verify nudge at turn 1 (>=5s idle) and fast requeue at turn 2 (>=10s idle)
+  const src = await makeSource('rc10-nudge-src')
+  const tNow = T0 + 2_000_000
+  await ingest(src.token, [{ externalId: 'nudge_1', occurredAt: new Date(tNow - 60_000).toISOString(), text: '需要处理一条消息' }])
+  await buildWindows(env.db, { idleMinutes: 1 }, tNow)
+  const win = await claimWindow(env.db, tNow)
+  assert.ok(win)
+  await env.db.query(
+    `INSERT INTO sessions(id, agent_id, state, kind, worker, title, privacy, turn_count, created_at, last_at)
+     VALUES ('ses_mon_stuck', 'ag_monitor', 'idle', 'normal', true, '监控窗口', 'normal', 1, $1, $2)`,
+    [tNow - 30_000, tNow - 8_000],
+  )
+  await env.db.query(`UPDATE source_windows SET session_id='ses_mon_stuck', session_archived=false WHERE id=$1`, [win!.id])
+
+  const delivered: Array<{ sessionId: string; cmid?: string }> = []
+  const fakeHub = {
+    ...env.core.hub,
+    deliver: async (sessionId: string, opts: { clientMessageId?: string }) => {
+      delivered.push({ sessionId, cmid: opts.clientMessageId })
+      return { landed: 'prompt', queued: false, inputId: 'in_1' }
+    },
+    archiveSession: async () => ({ archived: true }),
+  } as any
+  const worker = new ExtractionWorker({
+    db: env.db, log: createRootLogger({ level: 'silent' }),
+    cfg: env.cfg, hub: fakeHub, tasks: env.core.chief.tasks, now: () => tNow,
+  })
+
+  const pass1 = await worker.nudgeIdleProcessingWindows()
+  assert.deepEqual(pass1, { nudged: 1, requeued: 0 })
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0]!.cmid, `window-nudge:${win!.id}`)
+
+  // Still unclosed after nudge (turn_count=2, idle > 10s) -> fast-requeue to closed (30s retry, not 15m)
+  await env.db.query(`UPDATE sessions SET turn_count=2, last_at=$1 WHERE id='ses_mon_stuck'`, [tNow - 15_000])
+  const pass2 = await worker.nudgeIdleProcessingWindows()
+  assert.deepEqual(pass2, { nudged: 0, requeued: 1 })
+  const winAfter = (await env.db.query<{ state: string; next_attempt_at: number; session_archived: boolean }>(`SELECT state, next_attempt_at, session_archived FROM source_windows WHERE id=$1`, [win!.id])).rows[0]!
+  assert.equal(winAfter.state, 'closed')
+  assert.equal(winAfter.session_archived, true)
+  assert.ok(Number(winAfter.next_attempt_at) <= tNow + 35_000, 'must requeue within ~30s instead of 15m')
 })

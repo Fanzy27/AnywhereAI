@@ -4,20 +4,20 @@
  * All hooks are inert (no fetch, empty data) when no hub is configured.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Agent, Device, Session, Source } from '../../data/types'
+import type { Agent, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
 import { useCached } from '../../lib/cache'
-import { hubClient, hubKey, useHub } from '../../lib/api'
+import { getHub, hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
 import type { PendingRequestSummary } from '../../../../packages/protocol/src/recovery.ts'
-import { mapAgent, mapDevice, mapSession, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
+import { mapAgent, mapDevice, mapProjectBoard, mapSession, parseProjectsResponse, parseTasks, visibleSession, wireAgentId, type HubAgent, type HubDevice, type MappedSession, type MappedTask } from '../../lib/api/mappers'
 import type { DeliverResult, SessionMeta, SessionQueueState } from '../../lib/api/protocol'
 import type { InputAttachment } from '../../../../packages/protocol/src/deliver.ts'
 import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
-import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetQueue, storeView, subscribeSession } from './sessionStore'
+import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 
 const REFRESH_MS = 12_000
 function useInterval(fn: () => void, ms: number, on: boolean) {
@@ -109,6 +109,97 @@ export function useLiveSources(): LiveList<Source> {
   })), [l.data]) }
 }
 
+export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceId?: string; includeStats?: boolean }): LiveList<ProjectView> {
+  const status = opts?.status ?? 'active'
+  const deviceId = opts?.deviceId
+  const includeStats = opts?.includeStats ?? true
+  const qs = new URLSearchParams()
+  if (status) qs.set('status', status)
+  if (deviceId) qs.set('device_id', deviceId)
+  if (includeStats) qs.set('include_stats', 'true')
+  const query = qs.toString()
+  const path = query ? `/api/v1/projects?${query}` : '/api/v1/projects'
+  const l = useLiveList<unknown, ProjectView>(`projects:${query}`, path, (r) => parseProjectsResponse(r))
+  const hub = useHub()
+  useEffect(() => {
+    if (!hub) return
+    const stream = clientStream()
+    let due: number | null = null
+    const schedule = () => {
+      if (due !== null) return
+      due = window.setTimeout(() => { due = null; void l.refresh() }, 200)
+    }
+    const offProjects = stream.subscribeProjects(schedule)
+    const offPresence = stream.subscribePresence(schedule)
+    const offFrames = stream.subscribe((frame) => {
+      const m = frame.msg
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      schedule()
+    })
+    return () => {
+      offProjects()
+      offPresence()
+      offFrames()
+      if (due !== null) window.clearTimeout(due)
+    }
+  }, [hub, l.refresh])
+  return l
+}
+
+export interface LiveProjectBoard {
+  data: ProjectBoard | null
+  loading: boolean
+  refreshing: boolean
+  error: ApiError | null
+  refresh: () => Promise<void>
+}
+
+export function useLiveProjectBoard(projectId: string | undefined, enabled = true): LiveProjectBoard {
+  const hub = useHub()
+  const on = hub !== null && Boolean(projectId) && enabled
+  const c = useCached<ProjectBoard | null>(
+    `live:${hubKey(hub)}:project-board:${projectId ?? ''}`,
+    async () => (projectId ? mapProjectBoard(await hubClient.get<unknown>(`/api/v1/projects/${encodeURIComponent(projectId)}/board`)) : null),
+    { ttl: 6_000, enabled: on },
+  )
+  useInterval(() => { void c.refresh() }, REFRESH_MS, on)
+  useEffect(() => {
+    if (!on || !projectId) return
+    const stream = clientStream()
+    let prev = stream.state
+    let due: number | null = null
+    const schedule = () => {
+      if (due !== null) return
+      due = window.setTimeout(() => { due = null; void c.refresh() }, 220)
+    }
+    const offState = stream.onState((st) => {
+      if (st === 'live' && prev !== 'live') void c.refresh()
+      prev = st
+    })
+    const offReset = stream.subscribeReset(() => { void c.refresh() })
+    const offPresence = stream.subscribePresence(schedule)
+    const offProjects = stream.subscribeProjects((ev) => {
+      if (ev.projectId === projectId) schedule()
+    })
+    const offFrames = stream.subscribe((frame) => {
+      const m = frame.msg
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      schedule()
+    })
+    return () => {
+      offState(); offReset(); offPresence(); offProjects(); offFrames()
+      if (due !== null) window.clearTimeout(due)
+    }
+  }, [on, projectId, c.refresh])
+  return {
+    data: c.data ?? null,
+    loading: on && c.data === undefined && !c.error,
+    refreshing: c.refreshing,
+    error: asErr(c.error),
+    refresh: c.refresh,
+  }
+}
+
 /* ---------------- one session: cached view + whole-shell stream ---------------- */
 
 export interface LiveSession {
@@ -116,13 +207,14 @@ export interface LiveSession {
   /** Incrementally folded, reference-stable Transcript from `sessionStore` (0ms switch, zero O(N) re-fold). */
   transcript: Transcript | null
   meta: SessionMeta | null
+  pendingMeta: Partial<SessionMeta> | null
   queue: SessionQueueState | null
   conn: ConnState
   lastLiveAt: number | null
   /** true only while a session that was never cached is fetching its first snapshot (a warm switch never shows a skeleton). */
   loading: boolean
   error: ApiError | null
-  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[]) => Promise<DeliverResult>
+  send: (text: string, when?: 'now' | 'after_turn' | 'when_idle' | 'interrupt', attachments?: InputAttachment[], inputId?: string) => Promise<DeliverResult>
   withdrawQueued: (inputId: string) => Promise<void>
   editQueued: (inputId: string, text: string) => Promise<void>
   steerQueued: (inputId: string) => Promise<void>
@@ -242,10 +334,10 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     if (hk && id) void ensureSnapshot(hk, id, { history: false }).catch(() => { /* badge keeps showing the state */ })
   }, [hk, id])
 
-  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[]) => {
+  const send = useCallback(async (text: string, when: 'now' | 'after_turn' | 'when_idle' | 'interrupt' = 'now', attachments?: InputAttachment[], providedInputId?: string) => {
     if (!id) throw new ApiError('E_SESSION_NOT_FOUND', 'no session')
     // inputId (uuid) + clientMessageId make a retry of the same logical message idempotent on the hub
-    const inputId = crypto.randomUUID()
+    const inputId = providedInputId ?? crypto.randomUUID()
     return hubClient.post<DeliverResult>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
       text,
       when,
@@ -323,7 +415,7 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
   const viewError = error ?? view?.error ?? null
   const loading = streaming && !!id && !view?.ready && !viewError
   return {
-    events: view?.events ?? [], transcript: view?.transcript ?? null, meta: view?.meta ?? null, queue: view?.queue ?? null,
+    events: view?.events ?? [], transcript: view?.transcript ?? null, meta: view?.meta ?? null, pendingMeta: view?.pendingMeta ?? null, queue: view?.queue ?? null,
     conn, lastLiveAt, loading, error: viewError, pending: view?.pending ?? [],
     hasMoreHistory: view?.hasMoreBefore ?? false,
     loadingOlder: view?.loadingOlder ?? false,
@@ -338,9 +430,11 @@ export type { ConnState }
  * `model`/`effort` are the device catalogue ids chosen in the new-session dialog; `title` is an optional user title
  * (the hub still auto-names from the first message when it is omitted).
  */
-export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string }): Promise<Session> {
+export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; projectId?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string; planMode?: boolean; modeId?: string }): Promise<Session> {
   const agentId = wireAgentId(o.deviceId, o.agentId)
   const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' })
+  const hub = getHub()
+  if (hub) storeSetMeta(hubKey(hub), r.session.id, r.session)
   return mapSession(r.session)
 }
 
@@ -354,15 +448,20 @@ export interface SessionPatch {
   /** null = the device default directory */
   cwd?: string | null
   noProject?: boolean
+  /** null = clear back to engine default */
+  planMode?: boolean | null
+  modeId?: string | null
 }
 
 /**
- * Update an existing session in place: rename, permission mode, model/effort, working directory, project mode.
+ * Update an existing session in place: rename, permission mode, model/effort, working directory, project mode, plan/mode.
  * Never opens a new session for a directory change (the old `onWorkspace` behaviour). Returns the updated session.
  */
 export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<MappedSession> {
+  const hub = useHub()
   return useCallback(async (id: string, patch: SessionPatch) => {
     const r = await hubClient.patch<{ session: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(id)}`, patch)
+    if (hub) storeSetMeta(hubKey(hub), id, r.session)
     return mapSession(r.session)
-  }, [])
+  }, [hub])
 }

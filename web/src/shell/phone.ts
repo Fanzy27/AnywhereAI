@@ -1,7 +1,7 @@
 // Phone (iOS-first) chrome rules shared by the shell (top bar) and the page slots (large titles).
 import type { PageId } from '../lib/router'
 
-const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'autonomy', 'daily', 'devices', 'agents', 'console', 'sources', 'home', 'appearance', 'data', 'about'])
+const SETTINGS_SECTIONS = new Set(['server', 'notifications', 'autonomy', 'daily', 'devices', 'agents', 'mcp', 'console', 'sources', 'home', 'appearance', 'data', 'about'])
 
 /**
  * i18n key of the iOS large title the page slot renders above the page, or null when the page draws its own header

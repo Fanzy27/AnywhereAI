@@ -93,11 +93,25 @@ export class LlmClient {
       const body = await res.text().catch(() => '')
       throw new LlmError('E_ANALYSIS_UNAVAILABLE', `model HTTP ${String(res.status)}${body ? ': ' + body.slice(0, 300) : ''}`, res.status === 429 || res.status >= 500)
     }
-    const payload = (await res.json().catch(() => null)) as { choices?: { message?: { content?: unknown } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
-    const content = payload?.choices?.[0]?.message?.content
-    if (typeof content !== 'string' || content.trim() === '') throw new LlmError('E_INTERNAL', 'model reply has no content', true)
+    const payload = (await res.json().catch(() => null)) as { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[]; usage?: { prompt_tokens?: number; completion_tokens?: number }; model?: string } | null
+    const choice = payload?.choices?.[0]
+    const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined
+    const content = choice?.message?.content
+    if (typeof content !== 'string' || content.trim() === '') {
+      if (finishReason === 'length') throw new LlmError('E_INTERNAL', 'model reply truncated (finish_reason=length)', true)
+      throw new LlmError('E_INTERNAL', 'model reply has no content', true)
+    }
+    let json: unknown
+    try {
+      json = extractJson(content)
+    } catch (e) {
+      if (finishReason === 'length' && e instanceof LlmError) {
+        throw new LlmError('E_INTERNAL', 'model reply truncated before closing JSON (finish_reason=length)', true)
+      }
+      throw e
+    }
     return {
-      json: extractJson(content),
+      json,
       tokensIn: Number(payload?.usage?.prompt_tokens ?? 0) || 0,
       tokensOut: Number(payload?.usage?.completion_tokens ?? 0) || 0,
       model: payload?.model ?? model,

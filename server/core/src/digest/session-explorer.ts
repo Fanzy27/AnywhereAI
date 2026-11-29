@@ -655,7 +655,7 @@ function compactToolCall(tc: ExploredToolCall): Record<string, unknown> {
 export async function sessionRead(db: Db, s: SessionRow, opts: SessionReadOpts = {}): Promise<Record<string, unknown>> {
   const loaded = await loadSessionTurns(db, s.id)
   const charOffset = Math.max(0, opts.charOffset ?? 0)
-  const charLimit = Math.min(Math.max(200, opts.charLimit ?? 16_000), 24_000)
+  const charLimit = Math.min(Math.max(200, opts.charLimit ?? 6_000), 24_000)
 
   // Mode A: inspect one specific tool call in full with offset paging
   if (opts.callId !== undefined) {
@@ -795,7 +795,7 @@ export async function sessionRead(db: Db, s: SessionRow, opts: SessionReadOpts =
     const [lo, hi] = opts.turns[0] <= opts.turns[1] ? opts.turns : [opts.turns[1], opts.turns[0]]
     selected = loaded.turns.filter((t) => t.turn >= lo && t.turn <= hi)
   } else {
-    const tail = Math.min(Math.max(1, opts.tail ?? 3), 50)
+    const tail = Math.min(Math.max(1, opts.tail ?? 2), 50)
     selected = loaded.turns.slice(-tail)
   }
 
@@ -873,6 +873,7 @@ export interface SessionGrepOpts {
   session?: string | undefined
   agent?: string | undefined
   device?: string | undefined
+  projectId?: string | undefined
   cwd?: string | undefined
   since?: number | string | undefined
   until?: number | string | undefined
@@ -884,6 +885,10 @@ export interface SessionGrepOpts {
   cursor?: number | undefined
   /** Optional device/agent permission check (returns true if caller has >= read tier on deviceId/agentId). */
   canReadDevice?: ((deviceId: string | null, agentId?: string) => Promise<boolean>) | undefined
+  /** Optional list of system/internal agent IDs excluded from search results (e.g. for Monitor read-only grep). */
+  excludeAgents?: string[] | undefined
+  /** If true, exclude worker sessions even when `session` is explicitly provided. */
+  excludeWorkers?: boolean | undefined
   /** Byte budget for `matches` array so cursor pagination never skips entries under capResult. */
   pageBudgetBytes?: number | undefined
 }
@@ -977,7 +982,7 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
   const matcher = pattern !== '' ? compileSafeMatcher(pattern, opts.regex === true) : null
   const scope = opts.scope ?? 'all'
   const ctx = Math.min(Math.max(40, opts.contextChars ?? 180), 600)
-  const limit = Math.min(Math.max(1, opts.limit ?? 30), 100)
+  const limit = Math.min(Math.max(1, opts.limit ?? 15), 100)
   const cursor = Math.max(0, opts.cursor ?? 0)
   const since = parseTimeFilter(opts.since)
   const until = parseTimeFilter(opts.until)
@@ -988,11 +993,17 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
   if (opts.session) {
     args.push(opts.session)
     where.push(`s.id = $${String(args.length)}`)
+    if (opts.excludeWorkers === true) where.push(`s.worker = false`)
   } else {
     where.push(`s.worker = false`)
   }
+  if (opts.excludeAgents && opts.excludeAgents.length > 0) {
+    args.push(opts.excludeAgents)
+    where.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
+  }
   if (opts.agent) { args.push(opts.agent); where.push(`s.agent_id = $${String(args.length)}`) }
   if (opts.device) { args.push(opts.device); where.push(`s.device_id = $${String(args.length)}`) }
+  if (opts.projectId) { args.push(opts.projectId); where.push(`s.project_id = $${String(args.length)}`) }
   if (opts.cwd) { args.push(opts.cwd.replace(/[\\%_]/g, (m) => '\\' + m) + '%'); where.push(`s.cwd LIKE $${String(args.length)} ESCAPE '\\'`) }
   if (since !== undefined) { args.push(since); where.push(`s.last_at >= $${String(args.length)}`) }
   if (until !== undefined) { args.push(until); where.push(`s.created_at <= $${String(args.length)}`) }
@@ -1158,7 +1169,7 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
   }
 
   const sliced = allMatches.slice(cursor, cursor + limit)
-  const budget = opts.pageBudgetBytes ?? 28_000
+  const budget = opts.pageBudgetBytes ?? 12_000
   const page = fitMatches(sliced, budget)
   const hasMore = allMatches.length > cursor + page.length
 

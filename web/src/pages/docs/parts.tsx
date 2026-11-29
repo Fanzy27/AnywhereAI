@@ -1,8 +1,10 @@
 // Building blocks for the docs page: Feishu-style tree, search, rows, outline+info panel, editor.
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, UserRound, type LucideIcon } from 'lucide-react'
+import { BookOpen, Briefcase, FileQuestion, FolderOpen, Heart, History, ListChecks, MoreHorizontal, ScrollText, Scale, SearchX, Undo2, UserRound, type LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronDown, ChevronRight, FileText, Folder, Lock, Plus, Search, Settings, AiMark, X } from '../../ui/icons'
-import type { DocNode } from '../../data/types'
+import type { DocNode, ProjectView, Session } from '../../data/types'
+import { sessionTitle } from '../../features/chat/sessionTitle'
+import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
@@ -491,8 +493,12 @@ function isReportLinkedDoc(node: DocNode): boolean {
 }
 
 /* ---------- about + outline panel ---------- */
-export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle }: {
+export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onAccessChange, onOpen, hideTitle, linkedProject, projectSessions = [], onOpenSession, onRevertChangeset }: {
   node: DocNode; body?: string; zone: DocNode['zone']; backlinks: Flat[]; revs: Revision[]; access?: AgentAccess; onAccessChange?: (a: AgentAccess) => void; onOpen: (p: string) => void; hideTitle?: boolean
+  linkedProject?: ProjectView
+  projectSessions?: Session[]
+  onOpenSession?: (sessionId: string) => void
+  onRevertChangeset?: (changesetId: string) => void
 }) {
   const t = useT(); const lang = useLang()
   const live = useLiveMode()
@@ -611,6 +617,32 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
             </section>
           )}
           {workersSection}
+          {linkedProject && (
+            <section aria-label={t('projects.docs.aboutWorkdir')}>
+              <div className="eyebrow row gap-1"><Folder size={12} aria-hidden /> {t('projects.docs.aboutWorkdir')}</div>
+              <div className="docs-about-b stack gap-2">
+                <div className="docs-proj-about-meta">
+                  <strong>{linkedProject.name}</strong>
+                  <span className="faint">{linkedProject.deviceName ?? linkedProject.deviceId}</span>
+                </div>
+                <code className="docs-proj-about-root">{linkedProject.rootPath}</code>
+                <div className="eyebrow" style={{ marginTop: 4 }}>{t('projects.docs.aboutSessions', { n: projectSessions.length })}</div>
+                {projectSessions.length > 0 ? (
+                  <ul className="docs-about-list">
+                    {projectSessions.slice(0, 6).map((s) => (
+                      <li key={s.id}>
+                        <button type="button" className="docs-wl docs-bl" onClick={() => onOpenSession?.(s.id)}>
+                          {isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : sessionTitle(s.title, t)}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="faint" style={{ margin: 0, fontSize: 'var(--fs-xs)' }}>{t('projects.docs.aboutNoSessions')}</p>
+                )}
+              </div>
+            </section>
+          )}
           <section aria-label={t('docs.about.zone')}>
             <div className="eyebrow">{t('docs.about.zone')}</div>
             <div className="docs-about-b">
@@ -644,7 +676,14 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
               {revs.map((r, i) => (
                 <li key={i} className={cx(r.agent && 'is-agent')}>
                   <span className="docs-rev-t"><span className={r.agent ? 'agent-mark' : 'muted'}>{r.by}</span> <span className="faint">· {relTime(r.at ?? isoAgo(r.ago), lang)}</span></span>
-                  <span className="docs-rev-s">{r.summary}</span>
+                  <span className="docs-rev-s">
+                    <span>{r.summary}</span>
+                    {r.agent && r.changesetId && onRevertChangeset && (
+                      <button type="button" className="docs-rev-undo" onClick={() => onRevertChangeset(r.changesetId!)}>
+                        <Undo2 size={11} aria-hidden />{t('common.undo')}
+                      </button>
+                    )}
+                  </span>
                 </li>
               ))}
             </ol>

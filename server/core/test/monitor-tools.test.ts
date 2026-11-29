@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import { makeEnv, nodeHello, stopShared, ADMIN, type Env } from './helpers.ts'
 import { SourcesService } from '../src/sources/service.ts'
 import { buildWindows, claimWindow, completeWindow } from '../src/extract/windows.ts'
+import { MONITOR_BOT_TOOLS } from '../src/extract/worker.ts'
+import { buildMonitorSessionContext } from '../src/chief/board.ts'
 
 let env: Env
 let svc: SourcesService
@@ -338,4 +340,109 @@ test('chief session pickers ignore a monitor Bot’s worker sessions (window con
   // The main conversation stays readable through the same explicit-session path.
   const askedMain = await callTool(ADMIN, 'agent_ask', { session: 'ses_mon_main', question: '主会话最近做了什么', mode: 'digest' })
   assert.equal(askedMain['ok'], true, JSON.stringify(askedMain))
+})
+
+test('小毛刺 1: Monitor 13 read-only tools, buildMonitorSessionContext folding/privacy, and strict worker/system/private session guards', async () => {
+  const paired = await env.pairDevice('monitor-drill-dev')
+  await env.hub.saveNodeHello(paired.deviceId, nodeHello('monitor-drill-dev', 1, [
+    {
+      id: 'claude', name: 'Claude Code', kind: 'cli', state: 'idle', engine: { runtime: 'claude' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    },
+    {
+      id: 'chief', name: 'Anywhere', kind: 'super', state: 'idle', engine: { runtime: 'dsh' },
+      capabilities: { fork: 'none', ask: ['digest'], steer: true, queue: { supported: true, durable: false }, withdraw: true, discover: false },
+    },
+  ]) as never)
+  await env.http('PUT', `/api/v1/devices/${paired.deviceId}/chief-tier`, { body: { tier: 'read' } })
+
+  // Grant full 13 MONITOR_BOT_TOOLS to a fresh Monitor Bot token
+  const monAgentId = 'bot_monitor_v2_13'
+  const monTok = await agentToken(monAgentId)
+  assert.equal(MONITOR_BOT_TOOLS.length, 13)
+  for (const tool of MONITOR_BOT_TOOLS) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3) ON CONFLICT DO NOTHING`, [monAgentId, tool, Date.now()])
+  }
+
+  // Hard exclusions stay denied
+  for (const forbidden of ['chief_board', 'agent_list', 'agent_ask', 'agent_send', 'project_dispatch']) {
+    const res = await callTool(monTok, forbidden, {})
+    assert.equal(res['ok'], false, `${forbidden} must be denied for Monitor`)
+    assert.equal(res['code'], 'E_TOOL_NOT_DECLARED')
+  }
+
+  const now = Date.now()
+  // Seed a Managed Project, a normal child session, a private child session, an unowned session, a chief session, and a worker session
+  const prjId = 'prj_mon_ctx_1'
+  await env.db.query(
+    `INSERT INTO projects(id, name, slug, status, device_id, root_path, doc_path, bot_agent_id, bot_session_id, status_summary, created_at, updated_at)
+     VALUES ($1,'MonitorCtxProj','mon-ctx','active',$2,'/work/mon-ctx','projects/mon-ctx','bot_prj_mon','ses_mon_pbot','All green on CI',$3,$3)`,
+    [prjId, paired.deviceId, now],
+  )
+  await env.db.query(
+    `INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, privacy, kind, project_id, created_at, last_at, worker) VALUES
+     ('ses_mon_pbot','bot_prj_mon',$1,'Proj Bot','idle','chief','normal','normal',$2,$3,$3,false),
+     ('ses_mon_child','claude',$1,'Fix webhook retry','idle','you','normal','normal',$2,$3,$3,false),
+     ('ses_mon_priv','claude',$1,'SECRET_PRIV_TITLE','idle','you','private','normal',$2,$3,$3,false),
+     ('ses_mon_sens','claude',$1,'SECRET_SENS_TITLE','idle','you','sensitive','normal',$2,$3,$3,false),
+     ('ses_mon_loose','claude',$1,'Standalone note','idle','you','normal','normal',NULL,$3,$3,false),
+     ('ses_mon_chief','chief',$1,'Chief Main','idle','you','normal','normal',NULL,$3,$3,false),
+     ('ses_mon_wrk','claude',$1,'Worker Scratch','idle','chief','normal','normal',NULL,$3,$3,true)`,
+    [paired.deviceId, prjId, now],
+  )
+  await env.db.query(
+    `INSERT INTO session_digest_head(session_id, agent_id, device_id, title, started_by, project_id, privacy, state, turn_count, last_turn_at, rolling_summary) VALUES
+     ('ses_mon_child','claude',$1,'Fix webhook retry','you',$2,'normal','idle',1,$3,'Webhook retry already fixed in PR #99'),
+     ('ses_mon_loose','claude',$1,'Standalone note','you',NULL,'normal','idle',1,$3,'Investigated standalone build issue'),
+     ('ses_mon_chief','chief',$1,'Chief Main','you',NULL,'normal','idle',1,$3,'CHIEF_INTERNAL_SECRET_TEXT')`,
+    [paired.deviceId, prjId, now],
+  )
+  await env.db.query(
+    `INSERT INTO session_digest_entry(session_id, turn, query_summary, reply_summary, query_text, reply_text, outcome, ended_at) VALUES
+     ('ses_mon_child',0,'Check retry','Fixed retry in PR #99','Check retry','Fixed retry in PR #99 MON_FINDME','done',$1),
+     ('ses_mon_chief',0,'Chief prompt','CHIEF_INTERNAL_SECRET_TEXT','Chief prompt','CHIEF_INTERNAL_SECRET_TEXT MON_FINDME','done',$1)`,
+    [now],
+  )
+  // Seed an unread chief_notice and confirm buildMonitorSessionContext NEVER marks it read
+  await env.db.query(`INSERT INTO chief_notices(id, from_agent, kind, subject, text, refs, created_at) VALUES ('ntc_mon_unread','ag_monitor','note','Unread notice','Body','[]'::jsonb,$1)`, [now])
+
+  const ctx = await buildMonitorSessionContext(env.db, { maxChars: 1200, now })
+  assert.ok(ctx.includes('MonitorCtxProj'), ctx)
+  assert.ok(ctx.includes('All green on CI'), ctx)
+  assert.ok(ctx.includes('ses_mon_child'), ctx)
+  assert.ok(ctx.includes('ses_mon_loose'), ctx)
+  assert.ok(!ctx.includes('SECRET_PRIV_TITLE'), 'private title must be masked')
+  assert.ok(!ctx.includes('SECRET_SENS_TITLE'), 'sensitive title must be masked')
+  assert.ok(!ctx.includes('CHIEF_INTERNAL_SECRET_TEXT'), 'chief session must be excluded')
+  assert.ok(!ctx.includes('ses_mon_wrk'), 'worker session must be excluded')
+  const noticeRow = (await env.db.query<{ read_at: number | null }>(`SELECT read_at FROM chief_notices WHERE id='ntc_mon_unread'`)).rows[0]
+  assert.equal(noticeRow?.read_at, null, 'buildMonitorSessionContext must NEVER mark chief_notices read')
+
+  // Monitor progressive drilldown tools work on normal sessions & projects (by slug!)
+  assert.equal((await callTool(monTok, 'project_board', { project: 'mon-ctx' }))['ok'], true)
+  assert.equal((await callTool(monTok, 'project_sessions', { project: 'mon-ctx' }))['ok'], true)
+  assert.equal((await callTool(monTok, 'session_outline', { session: 'ses_mon_child' }))['ok'], true)
+  assert.equal((await callTool(monTok, 'session_read', { session: 'ses_mon_child' }))['ok'], true)
+
+  // Multi-session session_grep finds normal child session and excludes chief & worker sessions
+  const grepRes = await callTool(monTok, 'session_grep', { pattern: 'MON_FINDME' })
+  assert.equal(grepRes['ok'], true, JSON.stringify(grepRes))
+  const matchSids = (grepRes['matches'] as { session_id: string }[]).map((m) => m.session_id)
+  assert.ok(matchSids.includes('ses_mon_child'))
+  assert.ok(!matchSids.includes('ses_mon_chief'), 'Monitor multi-session grep must exclude chief')
+
+  // assertMonitorCanInspectSession blocks worker=true and chief across outline/read/grep(session)/digest(session)
+  for (const blockedSid of ['ses_mon_chief', 'ses_mon_wrk']) {
+    for (const tool of ['session_outline', 'session_read', 'session_grep', 'agent_digest']) {
+      const r = await callTool(monTok, tool, tool === 'session_grep' ? { session: blockedSid, pattern: 'MON_FINDME' } : { session: blockedSid })
+      assert.equal(r['ok'], false, `${tool}(${blockedSid}) must be blocked for Monitor`)
+      assert.equal(r['code'], 'E_FORBIDDEN')
+    }
+  }
+  // private & sensitive sessions remain E_PRIVATE
+  for (const privSid of ['ses_mon_priv', 'ses_mon_sens']) {
+    assert.equal((await callTool(monTok, 'session_outline', { session: privSid }))['code'], 'E_PRIVATE')
+    assert.equal((await callTool(monTok, 'session_read', { session: privSid }))['code'], 'E_PRIVATE')
+    assert.equal((await callTool(monTok, 'agent_digest', { session: privSid, detail: 'full' }))['code'], 'E_PRIVATE')
+  }
 })

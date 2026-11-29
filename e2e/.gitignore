@@ -7,3 +7,5 @@ build.log
 private-session-path.txt
 browser-run.log
 remote-local-validation.log
+pipeline-sim/results/
+pipeline-sim-v2/results/

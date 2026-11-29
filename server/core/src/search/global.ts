@@ -18,7 +18,7 @@ import { scrubText } from '../digest/scrub.ts'
 import { resolveMonitorBot } from '../extract/worker.ts'
 import { resolveReporterBot } from '../reports/runner.ts'
 
-export const GLOBAL_SEARCH_TYPES = ['doc', 'session', 'task', 'todo', 'event', 'source'] as const
+export const GLOBAL_SEARCH_TYPES = ['doc', 'session', 'task', 'todo', 'event', 'source', 'project'] as const
 export type GlobalSearchType = (typeof GLOBAL_SEARCH_TYPES)[number]
 
 export const GlobalSearchQuery = z.object({
@@ -96,6 +96,22 @@ export interface GlobalSearchSourceHit {
   state: SourceHealthState
 }
 
+export interface GlobalSearchProjectHit {
+  id: string
+  name: string
+  slug: string
+  description: string
+  status: 'active' | 'paused' | 'archived'
+  deviceId: string
+  deviceName?: string
+  rootPath: string
+  docPath: string | null
+  hasBot: boolean
+  botAgentId: string | null
+  statusSummary: string
+  updatedAt: number
+}
+
 export interface GlobalSearchResponse {
   query: string
   docsMode: 'hybrid' | 'fts' | 'substring'
@@ -106,6 +122,7 @@ export interface GlobalSearchResponse {
   todos: GlobalSearchTodoHit[]
   events: GlobalSearchEventHit[]
   sources: GlobalSearchSourceHit[]
+  projects: GlobalSearchProjectHit[]
 }
 
 export interface GlobalSearchDeps {
@@ -503,6 +520,61 @@ export async function runGlobalSearch(
       }))
   }
 
+  let projects: GlobalSearchProjectHit[] = []
+  if (types.has('project')) {
+    const archivedSql = includeArchived ? '' : `AND p.status <> 'archived'`
+    const projRows = (
+      await deps.hub.db.query<{
+        id: string
+        name: string
+        slug: string
+        description: string
+        status: 'active' | 'paused' | 'archived'
+        device_id: string
+        device_name: string | null
+        root_path: string
+        doc_path: string | null
+        bot_agent_id: string | null
+        status_summary: string
+        updated_at: string | number
+      }>(
+        `SELECT p.id, p.name, p.slug, p.description, p.status, p.device_id, d.name AS device_name,
+                p.root_path, p.doc_path, p.bot_agent_id, p.status_summary, p.updated_at
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+          WHERE 1=1
+            ${archivedSql}
+            AND (
+              p.name ILIKE $1 ESCAPE '\\'
+              OR p.slug ILIKE $1 ESCAPE '\\'
+              OR p.description ILIKE $1 ESCAPE '\\'
+              OR p.root_path ILIKE $1 ESCAPE '\\'
+              OR COALESCE(p.doc_path, '') ILIKE $1 ESCAPE '\\'
+              OR p.status_summary ILIKE $1 ESCAPE '\\'
+              OR p.id = $2
+            )
+          ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, p.updated_at DESC, p.id ASC
+          LIMIT $3`,
+        [pat, q, limit],
+      )
+    ).rows
+    projects = projRows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      slug: r.slug,
+      description: r.description,
+      status: r.status,
+      deviceId: r.device_id,
+      ...(r.device_name ? { deviceName: r.device_name } : {}),
+      rootPath: r.root_path,
+      docPath: r.doc_path,
+      hasBot: r.bot_agent_id !== null,
+      botAgentId: r.bot_agent_id,
+      statusSummary: r.status_summary,
+      updatedAt: Number(r.updated_at),
+    }))
+  }
+
   return {
     query: q,
     docsMode,
@@ -513,5 +585,6 @@ export async function runGlobalSearch(
     todos,
     events,
     sources,
+    projects,
   }
 }

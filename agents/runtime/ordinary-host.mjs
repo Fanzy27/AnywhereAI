@@ -16,6 +16,18 @@ import { providerConfig } from './provider.mjs'
 import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
+import { sendPromptWithAttachments } from './host-attachments.mjs'
+import {
+  executeDshCommand,
+  listDshCommands,
+  listDshSkills,
+  parseSlashInput,
+  readPlanState,
+  resolveLiveAgent,
+  resolvePresetService,
+  setPlanState,
+  targetPlanFromParams,
+} from './host-commands.mjs'
 
 const PROFILE='anywhere-agent',BUNDLES=['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']
 const ANCHOR=process.env.AA_DSH_INSTALL_ANCHOR||fileURLToPath(new URL('../package.json',import.meta.url))
@@ -98,8 +110,11 @@ try {
         // DSH's `never` means reject every escalation, not auto-approve.
         // Full file access is the sandbox mode; other privileged tools still ask.
         setApprovalPolicy(agent.session,'ask')
+        const wantPlan=targetPlanFromParams(p)
+        if(wantPlan!==undefined)setPlanState(ctx,agent,wantPlan)
+        const planState=readPlanState(ctx,agent)
         bindings.set(p.platformSessionId,sessionId);owned.add(sessionId)
-        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name)}
+        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name),...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
       }else if(message.method==='models'){
         const held=selections.get(p.platformSessionId)
         value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),model:held?.model??model,...(held?.effort?{effort:held.effort}:{}),canSwitch:true,source:discovered.source}
@@ -108,10 +123,93 @@ try {
         const held=selections.get(p.platformSessionId)??{model}
         const nextModel=p.model===null?model:(p.model??held.model)
         const nextEffort=p.effort===null?undefined:(p.effort??held.effort)
-        await controller.selectModel({sessionId,provider,model:nextModel,...(nextEffort?{reasoningEffort:nextEffort}:{})})
-        selections.set(p.platformSessionId,{model:nextModel,...(nextEffort?{effort:nextEffort}:{})})
-        value={model:nextModel,...(nextEffort?{effort:nextEffort}:{})}
-      }else if(message.method==='send')value=await controller.prompt({requestId:p.inputId||randomUUID(),sessionId:nativeFor(p.platformSessionId),mode:'queue',content:[{type:'text',text:p.text}]},new AbortController().signal)
+        let out={}
+        if(p.model!==undefined||p.effort!==undefined){
+          await controller.selectModel({sessionId,provider,model:nextModel,...(nextEffort?{reasoningEffort:nextEffort}:{})})
+          selections.set(p.platformSessionId,{model:nextModel,...(nextEffort?{effort:nextEffort}:{})})
+          out={model:nextModel,...(nextEffort?{effort:nextEffort}:{})}
+        }
+        const wantPlan=targetPlanFromParams(p)
+        if(p.permissionMode!==undefined||wantPlan!==undefined){
+          const agent=await resolveLiveAgent(ctx,sessionId)
+          if(agent){
+            if(p.permissionMode!==undefined){
+              const sbMode={read:'read-only',write:'workspace-write',full:'danger-full-access'}[p.permissionMode]
+              if(!sbMode)throw new Error('E_DSH_PERMISSION_MODE')
+              setSandboxMode(agent.session,sbMode)
+              out={...out,permissionMode:p.permissionMode,hotSwitched:true}
+            }
+            if(wantPlan!==undefined){
+              const appliedPlan=setPlanState(ctx,agent,wantPlan)
+              if(appliedPlan!==undefined)out={...out,planMode:appliedPlan.active,modeId:appliedPlan.modeId}
+            }
+          }
+        }
+        value=out
+      }else if(message.method==='commands.list'){
+        const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId):undefined
+        value=await listDshCommands({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),isBotChat:false})
+      }else if(message.method==='skills.list'){
+        const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId):undefined
+        value=await listDshSkills({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd()})
+      }else if(message.method==='plan.get'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        const planState=agent?readPlanState(ctx,agent):undefined
+        value=planState?{active:planState.active,loggedActive:planState.loggedActive,...(planState.pending!==undefined?{pending:planState.pending}:{}),modeId:planState.modeId}:{active:false,modeId:'default'}
+      }else if(message.method==='plan.set'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        if(!agent)throw Object.assign(new Error('E_DSH_SESSION_NOT_FOUND'),{code:'E_DSH_SESSION_NOT_FOUND'})
+        const appliedPlan=setPlanState(ctx,agent,Boolean(p.active))
+        if(!appliedPlan)throw Object.assign(new Error('E_DSH_PLAN_UNAVAILABLE'),{code:'E_DSH_PLAN_UNAVAILABLE'})
+        value=appliedPlan
+      }else if(message.method==='commands.execute'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const agent=await resolveLiveAgent(ctx,sessionId)
+        value=await executeDshCommand({
+          ctx,
+          agent,
+          sessionId,
+          command:p.command,
+          args:p.args,
+          attachments:p.attachments,
+          cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
+          isBotChat:false,
+          dispatchPrompt:async(line,atts)=>{
+            await sendPromptWithAttachments({ctx,controller,sessionId,requestId:p.inputId||randomUUID(),text:line,attachments:atts})
+          },
+        })
+      }else if(message.method==='send'){
+        const sessionId=nativeFor(p.platformSessionId)
+        const parsed=parseSlashInput(p.text??'')
+        let handledCmd
+        if(parsed){
+          const agent=await resolveLiveAgent(ctx,sessionId).catch(()=>undefined)
+          const cmdService=agent?resolvePresetService(ctx,agent,'commands'):undefined
+          if(agent&&cmdService?.find?.(agent,parsed.name)){
+            const cmdRes=await executeDshCommand({
+              ctx,
+              agent,
+              sessionId,
+              command:parsed.name,
+              args:parsed.rawInput,
+              attachments:p.attachments,
+              cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
+              isBotChat:false,
+            })
+            handledCmd={handledAsCommand:true,...cmdRes}
+          }
+        }
+        value=handledCmd??(await sendPromptWithAttachments({
+          ctx,
+          controller,
+          sessionId,
+          requestId:p.inputId||randomUUID(),
+          text:p.text??'',
+          attachments:p.attachments,
+        }))
+      }
       // ── subagents (right-hand inspector panel): the native DSH catalog + continuation, same contract as host.mjs ──
       else if(message.method==='subagents.list'){
         const subagents=ctx.get('subagents')

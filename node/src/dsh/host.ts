@@ -14,9 +14,11 @@
  * local-agent detection looks in the user's real ~/.local/bin).
  */
 import { fork, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { NodeMcpSyncParams } from '@anywhereai/protocol'
 
 export const DSH_PINNED = { dsh: '0.2.2-rc.1', electron: '44.7.0', node: '>=24.9' } as const
 
@@ -66,6 +68,8 @@ export class DshHost {
   private readonly feedListeners = new Set<(e: FeedEvent) => void>()
   private readonly o: DshHostOptions
   private exitWaiter: Promise<void> | undefined
+  private latestMcpSync: NodeMcpSyncParams | undefined
+  private readonly ipcPending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
 
   constructor(o: DshHostOptions) { this.o = o }
 
@@ -115,10 +119,29 @@ export class DshHost {
     child.stdout?.on('data', (c: string) => { o.log?.('debug', 'dsh stdout', { text: redactToken(c).slice(0, 500) }) })
     child.stderr?.on('data', (c: string) => { this.stderrTail = (this.stderrTail + c).slice(-8_192) })
     this.exitWaiter = new Promise<void>((r) => { child.once('close', () => { r() }) })
+    child.on('message', (m: unknown) => {
+      if (m !== null && typeof m === 'object' && (m as { type?: unknown }).type === 'response') {
+        const resp = m as { id?: unknown; value?: unknown; error?: unknown }
+        if (typeof resp.id === 'string') {
+          const p = this.ipcPending.get(resp.id)
+          if (p) {
+            clearTimeout(p.timer)
+            this.ipcPending.delete(resp.id)
+            if (resp.error !== undefined) p.reject(new Error(typeof resp.error === 'string' ? resp.error : 'DSH IPC error'))
+            else p.resolve(resp.value)
+          }
+        }
+      }
+    })
     child.on('exit', (code) => {
       this.o.log?.(this.st === 'stopping' ? 'info' : 'warn', 'dsh host exited', { code })
       if (this.st !== 'stopping') this.st = 'failed'
       this.child = undefined; this.feedAbort?.abort()
+      for (const [id, p] of this.ipcPending) {
+        clearTimeout(p.timer)
+        p.reject(new Error('DSH host exited'))
+        this.ipcPending.delete(id)
+      }
     })
     let url: string
     try {
@@ -142,6 +165,11 @@ export class DshHost {
       this.cookie = cookies.join('; ')
       await this.api('hello', { api: [1] })
       this.st = 'ready'
+      if (this.latestMcpSync !== undefined) {
+        await this.forwardMcpSync(this.latestMcpSync).catch((err) => {
+          this.o.log?.('warn', 'dsh host mcp.sync replay failed', { error: err instanceof Error ? err.message : String(err) })
+        })
+      }
     } catch (e) {
       const msg = redactToken(`${e instanceof Error ? e.message : String(e)}${this.stderrTail.trim() ? `\n${this.stderrTail.trim().slice(-1500)}` : ''}`)
       this.st = 'failed'
@@ -218,6 +246,46 @@ export class DshHost {
     const c = this.child
     this.child = undefined
     if (c !== undefined && c.exitCode === null) { c.kill('SIGKILL'); await (this.exitWaiter ?? Promise.resolve()) }
+  }
+
+  /** Cache and forward the latest `node.mcp.sync` payload to the DSH child when ready; safe no-op if stopped. */
+  async sendMcpSync(payload: NodeMcpSyncParams): Promise<void> {
+    this.latestMcpSync = payload
+    if (this.st !== 'ready' || this.child === undefined || !this.child.connected) return
+    await this.forwardMcpSync(payload)
+  }
+
+  getLatestMcpSync(): NodeMcpSyncParams | undefined {
+    return this.latestMcpSync
+  }
+
+  private forwardMcpSync(payload: NodeMcpSyncParams, timeoutMs = 15_000): Promise<unknown> {
+    const child = this.child
+    if (child === undefined || !child.connected) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const id = randomUUID()
+      const timer = setTimeout(() => {
+        this.ipcPending.delete(id)
+        reject(new Error('DSH mcp.sync IPC timed out'))
+      }, timeoutMs)
+      timer.unref?.()
+      this.ipcPending.set(id, { resolve, reject, timer })
+      try {
+        child.send({ type: 'request', id, method: 'mcp.sync', params: payload }, (err) => {
+          if (!err) return
+          const p = this.ipcPending.get(id)
+          if (p) {
+            clearTimeout(p.timer)
+            this.ipcPending.delete(id)
+            reject(err)
+          }
+        })
+      } catch (err) {
+        clearTimeout(timer)
+        this.ipcPending.delete(id)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
   }
 
   /** Health probe for the desktop manager: authenticated `hello` round trip. */

@@ -1,7 +1,9 @@
 {
- "_note": "Method names from the real codex-cli 0.167.0-alpha.3.2 generate-ts (ClientRequest/ServerRequest/ServerNotification).",
+ "_note": "Method names from the real codex-cli 0.171.0-alpha.13 generate-ts --experimental (ClientRequest/ServerRequest/ServerNotification).",
  "clientRequests": [
   "initialize",
+  "collaborationMode/list",
+  "thread/settings/update",
   "thread/start",
   "thread/resume",
   "thread/fork",

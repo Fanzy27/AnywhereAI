@@ -152,3 +152,227 @@ test('events with no live Chief session are counted as dropped, not thrown', asy
 test('fake hub exposes the tool names the design lists (contract sanity for the demo)', () => {
   for (const n of ['agent_list', 'agent_sessions', 'agent_digest', 'agent_send', 'agent_ask', 'agent_transcript', 'agent_stop', 'session_open', 'session_resume', 'session_archive', 'task_board']) assert.ok(HUB_TOOLS.includes(n), n)
 })
+
+test('Project Bot: never mounts Chief MCP, injects [当前时间] + scoped Project Board only on step 1, and deduplicates', async () => {
+  const hub = await startFakeHub()
+  try {
+    const { host, mounts, add } = fakeHost()
+    const chief = add('chief')
+    const pbot = add('pbot-sess-1')
+    const locator = new StaticChiefLocator([chief.id], {
+      botSessions: { ag_pbot_1: [pbot.id] },
+      projectBotAgentIds: ['ag_pbot_1'],
+    })
+    hub.setBoard('GLOBAL_CHIEF_BOARD')
+    hub.setVaultOverview('GLOBAL_VAULT_OVERVIEW')
+    hub.setProjectBots([{
+      projectId: 'prj_1',
+      name: 'AnywhereAI',
+      slug: 'anywhere-ai',
+      status: 'active',
+      deviceId: 'dev_mbp',
+      deviceName: 'MacBook Pro',
+      rootPath: '/srv/anywhere',
+      docPath: 'projects/anywhere-ai',
+      botAgentId: 'ag_pbot_1',
+      botName: 'AnywhereAI 管家',
+    }])
+    hub.setProjectBoard('prj_1', {
+      project: {
+        id: 'prj_1',
+        name: 'AnywhereAI',
+        slug: 'anywhere-ai',
+        status: 'active',
+        deviceId: 'dev_mbp',
+        deviceName: 'MacBook Pro',
+        rootPath: '/srv/anywhere',
+        docPath: 'projects/anywhere-ai',
+        autonomyMode: 'auto_low_risk',
+        statusSummary: 'M2 in progress',
+      },
+      deviceOnline: true,
+      effectiveTier: 'act',
+      agents: [{ id: 'claude', name: 'Claude Code', kind: 'claude-code', state: 'idle' }],
+      sessions: [{ id: 'ses_child_1', agentId: 'claude', title: 'Build policy', cwd: '/srv/anywhere', state: 'idle', pendingCount: 0 }],
+      waitingApprovals: [],
+      docOverview: { path: 'projects/anywhere-ai', exists: true, openTodos: 2 },
+    })
+
+    const config = resolveConfig({
+      hubUrl: hub.url,
+      token: hub.token,
+      injectTime: true,
+      userTimezone: 'Asia/Shanghai',
+      boardTimeoutMs: 400,
+    }, {})!
+    const bridge = new AnywhereBridge({ config, host, locator })
+
+    await bridge.onAgentCreated(pbot)
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(mounts.length, 0, 'Project Bot must NEVER mount Chief MCP token on onAgentCreated or recheck')
+
+    const s1 = await bridge.onPreStep({ agent: pbot, turn: 1, step: 1, signal: new AbortController().signal }) as Array<{ text: string; kind: string }>
+    assert.equal(mounts.length, 0, 'Project Bot must NEVER mount Chief MCP token on onPreStep')
+    assert.equal(hub.seen.boardFetches, 0, 'Project Bot must never fetch chief_board')
+    assert.deepEqual(hub.seen.projectBoardFetches, ['prj_1'])
+    assert.equal(s1.length, 2)
+    assert.equal(s1[0]!.kind, 'anywhere-time')
+    assert.match(s1[0]!.text, /^\[当前时间\]/)
+    assert.equal(s1[1]!.kind, 'anywhere-digest')
+    assert.match(s1[1]!.text, /\[Project Board\] AnywhereAI/)
+    assert.doesNotMatch(s1[1]!.text, /GLOBAL_CHIEF_BOARD/)
+    assert.ok(!s1.some((m) => m.kind === 'anywhere-vault'), 'Project Bot must never receive global vault_overview')
+
+    // Step 2 never injects
+    assert.deepEqual(await bridge.onPreStep({ agent: pbot, turn: 1, step: 2, signal: new AbortController().signal }), [])
+    // Unchanged project board on next turn skips board injection (time line still arrives)
+    const sNext = await bridge.onPreStep({ agent: pbot, turn: 2, step: 1, signal: new AbortController().signal }) as Array<{ text: string; kind: string }>
+    assert.equal(sNext.length, 1)
+    assert.equal(sNext[0]!.kind, 'anywhere-time')
+  } finally { await hub.close() }
+})
+
+test('wakeTick: ?targetAgentId=* routes Chief wakes to Chief and Project Bot wakes strictly to target bot session (fail-closed)', async () => {
+  const hub = await startFakeHub()
+  try {
+    const { host, add } = fakeHost()
+    const chief = add('chief-sess')
+    const pbot1 = add('pbot1-sess')
+    const locator = new StaticChiefLocator([chief.id], {
+      botSessions: {
+        ag_pbot_1: [pbot1.id],
+        ag_pbot_offline: ['pbot-offline-sess'],
+      },
+      projectBotAgentIds: ['ag_pbot_1', 'ag_pbot_offline'],
+    })
+
+    const config = resolveConfig({
+      hubUrl: hub.url,
+      token: hub.token,
+      wakeTransport: 'queue',
+      wakeOnEvents: false,
+      injectTime: false,
+    }, {})!
+    const bridge = new AnywhereBridge({ config, host, locator })
+
+    hub.enqueueWake({ id: 101, kind: 'turn_done', text: 'Chief work done', targetAgentId: null })
+    hub.enqueueWake({ id: 102, kind: 'turn_done', text: 'Project 1 child receipt', targetAgentId: 'ag_pbot_1' })
+    hub.enqueueWake({ id: 103, kind: 'project_dispatch', text: 'Project 1 goal', targetAgentId: 'ag_pbot_1' })
+    hub.enqueueWake({ id: 104, kind: 'turn_done', text: 'Offline bot receipt', targetAgentId: 'ag_pbot_offline' })
+
+    // Run one wakeTick directly (or via short timer; invoking internal wakeTick keeps test deterministic without 2s wait)
+    await (bridge as unknown as { wakeTick(): Promise<void> }).wakeTick()
+
+    assert.deepEqual(hub.seen.wakePolls, [{ targetAgentId: '*' }, { targetAgentId: '*' }, { targetAgentId: '*' }, { targetAgentId: '*' }, { targetAgentId: '*' }])
+    assert.equal(chief.followups.length, 1)
+    assert.match((chief.followups[0] as { text: string }).text, /Chief work done/)
+    assert.doesNotMatch((chief.followups[0] as { text: string }).text, /Project 1/, 'Project Bot wakes must never leak to Chief')
+    assert.doesNotMatch((chief.followups[0] as { text: string }).text, /Offline bot receipt/, 'Offline Project Bot wake must never fall back to Chief')
+
+    assert.equal(pbot1.followups.length, 1)
+    assert.match((pbot1.followups[0] as { text: string }).text, /Project 1 child receipt/)
+    assert.match((pbot1.followups[0] as { text: string }).text, /Project 1 goal/)
+
+    assert.deepEqual(hub.seen.wakeAcks, [
+      { id: 101, ok: true },
+      { id: 102, ok: true },
+      { id: 103, ok: true },
+      { id: 104, ok: false, error: 'no live session for project bot ag_pbot_offline' },
+    ])
+    assert.equal(bridge.stats.wakesDelivered, 3)
+    assert.equal(bridge.stats.wakesDropped, 1)
+
+    // If Project Bot session followup throws, ackWake(..., false) is called and Chief still receives nothing
+    pbot1.followup = () => { throw new Error('session busy') }
+    hub.enqueueWake({ id: 105, kind: 'turn_done', text: 'Throw wake', targetAgentId: 'ag_pbot_1' })
+    await (bridge as unknown as { wakeTick(): Promise<void> }).wakeTick()
+    assert.equal(chief.followups.length, 1)
+    assert.deepEqual(hub.seen.wakeAcks.at(-1), { id: 105, ok: false, error: 'no live session for project bot ag_pbot_1' })
+  } finally { await hub.close() }
+})
+
+test('onPreStep: step >= 2 on non-Chief makes 0 fetchProjectBots calls (even when returning undefined), and resolveProjectForSession refreshes after TTL', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  try {
+    const { host, add } = fakeHost()
+    const worker = add('worker-sess')
+    const pbot = add('pbot-sess')
+    const locator = new StaticChiefLocator(['chief-sess'], {
+      botSessions: { ag_worker: [worker.id], ag_pbot: [pbot.id] },
+      projectBotAgentIds: ['ag_pbot'],
+    })
+
+    let fetchCount = 0
+    let mode: 'undefined' | 'prj1' | 'prj2' = 'undefined'
+    const projectBoardsSeen: string[] = []
+    const stubHub = {
+      async fetchBoard() { return { kind: 'not-modified' as const } },
+      async fetchProjectBoard(projectId: string) {
+        projectBoardsSeen.push(projectId)
+        return { kind: 'ok' as const, text: `[Project Board] ${projectId}` }
+      },
+      async fetchProjectBots() {
+        fetchCount += 1
+        if (mode === 'undefined') return undefined
+        return [{
+          projectId: mode === 'prj1' ? 'prj_1' : 'prj_2_reassigned',
+          name: 'App',
+          slug: 'app',
+          status: 'active' as const,
+          deviceId: 'dev_1',
+          deviceName: 'Mac',
+          rootPath: '/srv/app',
+          docPath: 'projects/app',
+          botAgentId: 'ag_pbot',
+          botName: 'App 管家',
+        }]
+      },
+      async userTimezone() { return undefined },
+      async dailyRun() { return {} },
+      async nextWake() { return { wake: undefined } },
+      async ackWake() {},
+      async openEvents() { return new Response('', { status: 200 }) },
+    }
+
+    const bridge = new AnywhereBridge({
+      config: resolveConfig({ hubUrl: 'http://hub.local', token: 'tok', injectTime: false }, {})!,
+      host,
+      locator,
+      hub: stubHub,
+    })
+
+    // 1) step === 2 on non-Chief must make 0 fetchProjectBots calls even when fetchProjectBots returns undefined
+    assert.deepEqual(await bridge.onPreStep({ agent: worker, turn: 1, step: 2, signal: new AbortController().signal }), [])
+    assert.deepEqual(await bridge.onPreStep({ agent: pbot, turn: 1, step: 2, signal: new AbortController().signal }), [])
+    assert.equal(fetchCount, 0)
+
+    // 2) step === 1 when fetchProjectBots returns undefined is throttled within TTL
+    assert.deepEqual(await bridge.onPreStep({ agent: pbot, turn: 1, step: 1, signal: new AbortController().signal }), [])
+    assert.equal(fetchCount, 1)
+    assert.deepEqual(await bridge.onPreStep({ agent: pbot, turn: 2, step: 1, signal: new AbortController().signal }), [])
+    assert.equal(fetchCount, 1, 'repeated step === 1 within TTL throttled when fetchProjectBots returned undefined')
+
+    // 3) After TTL expires, step === 1 discovers prj_1; step === 2 makes 0 calls
+    t.mock.timers.tick(10_500)
+    mode = 'prj1'
+    const out1 = await bridge.onPreStep({ agent: pbot, turn: 3, step: 1, signal: new AbortController().signal }) as Array<{ text: string }>
+    assert.equal(fetchCount, 2)
+    assert.deepEqual(projectBoardsSeen, ['prj_1'])
+    assert.match(out1[0]!.text, /prj_1/)
+    assert.deepEqual(await bridge.onPreStep({ agent: pbot, turn: 3, step: 2, signal: new AbortController().signal }), [])
+    assert.equal(fetchCount, 2)
+
+    // 4) Reassignment to prj_2_reassigned is picked up after TTL
+    mode = 'prj2'
+    await bridge.onPreStep({ agent: pbot, turn: 4, step: 1, signal: new AbortController().signal })
+    assert.equal(fetchCount, 2, 'cached prj_1 within TTL')
+    t.mock.timers.tick(10_500)
+    const out2 = await bridge.onPreStep({ agent: pbot, turn: 5, step: 1, signal: new AbortController().signal }) as Array<{ text: string }>
+    assert.equal(fetchCount, 3)
+    assert.deepEqual(projectBoardsSeen, ['prj_1', 'prj_1', 'prj_2_reassigned'])
+    assert.match(out2[0]!.text, /prj_2_reassigned/)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+

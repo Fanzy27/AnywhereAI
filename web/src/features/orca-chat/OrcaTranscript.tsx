@@ -57,6 +57,7 @@ import { ProcessGroup, SubagentNames, UnknownRow, type ProcNode } from './OrcaTo
 import { AssistantMsg, ChatTimeDivider, DocumentReceipt, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
 import { OrcaMessageRail, type RailTurnItem } from './OrcaMessageRail'
+import { ProjectTranscriptContext, type ProjectTranscriptEnv } from './projectReceipts'
 
 type Block = { k: 'node'; n: TNode; key: string } | { k: 'proc'; nodes: ProcNode[]; key: string }
 
@@ -274,6 +275,13 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
       return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
     case 'session':
       return <div className="cx-divider"><span>{t(`cx.session.${n.state}`)}</span></div>
+    case 'command':
+      return (
+        <div className={cx('cx-cmd-result', !n.ok && 'is-error')} role={n.ok ? 'status' : 'alert'}>
+          <code>/{n.command}{n.args ? ` ${n.args}` : ''}</code>
+          {(n.error || n.output) && <span>{n.error ?? n.output}</span>}
+        </div>
+      )
     case 'notice': {
       const friendly = friendlyNoticeKey(n.code, n.text)
       const label = n.tone === 'stopped' ? t('cx.notice.stopped')
@@ -346,6 +354,8 @@ export interface OrcaTranscriptProps {
   /** An older chunk is being fetched right now: show the spinner at the top instead of an empty gap. */
   loadingHistory?: boolean
   onLoadOlder?: () => void
+  /** Project awareness for rendering 2-hop Anywhere receipts, Bot routing receipts, and kickoff labels. */
+  projectEnv?: ProjectTranscriptEnv
 }
 
 export function OrcaTranscript({
@@ -371,6 +381,7 @@ export function OrcaTranscript({
   onOpenDiff,
   onOpenTerminal,
   onOpenUrl,
+  projectEnv,
 }: OrcaTranscriptProps) {
   const t = useT()
   const { lang } = useStore()
@@ -922,32 +933,34 @@ export function OrcaTranscript({
   }
 
   return (
-    <SubagentNames.Provider value={subagentNames}>
-      <div className="cx-scroll-wrap">
-        <div
-          className="chat-scroll"
-          ref={scroller}
-          onScroll={onScroll}
-          onWheel={onWheel}
-          onTouchStart={onTouchStart}
-          onKeyDown={onKeyDown}
-          role="log"
-          aria-live="off"
-          aria-busy={running}
-          aria-label={t('chat.log')}
-          tabIndex={-1}
-        >
-          {!showMessages ? (
-            loading || empty
-          ) : (
-            <div className="chat-msgs" ref={inner} data-lang={lang}>
-              {renderMessageItems()}
-            </div>
-          )}
+    <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
+      <SubagentNames.Provider value={subagentNames}>
+        <div className="cx-scroll-wrap">
+          <div
+            className="chat-scroll"
+            ref={scroller}
+            onScroll={onScroll}
+            onWheel={onWheel}
+            onTouchStart={onTouchStart}
+            onKeyDown={onKeyDown}
+            role="log"
+            aria-live="off"
+            aria-busy={running}
+            aria-label={t('chat.log')}
+            tabIndex={-1}
+          >
+            {!showMessages ? (
+              loading || empty
+            ) : (
+              <div className="chat-msgs" ref={inner} data-lang={lang}>
+                {renderMessageItems()}
+              </div>
+            )}
+          </div>
+          <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
+          <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
         </div>
-        <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
-        <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
-      </div>
-    </SubagentNames.Provider>
+      </SubagentNames.Provider>
+    </ProjectTranscriptContext.Provider>
   )
 }

@@ -1,28 +1,22 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // @ts-expect-error production runtime is plain ESM
-import {
-  REPORTER_MCP_TOOL,
-  REPORTER_MCP_TOOLS,
-  REPORTER_NATIVE_TOOLS,
-  REPORTER_DENY_REASON,
-  isReporterToolAllowed,
-  isPathInsideVault,
-  validateVaultWriteCall,
-  enforceReporterPolicy,
-} from '../runtime/reporter-policy.mjs'
+import { REPORTER_MCP_TOOL, REPORTER_MCP_TOOLS, REPORTER_NATIVE_TOOLS, REPORTER_DENY_REASON, isReporterToolAllowed, isPathInsideVault, validateVaultWriteCall, enforceReporterPolicy } from '../runtime/reporter-policy.mjs'
 // @ts-expect-error production runtime is plain ESM
-import {
-  DEFAULT_BOT_ROLE,
-  REPORTER_BOT_NAME,
-  ensureReporterBot,
-  selectReporterWorkerBot,
-} from '../runtime/bot-host.mjs'
+import { DEFAULT_BOT_ROLE, REPORTER_BOT_NAME, ensureReporterBot, selectReporterWorkerBot } from '../runtime/bot-host.mjs'
 // @ts-expect-error production runtime is plain ESM
 import { platformContract } from '../runtime/platform-prompt.mjs'
+
+function loadIsAgentLoopRequest() {
+  const anchor = new URL('../../desktop/runtime/package.json', import.meta.url)
+  if (!existsSync(anchor)) return undefined
+  const req = createRequire(anchor)
+  return req('@deepseek-ai/dsh-llm').isAgentLoopRequest as (req: unknown) => boolean
+}
 
 test('isReporterToolAllowed allows native read/write tools and authorized reporter MCP tools only', () => {
   assert.equal(REPORTER_MCP_TOOL, 'mcp__anywhere__report_deliver')
@@ -201,4 +195,82 @@ test('ensureReporterBot provisions 报告员 idempotently and selectReporterWork
 
   const picked = selectReporterWorkerBot({ bots, reporterAgentId: 'ag_reporter_1' })
   assert.equal(picked?.id, 'ag_reporter_1')
+})
+
+test('enforceReporterPolicy uses preset-scoped restrictableNames and strips bash/pwsh/subagent/external MCP in llm/stream while keeping Vault write & reporter MCP tools', async () => {
+  const restrictable = new Set(['read', 'glob', 'grep', 'write', 'edit', 'apply_patch', 'web_fetch'])
+  const restrictions: Array<{ allow?: string[]; deny?: string[] }> = []
+  const llmStreamListeners: Array<(opts: any, next: () => any) => any> = []
+  const llmCalls: any[] = []
+  let effectCalls = 0
+
+  const rootCtx = {
+    get: (key: string) => key === 'llm'
+      ? {
+          stream: async (opts: any) => {
+            llmCalls.push(opts)
+            let idx = 0
+            const run = (): any => {
+              const fn = llmStreamListeners[idx++]
+              if (!fn) return { streamed: opts.tools.map((t: any) => t.name) }
+              return fn(opts, run)
+            }
+            return run()
+          },
+        }
+      : undefined,
+    on: (event: string, fn: any) => {
+      if (event === 'llm/stream') llmStreamListeners.push(fn)
+      return () => {}
+    },
+  }
+
+  const agent = {
+    id: 'ag_reporter_preset',
+    session: { id: 'sess-rep-preset' },
+    ctx: {
+      root: rootCtx,
+      get: (key: string) => key === 'tools'
+        ? {
+            definitions: (scope?: unknown) => scope === undefined ? [{ name: 'present' }] : [],
+            view: () => ({ restrictableNames: restrictable }),
+            restrict: (filter: { allow?: string[]; deny?: string[] }) => { restrictions.push(filter); return () => {} },
+          }
+        : undefined,
+      on: () => () => {},
+      effect: (fn: () => any) => { effectCalls += 1; fn() },
+    },
+  }
+
+  const res = enforceReporterPolicy({ agent, rootTools: { definitions: () => [{ name: 'present' }] }, vault: '/tmp/vault' })
+  assert.deepEqual(res.allowedGlobal.sort(), ['apply_patch', 'edit', 'glob', 'grep', 'read', 'write'])
+  assert.ok(res.deniedGlobal.includes('web_fetch'))
+  assert.equal(restrictions.length, 1)
+  assert.equal(effectCalls, 1)
+
+  // Repeated enforceReporterPolicy calls must NOT stack ctx.effect disposers
+  enforceReporterPolicy({ agent, rootTools: { definitions: () => [{ name: 'present' }] }, vault: '/tmp/vault' })
+  assert.equal(effectCalls, 1)
+
+  const llm = rootCtx.get('llm')!
+  const out = await llm.stream({
+    sessionId: 'sess-rep-preset',
+    tools: [
+      { name: 'read' },
+      { name: 'write' },
+      { name: 'bash' },
+      { name: 'pwsh' },
+      { name: 'subagent' },
+      { name: 'mcp__anywhere__report_deliver' },
+      { name: 'mcp__anywhere__agent_list' },
+      { name: 'mcp__anywhere__agent_send' },
+      { name: 'mcp__extrep__echo' },
+    ],
+  })
+  assert.deepEqual(out.streamed, ['read', 'write', 'mcp__anywhere__report_deliver', 'mcp__anywhere__agent_list'])
+  assert.equal(llmCalls.length, 2)
+  const isAgentLoopRequest = loadIsAgentLoopRequest()
+  if (isAgentLoopRequest) {
+    assert.equal(isAgentLoopRequest(llmCalls[1]), true, 'filtered request must be marked via markAgentLoopRequest on the first turn')
+  }
 })

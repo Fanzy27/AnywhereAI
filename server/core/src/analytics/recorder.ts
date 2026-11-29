@@ -1876,7 +1876,7 @@ export class AnalyticsRecorder {
   recordChiefToolCall(input: {
     tool: string
     actor: string
-    actorKind: 'chief' | 'monitor' | 'reporter' | 'system'
+    actorKind: 'chief' | 'monitor' | 'reporter' | 'agent' | 'system'
     status: string
     target?: string | null | undefined
     durationMs?: number | undefined

@@ -5,7 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { requireScope } from '../auth/service.ts'
@@ -73,6 +73,11 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const p = await hub.auth.authenticate(bearer(req), req.ip, { allowAgent: true })
     if (p.kind === 'token' && !(p.agent === true && p.role === 'client')) throw new ProtocolError('E_FORBIDDEN', 'an agent-scope (or admin) token is required for the Chief endpoints')
     return p
+  }
+  const assertNotProjectBot = (p: Principal, what: string): void => {
+    if (p.kind === 'token' && p.projectId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', `project bot token cannot access ${what}`)
+    }
   }
 
   app.get('/api/v1/digest', async (req) => {
@@ -221,7 +226,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
   // The Chief runtime polls this; Core claims the run atomically, so duplicate ticks/restarts cannot produce two reports.
   app.post('/api/v1/daily-digest/run', async (req) => {
-    await chiefAuth(req)
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'daily-digest/run')
     if (!hub.dailyDigest) return { ok: false }
     if (hub.reports?.enabled && await hub.reports.isAvailable()) return { ok: false }
     const r = await hub.dailyDigest.prepareRun()
@@ -230,7 +236,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   // ── Monitor bot self-provisioning (Chief runtime boots 监控员 automatically with restricted MCP tools) ──
   app.post('/api/v1/chief/monitor-bot', async (req) => {
     const p = await chiefAuth(req)
-    if (p.kind === 'token' && p.agentId !== undefined) {
+    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
       throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
     }
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
@@ -248,7 +254,7 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   // ── Reporter bot self-provisioning (Chief runtime boots 报告员 automatically with restricted MCP tools) ──
   app.post('/api/v1/chief/reporter-bot', async (req) => {
     const p = await chiefAuth(req)
-    if (p.kind === 'token' && p.agentId !== undefined) {
+    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
       throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
     }
     const b = parse(z.object({ agentId: Id }), req.body ?? {})
@@ -262,6 +268,167 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const issued = await hub.auth.issueMonitorBotToken(p, b.agentId)
     await hub.auth.audit(p, 'reporter.provision', 'agent', b.agentId, { deviceId: issued.deviceId, tools: [...REPORTER_BOT_TOOLS] })
     return { agentId: b.agentId, token: issued.token, tools: [...REPORTER_BOT_TOOLS] }
+  })
+  // ── Project Bot self-provisioning (Chief runtime boots a Managed Project's Bot with project-scoped token & 14 tools) ──
+  app.post('/api/v1/chief/project-bot', async (req) => {
+    const p = await chiefAuth(req)
+    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
+      throw new ProtocolError('E_FORBIDDEN', 'a sub-bot token cannot provision another bot')
+    }
+    const raw = (req.body ?? {}) as Record<string, unknown>
+    const normalizedBody = {
+      agentId: raw['agentId'] ?? raw['agent_id'],
+      projectId: raw['projectId'] ?? raw['project_id'],
+    }
+    const b = parse(z.object({ agentId: Id, projectId: Id }), normalizedBody)
+    const reservedBotIds = new Set<string>([
+      'chief',
+      'ag_monitor',
+      'ag_reporter',
+      hub.cfg.AA_MONITOR_AGENT_ID,
+      hub.cfg.AA_REPORTER_AGENT_ID,
+    ])
+    if (reservedBotIds.has(b.agentId)) {
+      throw new ProtocolError('E_FORBIDDEN', 'reserved system agent cannot be provisioned as a project bot', {
+        agentId: b.agentId,
+        projectId: b.projectId,
+      })
+    }
+    const runProvision = () =>
+      hub.db.tx(async (c) => {
+        const proj = (
+          await c.query<{ id: string; status: string; bot_agent_id: string | null; bot_device_id: string | null }>(
+            `SELECT id, status, bot_agent_id, bot_device_id FROM projects WHERE id=$1 FOR UPDATE`,
+            [b.projectId],
+          )
+        ).rows[0]
+        if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId: b.projectId })
+        if (proj.status === 'archived') {
+          throw new ProtocolError('E_CONFLICT', 'archived project cannot provision a bot', { projectId: b.projectId })
+        }
+        if (proj.bot_agent_id === null) {
+          throw new ProtocolError('E_CONFLICT', 'project does not have a bot enabled', { projectId: b.projectId })
+        }
+        if (proj.bot_agent_id !== b.agentId) {
+          throw new ProtocolError('E_CONFLICT', 'project is bound to a different bot agent', {
+            projectId: b.projectId,
+            expectedAgentId: proj.bot_agent_id,
+          })
+        }
+        const otherProj = (
+          await c.query<{ id: string }>(
+            `SELECT id FROM projects WHERE bot_agent_id=$1 AND id<>$2 AND status<>'archived' LIMIT 1`,
+            [b.agentId, b.projectId],
+          )
+        ).rows[0]
+        if (otherProj) {
+          throw new ProtocolError('E_CONFLICT', 'bot agent is already bound to another project', {
+            agentId: b.agentId,
+            projectId: b.projectId,
+            otherProjectId: otherProj.id,
+          })
+        }
+        const devRows = (
+          await c.query<{ id: string; node_hello: { agents?: Array<{ id: string; kind?: string }> } | null }>(
+            `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`,
+          )
+        ).rows
+        for (const dev of devRows) {
+          const decl = dev.node_hello?.agents?.find((a) => a.id === b.agentId)
+          if (decl && decl.kind !== 'server-bot') {
+            throw new ProtocolError('E_FORBIDDEN', 'non-bot agent cannot be provisioned as a project bot', {
+              agentId: b.agentId,
+              kind: decl.kind ?? 'unknown',
+              deviceId: dev.id,
+            })
+          }
+        }
+        const now = Date.now()
+        await c.query(`DELETE FROM agent_tool_policies WHERE agent_id=$1`, [b.agentId])
+        for (const tool of PROJECT_BOT_TOOLS) {
+          await c.query(
+            `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
+            [b.agentId, tool, now],
+          )
+        }
+        return hub.auth.issueProjectBotToken(
+          p,
+          {
+            agentId: b.agentId,
+            projectId: b.projectId,
+            ...(proj.bot_device_id ? { deviceId: proj.bot_device_id } : {}),
+          },
+          c,
+        )
+      })
+    const issued = hub.projects ? await hub.projects.runInLane(b.projectId, runProvision) : await runProvision()
+    await hub.auth.audit(p, 'project_bot.provision', 'project', b.projectId, {
+      agentId: b.agentId,
+      deviceId: issued.deviceId,
+      tools: [...PROJECT_BOT_TOOLS],
+    })
+    return { agentId: b.agentId, projectId: b.projectId, token: issued.token, tools: [...PROJECT_BOT_TOOLS] }
+  })
+  app.get('/api/v1/chief/project-bots', async (req) => {
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/project-bots')
+    if (p.kind === 'token' && p.agentId !== undefined) {
+      throw new ProtocolError('E_FORBIDDEN', 'sub-bot token cannot list project bots')
+    }
+    const rows = (
+      await hub.db.query<{
+        id: string
+        name: string
+        slug: string
+        status: string
+        device_id: string
+        device_name: string | null
+        root_path: string
+        doc_path: string | null
+        bot_agent_id: string
+        bot_device_id: string | null
+        bot_session_id: string | null
+        routing_hint: string
+        autonomy_mode: string
+        default_agent_id: string | null
+        bot_session_title: string | null
+        bot_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
+      }>(
+        `SELECT p.id, p.name, p.slug, p.status, p.device_id, d.name AS device_name,
+                p.root_path, p.doc_path, p.bot_agent_id, p.bot_device_id, p.bot_session_id,
+                p.routing_hint, p.autonomy_mode, p.default_agent_id,
+                bs.title AS bot_session_title, bd.node_hello AS bot_node_hello
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+           LEFT JOIN sessions bs ON bs.id = p.bot_session_id
+           LEFT JOIN devices bd ON bd.id = p.bot_device_id
+          WHERE p.bot_agent_id IS NOT NULL
+            AND p.status <> 'archived'
+          ORDER BY p.updated_at DESC, p.created_at DESC, p.id ASC`,
+      )
+    ).rows
+    return {
+      projectBots: rows.map((r) => {
+        const declName = r.bot_node_hello?.agents?.find((a) => a.id === r.bot_agent_id)?.name
+        const botName = (r.bot_session_title && r.bot_session_title.trim() !== '' ? r.bot_session_title : undefined) ?? declName ?? `${r.name} 管家`
+        return {
+          projectId: r.id,
+          name: r.name,
+          slug: r.slug,
+          status: r.status,
+          deviceId: r.device_id,
+          deviceName: r.device_name ?? r.device_id,
+          rootPath: r.root_path,
+          docPath: r.doc_path,
+          botAgentId: r.bot_agent_id,
+          botName,
+          botSessionId: r.bot_session_id,
+          routingHint: r.routing_hint,
+          autonomyMode: r.autonomy_mode,
+          defaultAgentId: r.default_agent_id,
+        }
+      }),
+    }
   })
   // ── Periodic report worker sessions & history (read-only UI drawer / journal backlinks / settings) ──
   app.get('/api/v1/reports/workers', async (req) => {
@@ -290,27 +457,67 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
 
   // ── durable Chief wake queue (P0) ────────────────────────────────────────────────────────────────────────
   app.get('/api/v1/chief/wakes/next', async (req) => {
-    await chiefAuth(req)
-    const w = await chief.wakes.claim()
+    const p = await chiefAuth(req)
+    const rawQ = (req.query ?? {}) as Record<string, unknown>
+    const q = parse(z.object({ targetAgentId: z.string().min(1).max(200).optional() }), {
+      targetAgentId: rawQ['targetAgentId'] ?? rawQ['target_agent_id'],
+    })
+    if (p.kind === 'token' && (p.agentId !== undefined || p.projectId !== undefined)) {
+      if (q.targetAgentId !== undefined && q.targetAgentId !== p.agentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'agent token may only claim wakes targeted at itself')
+      }
+      if (!p.agentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'project token missing agentId')
+      }
+      const w = await chief.wakes.claim({ targetAgentId: p.agentId })
+      return { wake: w ?? null }
+    }
+    const w = q.targetAgentId === '*'
+      ? await chief.wakes.claim({ includeAnyTarget: true })
+      : q.targetAgentId
+        ? await chief.wakes.claim({ targetAgentId: q.targetAgentId })
+        : await chief.wakes.claim({ targetAgentId: null })
     return { wake: w ?? null }
   })
   app.post('/api/v1/chief/wakes/:id/ack', async (req) => {
-    await chiefAuth(req)
+    const caller = await chiefAuth(req)
     const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
     const b = z.object({ ok: z.boolean(), error: z.string().max(2_000).optional() }).parse(req.body ?? {})
+    if (caller.kind === 'token' && (caller.projectId !== undefined || caller.agentId !== undefined)) {
+      if (!caller.agentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'agent token missing agentId')
+      }
+      const wakeTarget = (
+        await hub.db.query<{ target_agent_id: string | null }>(
+          `SELECT target_agent_id FROM chief_wakes WHERE id = $1`,
+          [id],
+        )
+      ).rows[0]
+      if (!wakeTarget || wakeTarget.target_agent_id !== caller.agentId) {
+        throw new ProtocolError('E_FORBIDDEN', 'agent token may only acknowledge wakes targeted at itself')
+      }
+    }
     const wake = await chief.wakes.ack(id, b.ok, b.error)
     // Note: `task_candidate` is intentionally NOT pushed directly to user_notifications before Anywhere vets it
     // (otherwise dismissed noise still triggers alerts and leaks raw internal wake prompts). Proposals / inbox cards
     // notify via real-time `inbox_changed` SSE once vetted.
-    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff'])
-    if (b.ok && wake && hub.notifications && notifyKinds.has(wake.kind)) {
-      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告' }
+    const notifyKinds = new Set(['reminder_due','todo_due','calendar_soon','task_review','task_failed','approval_waiting','agent_stuck','task_stall','morning_brief','evening_brief','weekly_review','monthly_review','report_handoff','project_escalation'])
+    // Only global Chief wakes (`targetAgentId === null`) push user notifications; folded Project Bot wakes stay quiet.
+    if (b.ok && wake && wake.targetAgentId === null && hub.notifications && notifyKinds.has(wake.kind)) {
+      const labels: Record<string, string> = { reminder_due: '提醒到期', todo_due: '待办提醒', calendar_soon: '日程提醒', task_review: '任务待验收', task_failed: '任务失败', task_candidate: '任务候选', approval_waiting: '待你确认', agent_stuck: 'Agent 卡住', task_stall: '任务无进展', morning_brief: '早间简报', evening_brief: '晚间收尾', weekly_review: '周复盘', monthly_review: '月复盘', report_handoff: '定期报告', project_escalation: '项目管家上抛' }
       const p = wake.payload
       const str = (k: string): string | undefined => (typeof p[k] === 'string' && (p[k] as string).trim() !== '' ? (p[k] as string).trim() : undefined)
       const num = (k: string): number | undefined => (typeof p[k] === 'number' ? p[k] as number : undefined)
       let title = labels[wake.kind] ?? 'Anywhere 主动提醒'
       let body: string
       switch (wake.kind) {
+        case 'project_escalation': {
+          const projName = str('projectName')
+          const subj = str('subject')
+          title = projName ? `[${projName}] 项目管家上抛` : '项目管家上抛'
+          body = subj ?? '项目管家上抛了一项需要你关注的事项，请查看。'
+          break
+        }
         case 'morning_brief': body = `今天（${str('date') ?? '今日'}）的早间简报已生成，点击查看今日重点与安排。`; break
         case 'evening_brief': body = `今天（${str('date') ?? '今日'}）的晚间收尾已完成，点击查看总结与明日跟进。`; break
         case 'weekly_review': body = `本周复盘已整理完毕，点击查看主线进展与下周重点。`; break
@@ -385,7 +592,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
   })
   // P2-4: a failed wake can be re-queued from the settings panel; only failed→pending, attempts are kept.
   app.post('/api/v1/chief/wakes/:id/retry', async (req) => {
-    await chiefAuth(req)
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/wakes/retry')
     const id = Number(z.coerce.number().int().positive().parse((req.params as { id?: string }).id))
     const wake = await chief.wakes.retry(id)
     if (!wake) throw new ProtocolError('E_NOT_FOUND', 'wake not found or not failed')
@@ -401,13 +609,15 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     return chief.wakes.statsDetailed()
   })
   app.get('/api/v1/chief/board', async (req) => {
-    await chiefAuth(req)
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/board')
     const b = await buildChiefBoard(hub.db, { maxChars: hub.cfg.AA_CHIEF_BOARD_CHARS, isOnline: (id) => hub.isOnline(id), offlineSince: (id) => hub.offlineSinceOf(id) })
     return b
   })
 
   app.get('/api/v1/chief/vault-overview', async (req, reply) => {
-    await chiefAuth(req)
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/vault-overview')
     const v = await buildVaultOverview(hub.db, { maxChars: hub.cfg.AA_CHIEF_VAULT_CHARS, vaultPath: hub.cfg.AA_VAULT, compact: true })
     const etag = `"${v.hash}"`
     void reply.header('etag', etag)
@@ -420,7 +630,8 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
 
   /** Wake-up feed. SSE by default; `?wait=false` returns the retained events after `after` as JSON (polling clients). Resume with Last-Event-ID or ?after=. */
   app.get('/api/v1/chief/events', async (req, reply) => {
-    await chiefAuth(req)
+    const p = await chiefAuth(req)
+    assertNotProjectBot(p, 'chief/events')
     const q = parse(EventsQ, req.query)
     const kinds = q.kinds ? new Set(q.kinds.split(',').map((k) => ChiefEventKindSchema.parse(k.trim())) as ChiefEventKind[]) : undefined
     const le = req.headers['last-event-id']
