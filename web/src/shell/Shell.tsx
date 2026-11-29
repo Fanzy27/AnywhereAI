@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { Activity, type LucideIcon } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
 import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Search, Settings, Radio } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
@@ -25,7 +25,6 @@ export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'calendar', icon: CalendarDays, primary: true },
   { id: 'docs', icon: FileText, primary: true },
   { id: 'sources', icon: Radio, primary: false },
-  { id: 'console', icon: Activity, primary: false },
   { id: 'settings', icon: Settings, primary: false },
 ]
 
@@ -113,7 +112,8 @@ export function Shell({ page, param, go, children, detail }: {
   }
 
   // All pages share the chrome; only the active page can fill its fixed control slots.
-  const strip = <TopStrip page={page} phone={bp === 'phone'} refs={windowBar.refs} panelWidth={windowBar.panelWidth} />
+  const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'
+  const strip = <TopStrip page={page} phone={bp === 'phone'} refs={windowBar.refs} panelWidth={windowBar.panelWidth} shortcutHint={shortcutHint} onOpenCommand={() => setCommandOpen(true)} />
 
   const keyboard = usePhoneKeyboard(bp === 'phone')
   if (bp === 'phone') {
@@ -134,23 +134,11 @@ export function Shell({ page, param, go, children, detail }: {
     )
   }
 
-  const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'
-
   return (
     <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
-        <button
-          type="button"
-          className="side-item side-search"
-          onClick={() => setCommandOpen(true)}
-          aria-label={t('shell.search')}
-          title={`${t('shell.search')} (${shortcutHint})`}
-        >
-          <Search size={18} strokeWidth={1.8} aria-hidden />
-          <span className="side-label">{t('shell.search')}</span>
-        </button>
         <nav className="side-nav">
           {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
@@ -180,7 +168,7 @@ export function Shell({ page, param, go, children, detail }: {
  * published as --strip-inset-* by lib/native.ts from the preload's report, and collapse in full screen. In a browser or
  * PWA the insets are 0, and Window Controls Overlay (if the app is installed that way) is honoured via env() in CSS.
  */
-function TopStrip({ page, phone, refs, panelWidth }: { page: PageId; phone: boolean; refs: ReturnType<typeof useWindowBarHost>['refs']; panelWidth: number }) {
+function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand }: { page: PageId; phone: boolean; refs: ReturnType<typeof useWindowBarHost>['refs']; panelWidth: number; shortcutHint: string; onOpenCommand: () => void }) {
   const t = useT()
   const onDblClick = (e: React.MouseEvent) => {
     // Only the empty strip background (not a button/input) maximises. macOS + Windows already do this natively for a
@@ -198,6 +186,17 @@ function TopStrip({ page, phone, refs, panelWidth }: { page: PageId; phone: bool
       <div className="strip-actions" role="group" aria-label={t('shell.pageActions')}>
         <div className="strip-slot strip-tools" ref={refs.tools} />
         <div className="strip-slot strip-primary" ref={refs.primary} />
+        {!phone && (
+          <button
+            type="button"
+            className="strip-action strip-search"
+            onClick={onOpenCommand}
+            aria-label={t('shell.search')}
+            title={`${t('shell.search')} (${shortcutHint})`}
+          >
+            <Search size={14} strokeWidth={1.75} aria-hidden />
+          </button>
+        )}
         <div className="strip-panel">
           <div className="strip-panel-tabs" ref={refs.panelTabs} />
           <div className="strip-slot strip-panel-tools" ref={refs.panelTools} />

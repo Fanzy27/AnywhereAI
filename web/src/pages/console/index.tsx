@@ -31,13 +31,15 @@ type BTask = Omit<Task, 'state'> & { state: TaskState | 'manual' }
 const isActive = (a: Agent) => a.state === 'working' || a.state === 'waiting_user' || a.state === 'blocked'
 const canStop = (a: Agent) => a.state === 'working' || a.state === 'waiting_user'
 
-export default function Page({ param, go }: PageProps) {
+export default function Page({ param, go, embedded }: PageProps & { embedded?: boolean }) {
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
   const live = useLiveMode()
   const { agents, devices, tasks, lang, stopAll, stopAgent, toast, putTask, removeTask } = useStore()
   const t = useT()
   const bp = useBreakpoint()
-  const view: View = (VIEWS as string[]).includes(param ?? '') ? (param as View) : 'agents'
+  const [localView, setLocalView] = useState<View>('agents')
+  const view: View = embedded ? localView : ((VIEWS as string[]).includes(param ?? '') ? (param as View) : 'agents')
+  const setView = (v: View) => { if (embedded) setLocalView(v); else go('console', v) }
   const [sel, setSel] = useState<string | null>(null)
   const [confirm, setConfirm] = useState(false)
   const [reassign, setReassign] = useState<string | null>(null)
@@ -47,7 +49,7 @@ export default function Page({ param, go }: PageProps) {
     [live, tasks, lang],
   )
   const selAgent = agents.find((a) => a.id === sel)
-  const desktop = bp === 'desktop'
+  const desktop = bp === 'desktop' && !embedded
   const activeN = agents.filter(isActive).length || (live ? allTasks.filter((tk) => ['running', 'queued', 'waiting_user', 'waiting_device'].includes(tk.state)).length : 0)
 
   useEffect(() => {
@@ -69,29 +71,29 @@ export default function Page({ param, go }: PageProps) {
     <AgentDetail agent={selAgent} onClose={() => setSel(null)} go={go} onPause={() => stopAgent(selAgent.id)} panel={desktop} />
   )
 
-  return (
-    <div className="split console-split">
-      <div className="split-list">
-        <div className="page">
-          <Summary onStopAll={() => setConfirm(true)} activeN={activeN} />
-          <Segmented<View> label={t('console.views')} value={view} onChange={(v) => go('console', v)}
-            options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
-          {view === 'agents' ? (
-            <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
-              {agents.map((a) => <AgentRow key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
-            </ul>
-          ) : view === 'devices' ? (
-            devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
-              : <EmptyState icon={Server} title={t('console.dev.empty.title')} body={t('console.dev.empty.body')} />
-          ) : (
-            <TaskBoard tasks={allTasks} go={go} live={live}
-              onRetry={(x) => patchTask(x.id, { state: 'queued' }, t('console.task.retried', { name: nameOf(x.agentId) }))}
-              onReassign={(x) => setReassign(x.id)}
-              onManual={(x) => patchTask(x.id, { state: 'manual' }, t('console.task.manualDone'))} />
-          )}
-        </div>
-      </div>
-      {desktop && detail && <aside className="split-detail panel" aria-label={t('console.detail.label')}>{detail}</aside>}
+  const content = (
+    <>
+      <Summary onStopAll={() => setConfirm(true)} activeN={activeN} />
+      <Segmented<View> label={t('console.views')} value={view} onChange={setView}
+        options={[{ value: 'agents', label: t('console.view.agents') }, { value: 'devices', label: t('console.view.devices') }, { value: 'tasks', label: t('console.view.tasks') }]} />
+      {view === 'agents' ? (
+        <ul className={cx('console-list', desktop && selAgent && 'console-list-narrow')} aria-label={t('console.view.agents')}>
+          {agents.map((a) => <AgentRow key={a.id} agent={a} selected={a.id === sel} onOpen={() => setSel(a.id)} go={go} />)}
+        </ul>
+      ) : view === 'devices' ? (
+        devices.length ? <ul className="console-list" aria-label={t('console.view.devices')}>{devices.map((d) => <DeviceRow key={d.id} device={d} go={go} />)}</ul>
+          : <EmptyState icon={Server} title={t('console.dev.empty.title')} body={t('console.dev.empty.body')} />
+      ) : (
+        <TaskBoard tasks={allTasks} go={go} live={live}
+          onRetry={(x) => patchTask(x.id, { state: 'queued' }, t('console.task.retried', { name: nameOf(x.agentId) }))}
+          onReassign={(x) => setReassign(x.id)}
+          onManual={(x) => patchTask(x.id, { state: 'manual' }, t('console.task.manualDone'))} />
+      )}
+    </>
+  )
+
+  const modals = (
+    <>
       {!desktop && selAgent && (
         <Overlay open onClose={() => setSel(null)} title={selAgent.name}>{detail}</Overlay>
       )}
@@ -102,6 +104,27 @@ export default function Page({ param, go }: PageProps) {
           <ReassignList currentId={allTasks.find((x) => x.id === reassign)?.agentId} onPick={(a) => { patchTask(reassign, { agentId: a.id, state: 'queued' }, t('console.task.reassigned', { name: a.name })); setReassign(null) }} />
         </Overlay>
       )}
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div className="console-embedded">
+        {content}
+        {modals}
+      </div>
+    )
+  }
+
+  return (
+    <div className="split console-split">
+      <div className="split-list">
+        <div className="page">
+          {content}
+        </div>
+      </div>
+      {desktop && detail && <aside className="split-detail panel" aria-label={t('console.detail.label')}>{detail}</aside>}
+      {modals}
     </div>
   )
 }

@@ -24,8 +24,8 @@ const BUILD = path.join(__dirname, '..', 'build')
 
 // Chrome geometry. Keep in sync with web/src/lib/native.ts (it only uses what the preload reports) and shell.css (--strip-h).
 const MAC = process.platform === 'darwin'
-const STRIP_H = 44                 // height of the web drag strip == window controls overlay height
-const INSET_LEFT = MAC ? 84 : 8    // macOS: clear the traffic lights (x=16 + 3 × 12px + 2 × 8px + gap)
+const STRIP_H = 34                 // height of the web drag strip == window controls overlay height
+const INSET_LEFT = MAC ? 78 : 8    // macOS: clear the traffic lights (x=14 + 3 × 12px + 2 × 8px + gap)
 const INSET_RIGHT = MAC ? 8 : 146  // Windows/Linux: clear the caption buttons drawn by titleBarOverlay (3 × ~46px + slack)
 
 let win = null
@@ -65,7 +65,7 @@ function createWindow() {
     ...(winIcon ? { icon: winIcon } : {}),
     // Frameless chrome: the UI draws the top strip; the OS keeps its window buttons.
     titleBarStyle: MAC ? 'hiddenInset' : 'hidden',
-    ...(MAC ? { trafficLightPosition: { x: 16, y: 16 } }
+    ...(MAC ? { trafficLightPosition: { x: 14, y: 11 } }
       : { titleBarOverlay: { color: overlayTheme.color, symbolColor: overlayTheme.symbolColor, height: STRIP_H } }),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   })

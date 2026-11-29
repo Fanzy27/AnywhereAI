@@ -74,7 +74,7 @@
 
   /* layout */
   --sidebar-w: 228px; --sidebar-w-compact: 50px; --tabbar-h: 50px; --topbar-h: 44px; --detail-w: 380px;
-  --strip-h: 36px;
+  --strip-h: 34px;
   --tap: 44px;
   /* env() on iOS/modern WebViews; Capacitor injects --safe-area-inset-* for older Android WebViews. Take the larger. */
   --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));

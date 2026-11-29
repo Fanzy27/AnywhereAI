@@ -54,7 +54,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
+  width: 34px;
   height: 100%;
   flex: none;
   color: var(--text-3);
@@ -78,10 +78,10 @@
 }
 .orca-act-status {
   position: absolute;
-  top: 9px;
+  top: 6px;
   right: 6px;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   box-shadow: 0 0 0 1.5px var(--bg);
 }
@@ -91,7 +91,7 @@
 }
 .orca-act-count {
   position: absolute;
-  top: 6px;
+  top: 3px;
   right: 2px;
   display: inline-flex;
   align-items: center;

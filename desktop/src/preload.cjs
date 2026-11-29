@@ -9,7 +9,7 @@ const sub = (channel, cb) => {
 }
 
 const MAC = process.platform === 'darwin'
-const STRIP_H = 44 // must match main.cjs / shell.css --strip-h
+const STRIP_H = 34 // must match main.cjs / shell.css --strip-h
 
 contextBridge.exposeInMainWorld('aaNative', {
   platform: process.platform,
@@ -17,7 +17,7 @@ contextBridge.exposeInMainWorld('aaNative', {
   // Window chrome: where the OS draws its window buttons, so the web top strip can pad around them.
   titleBar: {
     style: MAC ? 'hiddenInset' : 'overlay',
-    insetLeft: MAC ? 84 : 8,
+    insetLeft: MAC ? 78 : 8,
     insetRight: MAC ? 8 : 146,
     height: STRIP_H,
   },

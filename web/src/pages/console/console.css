@@ -1,5 +1,6 @@
 /* console page — de-noised (DESIGN.md §5.1): rows divided by 1px lines, status = dot + word, no cards except a failed task. */
 .console-split .split-list { overflow-y: auto; }
+.console-embedded { display: flex; flex-direction: column; gap: var(--s5); }
 .console-sum { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); flex-wrap: wrap; }
 .console-sum-stats { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: baseline; min-width: 0; flex: 1 1 280px; margin: 0; font-size: var(--fs-md); color: var(--text-2); }
 .console-stat { white-space: nowrap; font-variant-numeric: tabular-nums; }

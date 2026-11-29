@@ -88,10 +88,10 @@
   --tb-l: max(var(--strip-inset-left, 0px), env(titlebar-area-x, 0px));
   --tb-r: var(--strip-inset-right, 0px);
   display: flex; align-items: center; gap: var(--s2);
-  height: var(--strip-h, 36px); min-height: var(--strip-h, 36px);
-  padding: 0 var(--s3) 0 calc(var(--tb-l) + var(--s2));
-  padding-right: calc(var(--tb-r) + var(--s3));
-  background: var(--bg); border-bottom: 1px solid var(--line);
+  height: var(--strip-h, 34px); min-height: var(--strip-h, 34px);
+  padding: 0 var(--s2) 0 calc(var(--tb-l) + var(--s2));
+  padding-right: calc(var(--tb-r) + var(--s2));
+  background: var(--bg); border-bottom: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
   -webkit-app-region: drag; app-region: drag;
   user-select: none; -webkit-user-select: none;
 }
@@ -99,25 +99,30 @@
 .topstrip button, .topstrip a, .topstrip input, .topstrip [role="button"], .topstrip .no-drag { -webkit-app-region: no-drag; app-region: no-drag; }
 .topstrip .strip-title { font-size: var(--fs-ui); font-weight: 500; letter-spacing: -.005em; color: var(--text); min-width: 0; }
 .topstrip .strip-actions {
-  display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; height: 100%;
+  display: flex; align-items: center; gap: 3px; flex: none; margin-left: auto; height: 100%;
 }
-.topstrip .strip-slot { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.topstrip .strip-slot { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip[data-panel-open="on"] .strip-panel {
-  width: max(30px, calc(var(--strip-panel-width) - var(--tb-r) - var(--s3)));
-  height: 100%; flex: none; justify-content: flex-end; border-left: 1px solid var(--line);
+  width: max(30px, calc(var(--strip-panel-width) - var(--tb-r) - var(--s2)));
+  height: 100%; flex: none; justify-content: flex-end; border-left: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
 }
-.topstrip .strip-panel { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.topstrip .strip-panel { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .topstrip .strip-panel-tabs { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; overflow: hidden; }
 .topstrip[data-panel-open="off"] .strip-panel-tabs { display: none; }
 .topstrip .strip-panel-toggle, .topstrip .strip-panel-tools { flex: none; }
 .topstrip .strip-slot:empty, .topstrip .strip-panel:not(:has(button)), .topstrip .strip-actions:not(:has(button)) { display: none; }
-.topstrip .strip-action { width: 30px; height: 30px; min-width: 30px; min-height: 30px; border-radius: 6px; color: var(--text-2); }
-.topstrip .strip-action:hover { background: var(--surface-3); color: var(--text); }
+.topstrip .strip-action {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; min-width: 26px; min-height: 26px;
+  border-radius: 6px; color: var(--text-3);
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.topstrip .strip-action:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
 .topstrip .strip-action[aria-pressed="true"] { background: var(--surface-3); color: var(--text); }
 .topstrip .strip-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .topstrip .conn-badge { max-width: 40vw; white-space: nowrap; }
 .topstrip .conn-badge-last, .topstrip .conn-badge-auth { display: none; }
-.topstrip .conn-badge-retry { min-height: 30px !important; min-width: 30px !important; }
+.topstrip .conn-badge-retry { min-height: 26px !important; min-width: 26px !important; }
 /* Full screen: the OS hides its buttons, so the strip may use the whole width. (native.ts also zeroes the values.) */
 .topstrip.is-fullscreen { --tb-l: 0px; --tb-r: 0px; }
 :root[data-fullscreen="on"] .topstrip { --tb-l: 0px; --tb-r: 0px; }
