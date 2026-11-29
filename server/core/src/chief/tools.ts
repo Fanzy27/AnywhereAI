@@ -402,6 +402,14 @@ export class ToolRouter {
           const events = await windowEvents(this.hub.db, { ...w, subject_kind: null, first_occurred_at: null, last_occurred_at: null, closed_reason: 'idle', attempts: 0, next_attempt_at: null, closed_at: 0, processed_at: null } as never)
           const structure = await loadStructure(this.hub.db, {})
           const r = await insertCandidates({ db: this.hub.db, sourceId: w.source_id, windowId: w.id, sourceKind: src?.kind ?? 'unknown', events, structure, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), now: this.now }, a['candidates'])
+          this.hub.analytics?.recordCandidatesInserted({
+            sourceId: w.source_id,
+            sourceKind: src?.kind ?? 'unknown',
+            windowId: w.id,
+            inserted: r.inserted,
+            rejectedReasons: r.reasons,
+            alreadyStored: r.alreadyStored,
+          })
           if (r.inserted.length === 0 && r.alreadyStored === 0) {
             const detailMsg = r.reasons.map((x) => `#${String(x.index)} (${x.code}): ${x.message}`).join('; ')
             throw new ProtocolError(
@@ -431,10 +439,17 @@ export class ToolRouter {
             const level = resolveLevel(policy, facts, autoToday + autoApplied)
             if (level.level === 'auto_append' || level.level === 'auto_all') {
               const applied = await applyCandidate({ db: this.hub.db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), emit, now: this.now }, row)
-              if (applied.ok) { await markCandidate(this.hub.db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, this.now()); autoApplied++ }
+              if (applied.ok) {
+                const appliedAt = this.now()
+                await markCandidate(this.hub.db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, appliedAt)
+                this.hub.analytics?.recordCandidateDecision({ candidateId: row.id, kind: row.kind, action: 'auto_apply', by: 'system', reason: `${level.level} 自动写入`, changesetId: applied.changesetId, policyLevel: level.level, at: appliedAt })
+                autoApplied++
+              }
             }
           }
-          await completeWindow(this.hub.db, w.id, 'done', {}, this.now())
+          const doneAt = this.now()
+          await completeWindow(this.hub.db, w.id, 'done', {}, doneAt)
+          this.hub.analytics?.recordWindowOutcome({ windowId: w.id, sourceId: w.source_id, state: 'done', acceptedCandidates: r.inserted.length, autoApplied, at: doneAt })
           return {
             accepted: r.inserted.length,
             auto_applied: autoApplied,
@@ -446,9 +461,12 @@ export class ToolRouter {
         }),
       t('window_skip', 'Mark one window as processed with nothing worth keeping (or as impossible to process). Bounded and audited.', 'act',
         z.object({ window: Id, reason: z.string().max(500).optional() }), async (_c, a) => {
-          const w = (await this.hub.db.query<{ id: string }>(`SELECT id FROM source_windows WHERE id=$1`, [String(a['window'])])).rows[0]
+          const w = (await this.hub.db.query<{ id: string; source_id: string }>(`SELECT id, source_id FROM source_windows WHERE id=$1`, [String(a['window'])])).rows[0]
           if (w === undefined) throw new ProtocolError('E_NOT_FOUND', 'window not found')
-          await completeWindow(this.hub.db, w.id, 'skipped', { error: a['reason'] === undefined ? undefined : String(a['reason']) }, this.now())
+          const skipAt = this.now()
+          const reason = a['reason'] === undefined ? undefined : String(a['reason'])
+          await completeWindow(this.hub.db, w.id, 'skipped', { error: reason }, skipAt)
+          this.hub.analytics?.recordWindowOutcome({ windowId: w.id, sourceId: w.source_id, state: 'skipped', reason: reason ?? null, at: skipAt })
           return { ok: true }
         }),
       t('candidates_pending', 'Task/other candidates waiting for Anywhere decision (read-only). Before deciding on any task candidate, read related Vault documents (projects, people, knowledge, tasks, journals) with native read/glob/grep to gather full context.', 'read',
@@ -485,7 +503,16 @@ export class ToolRouter {
           if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
           const aAny = a as unknown as Record<string, unknown>
           if (aAny['feasible'] !== true) {
-            await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${String(aAny['reason'] ?? '')}`.slice(0, 2_000) }, this.now())
+            const at = this.now()
+            await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${String(aAny['reason'] ?? '')}`.slice(0, 2_000) }, at)
+            this.hub.analytics?.recordTaskCandidateResolution({
+              candidateId: row.id,
+              disposition: 'infeasible_discarded',
+              rawStatus: 'superseded',
+              summary: String(aAny['reason'] ?? ''),
+              actorKind: 'chief',
+              at,
+            })
             return { ok: true, superseded: true }
           }
           const targetRaw = aAny['target'] as Record<string, unknown> | undefined
@@ -512,9 +539,30 @@ export class ToolRouter {
             ...(aAny['budget'] !== undefined ? { budget: aAny['budget'] as { tokens?: number; minutes?: number } } : {}),
             risk: (aAny['risk'] as 'low' | 'medium' | 'high' | undefined) ?? 'medium',
           }
-          const proposal = await createProposal(this.hub.db, { candidate: row, assessment, evidence: row.evidence }, this.now(), { push: this.hub.push })
+          const propAt = this.now()
+          const proposal = await createProposal(this.hub.db, { candidate: row, assessment, evidence: row.evidence }, propAt, { push: this.hub.push })
           if (proposal === undefined) throw new ProtocolError('E_VALIDATION', 'proposal incomplete: message and done_when are required')
-          await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
+          await markCandidate(this.hub.db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, propAt)
+          this.hub.analytics?.recordProposalCreated({
+            proposalId: proposal.id,
+            candidateId: row.id,
+            title: proposal.title,
+            risk: proposal.risk,
+            target: proposal.target as unknown as Record<string, unknown>,
+            sideEffects: proposal.side_effects,
+            evidence: row.evidence,
+            createdAt: propAt,
+            actorKind: 'chief',
+          })
+          this.hub.analytics?.recordTaskCandidateResolution({
+            candidateId: row.id,
+            disposition: 'converted_to_proposal',
+            rawStatus: 'approved',
+            summary: String(aAny['reason'] ?? ''),
+            proposalId: proposal.id,
+            actorKind: 'chief',
+            at: propAt,
+          })
           return { ok: true, proposal: { id: proposal.id, status: proposal.status, target: proposal.target, message: proposal.message } }
         }),
       t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
@@ -569,6 +617,14 @@ export class ToolRouter {
           const ins = await insertCandidates({ db: this.hub.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure, verifyEvidence: false, now: this.now }, [draft])
           const created = ins.inserted[0]
           if (created === undefined) throw new ProtocolError('E_CONFLICT', 'could not create the todo candidate')
+          this.hub.analytics?.recordCandidatesInserted({
+            sourceId: row.source_id,
+            sourceKind: 'task',
+            windowId: row.window_id,
+            originKind: 'derived_from_task',
+            parentCandidateId: row.id,
+            inserted: [created],
+          })
           let applied = false
           let changesetId: string | undefined
           let applyError: string | undefined
@@ -579,13 +635,27 @@ export class ToolRouter {
               if (res.ok) {
                 applied = true
                 changesetId = res.changesetId
-                await markCandidate(this.hub.db, created.id, { status: 'applied', by: 'system', changesetId: res.changesetId, reason: 'Anywhere 结合文档上下文决定直接加入待办' }, this.now())
+                const appliedAt = this.now()
+                await markCandidate(this.hub.db, created.id, { status: 'applied', by: 'system', changesetId: res.changesetId, reason: 'Anywhere 结合文档上下文决定直接加入待办' }, appliedAt)
+                this.hub.analytics?.recordCandidateDecision({ candidateId: created.id, kind: 'todo', action: 'auto_apply', by: 'system', reason: 'Anywhere 结合文档上下文决定直接加入待办', changesetId: res.changesetId, at: appliedAt })
               } else {
                 applyError = res.message
               }
             }
           }
-          await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, this.now())
+          const resolvedAt = this.now()
+          await markCandidate(this.hub.db, row.id, { status: 'superseded', by: 'system', reason: (String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选')).slice(0, 2_000) }, resolvedAt)
+          this.hub.analytics?.recordTaskCandidateResolution({
+            candidateId: row.id,
+            disposition: applied ? 'converted_to_todo_direct' : 'converted_to_todo_pending',
+            rawStatus: 'superseded',
+            summary: String(a['reason'] ?? '') || (applied ? 'Anywhere 已直接加入待办' : '转为待办候选'),
+            docPath: chosen.path,
+            derivedTodoCandidateId: created.id,
+            appliedChangesetId: changesetId ?? null,
+            actorKind: 'chief',
+            at: resolvedAt,
+          })
           return {
             ok: true,
             applied,
@@ -608,9 +678,20 @@ export class ToolRouter {
           const outcome = String(a['outcome']) as 'done' | 'todo' | 'dismissed'
           const status = outcome === 'done' ? 'applied' : outcome === 'todo' ? 'superseded' : 'rejected'
           const prefix = outcome === 'done' ? 'Anywhere 已自行执行' : outcome === 'todo' ? 'Anywhere 已加入待办' : 'Anywhere 核对文档上下文后忽略'
-          const docNote = typeof a['doc_path'] === 'string' && a['doc_path'].trim() !== '' ? `（文档：${a['doc_path'].trim()}）` : ''
+          const docPath = typeof a['doc_path'] === 'string' && a['doc_path'].trim() !== '' ? a['doc_path'].trim() : null
+          const docNote = docPath !== null ? `（文档：${docPath}）` : ''
           const reason = `${prefix}${docNote}：${String(a['summary'])}`.slice(0, 2_000)
-          await markCandidate(this.hub.db, row.id, { status, by: 'system', reason }, this.now())
+          const resolvedAt = this.now()
+          await markCandidate(this.hub.db, row.id, { status, by: 'system', reason }, resolvedAt)
+          this.hub.analytics?.recordTaskCandidateResolution({
+            candidateId: row.id,
+            disposition: outcome === 'done' ? 'super_agent_done' : outcome === 'todo' ? 'converted_to_todo_direct' : 'discarded_by_super_agent',
+            rawStatus: status,
+            summary: String(a['summary']),
+            docPath,
+            actorKind: 'chief',
+            at: resolvedAt,
+          })
           return { ok: true, candidate: { id: row.id, status, outcome, reason } }
         }),
       t('reminder_create', 'Create a durable, time-based reminder for the user. Use `at` (ISO 8601 with offset) or `in_minutes`. The server stores it; the user is notified when due (desktop notification / phone local notification while the app has been opened).', 'act',
@@ -662,15 +743,24 @@ export class ToolRouter {
           needs_user_decision: z.array(z.string().min(1).max(500)).max(15).default([]),
         }), async (_c, a) => {
           if (!this.hub.reports) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'periodic report runner is not configured')
-          return this.hub.reports.deliverReport({
+          const docsUpdated = a['docs_updated'] as Array<{ path: string; title?: string; change_summary?: string }>
+          const res = await this.hub.reports.deliverReport({
             runId: String(a['run_id']),
             headline: String(a['headline']),
             handoffMarkdown: String(a['handoff_markdown']),
-            docsUpdated: a['docs_updated'] as Array<{ path: string; title?: string; change_summary?: string }>,
+            docsUpdated,
             keyHighlights: a['key_highlights'] as string[],
             followUps: a['follow_ups'] as string[],
             needsUserDecision: a['needs_user_decision'] as string[],
           })
+          this.hub.analytics?.recordReportDelivered({
+            runId: String(a['run_id']),
+            reportKind: typeof (res as Record<string, unknown>)['report_kind'] === 'string' ? String((res as Record<string, unknown>)['report_kind']) : 'unknown',
+            scopeKey: typeof (res as Record<string, unknown>)['scope_key'] === 'string' ? String((res as Record<string, unknown>)['scope_key']) : 'unknown',
+            docsUpdatedCount: docsUpdated.length,
+            at: this.now(),
+          })
+          return res
         }),
 
       // ── starter packs (read-only diff + dry-run/confirmed atomic reset) ──────────────────────────────────
@@ -736,6 +826,7 @@ export class ToolRouter {
     const ctx: Ctx = { actor, principal, tool: name }
     let status = 'ok'
     let target: string | null = null
+    const startedAt = this.now()
     try {
       const parsed = def.schema.safeParse(rawArgs ?? {})
       if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'invalid arguments', { issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) })
@@ -753,6 +844,19 @@ export class ToolRouter {
     } finally {
       // per-call audit (actor, tool, outcome; never the message text)
       await this.hub.auth.audit(principal, `chief.${name}`, target ? 'chief_target' : null, target, { status }).catch(() => undefined)
+      const botAgentId = principal.kind === 'token' ? principal.agentId : undefined
+      const actorKind = botAgentId === undefined ? 'chief'
+        : botAgentId === this.d.cfg.AA_MONITOR_AGENT_ID ? 'monitor'
+          : botAgentId === this.d.cfg.AA_REPORTER_AGENT_ID ? 'reporter'
+            : 'chief'
+      this.hub.analytics?.recordChiefToolCall({
+        tool: name,
+        actor,
+        actorKind,
+        status,
+        target,
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
     }
   }
 
@@ -1444,6 +1548,7 @@ export class ToolRouter {
     if (task.state !== 'review') throw new ProtocolError('E_VALIDATION', `task is ${task.state}, not review`)
     if (this.hub.notifications === undefined) throw new ProtocolError('E_UNSUPPORTED_METHOD', 'notifications are not configured')
     const id = await this.hub.notifications.create({ kind: 'task_review', title: `任务待验收：${task.title}`.slice(0, 200), body: a.summary.slice(0, 4_000), ref: task.id, priority: 80, agentId: 'chief' })
+    this.hub.analytics?.recordTaskReviewRequested({ taskId: task.id, title: task.title, summary: a.summary, notificationId: id, sessionIds: task.sessionIds, at: this.now() })
     return { notification_id: id, task: task.id, state: task.state }
   }
 

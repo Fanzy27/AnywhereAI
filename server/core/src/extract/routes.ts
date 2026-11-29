@@ -119,10 +119,28 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
   app.post('/api/v1/candidates/batch-decide', async (req) => {
     await client(req, true)
     const body = parse(CandidateBatchDecision, req.body ?? {})
-    return batchDecideCandidates(
+    const res = await batchDecideCandidates(
       { db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) },
       body,
     )
+    if (hub.analytics !== undefined) {
+      const at = Date.now()
+      for (const item of res.results) {
+        if (!item.ok) continue
+        const row = await getCandidate(hub.db, item.id)
+        if (!row) continue
+        hub.analytics.recordCandidateDecision({
+          candidateId: item.id,
+          kind: row.kind,
+          action: body.action,
+          by: 'user',
+          reason: body.reason ?? null,
+          ...(item.changesetId !== undefined ? { changesetId: item.changesetId } : {}),
+          at,
+        })
+      }
+    }
+    return res
   })
 
   app.post('/api/v1/candidates/:id/decide', async (req) => {
@@ -133,14 +151,19 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     if (row === undefined) throw new ProtocolError('E_NOT_FOUND', 'candidate not found')
     if (!['pending', 'needs_review'].includes(row.status)) throw new ProtocolError('E_CANDIDATE_DECIDED', `candidate is ${row.status}`)
     if (body.action === 'reject') {
-      await markCandidate(hub.db, id, { status: 'rejected', by: 'user', reason: body.reason ?? '' }, Date.now())
+      const now = Date.now()
+      await markCandidate(hub.db, id, { status: 'rejected', by: 'user', reason: body.reason ?? '' }, now)
+      hub.analytics?.recordCandidateDecision({ candidateId: id, kind: row.kind, action: 'reject', by: 'user', reason: body.reason ?? null, at: now })
       return { ok: true, candidate: viewOf((await getCandidate(hub.db, id)) as NonNullable<Awaited<ReturnType<typeof getCandidate>>>) }
     }
     // the user may have edited the card: only accept a structurally valid payload of the same kind
+    const editedByUser = body.payload !== undefined
+    let editSummary: Record<string, unknown> | undefined
     if (body.payload !== undefined) {
       const parsed = CandidateDraft.safeParse(body.payload)
       if (!parsed.success) throw new ProtocolError('E_VALIDATION', 'edited candidate payload is invalid', { issues: issuesOf(parsed.error) as unknown as JsonValue })
       if (parsed.data.kind !== row.kind) throw new ProtocolError('E_VALIDATION', 'an edited candidate cannot change its kind')
+      editSummary = { oldTitle: row.title, newTitle: parsed.data.title }
       await hub.db.query(`UPDATE candidates SET payload=$2::jsonb WHERE id=$1`, [id, JSON.stringify(parsed.data)])
     }
     const fresh = (await getCandidate(hub.db, id)) as typeof row
@@ -150,7 +173,19 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     }
     const applied = await applyCandidate({ db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) }, fresh)
     if (!applied.ok) throw new ProtocolError(applied.code as never, applied.message, { hint: applied.hint })
-    await markCandidate(hub.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, Date.now())
+    const decidedAt = Date.now()
+    await markCandidate(hub.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, decidedAt)
+    hub.analytics?.recordCandidateDecision({
+      candidateId: id,
+      kind: fresh.kind,
+      action: 'approve',
+      by: 'user',
+      reason: body.reason ?? null,
+      editedByUser,
+      ...(editSummary ? { editSummary } : {}),
+      changesetId: applied.changesetId,
+      at: decidedAt,
+    })
     return { ok: true, candidateId: id, changesetId: applied.changesetId, diff: applied.diff }
   })
 

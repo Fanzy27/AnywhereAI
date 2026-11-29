@@ -129,6 +129,14 @@ export const ConfigSchema = z.object({
   AA_CALENDAR_ALLOW_INSECURE_HTTP: bool.default(false),
   /** Allow loopback hosts (127.0.0.1 / localhost / ::1) for CalDAV/ICS/Feishu calendar sync (local dev/tests only). */
   AA_CALENDAR_ALLOW_LOOPBACK: bool.default(false),
+  /** Background usage analytics & traceable summary persistence (no UI entry; fail-open). */
+  AA_ANALYTICS_ENABLED: bool.default(true),
+  /** How often materialized cumulative + daily snapshots refresh into DB and ${AA_DATA_DIR}/analytics/ (default 15 min). */
+  AA_ANALYTICS_SNAPSHOT_INTERVAL_MS: int(900_000, 5_000, 86_400_000),
+  /** Delay after boot before running idempotent historical backfill + initial snapshot (default 5 s). */
+  AA_ANALYTICS_BACKFILL_DELAY_MS: int(5_000, 0, 3_600_000),
+  /** Write atomic JSON snapshot files under ${AA_DATA_DIR}/analytics/ alongside DB snapshots. */
+  AA_ANALYTICS_FILE_EXPORT: bool.default(true),
 })
 export type Config = Omit<z.infer<typeof ConfigSchema>, 'AA_DB_URL' | 'AA_ADMIN_TOKEN'> & { AA_DB_URL: string | undefined; AA_ADMIN_TOKEN: string | undefined }
 

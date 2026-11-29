@@ -181,9 +181,21 @@ export async function decideProposal(deps: DecideProposalDeps, id: string, input
     await deps.db.query(`UPDATE proposals SET status=$2, rejection_reason=$3, decision_note=$5, updated_at=$4 WHERE id=$1`,
       [id, input.action === 'reject' ? 'rejected' : 'deferred', why, now, note === '' ? null : note])
     inboxBus.emit()
+    deps.hub.analytics?.recordProposalDecision({
+      proposalId: id,
+      candidateId: row.candidate_id,
+      action: input.action,
+      note: note === '' ? null : note,
+      reason: why === '' ? null : why,
+      at: now,
+    })
     return { ok: true, proposal: proposalView((await getProposalRow(deps.db, id)) as ProposalRow) }
   }
   // approve: the user may have edited the message; the approval binds the payload currently displayed
+  const editedFields: string[] = []
+  if (input.message !== undefined && input.message !== row.message) editedFields.push('message')
+  if (input.model !== undefined && input.model !== row.target.model) editedFields.push('model')
+  if (input.effort !== undefined && input.effort !== row.target.effort) editedFields.push('effort')
   const message = input.message ?? row.message
   let target = row.target
   if (input.model !== undefined || input.effort !== undefined) {
@@ -194,6 +206,7 @@ export async function decideProposal(deps: DecideProposalDeps, id: string, input
   }
   const hash = proposalHash({ title: row.title, goal: row.goal, doneWhen: row.done_when, target, message, sideEffects: row.side_effects })
   const mode = input.acceptance ?? 'user'
+  if (mode !== row.acceptance_mode) editedFields.push('acceptance')
   await deps.db.query(`UPDATE proposals SET status='approved', message=$2, content_hash=$3, acceptance_mode=$4, target=$6::jsonb, decision_note=$7, updated_at=$5 WHERE id=$1`,
     [id, message, hash, mode, now, JSON.stringify(target), note === '' ? null : note])
   inboxBus.emit()
@@ -201,6 +214,22 @@ export async function decideProposal(deps: DecideProposalDeps, id: string, input
   const dispatched = await dispatchProposal(deps, fresh, now)
   const latest = (await getProposalRow(deps.db, id)) as ProposalRow
   inboxBus.emit()
+  deps.hub.analytics?.recordProposalDecision({
+    proposalId: id,
+    candidateId: row.candidate_id,
+    action: 'approve',
+    note: note === '' ? null : note,
+    editedByUser: editedFields.length > 0,
+    editedFields,
+    acceptanceMode: mode,
+    model: target.model ?? null,
+    effort: target.effort ?? null,
+    taskId: latest.task_id,
+    executionSessionId: dispatched.sessionId ?? (target.mode === 'reuse' ? target.sessionId ?? null : null),
+    dispatchOk: dispatched.ok,
+    dispatchCode: dispatched.code ?? null,
+    at: now,
+  })
   return dispatched.ok ? { ok: true, proposal: proposalView(latest) } : { ok: true, proposal: proposalView(latest), code: dispatched.code }
 }
 
@@ -231,14 +260,19 @@ export async function sweepAcceptances(deps: DispatchDeps, now = Date.now()): Pr
       await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='system', decided_at=$2, reason='自动验收（提案声明的条件满足）' WHERE proposal_id=$1 AND status='pending'`, [p.id, now])
       await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [p.id, now])
       deps.events?.emit({ kind: 'task_done', ...(p.task_id !== null ? { taskId: p.task_id } : {}), summary: `proposal ${p.id} "${p.title}" accepted automatically`.slice(0, 1_000) })
+      deps.hub.analytics?.recordAcceptanceDecision({ proposalId: p.id, taskId: p.task_id, action: 'auto_accept', by: 'system', reason: '自动验收（提案声明的条件满足）', at: now })
       inboxBus.emit()
       continue
     }
+    const accId = newId('acc')
     const r = await deps.db.query(
       `INSERT INTO acceptances(id, proposal_id, task_id, status, summary, evidence, created_at) VALUES ($1,$2,$3,'pending',$4,$5::jsonb,$6)
        ON CONFLICT (proposal_id) WHERE status='pending' DO NOTHING`,
-      [newId('acc'), p.id, p.task_id, summary, JSON.stringify(p.task_evidence ?? null), now])
-    if ((r.rowCount ?? 0) > 0) created++
+      [accId, p.id, p.task_id, summary, JSON.stringify(p.task_evidence ?? null), now])
+    if ((r.rowCount ?? 0) > 0) {
+      created++
+      deps.hub.analytics?.recordAcceptanceCreated({ acceptanceId: accId, proposalId: p.id, taskId: p.task_id, summary, createdAt: now })
+    }
   }
   if (created > 0) inboxBus.emit()
   return created
@@ -257,12 +291,14 @@ export async function decideAcceptance(deps: DecideProposalDeps, id: string, inp
     await deps.db.query(`UPDATE acceptances SET status='accepted', decided_by='user', decided_at=$2, decision_note=$3 WHERE id=$1`, [id, now, note === '' ? null : note])
     await deps.db.query(`UPDATE proposals SET status='done', updated_at=$2 WHERE id=$1`, [prop.id, now])
     deps.events?.emit({ kind: 'task_done', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" accepted by the user; delivery reviewed${note !== '' ? `. User's reply: ${note}` : ''}`.slice(0, 1_000) })
+    deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'accept', by: 'user', note: note === '' ? null : note, at: now })
   } else {
     if (prop.task_id !== null) await deps.db.query(`UPDATE tasks SET state='failed', updated_at=$2 WHERE id=$1`, [prop.task_id, now])
     const why = (note !== '' ? note : (input.reason ?? '')).slice(0, 2000)
     await deps.db.query(`UPDATE acceptances SET status='rejected', decided_by='user', decided_at=$2, reason=$3, decision_note=$4 WHERE id=$1`, [id, now, why, note === '' ? null : note])
     await deps.db.query(`UPDATE proposals SET status='failed', rejection_reason=$2, updated_at=$3 WHERE id=$1`, [prop.id, why, now])
     deps.events?.emit({ kind: 'task_failed', ...(prop.task_id !== null ? { taskId: prop.task_id } : {}), summary: `proposal ${prop.id} "${prop.title}" was rejected at delivery: ${why.slice(0, 300)}`.slice(0, 1_000) })
+    deps.hub.analytics?.recordAcceptanceDecision({ acceptanceId: id, proposalId: prop.id, taskId: prop.task_id, action: 'reject', by: 'user', note: note === '' ? null : note, reason: why === '' ? null : why, at: now })
   }
   inboxBus.emit()
   return { ok: true }

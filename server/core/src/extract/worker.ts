@@ -405,6 +405,7 @@ export class ExtractionWorker {
       if (!useful) {
         await this.recordRun(win.id, 'screen', screen.model, screen.tokensIn, screen.tokensOut, 'skipped', undefined, started)
         await completeWindow(db, win.id, 'skipped', {}, now)
+        this.d.hub.analytics?.recordWindowOutcome({ windowId: win.id, sourceId: win.source_id, state: 'skipped', reason: 'pre-screen: not useful', at: now })
         return { candidates: 0, proposals: 0, autoApplied: 0 }
       }
       await this.recordRun(win.id, 'screen', screen.model, screen.tokensIn, screen.tokensOut, 'skipped', undefined, started)
@@ -413,6 +414,14 @@ export class ExtractionWorker {
     const reply = await llm.json(buildExtractMessages(packet))
     const drafts = candidatesOf(reply.json)
     const inserted = await insertCandidates({ db, sourceId: win.source_id, windowId: win.id, sourceKind: sourceRow.kind, events, structure, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), ...(this.d.log ? { log: this.d.log } : {}), now: this.now }, drafts)
+    this.d.hub.analytics?.recordCandidatesInserted({
+      sourceId: win.source_id,
+      sourceKind: sourceRow.kind,
+      windowId: win.id,
+      inserted: inserted.inserted,
+      rejectedReasons: inserted.reasons,
+      alreadyStored: inserted.alreadyStored,
+    })
     let proposals = 0, autoApplied = 0
     const policy = await loadPolicy(db, win.source_id)
     const autoToday = await autoAppliedToday(db, win.source_id, now)
@@ -434,11 +443,18 @@ export class ExtractionWorker {
       const level = resolveLevel(policy, facts, autoToday + autoApplied)
       if (level.level === 'auto_append' || level.level === 'auto_all') {
         const applied = await applyCandidate({ db, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), ...(this.d.log ? { log: this.d.log } : {}), ...(this.d.emit ? { emit: this.d.emit } : {}), now: this.now }, row)
-        if (applied.ok) { await markCandidate(db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, this.now()); autoApplied++ }
+        if (applied.ok) {
+          const appliedAt = this.now()
+          await markCandidate(db, row.id, { status: 'applied', by: 'system', changesetId: applied.changesetId, reason: `${level.level} 自动写入` }, appliedAt)
+          this.d.hub.analytics?.recordCandidateDecision({ candidateId: row.id, kind: row.kind, action: 'auto_apply', by: 'system', reason: `${level.level} 自动写入`, changesetId: applied.changesetId, policyLevel: level.level, at: appliedAt })
+          autoApplied++
+        }
       }
     }
     await this.recordRun(win.id, 'extract', reply.model, reply.tokensIn, reply.tokensOut, inserted.inserted.length > 0 ? 'candidates' : 'none', undefined, started)
-    await completeWindow(db, win.id, 'done', {}, this.now())
+    const doneAt = this.now()
+    await completeWindow(db, win.id, 'done', {}, doneAt)
+    this.d.hub.analytics?.recordWindowOutcome({ windowId: win.id, sourceId: win.source_id, state: 'done', acceptedCandidates: inserted.inserted.length, autoApplied, at: doneAt })
     return { candidates: inserted.inserted.length, proposals, autoApplied }
   }
 
@@ -461,13 +477,44 @@ export class ExtractionWorker {
       const a = list.find((x) => x.candidateId === row.id) ?? list[0]
       if (a === undefined) { await markCandidate(db, row.id, { status: 'needs_review', by: 'system', reason: '评估结果为空' }, this.now()); return false }
       if (!a.feasible) {
-        await this.todoFromTask(row, a.reason, structure)
-        await markCandidate(db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${a.reason}`.slice(0, 2000) }, this.now())
+        const derivedTodoId = await this.todoFromTask(row, a.reason, structure)
+        const at = this.now()
+        await markCandidate(db, row.id, { status: 'superseded', by: 'system', reason: `总管判断做不了：${a.reason}`.slice(0, 2000) }, at)
+        this.d.hub.analytics?.recordTaskCandidateResolution({
+          candidateId: row.id,
+          disposition: derivedTodoId ? 'converted_to_todo_pending' : 'infeasible_discarded',
+          rawStatus: 'superseded',
+          summary: a.reason,
+          derivedTodoCandidateId: derivedTodoId ?? null,
+          actorKind: 'system',
+          at,
+        })
         return false
       }
-      const proposal = await createProposal(db, { candidate: row, assessment: a, evidence: row.evidence }, this.now(), { push: this.d.hub.push })
+      const propAt = this.now()
+      const proposal = await createProposal(db, { candidate: row, assessment: a, evidence: row.evidence }, propAt, { push: this.d.hub.push })
       if (proposal === undefined) { await markCandidate(db, row.id, { status: 'needs_review', by: 'system', reason: '提案不完整' }, this.now()); return false }
-      await markCandidate(db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, this.now())
+      await markCandidate(db, row.id, { status: 'approved', by: 'system', proposalId: proposal.id, reason: '已生成提案' }, propAt)
+      this.d.hub.analytics?.recordProposalCreated({
+        proposalId: proposal.id,
+        candidateId: row.id,
+        title: proposal.title,
+        risk: proposal.risk,
+        target: proposal.target as unknown as Record<string, unknown>,
+        sideEffects: proposal.side_effects,
+        evidence: row.evidence,
+        createdAt: propAt,
+        actorKind: 'system',
+      })
+      this.d.hub.analytics?.recordTaskCandidateResolution({
+        candidateId: row.id,
+        disposition: 'converted_to_proposal',
+        rawStatus: 'approved',
+        summary: a.reason,
+        proposalId: proposal.id,
+        actorKind: 'system',
+        at: propAt,
+      })
       return true
     } catch (e) {
       const code = e instanceof LlmError ? e.code : 'E_INTERNAL'
@@ -478,18 +525,29 @@ export class ExtractionWorker {
   }
 
   /** Anywhere said no → turn the task candidate into an "add to todo" candidate. */
-  private async todoFromTask(row: CandidateRow, reason: string, structure?: Awaited<ReturnType<typeof loadStructure>>): Promise<void> {
+  private async todoFromTask(row: CandidateRow, reason: string, structure?: Awaited<ReturnType<typeof loadStructure>>): Promise<string | undefined> {
     const s = structure ?? await loadStructure(this.d.db, {})
     const payload = row.payload as { goal?: string; doneWhen?: string[] }
     const chosen = pickTodoDoc(s, {})
-    if (chosen === undefined) return
+    if (chosen === undefined) return undefined
     const draft = {
       kind: 'todo' as const, title: row.title, confidence: row.confidence, evidence: row.evidence,
       target: { path: chosen.path, section: chosen.section, base_revision: 0 },
       line: { text: (row.title + (payload.goal !== undefined && payload.goal !== row.title ? `：${payload.goal.slice(0, 120)}` : '')).slice(0, 500) },
       why: reason.slice(0, 200),
     }
-    await insertCandidates({ db: this.d.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure: s, verifyEvidence: false, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), now: this.now }, [draft])
+    const ins = await insertCandidates({ db: this.d.db, sourceId: row.source_id, windowId: row.window_id ?? '', sourceKind: 'task', events: [], structure: s, verifyEvidence: false, ...(this.d.tokenize ? { tokenize: this.d.tokenize } : {}), now: this.now }, [draft])
+    if (ins.inserted.length > 0) {
+      this.d.hub.analytics?.recordCandidatesInserted({
+        sourceId: row.source_id,
+        sourceKind: 'task',
+        windowId: row.window_id,
+        originKind: 'derived_from_task',
+        parentCandidateId: row.id,
+        inserted: ins.inserted,
+      })
+    }
+    return ins.inserted[0]?.id
   }
 
   /** Process task candidates that were left pending (e.g. after a failed assessment or a restart). */

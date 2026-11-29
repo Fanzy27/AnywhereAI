@@ -877,10 +877,12 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       const { task } = await taskStore.accept(id, b.evidence ?? ['user accepted from inbox'], b.result)
       chief?.events.emit({ kind: 'task_done', taskId: task.id, summary: `task ${task.id} "${task.title}" accepted by user`, ...(task.result ? { replySummary: task.result.slice(0, 1_000) } : {}) })
       if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+      hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'accept', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
       return { task, decision: 'accept' }
     }
     const { task } = await taskStore.update(id, { state: 'running', ...(b.result !== undefined ? { result: b.result } : {}) })
     if (b.notification_id !== undefined) await hub.notifications?.read(b.notification_id)
+    hub.analytics?.recordTaskReviewDecision({ taskId: task.id, title: task.title, decision: 'reject', note: b.result ?? null, notificationId: b.notification_id, sessionIds: task.sessionIds })
     return { task, decision: 'reject' }
   })
   if (taskStore !== undefined) {

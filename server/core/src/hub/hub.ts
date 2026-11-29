@@ -108,6 +108,8 @@ export class Hub {
   sseReplay: import('./sse-replay.ts').SseReplayStore | undefined
   /** Bidirectional external calendar sync service (ICS / CalDAV / Feishu). */
   calendarSync: import('../calendar-sync/service.ts').CalendarSyncService | undefined
+  /** Background traceable usage analytics (no UI entry; fail-open). */
+  analytics: import('../analytics/service.ts').AnalyticsService | undefined
 
   constructor(d: HubDeps) {
     this.db = d.db; this.log = d.log; this.cfg = d.cfg; this.auth = d.auth; this.store = d.store; this.fanout = d.fanout; this.serverVersion = d.serverVersion
@@ -416,7 +418,17 @@ export class Hub {
       const meta: SessionMeta = { ...res.session, writes, permissionMode, ...(input.worker === true ? { worker: true } : {}), ...(input.engineRef && !res.session.engineRef ? { engineRef: input.engineRef } : {}), ...(input.cwd && !res.session.cwd ? { cwd: input.cwd } : {}),
         ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}), ...(input.privacy ? { privacy: input.privacy } : {}), ...(input.title ? { titleSource: 'user' as const } : {}) }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
-      return { session: await this.store.upsertSession(input.deviceId, meta, mirror) }
+      const saved = await this.store.upsertSession(input.deviceId, meta, mirror)
+      this.analytics?.recordSessionLifecycle({
+        eventType: 'session.opened',
+        actorKind: input.startedBy === 'chief' ? 'chief' : input.startedBy === 'you' ? 'user' : 'system',
+        sessionId: saved.id,
+        deviceId: input.deviceId,
+        agentId: input.agentId,
+        taskId: input.taskId,
+        payload: { mode: input.mode, writes, permissionMode, worker: input.worker === true, model: input.model ?? null, effort: input.effort ?? null },
+      })
+      return { session: saved }
     } catch (e) {
       // outcome unknown: the session may exist on the device, so keep its lease; otherwise nothing was created and the lease must not linger
       if (writes && !(e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN')) await this.releaseOnDevice(input.deviceId, sessionId, 'manual')
@@ -614,6 +626,14 @@ export class Hub {
 
     const meta = (await this.store.getMeta(opened.session.id)) ?? opened.session
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
+    this.analytics?.recordSessionLifecycle({
+      eventType: 'session.imported',
+      actorKind: 'user',
+      sessionId: meta.id,
+      deviceId: input.deviceId,
+      agentId: input.agentId,
+      payload: { importedEvents, sourceStore: input.sourceStore ?? null },
+    })
     return { session: meta, importedEvents, duplicates, truncated, alreadyImported: false }
   }
 
@@ -705,6 +725,14 @@ export class Hub {
     await this.copyForkTimeline(sourceId, opened.session.id, upToAt)
     const meta = (await this.store.getMeta(opened.session.id))!
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
+    this.analytics?.recordSessionLifecycle({
+      eventType: 'session.forked',
+      actorKind: 'user',
+      sessionId: meta.id,
+      deviceId,
+      agentId: s.agent_id,
+      payload: { sourceSessionId: sourceId, upToAt: upToAt ?? null },
+    })
     return { session: meta }
   }
 
@@ -979,6 +1007,14 @@ export class Hub {
     if (s.writes) {
       if (await this.releaseOnDevice(s.device_id, sessionId, 'session_ended')) await this.store.releaseWrites(sessionId, 'session_ended')
     }
+    this.analytics?.recordSessionLifecycle({
+      eventType: 'session.stopped',
+      actorKind: 'user',
+      sessionId,
+      deviceId: s.device_id,
+      agentId: s.agent_id,
+      payload: { dropQueue, reason: reason ?? null, stopped: r.stopped },
+    })
     return r
   }
 
@@ -1098,6 +1134,14 @@ export class Hub {
     if (r.archived) {
       if (s.writes) await this.releaseOnDevice(s.device_id, sessionId, 'archived')
       await this.store.archive(sessionId)
+      this.analytics?.recordSessionLifecycle({
+        eventType: 'session.archived',
+        actorKind: s.worker === true ? 'system' : 'user',
+        sessionId,
+        deviceId: s.device_id,
+        agentId: s.agent_id,
+        payload: { worker: s.worker === true },
+      })
     }
     return { archived: r.archived }
   }
@@ -1203,6 +1247,17 @@ export class Hub {
       }
       const result = { accepted: res.accepted, ...(reply ? { reply } : {}) }
       if (input.idempotencyKey) await this.db.query(`UPDATE answer_ledger SET status='acked', result=$3, updated_at=$4 WHERE session_id=$1 AND idempotency_key=$2`, [sessionId, input.idempotencyKey, JSON.stringify(result), Date.now()])
+      this.analytics?.recordSessionAnswer({
+        sessionId,
+        requestId: input.requestId,
+        by: input.by,
+        decision: input.decision,
+        optionId: input.optionId,
+        answers,
+        message: input.message,
+        replyDelivery: reply,
+        at: Date.now(),
+      })
       return result
     } catch (e) {
       const unknown = e instanceof ProtocolError && e.code === 'E_OUTCOME_UNKNOWN'

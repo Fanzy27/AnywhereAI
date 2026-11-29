@@ -104,8 +104,25 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const { human } = await auth(req, { write: true, scope: 'write' })
     const body = parse(CommitInputSchema, req.body)
     if (!human && body.session === SYSTEM_SESSION) throw new ProtocolError('E_FORBIDDEN', 'the system session is reserved for client and admin tokens')
-    const result = await commit({ ...body, source: human ? 'human' : 'agent', docScope: [] }, deps)
-    if (!result.ok) void reply.status(FAIL_STATUS[result.code])
+    const source = human ? 'human' : 'agent'
+    const result = await commit({ ...body, source, docScope: [] }, deps)
+    if (!result.ok) {
+      void reply.status(FAIL_STATUS[result.code])
+      const touchedPaths = [...body.writes.map((w) => w.path), ...body.deletes.map((del) => del.path)]
+      const issueCodes = result.issues.flatMap((x) => x.issues.map((i) => i.code))
+      if (result.code === 'E_APPROVAL_REQUIRED') {
+        d.hub.analytics?.recordDocApprovalRequired({ session: body.session, paths: result.approvalPaths ?? touchedPaths, source })
+      }
+      d.hub.analytics?.recordDocCommitFailed({ source, session: body.session, code: result.code, paths: touchedPaths, issueCodes })
+    } else if (result.changeset_id !== undefined) {
+      d.hub.analytics?.recordDocCommit({
+        source,
+        session: body.session,
+        changesetId: result.changeset_id,
+        paths: result.revisions.map((r) => r.path),
+        withApprovalToken: body.approvalToken !== undefined,
+      })
+    }
     return result
   })
 
@@ -116,6 +133,7 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const b = parse(RevertBody, req.body ?? {})
     const r = await revert(changeset_id, b.session, deps)
     if (!r.ok) void reply.status(r.code === 'E_NOT_FOUND' ? 404 : 409)
+    else d.hub.analytics?.recordDocReverted({ revertedChangesetId: changeset_id, newChangesetId: r.changeset_id, session: b.session, paths: r.revisions.map((x) => x.path) })
     return r
   })
 
@@ -164,7 +182,9 @@ export async function registerDocRoutes(app: FastifyInstance, d: DocRoutesDeps):
     const { human } = await auth(req, { write: true, scope: 'write' })
     humanOnly(human, 'minting approvals')
     const b = parse(ApprovalBody, req.body)
-    return approvals.mint(b.session, b.items, b.ttlSeconds * 1000)
+    const minted = approvals.mint(b.session, b.items, b.ttlSeconds * 1000)
+    d.hub.analytics?.recordDocApprovalGranted({ session: b.session, paths: b.items.map((i) => i.path) })
+    return minted
   })
 
   // Scoped Obsidian importer plugin with 25 MiB body limit (registered before /api/v1/docs/*)
