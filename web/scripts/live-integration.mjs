@@ -14,7 +14,7 @@ const load = async (rel) => {
   const out = await build({ entryPoints: [fileURLToPath(new URL(rel, import.meta.url))], bundle: true, format: 'esm', write: false, platform: 'node', logLevel: 'silent' })
   return import('data:text/javascript;base64,' + Buffer.from(out.outputFiles[0].text).toString('base64'))
 }
-const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts'), ATT = await load('../src/lib/api/attachments.ts'), AUT = await load('../src/lib/api/autonomy.ts'), EXT = await load('../src/lib/api/extraction.ts')
+const C = await load('../src/lib/api/client.ts'), S = await load('../src/lib/api/stream.ts'), P = await load('../src/lib/api/protocol.ts'), T = await load('../src/lib/api/timeline.ts'), F = await load('../src/lib/agentEvents.ts'), D = await load('../src/lib/api/docBackend.ts'), ATT = await load('../src/lib/api/attachments.ts'), AUT = await load('../src/lib/api/autonomy.ts'), EXT = await load('../src/lib/api/extraction.ts'), CMD = await load('../src/features/command/commandModel.ts'), WD = await load('../src/lib/api/weeklyDigest.ts')
 const proto = await P.loadProtocol()
 const Nav = await load('../../packages/docs/src/navDoc.ts')
 
@@ -271,6 +271,49 @@ try {
   const extInbox = EXT.parseExtractionInbox(await web.get('/api/v1/extraction/inbox'))
   assert.ok(Array.isArray(extInbox.confirmations))
   ok('Iteration 3: autonomy/summary + per-device/agent chief-tier + E_FORBIDDEN + extraction/inbox confirmations')
+
+  // Iteration 6: global search, batch-decide, and weekly digest + export/revert
+  const iter6Doc = await http.commit({
+    path: 'knowledge/iter6-search-probe',
+    body: `---\ntype: note\ncreated: 2026-11-18\n---\n\n# Iter6 Search Probe\n\n## 核心结论\nUnique iter6_global_anchor_phrase.\n`,
+    lang: 'zh',
+  })
+  assert.equal(iter6Doc.ok, true)
+  const sealedIter6 = await http.commit({
+    path: 'sealed/iter6-secret',
+    body: `---\ntype: note\ncreated: 2026-11-18\nzone: sealed\n---\n\n# Iter6 Sealed\n\niter6_global_anchor_phrase sealed.\n`,
+    lang: 'zh',
+  })
+  assert.equal(sealedIter6.ok, true)
+
+  const gRes = await CMD.globalSearch('iter6_global_anchor_phrase', { limitPerType: 8 }, web)
+  assert.ok(gRes.docs.some((d) => d.path === 'knowledge/iter6-search-probe'))
+  assert.equal(gRes.docs.some((d) => d.path === 'sealed/iter6-secret'), false)
+  assert.ok(['hybrid', 'fts', 'substring'].includes(gRes.docsMode))
+  ok('Iteration 6: GET /api/v1/search/global returns non-sealed docs and excludes sealed/')
+
+  await assert.rejects(
+    webRo.post('/api/v1/candidates/batch-decide', { ids: ['cand_missing_1'], action: 'approve' }),
+    (e) => e instanceof C.ApiError && e.code === 'E_FORBIDDEN',
+  )
+  const batchMissing = EXT.parseCandidateBatchResponse(
+    await web.post('/api/v1/candidates/batch-decide', { ids: ['cand_missing_1'], action: 'approve', allowDocPatchAppend: true }),
+  )
+  assert.equal(batchMissing.failedCount, 1)
+  assert.equal(batchMissing.results[0]?.error?.code, 'E_NOT_FOUND')
+  ok('Iteration 6: POST /api/v1/candidates/batch-decide enforces write scope & returns per-item results')
+
+  const wdBefore = await WD.fetchWeeklyDigest({ days: 7 }, web)
+  assert.ok(wdBefore.summary.docsTouched >= 1)
+  assert.equal(wdBefore.recentHighlights.some((h) => h.paths.some((p) => p.startsWith('sealed/'))), false)
+  const wdExp = await WD.exportWeeklyDigest({ days: 7, lang: 'zh' }, web)
+  assert.equal(wdExp.ok, true)
+  assert.ok(wdExp.path.startsWith('journal/'))
+  if (wdExp.changesetId) {
+    const rev = await http.revert(wdExp.changesetId)
+    assert.equal(rev.ok, true)
+  }
+  ok('Iteration 6: GET /api/v1/digest/weekly & POST /api/v1/digest/weekly/export + revert')
 
   ws.close()
   console.log(`\n${n} integration checks passed`)

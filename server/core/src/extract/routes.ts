@@ -5,7 +5,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { ProtocolError, issuesOf, Id, CandidateDecision, ProposalDecision, type JsonValue } from '@anywhereai/protocol'
+import { ProtocolError, issuesOf, Id, CandidateDecision, CandidateBatchDecision, ProposalDecision, type JsonValue } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
 import type { Log } from '../util/logger.ts'
 import { requireScope } from '../auth/service.ts'
@@ -15,7 +15,7 @@ import { getDoc } from '../docs/query.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
 import type { DocEventSink } from '../docs/types.ts'
 import { applyPatch, appendTodoLine, renderDiff } from './patch.ts'
-import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate, renderCreatedDocPatch } from './candidates.ts'
+import { listCandidates, getCandidate, viewOf, markCandidate, applyCandidate, batchDecideCandidates, renderCreatedDocPatch } from './candidates.ts'
 import { windowStats, retryWindow } from './windows.ts'
 import { closePendingTail } from './windows.ts'
 import { loadPolicy, savePolicy } from './policy.ts'
@@ -114,6 +114,15 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
       }
     }
     return { candidate: viewOf(row), preview }
+  })
+
+  app.post('/api/v1/candidates/batch-decide', async (req) => {
+    await client(req, true)
+    const body = parse(CandidateBatchDecision, req.body ?? {})
+    return batchDecideCandidates(
+      { db: hub.db, ...(d.tokenize !== undefined ? { tokenize: d.tokenize } : {}), log, ...(d.emit !== undefined ? { emit: d.emit } : {}) },
+      body,
+    )
   })
 
   app.post('/api/v1/candidates/:id/decide', async (req) => {

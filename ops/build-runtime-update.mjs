@@ -1,11 +1,11 @@
 // Own incremental payload: update a runtime whose pinned dependencies are already installed.
-import {cpSync,mkdirSync} from 'node:fs'
+import {chmodSync,cpSync,mkdirSync} from 'node:fs'
 import {resolve,join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {build} from '../web/node_modules/esbuild/lib/main.js'
 const platform=fileURLToPath(new URL('../',import.meta.url)),output=resolve(process.argv[2]??'')
 if(!process.argv[2]||output===platform)throw new Error('usage: node ops/build-runtime-update.mjs <temporary output>')
-mkdirSync(output,{recursive:true});cpSync(join(platform,'agents/runtime'),join(output,'runtime'),{recursive:true})
+mkdirSync(output,{recursive:true});chmodSync(output,0o755);cpSync(join(platform,'agents/runtime'),join(output,'runtime'),{recursive:true})
 const target=join(output,'node_modules/@anywhereai/agents');mkdirSync(target,{recursive:true})
 for(const f of ['dist','package.json','cordis.patch.yml'])cpSync(join(platform,'agents',f),join(target,f),{recursive:true})
 await build({entryPoints:[join(platform,'agents/runtime/device.mjs')],outfile:join(output,'runtime/device.mjs'),bundle:true,platform:'node',format:'esm',target:'node24',packages:'external',plugins:[{name:'device-node-entry',setup(b){

@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Activity, type LucideIcon } from 'lucide-react'
-import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Settings, Radio } from '../ui/icons'
+import { CalendarDays, ChevronLeft, Ellipsis, FileText, Inbox, House, MessageCircle, Search, Settings, Radio } from '../ui/icons'
 import { PAGES, useBreakpoint, type PageId } from '../lib/router'
 import { prefetchPage } from '../lib/pagePreload'
 import { useStore } from '../lib/store'
@@ -13,6 +13,8 @@ import { Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
 import { isFullscreen, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
+import { CommandPalette } from '../features/command/CommandPalette'
+import { isImeComposing } from '../features/command/commandModel'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
 import { phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
 
@@ -33,7 +35,9 @@ export function Shell({ page, param, go, children, detail }: {
 }) {
   const bp = useBreakpoint(); const t = useT()
   const windowBar = useWindowBarHost()
-  const { inbox, setCaptureOpen, toasts, dismissToast } = useStore()
+  const { inbox, commandOpen, setCommandOpen, setCaptureOpen, toasts, dismissToast } = useStore()
+  const commandOpenRef = useRef(commandOpen)
+  commandOpenRef.current = commandOpen
   const blocking = inbox.filter((i) => i.urgency === 'blocking').length
   // Live mode: the pending list is hub state (agent questions/approvals) and the shell notifies + badges it, on every page.
   const live = useLiveMode()
@@ -80,9 +84,16 @@ export function Shell({ page, param, go, children, detail }: {
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        if (isImeComposing(e)) return
+        e.preventDefault()
+        setCaptureOpen(false)
+        setCommandOpen(!commandOpenRef.current)
+        return
+      }
       const tag = (e.target as HTMLElement)?.tagName
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); setCaptureOpen(true) }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); setCommandOpen(false); setCaptureOpen(true) }
       else if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
         // A sheet owns the keyboard while it is open: don't switch pages underneath it.
         if (document.querySelector('[role="dialog"]')) return
@@ -91,7 +102,7 @@ export function Shell({ page, param, go, children, detail }: {
       }
     }
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k)
-  }, [go, setCaptureOpen])
+  }, [go, setCaptureOpen, setCommandOpen])
 
   // Badge as primitives (not an element): the memoized nav items then skip re-rendering on every route change.
   const badgeOf = (id: PageId): { n?: number; tone?: 'alert' | 'plain'; dot?: boolean } => {
@@ -117,17 +128,29 @@ export function Shell({ page, param, go, children, detail }: {
           {PHONE_TABS.map((id) => { const n = NAV.find((x) => x.id === id)!; const b = badgeOf(id); return <TabItem key={id} n={n} active={tab === id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
           {(() => { const b = badgeOf('settings'); return <TabItem n={MORE_TAB} active={tab === 'more'} go={() => go('settings')} label={t('nav.more')} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })()}
         </nav>}
-        <Overlays />
+        <Overlays go={go} />
         <Toasts items={toasts} onDismiss={dismissToast} />
       </div></WindowBarProvider>
     )
   }
+
+  const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'
 
   return (
     <WindowBarProvider value={windowBar.value}><div className={cx('app app-compact', page === 'chat' && 'app-chat')}>
       {strip}
       <aside className="sidebar" aria-label={t('shell.nav')}>
         <div className="brand" title="AnywhereAI" aria-hidden><span className="brand-mark"><BrandIcon brand="anywhere" variant="mono" size={18} /></span></div>
+        <button
+          type="button"
+          className="side-item side-search"
+          onClick={() => setCommandOpen(true)}
+          aria-label={t('shell.search')}
+          title={`${t('shell.search')} (${shortcutHint})`}
+        >
+          <Search size={18} strokeWidth={1.8} aria-hidden />
+          <span className="side-label">{t('shell.search')}</span>
+        </button>
         <nav className="side-nav">
           {NAV.filter((n) => n.primary).map((n) => { const b = badgeOf(n.id); return <SideItem key={n.id} n={n} active={page === n.id} go={go} badgeN={b.n} badgeTone={b.tone} badgeDot={b.dot} /> })}
         </nav>
@@ -142,7 +165,7 @@ export function Shell({ page, param, go, children, detail }: {
           {detail}
         </div>
       </div>
-      <Overlays />
+      <Overlays go={go} />
       <Toasts items={toasts} onDismiss={dismissToast} />
     </div></WindowBarProvider>
   )
@@ -292,7 +315,14 @@ const TabItem = memo(function TabItem({ n, active, go, badgeN, badgeTone, badgeD
   )
 })
 
-function Overlays() { return <CaptureSheet /> }
+function Overlays({ go }: { go: (p: PageId, param?: string) => void }) {
+  return (
+    <>
+      <CaptureSheet />
+      <CommandPalette go={go} />
+    </>
+  )
+}
 
 /* ---------------- Quick capture (Postel: accept anything, echo understanding back) ---------------- */
 const parseHint = (text: string, zh: boolean) => {

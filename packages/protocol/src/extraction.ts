@@ -284,6 +284,39 @@ export const CandidateDecision = z.object({
   /** approve todo/doc: optional inline edits made by the user in the card (full replacement payload) */
   payload: z.unknown().optional(),
 })
+export const CandidateBatchDecision = z
+  .object({
+    ids: z.array(Id).min(1).max(25),
+    action: z.enum(['approve', 'reject']),
+    reason: z.string().max(2000).optional(),
+    /** Safety guard: default only 'todo' is batch-approvable; 'doc_patch' is allowed only if op==='append' && !create. */
+    allowDocPatchAppend: z.boolean().default(false),
+    /** Optional: allow rebasing todo append when doc changed externally before batch (default false -> strict E_CONFLICT). */
+    rebaseStaleTodos: z.boolean().default(false),
+  })
+  .strict()
+export type CandidateBatchDecision = z.infer<typeof CandidateBatchDecision>
+
+export const CandidateBatchItemResult = z.object({
+  id: Id,
+  ok: z.boolean(),
+  status: z.enum(['applied', 'rejected', 'skipped', 'failed']),
+  kind: CandidateKind.optional(),
+  changesetId: Id.optional(),
+  targetPath: z.string().max(512).optional(),
+  error: z.object({ code: z.string().min(1).max(64), message: z.string().max(2000) }).optional(),
+})
+export type CandidateBatchItemResult = z.infer<typeof CandidateBatchItemResult>
+
+export const CandidateBatchDecideResponse = z.object({
+  ok: z.boolean(),
+  action: z.enum(['approve', 'reject']),
+  total: z.number().int().min(0),
+  succeededCount: z.number().int().min(0),
+  failedCount: z.number().int().min(0),
+  results: z.array(CandidateBatchItemResult),
+})
+export type CandidateBatchDecideResponse = z.infer<typeof CandidateBatchDecideResponse>
 export const ProposalDecision = z.object({
   action: z.enum(['approve', 'reject', 'defer']),
   reason: z.string().max(2000).optional(),

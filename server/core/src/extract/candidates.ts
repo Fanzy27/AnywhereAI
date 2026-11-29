@@ -6,7 +6,9 @@
 import { createHash } from 'node:crypto'
 import { serializeTodoDetailDoc, todoDetailPath } from '@anywhereai/docs'
 import {
-  CandidateDraft, DocPatchDraft, TodoDraft, type Candidate, type CandidateKind, type DedupeInfo, type EvidenceRef,
+  CandidateDraft, DocPatchDraft, TodoDraft,
+  type Candidate, type CandidateBatchDecideResponse, type CandidateBatchDecision, type CandidateBatchItemResult,
+  type CandidateKind, type DedupeInfo, type EvidenceRef,
 } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { commit } from '../docs/commit.ts'
@@ -257,13 +259,18 @@ export async function getCandidate(db: Db, id: string): Promise<CandidateRow | u
 // ── applying ──────────────────────────────────────────────────────────────────────────────────────────────
 export interface ApplyDeps { db: Db; tokenize?: ((t: string) => string) | undefined; log?: Log | undefined; emit?: DocEventSink | undefined; now?: (() => number) | undefined }
 export type ApplyOutcome = { ok: true; changesetId: string; body: string; diff: { added: string[]; removed: string[] } } | { ok: false; code: string; message: string; hint: string }
+export interface ApplyCandidateOpts {
+  batchLatestRev?: Map<string, { base: number; next: number }> | undefined
+  rebaseStaleTodo?: boolean | undefined
+}
 
 /** Apply an approved doc_patch / todo candidate through the single commit pipeline. */
-export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promise<ApplyOutcome> {
+export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: ApplyCandidateOpts): Promise<ApplyOutcome> {
   const payload = row.payload
   const now = deps.now ?? Date.now
   const docDeps = { db: deps.db, ...(deps.log ? { log: deps.log } : {}), ...(deps.tokenize ? { tokenize: deps.tokenize } : {}), ...(deps.emit ? { emit: deps.emit } : {}), now }
   let path: string, body: string, before: string
+  let currentRev: number | null = null
   const extraWrites: { path: string; body: string; base_revision: number }[] = []
   if (row.kind === 'doc_patch') {
     const d = DocPatchDraft.safeParse(payload)
@@ -278,6 +285,10 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
       if (!rendered.ok) return { ok: false, code: rendered.issue.code, message: rendered.issue.message, hint: rendered.issue.hint }
       path = t.path; before = ''; body = rendered.body
     } else {
+      if (current.agent_access !== undefined && current.agent_access !== 'open') {
+        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+      }
+      currentRev = current.revision
       path = t.path; before = current.body
       const res = applyPatch(current.body, t, d.data.patch)
       if (!res.ok) return { ok: false, code: res.issue.code, message: res.issue.message, hint: res.issue.hint }
@@ -291,6 +302,10 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
     if (forbidden !== undefined) return { ok: false, code: 'E_CANDIDATE_TARGET', message: forbidden, hint: '这类文档不能由监控员写' }
     const current = await getDoc(deps.db, path)
     if (current === null) return { ok: false, code: 'E_DOC_NOT_FOUND', message: '目标待办文档不存在', hint: '重新分析这一窗' }
+    if (current.agent_access !== undefined && current.agent_access !== 'open') {
+      return { ok: false, code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+    }
+    currentRev = current.revision
     before = current.body
     const quotes = row.evidence.map((e) => e.quote?.trim()).filter((q): q is string => Boolean(q))
     const noteParts = [
@@ -306,6 +321,9 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
     }
     if (detailDoc && forbiddenTarget(detailDoc) === undefined) {
       const existingDetail = await getDoc(deps.db, detailDoc)
+      if (existingDetail && existingDetail.agent_access !== undefined && existingDetail.agent_access !== 'open') {
+        return { ok: false, code: 'E_CANDIDATE_TARGET', message: '关联详情文档对 Agent/监控员设为只读或屏蔽', hint: '请先在文档权限设置中恢复为 open' }
+      }
       const detailBody = serializeTodoDetailDoc({
         title: d.data.line.text,
         todoDocPath: path,
@@ -326,14 +344,235 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow): Promis
   } else {
     return { ok: false, code: 'E_CANDIDATE_TARGET', message: 'task 候选不走文档写入', hint: 'task 候选应当生成提案' }
   }
-  const base = (payload.target as { base_revision?: number } | undefined)?.base_revision ?? 0
+  const storedBase = (payload.target as { base_revision?: number } | undefined)?.base_revision ?? 0
+  let base = storedBase
+  if (currentRev !== null) {
+    const chain = opts?.batchLatestRev?.get(path)
+    if (chain !== undefined && chain.base === storedBase && currentRev === chain.next) {
+      base = chain.next
+    } else if (opts?.rebaseStaleTodo === true && row.kind === 'todo' && storedBase > 0 && currentRev > storedBase) {
+      base = currentRev
+    }
+  }
   const committed = await commit({ session: 'extract', lang: 'zh', source: 'human', writes: [...extraWrites, { path, body, base_revision: base }], description: `监控员：${row.title.slice(0, 300)}` }, docDeps)
   if (!committed.ok) {
     const first = committed.issues[0]?.issues[0]
     return { ok: false, code: committed.code, message: first?.expected ?? '文档写入被拒绝', hint: first?.fix ?? '重新读取文档后再试' }
   }
   if (committed.changeset_id === undefined) return { ok: false, code: 'E_CONFLICT', message: '内容与现有文档相同，未产生修改', hint: '忽略即可' }
+  if (opts?.batchLatestRev) {
+    const revEntry = committed.revisions.find((r) => r.path === path)
+    if (revEntry) {
+      const prevChain = opts.batchLatestRev.get(path)
+      opts.batchLatestRev.set(path, { base: prevChain ? prevChain.base : storedBase, next: revEntry.revision })
+    }
+  }
   return { ok: true, changesetId: committed.changeset_id, body, diff: renderDiff(before, body) }
+}
+
+/**
+ * Batch triage (`POST /api/v1/candidates/batch-decide`):
+ * Deduplicates IDs preserving order, enforces strict low-risk allowlists on approve,
+ * executes sequentially with intra-batch `base_revision` chaining, and returns per-item
+ * reconciliation without ever swallowing partial failures.
+ */
+export async function batchDecideCandidates(
+  deps: ApplyDeps,
+  input: CandidateBatchDecision,
+): Promise<CandidateBatchDecideResponse> {
+  const now = deps.now ?? Date.now
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const id of input.ids) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+
+  const batchLatestRev = new Map<string, { base: number; next: number }>()
+  const results: CandidateBatchItemResult[] = []
+
+  for (const id of ids) {
+    try {
+      const row = await getCandidate(deps.db, id)
+      if (row === undefined) {
+        results.push({ id, ok: false, status: 'failed', error: { code: 'E_NOT_FOUND', message: 'candidate not found' } })
+        continue
+      }
+
+      if (input.action === 'reject') {
+        if (!['pending', 'needs_review'].includes(row.status)) {
+          results.push({
+            id,
+            ok: false,
+            status: 'skipped',
+            kind: row.kind,
+            error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${row.status}` },
+          })
+          continue
+        }
+        await markCandidate(deps.db, id, { status: 'rejected', by: 'user', reason: input.reason ?? '' }, now())
+        results.push({ id, ok: true, status: 'rejected', kind: row.kind })
+        continue
+      }
+
+      // action === 'approve': strictly pending-only
+      if (row.status !== 'pending') {
+        results.push({
+          id,
+          ok: false,
+          status: 'skipped',
+          kind: row.kind,
+          error: { code: 'E_CANDIDATE_DECIDED', message: `candidate is ${row.status}` },
+        })
+        continue
+      }
+
+      if (row.kind === 'task') {
+        results.push({
+          id,
+          ok: false,
+          status: 'failed',
+          kind: 'task',
+          error: { code: 'E_CANDIDATE_TARGET', message: 'task candidates require proposal assessment and cannot be batch-approved' },
+        })
+        continue
+      }
+
+      let targetPath: string | undefined
+      if (row.kind === 'doc_patch') {
+        const parsed = DocPatchDraft.safeParse(row.payload)
+        if (!parsed.success) {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'doc_patch',
+            error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
+          })
+          continue
+        }
+        targetPath = parsed.data.target.path
+        if (!input.allowDocPatchAppend || parsed.data.patch.op !== 'append' || parsed.data.target.create === true) {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'doc_patch',
+            targetPath,
+            error: { code: 'E_CANDIDATE_TARGET', message: 'only non-create doc_patch append is allowed in batch mode when allowDocPatchAppend=true' },
+          })
+          continue
+        }
+        const forbidden = forbiddenTarget(targetPath)
+        if (forbidden !== undefined) {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'doc_patch',
+            targetPath,
+            error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
+          })
+          continue
+        }
+        const doc = await getDoc(deps.db, targetPath)
+        if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'doc_patch',
+            targetPath,
+            error: { code: 'E_CANDIDATE_TARGET', message: '目标文档对 Agent/监控员设为只读或屏蔽' },
+          })
+          continue
+        }
+      } else if (row.kind === 'todo') {
+        const parsed = TodoDraft.safeParse(row.payload)
+        if (!parsed.success) {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'todo',
+            error: { code: 'E_CANDIDATE_TARGET', message: '候选内容不完整' },
+          })
+          continue
+        }
+        targetPath = parsed.data.target.path
+        const forbidden = forbiddenTarget(targetPath)
+        if (forbidden !== undefined) {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'todo',
+            targetPath,
+            error: { code: 'E_CANDIDATE_TARGET', message: forbidden },
+          })
+          continue
+        }
+        const doc = await getDoc(deps.db, targetPath)
+        if (doc !== null && doc.agent_access !== undefined && doc.agent_access !== 'open') {
+          results.push({
+            id,
+            ok: false,
+            status: 'failed',
+            kind: 'todo',
+            targetPath,
+            error: { code: 'E_CANDIDATE_TARGET', message: '目标待办文档对 Agent/监控员设为只读或屏蔽' },
+          })
+          continue
+        }
+      }
+
+      const applied = await applyCandidate(deps, row, {
+        batchLatestRev,
+        rebaseStaleTodo: input.rebaseStaleTodos,
+      })
+      if (!applied.ok) {
+        results.push({
+          id,
+          ok: false,
+          status: 'failed',
+          kind: row.kind,
+          ...(targetPath !== undefined ? { targetPath } : {}),
+          error: { code: applied.code, message: applied.message },
+        })
+        continue
+      }
+
+      await markCandidate(deps.db, id, { status: 'applied', by: 'user', changesetId: applied.changesetId }, now())
+      results.push({
+        id,
+        ok: true,
+        status: 'applied',
+        kind: row.kind,
+        changesetId: applied.changesetId,
+        ...(targetPath !== undefined ? { targetPath } : {}),
+      })
+    } catch (err) {
+      results.push({
+        id,
+        ok: false,
+        status: 'failed',
+        error: { code: 'E_INTERNAL', message: err instanceof Error ? err.message : 'unexpected error' },
+      })
+    }
+  }
+
+  const succeededCount = results.filter((r) => r.ok).length
+  const failedCount = results.length - succeededCount
+  return {
+    ok: failedCount === 0,
+    action: input.action,
+    total: results.length,
+    succeededCount,
+    failedCount,
+    results,
+  }
 }
 
 /** Schema-compliant new-document skeleton for a template, aligned with `@anywhereai/docs` FIXED_SECTIONS. */

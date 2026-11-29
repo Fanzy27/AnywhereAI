@@ -5,7 +5,7 @@
 export type WidgetSize = 'sm' | 'md'
 export type WidgetId =
   | 'schedule' | 'todos' | 'inbox' | 'agents' | 'projects'
-  | 'recent_docs' | 'capture' | 'calendar' | 'week_stats' | 'pinned' | 'running'
+  | 'recent_docs' | 'capture' | 'calendar' | 'week_stats' | 'weekly_digest' | 'pinned' | 'running'
 
 export type Density = 'compact' | 'normal' | 'relaxed'
 export type Accent = 'default' | 'warm' | 'cool'
@@ -71,8 +71,9 @@ export const WIDGET_SPECS: WidgetSpec[] = [
   { id: 'recent_docs', core: true, title: { zh: '最近文档', en: 'Recent docs' }, defaultSize: 'md', defaultOn: true,  settings: { limit: int(1, 20, 4) }, does: { zh: '最近改动的文档', en: 'Recently changed documents' } },
   { id: 'capture',     core: true, title: { zh: '快速记录', en: 'Quick capture' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '快速记录一条想法', en: 'Quick capture box' } },
   { id: 'calendar',    core: true, title: { zh: '日历', en: 'Calendar' }, defaultSize: 'sm', defaultOn: true,  settings: {},                       does: { zh: '迷你月历', en: 'Mini month calendar' } },
-  { id: 'week_stats',  core: true, title: { zh: '本周统计', en: 'Week' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '本周日程 / 待办 / 完成统计', en: 'This week: events, todos, done' } },
-  { id: 'pinned',      core: true, title: { zh: '常用', en: 'Pinned' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '置顶的常用入口', en: 'Pinned shortcuts' } },
+  { id: 'week_stats',    core: true, title: { zh: '本周统计', en: 'Week' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '本周日程 / 待办 / 完成统计', en: 'This week: events, todos, done' } },
+  { id: 'weekly_digest', core: true, title: { zh: '本周沉淀与信源', en: 'Weekly digest' }, defaultSize: 'sm', defaultOn: true, settings: {},              does: { zh: '本周 AI 沉淀摘要与失联信源提醒', en: 'What AI settled this week and silent source alerts' } },
+  { id: 'pinned',        core: true, title: { zh: '常用', en: 'Pinned' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '置顶的常用入口', en: 'Pinned shortcuts' } },
   { id: 'running',     core: true, title: { zh: '任务进度', en: 'Tasks' }, defaultSize: 'sm', defaultOn: false, settings: {},                       does: { zh: '进行中的任务进度', en: 'Progress of running tasks' } },
 ]
 export const WIDGET_IDS: WidgetId[] = WIDGET_SPECS.map((w) => w.id)

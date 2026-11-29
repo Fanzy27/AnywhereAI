@@ -27,7 +27,7 @@ import { BotAvatar, BrandIcon, Button, Dot, EmptyState, IconButton, Overlay, Ske
 import { useTodoLaunch } from '../../lib/todoSessions'
 import { ENGINES, PLATFORM_ENGINE } from '../../lib/agentAdapter'
 import { chatToEvents, estimateTokens, foldEvents, markChiefKickoff, type UserAttachment } from '../../lib/agentEvents'
-import { onPrefill, takePrefills } from '../../features/chat/prefill'
+import { CHIEF_SESSION, onPrefill, takePrefills } from '../../features/chat/prefill'
 import { useChatRuns, defaultPrefs } from '../../features/chat/useChatRuns'
 import { Transcript } from '../../features/chat/Transcript'
 import { OrcaDockedTaskList } from '../../features/orca-chat'
@@ -208,12 +208,6 @@ export default function Page({ param, go }: PageProps) {
     baseEvents: (sid) => { const s = allSessions.find((x) => x.id === sid); return s ? chatToEvents(base(s)) : [] },
   })
   hasRunRef.current = runs.hasRun
-  // text queued by other pages (Settings → Home → Ask the agent): becomes the composer draft of that session
-  const { setDraft } = runs
-  useEffect(() => {
-    const apply = () => { for (const [sid, text] of takePrefills()) setDraft(sid, { text, attachments: [] }) }
-    apply(); return onPrefill(apply)
-  }, [setDraft])
 
   // Effective session state: a live local run overrides the seeded demo state.
   const runState = useMemo(() => {
@@ -222,6 +216,40 @@ export default function Page({ param, go }: PageProps) {
     return m
   }, [runs.data.events])
   const sessions = useMemo(() => liveOn ? allSessions : allSessions.map((s) => ({ ...s, lastAt: activity[s.id] ?? s.lastAt, ...(runState[s.id] ? { state: runState[s.id] } : runs.data.events[s.id] && s.state === 'running' ? { state: 'idle' as const } : {}), ...(archived.includes(s.id) ? { state: 'archived' as const } : {}) })), [allSessions, archived, activity, runState, runs.data.events, liveOn])
+  const superAgent = useMemo(() => ordered.find((a) => a.kind === 'super'), [ordered])
+  const chiefSession = useMemo(
+    () => (superAgent
+      ? sessions.filter((s) => s.agentId === superAgent.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      : undefined),
+    [superAgent, sessions],
+  )
+  // text queued by other pages (Home → Ask Chief, Settings → Home → Ask the agent): becomes the composer draft of that session
+  const pendingChiefPrefillRef = useRef<string | null>(null)
+  const { setDraft } = runs
+  useEffect(() => {
+    const apply = () => {
+      for (const [sid, text] of takePrefills()) {
+        if (liveOn && (sid === CHIEF_SESSION || (superAgent && sid === superAgent.id))) {
+          if (chiefSession) {
+            pendingChiefPrefillRef.current = null
+            setDraft(chiefSession.id, { text, attachments: [] })
+          } else {
+            pendingChiefPrefillRef.current = text
+          }
+        } else {
+          setDraft(sid, { text, attachments: [] })
+        }
+      }
+    }
+    apply(); return onPrefill(apply)
+  }, [liveOn, setDraft, superAgent, chiefSession])
+  useEffect(() => {
+    if (liveOn && chiefSession && pendingChiefPrefillRef.current !== null) {
+      const text = pendingChiefPrefillRef.current
+      pendingChiefPrefillRef.current = null
+      setDraft(chiefSession.id, { text, attachments: [] })
+    }
+  }, [liveOn, chiefSession, setDraft])
   /** First visit after this feature shipped: everything older counts as read; only completions from now on get a dot. */
   const seenInitialized = useRef(false)
   useEffect(() => {
@@ -265,7 +293,8 @@ export default function Page({ param, go }: PageProps) {
   // route param: a session id, or an agent id (→ its most recent session)
   const bySession = sessions.find((s) => s.id === param)
   const byAgent = !bySession && param ? sessions.filter((s) => s.agentId === param && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0] : undefined
-  const selected = bySession && bySession.state !== 'archived' ? bySession : byAgent ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
+  const byChiefAlias = liveOn && param === CHIEF_SESSION ? chiefSession : undefined
+  const selected = (bySession && bySession.state !== 'archived' ? bySession : undefined) ?? byAgent ?? byChiefAlias ?? (!param && !phone ? sessions.filter((s) => s.state !== 'archived').sort((a, b) => Number(agents.find(x => x.id === b.agentId)?.kind === 'super') - Number(agents.find(x => x.id === a.agentId)?.kind === 'super') || b.lastAt.localeCompare(a.lastAt))[0] : undefined)
   const selAgent = selected ? agents.find((a) => a.id === selected.agentId) : undefined
   /** Seed messages of the selected session, cached by id: `base(selected)` returns a fresh array on every call, which made
    *  `foldEvents([...chatToEvents(base), ...events])` re-fold the whole transcript on every render. */
@@ -354,6 +383,33 @@ export default function Page({ param, go }: PageProps) {
       })
       .finally(() => setCreating(false))
   }
+  // If navigated directly to a freshly opened `ses_*` (e.g. from WidgetWeeklyDigest before list poll catches up), refresh sessions once.
+  const refreshedParamRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!liveOn || !activePage || !param || !param.startsWith('ses_') || bySession || liveSessions.loading) {
+      if (!param || bySession) refreshedParamRef.current = null
+      return
+    }
+    if (refreshedParamRef.current === param) return
+    refreshedParamRef.current = param
+    void liveSessions.refresh()
+  }, [liveOn, activePage, param, bySession, liveSessions])
+  // If navigated to `se_chief` or Chief's agentId in Live Mode before Chief has a session, ensure-open Chief's single thread once.
+  const autoOpenedChiefRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!liveOn || !activePage || !superAgent?.deviceId || chiefSession || liveSessions.loading || liveAgents.loading || creating) {
+      if (chiefSession) autoOpenedChiefRef.current = null
+      return
+    }
+    if (param !== CHIEF_SESSION && param !== superAgent.id) {
+      autoOpenedChiefRef.current = null
+      return
+    }
+    if (autoOpenedChiefRef.current === param) return
+    autoOpenedChiefRef.current = param
+    createLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id }, superAgent)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveOn, activePage, superAgent?.id, superAgent?.deviceId, chiefSession?.id, liveSessions.loading, liveAgents.loading, creating, param])
   /**
    * Draft → conversation without an intermediate "opening" screen: the session id is chosen here, the conversation (optimistic
    * row + the sent bubble with its working timer) is entered at once, and the hub/device round trips run behind it.

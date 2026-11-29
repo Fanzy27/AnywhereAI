@@ -13,13 +13,14 @@ import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
-import { clock, dayLabel, relTime } from '../../lib/format'
+import { relTime, clock, dayLabel } from '../../lib/format'
 import { useActivePage } from '../../lib/active'
-import { getHub, HubClient, useLiveMode } from '../../lib/api'
+import { docBackend, getHub, HubClient, useLiveMode } from '../../lib/api'
+import { docSync } from '../../features/live/docSync'
 import { inboxItemKey, useInboxAnswers, useLiveInbox, type InboxPending } from '../../lib/api/inbox'
 import {
-  candidateCardsOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
-  type Acceptance, type Candidate, type Proposal, type SessionConfirmation,
+  batchDecideCandidates, candidateCardsOf, decideCandidate, errorCodeOf, extractionPendingCount, failedTaskCandidatesOf, shortId, taskCandidatesOf, useExtractionInbox,
+  type Acceptance, type Candidate, type CandidateBatchItemResult, type Proposal, type SessionConfirmation,
 } from '../../lib/api/extraction'
 import { AcceptanceCard, CandidateCard, ExtractionSection, FailedTaskCandidateCard, SessionConfirmCard, TaskProposalCard } from '../../features/extraction/ExtractionCards'
 import { useLiveAgents, useLiveSessions } from '../../features/live/useLive'
@@ -33,7 +34,18 @@ import { suggestSlot, toItem } from '../calendar/cal-utils'
 import { ProposalCard } from '../../features/ProposalCard'
 import { CalendarConflictCard } from '../calendar/CalendarConflictCard'
 import { syncProviderName, useCalendarSync, type CalendarSyncConflict } from '../../lib/api/calendarSync'
-import { Button, Card, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
+import { Button, Card, Check_, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
+import {
+  collectBatchChangesets,
+  isBatchEligibleCandidate,
+  isBatchEligibleDemo,
+  isBatchEligibleLive,
+  isSafeKeyboardApproveDemo,
+  isSafeKeyboardApproveLive,
+  pruneBatchKeys,
+  revertChangesetsReverse,
+  toggleBatchKey,
+} from './batchTriage'
 
 type Filter = 'all' | 'need' | 'proposal' | 'suggestion'
 type LiveFilter = 'all' | 'decisions' | 'candidates' | 'proposals' | 'acceptances'
@@ -65,6 +77,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const t = useT(), lang = useLang()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
+  const kbd = bp !== 'phone'
   const { toast } = useStore()
   const inbox = useLiveInbox()
   const ext = useExtractionInbox()
@@ -76,6 +89,9 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const [dispatchNotices, setDispatchNotices] = useState<{ id: string; title: string; code: string }[]>([])
   const [filter, setFilter] = useState<LiveFilter>('all')
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [selectedBatchKeys, setSelectedBatchKeys] = useState<Set<string>>(() => new Set())
+  const [batchBusy, setBatchBusy] = useState<'approve' | 'reject' | null>(null)
+  const [showKeys, setShowKeys] = useState(false)
 
   const answers = useInboxAnswers((item) => {
     setDone((p) => { const n = new Set(p); n.add(inboxItemKey(item)); return n })
@@ -254,6 +270,117 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     if (activeEntry && selectedKey !== activeEntry.key) setSelectedKey(activeEntry.key)
   }, [activeEntry, selectedKey])
 
+  const eligibleLiveEntries = useMemo(
+    () => (desktop ? filteredEntries : allEntries).filter((e) => isBatchEligibleLive(e)),
+    [desktop, filteredEntries, allEntries],
+  )
+  const eligibleLiveKeys = useMemo(() => eligibleLiveEntries.map((e) => e.key), [eligibleLiveEntries])
+
+  useEffect(() => {
+    setSelectedBatchKeys((prev) => {
+      if (prev.size === 0) return prev
+      const next = pruneBatchKeys(prev, eligibleLiveKeys)
+      return next.size === prev.size ? prev : next
+    })
+  }, [eligibleLiveKeys])
+
+  const toggleBatchSelect = (key: string) => {
+    setSelectedBatchKeys((prev) => toggleBatchKey(prev, key))
+  }
+
+  const selectAllLowRisk = () => {
+    if (eligibleLiveKeys.length === 0) return
+    setSelectedBatchKeys(new Set(eligibleLiveKeys))
+  }
+
+  const runLiveBatch = async (action: 'approve' | 'reject'): Promise<void> => {
+    if (batchBusy || selectedBatchKeys.size === 0) return
+    const entries = eligibleLiveEntries.filter((e) => selectedBatchKeys.has(e.key))
+    const ids = entries.map((e) => ('candidate' in e ? e.candidate.id : '')).filter(Boolean)
+    if (ids.length === 0) return
+    setBatchBusy(action)
+    try {
+      const results: CandidateBatchItemResult[] = []
+      for (let i = 0; i < ids.length; i += 25) {
+        const chunk = ids.slice(i, i + 25)
+        const res = await batchDecideCandidates({
+          ids: chunk,
+          action,
+          allowDocPatchAppend: action === 'approve',
+        })
+        results.push(...res.results)
+      }
+      const succeeded = results.filter((r) => r.ok)
+      const failed = results.filter((r) => !r.ok)
+      const changesetIds = collectBatchChangesets(results)
+      const failedKeys = new Set(failed.map((r) => `cand:${r.id}`))
+      setSelectedBatchKeys(failedKeys)
+
+      await ext.refresh()
+      if (changesetIds.length > 0) void docSync.hydrate()
+
+      const undoFn = changesetIds.length > 0
+        ? () => {
+            void revertChangesetsReverse(changesetIds, (cid) => docBackend().revert(cid)).then(async (rv) => {
+              await ext.refresh()
+              void docSync.hydrate()
+              if (rv.failed.length === 0) {
+                toast(t('inbox.batch.undoneSummary', { n: rv.reverted }), { tone: 'ok' })
+              } else {
+                toast(t('inbox.batch.undoPartial', { ok: rv.reverted, fail: rv.failed.length }), { tone: 'danger' })
+              }
+            })
+          }
+        : undefined
+
+      if (failed.length === 0) {
+        toast(
+          t(action === 'approve' ? 'inbox.batch.approvedSummary' : 'inbox.batch.dismissedSummary', { n: succeeded.length }),
+          { tone: 'ok', ...(undoFn ? { undo: undoFn } : {}) },
+        )
+      } else if (succeeded.length > 0) {
+        const code = failed[0]?.error?.code ?? 'E_CONFLICT'
+        toast(
+          t('inbox.batch.partialSummary', { ok: succeeded.length, fail: failed.length, code: errText(t, code) }),
+          { ...(undoFn ? { undo: undoFn } : {}) },
+        )
+      } else {
+        const code = failed[0]?.error?.code ?? 'E_CONFLICT'
+        toast(t('inbox.batch.failedSummary', { code: errText(t, code) }), { tone: 'danger' })
+      }
+    } catch (e) {
+      toast(t('inbox.batch.failedSummary', { code: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    } finally {
+      setBatchBusy(null)
+    }
+  }
+
+  const approveSingleSafeCandidate = async (candidate: Candidate): Promise<void> => {
+    try {
+      const r = await decideCandidate(candidate.id, { action: 'approve' })
+      await ext.refresh()
+      if (r.changesetId) {
+        void docSync.hydrate()
+        const cid = r.changesetId
+        toast(t('inbox.extract.candidate.approved'), {
+          tone: 'ok',
+          undo: () => {
+            void docBackend().revert(cid).then(async (rv) => {
+              await ext.refresh()
+              void docSync.hydrate()
+              if (rv.ok) toast(t('toast.undone'))
+              else toast(t('inbox.batch.undoPartial', { ok: 0, fail: 1 }), { tone: 'danger' })
+            })
+          },
+        })
+      } else {
+        toast(t('inbox.extract.candidate.approved'), { tone: 'ok' })
+      }
+    } catch (e) {
+      toast(t('inbox.extract.candidate.error', { error: errText(t, errorCodeOf(e)) }), { tone: 'danger' })
+    }
+  }
+
   // Focus & scroll target item at most once per `param` navigation (e.g. from Home WidgetInbox `go('inbox', item.id)`)
   const appliedParamRef = useRef<string | null>(null)
   useEffect(() => {
@@ -282,24 +409,59 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
     })
   }, [onActive, param, allEntries])
 
-  // J / K rapid keyboard navigation on desktop live triage
+  // Unified rapid keyboard navigation on desktop & tablet live triage
   useEffect(() => {
-    if (!desktop || !onActive || filteredEntries.length === 0) return
+    if (!kbd || !onActive || filteredEntries.length === 0) return
     const on = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
       const el = e.target as HTMLElement | null
       if (el?.closest('input, textarea, select, [contenteditable="true"]')) return
       if (document.querySelector('[role="dialog"]')) return
+      if (e.key === 'Escape' && selectedBatchKeys.size > 0) {
+        e.preventDefault()
+        setSelectedBatchKeys(new Set())
+        return
+      }
       const k = e.key.toLowerCase()
-      if (k !== 'j' && k !== 'k') return
-      e.preventDefault()
-      const idx = activeEntry ? filteredEntries.findIndex((x) => x.key === activeEntry.key) : 0
-      const next = k === 'j' ? Math.min(idx + 1, filteredEntries.length - 1) : Math.max(idx - 1, 0)
-      setSelectedKey(filteredEntries[next].key)
+      if (k === 'j' || e.key === 'ArrowDown' || k === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        const idx = activeEntry ? filteredEntries.findIndex((x) => x.key === activeEntry.key) : 0
+        const next = (k === 'j' || e.key === 'ArrowDown')
+          ? Math.min(idx + 1, filteredEntries.length - 1)
+          : Math.max(idx - 1, 0)
+        const nextKey = filteredEntries[next].key
+        setSelectedKey(nextKey)
+        document.getElementById(`live-inbox-${nextKey}`)?.scrollIntoView({ block: 'nearest' })
+        return
+      }
+      if (!activeEntry) return
+      if (k === 'x') {
+        e.preventDefault()
+        if (isBatchEligibleLive(activeEntry)) toggleBatchSelect(activeEntry.key)
+        else toast(t('inbox.batch.ineligibleHint'))
+        return
+      }
+      if (k === 'a') {
+        if (isSafeKeyboardApproveLive(activeEntry) && 'candidate' in activeEntry) {
+          e.preventDefault()
+          void approveSingleSafeCandidate(activeEntry.candidate)
+        }
+        return
+      }
+      if (e.key === 'Enter') {
+        if (el?.closest('button, a, [role="tab"], [role="checkbox"]')) return
+        const root = desktop ? document.querySelector('.inbox-stage') : document.getElementById(`live-inbox-${activeEntry.key}`)
+        const target = root?.querySelector<HTMLElement>('.ext-link, .pc-toggle, [data-expand]')
+        if (target) {
+          e.preventDefault()
+          target.click()
+        }
+      }
     }
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
-  }, [desktop, onActive, filteredEntries, activeEntry])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kbd, desktop, onActive, filteredEntries, activeEntry, selectedBatchKeys.size])
 
   const card = (item: InboxPending) => {
     const base = dockUi(t, answers.stateOf(item), () => { void answers.recheck(item) })
@@ -352,6 +514,13 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                 </button>
               ))}
             </div>
+            {eligibleLiveKeys.length > 0 && (
+              <div className="inbox-batch-head">
+                <button type="button" className="inbox-batch-select-all" onClick={selectAllLowRisk}>
+                  {t('inbox.batch.selectLowRisk', { n: eligibleLiveKeys.length })}
+                </button>
+              </div>
+            )}
             {inbox.error && (
               <p className="inbox-error" role="alert">
                 {t('inbox.live.loadError', { error: errText(t, inbox.error.code) })}{' '}
@@ -371,33 +540,70 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
               <p className="inbox-rail-empty">{t('inbox.live.emptyFilter')}</p>
             ) : filteredEntries.map((entry) => {
               const selected = activeEntry?.key === entry.key
+              const eligible = isBatchEligibleLive(entry)
+              const checked = eligible && selectedBatchKeys.has(entry.key)
               return (
-                <button key={entry.key} id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
-                  className={cx('inbox-qrow', selected && 'is-sel')}
-                  onClick={() => setSelectedKey(entry.key)}>
-                  <div className="inbox-qrow-top">
-                    {entry.blocking && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
-                    <span className="inbox-qrow-kind">{entry.kindLabel}{entry.meta ? ` · ${entry.meta}` : ''}</span>
-                    {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
-                  </div>
-                  <div className="inbox-qrow-title clamp-2">{entry.title}</div>
-                </button>
+                <div key={entry.key} className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked')}>
+                  {eligible && (
+                    <span className="inbox-qrow-check" onClick={(e) => e.stopPropagation()}>
+                      <Check_
+                        checked={checked}
+                        onChange={() => toggleBatchSelect(entry.key)}
+                        label={t('inbox.batch.selectItem', { title: entry.title })}
+                      />
+                    </span>
+                  )}
+                  <button id={`live-inbox-${entry.key}`} type="button" role="option" aria-selected={selected}
+                    className={cx('inbox-qrow', selected && 'is-sel')}
+                    onClick={() => setSelectedKey(entry.key)}>
+                    <div className="inbox-qrow-top">
+                      {entry.blocking && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
+                      <span className="inbox-qrow-kind">{entry.kindLabel}{entry.meta ? ` · ${entry.meta}` : ''}</span>
+                      {entry.time && <span className="inbox-qrow-time">{entry.time}</span>}
+                    </div>
+                    <div className="inbox-qrow-title clamp-2">{entry.title}</div>
+                  </button>
+                </div>
               )
             })}
           </div>
 
-          {taskCandidates.length > 0 && (
-            <div className="inbox-rail-foot">
-              <div className="inbox-rail-foot-h">
-                <span>{t('inbox.extract.group.taskCandidates')}</span>
-                <span className="inbox-count">{taskCandidates.length}</span>
+          <div className="inbox-rail-foot">
+            {taskCandidates.length > 0 && (
+              <>
+                <div className="inbox-rail-foot-h">
+                  <span>{t('inbox.extract.group.taskCandidates')}</span>
+                  <span className="inbox-count">{taskCandidates.length}</span>
+                </div>
+                <p className="inbox-rail-foot-sub">{t('inbox.extract.taskPending')}</p>
+              </>
+            )}
+            <button className="inbox-kbd-toggle" aria-expanded={showKeys} onClick={() => setShowKeys(!showKeys)}>
+              <Keyboard size={14} aria-hidden />{t('inbox.kbd.label')}<ChevronDown size={14} style={{ transform: showKeys ? 'rotate(180deg)' : undefined }} aria-hidden />
+            </button>
+            {showKeys && (
+              <div className="inbox-kbd-list kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
+                <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
+                <span><Kbd>X</Kbd> {t('inbox.kbd.select')}</span>
+                <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
+                <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
+                <span><Kbd>Esc</Kbd> {t('inbox.kbd.clear')}</span>
               </div>
-              <p className="inbox-rail-foot-sub">{t('inbox.extract.taskPending')}</p>
-            </div>
-          )}
+            )}
+          </div>
         </aside>
 
         <section className="inbox-stage" aria-label={activeEntry?.title ?? t('inbox.live.title')}>
+          {selectedBatchKeys.size > 0 && (
+            <BatchBar
+              count={selectedBatchKeys.size}
+              busy={batchBusy}
+              onApprove={() => void runLiveBatch('approve')}
+              onDismiss={() => void runLiveBatch('reject')}
+              onClear={() => setSelectedBatchKeys(new Set())}
+              t={t}
+            />
+          )}
           <div className="inbox-stage-inner">
             {!activeEntry ? (
               <EmptyState icon={InboxIcon} title={t('inbox.live.emptyFilter')} body={t('inbox.filterEmptyBody')}
@@ -423,7 +629,19 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             ) : 'candidate' in activeEntry ? (
               activeEntry.candidate.kind === 'task'
                 ? <FailedTaskCandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
-                : <CandidateCard key={activeEntry.candidate.id} candidate={activeEntry.candidate} onChanged={ext.refresh} emphasized />
+                : (
+                  <CandidateCard
+                    key={activeEntry.candidate.id}
+                    candidate={activeEntry.candidate}
+                    onChanged={ext.refresh}
+                    emphasized
+                    selection={isBatchEligibleLive(activeEntry) ? {
+                      eligible: true,
+                      checked: selectedBatchKeys.has(activeEntry.key),
+                      onToggle: () => toggleBatchSelect(activeEntry.key),
+                    } : undefined}
+                  />
+                )
             ) : 'proposal' in activeEntry ? (
               <TaskProposalCard key={activeEntry.proposal.id} proposal={activeEntry.proposal} onChanged={ext.refresh} onDispatchFailed={noteDispatchFailure} emphasized />
             ) : 'dispatchNotice' in activeEntry ? (
@@ -470,7 +688,24 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
             <button type="button" className="cx-queue-btn" onClick={() => void ext.refresh()}>{t('inbox.extract.retry')}</button>
           </p>
         )}
+        {eligibleLiveKeys.length > 0 && (
+          <div className="inbox-batch-head">
+            <button type="button" className="inbox-batch-select-all" onClick={selectAllLowRisk}>
+              {t('inbox.batch.selectLowRisk', { n: eligibleLiveKeys.length })}
+            </button>
+          </div>
+        )}
       </div>
+      {selectedBatchKeys.size > 0 && (
+        <BatchBar
+          count={selectedBatchKeys.size}
+          busy={batchBusy}
+          onApprove={() => void runLiveBatch('approve')}
+          onDismiss={() => void runLiveBatch('reject')}
+          onClear={() => setSelectedBatchKeys(new Set())}
+          t={t}
+        />
+      )}
       {loadingNow
         ? <div className="stack gap-3" role="status" aria-label={t('inbox.live.loading')}>{[0, 1].map((i) => <Card key={i}><div className="stack gap-3"><Skeleton w="45%" /><Skeleton h={16} /><Skeleton w="80%" /></div></Card>)}</div>
         : emptyNow
@@ -509,7 +744,16 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
                   {items.map((it) => <div key={inboxItemKey(it)} id={`live-inbox-dec:${inboxItemKey(it)}`} tabIndex={-1}>{card(it)}</div>)}
                 </section>
               )}
-              {extCount > 0 && <ExtractionSection data={ext.data} refresh={refreshExtAndSessions} onOpenSession={(sid) => go('chat', sid)} />}
+              {extCount > 0 && (
+                <ExtractionSection
+                  data={ext.data}
+                  refresh={refreshExtAndSessions}
+                  onOpenSession={(sid) => go('chat', sid)}
+                  selectedIds={selectedBatchKeys}
+                  onToggleSelect={toggleBatchSelect}
+                  isEligible={isBatchEligibleCandidate}
+                />
+              )}
             </div>}
     </div>
   )
@@ -527,10 +771,43 @@ function questionNode(i: InboxPending): QuestionNode {
   return { k: 'question', id: i.requestId, questions: i.questions ?? [], ...(i.persistent ? { persistent: true } : {}), at: i.askedAt, turn: 0 }
 }
 
+function BatchBar({
+  count,
+  busy,
+  onApprove,
+  onDismiss,
+  onClear,
+  t,
+}: {
+  count: number
+  busy: 'approve' | 'reject' | null
+  onApprove: () => void
+  onDismiss: () => void
+  onClear: () => void
+  t: TFn
+}) {
+  return (
+    <div className="inbox-batch-bar" role="region" aria-label={t('inbox.batch.selectedCount', { n: count })}>
+      <span className="inbox-batch-count">{t('inbox.batch.selectedCount', { n: count })}</span>
+      <div className="inbox-batch-actions">
+        <Button size="sm" variant="primary" disabled={busy !== null} onClick={onApprove}>
+          {busy === 'approve' ? t('inbox.batch.working') : t('inbox.batch.approveSelected', { n: count })}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy !== null} onClick={onDismiss}>
+          {busy === 'reject' ? t('inbox.batch.working') : t('inbox.batch.dismissSelected', { n: count })}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy !== null} onClick={onClear}>
+          {t('inbox.batch.clear')}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 /** Demo inbox (mock store): Alabaster Atelier split-pane on desktop + crisp single-column on mobile. */
 function DemoPage({ param, go }: PageProps) {
   const onActive = useActivePage()
-  const { inbox, handledIds, inboxTotal, approve, reject, agents } = useStore()
+  const { inbox, handledIds, inboxTotal, approve, reject, batchDecideDemo, agents, toast } = useStore()
   const t = useT(), lang = useLang()
   const bp = useBreakpoint()
   const desktop = bp === 'desktop'
@@ -539,6 +816,7 @@ function DemoPage({ param, go }: PageProps) {
   const [focusIdx, setFocusIdx] = useState(0)
   const [editId, setEditId] = useState<string | null>(null)
   const [showKeys, setShowKeys] = useState(false)
+  const [selectedDemoIds, setSelectedDemoIds] = useState<Set<string>>(() => new Set())
 
   const visible = useMemo(() => inbox.filter((i) => matches(filter, i)), [inbox, filter])
   const groups = useMemo(() => ([
@@ -546,6 +824,27 @@ function DemoPage({ param, go }: PageProps) {
     { key: 'pending' as const, items: visible.filter((i) => i.urgency !== 'blocking') },
   ]), [visible])
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups])
+  const eligibleDemoIds = useMemo(() => flat.filter(isBatchEligibleDemo).map((i) => i.id), [flat])
+
+  useEffect(() => {
+    setSelectedDemoIds((prev) => {
+      if (prev.size === 0) return prev
+      const next = pruneBatchKeys(prev, eligibleDemoIds)
+      return next.size === prev.size ? prev : next
+    })
+  }, [eligibleDemoIds])
+
+  const toggleDemoSelect = (id: string) => setSelectedDemoIds((prev) => toggleBatchKey(prev, id))
+  const selectAllDemoLowRisk = () => {
+    if (eligibleDemoIds.length > 0) setSelectedDemoIds(new Set(eligibleDemoIds))
+  }
+  const runDemoBatch = (action: 'approve' | 'reject') => {
+    const ids = eligibleDemoIds.filter((id) => selectedDemoIds.has(id))
+    if (ids.length === 0) return
+    batchDecideDemo(ids, action)
+    setSelectedDemoIds(new Set())
+  }
+
   const fi = flat.length ? Math.min(focusIdx, flat.length - 1) : -1
   const focusedItem = fi >= 0 ? flat[fi] : null
   const focusedId = focusedItem?.id ?? null
@@ -579,23 +878,40 @@ function DemoPage({ param, go }: PageProps) {
       if (el?.closest('input, textarea, select, [contenteditable="true"]')) return
       if (document.querySelector('[role="dialog"]')) return
       if (editId) return
+      if (e.key === 'Escape' && selectedDemoIds.size > 0) {
+        e.preventDefault()
+        setSelectedDemoIds(new Set())
+        return
+      }
       const cur = fi >= 0 ? flat[fi] : null
       const k = e.key.toLowerCase()
-      if (k === 'j') { e.preventDefault(); setFocusIdx(Math.min(fi + 1, flat.length - 1)) }
-      else if (k === 'k') { e.preventDefault(); setFocusIdx(Math.max(fi - 1, 0)) }
+      if (k === 'j' || e.key === 'ArrowDown') { e.preventDefault(); setFocusIdx(Math.min(fi + 1, flat.length - 1)) }
+      else if (k === 'k' || e.key === 'ArrowUp') { e.preventDefault(); setFocusIdx(Math.max(fi - 1, 0)) }
       else if (!cur) return
-      else if (k === 'a') { if (cur.kind === 'question') return; e.preventDefault(); cur.kind === 'conflict' || cur.external ? setEditId(cur.id) : approve(cur.id) }
-      else if (k === 'x') { e.preventDefault(); reject(cur.id) }
+      else if (k === 'x') {
+        e.preventDefault()
+        if (isBatchEligibleDemo(cur)) toggleDemoSelect(cur.id)
+        else toast(t('inbox.batch.ineligibleHint'))
+      }
+      else if (k === 'a') {
+        if (cur.kind === 'question') return
+        e.preventDefault()
+        if (isSafeKeyboardApproveDemo(cur)) approve(cur.id)
+        else setEditId(cur.id)
+      }
+      else if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); reject(cur.id) }
       else if (k === 'e') { if (cur.kind === 'question') return; e.preventDefault(); setEditId(cur.id) }
       else if (e.key === 'Enter') {
-        if (el?.closest('button, a, [role="tab"]')) return
+        if (el?.closest('button, a, [role="tab"], [role="checkbox"]')) return
         e.preventDefault()
-        document.getElementById(`inbox-item-${cur.id}`)?.querySelector<HTMLElement>('.pc-toggle')?.click()
+        const root = desktop ? document.querySelector('.inbox-stage') : document.getElementById(`inbox-item-${cur.id}`)
+        root?.querySelector<HTMLElement>('.pc-toggle')?.click()
       }
     }
     document.addEventListener('keydown', on)
     return () => document.removeEventListener('keydown', on)
-  }, [kbd, onActive, desktop, editId, flat, fi, approve, reject])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kbd, onActive, desktop, editId, flat, fi, selectedDemoIds.size, approve, reject])
 
   if (inbox.length === 0) return <Done count={handledIds.length} go={go} />
 
@@ -623,6 +939,13 @@ function DemoPage({ param, go }: PageProps) {
                 </button>
               ))}
             </div>
+            {eligibleDemoIds.length > 0 && (
+              <div className="inbox-batch-head">
+                <button type="button" className="inbox-batch-select-all" onClick={selectAllDemoLowRisk}>
+                  {t('inbox.batch.selectLowRisk', { n: eligibleDemoIds.length })}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="inbox-rail-list" role="listbox" aria-label={t('inbox.listLabel')}>
@@ -636,18 +959,31 @@ function DemoPage({ param, go }: PageProps) {
                 </div>
                 {g.items.map((it) => {
                   const selected = it.id === focusedId
+                  const eligible = isBatchEligibleDemo(it)
+                  const checked = eligible && selectedDemoIds.has(it.id)
                   const agentName = agents.find((a) => a.id === it.agentId)?.name ?? t('common.agent')
                   return (
-                    <button key={it.id} id={`inbox-item-${it.id}`} type="button" role="option" aria-selected={selected}
-                      className={cx('inbox-qrow', selected && 'is-sel')}
-                      onClick={() => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }}>
-                      <div className="inbox-qrow-top">
-                        {it.urgency === 'blocking' && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
-                        <span className="inbox-qrow-kind">{t(`inbox.kind.${it.kind}`)} · {agentName}</span>
-                        <span className="inbox-qrow-time">{relTime(it.createdAt, lang)}</span>
-                      </div>
-                      <div className="inbox-qrow-title clamp-2">{it.title}</div>
-                    </button>
+                    <div key={it.id} className={cx('inbox-qrow-wrap', selected && 'is-sel', checked && 'is-checked')}>
+                      {eligible && (
+                        <span className="inbox-qrow-check" onClick={(e) => e.stopPropagation()}>
+                          <Check_
+                            checked={checked}
+                            onChange={() => toggleDemoSelect(it.id)}
+                            label={t('inbox.batch.selectItem', { title: it.title })}
+                          />
+                        </span>
+                      )}
+                      <button id={`inbox-item-${it.id}`} type="button" role="option" aria-selected={selected}
+                        className={cx('inbox-qrow', selected && 'is-sel')}
+                        onClick={() => { setFocusIdx(flat.findIndex((x) => x.id === it.id)); setEditId(null) }}>
+                        <div className="inbox-qrow-top">
+                          {it.urgency === 'blocking' && <span className="inbox-qrow-dot" aria-label={t('inbox.blocking')} />}
+                          <span className="inbox-qrow-kind">{t(`inbox.kind.${it.kind}`)} · {agentName}</span>
+                          <span className="inbox-qrow-time">{relTime(it.createdAt, lang)}</span>
+                        </div>
+                        <div className="inbox-qrow-title clamp-2">{it.title}</div>
+                      </button>
+                    </div>
                   )
                 })}
               </div>
@@ -661,16 +997,28 @@ function DemoPage({ param, go }: PageProps) {
             {showKeys && (
               <div className="inbox-kbd-list kbd-show" role="note" aria-label={t('inbox.kbd.label')}>
                 <span><Kbd>J</Kbd><Kbd>K</Kbd> {t('inbox.kbd.move')}</span>
+                <span><Kbd>X</Kbd> {t('inbox.kbd.select')}</span>
                 <span><Kbd>A</Kbd> {t('inbox.kbd.approve')}</span>
-                <span><Kbd>X</Kbd> {t('inbox.kbd.reject')}</span>
+                <span><Kbd>⌫</Kbd> {t('inbox.kbd.reject')}</span>
                 <span><Kbd>E</Kbd> {t('inbox.kbd.edit')}</span>
                 <span><Kbd>Enter</Kbd> {t('inbox.kbd.expand')}</span>
+                <span><Kbd>Esc</Kbd> {t('inbox.kbd.clear')}</span>
               </div>
             )}
           </div>
         </aside>
 
         <section className="inbox-stage" aria-label={focusedItem?.title ?? t('inbox.listLabel')}>
+          {selectedDemoIds.size > 0 && (
+            <BatchBar
+              count={selectedDemoIds.size}
+              busy={null}
+              onApprove={() => runDemoBatch('approve')}
+              onDismiss={() => runDemoBatch('reject')}
+              onClear={() => setSelectedDemoIds(new Set())}
+              t={t}
+            />
+          )}
           <div className="inbox-stage-inner">
             {editItem ? (
               <Card>
@@ -686,7 +1034,18 @@ function DemoPage({ param, go }: PageProps) {
               <EmptyState icon={InboxIcon} title={t('inbox.filterEmpty')} body={t('inbox.filterEmptyBody')}
                 action={<Button onClick={() => setFilter('all')}>{t('inbox.showAll')}</Button>} />
             ) : (
-              <ProposalCard key={focusedItem.id} item={focusedItem} focused emphasis onOpen={() => setEditId(focusedItem.id)} />
+              <ProposalCard
+                key={focusedItem.id}
+                item={focusedItem}
+                focused
+                emphasis
+                onOpen={() => setEditId(focusedItem.id)}
+                selection={isBatchEligibleDemo(focusedItem) ? {
+                  eligible: true,
+                  checked: selectedDemoIds.has(focusedItem.id),
+                  onToggle: () => toggleDemoSelect(focusedItem.id),
+                } : undefined}
+              />
             )}
           </div>
         </section>
@@ -706,7 +1065,25 @@ function DemoPage({ param, go }: PageProps) {
           <Segmented<Filter> label={t('inbox.filter.label')} value={filter} onChange={(f) => { setFilter(f); setFocusIdx(0) }}
             options={(['all', 'need', 'proposal', 'suggestion'] as Filter[]).map((f) => ({ value: f, label: t(`inbox.filter.${f}`) }))} />
         </div>
+        {eligibleDemoIds.length > 0 && (
+          <div className="inbox-batch-head">
+            <button type="button" className="inbox-batch-select-all" onClick={selectAllDemoLowRisk}>
+              {t('inbox.batch.selectLowRisk', { n: eligibleDemoIds.length })}
+            </button>
+          </div>
+        )}
       </div>
+
+      {selectedDemoIds.size > 0 && (
+        <BatchBar
+          count={selectedDemoIds.size}
+          busy={null}
+          onApprove={() => runDemoBatch('approve')}
+          onDismiss={() => runDemoBatch('reject')}
+          onClear={() => setSelectedDemoIds(new Set())}
+          t={t}
+        />
+      )}
 
       {flat.length === 0 ? (
         <EmptyState icon={InboxIcon} title={t('inbox.filterEmpty')} body={t('inbox.filterEmptyBody')}
@@ -719,7 +1096,17 @@ function DemoPage({ param, go }: PageProps) {
               {g.items.map((it) => (
                 <div key={it.id} id={`inbox-item-${it.id}`} className="inbox-item" tabIndex={-1}
                   onClick={() => kbd && setFocusIdx(flat.findIndex((x) => x.id === it.id))}>
-                  <ProposalCard item={it} focused={kbd && it.id === focusedId} emphasis={!kbd || it.id === focusedId} onOpen={() => setEditId(it.id)} />
+                  <ProposalCard
+                    item={it}
+                    focused={kbd && it.id === focusedId}
+                    emphasis={!kbd || it.id === focusedId}
+                    onOpen={() => setEditId(it.id)}
+                    selection={isBatchEligibleDemo(it) ? {
+                      eligible: true,
+                      checked: selectedDemoIds.has(it.id),
+                      onToggle: () => toggleDemoSelect(it.id),
+                    } : undefined}
+                  />
                 </div>
               ))}
             </section>

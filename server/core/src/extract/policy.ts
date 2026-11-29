@@ -69,9 +69,16 @@ export async function autoAppliedToday(db: Db, sourceId: string, now = Date.now(
 
 /** True when a target path may never be written by the monitor, regardless of policy. */
 export function forbiddenTarget(path: string): string | undefined {
-  if (path === 'AGENTS.md' || path.endsWith('/AGENTS.md')) return 'AGENTS.md 指南不能由监控员修改'
-  const zone = zoneOf(path)
-  if (zone === 'system') return 'system 分区不能由监控员修改'
+  const norm = path.trim().replace(/^(?:\.\/|\/)+/, '').replace(/\/+$/, '').toLowerCase()
+  if (!norm || norm.includes('..') || norm.includes('\\')) return '目标路径不合法'
+  if (norm === 'agents.md' || norm.endsWith('/agents.md') || norm === 'agents' || norm.endsWith('/agents')) {
+    return 'AGENTS.md 指南不能由监控员修改'
+  }
+  if (norm === '_module.md' || norm.endsWith('/_module.md') || norm === '_module' || norm.endsWith('/_module')) {
+    return '_module.md 模块定义不能由监控员修改'
+  }
+  if (norm === 'sealed' || norm.startsWith('sealed/')) return 'sealed 私密分区不能由监控员修改'
+  if (norm === 'system' || norm.startsWith('system/') || zoneOf(path) === 'system') return 'system 分区不能由监控员修改'
   return undefined
 }
 

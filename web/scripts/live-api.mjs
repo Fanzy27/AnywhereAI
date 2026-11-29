@@ -35,6 +35,9 @@ const AUT = await load('../src/lib/api/autonomy.ts')
 const ZIP = await load('../src/lib/zipReader.ts')
 const DB = await load('../src/lib/api/docBackend.ts')
 const CALSYNC = await load('../src/lib/api/calendarSync.ts')
+const CMD = await load('../src/features/command/commandModel.ts')
+const BT = await load('../src/pages/inbox/batchTriage.ts')
+const WD = await load('../src/lib/api/weeklyDigest.ts')
 
 let n = 0
 const ok = async (name, fn) => { await fn(); n++; console.log('✓', name) }
@@ -1967,6 +1970,90 @@ await ok('Iteration 5: sourcesApi.startOAuth forwards scopes: "calendar" while p
     globalThis.fetch = origFetch
     globalThis.window = origWin
   }
+})
+
+await ok('Iteration 6: commandModel globalSearch, privacy masking, and IME guard', async () => {
+  assert.equal(CMD.isImeComposing({ isComposing: true, keyCode: 13 }), true)
+  assert.equal(CMD.isImeComposing({ keyCode: 229 }), true)
+  assert.equal(CMD.isImeComposing({ isComposing: false, keyCode: 13 }), false)
+  let seenUrl = ''
+  const c = mk(async (u) => {
+    seenUrl = String(u)
+    return res(200, {
+      query: '日历',
+      docsMode: 'hybrid',
+      docs: [],
+      sessions: [{ id: 's_p', agentId: 'a1', deviceId: null, title: 'Secret', state: 'idle', privacy: 'private', lastAt: 1, lastPreview: 'LEAK_PW', snippet: 'LEAK_SNIP', matchField: 'preview' }],
+      tasks: [],
+      todos: [],
+      events: [],
+      sources: [{ id: 'src_1', name: 'Feishu', kind: 'feishu', provider: 'feishu', state: 'error' }],
+    })
+  })
+  const got = await CMD.globalSearch('日历', { limitPerType: 5 }, c)
+  assert.ok(seenUrl.includes('/api/v1/search/global?'))
+  assert.equal(got.docsMode, 'hybrid')
+  assert.equal(got.sessions[0].lastPreview, undefined)
+  assert.equal(got.sessions[0].snippet, undefined)
+  const built = CMD.buildCommandItems({
+    query: '日历',
+    lang: 'zh',
+    t: (k) => ({ 'nav.calendar': '日历', 'cmd.goto': '前往 · {page}', 'inbox.extract.confirm.privateTitle': '隐私会话' }[k] ?? k),
+    live: true,
+    docs: [],
+    documentBodies: {},
+    sessions: [],
+    agents: [],
+    todos: [],
+    events: [],
+    sources: [],
+    resolvedTheme: 'light',
+    remote: got,
+  })
+  assert.equal(built.items[0]?.id, 'nav:calendar')
+})
+
+await ok('Iteration 6: batchTriage safety gating & batchDecideCandidates endpoint', async () => {
+  assert.equal(BT.isBatchEligibleLive({ key: 'conf:sc_1' }), false)
+  assert.equal(BT.isBatchEligibleLive({ key: 'dec:se_1:rq_1' }), false)
+  assert.equal(BT.isBatchEligibleLive({ key: 'prop:pr_1' }), false)
+  assert.equal(BT.isBatchEligibleLive({
+    key: 'cand:c1',
+    candidate: {
+      id: 'c1', sourceId: 's1', kind: 'todo', title: 'T', confidence: 0.9, evidence: [],
+      payload: { target: { path: 'inbox/tasks', section: '待办', base_revision: 1 }, line: { text: 'x' }, why: '' },
+      status: 'pending', createdAt: 1,
+    },
+  }), true)
+  const parsed = X.parseCandidateBatchResponse({
+    ok: true,
+    action: 'approve',
+    total: 2,
+    succeededCount: 1,
+    failedCount: 1,
+    results: [
+      { id: 'c1', ok: true, status: 'applied', kind: 'todo', changesetId: 'cs_1', targetPath: 'inbox/tasks' },
+      { id: 'c2', ok: false, status: 'failed', kind: 'doc_patch', error: { code: 'E_CONFLICT', message: 'stale' } },
+    ],
+  })
+  assert.equal(parsed.succeededCount, 1)
+  assert.equal(parsed.failedCount, 1)
+  assert.deepEqual(BT.collectBatchChangesets(parsed.results), ['cs_1'])
+})
+
+await ok('Iteration 6: weeklyDigest parsing & computeSilentSources', async () => {
+  const c = mk(async () => res(200, {
+    windowDays: 7,
+    periodKey: '2026-W48',
+    summary: { docsTouched: 4, candidatesApplied: 6, tasksDone: 2, calendarSyncedAccounts: 1 },
+    recentHighlights: [{ changesetId: 'cs_w1', session: 'extract', source: 'extract', description: 'Note', paths: ['inbox/tasks'], createdAt: 10, undoable: true }],
+    silentSources: [{ entityKind: 'calendar_sync', id: 'cal_1', name: 'Work Cal', provider: 'caldav', kind: 'caldav', reason: 'auth_required', state: 'auth_required', lastActivityAt: null, daysSilent: null, errorCode: 'E_AUTH', errorMessage: '401' }],
+    weeklyReviewDoc: { path: 'journal/2026/2026-W48', exists: true, revision: 1, updatedAt: 10 },
+    latestReport: null,
+  }))
+  const wd = await WD.fetchWeeklyDigest({ days: 7 }, c)
+  assert.equal(wd.summary.docsTouched, 4)
+  assert.equal(WD.computeSilentSources({ live: true, digest: wd })[0]?.entityKind, 'calendar_sync')
 })
 
 console.log(`\n${n} checks passed`)

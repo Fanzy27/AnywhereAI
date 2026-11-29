@@ -20,6 +20,12 @@ import {
   listSessionConfirmations,
   markSessionConfirmation,
 } from './confirmations.ts'
+import {
+  buildWeeklyDigest,
+  exportWeeklyDigestDoc,
+  WeeklyDigestExportBody,
+  WeeklyDigestQuery,
+} from '../digest/weekly.ts'
 
 const Bool = z.enum(['true', 'false']).transform((v) => v === 'true')
 const DigestQ = z.object({
@@ -73,6 +79,16 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await userAuth(req)
     const q = parse(DigestQ, req.query)
     return chief.digest.query({ session: q.session, agent: q.agent, device: q.device, cwd: q.cwd, task: q.task, q: q.q, state: q.state, since: q.since, limit: q.limit, detail: q.detail })
+  })
+  app.get('/api/v1/digest/weekly', async (req) => {
+    await userAuth(req)
+    const q = parse(WeeklyDigestQuery, req.query ?? {})
+    return buildWeeklyDigest(hub.db, hub, q)
+  })
+  app.post('/api/v1/digest/weekly/export', async (req) => {
+    await userAuth(req, 'write')
+    const b = parse(WeeklyDigestExportBody, req.body ?? {})
+    return exportWeeklyDigestDoc({ db: hub.db, hub, log: hub.log }, b)
   })
   app.get('/api/v1/sessions/:id/digest', async (req) => {
     await userAuth(req)

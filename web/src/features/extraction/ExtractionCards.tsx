@@ -11,7 +11,7 @@ import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { Button, Card, Skeleton, cx } from '../../ui'
+import { Button, Card, Check_, Skeleton, cx } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
@@ -24,7 +24,14 @@ import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 import './extraction.css'
 
-export function ExtractionSection({ data, refresh, onOpenSession }: { data: ExtractionInboxData; refresh: () => Promise<void>; onOpenSession?: (sessionId: string) => void }) {
+export function ExtractionSection({ data, refresh, onOpenSession, selectedIds, onToggleSelect, isEligible }: {
+  data: ExtractionInboxData
+  refresh: () => Promise<void>
+  onOpenSession?: (sessionId: string) => void
+  selectedIds?: ReadonlySet<string>
+  onToggleSelect?: (candidateId: string) => void
+  isEligible?: (c: Candidate) => boolean
+}) {
   const t = useT()
   const candidates = candidateCardsOf(data)
   const taskCandidates = taskCandidatesOf(data)
@@ -63,7 +70,22 @@ export function ExtractionSection({ data, refresh, onOpenSession }: { data: Extr
       )}
       {candidates.length > 0 && (
         <ExtGroup title={t('inbox.extract.group.candidates')} count={candidates.length}>
-          {candidates.map((c) => <div key={c.id} id={`live-inbox-cand:${c.id}`} tabIndex={-1}><CandidateCard candidate={c} onChanged={refresh} /></div>)}
+          {candidates.map((c) => {
+            const eligible = isEligible ? isEligible(c) : false
+            return (
+              <div key={c.id} id={`live-inbox-cand:${c.id}`} tabIndex={-1}>
+                <CandidateCard
+                  candidate={c}
+                  onChanged={refresh}
+                  selection={eligible && onToggleSelect ? {
+                    eligible: true,
+                    checked: selectedIds?.has(`cand:${c.id}`) ?? false,
+                    onToggle: () => onToggleSelect(`cand:${c.id}`),
+                  } : undefined}
+                />
+              </div>
+            )
+          })}
         </ExtGroup>
       )}
       {failedTaskCandidates.length > 0 && (
@@ -114,7 +136,12 @@ function ExtGroup({ title, count, children }: { title: string; count: number; ch
 }
 
 /* ---------------- document patch / todo candidate ---------------- */
-export function CandidateCard({ candidate, onChanged, emphasized }: { candidate: Candidate; onChanged: () => Promise<void>; emphasized?: boolean }) {
+export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
+  candidate: Candidate
+  onChanged: () => Promise<void>
+  emphasized?: boolean
+  selection?: { eligible: boolean; checked: boolean; onToggle: () => void }
+}) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const [detail, setDetail] = useState<CandidateDetail | null>(null)
@@ -183,6 +210,15 @@ export function CandidateCard({ candidate, onChanged, emphasized }: { candidate:
   return (
     <Card as="article" className="ext-card" aria-label={candidate.title}>
       <div className="ext-meta">
+        {selection?.eligible && (
+          <span className="inbox-sel-hit" onClick={(e) => e.stopPropagation()}>
+            <Check_
+              checked={selection.checked}
+              onChange={selection.onToggle}
+              label={t('inbox.batch.selectItem', { title: candidate.title })}
+            />
+          </span>
+        )}
         <span className="ext-kind">{t(`inbox.extract.kind.${candidate.kind}`)}</span>
         <span>{t('inbox.extract.candidate.source', { source: shortId(candidate.sourceId) })}</span>
         <span>{t('inbox.extract.candidate.confidence', { level: t(`inbox.extract.confidence.${tier}`) })}</span>

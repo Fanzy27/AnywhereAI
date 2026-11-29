@@ -79,6 +79,7 @@ interface Store extends Mock {
   inboxTotal: number                       // size of today's queue at start → progress "3 of 7"
   approve: (id: string, opts?: ApproveOptions) => void
   reject: (id: string) => void
+  batchDecideDemo: (ids: string[], action: 'approve' | 'reject') => number
   snooze: (id: string) => void
   answer: (id: string, option: string) => void
   handledIds: string[]
@@ -522,6 +523,65 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     toast(tr(opts?.edited ? 'toast.approvedEdited' : 'toast.approved'), { tone: 'ok', undo })
   }, [data.inbox, data.agents, removeInbox, toast, tr, liveIndex, editDocs, eventEdits])
   const reject = useCallback((id: string) => { const restore = removeInbox(id); toast(tr('toast.rejected'), { undo: restore }) }, [removeInbox, toast, tr])
+  const batchDecideDemo = useCallback((ids: string[], action: 'approve' | 'reject'): number => {
+    const idSet = new Set(ids)
+    const items = data.inbox.filter((i) => idSet.has(i.id))
+    if (items.length === 0) return 0
+    const idList = items.map((i) => i.id)
+    const idSetMatched = new Set(idList)
+    let undoDocs: (() => void) | null = null
+    const receipts: Mock['settled'] = []
+    if (action === 'approve') {
+      const events = liveIndex().events
+      const affectedIds = new Set(items.flatMap((it) => it.attachedEvents ?? []))
+      const edits = [...affectedIds].flatMap((eid) => {
+        const prev = events.find((ev) => ev.id === eid)
+        const next = prev ? { ...prev, status: 'confirmed' as const } : undefined
+        return next ? eventEdits(prev, next) : []
+      })
+      undoDocs = editDocs(edits)
+      const nowIso = localIso(clockNow())
+      for (const item of items) {
+        receipts.push({
+          id: 'approval_' + item.id,
+          kind: 'approval',
+          text: item.title,
+          docTitle: tr('capture.inboxDoc'),
+          docPath: 'inbox/tasks',
+          at: nowIso,
+          by: data.agents.find((agent) => agent.id === item.agentId)?.name ?? tr('common.agent'),
+        })
+      }
+    }
+    const receiptIds = new Set(receipts.map((r) => r.id))
+    setData((d) => ({
+      ...d,
+      inbox: d.inbox.filter((i) => !idSetMatched.has(i.id)),
+      settled: action === 'approve'
+        ? [...receipts, ...d.settled.filter((entry) => !receiptIds.has(entry.id))]
+        : d.settled,
+    }))
+    setHandled((h) => [...h, ...idList])
+    let undone = false
+    const undo = () => {
+      if (undone) return
+      undone = true
+      for (const r of receipts) settledUndos.current.delete(r.id)
+      undoDocs?.()
+      setData((d) => ({
+        ...d,
+        inbox: [...items, ...d.inbox.filter((x) => !idSetMatched.has(x.id))],
+        settled: action === 'approve' ? d.settled.filter((entry) => !receiptIds.has(entry.id)) : d.settled,
+      }))
+      setHandled((h) => h.filter((x) => !idSetMatched.has(x)))
+    }
+    for (const r of receipts) settledUndos.current.set(r.id, undo)
+    toast(
+      tr(action === 'approve' ? 'inbox.batch.approvedSummary' : 'inbox.batch.dismissedSummary', { n: items.length }),
+      { ...(action === 'approve' ? { tone: 'ok' as const } : {}), undo },
+    )
+    return items.length
+  }, [data.inbox, data.agents, liveIndex, eventEdits, editDocs, tr, toast])
   const snooze = useCallback((id: string) => {
     const item = data.inbox.find((i) => i.id === id); if (item) snoozed.current.push(item)
     const restore = removeInbox(id); toast(tr('toast.snoozed'), { undo: restore })
@@ -884,12 +944,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return [...confs, ...base]
   }, [live, liveInbox.data, liveExtraction.data, tr])
   const value: Store = useMemo(() => ({
-    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds,
+    ...data, docs: visibleDocs, ...(live ? {devices:liveDevices.data,agents:derivedLiveAgents,sessions:liveSessions.data,tasks:mergedLiveTasks,inbox:mergedLiveInbox,chat:[],sources:liveSources.data} : {}), todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds,
     toggleTodo, addTodo, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, quietHours, setQuietHours,
     putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, hydrateDocumentBody: putLocal, syncExternalFiles,
     autoApprove, setAutoApprove: (k, v) => setAuto((a) => ({ ...a, [k]: v })),
     commandOpen, setCommandOpen, captureOpen, setCaptureOpen, toasts, toast, dismissToast, online: true,
-  }), [live, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
+  }), [live, visibleDocs, liveDevices.data,derivedLiveAgents,liveSessions.data,mergedLiveTasks,mergedLiveInbox,liveSources.data,data, todos, events, lang, setLang, theme, setTheme, accent, setAccent, inboxTotal, approve, reject, batchDecideDemo, snooze, answer, handledIds, toggleTodo, addTodo, undoSettled, stopAgent, stopSession, stopAll, addCapture, ensureJournalDoc, launchTodo, launchTodoLive, updateTodo, ensureTodoDetailDoc, bindSession, unbindSession, syncTodoFromSession, markTodo, markResult, quietHours, autoApprove, commandOpen, captureOpen, toasts, toast, dismissToast, putEvent, putTask, removeTask, documentBodies, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc, putLocal, syncExternalFiles])
 
   return <Ctx.Provider value={value}><I18nProvider lang={lang}>{children}<UnsyncedBanner /><LiveDocDialogs /></I18nProvider></Ctx.Provider>
 }

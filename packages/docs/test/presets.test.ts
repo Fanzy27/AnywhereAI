@@ -5,7 +5,7 @@ import {
   DEFAULT_PACK, PACKS, PACK_IDS, RESET_SCOPES,
   packById, packDocs, diffAgainstPack, lineDelta, resetPlan, needsConfirm, applyResetPlan, packList, normalizePackId, ensurePackNodes,
 } from '@anywhereai/docs/presets'
-import { validate, parseWorkbench, WIDGET_IDS } from '@anywhereai/docs'
+import { validate, parseWorkbench, WIDGET_IDS, HOME_LIMITS } from '@anywhereai/docs'
 
 const fresh = (packId: string, lang: 'zh' | 'en' = 'zh') =>
   Object.fromEntries(packDocs(packId, lang).map((d) => [d.path, d.body]))
@@ -25,11 +25,15 @@ test('root and ./presets exports agree', () => {
 })
 
 test('every pack (zh + en) passes workbench & document validation', () => {
+  assert.ok(WIDGET_IDS.includes('weekly_digest'))
   for (const pack of PACKS) {
     for (const lang of ['zh', 'en'] as const) {
       const wb = parseWorkbench(pack.home[lang])
       assert.deepEqual(wb.errors.map((e) => `${e.code}@${e.line}`), [], `${pack.id}/${lang} workbench`)
       assert.ok(wb.layout.main.length > 0)
+      assert.ok(wb.layout.main.length + wb.layout.side.length <= HOME_LIMITS.cards, `${pack.id}/${lang} cards <= ${HOME_LIMITS.cards}`)
+      const sideWidgets = wb.layout.side.flatMap((c) => c.blocks).filter((b) => b.kind === 'widget').map((b) => b.id)
+      assert.ok(sideWidgets.includes('weekly_digest'), `${pack.id}/${lang} side includes weekly_digest`)
       for (const c of [...wb.layout.main, ...wb.layout.side]) {
         for (const b of c.blocks) {
           if (b.kind === 'widget') assert.ok((WIDGET_IDS as readonly string[]).includes(b.id), b.id)

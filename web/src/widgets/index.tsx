@@ -3,24 +3,30 @@
  * Each widget answers one question and links out — none embeds raw markdown or auto-navigates.
  */
 import { useBreakpoint } from '../lib/router'
-import { useCallback, useMemo, useRef, useState, useEffect, type KeyboardEvent } from 'react'
-import { ArrowRight, Circle, Play, Square, StopCircle, LayoutGrid, TrendingUp, Bookmark, Loader2, type LucideIcon } from 'lucide-react'
-import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays, Inbox } from '../ui/icons'
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Bookmark, Circle, Loader2, RotateCcw, Square, StopCircle } from 'lucide-react'
+import { ChevronLeft, ChevronRight as ChevronRightIc, AiMark, FileText, CalendarDays } from '../ui/icons'
 import type { PageProps } from '../App'
 import { numSetting, type WidgetId } from '../lib/workbench'
 import { WORKBENCH_PATH } from '../lib/workbenchDoc'
 import { useStore } from '../lib/store'
+import { docBackend, useLiveMode } from '../lib/api'
+import { docSync } from '../features/live/docSync'
+import { errText } from '../features/live/errors'
+import { openLiveSession } from '../features/live/useLive'
+import { CHIEF_SESSION, prefillDraft } from '../features/chat/prefill'
+import { computeSilentSources, exportWeeklyDigest, useWeeklyDigest, type WeeklySilentSource } from '../lib/api/weeklyDigest'
 import { openDailyDoc } from '../lib/dailyDoc'
 import { useLang, useT } from '../lib/i18n'
 import { TodoSessionChip, TodoLaunchPopover, TodoDetailSheet } from '../features/todo-launch'
 import { BODIES } from '../pages/docs/data'
 import { parseFrontmatter } from '../pages/docs/validate'
-import { documentArea, documentFiles } from '../features/DocumentHub'
+import { documentFiles } from '../features/DocumentHub'
 import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPausedProjectStatus, latestSubtreeUpdatedAt, orderFromBody, projectStatusRank } from '../lib/docTree'
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
-import type { CalEvent, TodoItem, Task } from '../data/types'
-import { Button, Check_, Dot, EmptyState, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import type { TodoItem } from '../data/types'
+import { Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -655,6 +661,289 @@ export function WidgetWeekStats({ go }: { go: PageProps['go'] }) {
   )
 }
 
+// ---- WidgetWeeklyDigest ----------------------------------------------------
+
+function silentReasonText(t: ReturnType<typeof useT>, s: WeeklySilentSource): string {
+  if (s.reason === 'extraction_failed') return t('home.digest.silent.extraction_failed', { n: s.failedWindows ?? 1 })
+  if (s.reason === 'stale') return t('home.digest.silent.stale', { n: s.daysSilent ?? 3 })
+  return t(`home.digest.silent.${s.reason}`)
+}
+
+export function WidgetWeeklyDigest({ go }: { go: PageProps['go'] }) {
+  const { settled, undoSettled, sources, lang, toast, agents, sessions } = useStore()
+  const t = useT()
+  const live = useLiveMode()
+  const digest = useWeeklyDigest(7, live)
+  const [exporting, setExporting] = useState(false)
+  const [revertingId, setRevertingId] = useState<string | null>(null)
+  const askingRef = useRef(false)
+
+  const silentSources = useMemo(
+    () => computeSilentSources({ live, digest: digest.data, demoSources: sources, nowMs: live ? undefined : NOW.getTime() }),
+    [live, digest.data, sources],
+  )
+
+  const askChief = async () => {
+    const prompt = t('home.digest.askPrompt')
+    if (!live) {
+      prefillDraft(CHIEF_SESSION, prompt)
+      go('chat', CHIEF_SESSION)
+      return
+    }
+    const superAgent = agents.find((a) => a.kind === 'super')
+    const chiefSession = superAgent
+      ? sessions
+          .filter((s) => s.agentId === superAgent.id && s.state !== 'archived')
+          .sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
+      : undefined
+    if (chiefSession) {
+      prefillDraft(chiefSession.id, prompt)
+      go('chat', chiefSession.id)
+      return
+    }
+    if (superAgent?.deviceId && !askingRef.current) {
+      askingRef.current = true
+      try {
+        const opened = await openLiveSession({ deviceId: superAgent.deviceId, agentId: superAgent.id })
+        prefillDraft(opened.id, prompt)
+        go('chat', opened.id)
+        return
+      } catch {
+        // Fall through to agent/CHIEF_SESSION routing if opening fails
+      } finally {
+        askingRef.current = false
+      }
+    }
+    prefillDraft(CHIEF_SESSION, prompt)
+    go('chat', superAgent?.id ?? CHIEF_SESSION)
+  }
+
+  const handleExport = async () => {
+    if (!live || exporting) return
+    setExporting(true)
+    try {
+      let timezone: string | undefined
+      try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined } catch { timezone = undefined }
+      const res = await exportWeeklyDigest({ days: 7, lang, ...(timezone ? { timezone } : {}) })
+      await Promise.all([docSync.hydrate(), digest.refresh()])
+      toast(t('home.digest.exported', { path: res.path }), {
+        tone: 'ok',
+        ...(res.changesetId
+          ? {
+              undo: () => {
+                void docBackend().revert(res.changesetId!).then(async (rv) => {
+                  await Promise.all([docSync.hydrate(), digest.refresh()])
+                  if (rv.ok) toast(t('home.digest.undone'))
+                  else toast(t('home.digest.undoFailed', { code: errText(t, rv.code) }), { tone: 'danger' })
+                })
+              },
+            }
+          : {}),
+      })
+    } catch (e) {
+      const code = e instanceof Error && 'code' in e ? String((e as { code: unknown }).code) : 'E_NETWORK'
+      toast(t('home.digest.exportFailed', { code: errText(t, code) }), { tone: 'danger' })
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const handleLiveRevert = async (changesetId: string) => {
+    if (revertingId) return
+    setRevertingId(changesetId)
+    try {
+      const rv = await docBackend().revert(changesetId)
+      await Promise.all([docSync.hydrate(), digest.refresh()])
+      if (rv.ok) toast(t('home.digest.undone'), { tone: 'ok' })
+      else toast(t('home.digest.undoFailed', { code: errText(t, rv.code) }), { tone: 'danger' })
+    } catch (e) {
+      const code = e instanceof Error && 'code' in e ? String((e as { code: unknown }).code) : 'E_NETWORK'
+      toast(t('home.digest.undoFailed', { code: errText(t, code) }), { tone: 'danger' })
+    } finally {
+      setRevertingId(null)
+    }
+  }
+
+  const openSilentSource = (s: WeeklySilentSource) => {
+    if (s.entityKind === 'calendar_sync') go('calendar', 'sync')
+    else go('sources', s.id)
+  }
+
+  if (live) {
+    if (digest.loading && !digest.data) {
+      return (
+        <WidgetShell id="weekly_digest" title={t('home.widget.weekly_digest')}>
+          <div className="stack gap-2">
+            <Skeleton w="70%" h={12} />
+            <Skeleton w="90%" h={12} />
+          </div>
+        </WidgetShell>
+      )
+    }
+    const d = digest.data
+    const sum = d?.summary
+    const highlights = (d?.recentHighlights ?? []).slice(0, 4)
+    const hasMetrics = Boolean(
+      sum && (sum.docsTouched > 0 || sum.candidatesApplied > 0 || sum.tasksDone > 0 || sum.calendarSyncedAccounts > 0),
+    )
+    const isEmpty = !hasMetrics && highlights.length === 0 && silentSources.length === 0
+    const reviewPath = d?.weeklyReviewDoc.exists ? d.weeklyReviewDoc.path : d?.latestReport?.targetDocPath ?? null
+
+    return (
+      <WidgetShell
+        id="weekly_digest"
+        title={t('home.widget.weekly_digest')}
+        action={reviewPath ? (
+          <button type="button" className="wb-link" onClick={() => go('docs', reviewPath)}>
+            {t(d?.weeklyReviewDoc.exists ? 'home.digest.openReview' : 'home.digest.openReport')} <ChevronRightIc size={14} aria-hidden />
+          </button>
+        ) : undefined}
+      >
+        {isEmpty ? (
+          <p className="faint wb-empty">{t('home.digest.empty')}</p>
+        ) : (
+          <div className="wb-digest-body">
+            {hasMetrics && sum && (
+              <div className="wb-digest-metrics">
+                {sum.docsTouched > 0 && <span>{t('home.digest.docsTouched', { n: sum.docsTouched })}</span>}
+                {sum.candidatesApplied > 0 && <span>{t('home.digest.candidatesApplied', { n: sum.candidatesApplied })}</span>}
+                {sum.tasksDone > 0 && <span>{t('home.digest.tasksDone', { n: sum.tasksDone })}</span>}
+                {sum.calendarSyncedAccounts > 0 && <span>{t('home.digest.calendarsSynced', { n: sum.calendarSyncedAccounts })}</span>}
+              </div>
+            )}
+
+            {silentSources.length > 0 && (
+              <div className="wb-digest-silent">
+                <div className="wb-digest-subh">{t('home.digest.silentTitle')}</div>
+                <ul className="wb-digest-list">
+                  {silentSources.slice(0, 3).map((src) => (
+                    <li key={`${src.entityKind}:${src.id}`}>
+                      <button type="button" className="wb-digest-silent-row" onClick={() => openSilentSource(src)}>
+                        <span className="terra-dot" aria-hidden />
+                        <span className="wb-digest-silent-name clamp-1">{src.name}</span>
+                        <span className="wb-digest-silent-why">{silentReasonText(t, src)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {highlights.length > 0 && (
+              <div className="wb-digest-highlights">
+                <div className="wb-digest-subh">{t('home.digest.highlights')}</div>
+                <ul className="wb-digest-list">
+                  {highlights.map((h) => {
+                    const primaryPath = h.paths[0]
+                    return (
+                      <li key={h.changesetId} className="wb-digest-hl-row">
+                        <button
+                          type="button"
+                          className="wb-digest-hl-main"
+                          onClick={() => primaryPath && go('docs', primaryPath)}
+                          disabled={!primaryPath}
+                        >
+                          <span className="wb-digest-hl-desc clamp-1">{h.description || primaryPath || h.changesetId}</span>
+                          <span className="wb-digest-hl-meta">
+                            {t(`home.digest.source.${h.source}`)}
+                            {primaryPath ? ` · ${primaryPath}` : ''}
+                            {h.createdAt ? ` · ${relTime(new Date(h.createdAt).toISOString(), lang)}` : ''}
+                          </span>
+                        </button>
+                        {h.undoable && (
+                          <button
+                            type="button"
+                            className="wb-digest-undo"
+                            disabled={revertingId === h.changesetId}
+                            onClick={() => void handleLiveRevert(h.changesetId)}
+                            aria-label={`${t('home.digest.undo')}: ${h.description}`}
+                          >
+                            <RotateCcw size={12} aria-hidden />
+                            <span>{t('home.digest.undo')}</span>
+                          </button>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="wb-digest-actions">
+          <Button size="sm" variant="secondary" disabled={exporting} onClick={() => void handleExport()}>
+            {exporting ? t('home.digest.exporting') : t('home.digest.export')}
+          </Button>
+          <Button size="sm" variant="ghost" icon={AiMark} onClick={() => void askChief()}>
+            {t('home.digest.askChief')}
+          </Button>
+        </div>
+      </WidgetShell>
+    )
+  }
+
+  // Demo mode: real store settled items + demo silent sources
+  const activeSettled = settled.filter((s) => !s.undone).slice(0, 4)
+  const demoEmpty = activeSettled.length === 0 && silentSources.length === 0
+  return (
+    <WidgetShell id="weekly_digest" title={t('home.widget.weekly_digest')}>
+      {demoEmpty ? (
+        <p className="faint wb-empty">{t('home.digest.empty')}</p>
+      ) : (
+        <div className="wb-digest-body">
+          {silentSources.length > 0 && (
+            <div className="wb-digest-silent">
+              <div className="wb-digest-subh">{t('home.digest.silentTitle')}</div>
+              <ul className="wb-digest-list">
+                {silentSources.slice(0, 3).map((src) => (
+                  <li key={src.id}>
+                    <button type="button" className="wb-digest-silent-row" onClick={() => openSilentSource(src)}>
+                      <span className="terra-dot" aria-hidden />
+                      <span className="wb-digest-silent-name clamp-1">{src.name}</span>
+                      <span className="wb-digest-silent-why">{silentReasonText(t, src)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {activeSettled.length > 0 && (
+            <div className="wb-digest-highlights">
+              <div className="wb-digest-subh">{t('home.digest.highlights')}</div>
+              <ul className="wb-digest-list">
+                {activeSettled.map((item) => (
+                  <li key={item.id} className="wb-digest-hl-row">
+                    <button type="button" className="wb-digest-hl-main" onClick={() => go('docs', item.docPath)}>
+                      <span className="wb-digest-hl-desc clamp-1">{item.text}</span>
+                      <span className="wb-digest-hl-meta">{item.by} · {item.docTitle} · {relTime(item.at, lang)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-digest-undo"
+                      onClick={() => undoSettled(item.id)}
+                      aria-label={t('today.settled.undoLabel', { text: item.text })}
+                    >
+                      <RotateCcw size={12} aria-hidden />
+                      <span>{t('home.digest.undo')}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="wb-digest-actions">
+        <Button size="sm" variant="ghost" icon={AiMark} onClick={() => void askChief()}>
+          {t('home.digest.askChief')}
+        </Button>
+      </div>
+    </WidgetShell>
+  )
+}
+
 // ---- WidgetPinned ----------------------------------------------------------
 
 export function WidgetPinned({ go }: { go: PageProps['go'] }) {
@@ -745,15 +1034,16 @@ export function WidgetRunning({ go }: { go: PageProps['go'] }) {
 export type WidgetComponent = (props: { go: PageProps['go']; settings?: Record<string, unknown> }) => React.JSX.Element | null
 
 export const WIDGET_COMPONENTS: Record<WidgetId, WidgetComponent> = {
-  schedule:    WidgetSchedule,
-  todos:       WidgetTodos,
-  inbox:       WidgetInbox,
-  agents:      WidgetAgents,
-  projects:    WidgetProjects,
-  recent_docs: WidgetRecentDocs,
-  capture:     WidgetCapture,
-  calendar:    WidgetCalendar,
-  week_stats:  WidgetWeekStats,
-  pinned:      WidgetPinned,
-  running:     WidgetRunning,
+  schedule:      WidgetSchedule,
+  todos:         WidgetTodos,
+  inbox:         WidgetInbox,
+  agents:        WidgetAgents,
+  projects:      WidgetProjects,
+  recent_docs:   WidgetRecentDocs,
+  capture:       WidgetCapture,
+  calendar:      WidgetCalendar,
+  week_stats:    WidgetWeekStats,
+  weekly_digest: WidgetWeeklyDigest,
+  pinned:        WidgetPinned,
+  running:       WidgetRunning,
 }

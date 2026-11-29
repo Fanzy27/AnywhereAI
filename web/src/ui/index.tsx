@@ -45,7 +45,7 @@ export function Badge({ n, tone = 'count' }: { n: number; tone?: 'count' | 'aler
   if (!n) return null
   return <span className={cx('badge', tone === 'alert' && 'badge-alert', tone === 'count' && 'badge-count')}>{n > 9 ? '9+' : n}</span>
 }
-export const Kbd = ({ children }: { children: ReactNode }) => <kbd className="kbd">{children}</kbd>
+export const Kbd = ({ children, className }: { children: ReactNode; className?: string }) => <kbd className={cx('kbd', className)}>{children}</kbd>
 
 /* ---------- Status (color + text always paired) ---------- */
 export function Dot({ state }: { state: AgentState | DeviceState | 'ok' | 'warn' | 'danger' }) { return <span className={cx('dot', `dot-${state}`)} aria-hidden /> }
@@ -131,7 +131,7 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
 }
 
 /** Phone → bottom sheet; larger screens → centered modal. */
-export function Overlay({ open, onClose, title, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
+export function Overlay({ open, onClose, title, ariaLabel, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
   // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
@@ -145,7 +145,7 @@ export function Overlay({ open, onClose, title, children, wide, phoneSheet = tru
   return createPortal(
     <>
       <div className="scrim" onClick={onClose} />
-      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined} tabIndex={-1} className={useSheet ? 'sheet' : 'modal'} style={!useSheet && wide ? { width: 'min(760px, calc(100vw - 32px))' } : undefined}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={useSheet ? 'sheet' : 'modal'} style={!useSheet && wide ? { width: 'min(760px, calc(100vw - 32px))' } : undefined}>
         {useSheet && <div className="sheet-grip" />}
         {title !== undefined && (
           <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>

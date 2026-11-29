@@ -19,6 +19,7 @@ const homeZh = md(
   '## side', '',
   '### 需要你', '', F3 + 'widget', 'inbox', F3, '',
   '### Agent 状态', '', F3 + 'widget', 'agents', F3, '',
+  '### 本周沉淀与信源', '', F3 + 'widget', 'weekly_digest', F3, '',
   '### 日历', '', F3 + 'widget', 'calendar', F3, '',
 )
 const homeEn = md(
@@ -34,6 +35,7 @@ const homeEn = md(
   '## side', '',
   '### Needs you', '', F3 + 'widget', 'inbox', F3, '',
   '### Agents', '', F3 + 'widget', 'agents', F3, '',
+  '### Weekly digest', '', F3 + 'widget', 'weekly_digest', F3, '',
   '### Calendar', '', F3 + 'widget', 'calendar', F3, '',
 )
 

@@ -6,7 +6,7 @@ import { useStore } from '../lib/store'
 import { useLang, useT } from '../lib/i18n'
 import { relTime } from '../lib/format'
 import { useBreakpoint } from '../lib/router'
-import { AgentTile, Button, Card, Dot, Kbd, cx } from '../ui'
+import { AgentTile, Button, Card, Check_, Dot, Kbd, cx } from '../ui'
 
 /**
  * The one component for "an agent wants something from you".
@@ -16,7 +16,14 @@ import { AgentTile, Button, Card, Dot, Kbd, cx } from '../ui'
  * "blocking" is a status dot + word; only the external-send flag keeps a tinted label. Diff/impact are one consistent grey.
  * `emphasis={false}` renders the primary action as a neutral button — lists use it so only the focused card carries the accent fill.
  */
-export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }: { item: InboxItem; compact?: boolean; focused?: boolean; onOpen?: () => void; emphasis?: boolean }) {
+export function ProposalCard({ item, compact, focused, onOpen, emphasis = true, selection }: {
+  item: InboxItem
+  compact?: boolean
+  focused?: boolean
+  onOpen?: () => void
+  emphasis?: boolean
+  selection?: { eligible: boolean; checked: boolean; onToggle: () => void }
+}) {
   const { approve, reject, snooze, answer, agents } = useStore()
   const t = useT(); const lang = useLang()
   const [open, setOpen] = useState(false)
@@ -31,6 +38,15 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
   return (
     <Card as="article" className={cx('pc', focused && 'pc-focused')} aria-label={item.title}>
       <div className="row gap-3" style={{ alignItems: 'flex-start' }}>
+        {selection?.eligible && (
+          <span className="inbox-sel-hit" onClick={(e) => e.stopPropagation()}>
+            <Check_
+              checked={selection.checked}
+              onChange={selection.onToggle}
+              label={t('inbox.batch.selectItem', { title: item.title })}
+            />
+          </span>
+        )}
         {agent && !phone && <AgentTile agent={agent} size="sm" />}
         <div className="grow stack gap-2">
           <div className="pc-meta">
@@ -80,7 +96,7 @@ export function ProposalCard({ item, compact, focused, onOpen, emphasis = true }
               </Button>
               {!isConflict && <Button variant="ghost" size="sm" icon={PenLine} onClick={onOpen}>{t('inbox.editThenApprove')}</Button>}
               <Button variant="ghost" size="sm" onClick={() => snooze(item.id)}>{t('inbox.later')}</Button>
-              <Button variant="ghost" size="sm" className="pc-reject" onClick={() => reject(item.id)}>{t('inbox.reject')} {focused && <Kbd>X</Kbd>}</Button>
+              <Button variant="ghost" size="sm" className="pc-reject" onClick={() => reject(item.id)}>{t('inbox.reject')} {focused && <Kbd>⌫</Kbd>}</Button>
               <button className={cx('pc-toggle', phone && 'is-icon')} onClick={() => setOpen(!open)} aria-expanded={open} aria-label={open ? t('inbox.less') : t('inbox.details')}>
                 {!phone && (open ? t('inbox.less') : t('inbox.details'))} <ChevronDown size={phone ? 18 : 14} strokeWidth={phone ? 2 : undefined} style={{ transform: open ? 'rotate(180deg)' : undefined, transition: 'transform var(--t-micro)' }} aria-hidden />
               </button>

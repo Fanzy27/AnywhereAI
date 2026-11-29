@@ -126,6 +126,7 @@ export default function Page({ param, go }: PageProps) {
   /* ---------- selection ---------- */
   useEffect(() => {
     if (!param) return
+    if (param === 'sync') { setSide({ kind: 'sync' }); return }
     const it = items.find((i) => i.id === param)
     if (it) { setAnchor(startOfDay(it.start)); setSide({ kind: 'event', id: it.id }) }
   }, [param]) // eslint-disable-line react-hooks/exhaustive-deps

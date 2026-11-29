@@ -219,6 +219,30 @@ export interface ConfirmationDecisionResult { ok: boolean; confirmation?: Sessio
 
 export interface CandidateDecisionBody { action: 'approve' | 'reject'; reason?: string; payload?: unknown; expectedTitle?: string }
 export interface CandidateDecisionResult { ok: boolean; candidateId?: string; changesetId?: string; diff?: CandidateDiff; candidate?: Candidate }
+export interface CandidateBatchDecisionBody {
+  ids: string[]
+  action: 'approve' | 'reject'
+  reason?: string
+  allowDocPatchAppend?: boolean
+  rebaseStaleTodos?: boolean
+}
+export interface CandidateBatchItemResult {
+  id: string
+  ok: boolean
+  status: 'applied' | 'rejected' | 'skipped' | 'failed'
+  kind?: CandidateKind
+  changesetId?: string
+  targetPath?: string
+  error?: { code: string; message: string }
+}
+export interface CandidateBatchDecideResponse {
+  ok: boolean
+  action: 'approve' | 'reject'
+  total: number
+  succeededCount: number
+  failedCount: number
+  results: CandidateBatchItemResult[]
+}
 export interface ProposalDecisionBody {
   action: 'approve' | 'reject' | 'defer'; acceptance?: 'user' | 'auto'; message?: string; reason?: string
   /** the user's reply: appended to what the executing agent receives (approve) or kept as the reason (reject / defer) */
@@ -780,6 +804,51 @@ export async function decideCandidate(id: string, body: CandidateDecisionBody): 
     ...(diff !== undefined && (diff.added.length > 0 || diff.removed.length > 0) ? { diff } : {}),
     ...(candidate ? { candidate } : {}),
   }
+}
+
+export function parseCandidateBatchResponse(raw: unknown): CandidateBatchDecideResponse {
+  const o = isObj(raw) ? raw : {}
+  const action: 'approve' | 'reject' = o.action === 'reject' ? 'reject' : 'approve'
+  const results: CandidateBatchItemResult[] = []
+  for (const item of arr(o.results)) {
+    if (!isObj(item)) continue
+    const id = str(item.id)
+    if (!id) continue
+    const status =
+      item.status === 'applied' || item.status === 'rejected' || item.status === 'skipped' || item.status === 'failed'
+        ? item.status
+        : item.ok === true
+          ? (action === 'reject' ? 'rejected' : 'applied')
+          : 'failed'
+    const kind = candidateKindOf(item.kind)
+    const errObj = isObj(item.error) && str(item.error.code)
+      ? { code: str(item.error.code) as string, message: typeof item.error.message === 'string' ? item.error.message : '' }
+      : undefined
+    results.push({
+      id,
+      ok: item.ok === true,
+      status,
+      ...(kind ? { kind } : {}),
+      ...(str(item.changesetId) ? { changesetId: str(item.changesetId) as string } : {}),
+      ...(str(item.targetPath) ? { targetPath: str(item.targetPath) as string } : {}),
+      ...(errObj ? { error: errObj } : {}),
+    })
+  }
+  const succeededCount = num(o.succeededCount) ?? results.filter((r) => r.ok).length
+  const failedCount = num(o.failedCount) ?? results.filter((r) => !r.ok).length
+  return {
+    ok: o.ok === true,
+    action,
+    total: num(o.total) ?? results.length,
+    succeededCount,
+    failedCount,
+    results,
+  }
+}
+
+export async function batchDecideCandidates(body: CandidateBatchDecisionBody): Promise<CandidateBatchDecideResponse> {
+  const raw = await hubClient.post<unknown>('/api/v1/candidates/batch-decide', body)
+  return parseCandidateBatchResponse(raw)
 }
 
 export async function retryCandidate(id: string): Promise<boolean> {

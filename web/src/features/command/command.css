@@ -1,0 +1,244 @@
+/* ==========================================================================
+   Command Palette (Cmd+K / Ctrl+K) — Alabaster Atelier
+   Matches Overlay `.modal` on desktop/tablet and `.sheet` on phone (`<=719px`).
+   ========================================================================== */
+.cmd-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: calc(var(--s4) * -1) calc(var(--s4) * -1) calc(var(--s4) * -1);
+  max-height: inherit;
+}
+
+.cmd-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex: none;
+}
+
+.cmd-search-ic {
+  color: var(--text-3);
+  flex: none;
+}
+
+.cmd-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-md);
+  line-height: 1.4;
+  min-height: 32px;
+}
+
+.cmd-input::placeholder {
+  color: var(--text-3);
+}
+
+.cmd-spin {
+  color: var(--text-3);
+  animation: wb-spin 1.1s linear infinite;
+  flex: none;
+}
+
+.cmd-clear {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+
+.cmd-clear:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.cmd-list {
+  flex: 1;
+  min-height: 0;
+  max-height: min(440px, 56vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+}
+
+.cmd-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 8px;
+}
+
+.cmd-group:last-child {
+  margin-bottom: 2px;
+}
+
+.cmd-group-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
+  letter-spacing: .02em;
+}
+
+.cmd-mode-pill {
+  font-size: 10.5px;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  padding: 1px 7px;
+  line-height: 1.4;
+}
+
+.cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  text-align: left;
+  color: var(--text);
+  background: transparent;
+  transition: background var(--t-micro);
+}
+
+.cmd-row:hover,
+.cmd-row.is-active {
+  background: var(--surface-3);
+}
+
+.cmd-row-ic {
+  flex: none;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+}
+
+.cmd-row.is-active .cmd-row-ic {
+  color: var(--text);
+}
+
+.cmd-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cmd-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cmd-row-title {
+  font-size: var(--fs-ui);
+  font-weight: 400;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-row-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmd-row-snippet {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.cmd-hl {
+  background: var(--terra-soft);
+  color: var(--text);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.cmd-row-badge {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: var(--r-pill);
+  padding: 1px 7px;
+}
+
+.cmd-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+
+.cmd-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.cmd-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (max-width: 719px), (pointer: coarse) {
+  .cmd-input {
+    min-height: var(--tap);
+    font-size: 16px;
+  }
+  .cmd-clear {
+    width: var(--tap);
+    height: var(--tap);
+    min-width: var(--tap);
+    min-height: var(--tap);
+  }
+  .cmd-row {
+    min-height: var(--tap);
+    padding: 9px 10px;
+  }
+  .cmd-foot {
+    display: none;
+  }
+}

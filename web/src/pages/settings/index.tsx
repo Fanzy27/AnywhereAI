@@ -5,7 +5,7 @@
  */
 import { useEffect, type ReactNode } from 'react'
 import { Activity, CalendarClock, Cloud, Database, LayoutDashboard, Palette, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Smartphone, AiMark } from '../../ui/icons'
+import { Bell, Bot, CalendarDays, ChevronRight, Info, Radio, Search, Smartphone, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { Badge, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
@@ -85,6 +85,7 @@ function useSummaries(): Record<SectionId, string> {
 }
 
 export default function Page({ param, go }: PageProps) {
+  const { setCommandOpen } = useStore()
   const bp = useBreakpoint()
   const t = useT()
   const prefs = usePrefs()
@@ -129,6 +130,7 @@ export default function Page({ param, go }: PageProps) {
             </button></li>
           </ul>
           <ul className="ph-group has-tiles">
+            {row('command', Search, 't-gray', t('shell.search'), () => setCommandOpen(true))}
             {row('calendar', CalendarDays, 't-red', t('nav.calendar'), () => go('calendar'))}
             {row('sources', Radio, 't-teal', t('nav.sources'), () => go('sources'), sums.sources)}
             {row('console', Activity, 't-orange', t('nav.console'), () => go('console'))}

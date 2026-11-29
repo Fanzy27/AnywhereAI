@@ -11,17 +11,19 @@
  *   - Cards only for things that need an action. Widgets use frameless rows. ≤1 accent fill per screen.
  */
 import './today.css'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo } from 'react'
 import { CircleCheck } from 'lucide-react'
+import { Search } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useStore } from '../../lib/store'
-import { getHub } from '../../lib/api/hub'
+import { getHub, useLiveMode } from '../../lib/api/hub'
+import { computeSilentSources, useWeeklyDigest } from '../../lib/api/weeklyDigest'
 import { useLang, useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
 import { NOW } from '../../lib/clock'
 import { HOME_LIMITS, takeLegacyLayout } from '../../lib/workbench'
 import { WORKBENCH_PATH, WORKBENCH_MOBILE_PATH, defaultMobileWorkbenchText, defaultWorkbenchText, parseWorkbench, serializeWorkbench } from '../../lib/workbenchDoc'
-import { cx } from '../../ui'
+import { IconButton, cx } from '../../ui'
 import { HomeCardView, useHomeCtx } from './Cards'
 
 // ---- main page --------------------------------------------------------------
@@ -31,6 +33,7 @@ export default function Page({ go }: PageProps) {
   const t = useT()
   const lang = useLang()
   const bp = useBreakpoint()
+  const live = useLiveMode()
   const ctx = useHomeCtx(go)
 
   // No artificial loading state: the home layout is parsed synchronously from the document (or the packaged default),
@@ -90,6 +93,16 @@ export default function Page({ go }: PageProps) {
   const sideCards = [...sideOthers.slice(0, Math.max(0, sideSlots - 1)), ...(calendarCard ? [calendarCard] : [])]
   const cols: [string, typeof mainCards][] = stacked ? [['main', [...mainCards, ...sideCards]]] : [['main', mainCards], ['side', sideCards]]
 
+  const hasWeeklyDigest = useMemo(
+    () => [...mainCards, ...sideCards].some((c) => c.blocks.some((b) => b.kind === 'widget' && b.id === 'weekly_digest')),
+    [mainCards, sideCards],
+  )
+  const weeklyDigest = useWeeklyDigest(7, live && !hasWeeklyDigest)
+  const silentFallback = useMemo(
+    () => (hasWeeklyDigest ? [] : computeSilentSources({ live, digest: weeklyDigest.data, demoSources: s.sources, nowMs: live ? undefined : NOW.getTime() })),
+    [hasWeeklyDigest, live, weeklyDigest.data, s.sources],
+  )
+
   return (
     <div className={cx('page', 'wb-page', `wb-density-${layout.density}`, `wb-cards-${layout.cards}`)}>
       {/* ---- header ---- */}
@@ -100,6 +113,15 @@ export default function Page({ go }: PageProps) {
         </div>
 
         <div className="wb-head-right">
+          {bp === 'phone' && (
+            <IconButton
+              className="wb-search-btn"
+              icon={Search}
+              label={t('shell.search')}
+              size={19}
+              onClick={() => s.setCommandOpen(true)}
+            />
+          )}
           {/* inbox status pill (Alabaster Atelier: calm neutral pill + single terracotta dot when blocking) */}
           {blocking.length > 0 ? (
             <button className="wb-pill-btn wb-pill-blocking" onClick={() => go('inbox')}>
@@ -122,6 +144,26 @@ export default function Page({ go }: PageProps) {
         <div className="wb-banner" role="status">
           <span>{t('home.doc.invalid', { line: docError.line, msg: t(`docs.err.${docError.code}.msg`, docError.params) })}</span>
           <button className="wb-banner-btn" onClick={() => go('docs', phoneHome ? WORKBENCH_MOBILE_PATH : WORKBENCH_PATH)}>{t('home.doc.source')}</button>
+        </div>
+      )}
+
+      {!hasWeeklyDigest && silentFallback.length > 0 && (
+        <div className="wb-silent-alert" role="status">
+          <div className="wb-silent-alert-copy">
+            <span className="terra-dot" aria-hidden />
+            <span className="clamp-1">{t('home.digest.silentBanner', { n: silentFallback.length, names: silentFallback.slice(0, 2).map((x) => x.name).join(' · ') })}</span>
+          </div>
+          <button
+            type="button"
+            className="wb-banner-btn"
+            onClick={() => {
+              const first = silentFallback[0]
+              if (first.entityKind === 'calendar_sync') go('calendar', 'sync')
+              else go('sources', first.id)
+            }}
+          >
+            {t('home.digest.silentBannerAction')}
+          </button>
         </div>
       )}
 

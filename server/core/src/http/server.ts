@@ -38,6 +38,7 @@ import type { TaskService } from '../chief/tasks.ts'
 import { registerPushRoutes } from '../push/routes.ts'
 import { registerAttachmentRoutes } from '../attachments/routes.ts'
 import { registerCalendarSyncRoutes } from '../calendar-sync/routes.ts'
+import { GlobalSearchQuery, runGlobalSearch } from '../search/global.ts'
 
 const Limit = z.coerce.number().int().min(1).max(LIMITS.maxPageEvents)
 const IdParam = z.object({ id: Id })
@@ -842,6 +843,15 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   // document write pipeline (docs/): doc_written is appended to the writer session's timeline (durable seq, same path as every other event), so SSE
   // subscribers get it through the normal fan-out and a client that missed it catches up with events.after
   await registerDocRoutes(app, { hub, log, cfg, emit: timelineSink(hub.store), ...(tokenize ? { tokenize } : {}), ...(docNow ? { now: docNow } : {}), pgvectorEnabled: cfg.AA_PGVECTOR, ...(embedder ? { embedder } : {}) })
+
+  app.get('/api/v1/search/global', async (req) => {
+    await clientAuth(req, 'read')
+    const q = parse(GlobalSearchQuery, req.query ?? {})
+    return runGlobalSearch(
+      { hub, cfg, tokenize, pgvectorEnabled: cfg.AA_PGVECTOR, embedder },
+      q,
+    )
+  })
 
   await registerSourceRoutes(app, hub, hub.sources)
   const taskStore = tasks ?? chief?.tasks

@@ -1,10 +1,11 @@
 // Own release packager: build locally, install only pinned runtime dependencies remotely.
-import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const platform=fileURLToPath(new URL('../',import.meta.url))
 const root=mkdtempSync(join(tmpdir(),'aa-release-'))
+chmodSync(root,0o755)
 const packages=join(root,'packages');mkdirSync(packages)
 for(const [name,relative]of [['core','server/core'],['docs','packages/docs'],['protocol','packages/protocol']]) {
   const dest=join(packages,name);mkdirSync(dest)
