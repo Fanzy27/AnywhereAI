@@ -20,7 +20,10 @@ test('ACP launch registry exposes 22 built-in specs including gemini, antigravit
     assert.ok(spec, `missing spec ${id}`)
     assert.ok(BUILTIN_ACP_AGENT_IDS.includes(id))
   }
-  assert.deepEqual(getAcpAgentSpec('antigravity')!.args({ mode: 'full' }), ['acp', '--dangerously-skip-permissions'])
+  const agyFullArgs = getAcpAgentSpec('antigravity')!.args({ mode: 'full' })
+  assert.equal(agyFullArgs[0], 'acp')
+  assert.equal(agyFullArgs[agyFullArgs.length - 1], '--dangerously-skip-permissions')
+  assert.deepEqual(getAcpAgentSpec('antigravity')!.args({ mode: 'full', remote: true }), ['acp', '--dangerously-skip-permissions'])
   assert.equal(getAcpAgentSpec('kimi')!.dialect?.permissionModes?.full, 'auto')
   assert.equal(getAcpAgentSpec('kimi')!.dialect?.permissionModes?.write, 'yolo')
   assert.equal(getAcpAgentSpec('codebuddy')!.dialect?.permissionModes?.full, 'fullAccess')

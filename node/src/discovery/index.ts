@@ -2,12 +2,23 @@ export * from './types.ts'
 export { scanClaudeSessions, parseClaudeTranscript } from './claude.ts'
 export { scanCodexSessions, parseCodexRollout } from './codex.ts'
 export { LineageTable } from './lineage.ts'
+export { DiscoveryBaselineStore, baselineKey } from './baseline.ts'
+export type { DiscoveryBaselineState, BaselineCandidate, BaselineEvaluation } from './baseline.ts'
 export { readJsonlWindow } from './lines.ts'
 export {
   importClaudeTranscript,
   importCodexRollout,
+  importAntigravityTranscript,
+  importGeminiTranscript,
+  importOpenCodeStoreTranscript,
+  importSimpleRoleJsonlTranscript,
   findClaudeTranscriptFile,
   findCodexRolloutFile,
+  findAntigravityTranscriptFile,
+  findGeminiTranscriptFile,
+  findNativeAcpTranscriptFile,
+  sanitizeImportedEvent,
+  sanitizeImportedBatch,
   scanNativeAcpStores,
 } from './transcript-import.ts'
 export type { TranscriptImportOptions } from './transcript-import.ts'

@@ -21,172 +21,26 @@
     "2026-12-06": "Sunday"
   },
   "persona_budget": [
-    {
-      "id": "p1-indie-founder-eng",
-      "total": 32,
-      "noise": 12,
-      "extract": 10,
-      "auto": 10,
-      "pack": "developer",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "hands_off",
-      "is_current_user": false
-    },
-    {
-      "id": "p2-enterprise-pm",
-      "total": 32,
-      "noise": 12,
-      "extract": 11,
-      "auto": 9,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p3-grad-student-ra",
-      "total": 30,
-      "noise": 11,
-      "extract": 10,
-      "auto": 9,
-      "pack": "student",
-      "lang": "en",
-      "tz": "America/Los_Angeles",
-      "offset": "-08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p4-freelance-consultant",
-      "total": 30,
-      "noise": 11,
-      "extract": 10,
-      "auto": 9,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "conservative",
-      "is_current_user": false
-    },
-    {
-      "id": "p5-ops-cs-lead",
-      "total": 30,
-      "noise": 11,
-      "extract": 10,
-      "auto": 9,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "hands_off",
-      "is_current_user": false
-    },
-    {
-      "id": "p6-busy-parent-life",
-      "total": 30,
-      "noise": 12,
-      "extract": 9,
-      "auto": 9,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p7-secops-sre",
-      "total": 32,
-      "noise": 12,
-      "extract": 10,
-      "auto": 10,
-      "pack": "developer",
-      "lang": "en",
-      "tz": "Europe/London",
-      "offset": "+00:00",
-      "preset": "conservative",
-      "is_current_user": false
-    }
+    { "id": "p1-indie-founder-eng", "total": 32, "noise": 12, "extract": 10, "auto": 10, "pack": "developer", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "hands_off", "is_current_user": false },
+    { "id": "p2-enterprise-pm", "total": 32, "noise": 12, "extract": 11, "auto": 9, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p3-grad-student-ra", "total": 30, "noise": 11, "extract": 10, "auto": 9, "pack": "student", "lang": "en", "tz": "America/Los_Angeles", "offset": "-08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p4-freelance-consultant", "total": 30, "noise": 11, "extract": 10, "auto": 9, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "conservative", "is_current_user": false },
+    { "id": "p5-ops-cs-lead", "total": 30, "noise": 11, "extract": 10, "auto": 9, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "hands_off", "is_current_user": false },
+    { "id": "p6-busy-parent-life", "total": 30, "noise": 12, "extract": 9, "auto": 9, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p7-secops-sre", "total": 32, "noise": 12, "extract": 10, "auto": 10, "pack": "developer", "lang": "en", "tz": "Europe/London", "offset": "+00:00", "preset": "conservative", "is_current_user": false }
   ],
   "persona_fields": {
-    "required": [
-      "id",
-      "display_name",
-      "is_current_user",
-      "pack",
-      "lang",
-      "timezone",
-      "utc_offset",
-      "sim_base_date",
-      "role_summary",
-      "communication_style",
-      "proactivity",
-      "autonomy",
-      "proactiveRules",
-      "sources",
-      "vaultDocs"
-    ]
+    "required": ["id", "display_name", "is_current_user", "pack", "lang", "timezone", "utc_offset", "sim_base_date", "role_summary", "communication_style", "proactivity", "autonomy", "proactiveRules", "sources", "vaultDocs"]
   },
   "case_fields": {
-    "required": [
-      "case_id",
-      "persona_id",
-      "axis",
-      "category",
-      "channel",
-      "subject",
-      "scenario",
-      "simNow",
-      "is_quiet_hours",
-      "messages",
-      "expected"
-    ],
-    "optional": [
-      "pre_seed_events",
-      "pre_seed_docs"
-    ]
+    "required": ["case_id", "persona_id", "axis", "category", "channel", "subject", "scenario", "simNow", "is_quiet_hours", "messages", "expected"],
+    "optional": ["pre_seed_events", "pre_seed_docs"]
   },
   "enums": {
-    "source_kinds": [
-      "wechat",
-      "feishu",
-      "email",
-      "outlook",
-      "telegram",
-      "slack",
-      "discord",
-      "meeting",
-      "webhook",
-      "dingtalk",
-      "wecom",
-      "qq",
-      "whatsapp",
-      "imessage"
-    ],
-    "subject_kinds": [
-      "person",
-      "group",
-      "channel",
-      "meeting",
-      "mailbox",
-      "feed"
-    ],
-    "event_kinds": [
-      "message",
-      "email",
-      "meeting",
-      "note"
-    ],
-    "axes": [
-      "noise_filtering",
-      "task_extraction",
-      "autonomous_handling"
-    ],
+    "source_kinds": ["wechat", "feishu", "email", "outlook", "telegram", "slack", "discord", "meeting", "webhook", "dingtalk", "wecom", "qq", "whatsapp", "imessage"],
+    "subject_kinds": ["person", "group", "channel", "meeting", "mailbox", "feed"],
+    "event_kinds": ["message", "email", "meeting", "note"],
+    "axes": ["noise_filtering", "task_extraction", "autonomous_handling"],
     "categories_by_axis": {
       "noise_filtering": [
         "ad_promo",
@@ -231,17 +85,8 @@
       "forwarded_transcript_or_attachment",
       "deadline_crunch"
     ],
-    "filter_layers": [
-      "none",
-      "layer0_ingest",
-      "monitor_llm",
-      "chief_dismiss"
-    ],
-    "candidate_kinds": [
-      "doc_patch",
-      "todo",
-      "task"
-    ],
+    "filter_layers": ["none", "layer0_ingest", "monitor_llm", "chief_dismiss"],
+    "candidate_kinds": ["doc_patch", "todo", "task"],
     "auto_handle_kinds": [
       "none",
       "monitor_auto_apply",

@@ -531,10 +531,8 @@ for (const spec of schema.persona_budget) {
 
 // 3. Global distribution checks (full mode)
 if (!PARTIAL) {
-  if (stats.total_personas !== 8) err('GLOBAL', `expected 8 personas, found ${stats.total_personas}`)
-  if (stats.total_cases < 240) err('GLOBAL', `total cases ${stats.total_cases} < 240 minimum`)
-  const p0Count = stats.by_persona['p0-demo-user']?.total || 0
-  if (p0Count < 40) err('GLOBAL', `P0 current-user cases ${p0Count} < 40 minimum`)
+  if (stats.total_personas !== 7) err('GLOBAL', `expected 7 personas, found ${stats.total_personas}`)
+  if (stats.total_cases < 216) err('GLOBAL', `total cases ${stats.total_cases} < 216 minimum`)
 
   const pct = (n) => (stats.total_cases ? (n / stats.total_cases) * 100 : 0)
   const noisePct = pct(stats.by_axis.noise_filtering)

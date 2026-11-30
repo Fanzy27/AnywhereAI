@@ -17,10 +17,15 @@ export class HostChannel {
         if (p) {
           clearTimeout(p.timer); this.pending.delete(message.id)
           if (message.error) {
-            // Keep the host's own code (E_CONFLICT for a duplicate Bot name, E_VALIDATION, …) so the hub and the UI can
-            // explain the failure; only truly unknown host failures collapse to E_CHIEF_COMMAND_FAILED.
+            // Keep the host's own code (E_CONFLICT for a duplicate Bot name, E_VALIDATION, …) and structured message/details
+            // so the hub and the UI can explain the failure; only truly unknown host failures collapse to E_CHIEF_COMMAND_FAILED.
             const code = typeof message.error === 'string' && /^E_[A-Z0-9_]+$/.test(message.error) ? message.error : 'E_CHIEF_COMMAND_FAILED'
-            p.reject(Object.assign(new Error(code), { code }))
+            const detailMsg = typeof message.errorMessage === 'string' && message.errorMessage.trim() !== '' ? message.errorMessage.trim() : code
+            const err = Object.assign(new Error(detailMsg), { code })
+            if (message.errorDetails && typeof message.errorDetails === 'object' && !Array.isArray(message.errorDetails)) {
+              err.details = message.errorDetails
+            }
+            p.reject(err)
           } else p.resolve(message.value)
         }
       }

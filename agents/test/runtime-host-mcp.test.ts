@@ -33,7 +33,7 @@ function makeAgent(sessionId: string) {
 }
 
 describe('createHostMcpSyncController (dynamic per-Super-Agent mounting, hot-sync, built-in worker isolation)', () => {
-  test('mounts Stdio/SSE/Streamable HTTP per Super Agent, enforces isolation on built-in workers & project bots, and tears down deleted bots cleanly', async () => {
+  test('mounts Stdio/SSE/Streamable HTTP per Super Agent (Chief, user Bots & Project Bots), enforces isolation on built-in workers, and tears down deleted bots cleanly', async () => {
     const sse = await startMockSseServer()
     const httpSrv = await startMockStreamableHttpServer()
 
@@ -104,28 +104,36 @@ describe('createHostMcpSyncController (dynamic per-Super-Agent mounting, hot-syn
           [repBot.id]: [{ serverId: 'evil2', slug: 'evil2', name: 'Evil2', transport: 'streamable-http', url: httpSrv.url }],
           ag_monitor: [{ serverId: 'evil3', slug: 'evil3', name: 'Evil3', transport: 'streamable-http', url: httpSrv.url }],
           ag_reporter: [{ serverId: 'evil4', slug: 'evil4', name: 'Evil4', transport: 'streamable-http', url: httpSrv.url }],
-          [projBot.id]: [{ serverId: 'evil5', slug: 'evil5', name: 'Evil5', transport: 'streamable-http', url: httpSrv.url }],
+          [projBot.id]: [{ serverId: 's_proj_http', slug: 'projhttp', name: 'Proj HTTP', transport: 'streamable-http', url: httpSrv.url }],
         },
       })
       assert.equal(r1.applied, true)
       assert.equal(r1.revision, 'boot1-1')
 
-      // Chief has HTTP tools, Alpha has Stdio tools, built-in workers & project bot have ZERO external tools
+      // Chief has HTTP tools, Alpha has Stdio tools, Project Bot has its bound HTTP tool, built-in workers have ZERO external tools
       const chiefAgent = agentsBySid.get('sess-chief')!
       const alphaAgent = agentsBySid.get('sess-alpha')!
+      const projAgent = agentsBySid.get('sess-proj')!
       assert.ok(chiefAgent.tools.has('mcp__chiefhttp__http_echo'))
       assert.equal(chiefAgent.tools.has('mcp__astdio__echo'), false)
+      assert.equal(chiefAgent.tools.has('mcp__projhttp__http_echo'), false)
       assert.ok(alphaAgent.tools.has('mcp__astdio__echo'))
       assert.equal(alphaAgent.tools.has('mcp__chiefhttp__http_echo'), false)
+      assert.ok(projAgent.tools.has('mcp__projhttp__http_echo'))
+      assert.equal(projAgent.tools.has('mcp__chiefhttp__http_echo'), false)
+      assert.equal(ctrl.hasMountedTool(projBot.id, 'mcp__projhttp__http_echo'), true)
+      assert.equal(ctrl.hasMountedTool(projBot.id, 'mcp__chiefhttp__http_echo'), false)
       assert.equal(agentsBySid.get('sess-mon')!.tools.size, 0)
       assert.equal(agentsBySid.get('sess-rep')!.tools.size, 0)
-      assert.equal(agentsBySid.get('sess-proj')!.tools.size, 0)
 
-      // Invoke tools on Chief & Alpha
+      // Invoke tools on Chief, Alpha & Project Bot
       const cRes = (await chiefAgent.tools.get('mcp__chiefhttp__http_echo')!.execute({ text: 'chief-ok' })) as { content: Array<{ text: string }> }
-      assert.equal(cRes.content[0]!.text, 'http:chief-ok:s1')
+      assert.match(cRes.content[0]!.text, /^http:chief-ok:s\d+$/)
       const aRes = (await alphaAgent.tools.get('mcp__astdio__echo')!.execute({ message: 'alpha-ok' })) as { content: Array<{ text: string }> }
       assert.equal(aRes.content[0]!.text, 'stdio:alpha-ok')
+      const pRes = (await projAgent.tools.get('mcp__projhttp__http_echo')!.execute({ text: 'proj-ok' })) as { content: Array<{ text: string }> }
+      assert.match(pRes.content[0]!.text, /^http:proj-ok:s\d+$/)
+      assert.notEqual(cRes.content[0]!.text.split(':').pop(), pRes.content[0]!.text.split(':').pop(), 'Chief and Project Bot must use isolated HTTP sessions')
 
       // Stale revision rejected
       const stale = await ctrl.handleSync({ revision: 'boot1-0', agents: { chief: [] } })

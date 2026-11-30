@@ -131,7 +131,7 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
 }
 
 /** Phone → bottom sheet; larger screens → centered modal. */
-export function Overlay({ open, onClose, title, ariaLabel, children, wide, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; phoneSheet?: boolean }) {
+export function Overlay({ open, onClose, title, ariaLabel, children, wide, compact, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
   // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
@@ -142,15 +142,22 @@ export function Overlay({ open, onClose, title, ariaLabel, children, wide, phone
   const isPhone = typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches
   if (!shown) return null
   const useSheet = phoneSheet && isPhone
+  const desktopStyle = !useSheet
+    ? wide
+      ? { width: 'min(760px, calc(100vw - 32px))' }
+      : compact
+        ? { width: 'min(420px, calc(100vw - 32px))' }
+        : undefined
+    : undefined
   return createPortal(
     <>
       <div className="scrim" onClick={onClose} />
-      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={useSheet ? 'sheet' : 'modal'} style={!useSheet && wide ? { width: 'min(760px, calc(100vw - 32px))' } : undefined}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless')} style={desktopStyle}>
         {useSheet && <div className="sheet-grip" />}
         {title !== undefined && (
           <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
         )}
-        <div className="sheet-body" style={{ paddingTop: title === undefined ? 'var(--s4)' : 0 }}>{children}</div>
+        <div className="sheet-body">{children}</div>
       </div>
     </>, document.body)
 }
@@ -159,9 +166,9 @@ export function Overlay({ open, onClose, title, ariaLabel, children, wide, phone
 export function ConfirmDialog({ open, title, body, confirmLabel, onConfirm, onClose, danger }: { open: boolean; title: string; body: string; confirmLabel: string; onConfirm: () => void; onClose: () => void; danger?: boolean }) {
   const t = useT()
   return (
-    <Overlay open={open} onClose={onClose} title={title}>
-      <p className="muted" style={{ marginBottom: 'var(--s5)' }}>{body}</p>
-      <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
+    <Overlay open={open} onClose={onClose} title={title} compact>
+      <p className="confirm-body">{body}</p>
+      <div className="confirm-actions">
         <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
         <Button variant={danger ? 'danger' : 'primary'} data-autofocus onClick={() => { onConfirm(); onClose() }}>{confirmLabel}</Button>
       </div>

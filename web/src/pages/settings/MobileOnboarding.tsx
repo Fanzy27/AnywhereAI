@@ -1,7 +1,11 @@
 /**
- * Mobile first-run: fast, thumb-friendly 2-stage flow.
- * Stage 1: Connect to server with inline language + theme + color palette bar (zero extra step).
- * Stage 2 (once connected): Daily report time quick-pick & capability showcase -> Enter AnywhereAI.
+ * Mobile first-run: streamlined 1-step connect flow for already-configured servers.
+ * - Stage 1 (`connect`): Language + compact theme/color bar (shown ONCE here) + scan/paste connection code.
+ * - Once connected: Daily digest (`/api/v1/daily-digest`) is a single server-side configuration shared with desktop.
+ *   When the server already has documents or another paired device, inherit the server's digest config directly and
+ *   enter AnywhereAI immediately without showing a duplicate appearance bar or asking to configure daily digest again.
+ * - Only on a brand-new uninitialized server (0 documents, <=1 device) does Stage 2 (`daily`) appear — without
+ *   repeating the appearance bar.
  */
 import { useEffect, useRef, useState } from 'react'
 import { CalendarClock, ClipboardPaste } from 'lucide-react'
@@ -22,6 +26,15 @@ import './settings.css'
 
 const localTimeZone = () => {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' } catch { return 'Asia/Shanghai' }
+}
+
+/**
+ * Daily digest is one server-owned config shared across desktop and mobile.
+ * When connecting a phone to a server already initialized on desktop/server, skip the daily-digest setup step
+ * and apply the server's existing schedule directly.
+ */
+export function shouldSkipMobileDailySetup(checked: { documents: number; devices: number }): boolean {
+  return checked.documents > 0
 }
 
 export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void; onClose?: () => void }) {
@@ -67,16 +80,41 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
     codeRef.current?.focus()
   }
 
-  const loadDailyFromHub = async (target: HubConfig) => {
+  const loadDailyFromHub = async (target: HubConfig): Promise<{ enabled: boolean; localTime: string; timezone: string } | null> => {
     try {
       const res = await new HubClient({ hub: () => target, retries: 0 })
         .request<{ enabled: boolean; localTime: string; timezone: string }>('GET', '/api/v1/daily-digest')
-      setDailyEnabled(Boolean(res.enabled))
-      if (typeof res.localTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(res.localTime)) {
-        setDailyTime(res.localTime)
-      }
-      if (typeof res.timezone === 'string' && res.timezone) setDailyTz(res.timezone)
-    } catch { /* non-fatal */ }
+      const enabled = Boolean(res.enabled)
+      const localTime = typeof res.localTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(res.localTime)
+        ? res.localTime
+        : (p.setup.dailyTime || '22:30')
+      const timezone = typeof res.timezone === 'string' && res.timezone ? res.timezone : localTimeZone()
+      setDailyEnabled(enabled)
+      setDailyTime(localTime)
+      setDailyTz(timezone)
+      return { enabled, localTime, timezone }
+    } catch { return null }
+  }
+
+  const finishOrAdvance = async (checked: { hub: HubConfig; devices: number; documents: number }) => {
+    const remoteDaily = await loadDailyFromHub(checked.hub)
+    if (shouldSkipMobileDailySetup(checked)) {
+      setPrefs({
+        packApplied: true,
+        onboardingDone: true,
+        setup: {
+          ...getPrefs().setup,
+          version: 4,
+          mode: 'remote',
+          ...(remoteDaily ? { dailyEnabled: remoteDaily.enabled, dailyTime: remoteDaily.localTime } : {}),
+        },
+      })
+      toast(t(remoteDaily ? 'mobileSetup.connectedSynced' : 'mobileSetup.connected'), { tone: 'ok' })
+      go('today')
+      return
+    }
+    toast(t('mobileSetup.connected'), { tone: 'ok' })
+    setStage('daily')
   }
 
   const finishAndEnter = async () => {
@@ -132,9 +170,7 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
       docSync.reset()
       setHub(checked.hub)
       setActiveHub(checked.hub)
-      toast(t('mobileSetup.connected'), { tone: 'ok' })
-      await loadDailyFromHub(checked.hub)
-      setStage('daily')
+      await finishOrAdvance(checked)
     } catch (e) {
       setError(isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_NETWORK'))
     } finally { setBusy(false) }
@@ -144,9 +180,11 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
     if (!hub || busy) return
     setError(''); setBusy(true)
     try {
-      setActiveHub(hub)
-      await loadDailyFromHub(hub)
-      setStage('daily')
+      const checked = await checkServer(hub)
+      setActiveHub(checked.hub)
+      await finishOrAdvance(checked)
+    } catch (e) {
+      setError(isApiError(e) ? e.code : (e instanceof Error && /^E_/.test(e.message) ? e.message : 'E_NETWORK'))
     } finally {
       setBusy(false)
     }
@@ -170,14 +208,14 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
           </div>
         </div>
 
-        {/* Inline compact theme + color picker — instant live preview without adding a separate step */}
-        <div className="mobile-look-bar">
-          <ThemeModePicker compact label={t('settings.look.theme')} value={theme} onChange={setTheme} />
-          <AccentSwatchPicker compact label={t('settings.look.accent')} value={accent} onChange={setAccent} />
-        </div>
-
         {stage === 'connect' ? (
           <>
+            {/* Inline compact theme + color picker — shown once on the connect screen, never repeated after connecting */}
+            <div className="mobile-look-bar">
+              <ThemeModePicker compact label={t('settings.look.theme')} value={theme} onChange={setTheme} />
+              <AccentSwatchPicker compact label={t('settings.look.accent')} value={accent} onChange={setAccent} />
+            </div>
+
             <div className="stack gap-1">
               <h1>{t('mobileSetup.title')}</h1>
               <p className="settings-hint">{t('mobileSetup.lead')}</p>

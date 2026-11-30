@@ -258,20 +258,6 @@ export class McpRegistryService {
       })
     }
 
-    const projectBotRows = (
-      await this.db.query<{ id: string; bot_agent_id: string }>(
-        `SELECT id, bot_agent_id FROM projects WHERE bot_agent_id IS NOT NULL AND status <> 'archived'`,
-      )
-    ).rows
-    const projectBotIds = projectBotRows.map((r) => r.bot_agent_id)
-    const projectMatch = projectBotRows.find((r) => r.bot_agent_id === trimmed)
-    if (projectMatch) {
-      throw new ProtocolError('E_FORBIDDEN', 'project bots cannot access MCP servers', {
-        agentId: trimmed,
-        projectId: projectMatch.id,
-      })
-    }
-
     const devices = (
       await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`,
@@ -288,7 +274,6 @@ export class McpRegistryService {
           !isSuperAgentEligibleForMcp(a, {
             monitorId: this.cfg.AA_MONITOR_AGENT_ID,
             reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-            projectBotIds,
           })
         ) {
           throw new ProtocolError('E_FORBIDDEN', 'agent is not eligible for MCP bindings', {
@@ -320,16 +305,6 @@ export class McpRegistryService {
       return false
     }
 
-    const projectBotRows = (
-      await this.db.query<{ bot_agent_id: string }>(
-        `SELECT bot_agent_id FROM projects WHERE bot_agent_id IS NOT NULL AND status <> 'archived'`,
-      )
-    ).rows
-    const projectBotIds = projectBotRows.map((r) => r.bot_agent_id)
-    if (projectBotIds.includes(trimmed)) {
-      return false
-    }
-
     const devices = (
       await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`,
@@ -344,7 +319,6 @@ export class McpRegistryService {
         isSuperAgentEligibleForMcp(a, {
           monitorId: this.cfg.AA_MONITOR_AGENT_ID,
           reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-          projectBotIds,
         }),
       )
     }

@@ -12,8 +12,8 @@ const { nativeAgentConfig, materializeNativeConfig } = require('./native-agent-c
 const { scanSshHosts } = require('./ssh-config.cjs');
 const { UI_CSP, resolveDevOrigin } = require('./csp.cjs');
 // Product-published release artifacts (the Agent installs from these; users never fill URLs).
-const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://<your-server>/downloads/install-server.sh";
-const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://<your-server>/downloads/aa-core.tgz";
+const DEFAULT_SERVER_INSTALLER_URL = process.env.AA_SERVER_INSTALLER_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/install-server.sh";
+const DEFAULT_SERVER_BUNDLE_URL = process.env.AA_SERVER_BUNDLE_URL || "https://github.com/Fanzy27/AnywhereAI/releases/latest/download/aa-core.tgz";
 function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = false, devUrl, devOrigin }) {
   const allowedDevOrigin = resolveDevOrigin({ dev, devUrl, devOrigin });
   const dir = app.getPath("userData"),
@@ -499,6 +499,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         data.agentToken = (await request(target, '/api/v1/pair', pairing(c.pairingCode, 'node'))).deviceToken;
       }
       save();
+      await syncDigestGateway();
       if (data.model) currentAdapters = await adapters();
       await manager.start();
       await waitOnline(manager);
@@ -730,6 +731,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const mod = await loadNodePackage(
       nodeDist(process.resourcesPath, app.isPackaged),
     );
+    if (typeof mod.refreshSearchDirs === "function") {
+      await mod.refreshSearchDirs().catch(() => undefined);
+    }
     const cli = await Promise.all(
       ["claude", "codex"].map(async (id) => {
         const bin = installedAgent(mod, id);
@@ -744,7 +748,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         const native = data.nativeAgents?.[id] ?? nativeAgentConfig(app.getPath('home'), id, id === 'codex' ? { codexHome: codexRealHome(launcher) } : {});
         const compatible = data.model && ((id === 'claude' && data.model.protocol === 'anthropic') || (id === 'codex' && data.model.protocol === 'openai'));
         // The user's real CLI may already be signed in with its own OAuth login (e.g. Claude Code desktop / `claude auth login`).
-        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin) : false;
+        const userSignedIn = id === 'claude' ? await claudeLoggedIn(bin, mod) : false;
         return {
           id,
           name: id === "claude" ? "Claude Code" : "Codex",
@@ -790,43 +794,48 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       ...acpCards,
     ];
   }
+  function localSearchDirs(mod, preferred = []) {
+    const home = app.getPath("home");
+    const fallback = [
+      ...preferred,
+      ...(process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean),
+      ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : ["/usr/local/bin"]),
+    ];
+    const discovered = typeof mod.getSearchDirs === "function"
+      ? mod.getSearchDirs(home, { extraDirs: preferred })
+      : fallback;
+    return [...new Set([...preferred, ...discovered])];
+  }
   /** The user's own `codex` entrypoint (a wrapper script is legitimate: it is what their terminal runs). */
   function codexUserLauncher(mod) {
     const home = app.getPath("home");
-    const dirs = [
-      path.join(home, ".local", "bin"),
-      ...(process.env.PATH ?? "").split(":").filter(Boolean),
-      ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
-    ];
-    for (const dir of dirs) {
-      const candidate = path.join(dir, process.platform === "win32" ? "codex.cmd" : "codex");
-      if (mod.findExecutable(candidate)) return candidate;
-    }
-    return undefined;
+    const dirs = localSearchDirs(mod, [path.join(home, ".local", "bin"), path.join(home, ".codex", "bin")]);
+    return mod.findExecutable("codex", "", dirs);
   }
   /** The user's own Claude Code CLI (native installer puts a symlink in ~/.local/bin; a GUI-launched app PATH may not carry it). */
   function claudeLauncher(mod) {
     const home = app.getPath("home");
-    const dirs = [
+    const dirs = localSearchDirs(mod, [
       path.join(home, ".local", "bin"),
       path.join(home, ".claude", "local"),
-      ...(process.env.PATH ?? "").split(":").filter(Boolean),
-      ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
-    ];
-    for (const dir of dirs) {
-      const candidate = path.join(dir, process.platform === "win32" ? "claude.cmd" : "claude");
-      if (mod.findExecutable(candidate)) return candidate;
-    }
-    return undefined;
+      path.join(home, ".claude", "bin"),
+    ]);
+    return mod.findExecutable("claude", "", dirs);
   }
   /** Is the user's real Claude Code CLI signed in? Cached briefly: scanAgents refreshes on every status poll. */
   let claudeAuthCache = { bin: "", at: 0, ok: false };
-  function claudeLoggedIn(bin) {
+  function claudeLoggedIn(bin, mod) {
     if (!bin) return Promise.resolve(false);
     if (bin === claudeAuthCache.bin && Date.now() - claudeAuthCache.at < 60_000) return Promise.resolve(claudeAuthCache.ok);
+    const dirs = mod ? localSearchDirs(mod, [path.dirname(bin)]) : [path.dirname(bin), ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean)];
+    const authEnv = { ...process.env, PATH: [...new Set(dirs)].join(path.delimiter) };
+    delete authEnv.ELECTRON_RUN_AS_NODE;
     return new Promise((resolve) => {
       try {
-        require("node:child_process").execFile(bin, ["auth", "status"], { encoding: "utf8", timeout: 8_000, windowsHide: true }, (_error, stdout) => {
+        const launch = mod && typeof mod.resolveSpawnLaunch === "function"
+          ? mod.resolveSpawnLaunch(bin, ["auth", "status"])
+          : { file: bin, args: ["auth", "status"] };
+        require("node:child_process").execFile(launch.file, launch.args, { encoding: "utf8", timeout: 8_000, env: authEnv, windowsHide: true, ...(launch.options ?? {}) }, (_error, stdout) => {
           let ok = false;
           try { ok = JSON.parse(stdout)?.loggedIn === true } catch { ok = false }
           claudeAuthCache = { bin, at: Date.now(), ok };
@@ -865,14 +874,13 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           "/Applications/Codex.app/Contents/Resources/codex",
         ]) { if (mod.findExecutable(candidate)) return candidate; }
       }
-      return mod.findExecutable("codex", process.env.PATH ?? "", process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []);
+      return mod.findExecutable("codex", "", localSearchDirs(mod));
     }
     if (id === "claude") {
       const real = claudeLauncher(mod);
       if (real) return real;
     }
-    return mod.findExecutable(id, process.env.PATH ?? "",
-      process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []);
+    return mod.findExecutable(id, "", localSearchDirs(mod));
   }
   async function listModels(i) {
     if (!i || !["anthropic", "openai"].includes(i.protocol)) throw new Error("E_VALIDATION");
@@ -932,6 +940,27 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (sawAuth) throw new Error("E_MODEL_AUTH");
     if (!sawReachable) throw new Error("E_MODEL_UNREACHABLE");
     throw new Error("E_MODELS_UNSUPPORTED");
+  }
+  async function syncDigestGateway() {
+    load();
+    const token = data.adminToken || data.clientToken;
+    if (!target || !token || !data.model?.url || !data.model?.protocol) return;
+    try {
+      await request(
+        target,
+        "/api/v1/digest/settings/gateway-sync",
+        {
+          protocol: data.model.protocol,
+          baseUrl: data.model.url,
+          ...(data.model.key ? { apiKey: data.model.key } : {}),
+          ...(data.model.model ? { primaryModel: data.model.model } : {}),
+          ...(Array.isArray(data.model.models) ? { models: data.model.models } : {}),
+        },
+        token,
+      );
+    } catch {
+      // Best-effort sync; never block desktop boot or model setup.
+    }
   }
   async function configureModel(i) {
     load();
@@ -998,6 +1027,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     if (!data.mode) { await startGateway(); await local(); }
     else {
       const manager = await getManager(); await stopManager(); currentAdapters = await adapters(); if (data.device) { await manager.start(); await waitOnline(manager); }
+      await syncDigestGateway();
     }
     return { latencyMs: Date.now() - started, models };
   }
@@ -1008,6 +1038,9 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const mod = await loadNodePackage(
       nodeDist(process.resourcesPath, app.isPackaged),
     );
+    if (typeof mod.refreshSearchDirs === "function") {
+      await mod.refreshSearchDirs().catch(() => undefined);
+    }
     const result = [];
     for (const id of data.agentIds ?? []) {
       if (id === 'dsh') {
@@ -1039,29 +1072,38 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       }
       const m = data.model;
       // Codex runs the user's own entrypoint verbatim (no copied CODEX_HOME, no -c overrides): the real CLI decides gateway,
-      // model, model catalogue, auth and even its tunnel. This is the only way "same as my real codex" can stay true when the
-      // user edits that config later — a snapshot copy would silently drift.
+      // model, model catalogue, auth and even its tunnel. Also use the user's real CODEX_HOME when a vendor Codex Desktop binary
+      // already has a ready native config so sessions stay bidirectionally visible in Codex Desktop.
       const launcher = id === 'codex' ? installedAgent(mod, id) : undefined;
-      if (id === 'codex' && launcher !== undefined && isUserLauncher(launcher)) {
+      if (id === 'codex' && launcher !== undefined) {
         const realHome = codexRealHome(launcher);
         const realConfig = nativeAgentConfig(app.getPath('home'), 'codex', { codexHome: realHome });
-        fs.mkdirSync(path.join(dir, 'agents', 'home'), { recursive: true, mode: 0o700 });
-        const adapter = mod.createCodexAdapter({ command: launcher });
-        const detect = adapter.detect.bind(adapter);
-        adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' }; };
-        result.push({ id: 'codex', name: 'Codex', adapter, realCli: launcher, realHome });
-        continue;
+        if (isUserLauncher(launcher) || realConfig.ready) {
+          fs.mkdirSync(path.join(dir, 'agents', 'home'), { recursive: true, mode: 0o700 });
+          const adapter = mod.createCodexAdapter({
+            command: launcher,
+            ...(!isUserLauncher(launcher) && realHome ? { env: { CODEX_HOME: realHome } } : {}),
+          });
+          const detect = adapter.detect.bind(adapter);
+          adapter.detect = async () => { const result = await detect(); return { ...result, signedIn: realConfig.ready || realConfig.configured ? 'yes' : 'unknown' }; };
+          result.push({ id: 'codex', name: 'Codex', adapter, realCli: launcher, realHome });
+          continue;
+        }
       }
-      // Claude: the user's own signed-in CLI (OAuth in ~/.claude, keychain) is what they asked the platform to use.
-      // Run it verbatim with its real HOME/CLAUDE_CONFIG_DIR instead of a sandbox copy that would lose the login.
+      // Claude: run the user's own CLI verbatim against their real ~/.claude (or $CLAUDE_CONFIG_DIR) whenever they already have
+      // an OAuth login OR a ready ~/.claude/settings.json credential so sessions stay bidirectionally visible in Claude CLI/Desktop.
       if (id === 'claude') {
         const launcher = installedAgent(mod, id);
-        if (launcher !== undefined && await claudeLoggedIn(launcher)) {
-          const adapter = mod.createClaudeAdapter({ command: launcher });
-          const detect = adapter.detect.bind(adapter);
-          adapter.detect = async () => ({ ...(await detect()), signedIn: 'yes' });
-          result.push({ id: 'claude', name: 'Claude Code', adapter, realCli: launcher });
-          continue;
+        if (launcher !== undefined) {
+          const oauthReady = await claudeLoggedIn(launcher, mod);
+          const nativeClaude = nativeAgentConfig(app.getPath('home'), 'claude');
+          if (oauthReady || nativeClaude.ready || Boolean(process.env.CLAUDE_CONFIG_DIR)) {
+            const adapter = mod.createClaudeAdapter({ command: launcher });
+            const detect = adapter.detect.bind(adapter);
+            adapter.detect = async () => ({ ...(await detect()), signedIn: 'yes' });
+            result.push({ id: 'claude', name: 'Claude Code', adapter, realCli: launcher });
+            continue;
+          }
         }
       }
       const native = data.nativeAgents?.[id];
@@ -1131,7 +1173,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
       throw new Error("E_AGENT_UNAVAILABLE");
     data.agentIds = [...new Set(data.model ? ['dsh', ...i.ids] : i.ids)];
     data.nativeAgents ??= {};
-    for (const id of i.ids.filter(id => id !== 'dsh')) {
+    for (const id of i.ids.filter(id => id === 'claude' || id === 'codex')) {
       const native = nativeAgentConfig(app.getPath('home'), id);
       if (native.ready) data.nativeAgents[id] = native;
     }
@@ -1210,12 +1252,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
     const codexAdapterEntry = currentAdapters.find((a) => a.id === "codex");
     const codexCliHome = codexAdapterEntry?.realHome || codexRealHome(codexAdapterEntry?.realCli);
     const codexDesktopHome = path.join(home, ".codex");
+    const antigravityDesktopHome = path.join(home, ".gemini", "antigravity");
     return {
       claude: claudeRoot,
       codex: codexCliHome,
       codexDesktop: codexDesktopHome,
+      antigravityDesktop: antigravityDesktopHome,
       homeDir: home,
-      autoSync: data.interop?.autoSync === true,
+      autoSync: data.interop?.autoSync !== false,
       mirrorCodexToDesktop: data.interop?.mirrorCodexToDesktop !== false,
     };
   }
@@ -1229,13 +1273,15 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         codexCliHome: cfg.codex,
         codexDesktopHome: cfg.codexDesktop,
         dualCodexHome: path.resolve(cfg.codex) !== path.resolve(cfg.codexDesktop),
+        antigravityDesktopHome: cfg.antigravityDesktop,
+        antigravityDesktopExists: fs.existsSync(cfg.antigravityDesktop),
       },
     };
   }
   async function setInteropPrefs(input) {
     load();
     data.interop = {
-      autoSync: typeof input?.autoSync === "boolean" ? input.autoSync : (data.interop?.autoSync === true),
+      autoSync: typeof input?.autoSync === "boolean" ? input.autoSync : (data.interop?.autoSync !== false),
       mirrorCodexToDesktop: typeof input?.mirrorCodexToDesktop === "boolean" ? input.mirrorCodexToDesktop : (data.interop?.mirrorCodexToDesktop !== false),
     };
     save();
@@ -1267,6 +1313,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         load();
         return Array.isArray(data.customAcpAgents) ? data.customAcpAgents : [];
       },
+      getAutoSync: () => discoveryConfig().autoSync,
       requestPairingCode: async (deviceName) => {
         load();
         const base = target || data.target;

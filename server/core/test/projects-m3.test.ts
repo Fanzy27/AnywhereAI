@@ -1417,6 +1417,58 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(sesProj.deviceId, p1.deviceId)
       assert.equal(sesProj.cwd, '/work/r3-m1/sub')
 
+      // Name-based @project(<name>) on an unbound project + launch.cwd fallback + stale launch.cwd clamping
+      const unboundCreate = await env.http('POST', '/api/v1/projects', {
+        body: {
+          deviceId: p1.deviceId,
+          rootPath: '/work/r3-unbound-name',
+          name: 'Alpha Name Match',
+          slug: 'alpha-name-match',
+          docMode: 'none',
+          defaultAgentId: 'claude',
+        },
+      })
+      assert.equal(unboundCreate.status, 201, JSON.stringify(unboundCreate.body))
+      const unboundProj = unboundCreate.body.project
+
+      const inboxCur = (await env.http('GET', '/api/v1/docs/inbox/tasks')).body.doc
+      const inboxExtra = [
+        String(inboxCur.body).trimEnd(),
+        '- [ ] Name matched todo @project(alpha name match) <!-- todo:td_r3_name launch={"cwd":"/work/outside-stale"} -->',
+        '- [ ] Cwd matched todo <!-- todo:td_r3_cwd launch={"cwd":"/work/r3-unbound-name/pkg","deviceId":"' + p1.deviceId + '"} -->',
+      ].join('\n') + '\n'
+      const cInboxExtra = await env.http('POST', '/api/v1/docs/commit', {
+        body: {
+          session: 'ui',
+          lang: 'zh',
+          description: 'add name and cwd matched todos',
+          writes: [{ path: 'inbox/tasks', body: inboxExtra, base_revision: inboxCur.revision }],
+        },
+      })
+      assert.equal(cInboxExtra.status, 200, JSON.stringify(cInboxExtra.body))
+
+      const tlByName = await mcpCall(env, chiefToken, 'todo_launch', {
+        todo_id: 'td_r3_name',
+        doc_path: 'inbox/tasks',
+        request_id: 'r3_tl_by_name',
+      })
+      assert.equal(tlByName.ok, true, JSON.stringify(tlByName))
+      const sesByName = (await env.http('GET', `/api/v1/sessions/${tlByName.session_id}`)).body.session
+      assert.equal(sesByName.projectId, unboundProj.id)
+      assert.equal(sesByName.deviceId, p1.deviceId)
+      assert.equal(sesByName.cwd, '/work/r3-unbound-name')
+
+      const tlByCwd = await mcpCall(env, chiefToken, 'todo_launch', {
+        todo_id: 'td_r3_cwd',
+        doc_path: 'inbox/tasks',
+        request_id: 'r3_tl_by_cwd',
+      })
+      assert.equal(tlByCwd.ok, true, JSON.stringify(tlByCwd))
+      const sesByCwd = (await env.http('GET', `/api/v1/sessions/${tlByCwd.session_id}`)).body.session
+      assert.equal(sesByCwd.projectId, unboundProj.id)
+      assert.equal(sesByCwd.deviceId, p1.deviceId)
+      assert.equal(sesByCwd.cwd, '/work/r3-unbound-name/pkg')
+
       // Offline bound device -> E_DEVICE_OFFLINE
       dev1.close()
       await waitFor(() => !env.hub.isOnline(p1.deviceId))

@@ -715,21 +715,46 @@ export async function ensureOpeningBlock(hub: string, sid: string): Promise<void
   }
 }
 
-/** Load (or refresh) one session's snapshot. Concurrent calls for the same key share one request. */
+const externalSyncTriedAt = new Map<string, number>()
+
+/** Load (or refresh) one session's snapshot. Concurrent calls for the same key share one request (upgrading prefetch -> full open). */
 export async function ensureSnapshot(hub: string, sid: string, o: { history?: boolean; prefetch?: boolean; authoritative?: boolean } = {}): Promise<void> {
   const key = keyOf(hub, sid)
   const running = inflight.get(key)
-  if (running) return running
+  if (running) {
+    await running
+    if (o.prefetch) return
+    const cur = entries.get(key)
+    if (cur && cur.events.length > 0) return
+  }
   const p = (async () => {
     const entry = storeEnsure(hub, sid)
     try {
       const p2 = await protocol()
       await hydrateFromCache(hub, sid)
       const cachedLast = entry.lastSeq
-      const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`)
-      const parsed = p2.SnapshotResponseSchema.safeParse(raw)
+      let raw = await hubClient.get<unknown>(
+        `/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`,
+        o.prefetch ? { query: { prefetch: '1' } } : undefined,
+      )
+      let parsed = p2.SnapshotResponseSchema.safeParse(raw)
       if (!parsed.success) throw new ApiError('E_VALIDATION', 'snapshot failed validation')
-      const snap = parsed.data as SnapshotResponse
+      let snap = parsed.data as SnapshotResponse
+      // Compatibility fallback for older remote Hubs without lazy `/snapshot` catch-up:
+      // if an opened external session still has 0 events, trigger `POST /sync-external` once and re-read `/snapshot`.
+      if (
+        !o.prefetch
+        && snap.events.length === 0
+        && snap.session.startedBy === 'device'
+        && Boolean(snap.session.engineRef)
+        && Date.now() - (externalSyncTriedAt.get(key) ?? 0) > 15_000
+      ) {
+        externalSyncTriedAt.set(key, Date.now())
+        await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/sync-external`, {}).catch(() => undefined)
+        raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`)
+        parsed = p2.SnapshotResponseSchema.safeParse(raw)
+        if (parsed.success) snap = parsed.data as SnapshotResponse
+      }
       applySnapshot(entry, snap, { authoritative: o.authoritative })
       notify(hub, sid)
       // Fill any gap between locally cached tail and fresh snapshot
@@ -944,7 +969,7 @@ export function storeSize(hub?: string): number {
 
 /** Test seam: drop everything (including the lazily loaded protocol). */
 export function __resetStore(): void {
-  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear()
+  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear(); externalSyncTriedAt.clear()
   if (notifyFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(notifyFrame)
   notifyFrame = null
   proto = null; protoPromise = null

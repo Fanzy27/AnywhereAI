@@ -266,6 +266,7 @@ export default function Sources({ param, go }: PageProps) {
           <SourceDetails
             key={hubKey(hub) + ':' + selected.id}
             source={selected}
+            go={go}
             onChanged={() => refresh(true)}
             onCredential={(token) => setCredential({ source: selected, token })}
             onDeleted={async () => {
@@ -292,11 +293,13 @@ export default function Sources({ param, go }: PageProps) {
 
 function SourceDetails({
   source,
+  go,
   onChanged,
   onCredential,
   onDeleted,
 }: {
   source: InfoSource
+  go: PageProps['go']
   onChanged(): Promise<void>
   onCredential(token: string): void
   onDeleted(): Promise<void>
@@ -696,7 +699,7 @@ function SourceDetails({
           <p>{t('sources.notesBoundary')}</p>
         </>
       ) : tab === 'analysis' ? (
-        <SourceAnalysis key={source.id} sourceId={source.id} />
+        <SourceAnalysis key={source.id} sourceId={source.id} go={go} />
       ) : tab === 'connect' ? (
         <div className="sources-connect-tab">
           <h3>{t('sources.connectionCurrent')}</h3>

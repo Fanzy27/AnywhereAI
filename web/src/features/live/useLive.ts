@@ -19,31 +19,44 @@ import type { ConnState } from '../../lib/api/stream'
 import { clientStream, type ClientStreamState } from '../../lib/api/clientStream'
 import { ensureOpeningBlock, ensureSnapshot, hydrateFromCache, revealOlder, storeEnsure, storeGet, storeSetMeta, storeSetQueue, storeView, subscribeSession } from './sessionStore'
 
-const REFRESH_MS = 12_000
+const REFRESH_DEGRADED_MS = 15_000
+const REFRESH_LIVE_MS = 45_000
 function useInterval(fn: () => void, ms: number, on: boolean) {
   const ref = useRef(fn); ref.current = fn
-  useEffect(() => { if (!on) return; const id = window.setInterval(() => ref.current(), ms); return () => window.clearInterval(id) }, [ms, on])
+  useEffect(() => {
+    if (!on) return
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+      ref.current()
+    }, ms)
+    return () => window.clearInterval(id)
+  }, [ms, on])
 }
 
-export interface LiveList<T> { data: T[]; loading: boolean; refreshing: boolean; error: ApiError | null; refresh: () => Promise<void> }
+export interface LiveList<T> { data: T[]; loading: boolean; refreshing: boolean; error: ApiError | null; refresh: (opts?: { coalesceMs?: number }) => Promise<void> }
 const asErr = (e: unknown): ApiError | null => (e == null ? null : isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable'))
 
 function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): LiveList<T> {
   const hub = useHub(); const on = hub !== null
   const c = useCached<T[]>(`live:${hubKey(hub)}:${name}`, async () => pick(await hubClient.get<R>(path)), { ttl: 8_000, enabled: on })
-  useInterval(() => { void c.refresh() }, REFRESH_MS, on)
+  useInterval(() => {
+    const live = clientStream().state === 'live'
+    void c.refresh({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
+  }, REFRESH_DEGRADED_MS, on)
   useEffect(() => {
     if (!on) return
     const stream = clientStream()
     let prev = stream.state
     const offState = stream.onState((st) => {
-      if (st === 'live' && prev !== 'live') void c.refresh()
+      if (st === 'live' && prev !== 'live') void c.refresh({ coalesceMs: 2_500 })
       prev = st
     })
-    const offReset = stream.subscribeReset(() => { void c.refresh() })
+    const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
     return () => { offState(); offReset() }
   }, [on, c.refresh])
-  return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh: c.refresh }
+  const refresh = useCallback((opts?: { coalesceMs?: number }) => c.refresh(opts), [c.refresh])
+  return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
 }
 
 /** Devices incl. revoked ones are filtered out (the hub keeps them for audit). Refreshes immediately on SSE `device_presence`. */
@@ -52,7 +65,7 @@ export function useLiveDevices(): LiveList<Device> & { raw: HubDevice[] } {
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
-    return clientStream().subscribePresence(() => { void l.refresh() })
+    return clientStream().subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
   }, [hub, l.refresh])
   const data = useMemo(() => l.data.filter((d) => !d.revoked).map(mapDevice), [l.data])
   return { ...l, data, raw: l.data }
@@ -62,7 +75,7 @@ export function useLiveAgents(): LiveList<Agent> {
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
-    return clientStream().subscribePresence(() => { void l.refresh() })
+    return clientStream().subscribePresence(() => { void l.refresh({ coalesceMs: 1_500 }) })
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
 }
@@ -76,7 +89,7 @@ export function useLiveSessions(): LiveList<Session> {
       const m = frame.msg
       if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh() }, 300)
+      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
     })
     return () => { off(); if (due !== null) window.clearTimeout(due) }
   }, [hub, l.refresh])
@@ -92,7 +105,7 @@ export function useLiveTasks(): LiveList<MappedTask> {
       const m = frame.msg
       if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended'))) return
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh() }, 300)
+      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
     })
     return () => { off(); if (due !== null) window.clearTimeout(due) }
   }, [hub, l.refresh])
@@ -127,7 +140,7 @@ export function useLiveProjects(opts?: { status?: ProjectStatus | 'all'; deviceI
     let due: number | null = null
     const schedule = () => {
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void l.refresh() }, 200)
+      due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 200)
     }
     const offProjects = stream.subscribeProjects(schedule)
     const offPresence = stream.subscribePresence(schedule)
@@ -162,7 +175,10 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
     async () => (projectId ? mapProjectBoard(await hubClient.get<unknown>(`/api/v1/projects/${encodeURIComponent(projectId)}/board`)) : null),
     { ttl: 6_000, enabled: on },
   )
-  useInterval(() => { void c.refresh() }, REFRESH_MS, on)
+  useInterval(() => {
+    const live = clientStream().state === 'live'
+    void c.refresh({ coalesceMs: live ? REFRESH_LIVE_MS - 5_000 : REFRESH_DEGRADED_MS - 3_000 })
+  }, REFRESH_DEGRADED_MS, on)
   useEffect(() => {
     if (!on || !projectId) return
     const stream = clientStream()
@@ -170,13 +186,13 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
     let due: number | null = null
     const schedule = () => {
       if (due !== null) return
-      due = window.setTimeout(() => { due = null; void c.refresh() }, 220)
+      due = window.setTimeout(() => { due = null; void c.refresh({ coalesceMs: 1_500 }) }, 220)
     }
     const offState = stream.onState((st) => {
-      if (st === 'live' && prev !== 'live') void c.refresh()
+      if (st === 'live' && prev !== 'live') void c.refresh({ coalesceMs: 2_500 })
       prev = st
     })
-    const offReset = stream.subscribeReset(() => { void c.refresh() })
+    const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
     const offPresence = stream.subscribePresence(schedule)
     const offProjects = stream.subscribeProjects((ev) => {
       if (ev.projectId === projectId) schedule()
@@ -191,12 +207,13 @@ export function useLiveProjectBoard(projectId: string | undefined, enabled = tru
       if (due !== null) window.clearTimeout(due)
     }
   }, [on, projectId, c.refresh])
+  const refresh = useCallback(() => c.refresh(), [c.refresh])
   return {
     data: c.data ?? null,
     loading: on && c.data === undefined && !c.error,
     refreshing: c.refreshing,
     error: asErr(c.error),
-    refresh: c.refresh,
+    refresh,
   }
 }
 
@@ -281,10 +298,16 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       // Warm switch fast path: if this session is already warm in memory and the single mux is live,
       // skip redundant snapshot RTTs until REVALIDATE_MS elapses (0ms local switch, zero UI churn),
       // while still ensuring long single-turn sessions (e.g. Chief kickoff) have their opening block.
+      // Never short-circuit empty external sessions (`startedBy === 'device'` with 0 events, e.g. from sidebar prefetch):
+      // opening them must hit `/snapshot` without `prefetch=1` so the hub lazily imports their full history.
+      const isExternal = current?.meta?.startedBy === 'device'
+      const needsExternalImport = isExternal && (current?.events.length ?? 0) === 0
+      const revalidateMs = isExternal ? 30_000 : REVALIDATE_MS
       const warmFresh = current !== undefined
+        && !needsExternalImport
         && current.fetchedAt > 0
         && !current.stale
-        && (Date.now() - current.fetchedAt) < REVALIDATE_MS
+        && (Date.now() - current.fetchedAt) < revalidateMs
         && clientStream().state === 'live'
         && current.meta !== null
       if (warmFresh) {
@@ -432,7 +455,7 @@ export type { ConnState }
  */
 export async function openLiveSession(o: { deviceId: string; agentId: string; /** client-chosen id: lets the UI enter the conversation before the device has opened its engine session */ sessionId?: string; cwd?: string; projectId?: string; noProject?: boolean; writes?: boolean; permissionMode?: 'read' | 'write' | 'full'; title?: string; model?: string; effort?: string; planMode?: boolean; modeId?: string }): Promise<Session> {
   const agentId = wireAgentId(o.deviceId, o.agentId)
-  const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' })
+  const r = await hubClient.post<{ session: SessionMeta }>('/api/v1/sessions', { ...o, agentId, mode: 'new' }, { timeoutMs: 25_000 })
   const hub = getHub()
   if (hub) storeSetMeta(hubKey(hub), r.session.id, r.session)
   return mapSession(r.session)

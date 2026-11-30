@@ -15,6 +15,9 @@
  */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   boundText,
   canonicalizeToolStart,
@@ -29,10 +32,11 @@ import {
   type SessionEventDraft,
   type SlashCommandDecl,
 } from '@anywhereai/protocol'
-import { cleanEnv, findExecutable, probeVersion } from './env.ts'
+import { cleanEnv, findExecutable, probeVersion, resolveSpawnLaunch } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
 import { AcpJsonRpcPeer, type AcpRequestContext } from './acp-peer.ts'
 import {
+  commandsForAcpSpec,
   getAcpAgentSpec,
   extraSearchDirsForAcp,
   parseLineModelListing,
@@ -127,15 +131,16 @@ const ACP_MODE_ACTIONS = new Map<string, string>([
   ['review', 'review'],
 ])
 
-function normalizeAcpCommands(raw: unknown): SlashCommandDecl[] {
+function normalizeAcpCommands(raw: unknown, withheld?: readonly string[]): SlashCommandDecl[] {
   if (!Array.isArray(raw)) return []
+  const blocked = new Set((withheld ?? []).map((w) => w.toLowerCase()))
   const out: SlashCommandDecl[] = []
   const seen = new Set<string>()
   for (const item of raw) {
     if (!isRec(item)) continue
     const rawName = typeof item['name'] === 'string' ? item['name'].trim().replace(/^\/+/, '') : ''
     const name = rawName.slice(0, 120)
-    if (!name || seen.has(name)) continue
+    if (!name || seen.has(name) || blocked.has(name.toLowerCase())) continue
     seen.add(name)
     const description = typeof item['description'] === 'string' ? item['description'].slice(0, 2_000) : ''
     const input = isRec(item['input']) ? item['input'] : undefined
@@ -205,6 +210,9 @@ function parseAcpModes(
 }
 
 function modesFromDialect(dialect: AcpDialectHooks | undefined): AgentModeDecl[] {
+  if (dialect?.defaultModes && dialect.defaultModes.length > 0) {
+    return dialect.defaultModes.map((m) => ({ ...m }))
+  }
   const pm = dialect?.permissionModes
   if (!pm) return []
   const out: AgentModeDecl[] = []
@@ -256,7 +264,10 @@ const findOption = (opts: readonly ConfigOption[], category: string): ConfigOpti
 
 interface Listed {
   models: ModelInfo[]
+  rawModels: ModelInfo[]
   config: ConfigOption[]
+  currentModel?: string
+  currentEffort?: string
 }
 
 interface PendingAcpAnswer {
@@ -270,6 +281,90 @@ interface HistoryCapture {
   title?: string
   events: SessionEventDraft[]
   hasOpenTurn: boolean
+  pendingUserChunks: string[]
+}
+
+interface CachedHistoryCapture {
+  at: number
+  title?: string
+  events: SessionEventDraft[]
+}
+
+const HISTORY_CACHE_TTL_MS = 60_000
+const MAX_PROTOCOL_LONG_TEXT = 900_000
+
+function clampId(raw: unknown, fallback: string): string {
+  const s = typeof raw === 'string' ? raw.trim() : raw !== undefined && raw !== null ? String(raw).trim() : ''
+  return (s || fallback).slice(0, 200)
+}
+
+function clampLongText(text: string): string {
+  return text.length <= MAX_PROTOCOL_LONG_TEXT ? text : boundText(text, MAX_PROTOCOL_LONG_TEXT, { mode: 'head-tail' }).text
+}
+
+function sanitizeAcpToolStart(u: Record<string, unknown>, fallbackCallId: string) {
+  const callId = clampId(u['toolCallId'], fallbackCallId)
+  const raw = u['rawInput']
+  const rawJson = raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)
+    ? JSON.stringify(raw)
+    : undefined
+  const input = rawJson !== undefined ? boundText(rawJson, 32_768).text : undefined
+  const locations = extractAcpLocations(u['locations'])
+  const rawTitle = typeof u['title'] === 'string' ? u['title'].trim() : ''
+  const rawTool = rawTitle || (typeof u['kind'] === 'string' && u['kind'].trim() ? u['kind'].trim() : 'tool')
+  const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
+  const canon = canonicalizeToolStart(rawTool, raw, { hintKind: rawKind }, locations)
+  const oneLineTool = (canon.toolName || rawTool).replace(/[\r\n]+/g, ' ').trim() || 'tool'
+  const tool = oneLineTool.slice(0, 200)
+  const title = (rawTitle || canon.title)?.slice(0, 2_000)
+  const safeLocations = canon.locations && canon.locations.length > 0
+    ? canon.locations.slice(0, 100).map((l) => ({ ...l, path: l.path.slice(0, 4_096) }))
+    : undefined
+  const server = canon.server ? canon.server.slice(0, 200) : undefined
+  const toolName = canon.toolName ? canon.toolName.slice(0, 200) : undefined
+  return { callId, raw, input, tool, toolKind: canon.toolKind, title, locations: safeLocations, server, toolName }
+}
+
+function buildAcpToolEnded(
+  callId: string,
+  u: Record<string, unknown>,
+  dialectNorm: { text?: string; exitCode?: number },
+  raw: unknown,
+): Record<string, unknown> {
+  const diffs: DiffFile[] = []
+  let contentText = ''
+  if (Array.isArray(u['content'])) {
+    const parts: string[] = []
+    for (const part of u['content']) {
+      if (!isRec(part)) continue
+      if (part['type'] === 'diff' && typeof part['path'] === 'string' && typeof part['newText'] === 'string') {
+        diffs.push({
+          path: part['path'].slice(0, 4_096),
+          oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null,
+          newText: part['newText'],
+        })
+      } else {
+        const t = textOf(isRec(part['content']) ? part['content'] : part)
+        if (t) parts.push(t)
+      }
+    }
+    contentText = parts.join('\n')
+  }
+  const merged = contentText || dialectNorm.text || ''
+  if (diffs.length === 0 && raw !== undefined && raw !== null) {
+    const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit').slice(0, 200), raw)
+    for (const d of derived) diffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
+  }
+  const bounded = merged ? boundText(merged, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
+  const safeDiffs = diffs.length > 0 ? diffs.slice(0, 200) : undefined
+  return {
+    kind: 'tool_call_ended',
+    callId,
+    result: u['status'] === 'failed' ? 'failed' : 'ok',
+    ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
+    ...(safeDiffs ? { diff: safeDiffs } : {}),
+    ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
+  }
 }
 
 interface SideAskCapture {
@@ -417,6 +512,13 @@ class AcpSession implements AdapterSession {
       }
     }
 
+    if (cmd === 'compact' && this.host.compactCommand()) {
+      const target = this.host.compactCommand()!
+      const slashText = cleanArgs ? `${target} ${cleanArgs}` : target
+      await this.prompt(randomUUID(), slashText, { kind: 'user' }, opts.attachments)
+      return { ok: true, handled: true }
+    }
+
     const advertised = this.commands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
       || this.host.cachedCommands.some((c) => c.name === cmd || c.aliases?.includes(cmd))
     if (advertised) {
@@ -458,6 +560,32 @@ export interface AcpAdapterOptions {
   defaultCwd?: string
 }
 
+function candidateCommandsForAcp(command: string, agentSpec?: AcpAgentSpec): readonly string[] {
+  if (!agentSpec || command !== agentSpec.command) return [command]
+  return commandsForAcpSpec(agentSpec)
+}
+
+function resolveLocalAcpBinary(command: string, options: AcpAdapterOptions): string | undefined {
+  const dirs = options.agentSpec && !options.remote
+    ? [...(options.extraSearchDirs ?? []), ...extraSearchDirsForAcp(options.agentSpec)]
+    : (options.extraSearchDirs ?? [])
+  const searchPath = process.env['PATH'] ?? process.env['Path'] ?? ''
+  for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
+    const bin = findExecutable(cmd, searchPath, dirs)
+    if (bin !== undefined) return bin
+  }
+  return undefined
+}
+
+async function resolveRemoteAcpBinary(command: string, options: AcpAdapterOptions): Promise<string | undefined> {
+  if (!options.remote) return undefined
+  for (const cmd of candidateCommandsForAcp(command, options.agentSpec)) {
+    const bin = await options.remote.which(cmd, options.extraSearchDirs ?? [])
+    if (bin) return bin
+  }
+  return undefined
+}
+
 class AcpHost {
   private proc: SupervisedProcess | undefined
   private ownershipHandle: OwnershipHandle | undefined
@@ -466,15 +594,20 @@ class AcpHost {
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private catalogProbedAt = 0
   private catalogProbing: Promise<void> | undefined
+  private sessionProbedAt = 0
+  private sessionProbing: Promise<void> | undefined
+  private lastLocalBin: string | undefined
   readonly sessions = new Set<AcpSession>()
   readonly historyCaptures = new Map<string, HistoryCapture>()
+  readonly historyCache = new Map<string, CachedHistoryCapture>()
+  private historyLoadChain: Promise<void> = Promise.resolve()
   readonly sideAskCaptures = new Map<string, SideAskCapture>()
   readonly commandProbeCaptures = new Map<string, { commands?: SlashCommandDecl[]; resolve?: () => void }>()
   readonly earlySessionCommands = new Map<string, SlashCommandDecl[]>()
   readonly earlySessionModes = new Map<string, string>()
   cachedCommands: SlashCommandDecl[] = []
   cachedModes: AgentModeDecl[] = []
-  listed: Listed = { models: [], config: [] }
+  listed: Listed = { models: [], rawModels: [], config: [] }
   forkAdvertised: boolean | undefined
   loadAdvertised = false
   resumeAdvertised = false
@@ -524,13 +657,24 @@ class AcpHost {
     return this.starting
   }
 
+  compactCommand(): string | undefined {
+    return this.opts.dialect?.compactCommand
+  }
+
+  private canProbeDisposableSession(): boolean {
+    const spec = this.opts.agentSpec
+    if (!spec?.keepsEverySession) return true
+    if (!this.opts.remote && (spec.discardProbeSession || spec.probeSessionArgs)) return true
+    return false
+  }
+
   private async start(): Promise<AcpJsonRpcPeer> {
     const env = this.opts.remote
       ? { ...(this.spec.env ?? {}) }
       : cleanEnv(process.env, this.spec.env ?? {})
     let proc: SupervisedProcess
     if (this.opts.remote) {
-      const bin = await this.opts.remote.which(this.spec.command, this.opts.extraSearchDirs ?? [])
+      const bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
       if (!bin) throw Object.assign(new Error(`${this.spec.command}: not found on ${this.opts.remote.label}`), { code: 'NOT_FOUND' })
       proc = this.opts.remote.spawn({
         command: bin,
@@ -539,11 +683,13 @@ class AcpHost {
         env,
       })
     } else {
-      const bin = findExecutable(this.spec.command, process.env['PATH'] ?? '', this.opts.extraSearchDirs ?? [])
+      const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
       if (bin === undefined) throw Object.assign(new Error(`${this.spec.command}: not found`), { code: 'NOT_FOUND' })
+      this.lastLocalBin = bin
+      const launch = resolveSpawnLaunch(bin, this.spec.args ?? [])
       proc = spawnSupervisedProcess({
-        command: bin,
-        args: [...(this.spec.args ?? [])],
+        command: launch.file,
+        args: launch.args,
         cwd: this.opts.defaultCwd ?? process.cwd(),
         env,
         lifetime: 'session',
@@ -640,6 +786,20 @@ class AcpHost {
       if (methodId) {
         await rpc.request('authenticate', { methodId }, { timeoutMs: 15_000 }).catch(() => undefined)
       }
+
+      // Session-free vendor model catalog RPC (e.g. Cursor `cursor/list_available_models`, Grok `x.ai/models/list`)
+      if (this.listed.models.length === 0 && this.opts.dialect?.probeInitializeCatalog) {
+        const initCat = await this.opts.dialect.probeInitializeCatalog(init, rpc).catch(() => undefined)
+        if (initCat && initCat.models.length > 0) {
+          this.listed = {
+            ...this.listed,
+            models: initCat.models,
+            rawModels: initCat.models,
+            ...(initCat.model ? { currentModel: initCat.model } : {}),
+            ...(initCat.effort ? { currentEffort: initCat.effort } : {}),
+          }
+        }
+      }
     } catch (e) {
       rpc.close(e instanceof Error ? e : new Error(String(e)))
       this.proc = undefined
@@ -667,19 +827,260 @@ class AcpHost {
     const config = configOptionsOf(reply?.['configOptions'])
     const modelOption = findOption(config, 'model')
     const fromConfig = (modelOption?.options ?? []).map((o): ModelInfo => ({ id: o.value, name: o.name ?? o.value }))
-    const models = fromList.length > 0 ? fromList : fromConfig
-    if (models.length === 0 && config.length === 0) return
-    this.listed = { models: models.length > 0 ? models : this.listed.models, config: config.length > 0 ? config : this.listed.config }
-    const effort = findOption(this.listed.config, 'thought_level') ?? findOption(this.listed.config, 'effort')
-    if (effort !== undefined) {
-      const levels = (effort.options ?? []).map((o) => o.value)
-      if (levels.length > 0) {
-        this.listed.models = this.listed.models.map((m) => ({
-          ...m,
-          efforts: levels,
-          ...(effort.currentValue !== undefined ? { defaultEffort: effort.currentValue } : {}),
-        }))
+    const rawModels = fromList.length > 0 ? fromList : fromConfig
+    const rawCurrentModel =
+      (typeof modelsRaw?.['currentModelId'] === 'string' && modelsRaw['currentModelId'])
+      || modelOption?.currentValue
+      || undefined
+    if (rawModels.length === 0 && config.length === 0 && !rawCurrentModel) return
+
+    const nextConfig = config.length > 0 ? config : this.listed.config
+    const nextRawModels = rawModels.length > 0 ? rawModels : this.listed.rawModels
+
+    if (this.opts.dialect?.transformModels && nextRawModels.length > 0) {
+      const transformed = this.opts.dialect.transformModels(nextRawModels, rawCurrentModel)
+      this.listed = {
+        models: transformed.models,
+        rawModels: nextRawModels,
+        config: nextConfig,
+        ...(transformed.model ? { currentModel: transformed.model } : this.listed.currentModel ? { currentModel: this.listed.currentModel } : {}),
+        ...(transformed.effort ? { currentEffort: transformed.effort } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
       }
+      return
+    }
+
+    const nextModels = rawModels.length > 0 ? rawModels : this.listed.models
+    const effortOpt = findOption(nextConfig, 'thought_level') ?? findOption(nextConfig, 'effort')
+    const finalModels = effortOpt && (effortOpt.options ?? []).length > 0
+      ? nextModels.map((m) => ({
+          ...m,
+          efforts: (effortOpt.options ?? []).map((o) => o.value),
+          ...(effortOpt.currentValue !== undefined ? { defaultEffort: effortOpt.currentValue } : {}),
+        }))
+      : nextModels
+
+    this.listed = {
+      models: finalModels,
+      rawModels: nextRawModels,
+      config: nextConfig,
+      ...(rawCurrentModel ? { currentModel: rawCurrentModel } : this.listed.currentModel ? { currentModel: this.listed.currentModel } : {}),
+      ...(effortOpt?.currentValue ? { currentEffort: effortOpt.currentValue } : this.listed.currentEffort ? { currentEffort: this.listed.currentEffort } : {}),
+    }
+  }
+
+  private async probeCommandModels(): Promise<boolean> {
+    const agentSpec = this.opts.agentSpec
+    if (!agentSpec?.modelListArgs || agentSpec.modelListArgs.length === 0) return false
+    try {
+      let stdout = ''
+      if (this.opts.remote) {
+        const bin = await resolveRemoteAcpBinary(this.spec.command, this.opts)
+        if (!bin) return false
+        const res = await this.opts.remote.exec({
+          command: bin,
+          args: [...agentSpec.modelListArgs],
+          env: { ...(this.spec.env ?? {}) },
+          timeoutMs: 12_000,
+        })
+        if (res.code === 0) stdout = res.stdout
+      } else {
+        const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
+        if (!bin) return false
+        const env = cleanEnv(process.env, this.spec.env ?? {})
+        const launch = resolveSpawnLaunch(bin, agentSpec.modelListArgs)
+        stdout = await new Promise<string>((resolve) => {
+          execFile(launch.file, launch.args, { encoding: 'utf8', timeout: 12_000, env, windowsHide: true, ...(launch.options ?? {}) }, (err, out) => {
+            resolve(err ? '' : out)
+          })
+        })
+      }
+      const parsed = (agentSpec.parseModelList ?? parseLineModelListing)(stdout)
+      if (parsed.length > 0) {
+        this.listed = {
+          ...this.listed,
+          models: parsed,
+          ...(this.listed.rawModels.length === 0 ? { rawModels: parsed } : {}),
+        }
+        return true
+      }
+    } catch {
+      // Ignore CLI listing failure; callers may fall back to session probe
+    }
+    return false
+  }
+
+  /**
+   * Single deduplicated disposable `session/new` probe shared by both `probeCatalogIfNeeded()`
+   * and `probeCommandsIfNeeded()`: gathers real runtime models, default model/effort, native modes,
+   * and `available_commands_update` in ONE roundtrip, then cleans up the probe session via
+   * `session/delete`, `session/close` + `discardProbeSession`, or an isolated temp `--session-dir`.
+   */
+  private probeDisposableSession(cwd?: string): Promise<void> {
+    if (!this.canProbeDisposableSession()) return Promise.resolve()
+    if (
+      this.listed.models.length > 0
+      && (this.cachedCommands.length > 0 || this.cachedModes.length > 0)
+      && Date.now() - this.sessionProbedAt < CATALOG_CACHE_TTL_MS
+    ) {
+      return Promise.resolve()
+    }
+    if (this.sessionProbing) return this.sessionProbing
+    this.sessionProbing = this.doProbeDisposableSession(cwd).finally(() => {
+      this.sessionProbing = undefined
+      this.sessionProbedAt = Date.now()
+    })
+    return this.sessionProbing
+  }
+
+  private async doProbeDisposableSession(cwd?: string): Promise<void> {
+    const agentSpec = this.opts.agentSpec
+    // Isolated temp-dir probe for CLIs supporting `--session-dir <tmp>` (e.g. Auggie, Oh My Pi)
+    if (!this.opts.remote && agentSpec?.probeSessionArgs) {
+      const bin = resolveLocalAcpBinary(this.spec.command, this.opts)
+      if (!bin) return
+      const tempSessionDir = mkdtempSync(join(tmpdir(), 'aa-acp-sess-'))
+      const probeCwd = cwd ?? this.opts.defaultCwd ?? tempSessionDir
+      const env = cleanEnv(process.env, this.spec.env ?? {})
+      const launch = resolveSpawnLaunch(bin, [...(this.spec.args ?? []), ...agentSpec.probeSessionArgs(tempSessionDir)])
+      let proc: SupervisedProcess | undefined
+      let rpc: AcpJsonRpcPeer | undefined
+      let timer: NodeJS.Timeout | undefined
+      let isolatedProbeId: string | undefined
+      try {
+        proc = spawnSupervisedProcess({
+          command: launch.file,
+          args: launch.args,
+          cwd: probeCwd,
+          env,
+          lifetime: 'one-shot',
+          closeRequest: 'stdin-end-and-sigterm',
+          direct: this.opts.directSpawn ?? false,
+        })
+        let capturedCmds: SlashCommandDecl[] | undefined
+        let resolveCmds: (() => void) | undefined
+        rpc = new AcpJsonRpcPeer(proc.child.stdout!, proc.child.stdin!, {
+          onNotification: (method, params) => {
+            if (method !== 'session/update' || !isRec(params) || !isRec(params['update'])) return
+            const u = params['update']
+            if (u['sessionUpdate'] === 'available_commands_update') {
+              capturedCmds = normalizeAcpCommands(u['availableCommands'], this.opts.dialect?.withheldCommands)
+              resolveCmds?.()
+            }
+          },
+          onRequest: () => Promise.resolve({ outcome: { outcome: 'cancelled' } }),
+        })
+        const initReply = (await rpc.request('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            ...(this.opts.dialect?.clientCapabilities ?? {}),
+          },
+          clientInfo: agentSpec.clientInfo ?? { name: 'anywhereai-node', version: '1' },
+        }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+        const sessCaps = isRec(initReply?.['agentCapabilities']) && isRec(initReply['agentCapabilities']['sessionCapabilities'])
+          ? initReply['agentCapabilities']['sessionCapabilities']
+          : undefined
+        const reply = (await rpc.request('session/new', { cwd: probeCwd, mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
+        this.rememberModels(reply)
+        const config = configOptionsOf(reply?.['configOptions'])
+        const { availableModes } = parseAcpModes(reply, config)
+        if (availableModes.length > 0) this.cachedModes = availableModes
+        isolatedProbeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
+        if (!capturedCmds) {
+          await new Promise<void>((resolve) => {
+            resolveCmds = resolve
+            timer = setTimeout(resolve, 800)
+            timer.unref()
+          })
+          clearTimeout(timer)
+        }
+        if (capturedCmds && capturedCmds.length > 0) this.cachedCommands = capturedCmds
+        if (isolatedProbeId) {
+          if (sessCaps?.['delete']) {
+            await rpc.request('session/delete', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
+          } else if (sessCaps?.['close']) {
+            await rpc.request('session/close', { sessionId: isolatedProbeId }, { timeoutMs: 5_000 }).catch(() => undefined)
+          }
+        }
+      } catch {
+        clearTimeout(timer)
+      } finally {
+        rpc?.close()
+        if (proc) await proc.stop({ immediate: true }).catch(() => undefined)
+        if (isolatedProbeId && agentSpec.discardProbeSession) {
+          await agentSpec.discardProbeSession({
+            sessionId: isolatedProbeId,
+            homeDir: homedir(),
+            commandBin: bin,
+            env,
+          }).catch(() => undefined)
+        }
+        rmSync(tempSessionDir, { recursive: true, force: true })
+      }
+      return
+    }
+
+    let probeId: string | undefined
+    let tempCwd: string | undefined
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const rpc = await this.ensure()
+      let effectiveCwd = cwd ?? this.opts.defaultCwd
+      if (!effectiveCwd) {
+        tempCwd = mkdtempSync(join(tmpdir(), 'aa-acp-probe-'))
+        effectiveCwd = tempCwd
+      }
+      const reply = (await rpc.request(
+        'session/new',
+        { cwd: effectiveCwd, mcpServers: [] },
+        { timeoutMs: 25_000 },
+      )) as Record<string, unknown> | undefined
+      this.rememberModels(reply)
+      const config = configOptionsOf(reply?.['configOptions'])
+      const { availableModes } = parseAcpModes(reply, config)
+      if (availableModes.length > 0) this.cachedModes = availableModes
+      probeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
+      if (probeId) {
+        const early = this.earlySessionCommands.get(probeId)
+        this.earlySessionCommands.delete(probeId)
+        if (early && early.length > 0) {
+          this.cachedCommands = early
+        } else {
+          const cap: { commands?: SlashCommandDecl[]; resolve?: () => void } = {}
+          const arrived = new Promise<void>((resolve) => {
+            cap.resolve = resolve
+            timer = setTimeout(resolve, 800)
+            timer.unref()
+          })
+          this.commandProbeCaptures.set(probeId, cap)
+          await arrived
+          clearTimeout(timer)
+          this.commandProbeCaptures.delete(probeId)
+          if (cap.commands && cap.commands.length > 0) {
+            this.cachedCommands = cap.commands
+          }
+        }
+        if (this.deleteAdvertised) {
+          await rpc.request('session/delete', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+        } else if (this.closeAdvertised) {
+          await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
+        }
+        if (!this.opts.remote && agentSpec?.discardProbeSession) {
+          await agentSpec.discardProbeSession({
+            sessionId: probeId,
+            homeDir: homedir(),
+            ...(this.lastLocalBin ? { commandBin: this.lastLocalBin } : {}),
+            env: cleanEnv(process.env, this.spec.env ?? {}),
+          }).catch(() => undefined)
+        }
+      }
+    } catch {
+      clearTimeout(timer)
+      if (probeId) this.commandProbeCaptures.delete(probeId)
+    } finally {
+      if (tempCwd) rmSync(tempCwd, { recursive: true, force: true })
+      this.scheduleIdleReclaim()
     }
   }
 
@@ -698,37 +1099,13 @@ class AcpHost {
     const strategy = agentSpec?.modelDiscovery ?? 'initialize'
     if (strategy === 'none') return
 
-    if (strategy === 'command' && agentSpec?.modelListArgs && agentSpec.modelListArgs.length > 0) {
-      try {
-        let stdout = ''
-        if (this.opts.remote) {
-          const bin = await this.opts.remote.which(this.spec.command, this.opts.extraSearchDirs ?? [])
-          if (!bin) return
-          const res = await this.opts.remote.exec({
-            command: bin,
-            args: [...agentSpec.modelListArgs],
-            env: { ...(this.spec.env ?? {}) },
-            timeoutMs: 12_000,
-          })
-          if (res.code === 0) stdout = res.stdout
-        } else {
-          const bin = findExecutable(this.spec.command, process.env['PATH'] ?? '', this.opts.extraSearchDirs ?? [])
-          if (!bin) return
-          const env = cleanEnv(process.env, this.spec.env ?? {})
-          stdout = await new Promise<string>((resolve) => {
-            execFile(bin, [...agentSpec.modelListArgs!], { encoding: 'utf8', timeout: 12_000, env, windowsHide: true }, (err, out) => {
-              resolve(err ? '' : out)
-            })
-          })
-        }
-        const parsed = (agentSpec.parseModelList ?? parseLineModelListing)(stdout)
-        if (parsed.length > 0) {
-          this.listed = { ...this.listed, models: parsed }
-          return
-        }
-      } catch {
-        // Fall through to RPC probe if supported
+    if (strategy === 'command') {
+      const ok = await this.probeCommandModels()
+      if (ok) return
+      if (agentSpec?.fallbackSessionDiscovery && this.canProbeDisposableSession()) {
+        await this.probeDisposableSession()
       }
+      return
     }
 
     if (strategy === 'initialize') {
@@ -736,24 +1113,19 @@ class AcpHost {
         await this.ensure()
         this.scheduleIdleReclaim()
       } catch { /* ignore */ }
+      if (this.listed.models.length === 0 && agentSpec?.fallbackSessionDiscovery && this.canProbeDisposableSession()) {
+        await this.probeDisposableSession()
+      }
       return
     }
 
-    if (strategy === 'session' && !agentSpec?.keepsEverySession) {
-      try {
-        const rpc = await this.ensure()
-        const reply = (await rpc.request('session/new', { cwd: this.opts.defaultCwd ?? process.cwd(), mcpServers: [] }, { timeoutMs: 25_000 })) as Record<string, unknown> | undefined
-        this.rememberModels(reply)
-        const probeId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : undefined
-        if (probeId) {
-          if (this.deleteAdvertised) {
-            await rpc.request('session/delete', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
-          } else if (this.closeAdvertised) {
-            await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
-          }
-        }
-        this.scheduleIdleReclaim()
-      } catch { /* ignore */ }
+    if (strategy === 'session') {
+      if (this.canProbeDisposableSession()) {
+        await this.probeDisposableSession()
+      }
+      if (this.listed.models.length === 0 && agentSpec?.modelListArgs && agentSpec.modelListArgs.length > 0) {
+        await this.probeCommandModels()
+      }
     }
   }
 
@@ -867,6 +1239,71 @@ class AcpHost {
     }
   }
 
+  async applyModelAndEffort(
+    s: AcpSession,
+    requestedModel: string | undefined,
+    requestedEffort: string | undefined,
+  ): Promise<void> {
+    const wantModel = requestedModel !== undefined && requestedModel !== 'default' ? requestedModel : undefined
+    const wantEffort = requestedEffort
+    if (wantModel === undefined && wantEffort === undefined) return
+
+    const resolveWire = this.opts.dialect?.resolveWireModel
+    if (resolveWire) {
+      const targetModel = wantModel ?? s.model ?? this.listed.currentModel
+      const targetEffort = wantEffort ?? s.effort ?? this.listed.currentEffort
+      if (targetModel && (targetModel !== s.model || targetEffort !== s.effort)) {
+        const resolved = resolveWire(targetModel, targetEffort, this.listed.rawModels)
+        const wireModelId = resolved?.modelId ?? targetModel
+        try {
+          await this.setOption(s, 'model', wireModelId)
+          s.model = targetModel
+          if (targetEffort !== undefined) s.effort = targetEffort
+        } catch (e) {
+          throw Object.assign(
+            new Error(`ACP agent did not switch to model ${wireModelId}: ${e instanceof Error ? e.message : String(e)}`),
+            { code: 'E_MODEL_UNSUPPORTED' },
+          )
+        }
+        if (resolved?.separateEffort && targetEffort !== undefined) {
+          try {
+            await this.setOption(s, 'thought_level', targetEffort)
+            s.effort = targetEffort
+          } catch (e) {
+            throw Object.assign(
+              new Error(`ACP agent did not accept effort ${targetEffort}: ${e instanceof Error ? e.message : String(e)}`),
+              { code: 'E_EFFORT_UNSUPPORTED' },
+            )
+          }
+        }
+      }
+      return
+    }
+
+    if (wantModel !== undefined && wantModel !== s.model) {
+      try {
+        await this.setOption(s, 'model', wantModel)
+        s.model = wantModel
+      } catch (e) {
+        throw Object.assign(
+          new Error(`ACP agent did not switch to model ${wantModel}: ${e instanceof Error ? e.message : String(e)}`),
+          { code: 'E_MODEL_UNSUPPORTED' },
+        )
+      }
+    }
+    if (wantEffort !== undefined && wantEffort !== s.effort) {
+      try {
+        await this.setOption(s, 'thought_level', wantEffort)
+        s.effort = wantEffort
+      } catch (e) {
+        throw Object.assign(
+          new Error(`ACP agent did not accept effort ${wantEffort}: ${e instanceof Error ? e.message : String(e)}`),
+          { code: 'E_EFFORT_UNSUPPORTED' },
+        )
+      }
+    }
+  }
+
   async probeCommandsIfNeeded(cwd?: string): Promise<void> {
     for (const s of this.sessions) {
       if (!s.dead && (s.commands.length > 0 || s.availableModes.length > 0)) {
@@ -876,62 +1313,18 @@ class AcpHost {
       }
     }
     if (this.cachedCommands.length > 0) return
-    if (this.opts.agentSpec?.keepsEverySession) {
-      if (this.cachedModes.length === 0) this.cachedModes = modesFromDialect(this.opts.dialect)
-      return
+    if (this.canProbeDisposableSession()) {
+      await this.probeDisposableSession(cwd)
     }
-    let probeId: string | undefined
-    let timer: NodeJS.Timeout | undefined
-    try {
-      const rpc = await this.ensure()
-      const reply = (await rpc.request(
-        'session/new',
-        { cwd: cwd ?? this.opts.defaultCwd ?? process.cwd(), mcpServers: [] },
-        { timeoutMs: 25_000 },
-      )) as Record<string, unknown> | undefined
-      this.rememberModels(reply)
-      const config = configOptionsOf(reply?.['configOptions'])
-      const { availableModes } = parseAcpModes(reply, config)
-      if (availableModes.length > 0) this.cachedModes = availableModes
-      probeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
-      if (probeId) {
-        const early = this.earlySessionCommands.get(probeId)
-        this.earlySessionCommands.delete(probeId)
-        if (early && early.length > 0) {
-          this.cachedCommands = early
-        } else {
-          const cap: { commands?: SlashCommandDecl[]; resolve?: () => void } = {}
-          const arrived = new Promise<void>((resolve) => {
-            cap.resolve = resolve
-            timer = setTimeout(resolve, 500)
-            timer.unref()
-          })
-          this.commandProbeCaptures.set(probeId, cap)
-          await arrived
-          clearTimeout(timer)
-          this.commandProbeCaptures.delete(probeId)
-          if (cap.commands && cap.commands.length > 0) {
-            this.cachedCommands = cap.commands
-          }
-        }
-        if (this.deleteAdvertised) {
-          await rpc.request('session/delete', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
-        } else if (this.closeAdvertised) {
-          await rpc.request('session/close', { sessionId: probeId }, { timeoutMs: 10_000 }).catch(() => undefined)
-        }
-      }
-    } catch {
-      clearTimeout(timer)
-      if (probeId) this.commandProbeCaptures.delete(probeId)
-    } finally {
-      this.scheduleIdleReclaim()
+    if (this.cachedModes.length === 0) {
+      this.cachedModes = modesFromDialect(this.opts.dialect)
     }
   }
 
   private handleSessionMetaUpdate(s: AcpSession | undefined, sid: string, u: Record<string, unknown>): boolean {
     const kind = u['sessionUpdate']
     if (kind === 'available_commands_update') {
-      const cmds = normalizeAcpCommands(u['availableCommands'])
+      const cmds = normalizeAcpCommands(u['availableCommands'], this.opts.dialect?.withheldCommands)
       const probe = this.commandProbeCaptures.get(sid)
       if (probe) {
         probe.commands = cmds
@@ -988,6 +1381,47 @@ class AcpHost {
     return false
   }
 
+  runSerializedHistoryLoad<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.historyLoadChain.then(fn, fn)
+    this.historyLoadChain = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  flushPendingUserChunks(cap: HistoryCapture): void {
+    if (cap.pendingUserChunks.length === 0) return
+    const merged = cap.pendingUserChunks.join('').trim()
+    cap.pendingUserChunks.length = 0
+    if (!merged) return
+    if (cap.hasOpenTurn) {
+      cap.events.push({
+        kind: 'turn_ended',
+        outcome: { kind: 'completed' },
+        sessionId: cap.sessionId,
+        agentPath: [],
+        receivedAt: Date.now(),
+        source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
+      } as unknown as SessionEventDraft)
+      cap.hasOpenTurn = false
+    }
+    cap.events.push({
+      kind: 'user_message',
+      input: clampLongText(merged),
+      evidence: 'conversation',
+      sessionId: cap.sessionId,
+      agentPath: [],
+      receivedAt: Date.now(),
+      source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+    cap.events.push({
+      kind: 'turn_started',
+      sessionId: cap.sessionId,
+      agentPath: [],
+      receivedAt: Date.now(),
+      source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+    cap.hasOpenTurn = true
+  }
+
   private captureHistoryUpdate(cap: HistoryCapture, u: Record<string, unknown>): void {
     const push = (body: Record<string, unknown>): void => {
       cap.events.push({
@@ -998,17 +1432,14 @@ class AcpHost {
         source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
       } as unknown as SessionEventDraft)
     }
-    switch (u['sessionUpdate']) {
+    const kind = u['sessionUpdate']
+    if (kind !== 'user_message_chunk') {
+      this.flushPendingUserChunks(cap)
+    }
+    switch (kind) {
       case 'user_message_chunk': {
         const txt = textOf(u['content'])
-        if (!txt) return
-        if (cap.hasOpenTurn) {
-          push({ kind: 'turn_ended', outcome: { kind: 'completed' } })
-          cap.hasOpenTurn = false
-        }
-        push({ kind: 'user_message', input: txt, evidence: 'conversation' })
-        push({ kind: 'turn_started' })
-        cap.hasOpenTurn = true
+        if (txt) cap.pendingUserChunks.push(txt)
         break
       }
       case 'agent_message_chunk': {
@@ -1018,7 +1449,7 @@ class AcpHost {
           push({ kind: 'turn_started' })
           cap.hasOpenTurn = true
         }
-        push({ kind: 'text_delta', text: txt })
+        push({ kind: 'text_delta', text: clampLongText(txt) })
         break
       }
       case 'agent_thought_chunk': {
@@ -1028,7 +1459,7 @@ class AcpHost {
           push({ kind: 'turn_started' })
           cap.hasOpenTurn = true
         }
-        push({ kind: 'reasoning', content: { kind: 'text', text: txt } })
+        push({ kind: 'reasoning', content: { kind: 'text', text: clampLongText(txt) } })
         break
       }
       case 'tool_call': {
@@ -1036,60 +1467,36 @@ class AcpHost {
           push({ kind: 'turn_started' })
           cap.hasOpenTurn = true
         }
-        const id = String(u['toolCallId'] ?? `tc-${cap.seq}`)
-        const raw = u['rawInput']
-        const input = raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)
-          ? JSON.stringify(raw)
-          : undefined
-        const locations = extractAcpLocations(u['locations'])
-        const toolName = String(u['title'] ?? u['kind'] ?? 'tool')
-        const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
-        const canon = canonicalizeToolStart(toolName, raw, { hintKind: rawKind }, locations)
+        const tc = sanitizeAcpToolStart(u, `tc-${cap.seq}`)
         push({
           kind: 'tool_call_started',
-          callId: id,
-          tool: toolName,
-          toolKind: canon.toolKind,
-          ...(typeof u['title'] === 'string' && u['title'] !== '' ? { title: u['title'] } : canon.title ? { title: canon.title } : {}),
-          ...(input !== undefined ? { input } : {}),
-          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          callId: tc.callId,
+          tool: tc.tool,
+          toolKind: tc.toolKind,
+          ...(tc.title ? { title: tc.title } : {}),
+          ...(tc.input !== undefined ? { input: tc.input } : {}),
+          ...(tc.locations ? { locations: tc.locations } : {}),
+          ...(tc.server ? { server: tc.server } : {}),
+          ...(tc.toolName ? { toolName: tc.toolName } : {}),
         })
+        // Some ACP servers (e.g. Antigravity `agy` session/load) deliver completed tool calls directly in `tool_call`
+        // without a follow-up `tool_call_update`: emit the paired `tool_call_ended` so imported tools aren't stuck running.
+        if (u['status'] === 'completed' || u['status'] === 'failed') {
+          const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
+          push(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw))
+        }
         break
       }
       case 'tool_call_update': {
         if (u['status'] !== 'completed' && u['status'] !== 'failed') return
-        const id = String(u['toolCallId'] ?? `tc-${cap.seq}`)
+        const id = clampId(u['toolCallId'], `tc-${cap.seq}`)
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
-        let contentText = ''
-        const diffs: DiffFile[] = []
-        if (Array.isArray(u['content'])) {
-          const parts: string[] = []
-          for (const part of u['content']) {
-            if (!isRec(part)) continue
-            if (part['type'] === 'diff' && typeof part['path'] === 'string' && typeof part['newText'] === 'string') {
-              diffs.push({ path: part['path'], oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null, newText: part['newText'] })
-            } else {
-              const t = textOf(isRec(part['content']) ? part['content'] : part)
-              if (t) parts.push(t)
-            }
-          }
-          contentText = parts.join('\n')
-        }
-        const merged = contentText || dialectNorm.text || ''
-        const bounded = merged ? boundText(merged, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
-        push({
-          kind: 'tool_call_ended',
-          callId: id,
-          result: u['status'] === 'failed' ? 'failed' : 'ok',
-          ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
-          ...(diffs.length > 0 ? { diff: diffs } : {}),
-          ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
-        })
+        push(buildAcpToolEnded(id, u, dialectNorm, u['rawInput']))
         break
       }
       case 'plan': {
-        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).map((e) => ({
-          text: String(e.content ?? ''),
+        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).slice(0, 200).map((e) => ({
+          text: String(e.content ?? '').slice(0, 2_000),
           status: e.status === 'completed' ? 'done' as const : e.status === 'in_progress' ? 'running' as const : 'pending' as const,
         }))
         push({ kind: 'plan', entries })
@@ -1165,34 +1572,31 @@ class AcpHost {
         break
       }
       case 'tool_call': {
-        const id = String(u['toolCallId'] ?? '')
-        s.calls.add(id)
-        const raw = u['rawInput']
-        const input = raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)
-          ? JSON.stringify(raw)
-          : undefined
-        const locations = extractAcpLocations(u['locations'])
-        const toolName = String(u['title'] ?? u['kind'] ?? 'tool')
-        const rawKind = typeof u['kind'] === 'string' ? toolKind(u['kind']) : undefined
-        const canon = canonicalizeToolStart(toolName, raw, { hintKind: rawKind }, locations)
+        const tc = sanitizeAcpToolStart(u, `tc-${randomUUID().slice(0, 8)}`)
+        s.calls.add(tc.callId)
         s.emitter.emit({
           kind: 'tool_call_started',
-          callId: id,
-          tool: toolName,
-          toolKind: canon.toolKind,
-          ...(typeof u['title'] === 'string' && u['title'] !== '' ? { title: u['title'] } : canon.title ? { title: canon.title } : {}),
-          ...(input !== undefined ? { input } : {}),
-          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
-          ...(canon.server ? { server: canon.server } : {}),
-          ...(canon.toolName ? { toolName: canon.toolName } : {}),
+          callId: tc.callId,
+          tool: tc.tool,
+          toolKind: tc.toolKind,
+          ...(tc.title ? { title: tc.title } : {}),
+          ...(tc.input !== undefined ? { input: tc.input } : {}),
+          ...(tc.locations ? { locations: tc.locations } : {}),
+          ...(tc.server ? { server: tc.server } : {}),
+          ...(tc.toolName ? { toolName: tc.toolName } : {}),
         })
+        if (u['status'] === 'completed' || u['status'] === 'failed') {
+          s.calls.delete(tc.callId)
+          const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
+          s.emitter.emit(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw) as never)
+        }
         break
       }
       case 'tool_call_update': {
-        const id = String(u['toolCallId'] ?? '')
+        const id = clampId(u['toolCallId'], `tc-${randomUUID().slice(0, 8)}`)
         const raw = u['rawInput']
         if (raw !== undefined && raw !== null && (typeof raw !== 'object' || Object.keys(raw as object).length > 0)) {
-          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: JSON.stringify(raw) })
+          s.emitter.emit({ kind: 'tool_call_input', callId: id, input: boundText(JSON.stringify(raw), 32_768).text })
         }
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
         const diffs: DiffFile[] = []
@@ -1202,7 +1606,7 @@ class AcpHost {
           for (const part of u['content']) {
             if (!isRec(part)) continue
             if (part['type'] === 'diff' && typeof part['path'] === 'string' && typeof part['newText'] === 'string') {
-              diffs.push({ path: part['path'], oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null, newText: part['newText'] })
+              diffs.push({ path: part['path'].slice(0, 4_096), oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null, newText: part['newText'] })
             } else {
               const t = textOf(isRec(part['content']) ? part['content'] : part)
               if (t) parts.push(t)
@@ -1217,24 +1621,25 @@ class AcpHost {
         if (u['status'] === 'completed' || u['status'] === 'failed') {
           s.calls.delete(id)
           if (diffs.length === 0 && raw !== undefined && raw !== null) {
-            const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit'), raw)
-            for (const d of derived) diffs.push({ path: d.path, oldText: d.oldText, newText: d.newText })
+            const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit').slice(0, 200), raw)
+            for (const d of derived) diffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
           }
           const bounded = mergedOutput ? boundText(mergedOutput, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
+          const safeDiffs = diffs.length > 0 ? diffs.slice(0, 200) : undefined
           s.emitter.emit({
             kind: 'tool_call_ended',
             callId: id,
             result: u['status'] === 'failed' ? 'failed' : 'ok',
             ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
-            ...(diffs.length > 0 ? { diff: diffs } : {}),
+            ...(safeDiffs ? { diff: safeDiffs } : {}),
             ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
           })
         }
         break
       }
       case 'plan': {
-        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).map((e) => ({
-          text: String(e.content ?? ''),
+        const entries = ((u['entries'] ?? []) as Array<{ content?: string; status?: string }>).slice(0, 200).map((e) => ({
+          text: String(e.content ?? '').slice(0, 2_000),
           status: e.status === 'completed' ? 'done' as const : e.status === 'in_progress' ? 'running' as const : 'pending' as const,
         }))
         s.emitter.emit({ kind: 'plan', entries })
@@ -1262,8 +1667,18 @@ class AcpHost {
         if (next.length === 0) break
         s.config = next
         this.listed.config = next
-        const model = findOption(next, 'model')?.currentValue
-        if (model !== undefined && model !== s.model) { s.model = model; s.emitter.emit({ kind: 'model', model }) }
+        const rawModel = findOption(next, 'model')?.currentValue
+        if (rawModel !== undefined) {
+          if (this.opts.dialect?.transformModels && this.listed.rawModels.length > 0) {
+            const tr = this.opts.dialect.transformModels(this.listed.rawModels, rawModel)
+            const nextModel = tr.model ?? rawModel
+            if (nextModel !== s.model) { s.model = nextModel; s.emitter.emit({ kind: 'model', model: nextModel }) }
+            if (tr.effort !== undefined && tr.effort !== s.effort) { s.effort = tr.effort; s.emitter.emit({ kind: 'effort', effort: tr.effort }) }
+          } else if (rawModel !== s.model) {
+            s.model = rawModel
+            s.emitter.emit({ kind: 'model', model: rawModel })
+          }
+        }
         const effort = (findOption(next, 'thought_level') ?? findOption(next, 'effort'))?.currentValue
         if (effort !== undefined && effort !== s.effort) { s.effort = effort; s.emitter.emit({ kind: 'effort', effort }) }
         const modeVal = findOption(next, 'mode')?.currentValue?.trim()
@@ -1332,8 +1747,10 @@ class AcpHost {
         name: String(o.name ?? o.optionId),
         nativeKind: o.kind,
       }))
-      // Full permission mode auto-approves permission requests when allowed by the dialect
-      if (s.mode === 'full' && this.opts.dialect?.autoApproveInFullMode) {
+      // Full permission mode auto-approves permission requests when allowed by the dialect,
+      // but never auto-approves question-style interaction permissions (e.g. Antigravity `interaction_*`).
+      const isQuestion = Boolean(p && this.opts.dialect?.isQuestionPermission?.(p))
+      if (!isQuestion && s.mode === 'full' && this.opts.dialect?.autoApproveInFullMode) {
         const allowOpt = options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once')
         if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
       }
@@ -1358,7 +1775,7 @@ class AcpHost {
           kind: 'app_request',
           requestId,
           type: method,
-          requestKind: 'approval',
+          requestKind: isQuestion ? 'question' : 'approval',
           action: String(call['title'] ?? 'The agent asks for permission'),
           ...(typeof call['toolCallId'] === 'string' ? { callId: call['toolCallId'] } : {}),
           options,
@@ -1416,8 +1833,8 @@ class AcpHost {
 
   catalog(): CatalogInfo {
     const models = this.listed.models.map((m) => ({ ...m, ...(m.efforts !== undefined ? { efforts: [...m.efforts] } : {}) }))
-    const model = findOption(this.listed.config, 'model')?.currentValue
-    const effort = (findOption(this.listed.config, 'thought_level') ?? findOption(this.listed.config, 'effort'))?.currentValue
+    const model = this.listed.currentModel ?? findOption(this.listed.config, 'model')?.currentValue
+    const effort = this.listed.currentEffort ?? (findOption(this.listed.config, 'thought_level') ?? findOption(this.listed.config, 'effort'))?.currentValue
     return {
       models,
       ...(model !== undefined ? { model } : {}),
@@ -1474,13 +1891,13 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
     kind: options.dialectId ? `acp:${options.dialectId}` : 'acp',
     async detect(): Promise<DetectResult> {
       if (options.remote) {
-        const path = await options.remote.which(spec.command, options.extraSearchDirs ?? [])
+        const path = await resolveRemoteAcpBinary(spec.command, options)
         if (!path) return { found: false, signedIn: 'unknown' }
         const res = await options.remote.exec({ command: path, args: ['--version'], timeoutMs: 10_000 }).catch(() => ({ code: 1, stdout: '', stderr: '' }))
         const version = `${res.stdout}${res.stderr}`.split('\n').map((l) => l.trim()).find(Boolean)
         return { found: true, path, signedIn: 'unknown', ...(version ? { version: version.slice(0, 200) } : {}) }
       }
-      const path = findExecutable(spec.command, process.env['PATH'] ?? '', options.extraSearchDirs ?? [])
+      const path = resolveLocalAcpBinary(spec.command, options)
       if (path === undefined) return { found: false, signedIn: 'unknown' }
       const { version } = await probeVersion(path)
       return { found: true, path, signedIn: 'unknown', ...(version ? { version } : {}) }
@@ -1515,6 +1932,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         approvalEnforcement: true,
         commands: true,
         planMode: true,
+        ...(Boolean(options.dialect?.compactCommand) || host.cachedCommands.some((c) => c.name === 'compact' || c.modeAction === 'compact') ? { compact: true } : {}),
         ...(host.imageAdvertised !== undefined ? { imagePrompts: host.imageAdvertised } : {}),
         ...(options.dialectId ? { dialect: options.dialectId } : {}),
       }
@@ -1578,62 +1996,94 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       engineRef: string,
       opts: { sessionId: string; cwd?: string; afterSourceSeq?: number; maxEvents?: number; maxBytes?: number },
     ): Promise<ImportedHistoryBatch | undefined> {
-      const rpc = await host.ensure()
-      if (!host.loadAdvertised) return undefined
-      const capture: HistoryCapture = {
-        sessionId: opts.sessionId,
-        streamId: `import:${engineRef}`,
-        seq: 0,
-        events: [],
-        hasOpenTurn: false,
-      }
-      host.historyCaptures.set(engineRef, capture)
-      try {
-        await rpc.request(
-          'session/load',
-          { sessionId: engineRef, cwd: opts.cwd ?? options.defaultCwd ?? process.cwd(), mcpServers: [] },
-          { timeoutMs: 60_000 },
-        )
-      } finally {
-        host.historyCaptures.delete(engineRef)
-        host.scheduleIdleReclaim()
-      }
-      if (capture.hasOpenTurn) {
-        capture.events.push({
-          kind: 'turn_ended',
-          outcome: { kind: 'completed' },
-          sessionId: capture.sessionId,
-          agentPath: [],
-          receivedAt: Date.now(),
-          source: { streamId: capture.streamId, seq: capture.seq++, index: 0 },
-        } as unknown as SessionEventDraft)
-      }
-      const after = opts.afterSourceSeq ?? -1
-      const maxEvents = opts.maxEvents ?? 300
-      const maxBytes = opts.maxBytes ?? 550_000
-      const filtered = capture.events.filter((e) => (e.source?.seq ?? 0) > after)
-      const page: SessionEventDraft[] = []
-      let bytes = 0
-      let truncated = false
-      for (const ev of filtered) {
-        const sz = utf8ByteLength(JSON.stringify(ev)) + 2
-        if (page.length >= maxEvents || (page.length > 0 && bytes + sz > maxBytes)) {
-          truncated = true
-          break
+      const paginate = (events: SessionEventDraft[], title?: string): ImportedHistoryBatch => {
+        const after = opts.afterSourceSeq ?? -1
+        const maxEvents = opts.maxEvents ?? 300
+        const maxBytes = opts.maxBytes ?? 550_000
+        const filtered = events.filter((e) => (e.source?.seq ?? 0) > after)
+        const page: SessionEventDraft[] = []
+        let bytes = 0
+        let truncated = false
+        for (const ev of filtered) {
+          const boundEv = ev.sessionId === opts.sessionId ? ev : { ...ev, sessionId: opts.sessionId }
+          const sz = utf8ByteLength(JSON.stringify(boundEv)) + 2
+          if (page.length >= maxEvents || (page.length > 0 && bytes + sz > maxBytes)) {
+            truncated = true
+            break
+          }
+          page.push(boundEv)
+          bytes += sz
         }
-        page.push(ev)
-        bytes += sz
+        const nextSourceSeq = page.length > 0 ? (page[page.length - 1]!.source?.seq ?? after) : Math.max(0, after)
+        return {
+          ...(title ? { title } : {}),
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          events: page,
+          nextSourceSeq,
+          hasMore: truncated,
+          truncated,
+          totalMessages: events.filter((e) => e.kind === 'user_message').length,
+        }
       }
-      const nextSourceSeq = page.length > 0 ? (page[page.length - 1]!.source?.seq ?? after) : Math.max(0, after)
-      return {
-        ...(capture.title ? { title: capture.title } : {}),
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        events: page,
-        nextSourceSeq,
-        hasMore: truncated,
-        truncated,
-        totalMessages: capture.events.filter((e) => e.kind === 'user_message').length,
+
+      // Fast pagination path: pages 2..N of an active import reuse the just-captured event list (<1ms vs re-running session/load).
+      if (opts.afterSourceSeq !== undefined) {
+        const cached = host.historyCache.get(engineRef)
+        if (cached && Date.now() - cached.at < HISTORY_CACHE_TTL_MS) {
+          const lastSeq = cached.events.length > 0 ? (cached.events[cached.events.length - 1]!.source?.seq ?? -1) : -1
+          if (opts.afterSourceSeq < lastSeq) {
+            return paginate(cached.events, cached.title)
+          }
+        }
       }
+
+      return host.runSerializedHistoryLoad(async () => {
+        const rpc = await host.ensure()
+        if (!host.loadAdvertised) return undefined
+        const capture: HistoryCapture = {
+          sessionId: opts.sessionId,
+          streamId: `import:${engineRef}`,
+          seq: 0,
+          events: [],
+          hasOpenTurn: false,
+          pendingUserChunks: [],
+        }
+        host.historyCaptures.set(engineRef, capture)
+        try {
+          await rpc.request(
+            'session/load',
+            { sessionId: engineRef, cwd: opts.cwd ?? options.defaultCwd ?? process.cwd(), mcpServers: [] },
+            { timeoutMs: 60_000 },
+          )
+        } finally {
+          host.historyCaptures.delete(engineRef)
+          if (host.closeAdvertised && ![...host.sessions].some((s) => s.acpId === engineRef && !s.dead)) {
+            void rpc.request('session/close', { sessionId: engineRef }, { timeoutMs: 5_000 }).catch(() => undefined)
+          }
+          host.scheduleIdleReclaim()
+        }
+        host.flushPendingUserChunks(capture)
+        if (capture.hasOpenTurn) {
+          capture.events.push({
+            kind: 'turn_ended',
+            outcome: { kind: 'completed' },
+            sessionId: capture.sessionId,
+            agentPath: [],
+            receivedAt: Date.now(),
+            source: { streamId: capture.streamId, seq: capture.seq++, index: 0 },
+          } as unknown as SessionEventDraft)
+        }
+        if (host.historyCache.size >= 10) {
+          const oldest = host.historyCache.keys().next().value
+          if (oldest !== undefined) host.historyCache.delete(oldest)
+        }
+        host.historyCache.set(engineRef, {
+          at: Date.now(),
+          ...(capture.title ? { title: capture.title } : {}),
+          events: capture.events,
+        })
+        return paginate(capture.events, capture.title)
+      })
     },
     async askSide(opts: SideAskOptions): Promise<SideAskResult> {
       if (opts.mode !== 'fork' || !opts.engineRef) {
@@ -1687,17 +2137,14 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         const target = opts.planMode === true ? host.resolvePlanModeId(s) : host.resolveDefaultModeId(s)
         await host.applyModeId(s, target)
       }
-      if (opts.model && opts.model !== 'default' && opts.model !== s.model) {
-        await host.setOption(s, 'model', opts.model)
-        s.model = opts.model
-      }
-      if (opts.effort && opts.effort !== s.effort) {
-        await host.setOption(s, 'thought_level', opts.effort)
-        s.effort = opts.effort
+      if (opts.model || opts.effort) {
+        await host.applyModelAndEffort(s, opts.model ?? undefined, opts.effort ?? undefined)
       }
       return {
         hotSwitched: true,
         planMode: s.planMode,
+        ...(s.model ? { model: s.model } : {}),
+        ...(s.effort ? { effort: s.effort } : {}),
         ...(s.modeId ? { modeId: s.modeId } : {}),
         ...(s.availableModes.length > 0 ? { availableModes: s.availableModes } : {}),
       }
@@ -1709,35 +2156,40 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       let reply: Record<string, unknown> | undefined
       let loadedExisting = false
       if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
-        const method = host.resumeAdvertised ? 'session/resume' : 'session/load'
-        // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
-        if (method === 'session/load') {
-          s.acpId = opts.engineRef
-          s.suppressReplay = true
-          host.sessions.add(s)
-        }
-        try {
-          reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
-          s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
-          loadedExisting = true
-        } catch {
-          host.sessions.delete(s)
-          s.acpId = undefined
-          s.commands = []
-          s.pendingCommandsUpdate = false
-          s.pendingModeId = undefined
-          s.pendingModeEvent = false
-          s.modeId = undefined
-          s.planMode = false
-          s.availableModes = []
-          s.config = []
-          if (opts.engineRef) {
-            host.earlySessionCommands.delete(opts.engineRef)
-            host.earlySessionModes.delete(opts.engineRef)
+        const methods: Array<'session/resume' | 'session/load'> = []
+        if (host.resumeAdvertised) methods.push('session/resume')
+        if (host.loadAdvertised) methods.push('session/load')
+        for (const method of methods) {
+          // Register session early with suppressReplay when using session/load so historical replay doesn't duplicate events
+          if (method === 'session/load') {
+            s.acpId = opts.engineRef
+            s.suppressReplay = true
+            host.sessions.add(s)
           }
-          reply = undefined
-        } finally {
-          s.suppressReplay = false
+          try {
+            reply = (await rpc.request(method, { sessionId: opts.engineRef, cwd: opts.cwd, mcpServers: [] }, { timeoutMs: 60_000 })) as Record<string, unknown> | undefined
+            s.acpId = typeof reply?.['sessionId'] === 'string' ? reply['sessionId'] : opts.engineRef
+            loadedExisting = true
+            break
+          } catch {
+            host.sessions.delete(s)
+            s.acpId = undefined
+            s.commands = []
+            s.pendingCommandsUpdate = false
+            s.pendingModeId = undefined
+            s.pendingModeEvent = false
+            s.modeId = undefined
+            s.planMode = false
+            s.availableModes = []
+            s.config = []
+            if (opts.engineRef) {
+              host.earlySessionCommands.delete(opts.engineRef)
+              host.earlySessionModes.delete(opts.engineRef)
+            }
+            reply = undefined
+          } finally {
+            s.suppressReplay = false
+          }
         }
       }
       if (!s.acpId) {
@@ -1757,8 +2209,17 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       } else if (loadedExisting && s.config.length > 0) {
         host.listed.config = s.config
       }
-      s.model = findOption(s.config, 'model')?.currentValue
-      s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
+      const rawSessionModel =
+        (isRec(reply?.['models']) && typeof reply!['models']['currentModelId'] === 'string' ? reply!['models']['currentModelId'] : undefined)
+        ?? findOption(s.config, 'model')?.currentValue
+      if (rawSessionModel !== undefined && options.dialect?.transformModels && host.listed.rawModels.length > 0) {
+        const tr = options.dialect.transformModels(host.listed.rawModels, rawSessionModel)
+        s.model = tr.model ?? rawSessionModel
+        s.effort = tr.effort ?? (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue
+      } else {
+        s.model = rawSessionModel ?? host.listed.currentModel
+        s.effort = (findOption(s.config, 'thought_level') ?? findOption(s.config, 'effort'))?.currentValue ?? host.listed.currentEffort
+      }
       const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
       if (availableModes.length > 0) {
         s.availableModes = availableModes
@@ -1825,22 +2286,12 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         await host.applyPermissionMode(s, s.mode)
       }
 
-      if (opts.model !== undefined && opts.model !== 'default' && opts.model !== s.model) {
+      if (opts.model !== undefined || opts.effort !== undefined) {
         try {
-          await host.setOption(s, 'model', opts.model)
-          s.model = opts.model
+          await host.applyModelAndEffort(s, opts.model, opts.effort)
         } catch (e) {
           s.close().catch(() => undefined)
-          throw Object.assign(new Error(`ACP agent did not switch to model ${opts.model}: ${e instanceof Error ? e.message : String(e)}`), { code: 'E_MODEL_UNSUPPORTED' })
-        }
-      }
-      if (opts.effort !== undefined && opts.effort !== s.effort) {
-        try {
-          await host.setOption(s, 'thought_level', opts.effort)
-          s.effort = opts.effort
-        } catch (e) {
-          s.close().catch(() => undefined)
-          throw Object.assign(new Error(`ACP agent did not accept effort ${opts.effort}: ${e instanceof Error ? e.message : String(e)}`), { code: 'E_EFFORT_UNSUPPORTED' })
+          throw e
         }
       }
       return s
@@ -1864,11 +2315,16 @@ export function createDialectAcpAdapter(
 ): AgentAdapter {
   const spec = getAcpAgentSpec(agentId, overrides.customSpecs)
   if (!spec) throw new Error(`Unknown ACP agent dialect: ${agentId}`)
+  const mergedEnv = { ...(spec.env ?? {}), ...(overrides.env ?? {}) }
   return createAcpAdapter(
     {
       command: overrides.command ?? spec.command,
-      args: spec.args({ ...(overrides.mode ? { mode: overrides.mode } : {}) }),
-      env: { ...(spec.env ?? {}), ...(overrides.env ?? {}) },
+      args: spec.args({
+        ...(overrides.mode ? { mode: overrides.mode } : {}),
+        ...(overrides.remote ? { remote: true } : {}),
+        env: mergedEnv,
+      }),
+      env: mergedEnv,
     },
     {
       dialectId: spec.id,

@@ -13,7 +13,7 @@ import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
 
 const codexRolloutCache = new TranscriptReadCache<ReturnType<typeof parseCodexRollout>>(1024)
 
-const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+const UUID_TAIL = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i
 const NOISE = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
 
 export function parseCodexRollout(file: string, opts: Pick<ScanOptions, 'recentLimit' | 'headBytes' | 'tailBytes'> = {}) {
@@ -64,7 +64,7 @@ function walk(dir: string, out: string[], depth = 0): void {
   for (const e of entries) {
     const p = join(dir, e.name)
     if (e.isDirectory()) walk(p, out, depth + 1)
-    else if (e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')) out.push(p)
+    else if (e.isFile() && e.name.startsWith('rollout-') && (e.name.endsWith('.jsonl') || e.name.endsWith('.jsonl.zst'))) out.push(p)
   }
 }
 

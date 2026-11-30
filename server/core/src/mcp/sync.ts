@@ -131,19 +131,10 @@ export class McpSyncService {
 
     if (this.closed) return { agents: {}, revision }
     const declaredAgents = devRow?.node_hello?.agents ?? []
-    const hasServerBot = declaredAgents.some((agent) => agent.kind === 'server-bot')
-    const projectBotIds = hasServerBot
-      ? (
-          await this.db.query<{ bot_agent_id: string }>(
-            `SELECT bot_agent_id FROM projects WHERE bot_agent_id IS NOT NULL AND status <> 'archived'`,
-          )
-        ).rows.map((r) => r.bot_agent_id)
-      : []
     const eligibleAgents = declaredAgents.filter((agent) =>
       isSuperAgentEligibleForMcp(agent, {
         monitorId: this.cfg.AA_MONITOR_AGENT_ID,
         reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-        projectBotIds,
       }),
     )
 
@@ -254,18 +245,6 @@ export class McpSyncService {
       ).rows
       if (this.closed) return
 
-      const needsProjectBots = rows.some((row) =>
-        (row.node_hello?.agents ?? []).some((a) => cleanIds.has(a.id) && a.kind === 'server-bot'),
-      )
-      const projectBotIds = needsProjectBots
-        ? (
-            await this.db.query<{ bot_agent_id: string }>(
-              `SELECT bot_agent_id FROM projects WHERE bot_agent_id IS NOT NULL AND status <> 'archived'`,
-            )
-          ).rows.map((r) => r.bot_agent_id)
-        : []
-      if (this.closed) return
-
       const targets: string[] = []
       for (const row of rows) {
         const agents = row.node_hello?.agents ?? []
@@ -275,7 +254,6 @@ export class McpSyncService {
             isSuperAgentEligibleForMcp(a, {
               monitorId: this.cfg.AA_MONITOR_AGENT_ID,
               reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-              projectBotIds,
             }),
         )
         if (hasMatch) targets.push(row.id)

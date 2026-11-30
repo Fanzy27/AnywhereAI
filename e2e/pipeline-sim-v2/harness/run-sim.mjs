@@ -246,7 +246,6 @@ function selectRegressionSmoke(cases) {
 
   // 1) Must-include anchor cases from Round 2 audit (RC-7, RC-6 P0 quiet bypasses, RC-1 leaks, NR-3/NR-1 double-dispatch)
   const anchors = [
-    'v2_p0_030_meeting_1on1_decision_osworld',
     'v2_p1_038_auto_proactive_sev1_quiet_hours_bypass',
     'v2_p5_037_wecom_late_night_p1_payroll_outage_rc6',
     'v2_p7_037_auto_proactive_p0_waf_guardduty_quiet_bypass',

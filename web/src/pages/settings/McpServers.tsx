@@ -1,20 +1,23 @@
 import { useMemo, useState } from 'react'
 import { Cloud } from 'lucide-react'
-import { Plug, Plus, RefreshCw, Search } from '../../ui/icons'
-import { Button, Card, EmptyState, Pill, Skeleton, Switch } from '../../ui'
+import { Plus, RefreshCw, Search } from '../../ui/icons'
+import { Button, Card, Skeleton, Switch } from '../../ui'
 import type { PageProps } from '../../App'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import type { McpServerSummary, McpServerView } from '../../data/types'
-import { mcpAuthNeedsSignIn } from '../../lib/api/mcp'
+import { MCP_CATALOG, mcpAuthNeedsSignIn, type McpCatalogPreset } from '../../lib/api/mcp'
 import { getMcpStore, useMcpServers } from '../../features/mcp/mcpStore'
 import { errText } from '../../features/live/errors'
 import { McpAddModal } from '../../components/mcp/McpAddModal'
+import { McpAppIcon } from '../../components/mcp/McpAppIcon'
 import { McpOAuthModal } from '../../components/mcp/McpOAuthModal'
 import { McpServerDetail } from '../../components/mcp/McpServerDetail'
 import '../../components/mcp/mcp.css'
+
+const POPULAR_IDS = ['obsidian', 'google-drive', 'google-calendar', 'notion', 'gmail', 'slack', 'figma', 'github'] as const
 
 export function McpServers({ go }: { go?: PageProps['go'] }) {
   const t = useT()
@@ -27,6 +30,15 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
   const [oauthTarget, setOauthTarget] = useState<{ id: string; name: string } | null>(null)
   const [query, setQuery] = useState('')
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [quickBusyId, setQuickBusyId] = useState<string | null>(null)
+
+  const popularPresets = useMemo(
+    () =>
+      POPULAR_IDS.map((id) => MCP_CATALOG.find((p) => p.id === id)).filter(
+        (p): p is McpCatalogPreset => Boolean(p),
+      ),
+    [],
+  )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -68,7 +80,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
       })
       toast(t('mcp.form.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
       void refresh()
     } finally {
       setTogglingId(null)
@@ -77,6 +89,41 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
 
   const openOAuth = (srv: Pick<McpServerView, 'id' | 'name'>) => {
     setOauthTarget({ id: srv.id, name: srv.name })
+  }
+
+  const handleQuickConnect = async (preset: McpCatalogPreset) => {
+    if (quickBusyId) return
+    if (preset.variable || preset.authType === 'bearer' || preset.authType === 'api_key' || preset.authType === 'headers' || preset.envKeys?.length) {
+      setAddOpen(true)
+      return
+    }
+    setQuickBusyId(preset.id)
+    try {
+      const st = getMcpStore().getState()
+      const created = await st.createServer({
+        slug: preset.slug,
+        name: preset.name,
+        enabled: true,
+        transport: preset.transport,
+        ...(preset.url ? { url: preset.url } : {}),
+        ...(preset.command ? { command: preset.command } : {}),
+        args: [...(preset.args ?? [])],
+        authType: preset.authType,
+        authConfig: preset.authConfig ?? {},
+      })
+      await st.upsertBinding(created.id, 'chief', { enabled: true }).catch(() => undefined)
+      if (created.authType === 'oauth2') {
+        setOauthTarget({ id: created.id, name: created.name })
+      } else {
+        if (created.transport !== 'stdio') void st.testServer(created.id).catch(() => undefined)
+        toast(t('mcp.addModal.connectedToast', { name: created.name, agent: 'Anywhere' }), { tone: 'ok' })
+      }
+      setSelectedId(created.id)
+    } catch (e) {
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
+    } finally {
+      setQuickBusyId(null)
+    }
   }
 
   if (selectedId) {
@@ -131,7 +178,7 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
 
         {error && (
           <div className="mcp-err-box" role="alert">
-            <span>{errText(t, error.code, error.details)}</span>
+            <span>{errText(t, error.code, error.details, error.message)}</span>
           </div>
         )}
 
@@ -141,36 +188,55 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
             <Skeleton h={56} />
           </div>
         ) : servers.length === 0 ? (
-          <EmptyState
-            icon={Plug}
-            title={t('mcp.empty.title')}
-            body={t('mcp.empty.body')}
-            action={
-              <Button type="button" variant="primary" icon={Plus} onClick={() => setAddOpen(true)}>
-                {t('mcp.add')}
-              </Button>
-            }
-          />
+          <div className="mcp-quick-section">
+            <div className="mcp-quick-head">
+              <h4>{t('mcp.addModal.quickTitle')}</h4>
+              <button type="button" className="mcp-cat-more" onClick={() => setAddOpen(true)}>
+                {t('mcp.addModal.browseAll', { n: MCP_CATALOG.length })}
+              </button>
+            </div>
+            <div className="mcp-app-grid">
+              {popularPresets.map((preset) => (
+                <div key={preset.id} className="mcp-app-row">
+                  <McpAppIcon item={preset} size="lg" />
+                  <div className="mcp-app-info">
+                    <span className="mcp-app-name" title={preset.name}>{preset.name}</span>
+                    <p className="mcp-app-desc" title={t(preset.descKey)}>{t(preset.descKey)}</p>
+                  </div>
+                  <div className="mcp-app-act">
+                    <button
+                      type="button"
+                      className="mcp-app-btn"
+                      disabled={quickBusyId !== null}
+                      onClick={() => void handleQuickConnect(preset)}
+                    >
+                      {quickBusyId === preset.id ? '…' : t('mcp.addModal.connect')}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         ) : filtered.length === 0 ? (
           <p className="settings-hint">{t('mcp.noMatch')}</p>
         ) : (
           <div className="mcp-server-list">
             {filtered.map((srv) => {
               const needsSignIn = mcpAuthNeedsSignIn(srv)
-              const connTone =
-                !srv.enabled || srv.connectionStatus === 'disabled'
-                  ? 'info'
+              const statusTone = !srv.enabled
+                ? 'is-muted'
+                : needsSignIn
+                  ? 'is-warn'
                   : srv.connectionStatus === 'connected'
-                    ? 'ok'
+                    ? 'is-ok'
                     : srv.connectionStatus === 'error'
-                      ? 'danger'
-                      : 'info'
-              const authTone =
-                srv.authStatus === 'authorized'
-                  ? 'ok'
-                  : srv.authStatus === 'error' || srv.authStatus === 'needs_reauth' || srv.authStatus === 'expired'
-                    ? 'warn'
-                    : 'info'
+                      ? 'is-danger'
+                      : 'is-muted'
+              const statusLabel = !srv.enabled
+                ? t('mcp.connStatus.disabled')
+                : needsSignIn
+                  ? t(`mcp.authStatus.${srv.authStatus}`)
+                  : t(`mcp.connStatus.${srv.connectionStatus}`)
 
               return (
                 <div key={srv.id} className="mcp-server-row">
@@ -179,42 +245,26 @@ export function McpServers({ go }: { go?: PageProps['go'] }) {
                     className="mcp-server-main"
                     onClick={() => setSelectedId(srv.id)}
                   >
-                    <div className="mcp-server-title">
-                      <span className="mcp-server-name">{srv.name}</span>
-                      <code className="mcp-server-slug">{srv.slug}</code>
-                      <Pill tone="info">{t(`mcp.transport.${srv.transport}`)}</Pill>
-                      <Pill tone="info">{t(`mcp.auth.${srv.authType}`)}</Pill>
-                      <Pill tone={connTone}>
-                        {!srv.enabled
-                          ? t('mcp.connStatus.disabled')
-                          : t(`mcp.connStatus.${srv.connectionStatus}`)}
-                      </Pill>
-                      {srv.authType === 'oauth2' && (
-                        <Pill tone={authTone}>{t(`mcp.authStatus.${srv.authStatus}`)}</Pill>
-                      )}
-                    </div>
-                    <div className="mcp-server-meta">
-                      <span>{t('mcp.toolsCount', { n: srv.toolCount })}</span>
-                      <span>·</span>
-                      <span>{t('mcp.bindingsCount', { n: srv.bindingCount })}</span>
-                      {typeof srv.lastLatencyMs === 'number' && (
-                        <>
-                          <span>·</span>
-                          <span>{t('mcp.latency', { ms: srv.lastLatencyMs })}</span>
-                        </>
-                      )}
-                      {srv.url && (
-                        <>
-                          <span>·</span>
-                          <span className="clamp-1">{srv.url}</span>
-                        </>
-                      )}
-                      {srv.transport === 'stdio' && srv.command && (
-                        <>
-                          <span>·</span>
-                          <code className="mcp-server-slug">{srv.command} {srv.args.join(' ')}</code>
-                        </>
-                      )}
+                    <McpAppIcon item={srv} size="md" />
+                    <div className="mcp-server-copy">
+                      <div className="mcp-server-title">
+                        <span className="mcp-server-name">{srv.name}</span>
+                        <span className={`mcp-server-status ${statusTone}`}>
+                          <span className="mcp-status-dot" aria-hidden />
+                          <span>{statusLabel}</span>
+                        </span>
+                      </div>
+                      <div className="mcp-server-meta">
+                        <span>{t('mcp.toolsCount', { n: srv.toolCount })}</span>
+                        <span>·</span>
+                        <span>{t('mcp.bindingsCount', { n: srv.bindingCount })}</span>
+                        {typeof srv.lastLatencyMs === 'number' && (
+                          <>
+                            <span>·</span>
+                            <span>{t('mcp.latency', { ms: srv.lastLatencyMs })}</span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </button>
 

@@ -6,8 +6,10 @@
  * Because `SessionStore.append()` deduplicates on `(source_stream, source_seq, source_index)`, both initial import
  * and incremental catch-up (`afterSourceSeq`) are 100% idempotent.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from 'node:fs'
+import { createRequire } from 'node:module'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   boundText,
   canonicalizeToolStart,
@@ -15,13 +17,178 @@ import {
   utf8ByteLength,
   type SessionEventDraft,
 } from '@anywhereai/protocol'
-import { clip, isObj, str, textOfContent, toMs } from './lines.ts'
+import { clip, isObj, readJsonlWindow, readPossiblyZstText, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession } from './types.ts'
 import type { ImportedHistoryBatch } from '../adapters/types.ts'
 
 const MAX_IMPORT_FILE_BYTES = 24 * 1024 * 1024 // 24 MiB safety ceiling per transcript
+const MAX_IMPORT_LONG_TEXT = 900_000
 const CLAUDE_SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted']
 const CODEX_NOISE_PREFIXES = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
+
+/**
+ * Enforce all `@anywhereai/protocol` `SessionEventDraftSchema` scalar/array bounds on an imported event so
+ * `node.session.import_history` and `GET /sessions/:id/snapshot` never fail Zod validation on long tool commands,
+ * oversize outputs, or malformed IDs from any native agent store or ACP server.
+ */
+export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft {
+  const raw = { ...(ev as unknown as Record<string, unknown>) }
+  const clampLong = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined
+    return v.length <= MAX_IMPORT_LONG_TEXT ? v : boundText(v, MAX_IMPORT_LONG_TEXT, { mode: 'head-tail' }).text
+  }
+  if (typeof raw['sessionId'] === 'string') raw['sessionId'] = raw['sessionId'].slice(0, 200)
+  if (isObj(raw['source']) && typeof raw['source']['streamId'] === 'string') {
+    raw['source'] = { ...raw['source'], streamId: raw['source']['streamId'].slice(0, 200) }
+  }
+  switch (raw['kind']) {
+    case 'user_message':
+      if (typeof raw['input'] === 'string') raw['input'] = clampLong(raw['input']) ?? ''
+      break
+    case 'text_delta':
+      if (typeof raw['text'] === 'string') raw['text'] = clampLong(raw['text']) ?? ''
+      break
+    case 'reasoning':
+      if (isObj(raw['content']) && raw['content']['kind'] === 'text' && typeof raw['content']['text'] === 'string') {
+        raw['content'] = { ...raw['content'], text: clampLong(raw['content']['text']) ?? '' }
+      }
+      break
+    case 'tool_call_started':
+      raw['callId'] = (typeof raw['callId'] === 'string' && raw['callId'].trim() ? raw['callId'].trim() : 'tc').slice(0, 200)
+      raw['tool'] = (typeof raw['tool'] === 'string' && raw['tool'].trim() ? raw['tool'].replace(/[\r\n]+/g, ' ').trim() : 'tool').slice(0, 200)
+      if (typeof raw['server'] === 'string') raw['server'] = raw['server'].slice(0, 200)
+      if (typeof raw['toolName'] === 'string') raw['toolName'] = raw['toolName'].slice(0, 200)
+      if (typeof raw['title'] === 'string') raw['title'] = raw['title'].slice(0, 2_000)
+      if (typeof raw['input'] === 'string') raw['input'] = clampLong(raw['input'])
+      if (Array.isArray(raw['locations'])) {
+        raw['locations'] = (raw['locations'] as unknown[])
+          .filter((l): l is Record<string, unknown> => isObj(l) && typeof l['path'] === 'string')
+          .slice(0, 100)
+          .map((l) => ({ ...l, path: String(l['path']).slice(0, 4_096) }))
+      }
+      break
+    case 'tool_call_ended':
+      raw['callId'] = (typeof raw['callId'] === 'string' && raw['callId'].trim() ? raw['callId'].trim() : 'tc').slice(0, 200)
+      if (Array.isArray(raw['content'])) {
+        raw['content'] = (raw['content'] as unknown[])
+          .filter(isObj)
+          .slice(0, 500)
+          .map((p) => (p['type'] === 'text' && typeof p['text'] === 'string' ? { ...p, text: clampLong(p['text']) ?? '' } : p))
+      }
+      if (Array.isArray(raw['diff'])) {
+        raw['diff'] = (raw['diff'] as unknown[])
+          .filter((d): d is Record<string, unknown> => isObj(d) && typeof d['path'] === 'string' && typeof d['newText'] === 'string')
+          .slice(0, 200)
+          .map((d) => ({ ...d, path: String(d['path']).slice(0, 4_096) }))
+      }
+      break
+    case 'plan':
+      if (Array.isArray(raw['entries'])) {
+        raw['entries'] = (raw['entries'] as unknown[])
+          .filter(isObj)
+          .slice(0, 200)
+          .map((e) => ({ ...e, text: String(e['text'] ?? '').slice(0, 2_000) }))
+      }
+      break
+    case 'model':
+      if (typeof raw['model'] === 'string') raw['model'] = raw['model'].slice(0, 200)
+      break
+    case 'effort':
+      if (typeof raw['effort'] === 'string') raw['effort'] = raw['effort'].slice(0, 60)
+      break
+    default:
+      break
+  }
+  return raw as unknown as SessionEventDraft
+}
+
+/** Sanitize every event and metadata field in an `ImportedHistoryBatch` before wire transport. */
+export function sanitizeImportedBatch(batch: ImportedHistoryBatch): ImportedHistoryBatch {
+  return {
+    ...batch,
+    ...(typeof batch.title === 'string' ? { title: batch.title.slice(0, 500) } : {}),
+    ...(typeof batch.cwd === 'string' ? { cwd: batch.cwd.slice(0, 4_096) } : {}),
+    ...(typeof batch.model === 'string' ? { model: batch.model.slice(0, 200) } : {}),
+    events: batch.events.map(sanitizeImportedEvent),
+  }
+}
+
+interface SyncSqliteStatement {
+  all(...params: unknown[]): Array<Record<string, unknown>>
+  get(...params: unknown[]): Record<string, unknown> | undefined
+}
+interface SyncSqliteDb {
+  exec(sql: string): void
+  prepare(sql: string): SyncSqliteStatement
+  close(): void
+}
+type SyncSqliteCtor = new (path: string, opts?: { readOnly?: boolean }) => SyncSqliteDb
+
+let cachedSyncSqlite: SyncSqliteCtor | null | undefined
+
+function getSyncSqlite(): SyncSqliteCtor | null {
+  if (cachedSyncSqlite !== undefined) return cachedSyncSqlite
+  try {
+    const req = createRequire(import.meta.url)
+    const mod = req('node:sqlite') as { DatabaseSync?: SyncSqliteCtor }
+    cachedSyncSqlite = typeof mod.DatabaseSync === 'function' ? mod.DatabaseSync : null
+  } catch {
+    cachedSyncSqlite = null
+  }
+  return cachedSyncSqlite
+}
+
+function sqliteColumns(db: SyncSqliteDb, table: string): Set<string> {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+    return new Set(rows.map((r) => String(r['name'] ?? '')).filter(Boolean))
+  } catch {
+    return new Set()
+  }
+}
+
+function sqliteHasTable(db: SyncSqliteDb, table: string): boolean {
+  try {
+    const row = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`).get(table)
+    return Boolean(row)
+  } catch {
+    return false
+  }
+}
+
+function parseTimestampMs(v: unknown): number | undefined {
+  if (typeof v === 'string') {
+    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(v) ? v.replace(' ', 'T') : v
+    const t = Date.parse(normalized)
+    if (!Number.isNaN(t)) return t
+  }
+  return toMs(v)
+}
+
+function parseWorkspaceUris(raw: unknown): string | undefined {
+  let arr: unknown[] | undefined
+  if (Array.isArray(raw)) {
+    arr = raw
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) arr = parsed
+    } catch {
+      if (raw.startsWith('file://') || raw.startsWith('/')) arr = [raw]
+    }
+  }
+  if (!arr) return undefined
+  for (const item of arr) {
+    if (typeof item !== 'string' || !item.trim()) continue
+    const s = item.trim()
+    if (s.startsWith('file://')) {
+      try { return fileURLToPath(s) } catch { /* ignore invalid uri */ }
+    } else if (s.startsWith('/') || /^[A-Za-z]:[\\/]/.test(s)) {
+      return s
+    }
+  }
+  return undefined
+}
 
 export interface TranscriptImportOptions {
   sessionId: string
@@ -32,6 +199,12 @@ export interface TranscriptImportOptions {
 }
 
 function readBoundedLines(file: string): { lines: string[]; fileTruncated: boolean } {
+  if (file.toLowerCase().endsWith('.zst')) {
+    const { text, truncated } = readPossiblyZstText(file, MAX_IMPORT_FILE_BYTES)
+    const lines = text.split(/\r?\n/)
+    if (truncated) lines.shift()
+    return { lines, fileTruncated: truncated }
+  }
   const st = statSync(file)
   if (st.size <= MAX_IMPORT_FILE_BYTES) {
     return { lines: readFileSync(file, 'utf8').split(/\r?\n/), fileTruncated: false }
@@ -94,12 +267,14 @@ export function findClaudeTranscriptFile(claudeRoot: string, engineRef: string):
   return undefined
 }
 
-/** Locate a Codex rollout JSONL file under `<codexRoot>/sessions`. */
+/** Locate a Codex rollout JSONL (or `.jsonl.zst` archived) file under `<codexRoot>/sessions`. */
 export function findCodexRolloutFile(codexRoot: string, engineRef: string): string | undefined {
   if (!codexRoot || !engineRef || engineRef.includes('\0')) return undefined
   const sessionsDir = join(codexRoot, 'sessions')
   if (!existsSync(sessionsDir)) return undefined
-  const suffix = `${engineRef}.jsonl`
+  const plainSuffix = `${engineRef}.jsonl`
+  const zstSuffix = `${engineRef}.jsonl.zst`
+  let zstFallback: string | undefined
   const stack: Array<{ dir: string; depth: number }> = [{ dir: sessionsDir, depth: 0 }]
   while (stack.length > 0) {
     const cur = stack.pop()!
@@ -110,12 +285,13 @@ export function findCodexRolloutFile(codexRoot: string, engineRef: string): stri
       const full = join(cur.dir, e.name)
       if (e.isDirectory()) {
         stack.push({ dir: full, depth: cur.depth + 1 })
-      } else if (e.isFile() && e.name.endsWith(suffix)) {
-        return full
+      } else if (e.isFile()) {
+        if (e.name.endsWith(plainSuffix)) return full
+        if (!zstFallback && e.name.endsWith(zstSuffix)) zstFallback = full
       }
     }
   }
-  return undefined
+  return zstFallback
 }
 
 /** Parse a full Claude Code JSONL transcript into idempotent `SessionEventDraft`s. */
@@ -448,36 +624,764 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
   }
 }
 
-/**
- * Scan native on-disk session stores for popular ACP CLIs (OpenCode, CodeBuddy, Qwen Code, Kimi) when present.
- * Strictly read-only and best-effort; never throws on missing or unreadable stores.
- */
-export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: number } = {}): DiscoveredSession[] {
-  const maxPerAgent = opts.maxPerAgent ?? 100
-  const out: DiscoveredSession[] = []
+function extractAntigravityUserRequest(content: string): string {
+  const opener = '<USER_REQUEST>'
+  const start = content.indexOf(opener)
+  if (start === -1) return content.trim()
+  const bodyStart = start + opener.length
+  const end = content.indexOf('</USER_REQUEST>', bodyStart)
+  return (end === -1 ? content.slice(bodyStart) : content.slice(bodyStart, end)).trim()
+}
 
-  // 1. OpenCode JSON session store (`~/.local/share/opencode/storage/session/<project>/<ses_...>.json`)
-  const openCodeRoot = join(homeDir, '.local', 'share', 'opencode', 'storage', 'session')
-  if (existsSync(openCodeRoot)) {
-    const found: DiscoveredSession[] = []
-    const walkOpenCode = (dir: string, depth: number): void => {
-      if (depth > 3 || found.length >= maxPerAgent * 2) return
+/** Locate an Antigravity `transcript_full.jsonl` or `transcript.jsonl` file across Desktop & CLI stores. */
+export function findAntigravityTranscriptFile(
+  homeDir: string,
+  engineRef: string,
+  sourceStore?: string,
+): string | undefined {
+  if (!homeDir || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
+  const stores = sourceStore === 'antigravity-cli'
+    ? ['antigravity-cli', 'antigravity']
+    : ['antigravity', 'antigravity-cli']
+  for (const appData of stores) {
+    const logsDir = join(homeDir, '.gemini', appData, 'brain', engineRef, '.system_generated', 'logs')
+    for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const candidate = join(logsDir, name)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+/** Parse an Antigravity `transcript.jsonl` / `transcript_full.jsonl` into deterministic `SessionEventDraft`s. */
+export function importAntigravityTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  const { lines, fileTruncated } = readBoundedLines(file)
+  const streamId = `import:${opts.engineRef}`
+  let seq = 0
+  let firstUser: string | undefined
+  let model: string | undefined
+  let createdAt: number | undefined
+  let lastAt: number | undefined
+  let openTurn = false
+  const pendingCalls: string[] = []
+  const events: SessionEventDraft[] = []
+
+  const emit = (body: Record<string, unknown>, at?: number): void => {
+    events.push({
+      ...body,
+      sessionId: opts.sessionId,
+      agentPath: [],
+      receivedAt: at ?? lastAt ?? Date.now(),
+      source: { streamId, seq: seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+  }
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let rec: unknown
+    try { rec = JSON.parse(trimmed) } catch { continue }
+    if (!isObj(rec)) continue
+
+    const source = str(rec['source'])
+    const type = str(rec['type'])
+    const at = parseTimestampMs(rec['created_at'])
+    if (at !== undefined) {
+      createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+      lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
+    }
+
+    if ((source === 'USER_EXPLICIT' || source === 'USER') && (type === 'USER_INPUT' || type === 'REQUEST')) {
+      const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
+      if (!text) continue
+      if (openTurn) {
+        emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
+        openTurn = false
+      }
+      pendingCalls.length = 0
+      firstUser ??= text
+      emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
+      emit({ kind: 'turn_started' }, at)
+      openTurn = true
+      continue
+    }
+
+    if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+      const recModel = str(rec['model'])
+      if (recModel && recModel !== model) {
+        model = recModel
+        emit({ kind: 'model', model: recModel }, at)
+      }
+      if (!openTurn) {
+        emit({ kind: 'turn_started' }, at)
+        openTurn = true
+      }
+      const thinking = str(rec['thinking'])
+      if (thinking) {
+        emit({ kind: 'reasoning', content: { kind: 'text', text: thinking } }, at)
+      }
+      const content = str(rec['content']) ?? str(rec['response'])
+      if (content) {
+        emit({ kind: 'text_delta', text: content }, at)
+      }
+      if (Array.isArray(rec['tool_calls'])) {
+        for (const rawCall of rec['tool_calls']) {
+          if (!isObj(rawCall)) continue
+          const toolName = str(rawCall['name']) ?? 'tool'
+          const callId = str(rawCall['id']) ?? `agy-${seq}`
+          const argsObj = rawCall['args']
+          const canon = canonicalizeToolStart(toolName, argsObj)
+          const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
+          pendingCalls.push(callId)
+          emit({
+            kind: 'tool_call_started',
+            callId,
+            tool: toolName,
+            toolKind: canon.toolKind,
+            ...(canon.title ? { title: canon.title } : {}),
+            ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          }, at)
+        }
+      }
+      continue
+    }
+
+    if (source === 'MODEL' && type === 'GENERIC' && pendingCalls.length > 0) {
+      const callId = pendingCalls.shift()!
+      const rawOut = str(rec['content']) ?? ''
+      const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+      emit({
+        kind: 'tool_call_ended',
+        callId,
+        result: str(rec['status']) === 'ERROR' ? 'failed' : 'ok',
+        ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+      }, at)
+    }
+  }
+
+  if (openTurn) {
+    emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
+  }
+
+  const finalTitle = clip((firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const paged = paginateDrafts(events, opts, fileTruncated)
+  return {
+    ...(finalTitle ? { title: finalTitle } : {}),
+    ...(model ? { model } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+    ...paged,
+  }
+}
+
+/** Locate a Gemini CLI `session-*.json` chat file under `~/.gemini/tmp/<hash>/chats`. */
+export function findGeminiTranscriptFile(homeDir: string, engineRef: string): string | undefined {
+  if (!homeDir || !engineRef || engineRef.includes('\0')) return undefined
+  const tmpRoot = join(homeDir, '.gemini', 'tmp')
+  if (!existsSync(tmpRoot)) return undefined
+  let projDirs
+  try { projDirs = readdirSync(tmpRoot, { withFileTypes: true }) } catch { return undefined }
+  for (const proj of projDirs) {
+    if (!proj.isDirectory()) continue
+    const chatsDir = join(tmpRoot, proj.name, 'chats')
+    if (!existsSync(chatsDir)) continue
+    let files
+    try { files = readdirSync(chatsDir).filter((f) => f.endsWith('.json')) } catch { continue }
+    for (const f of files) {
+      const full = join(chatsDir, f)
+      if (basename(f, '.json') === engineRef || f.includes(engineRef)) return full
+      try {
+        const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
+        if (str(raw['sessionId']) === engineRef) return full
+      } catch { /* ignore */ }
+    }
+  }
+  return undefined
+}
+
+/** Parse a Gemini CLI JSON session (`~/.gemini/tmp/<hash>/chats/session-*.json`) into `SessionEventDraft`s. */
+export function importGeminiTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  let raw: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown
+    if (!isObj(parsed)) return { events: [], nextSourceSeq: Math.max(0, opts.afterSourceSeq ?? 0), hasMore: false, truncated: false }
+    raw = parsed
+  } catch {
+    return { events: [], nextSourceSeq: Math.max(0, opts.afterSourceSeq ?? 0), hasMore: false, truncated: false }
+  }
+
+  const streamId = `import:${opts.engineRef}`
+  let seq = 0
+  let firstUser: string | undefined
+  let model: string | undefined
+  let createdAt = parseTimestampMs(raw['startTime'])
+  let lastAt = parseTimestampMs(raw['lastUpdated'])
+  let cwd: string | undefined
+  try {
+    const rootMarker = join(dirname(dirname(file)), '.project_root')
+    if (existsSync(rootMarker)) {
+      const p = readFileSync(rootMarker, 'utf8').trim()
+      if (p) cwd = p
+    }
+  } catch { /* ignore */ }
+
+  const events: SessionEventDraft[] = []
+  let openTurn = false
+  const emit = (body: Record<string, unknown>, at?: number): void => {
+    events.push({
+      ...body,
+      sessionId: opts.sessionId,
+      agentPath: [],
+      receivedAt: at ?? lastAt ?? Date.now(),
+      source: { streamId, seq: seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+  }
+
+  const messages = Array.isArray(raw['messages']) ? raw['messages'] : []
+  for (const item of messages) {
+    if (!isObj(item)) continue
+    const mType = str(item['type']) ?? str(item['role'])
+    const at = parseTimestampMs(item['timestamp'])
+    if (at !== undefined) {
+      createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+      lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
+    }
+    const text = typeof item['content'] === 'string'
+      ? item['content'].trim()
+      : textOfContent(item['content']).trim()
+
+    if (mType === 'user') {
+      if (!text) continue
+      if (openTurn) {
+        emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
+        openTurn = false
+      }
+      firstUser ??= text
+      emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
+      emit({ kind: 'turn_started' }, at)
+      openTurn = true
+      continue
+    }
+
+    if (mType === 'gemini' || mType === 'assistant' || mType === 'model') {
+      const recModel = str(item['model'])
+      if (recModel && recModel !== model) {
+        model = recModel
+        emit({ kind: 'model', model: recModel }, at)
+      }
+      if (!openTurn) {
+        emit({ kind: 'turn_started' }, at)
+        openTurn = true
+      }
+      if (Array.isArray(item['thoughts'])) {
+        const thoughtText = (item['thoughts'] as unknown[])
+          .map((th) => isObj(th) ? [str(th['subject']), str(th['description'])].filter(Boolean).join(': ') : typeof th === 'string' ? th : '')
+          .filter(Boolean)
+          .join('\n')
+        if (thoughtText) emit({ kind: 'reasoning', content: { kind: 'text', text: thoughtText } }, at)
+      }
+      if (Array.isArray(item['toolCalls'])) {
+        for (const tc of item['toolCalls']) {
+          if (!isObj(tc)) continue
+          const callId = str(tc['id']) ?? `gem-${seq}`
+          const toolName = str(tc['name']) ?? 'tool'
+          const argsObj = tc['args']
+          const canon = canonicalizeToolStart(toolName, argsObj)
+          const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
+          emit({
+            kind: 'tool_call_started',
+            callId,
+            tool: toolName,
+            toolKind: canon.toolKind,
+            ...(canon.title ? { title: canon.title } : {}),
+            ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+          }, at)
+          const rawRes = tc['resultDisplay'] ?? tc['result']
+          const outText = typeof rawRes === 'string' ? rawRes : rawRes !== undefined ? JSON.stringify(rawRes) : ''
+          const bounded = outText ? boundText(outText, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+          emit({
+            kind: 'tool_call_ended',
+            callId,
+            result: str(tc['status']) === 'error' ? 'failed' : 'ok',
+            ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          }, at)
+        }
+      }
+      if (text) emit({ kind: 'text_delta', text }, at)
+    }
+  }
+
+  if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
+  const title = clip((str(raw['title']) ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const paged = paginateDrafts(events, opts, false)
+  return {
+    ...(title ? { title } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+    ...paged,
+  }
+}
+
+/**
+ * Parse a generic role-based JSONL transcript (Cursor `agent-transcripts`, Factory Droid, Copilot, OMP/Pi)
+ * into deterministic `SessionEventDraft`s.
+ */
+export function importSimpleRoleJsonlTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
+  const { lines, fileTruncated } = readBoundedLines(file)
+  const streamId = `import:${opts.engineRef}`
+  let seq = 0
+  let title: string | undefined
+  let firstUser: string | undefined
+  let cwd: string | undefined
+  let model: string | undefined
+  let createdAt: number | undefined
+  let lastAt: number | undefined
+  let openTurn = false
+  const events: SessionEventDraft[] = []
+
+  const emit = (body: Record<string, unknown>, at?: number): void => {
+    events.push({
+      ...body,
+      sessionId: opts.sessionId,
+      agentPath: [],
+      receivedAt: at ?? lastAt ?? Date.now(),
+      source: { streamId, seq: seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+  }
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let rec: unknown
+    try { rec = JSON.parse(trimmed) } catch { continue }
+    if (!isObj(rec)) continue
+
+    cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory'])
+    title ??= str(rec['title']) ?? str(rec['summary'])
+    const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
+    if (at !== undefined) {
+      createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+      lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
+    }
+
+    const msgObj = isObj(rec['message']) ? rec['message'] : isObj(rec['data']) ? rec['data'] : rec
+    const role = str(msgObj['role']) ?? str(rec['role']) ?? (str(rec['type']) === 'user' || str(rec['type']) === 'assistant' ? str(rec['type']) : undefined)
+    const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
+    if (!role || !text) continue
+
+    if (role === 'user') {
+      if (openTurn) {
+        emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
+        openTurn = false
+      }
+      firstUser ??= text
+      emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
+      emit({ kind: 'turn_started' }, at)
+      openTurn = true
+    } else if (role === 'assistant' || role === 'model') {
+      const m = str(msgObj['model']) ?? str(rec['model'])
+      if (m && m !== model) {
+        model = m
+        emit({ kind: 'model', model: m }, at)
+      }
+      if (!openTurn) {
+        emit({ kind: 'turn_started' }, at)
+        openTurn = true
+      }
+      emit({ kind: 'text_delta', text }, at)
+    }
+  }
+
+  if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
+  const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
+  const paged = paginateDrafts(events, opts, fileTruncated)
+  return {
+    ...(finalTitle ? { title: finalTitle } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+    ...paged,
+  }
+}
+
+/** Import an OpenCode / Kilo / MiMo session from on-disk v1 JSON (`storage/message` + `storage/part`) or v2 SQLite (`opencode.db`). */
+export function importOpenCodeStoreTranscript(
+  shareDir: string,
+  engineRef: string,
+  opts: TranscriptImportOptions,
+): ImportedHistoryBatch | undefined {
+  if (!shareDir || !engineRef || !existsSync(shareDir)) return undefined
+
+  const streamId = `import:${opts.engineRef}`
+  let seq = 0
+  let title: string | undefined
+  let cwd: string | undefined
+  let model: string | undefined
+  let createdAt: number | undefined
+  let lastAt: number | undefined
+  let openTurn = false
+  const events: SessionEventDraft[] = []
+
+  const emit = (body: Record<string, unknown>, at?: number): void => {
+    events.push({
+      ...body,
+      sessionId: opts.sessionId,
+      agentPath: [],
+      receivedAt: at ?? lastAt ?? Date.now(),
+      source: { streamId, seq: seq++, index: 0 },
+    } as unknown as SessionEventDraft)
+  }
+
+  // 1. Try SQLite (`opencode.db` / `kilo.db`) first if present
+  const DbCtor = getSyncSqlite()
+  for (const dbName of ['opencode.db', 'kilo.db']) {
+    const dbPath = join(shareDir, dbName)
+    if (!DbCtor || !existsSync(dbPath)) continue
+    let db: SyncSqliteDb | undefined
+    try {
+      db = new DbCtor(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 3000')
+      for (const sessTable of ['session_v2', 'session']) {
+        if (!sqliteHasTable(db, sessTable)) continue
+        const sCols = sqliteColumns(db, sessTable)
+        if (!sCols.has('id')) continue
+        const sRow = db.prepare(`SELECT * FROM ${sessTable} WHERE id = ?`).get(engineRef)
+        if (!sRow) continue
+        title ??= str(sRow['title'])
+        cwd ??= str(sRow['directory'])
+        createdAt ??= parseTimestampMs(sRow['time_created'])
+        lastAt ??= parseTimestampMs(sRow['time_updated'])
+      }
+      if (sqliteHasTable(db, 'message') && sqliteHasTable(db, 'part')) {
+        const msgRows = db.prepare(`SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC`).all(engineRef)
+        if (msgRows.length > 0) {
+          const partStmt = db.prepare(`SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC`)
+          for (const mr of msgRows) {
+            const msgId = str(mr['id'])
+            if (!msgId) continue
+            const at = parseTimestampMs(mr['time_created'])
+            let mData: Record<string, unknown> = {}
+            try { const p = JSON.parse(String(mr['data'] ?? '{}')); if (isObj(p)) mData = p } catch { /* ignore */ }
+            const role = str(mData['role'])
+            const pRows = partStmt.all(msgId)
+            const texts: string[] = []
+            for (const pr of pRows) {
+              try {
+                const pd = JSON.parse(String(pr['data'] ?? '{}'))
+                if (isObj(pd) && pd['type'] === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
+                  texts.push(pd['text'])
+                }
+              } catch { /* ignore */ }
+            }
+            const joined = texts.join('\n').trim()
+            if (!joined) continue
+            if (role === 'user') {
+              if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at); openTurn = false }
+              emit({ kind: 'user_message', input: joined, evidence: 'conversation' }, at)
+              emit({ kind: 'turn_started' }, at)
+              openTurn = true
+            } else if (role === 'assistant') {
+              const m = str(mData['modelID']) ?? str(mData['model'])
+              if (m && m !== model) { model = m; emit({ kind: 'model', model: m }, at) }
+              if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+              emit({ kind: 'text_delta', text: joined }, at)
+            }
+          }
+          if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
+          return {
+            ...(title ? { title } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(model ? { model } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            ...(lastAt !== undefined ? { lastAt } : {}),
+            ...paginateDrafts(events, opts, false),
+          }
+        }
+      }
+    } catch { /* fall back to JSON store */ } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
+  }
+
+  // 2. Try v1 JSON message/part directories
+  const msgDir = join(shareDir, 'storage', 'message', engineRef)
+  if (!existsSync(msgDir)) return undefined
+  let msgFiles: string[]
+  try { msgFiles = readdirSync(msgDir).filter((f) => f.endsWith('.json')) } catch { return undefined }
+  const msgs: Array<{ id: string; role?: string; createdAt?: number; model?: string }> = []
+  for (const f of msgFiles) {
+    try {
+      const raw = JSON.parse(readFileSync(join(msgDir, f), 'utf8')) as unknown
+      if (!isObj(raw)) continue
+      const id = str(raw['id']) ?? basename(f, '.json')
+      const time = isObj(raw['time']) ? raw['time'] : undefined
+      msgs.push({
+        id,
+        role: str(raw['role']),
+        createdAt: parseTimestampMs(time?.['created'] ?? raw['createdAt']),
+        model: str(raw['modelID']) ?? str(raw['model']),
+      })
+    } catch { /* ignore */ }
+  }
+  msgs.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+  for (const m of msgs) {
+    const partDir = join(shareDir, 'storage', 'part', m.id)
+    const texts: string[] = []
+    if (existsSync(partDir)) {
+      let partFiles: string[] = []
+      try { partFiles = readdirSync(partDir).filter((f) => f.endsWith('.json')).sort() } catch { /* ignore */ }
+      for (const pf of partFiles) {
+        try {
+          const pd = JSON.parse(readFileSync(join(partDir, pf), 'utf8')) as unknown
+          if (isObj(pd) && pd['type'] === 'text' && typeof pd['text'] === 'string' && pd['text'].trim()) {
+            texts.push(pd['text'])
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    const joined = texts.join('\n').trim()
+    if (!joined) continue
+    if (m.createdAt !== undefined) {
+      createdAt = createdAt === undefined ? m.createdAt : Math.min(createdAt, m.createdAt)
+      lastAt = lastAt === undefined ? m.createdAt : Math.max(lastAt, m.createdAt)
+    }
+    if (m.role === 'user') {
+      if (openTurn) { emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, m.createdAt); openTurn = false }
+      emit({ kind: 'user_message', input: joined, evidence: 'conversation' }, m.createdAt)
+      emit({ kind: 'turn_started' }, m.createdAt)
+      openTurn = true
+    } else if (m.role === 'assistant') {
+      if (m.model && m.model !== model) { model = m.model; emit({ kind: 'model', model: m.model }, m.createdAt) }
+      if (!openTurn) { emit({ kind: 'turn_started' }, m.createdAt); openTurn = true }
+      emit({ kind: 'text_delta', text: joined }, m.createdAt)
+    }
+  }
+  if (events.length === 0) return undefined
+  if (openTurn) emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
+  return {
+    ...(title ? { title } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(lastAt !== undefined ? { lastAt } : {}),
+    ...paginateDrafts(events, opts, false),
+  }
+}
+
+function scanAntigravityAppDataStore(
+  storeDir: string,
+  sourceStore: string,
+  sourceLabel: string,
+  maxItems: number,
+): DiscoveredSession[] {
+  if (!existsSync(storeDir)) return []
+  const byId = new Map<string, DiscoveredSession>()
+  const convDir = join(storeDir, 'conversations')
+  const brainDir = join(storeDir, 'brain')
+
+  const hasLocalData = (id: string): { hasDb: boolean; transcriptFile?: string } => {
+    const hasDb = existsSync(join(convDir, `${id}.db`))
+    for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const tf = join(brainDir, id, '.system_generated', 'logs', name)
+      if (existsSync(tf)) return { hasDb, transcriptFile: tf }
+    }
+    return { hasDb }
+  }
+
+  // 1. Read-only query on `conversation_summaries.db`
+  const dbPath = join(storeDir, 'conversation_summaries.db')
+  const DbCtor = existsSync(dbPath) ? getSyncSqlite() : null
+  if (DbCtor && existsSync(dbPath)) {
+    let db: SyncSqliteDb | undefined
+    try {
+      db = new DbCtor(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 3000')
+      if (sqliteHasTable(db, 'conversation_summaries')) {
+        const cols = sqliteColumns(db, 'conversation_summaries')
+        if (cols.has('conversation_id')) {
+          const sel = [
+            'conversation_id', 'title', 'preview', 'step_count', 'last_modified_time',
+            'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'last_user_input_time',
+          ].filter((c) => cols.has(c))
+          const wheres: string[] = []
+          if (cols.has('parent_conversation_id')) wheres.push(`COALESCE(parent_conversation_id, '') = ''`)
+          if (cols.has('nesting_depth')) wheres.push(`COALESCE(nesting_depth, 0) = 0`)
+          if (cols.has('step_count')) wheres.push(`COALESCE(step_count, 0) > 0`)
+          const whereSql = wheres.length > 0 ? `WHERE ${wheres.join(' AND ')}` : ''
+          const orderCol = cols.has('last_modified_time') ? 'last_modified_time' : 'rowid'
+          const rows = db.prepare(`SELECT ${sel.join(', ')} FROM conversation_summaries ${whereSql} ORDER BY ${orderCol} DESC LIMIT ?`).all(maxItems * 2)
+          for (const r of rows) {
+            const id = str(r['conversation_id'])
+            if (!id) continue
+            const local = hasLocalData(id)
+            // Only emit sessions whose actual conversation DB or transcript lives in this app-data-dir
+            // (prevents antigravity-cli synced summary index from duplicating Desktop-only sessions).
+            if (!local.hasDb && !local.transcriptFile) continue
+            const rawTitle = str(r['title']) ?? str(r['preview']) ?? '(untitled)'
+            const cwd = parseWorkspaceUris(r['workspace_uris'])
+            const lastAt = parseTimestampMs(r['last_modified_time']) ?? parseTimestampMs(r['last_user_input_time'])
+            byId.set(id, {
+              engine: 'antigravity',
+              engineRef: id,
+              ...(cwd ? { cwd } : {}),
+              title: clip(rawTitle.replace(/\s+/g, ' ').trim(), 200),
+              ...(lastAt !== undefined ? { lastAt } : {}),
+              startedBy: 'device',
+              file: local.transcriptFile ?? join(convDir, `${id}.db`),
+              recent: [],
+              skippedLines: 0,
+              format: 'antigravity-sqlite',
+              sourceStore,
+              sourceLabel,
+              canImportHistory: true,
+            })
+          }
+        }
+      }
+    } catch { /* fallback to brain/ scan below */ } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
+  }
+
+  // 2. Fallback / supplement from `brain/<id>/.system_generated/logs/transcript*.jsonl` when DB is absent
+  if (byId.size === 0 && existsSync(brainDir)) {
+    let entries: Dirent[] = []
+    try { entries = readdirSync(brainDir, { withFileTypes: true }) } catch { entries = [] }
+    for (const e of entries) {
+      if (!e.isDirectory() || byId.size >= maxItems * 2) continue
+      const id = e.name
+      const logsDir = join(brainDir, id, '.system_generated', 'logs')
+      const tf = existsSync(join(logsDir, 'transcript_full.jsonl'))
+        ? join(logsDir, 'transcript_full.jsonl')
+        : existsSync(join(logsDir, 'transcript.jsonl'))
+          ? join(logsDir, 'transcript.jsonl')
+          : undefined
+      if (!tf) continue
+      try {
+        const st = statSync(tf)
+        const w = readJsonlWindow(tf, 32_768, 4_096)
+        let firstUser: string | undefined
+        let lastAt = Math.round(st.mtimeMs)
+        for (const rec of w.head) {
+          if (!isObj(rec)) continue
+          const src = str(rec['source'])
+          const typ = str(rec['type'])
+          if ((src === 'USER_EXPLICIT' || src === 'USER') && (typ === 'USER_INPUT' || typ === 'REQUEST')) {
+            const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
+            if (text) { firstUser = text; break }
+          }
+        }
+        if (!firstUser) continue
+        byId.set(id, {
+          engine: 'antigravity',
+          engineRef: id,
+          title: clip(firstUser.replace(/\s+/g, ' ').trim(), 200),
+          lastAt,
+          startedBy: 'device',
+          file: tf,
+          recent: [],
+          skippedLines: 0,
+          format: 'antigravity-jsonl',
+          sourceStore,
+          sourceLabel,
+          canImportHistory: true,
+        })
+      } catch { /* skip unreadable */ }
+    }
+  }
+
+  return [...byId.values()]
+    .sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
+    .slice(0, maxItems)
+}
+
+function scanOpenCodeLikeStore(opts: {
+  shareDir: string
+  engines: readonly string[]
+  sourceStore: string
+  sourceLabel: string
+  dbFiles?: readonly string[]
+  maxPerAgent: number
+}): DiscoveredSession[] {
+  if (!existsSync(opts.shareDir)) return []
+  const byId = new Map<string, Omit<DiscoveredSession, 'engine'>>()
+
+  // 1. SQLite store (`opencode.db`, `kilo.db` — supports both OpenCode v1 `session` and v2 `session_v2`)
+  const DbCtor = getSyncSqlite()
+  for (const dbName of opts.dbFiles ?? []) {
+    const dbPath = join(opts.shareDir, dbName)
+    if (!DbCtor || !existsSync(dbPath)) continue
+    let db: SyncSqliteDb | undefined
+    try {
+      db = new DbCtor(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 3000')
+      for (const table of ['session_v2', 'session']) {
+        if (!sqliteHasTable(db, table)) continue
+        const cols = sqliteColumns(db, table)
+        if (!cols.has('id')) continue
+        const sel = ['id', 'title', 'directory', 'time_created', 'time_updated'].filter((c) => cols.has(c))
+        const wheres: string[] = []
+        if (cols.has('parent_id')) wheres.push('parent_id IS NULL')
+        if (cols.has('time_archived')) wheres.push('time_archived IS NULL')
+        const whereSql = wheres.length > 0 ? `WHERE ${wheres.join(' AND ')}` : ''
+        const orderCol = cols.has('time_updated') ? 'time_updated' : cols.has('time_created') ? 'time_created' : 'rowid'
+        const rows = db.prepare(`SELECT ${sel.join(', ')} FROM ${table} ${whereSql} ORDER BY ${orderCol} DESC LIMIT ?`).all(opts.maxPerAgent)
+        for (const r of rows) {
+          const id = str(r['id'])
+          if (!id || byId.has(id)) continue
+          const createdAt = parseTimestampMs(r['time_created'])
+          const lastAt = parseTimestampMs(r['time_updated']) ?? createdAt
+          const cwd = str(r['directory'])
+          const title = clip((str(r['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+          byId.set(id, {
+            engineRef: id,
+            ...(cwd ? { cwd } : {}),
+            title,
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            ...(lastAt !== undefined ? { lastAt } : {}),
+            startedBy: 'device',
+            file: dbPath,
+            recent: [],
+            skippedLines: 0,
+            format: 'opencode-sqlite',
+            sourceStore: opts.sourceStore,
+            sourceLabel: opts.sourceLabel,
+            canImportHistory: true,
+          })
+        }
+      }
+    } catch { /* fall through to JSON */ } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
+  }
+
+  // 2. JSON session store (`storage/session/<project>/<ses_...>.json`)
+  const sessRoot = join(opts.shareDir, 'storage', 'session')
+  if (existsSync(sessRoot)) {
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 3 || byId.size >= opts.maxPerAgent * 2) return
       let entries
       try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
       for (const e of entries) {
         const full = join(dir, e.name)
-        if (e.isDirectory()) walkOpenCode(full, depth + 1)
+        if (e.isDirectory()) walk(full, depth + 1)
         else if (e.isFile() && e.name.endsWith('.json')) {
           try {
             const raw = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>
+            if (raw['parentID'] || raw['parent_id']) continue
             const id = str(raw['id']) ?? basename(full, '.json')
+            if (byId.has(id)) continue
             const time = isObj(raw['time']) ? raw['time'] : undefined
             const createdAt = toMs(time?.['created'] ?? raw['createdAt'])
             const lastAt = toMs(time?.['updated'] ?? raw['updatedAt']) ?? Math.round(statSync(full).mtimeMs)
             const title = clip((str(raw['title']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
             const cwd = str(raw['directory']) ?? str(raw['cwd'])
-            found.push({
-              engine: 'opencode',
+            byId.set(id, {
               engineRef: id,
               ...(cwd ? { cwd } : {}),
               title,
@@ -488,24 +1392,218 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
               recent: [],
               skippedLines: 0,
               format: 'opencode-json',
-              sourceStore: 'opencode',
-              sourceLabel: 'OpenCode',
+              sourceStore: opts.sourceStore,
+              sourceLabel: opts.sourceLabel,
               canImportHistory: true,
             })
           } catch { /* skip corrupt entry */ }
         }
       }
     }
-    walkOpenCode(openCodeRoot, 0)
-    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    walk(sessRoot, 0)
   }
 
-  // 2. Claude-compatible JSONL stores for CodeBuddy (`~/.codebuddy/projects`) and Qwen Code (`~/.qwen/projects`)
-  const jsonlAgents: Array<{ engine: string; root: string; store: string; label: string }> = [
+  const sorted = [...byId.values()].sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, opts.maxPerAgent)
+  const out: DiscoveredSession[] = []
+  for (const engine of opts.engines) {
+    for (const s of sorted) out.push({ ...s, engine })
+  }
+  return out
+}
+
+function scanSimpleJsonlFiles(opts: {
+  engine: string
+  files: readonly string[]
+  sourceStore: string
+  sourceLabel: string
+  maxPerAgent: number
+}): DiscoveredSession[] {
+  const withStat = opts.files
+    .map((file) => {
+      try { return { file, mtimeMs: statSync(file).mtimeMs } } catch { return undefined }
+    })
+    .filter((x): x is { file: string; mtimeMs: number } => x !== undefined)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, opts.maxPerAgent)
+
+  const out: DiscoveredSession[] = []
+  for (const { file, mtimeMs } of withStat) {
+    try {
+      const w = readJsonlWindow(file, 32_768, 8_192)
+      let id: string | undefined
+      let cwd: string | undefined
+      let title: string | undefined
+      let firstUser: string | undefined
+      let createdAt: number | undefined
+      let lastAt: number | undefined
+      for (const rec of [...w.head, ...w.tail]) {
+        if (!isObj(rec)) continue
+        id ??= str(rec['sessionId']) ?? str(rec['session_id']) ?? str(rec['id'])
+        cwd ??= str(rec['cwd']) ?? str(rec['workingDirectory']) ?? str(rec['directory'])
+        const at = parseTimestampMs(rec['timestamp'] ?? rec['createdAt'] ?? rec['created_at'])
+        if (at !== undefined) {
+          createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
+          lastAt = lastAt === undefined ? at : Math.max(lastAt, at)
+        }
+        if (str(rec['type']) === 'summary' && str(rec['summary'])) title ??= str(rec['summary'])
+        if (str(rec['title'])) title ??= str(rec['title'])
+        const msgObj = isObj(rec['message']) ? rec['message'] : isObj(rec['data']) ? rec['data'] : rec
+        const role = str(msgObj['role']) ?? str(rec['role']) ?? (str(rec['type']) === 'user' ? 'user' : undefined)
+        if (role === 'user' && !firstUser) {
+          const text = textOfContent(msgObj['content'] ?? rec['content'] ?? msgObj['text'] ?? rec['text']).trim()
+          if (text && !CLAUDE_SYSTEM_PREFIXES.some((p) => text.startsWith(p))) firstUser = text
+        }
+      }
+      const engineRef = id ?? basename(file, '.jsonl')
+      out.push({
+        engine: opts.engine,
+        engineRef,
+        ...(cwd ? { cwd } : {}),
+        title: clip((title ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        lastAt: lastAt ?? Math.round(mtimeMs),
+        startedBy: 'device',
+        file,
+        recent: [],
+        skippedLines: w.skipped,
+        format: 'simple-jsonl',
+        sourceStore: opts.sourceStore,
+        sourceLabel: opts.sourceLabel,
+        canImportHistory: true,
+      })
+    } catch { /* skip unreadable */ }
+  }
+  return out
+}
+
+/** Locate an on-disk transcript file for native ACP stores when ACP `session/load` is unavailable or fails. */
+export function findNativeAcpTranscriptFile(
+  homeDir: string,
+  agentId: string,
+  engineRef: string,
+  sourceStore?: string,
+): { file: string; kind: 'claude' | 'antigravity' | 'gemini' | 'opencode-dir' | 'simple-jsonl' } | undefined {
+  if (!homeDir || !engineRef || engineRef.includes('\0')) return undefined
+  if (agentId === 'antigravity') {
+    const f = findAntigravityTranscriptFile(homeDir, engineRef, sourceStore)
+    return f ? { file: f, kind: 'antigravity' } : undefined
+  }
+  if (agentId === 'codebuddy' || agentId === 'qwen-code' || agentId === 'qoder') {
+    const dirName = agentId === 'codebuddy' ? '.codebuddy' : agentId === 'qwen-code' ? '.qwen' : '.qoder'
+    const f = findClaudeTranscriptFile(join(homeDir, dirName), engineRef)
+    return f ? { file: f, kind: 'claude' } : undefined
+  }
+  if (agentId === 'gemini') {
+    const f = findGeminiTranscriptFile(homeDir, engineRef)
+    return f ? { file: f, kind: 'gemini' } : undefined
+  }
+  if (agentId === 'opencode' || agentId === 'opencode2') {
+    const d = join(homeDir, '.local', 'share', 'opencode')
+    return existsSync(d) ? { file: d, kind: 'opencode-dir' } : undefined
+  }
+  if (agentId === 'kilo') {
+    const d = join(homeDir, '.local', 'share', 'kilo')
+    return existsSync(d) ? { file: d, kind: 'opencode-dir' } : undefined
+  }
+  if (agentId === 'mimo') {
+    const d = join(homeDir, '.local', 'share', 'mimocode')
+    return existsSync(d) ? { file: d, kind: 'opencode-dir' } : undefined
+  }
+  const simpleRoots: Record<string, string[]> = {
+    cursor: [join(homeDir, '.cursor', 'projects')],
+    droid: [join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')],
+    copilot: [join(homeDir, '.copilot', 'session-state')],
+    omp: [join(homeDir, '.omp', 'agent', 'sessions'), join(homeDir, '.pi', 'agent', 'sessions')],
+  }
+  const roots = simpleRoots[agentId]
+  if (roots) {
+    const target = `${engineRef}.jsonl`
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
+      while (stack.length > 0) {
+        const cur = stack.pop()!
+        if (cur.depth > 4) continue
+        let entries
+        try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
+        for (const e of entries) {
+          const full = join(cur.dir, e.name)
+          if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
+          else if (e.isFile() && (e.name === target || (e.name.endsWith('.jsonl') && e.name.includes(engineRef)))) {
+            return { file: full, kind: 'simple-jsonl' }
+          }
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Scan native on-disk session stores across all supported ACP agents (Antigravity Desktop & CLI, OpenCode/OpenCode 2,
+ * Kilo, MiMo, CodeBuddy, Qwen Code, Qoder, Gemini CLI, Kimi CLI, Cursor, Droid, Copilot, Cline, Kiro, Devin, Grok,
+ * Hermes, Goose, Oh My Pi). Strictly read-only and best-effort; never throws on missing or unreadable stores.
+ */
+export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: number } = {}): DiscoveredSession[] {
+  const maxPerAgent = opts.maxPerAgent ?? 100
+  const out: DiscoveredSession[] = []
+
+  // 1. Antigravity Desktop (`~/.gemini/antigravity`) + Antigravity CLI (`~/.gemini/antigravity-cli`)
+  out.push(
+    ...scanAntigravityAppDataStore(
+      join(homeDir, '.gemini', 'antigravity'),
+      'antigravity-desktop',
+      'Antigravity Desktop',
+      maxPerAgent,
+    ),
+  )
+  out.push(
+    ...scanAntigravityAppDataStore(
+      join(homeDir, '.gemini', 'antigravity-cli'),
+      'antigravity-cli',
+      'Antigravity CLI',
+      maxPerAgent,
+    ),
+  )
+
+  // 2. OpenCode / OpenCode 2 (`~/.local/share/opencode`), Kilo (`~/.local/share/kilo`), MiMo (`~/.local/share/mimocode`)
+  out.push(
+    ...scanOpenCodeLikeStore({
+      shareDir: join(homeDir, '.local', 'share', 'opencode'),
+      engines: ['opencode', 'opencode2'],
+      sourceStore: 'opencode',
+      sourceLabel: 'OpenCode',
+      dbFiles: ['opencode.db'],
+      maxPerAgent,
+    }),
+  )
+  out.push(
+    ...scanOpenCodeLikeStore({
+      shareDir: join(homeDir, '.local', 'share', 'kilo'),
+      engines: ['kilo'],
+      sourceStore: 'kilo',
+      sourceLabel: 'Kilo Code',
+      dbFiles: ['kilo.db'],
+      maxPerAgent,
+    }),
+  )
+  out.push(
+    ...scanOpenCodeLikeStore({
+      shareDir: join(homeDir, '.local', 'share', 'mimocode'),
+      engines: ['mimo'],
+      sourceStore: 'mimo',
+      sourceLabel: 'MiMo Code',
+      maxPerAgent,
+    }),
+  )
+
+  // 3. Claude-compatible JSONL stores: CodeBuddy (`~/.codebuddy/projects`), Qwen Code (`~/.qwen/projects`), Qoder (`~/.qoder/projects`)
+  const claudeCompatAgents: Array<{ engine: string; root: string; store: string; label: string }> = [
     { engine: 'codebuddy', root: join(homeDir, '.codebuddy'), store: 'codebuddy', label: 'CodeBuddy (~/.codebuddy)' },
     { engine: 'qwen-code', root: join(homeDir, '.qwen'), store: 'qwen-code', label: 'Qwen Code (~/.qwen)' },
+    { engine: 'qoder', root: join(homeDir, '.qoder'), store: 'qoder', label: 'Qoder (~/.qoder)' },
   ]
-  for (const entry of jsonlAgents) {
+  for (const entry of claudeCompatAgents) {
     const projects = join(entry.root, 'projects')
     if (!existsSync(projects)) continue
     const found: DiscoveredSession[] = []
@@ -515,7 +1613,7 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
       if (!proj.isDirectory()) continue
       const pdir = join(projects, proj.name)
       let files
-      try { files = readdirSync(pdir).filter((f) => f.endsWith('.jsonl')) } catch { continue }
+      try { files = readdirSync(pdir).filter((f) => f.endsWith('.jsonl') && !f.startsWith('agent-')) } catch { continue }
       for (const f of files) {
         if (found.length >= maxPerAgent * 2) break
         const full = join(pdir, f)
@@ -543,6 +1641,281 @@ export function scanNativeAcpStores(homeDir: string, opts: { maxPerAgent?: numbe
       }
     }
     out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+  }
+
+  // 4. Gemini CLI (`~/.gemini/tmp/<projectHash>/chats/session-*.json`)
+  const geminiTmp = join(homeDir, '.gemini', 'tmp')
+  if (existsSync(geminiTmp)) {
+    const found: DiscoveredSession[] = []
+    let projDirs: Dirent[] = []
+    try { projDirs = readdirSync(geminiTmp, { withFileTypes: true }) } catch { projDirs = [] }
+    for (const proj of projDirs) {
+      if (!proj.isDirectory()) continue
+      const chatsDir = join(geminiTmp, proj.name, 'chats')
+      if (!existsSync(chatsDir)) continue
+      let projCwd: string | undefined
+      try {
+        const marker = join(geminiTmp, proj.name, '.project_root')
+        if (existsSync(marker)) projCwd = readFileSync(marker, 'utf8').trim() || undefined
+      } catch { /* ignore */ }
+      let files
+      try { files = readdirSync(chatsDir).filter((f) => f.startsWith('session-') && f.endsWith('.json')) } catch { continue }
+      for (const f of files) {
+        if (found.length >= maxPerAgent * 2) break
+        const full = join(chatsDir, f)
+        try {
+          const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+          if (!isObj(raw)) continue
+          const id = str(raw['sessionId']) ?? basename(f, '.json')
+          const msgs = Array.isArray(raw['messages']) ? raw['messages'] : []
+          let firstUser: string | undefined
+          for (const m of msgs) {
+            if (isObj(m) && (m['type'] === 'user' || m['role'] === 'user')) {
+              const t = typeof m['content'] === 'string' ? m['content'].trim() : textOfContent(m['content']).trim()
+              if (t) { firstUser = t; break }
+            }
+          }
+          const createdAt = parseTimestampMs(raw['startTime'])
+          const lastAt = parseTimestampMs(raw['lastUpdated']) ?? Math.round(statSync(full).mtimeMs)
+          found.push({
+            engine: 'gemini',
+            engineRef: id,
+            ...(projCwd ? { cwd: projCwd } : {}),
+            title: clip((str(raw['title']) ?? firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            lastAt,
+            startedBy: 'device',
+            file: full,
+            recent: [],
+            skippedLines: 0,
+            format: 'gemini-json',
+            sourceStore: 'gemini-cli',
+            sourceLabel: 'Gemini CLI',
+            canImportHistory: true,
+          })
+        } catch { /* skip corrupt */ }
+      }
+    }
+    out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+  }
+
+  // 5. Kimi CLI (`~/.kimi-code/sessions/session_*/state.json` & `~/.kimi/sessions/*`)
+  const kimiFound: DiscoveredSession[] = []
+  const kimiSeen = new Set<string>()
+  for (const kimiRoot of [join(homeDir, '.kimi-code', 'sessions'), join(homeDir, '.kimi', 'sessions')]) {
+    if (!existsSync(kimiRoot)) continue
+    let dirs
+    try { dirs = readdirSync(kimiRoot, { withFileTypes: true }) } catch { continue }
+    for (const d of dirs) {
+      if (!d.isDirectory() || kimiFound.length >= maxPerAgent * 2) continue
+      const stateFile = join(kimiRoot, d.name, 'state.json')
+      if (!existsSync(stateFile)) continue
+      try {
+        const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as unknown
+        if (!isObj(raw)) continue
+        const id = str(raw['session_id']) ?? str(raw['id']) ?? d.name
+        if (kimiSeen.has(id)) continue
+        kimiSeen.add(id)
+        const cwd = str(raw['work_dir']) ?? str(raw['cwd']) ?? str(raw['directory'])
+        const title = clip((str(raw['title']) ?? str(raw['name']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+        const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'])
+        const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt']) ?? Math.round(statSync(stateFile).mtimeMs)
+        kimiFound.push({
+          engine: 'kimi',
+          engineRef: id,
+          ...(cwd ? { cwd } : {}),
+          title,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          lastAt,
+          startedBy: 'device',
+          file: stateFile,
+          recent: [],
+          skippedLines: 0,
+          format: 'kimi-json',
+          sourceStore: 'kimi',
+          sourceLabel: 'Kimi CLI',
+          canImportHistory: true,
+        })
+      } catch { /* skip */ }
+    }
+  }
+  if (kimiFound.length > 0) {
+    out.push(...kimiFound.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+  }
+
+  // 6. Role-based JSONL stores: Cursor, Factory Droid, GitHub Copilot, Oh My Pi (OMP)
+  const collectJsonlFiles = (roots: readonly string[], predicate?: (fullPath: string) => boolean): string[] => {
+    const files: string[] = []
+    for (const root of roots) {
+      if (!existsSync(root)) continue
+      const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
+      while (stack.length > 0 && files.length < maxPerAgent * 4) {
+        const cur = stack.pop()!
+        if (cur.depth > 4) continue
+        let entries
+        try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
+        for (const e of entries) {
+          const full = join(cur.dir, e.name)
+          if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
+          else if (e.isFile() && e.name.endsWith('.jsonl') && (!predicate || predicate(full))) files.push(full)
+        }
+      }
+    }
+    return files
+  }
+
+  const cursorFiles = collectJsonlFiles([join(homeDir, '.cursor', 'projects')], (p) => p.includes('agent-transcripts'))
+  if (cursorFiles.length > 0) {
+    out.push(...scanSimpleJsonlFiles({ engine: 'cursor', files: cursorFiles, sourceStore: 'cursor', sourceLabel: 'Cursor Agent', maxPerAgent }))
+  }
+  const droidFiles = collectJsonlFiles([join(homeDir, '.factory', 'sessions'), join(homeDir, '.factory', 'projects')])
+  if (droidFiles.length > 0) {
+    out.push(...scanSimpleJsonlFiles({ engine: 'droid', files: droidFiles, sourceStore: 'droid', sourceLabel: 'Factory Droid', maxPerAgent }))
+  }
+  const copilotFiles = collectJsonlFiles([join(homeDir, '.copilot', 'session-state')])
+  if (copilotFiles.length > 0) {
+    out.push(...scanSimpleJsonlFiles({ engine: 'copilot', files: copilotFiles, sourceStore: 'copilot', sourceLabel: 'GitHub Copilot CLI', maxPerAgent }))
+  }
+  const ompFiles = collectJsonlFiles([join(homeDir, '.omp', 'agent', 'sessions'), join(homeDir, '.pi', 'agent', 'sessions')])
+  if (ompFiles.length > 0) {
+    out.push(...scanSimpleJsonlFiles({ engine: 'omp', files: ompFiles, sourceStore: 'omp', sourceLabel: 'Oh My Pi', maxPerAgent }))
+  }
+
+  // 7. JSON metadata stores: Cline, Kiro, Grok, Devin
+  const scanJsonMetaStore = (spec: {
+    engine: string
+    roots: readonly string[]
+    sourceStore: string
+    sourceLabel: string
+    fileFilter?: (name: string) => boolean
+  }): void => {
+    const found: DiscoveredSession[] = []
+    for (const root of spec.roots) {
+      if (!existsSync(root)) continue
+      const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
+      while (stack.length > 0 && found.length < maxPerAgent * 2) {
+        const cur = stack.pop()!
+        if (cur.depth > 2) continue
+        let entries
+        try { entries = readdirSync(cur.dir, { withFileTypes: true }) } catch { continue }
+        for (const e of entries) {
+          const full = join(cur.dir, e.name)
+          if (e.isDirectory()) stack.push({ dir: full, depth: cur.depth + 1 })
+          else if (e.isFile() && e.name.endsWith('.json') && (!spec.fileFilter || spec.fileFilter(e.name))) {
+            try {
+              const raw = JSON.parse(readFileSync(full, 'utf8')) as unknown
+              if (!isObj(raw)) continue
+              const id = str(raw['session_id']) ?? str(raw['sessionId']) ?? str(raw['id']) ?? basename(full, '.json')
+              const cwd = str(raw['cwd']) ?? str(raw['working_directory']) ?? str(raw['workspace']) ?? str(raw['directory'])
+              const title = clip(
+                (str(raw['title']) ?? str(raw['name']) ?? str(raw['summary']) ?? str(raw['first_prompt']) ?? '(untitled)').replace(/\s+/g, ' ').trim(),
+                200,
+              )
+              const createdAt = parseTimestampMs(raw['created_at'] ?? raw['createdAt'] ?? raw['timestamp'])
+              const lastAt = parseTimestampMs(raw['updated_at'] ?? raw['updatedAt'] ?? raw['last_modified']) ?? Math.round(statSync(full).mtimeMs)
+              found.push({
+                engine: spec.engine,
+                engineRef: id,
+                ...(cwd ? { cwd } : {}),
+                title,
+                ...(createdAt !== undefined ? { createdAt } : {}),
+                lastAt,
+                startedBy: 'device',
+                file: full,
+                recent: [],
+                skippedLines: 0,
+                format: `${spec.engine}-json`,
+                sourceStore: spec.sourceStore,
+                sourceLabel: spec.sourceLabel,
+                canImportHistory: true,
+              })
+            } catch { /* skip corrupt */ }
+          }
+        }
+      }
+    }
+    if (found.length > 0) {
+      out.push(...found.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0)).slice(0, maxPerAgent))
+    }
+  }
+
+  scanJsonMetaStore({
+    engine: 'cline',
+    roots: [join(homeDir, '.cline', 'data', 'sessions')],
+    sourceStore: 'cline',
+    sourceLabel: 'Cline',
+  })
+  scanJsonMetaStore({
+    engine: 'kiro',
+    roots: [join(homeDir, '.kiro', 'sessions', 'cli')],
+    sourceStore: 'kiro',
+    sourceLabel: 'Kiro',
+  })
+  scanJsonMetaStore({
+    engine: 'grok',
+    roots: [join(homeDir, '.grok', 'sessions'), join(homeDir, '.config', 'grok', 'sessions')],
+    sourceStore: 'grok',
+    sourceLabel: 'Grok CLI',
+    fileFilter: (n) => n === 'summary.json',
+  })
+  scanJsonMetaStore({
+    engine: 'devin',
+    roots: [
+      join(homeDir, '.local', 'share', 'devin', 'cli', 'transcripts'),
+      join(homeDir, '.local', 'share', 'devin', 'cli', 'agent_logs'),
+    ],
+    sourceStore: 'devin',
+    sourceLabel: 'Devin CLI',
+  })
+
+  // 8. SQLite session stores: Hermes (`~/.hermes/state.db`) & Goose (`~/.local/share/goose/sessions/sessions.db`)
+  const DbCtor = getSyncSqlite()
+  const sqliteStores: Array<{ engine: string; dbPath: string; sourceStore: string; sourceLabel: string }> = [
+    { engine: 'hermes', dbPath: join(homeDir, '.hermes', 'state.db'), sourceStore: 'hermes', sourceLabel: 'Hermes' },
+    { engine: 'goose', dbPath: join(homeDir, '.local', 'share', 'goose', 'sessions', 'sessions.db'), sourceStore: 'goose', sourceLabel: 'Goose' },
+  ]
+  for (const st of sqliteStores) {
+    if (!DbCtor || !existsSync(st.dbPath)) continue
+    let db: SyncSqliteDb | undefined
+    try {
+      db = new DbCtor(st.dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 3000')
+      if (!sqliteHasTable(db, 'sessions')) continue
+      const cols = sqliteColumns(db, 'sessions')
+      if (!cols.has('id')) continue
+      const sel = ['id', 'title', 'name', 'description', 'cwd', 'working_dir', 'created_at', 'started_at', 'updated_at', 'last_activity_at'].filter((c) => cols.has(c))
+      const orderCol = ['last_activity_at', 'updated_at', 'started_at', 'created_at'].find((c) => cols.has(c)) ?? 'rowid'
+      const wheres: string[] = []
+      if (cols.has('parent_session_id')) wheres.push(`COALESCE(parent_session_id, '') = ''`)
+      const whereSql = wheres.length > 0 ? `WHERE ${wheres.join(' AND ')}` : ''
+      const rows = db.prepare(`SELECT ${sel.join(', ')} FROM sessions ${whereSql} ORDER BY ${orderCol} DESC LIMIT ?`).all(maxPerAgent)
+      for (const r of rows) {
+        const id = str(r['id'])
+        if (!id) continue
+        const cwd = str(r['cwd']) ?? str(r['working_dir'])
+        const title = clip((str(r['title']) ?? str(r['name']) ?? str(r['description']) ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200)
+        const createdAt = parseTimestampMs(r['created_at'] ?? r['started_at'])
+        const lastAt = parseTimestampMs(r['last_activity_at'] ?? r['updated_at']) ?? createdAt
+        out.push({
+          engine: st.engine,
+          engineRef: id,
+          ...(cwd ? { cwd } : {}),
+          title,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          ...(lastAt !== undefined ? { lastAt } : {}),
+          startedBy: 'device',
+          file: st.dbPath,
+          recent: [],
+          skippedLines: 0,
+          format: `${st.engine}-sqlite`,
+          sourceStore: st.sourceStore,
+          sourceLabel: st.sourceLabel,
+          canImportHistory: true,
+        })
+      }
+    } catch { /* ignore unreadable sqlite */ } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
   }
 
   return out

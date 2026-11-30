@@ -6,7 +6,7 @@
  *  - Session interoperability controls (auto-sync toggle + Codex Desktop ~/.codex mirror toggle with live path diagnostics)
  */
 import { useEffect, useMemo, useState } from 'react'
-import { Cloud, PlugZap, Plus, RefreshCw, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
+import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, ArrowLeftRight, ChevronDown } from 'lucide-react'
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
@@ -19,17 +19,21 @@ import {
   type InteropPrefs,
   type ScanAgent,
 } from '../../lib/setup'
-import { useLiveMode, hubClient } from '../../lib/api'
+import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { mcpWireAgentId } from '../../lib/api/mappers'
 import { isMcpEligibleBot } from '../../lib/api/mcp'
 import { useMonitor } from '../../lib/api/monitor'
-import { isBuiltinWorkerBot } from '../../features/chat/botUi'
-import { useLiveAgents } from '../../features/live/useLive'
+import { isBot, isBuiltinWorkerBot } from '../../features/chat/botUi'
+import { ImportSessionModal } from '../../features/chat/ImportSession'
+import { SshRelayModal } from '../../features/chat/SshRelayForm'
+import { useLiveAgents, useLiveDevices, useLiveSessions } from '../../features/live/useLive'
+import { ensureSnapshot } from '../../features/live/sessionStore'
 import { errText } from '../../features/live/errors'
 import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { ModelConfiguration } from './ModelConfiguration'
+import { DigestMemoryCard } from './DigestMemoryCard'
 
 export function isAgentManageRowMcpEligible(
   a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
@@ -48,13 +52,18 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   const t = useT()
   const { toast } = useStore()
   const liveOn = useLiveMode()
+  const hub = useHub()
   const liveAgents = useLiveAgents()
+  const liveDevices = useLiveDevices()
+  const liveSessions = useLiveSessions()
   const monitorAgentId = useMonitor().data?.agentId ?? null
   const { agents: eligibleMcpAgents, refresh: refreshEligibleMcp } = useMcpEligibleAgents(monitorAgentId, liveOn)
   const botBindingsByAgent = useMcpStore((s) => s.botBindingsByAgent)
   const eligibleIdSet = useMemo(() => new Set(eligibleMcpAgents.map((x) => x.id)), [eligibleMcpAgents])
 
   const [mcpTarget, setMcpTarget] = useState<{ id: string; name: string } | null>(null)
+  const [importOpen, setImportOpen] = useState(false)
+  const [remoteOpen, setRemoteOpen] = useState(false)
 
   const [scan, setScan] = useState<ScanAgent[]>([])
   const [busy, setBusy] = useState(false)
@@ -75,6 +84,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
   // Session interop preferences state
   const [interop, setInterop] = useState<InteropPrefs | null>(null)
   const [interopBusy, setInteropBusy] = useState(false)
+  const [digestSyncTick, setDigestSyncTick] = useState(0)
 
   const refresh = async () => {
     if (!window.aaSetup) return
@@ -230,13 +240,26 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
   return (
     <div className="settings-stack">
-      <ModelConfiguration />
+      <ModelConfiguration onConfigured={() => setDigestSyncTick((v) => v + 1)} />
+      {liveOn && <DigestMemoryCard refreshKey={digestSyncTick} />}
 
       {liveOn ? (
         <Card className="settings-card">
-          <div className="row between gap-3">
-            <h3>{t('settings.agents.manage.title')}</h3>
-            {liveAgents.loading && <span className="settings-hint">{t('common.loading')}</span>}
+          <div className="row between gap-3 wrap">
+            <div className="row gap-2">
+              <h3>{t('settings.agents.manage.title')}</h3>
+              {liveAgents.loading && <span className="settings-hint">{t('common.loading')}</span>}
+            </div>
+            <div className="row gap-2 wrap">
+              <Button size="sm" variant="secondary" icon={Download} onClick={() => setImportOpen(true)}>
+                {t('settings.agents.importSessions')}
+              </Button>
+              {window.aaRemote && (
+                <Button size="sm" variant="secondary" icon={Server} onClick={() => setRemoteOpen(true)}>
+                  {t('settings.agents.addRemote')}
+                </Button>
+              )}
+            </div>
           </div>
           <p className="settings-hint">{t('settings.agents.manage.hint')}</p>
           {!liveAgents.loading && liveAgents.data.length === 0 && <p className="settings-hint">{t('settings.agents.manage.empty')}</p>}
@@ -245,12 +268,19 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             const rawId = mcpWireAgentId(a)
             const mcpEligible = isAgentManageRowMcpEligible(a, eligibleIdSet, monitorAgentId)
             const boundCount = botBindingsByAgent[rawId]?.filter((b) => b.enabled).length ?? 0
+            const dev = a.deviceId ? liveDevices.data.find((d) => d.id === a.deviceId) : undefined
+            const deviceState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
             return (
               <div key={a.id} className="settings-agent-manage">
                 <AgentTile agent={a} />
                 <span className="grow stack">
                   <span className="row gap-2 wrap"><span className="clamp-1">{a.name}</span><span className="settings-hint">{row.kind}</span></span>
-                  <span className="row gap-2 wrap settings-hint"><StatusLabel state={a.state} kind="agent" />{(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}</span>
+                  <span className="row gap-2 wrap settings-hint">
+                    {isBot(a) || a.state === 'blocked'
+                      ? <StatusLabel state={a.state} kind="agent" />
+                      : <StatusLabel state={a.state === 'offline' ? 'offline' : deviceState} kind="device" />}
+                    {(a.deviceName ?? a.deviceId) ? <><span>·</span><span>{a.deviceName ?? a.deviceId}</span></> : null}
+                  </span>
                 </span>
                 {mcpEligible && (
                   <Button variant="ghost" size="sm" icon={Plug} onClick={() => setMcpTarget({ id: rawId, name: a.name })}>
@@ -378,9 +408,16 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
 
       {window.aaSetup?.getInteropPrefs && interop && (
         <Card className="settings-card">
-          <div className="row gap-2" style={{ alignItems: 'center' }}>
-            <ArrowLeftRight size={17} aria-hidden />
-            <h3>{t('settings.interop.title')}</h3>
+          <div className="row between gap-3 wrap">
+            <div className="row gap-2" style={{ alignItems: 'center' }}>
+              <ArrowLeftRight size={17} aria-hidden />
+              <h3>{t('settings.interop.title')}</h3>
+            </div>
+            {liveOn && (
+              <Button size="sm" variant="secondary" icon={Download} onClick={() => setImportOpen(true)}>
+                {t('chat.import.open')}
+              </Button>
+            )}
           </div>
           <p className="settings-hint">{t('settings.interop.hint')}</p>
 
@@ -416,36 +453,43 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
             {interop.paths.dualCodexHome && (
               <span>Codex Desktop: <code>{interop.paths.codexDesktopHome}</code> ({t('settings.interop.dualCodex')})</span>
             )}
+            {interop.paths.antigravityDesktopExists && interop.paths.antigravityDesktopHome && (
+              <span>Antigravity Desktop: <code>{interop.paths.antigravityDesktopHome}</code></span>
+            )}
           </div>
         </Card>
       )}
 
       <Overlay open={customOpen} onClose={() => !customBusy && setCustomOpen(false)} title={t('settings.acp.custom.title')}>
-        <div className="stack gap-3">
+        <div className="stack gap-4">
           <p className="settings-hint">{t('settings.acp.custom.hint')}</p>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.id')}</span>
-            <input className="settings-input" value={customForm.id} onChange={(e) => setCustomForm((f) => ({ ...f, id: e.target.value }))} placeholder="my-agent" />
+          <div className="modal-grid-2">
+            <label className="stack">
+              <span className="field-label">{t('settings.acp.custom.id')}</span>
+              <input className="input" value={customForm.id} onChange={(e) => setCustomForm((f) => ({ ...f, id: e.target.value }))} placeholder="my-agent" />
+            </label>
+            <label className="stack">
+              <span className="field-label">{t('settings.acp.custom.name')}</span>
+              <input className="input" value={customForm.name} onChange={(e) => setCustomForm((f) => ({ ...f, name: e.target.value }))} placeholder="My ACP Agent" />
+            </label>
+          </div>
+          <div className="modal-grid-2">
+            <label className="stack">
+              <span className="field-label">{t('settings.acp.custom.command')}</span>
+              <input className="input" value={customForm.command} onChange={(e) => setCustomForm((f) => ({ ...f, command: e.target.value }))} placeholder="my-agent-cli" />
+            </label>
+            <label className="stack">
+              <span className="field-label">{t('settings.acp.custom.args')}</span>
+              <input className="input" value={customForm.args} onChange={(e) => setCustomForm((f) => ({ ...f, args: e.target.value }))} placeholder="acp" />
+            </label>
+          </div>
+          <label className="stack">
+            <span className="field-label">{t('settings.acp.custom.env')}</span>
+            <textarea className="textarea" rows={2} value={customForm.envText} onChange={(e) => setCustomForm((f) => ({ ...f, envText: e.target.value }))} placeholder="KEY=VALUE" />
           </label>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.name')}</span>
-            <input className="settings-input" value={customForm.name} onChange={(e) => setCustomForm((f) => ({ ...f, name: e.target.value }))} placeholder="My ACP Agent" />
-          </label>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.command')}</span>
-            <input className="settings-input" value={customForm.command} onChange={(e) => setCustomForm((f) => ({ ...f, command: e.target.value }))} placeholder="my-agent-cli" />
-          </label>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.args')}</span>
-            <input className="settings-input" value={customForm.args} onChange={(e) => setCustomForm((f) => ({ ...f, args: e.target.value }))} placeholder="acp" />
-          </label>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.env')}</span>
-            <textarea className="settings-input" rows={2} value={customForm.envText} onChange={(e) => setCustomForm((f) => ({ ...f, envText: e.target.value }))} placeholder="KEY=VALUE" />
-          </label>
-          <label className="stack gap-1">
-            <span className="settings-label">{t('settings.acp.custom.loginHint')}</span>
-            <input className="settings-input" value={customForm.loginHint} onChange={(e) => setCustomForm((f) => ({ ...f, loginHint: e.target.value }))} placeholder="my-agent login" />
+          <label className="stack">
+            <span className="field-label">{t('settings.acp.custom.loginHint')}</span>
+            <input className="input" value={customForm.loginHint} onChange={(e) => setCustomForm((f) => ({ ...f, loginHint: e.target.value }))} placeholder="my-agent login" />
           </label>
           {customErr && <p className="settings-err" role="alert">{customErr}</p>}
           <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
@@ -476,6 +520,29 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
       <ConfirmDialog open={customDeleteId !== null} danger title={t('settings.acp.custom.deleteTitle')}
         body={t('settings.acp.custom.deleteBody', { id: customDeleteId ?? '' })} confirmLabel={t('common.delete')}
         onConfirm={() => void confirmDeleteCustom()} onClose={() => setCustomDeleteId(null)} />
+
+      {liveOn && (
+        <ImportSessionModal
+          open={importOpen}
+          onClose={() => setImportOpen(false)}
+          onImported={(sid) => {
+            void liveSessions.refresh().then(async () => {
+              if (hub) await ensureSnapshot(hubKey(hub), sid).catch(() => undefined)
+              go?.('chat', sid)
+            })
+          }}
+        />
+      )}
+
+      {window.aaRemote && (
+        <SshRelayModal
+          open={remoteOpen}
+          onClose={() => setRemoteOpen(false)}
+          onConnected={async () => {
+            await Promise.all([liveDevices.refresh(), liveAgents.refresh()]).catch(() => undefined)
+          }}
+        />
+      )}
     </div>
   )
 }

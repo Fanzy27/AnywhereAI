@@ -22,10 +22,13 @@ import { platformContract, projectBotContract, roleInstructions } from './platfo
 import { sendPromptWithAttachments } from './host-attachments.mjs'
 import { createHostMcpSyncController } from './mcp-sync.mjs'
 import {
+  applyDshMode,
   executeDshCommand,
+  hasModeIntent,
   listDshCommands,
   listDshSkills,
   parseSlashInput,
+  readDshModeState,
   readPlanState,
   resolveConfigureTargetSessionId,
   resolveLiveAgent,
@@ -154,6 +157,12 @@ if (role === 'agent') {
     return projectBotsSyncPromise
   }
 
+  const isPolicyLockedBot=(bot,binding)=>{
+    if(bot&&(isMonitorBot(bot)||isReporterBot(bot)||isProjectBot(bot,projectBotsByAgentId)))return true
+    if(binding&&(isMonitorBot({id:binding.botId,sessionId:binding.sessionId})||isReporterBot({id:binding.botId,sessionId:binding.sessionId})||isProjectBot(binding,projectBotsByAgentId)))return true
+    return false
+  }
+
   const mcpSync=createHostMcpSyncController({
     ctx,
     api,
@@ -205,12 +214,13 @@ if (role === 'agent') {
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
       const meta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
       const contractText=projectBotContract(vault,meta??{name:bot?.name,docPath:null})
+      const isUserMcpTool=typeof bot?.id==='string'&&bot.id!==''?(name=>mcpSync.hasMountedTool(bot.id,name)):undefined
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
       let resolvedAgent
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,contractText})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,contractText,isUserMcpTool})
       }
       if(!meta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
@@ -223,7 +233,8 @@ if (role === 'agent') {
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
       const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta.docPath??null,contractText})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta.docPath??null,contractText,isUserMcpTool})
+      await mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
     const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
@@ -414,11 +425,11 @@ if (role === 'agent') {
         // A Bot bound to a platform session must have the platform tools, even when the Bind happens in
         // a later host process (idempotent for the Chief and for a Bot created by `bot.create`).
         const mounted=await pinBotTools(bot)
-        const wantPlan=targetPlanFromParams(p)
+        const lockPermissions=isPolicyLockedBot(bot,bindings.get(p.platformSessionId))
         const agent=mounted?.agent??(await resolveLiveAgent(ctx,sessionId).catch(()=>undefined))
-        if(wantPlan!==undefined&&agent)setPlanState(ctx,agent,wantPlan)
-        const planState=agent?readPlanState(ctx,agent):undefined
-        value={engineRef:sessionId,botId:bot.id,...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})};await refresh()
+        if(agent&&hasModeIntent(p))applyDshMode(ctx,agent,p,{lockPermissions})
+        const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
+        value={engineRef:sessionId,botId:bot.id,...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{})};await refresh()
         }
       }else if(message.method==='models'){
         // Catalog for the UI: every model the provider advertises (with effort levels), the current Bot model/effort and
@@ -446,13 +457,14 @@ if (role === 'agent') {
           if(held&&p.model)emit({type:'binding',platformSessionId:p.platformSessionId,engineRef:held.sessionId,botId:held.botId})
           nextVal={...(p.model?{model:p.model}:{}),...(p.effort!==undefined?{effort:p.effort}:{})}
         }
-        const wantPlan=targetPlanFromParams(p)
-        if(wantPlan!==undefined){
+        if(hasModeIntent(p)){
           const targetSessionId=resolveConfigureTargetSessionId({bindings,platformSessionId:p.platformSessionId,selectedBot,chiefId})
           const agent=await resolveLiveAgent(ctx,targetSessionId)
           if(agent){
-            const appliedPlan=setPlanState(ctx,agent,wantPlan)
-            if(appliedPlan!==undefined)nextVal={...nextVal,planMode:appliedPlan.active,modeId:appliedPlan.modeId}
+            const held=bindings.get(p.platformSessionId)
+            const lockPermissions=isPolicyLockedBot(selectedBot??{id:botId,sessionId:targetSessionId},held)
+            const applied=applyDshMode(ctx,agent,p,{lockPermissions})
+            if(applied!==undefined)nextVal={...nextVal,planMode:applied.planMode,modeId:applied.modeId,...(applied.hotSwitched?{hotSwitched:true}:{})}
           }
         }
         value=nextVal
@@ -480,25 +492,34 @@ if (role === 'agent') {
       else if(message.method==='commands.list'){
         const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined
         const isBotChat=heldBinding?.pinned!==true
-        value=await listDshCommands({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),isBotChat})
+        const targetBotId=p.botId??heldBinding?.botId??p.engineRef
+        if(targetBotId&&targetBotId!==chief?.id&&!projectBotsByAgentId.has(targetBotId)){
+          await syncProjectBotsRegistry(false).catch(()=>undefined)
+        }
+        const lockPermissions=isPolicyLockedBot(targetBotId?{id:targetBotId,sessionId}:undefined,heldBinding)
+        value=await listDshCommands({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),isBotChat,lockPermissions})
       }else if(message.method==='skills.list'){
         const sessionId=typeof p.platformSessionId==='string'&&p.platformSessionId!==''?bindings.get(p.platformSessionId)?.sessionId:undefined
         value=await listDshSkills({ctx,sessionId,cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd()})
       }else if(message.method==='plan.get'){
         const sessionId=nativeFor(p.platformSessionId)
         const agent=await resolveLiveAgent(ctx,sessionId)
-        const planState=agent?readPlanState(ctx,agent):undefined
-        value=planState?{active:planState.active,loggedActive:planState.loggedActive,...(planState.pending!==undefined?{pending:planState.pending}:{}),modeId:planState.modeId}:{active:false,modeId:'default'}
+        const lockPermissions=isPolicyLockedBot(undefined,heldBinding)
+        const modeState=agent?readDshModeState(ctx,agent,{lockPermissions}):undefined
+        value=modeState?{active:modeState.active,...(modeState.loggedActive!==undefined?{loggedActive:modeState.loggedActive}:{}),...(modeState.pending!==undefined?{pending:modeState.pending}:{}),modeId:modeState.modeId}:{active:false,modeId:'default'}
       }else if(message.method==='plan.set'){
         const sessionId=nativeFor(p.platformSessionId)
         const agent=await resolveLiveAgent(ctx,sessionId)
         if(!agent)throw Object.assign(new Error('E_DSH_SESSION_NOT_FOUND'),{code:'E_DSH_SESSION_NOT_FOUND'})
         const appliedPlan=setPlanState(ctx,agent,Boolean(p.active))
         if(!appliedPlan)throw Object.assign(new Error('E_DSH_PLAN_UNAVAILABLE'),{code:'E_DSH_PLAN_UNAVAILABLE'})
-        value=appliedPlan
+        const lockPermissions=isPolicyLockedBot(undefined,heldBinding)
+        const modeState=readDshModeState(ctx,agent,{lockPermissions})
+        value={...appliedPlan,...(modeState?.modeId?{modeId:modeState.modeId}:{})}
       }else if(message.method==='commands.execute'){
         const sessionId=nativeFor(p.platformSessionId)
         const isBotChat=heldBinding?.pinned!==true
+        const lockPermissions=isPolicyLockedBot(p.botId?{id:p.botId,sessionId}:undefined,heldBinding)
         const agent=await resolveLiveAgent(ctx,sessionId)
         value=await executeDshCommand({
           ctx,
@@ -509,6 +530,7 @@ if (role === 'agent') {
           attachments:p.attachments,
           cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
           isBotChat,
+          lockPermissions,
           dispatchPrompt:async(line,atts)=>{
             if(Array.isArray(atts)&&atts.length>0){
               if(!heldBinding?.pinned)await refresh().catch(()=>{})
@@ -543,6 +565,7 @@ if (role === 'agent') {
             const agent=await resolveLiveAgent(ctx,sessionId).catch(()=>undefined)
             const cmdService=agent?resolvePresetService(ctx,agent,'commands'):undefined
             if(agent&&cmdService?.find?.(agent,parsed.name)){
+              const lockPermissions=isPolicyLockedBot(undefined,heldBinding)
               const cmdRes=await executeDshCommand({
                 ctx,
                 agent,
@@ -552,6 +575,7 @@ if (role === 'agent') {
                 attachments:p.attachments,
                 cwd:typeof p.cwd==='string'&&p.cwd!==''?p.cwd:process.cwd(),
                 isBotChat,
+                lockPermissions,
               })
               handledCmd={handledAsCommand:true,...cmdRes}
             }
@@ -633,11 +657,13 @@ if (role === 'agent') {
       else throw new Error('unknown DSH command')
       emit({type:'response',id:message.id,value})
     }catch(error){
-      // Structured, payload-free diagnostics: the platform error stays E_CHIEF_COMMAND_FAILED, the journal keeps the reason.
-      console.error(JSON.stringify({level:'error',code:'E_CHIEF_COMMAND_FAILED',method:message.method,name:error instanceof Error?error.name:'Error',reason:error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)}))
-      // A runtime-level, platform-known code (E_CONFLICT for a duplicate Bot name) travels to the hub as-is.
+      // Structured, payload-free diagnostics: the journal keeps the full reason; platform-known codes carry their message/details.
+      const errMsg=error instanceof Error?error.message.slice(0,300):String(error).slice(0,300)
+      const errDetails=error!==null&&typeof error==='object'&&error.details!==null&&typeof error.details==='object'&&!Array.isArray(error.details)?error.details:undefined
+      console.error(JSON.stringify({level:'error',code:'E_CHIEF_COMMAND_FAILED',method:message.method,name:error instanceof Error?error.name:'Error',reason:errMsg,...(errDetails?{details:errDetails}:{})}))
+      // A runtime-level, platform-known code (E_CONFLICT for a duplicate Bot name, E_VALIDATION for DS-Bot refusal) travels to the hub as-is.
       const code = error!==null&&typeof error==='object'&&typeof error.code==='string'&&/^E_[A-Z0-9_]+$/.test(error.code)?error.code:'E_CHIEF_COMMAND_FAILED'
-      emit({type:'response',id:message.id,error:code})
+      emit({type:'response',id:message.id,error:code,...(code!=='E_CHIEF_COMMAND_FAILED'&&errMsg&&errMsg!==code?{errorMessage:errMsg}:{}),...(code!=='E_CHIEF_COMMAND_FAILED'&&errDetails?{errorDetails:errDetails}:{})})
     }
   })
   bootStage='first-refresh'

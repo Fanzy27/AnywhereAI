@@ -71,11 +71,15 @@ export class TurnFold {
   private end: TurnEvent | undefined
   private released = false
   private firstSeq: number | undefined
+  private lastSeq: number | undefined
+  private lastReceivedAt: number | undefined
 
   feed(e: TurnEvent): void {
     if (e.agentPath.length > 0) return
     const p = e.payload
     this.firstSeq ??= e.seq
+    this.lastSeq = e.seq
+    this.lastReceivedAt = e.receivedAt
     switch (e.kind) {
       case 'user_message': {
         if (typeof p['input'] === 'string' && nativeQuestionReply(p['input'])) break
@@ -134,13 +138,13 @@ export class TurnFold {
     if (b.phase !== 'commentary') this.lastFinalish = b
   }
 
-  result(maxReply = LIMITS.digest.replyText): TurnFacts | undefined {
-    if (!this.end) return undefined
+  result(maxReply = LIMITS.digest.replyText, opts?: { allowUnclosed?: boolean }): TurnFacts | undefined {
+    if (!this.end && opts?.allowUnclosed !== true) return undefined
     this.closeBlock()
     const best = this.lastFinalish ?? this.lastAny
     // text that precedes the turn's last tool call is narration, not a reply
     const reply = best && best.toolsBefore === this.toolCount ? best : undefined
-    const out = this.end.payload['outcome'] as { kind?: string } | undefined
+    const out = this.end?.payload['outcome'] as { kind?: string } | undefined
     const outcome: TurnFacts['outcome'] = out?.kind === 'aborted' ? (this.released ? 'interrupted' : 'stopped') : out?.kind === 'failed' ? 'failed' : 'done'
     const v = reply?.text.value(maxReply)
     const paths = [...this.files]
@@ -148,14 +152,18 @@ export class TurnFold {
       queryText: this.query ?? this.queryFromTurnStarted ?? '',
       queryOrigin: this.origin,
       startedAt: this.startedAt,
-      endedAt: this.end.receivedAt,
+      endedAt: this.end?.receivedAt ?? this.lastReceivedAt,
       reply: reply && v ? { text: v.text, len: reply.text.len, truncated: v.truncated } : null,
       outcome,
       toolsUsed: this.tools,
       files: { paths: paths.slice(0, 20), total: paths.length },
       hasContent: this.content,
-      explicitTurn: typeof this.end.payload['turn'] === 'number' ? (this.end.payload['turn'] as number) : undefined,
-      turnRef: { fromSeq: this.firstSeq, toSeq: this.end.seq, engineTurnId: typeof this.end.payload['inputId'] === 'string' ? (this.end.payload['inputId'] as string) : undefined },
+      explicitTurn: typeof this.end?.payload['turn'] === 'number' ? (this.end.payload['turn'] as number) : undefined,
+      turnRef: {
+        fromSeq: this.firstSeq,
+        toSeq: this.end?.seq ?? this.lastSeq,
+        engineTurnId: typeof this.end?.payload['inputId'] === 'string' ? (this.end.payload['inputId'] as string) : undefined,
+      },
     }
   }
 }

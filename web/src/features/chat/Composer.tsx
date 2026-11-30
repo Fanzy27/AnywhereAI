@@ -1,6 +1,26 @@
 /** Composer: draft that survives reload, attachments (picker / paste / drop), slash commands, per-session model/effort/permission, queue-while-busy. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ListPlus, RotateCw, Square } from 'lucide-react'
+import {
+  Activity,
+  Code2,
+  Cpu,
+  FileCode2,
+  FileSearch,
+  Gauge,
+  LayoutList,
+  ListPlus,
+  Minimize2,
+  Pencil,
+  Plug,
+  Puzzle,
+  RotateCcw,
+  RotateCw,
+  ShieldCheck,
+  Square,
+  SquarePen,
+  Stethoscope,
+  Terminal,
+} from 'lucide-react'
 import { Plus, ArrowUp, X, FileText, Mic, SlidersHorizontal } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { useBreakpoint } from '../../lib/router'
@@ -19,6 +39,8 @@ import { deleteDraftBlob, loadDraftBlob, saveDraftBlob } from './draftBlobStore'
 import { buildSlashEntries, parseSlashInvocation, type SlashEntryDesc } from './slashCommands'
 import { SKILLS } from '../../lib/skills'
 import { ModelPopover, type EffortOption, type ModelOption } from './ModelPopover'
+import { ModePicker } from './ModePicker'
+import { resolveComposerModeState, resolveModeLabel } from './modeControl'
 import './chat-ext.css'
 
 const MAX_FILE = 256 * 1024
@@ -33,6 +55,52 @@ export interface SlashCmd { id: 'plan' | 'compact' | 'stop' | 'new'; labelKey: s
 interface Entry extends SlashEntryDesc { run: () => void }
 type SR = { lang: string; interimResults: boolean; continuous: boolean; onresult: ((e: any) => void) | null; onend: (() => void) | null; onerror: (() => void) | null; start(): void; stop(): void }
 const speechCtor = (): (new () => SR) | undefined => (typeof window === 'undefined' ? undefined : (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
+
+function slashEntryIcon(c: SlashEntryDesc) {
+  const k = c.key.toLowerCase()
+  if (c.actionKind === 'plan' || k === 'plan') return LayoutList
+  if (c.actionKind === 'compact' || k === 'compact') return Minimize2
+  if (c.actionKind === 'stop' || k === 'stop') return Square
+  if (c.actionKind === 'new' || k === 'new') return SquarePen
+  if (k === 'clear' || k === 'reset') return RotateCcw
+  if (k === 'review' || k === 'code-review') return FileSearch
+  if (k === 'security-review') return ShieldCheck
+  if (k === 'model' || k.startsWith('model ')) return Cpu
+  if (k === 'effort' || k.startsWith('effort ')) return Gauge
+  if (k === 'mcp') return Plug
+  if (k === 'context' || k === 'usage' || k === 'status' || k === 'cost' || k === 'stats') return Activity
+  if (k === 'rename') return Pencil
+  if (k === 'doctor') return Stethoscope
+  if (k === 'init') return FileCode2
+  if (c.badgeKind === 'plugin') return Puzzle
+  if (c.isSkill || c.actionKind === 'skill' || c.actionKind === 'docs_skill') return Code2
+  return Terminal
+}
+
+function slashBadgeText(
+  c: SlashEntryDesc,
+  agentLabel: string | undefined,
+  t: (k: string, p?: Record<string, string | number>) => string,
+): string {
+  switch (c.badgeKind) {
+    case 'plugin':
+      return t('cx.cmd.src.plugin')
+    case 'project':
+      return t('cx.cmd.src.project')
+    case 'skill':
+      return t('cx.cmd.src.skill')
+    case 'docs_skill':
+      return t('cx.cmd.src.docs')
+    case 'custom':
+      return t('cx.cmd.src.custom')
+    case 'platform':
+      return t('cx.cmd.src.platform')
+    case 'agent':
+      return agentLabel?.trim() || t('cx.cmd.src.native')
+    default:
+      return ''
+  }
+}
 
 function DraftAttachmentChip({ att, onRetry, onRemove }: {
   att: UserAttachment
@@ -89,8 +157,8 @@ function DraftAttachmentChip({ att, onRetry, onRemove }: {
   )
 }
 
-export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
-  name: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
+export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUpload, draft, onDraft, prefs, onPrefs, busy, canSteer, canCompact, disabled, notes, onSend, onStop, onCommand, usage, attachDisabled, runtime, workspace, footerControls, permissionControl, catalog, catalogNote, onConfigure, allowNew = true, quote, commands, modes, planMode, modeId, supportsPlan, includeDocsSkills, onTogglePlan, onExecuteCommand }: {
+  name: string; agentLabel?: string; cli: boolean; engineId?: string; sessionId?: string; liveUpload?: boolean; draft: Draft; onDraft: (d: Draft) => void
   prefs: SessionPrefs; onPrefs: (p: Partial<SessionPrefs>) => void
   busy: boolean; canSteer: boolean; canCompact?: boolean; disabled: boolean; notes: string[]
   onSend: (text: string, attachments: UserAttachment[], when?: 'now' | 'after_turn') => void; onStop: () => void; onCommand: (c: SlashCmd['id']) => void
@@ -129,6 +197,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const [mentionIdx, setMentionIdx] = useState(0)
   const ta = useRef<HTMLTextAreaElement>(null)
   const file = useRef<HTMLInputElement>(null)
+  const slashListRef = useRef<HTMLUListElement>(null)
   const [drag, setDrag] = useState(false)
   const [slashIdx, setSlashIdx] = useState(0)
   const [confirmFull, setConfirmFull] = useState(false)
@@ -210,6 +279,11 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
             onCommand('new')
             break
           case 'runtime':
+            if (d.requiresArg) {
+              set({ text: `/${d.key} ` })
+              ta.current?.focus()
+              break
+            }
             set({ text: '' })
             if (onExecuteCommand) void onExecuteCommand(d.key, '', [])
             break
@@ -295,6 +369,10 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     }
   }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setSlashIdx(0), [text])
+  useEffect(() => {
+    const el = slashListRef.current?.querySelector<HTMLElement>('li[aria-selected="true"]')
+    el?.scrollIntoView?.({ block: 'nearest' })
+  }, [slashIdx, slash.length])
 
   const patchAttachment = (targetId: string, patch: Partial<UserAttachment>) => {
     const cur = draftRef.current
@@ -550,7 +628,11 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
 
   /* Live model / reasoning-effort seats. The catalogue is the only source of options (contract §5.1): when the device reports
      none, the seat degrades to a read-only label instead of inventing models; `runtime` only reports the current value. */
-  const liveModel = catalog?.model ?? runtime?.model
+  const rawLiveModel = catalog?.model ?? runtime?.model
+  const isRuntimePlaceholder = Boolean(rawLiveModel && /^acp(?::|$)/i.test(rawLiveModel))
+  const liveModel = isRuntimePlaceholder && !catalog?.models.some((m) => m.id === rawLiveModel)
+    ? catalog?.models[0]?.id
+    : rawLiveModel
   const efforts = effortsOf(catalog, liveModel).filter((x) => !!x.id)
   const effortValue = effortOf(catalog, liveModel)
   const canSwitch = catalog?.canSwitch ?? true
@@ -589,27 +671,27 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
       {t('cx.pref.plan')}
     </button>
   )
-  const modeSelect = runtime && modes && modes.length > 0 ? (
-    <select
-      className="cx-select cx-mode-badge"
-      aria-label={t('cx.pref.mode')}
-      value={modeId ?? ''}
+  const modeView = resolveComposerModeState({
+    hasRuntime: Boolean(runtime),
+    modes,
+    modeId,
+    planActive,
+    showPlanControl,
+  })
+  const modePicker = modeView.hasModes ? (
+    <ModePicker
+      modes={modes!}
+      activeModeId={modeView.activeModeId}
       disabled={disabled}
-      onChange={(e) => {
-        const nextMode = e.target.value
-        if (nextMode) onConfigure?.({ modeId: nextMode })
-      }}
-    >
-      {!modeId && <option value="">{t('cx.pref.mode')}</option>}
-      {modes.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-    </select>
+      onSelect={(nextMode) => onConfigure?.({ modeId: nextMode })}
+    />
   ) : null
 
   /* Desktop bottom-right Cursor-style model / effort / context pill popover data. */
   const desktopModelId = runtime ? (liveModel ?? '') : (prefs.model ?? engine.models[0].id)
   const desktopModels: ModelOption[] = runtime
     ? [
-        ...(liveModel && catalog && !catalog.models.some((m) => m.id === liveModel) ? [{ id: liveModel, name: liveModel }] : []),
+        ...(liveModel && catalog && catalog.models.length > 0 && !catalog.models.some((m) => m.id === liveModel) ? [{ id: liveModel, name: liveModel }] : []),
         ...(catalog?.models ?? []).map((m) => ({ id: m.id, name: m.name ?? m.id })),
       ]
     : engine.models.map((m) => ({ id: m.id, name: m.name }))
@@ -647,19 +729,37 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
   const lists = (<>
       {notes.map((n) => <div key={n} className="chat-note" role="status">{n}</div>)}
       {slash.length > 0 && (
-        <ul className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>
-          {slash.map((c, i) => (
-            <li key={c.key} role="option" aria-selected={i === slashIdx}>
-              <button type="button" className={cx(i === slashIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); run(c) }}>
-                <code>/{c.key}</code>
-                <span>{c.label ?? t(c.labelKey)}</span>
-                {c.hint ? <span className="faint cx-slash-hint">{c.hint}</span> : null}
-              </button>
-            </li>
-          ))}
+        <ul ref={slashListRef} className="cx-slash" role="listbox" aria-label={t('cx.cmd.label')}>
+          {slash.map((c, i) => {
+            const Icon = slashEntryIcon(c)
+            const desc = c.label ?? t(c.labelKey)
+            const badge = slashBadgeText(c, agentLabel, t)
+            const fullTitle = c.hint
+              ? `/${c.key} ${c.hint}${desc ? ` — ${desc}` : ''}`
+              : (desc ? `/${c.key} — ${desc}` : `/${c.key}`)
+            return (
+              <li key={c.key} role="option" aria-selected={i === slashIdx}>
+                <button
+                  type="button"
+                  className={cx('cx-slash-item', i === slashIdx && 'is-on')}
+                  title={fullTitle}
+                  onMouseMove={() => { if (slashIdx !== i) setSlashIdx(i) }}
+                  onMouseDown={(e) => { e.preventDefault(); run(c) }}
+                >
+                  <Icon size={15} strokeWidth={1.75} className={cx('cx-slash-ic', c.isSkill && 'is-skill', c.badgeKind === 'plugin' && 'is-plugin')} aria-hidden />
+                  <code className="cx-slash-cmd">/{c.key}</code>
+                  <span className="cx-slash-desc">
+                    {desc}
+                    {c.hint ? <em className="cx-slash-hint">{c.hint}</em> : null}
+                  </span>
+                  {badge ? <span className="faint cx-slash-src">{badge}</span> : null}
+                </button>
+              </li>
+            )
+          })}
         </ul>
       )}
-      {mention && !slash.length && <ul className="cx-slash" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx(i === mentionIdx && 'is-on')} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code>@</code><span className="clamp-1">{m.label}</span><span className="faint">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
+      {mention && !slash.length && <ul className="cx-slash cx-mention-list" role="listbox" aria-label={t('cx.mention.label')}>{mention.items.map((m, i) => <li key={m.id} role="option" aria-selected={i === mentionIdx}><button type="button" className={cx('cx-slash-item', i === mentionIdx && 'is-on')} onMouseMove={() => { if (mentionIdx !== i) setMentionIdx(i) }} onMouseDown={(e) => { e.preventDefault(); pickMention(m.label) }}><code className="cx-slash-cmd">@</code><span className="cx-slash-desc">{m.label}</span><span className="faint cx-slash-src">{t(`cx.mention.${m.hint}`)}</span></button></li>)}</ul>}
   </>)
   const quoteAndFiles = (<>
         {quote && (
@@ -703,7 +803,17 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
             if (e.nativeEvent.isComposing) return
             if (slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setSlashIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : slash.length - 1)) % slash.length); return }
-              if (e.key === 'Tab') { e.preventDefault(); run(slash[slashIdx] ?? slash[0]!); return }
+              if (e.key === 'Tab') {
+                e.preventDefault()
+                const chosen = slash[slashIdx] ?? slash[0]!
+                if (chosen.isSkill || chosen.hint) {
+                  set({ text: `/${chosen.key} ` })
+                  ta.current?.focus()
+                } else {
+                  run(chosen)
+                }
+                return
+              }
             }
             if (mention && !slash.length) {
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i + (e.key === 'ArrowDown' ? 1 : mention.items.length - 1)) % mention.items.length); return }
@@ -733,12 +843,48 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     const effortName = runtime
       ? (efforts.find((x) => x.id === effortValue) ? effortLabel(efforts.find((x) => x.id === effortValue)!) : '')
       : engine.efforts ? t(`cx.effort.${prefs.effort}`) : ''
-    const permName = runtime ? runtime.permission : cli ? t(`cx.perm.${prefs.permission}`) : ''
-    const modeLabel = modeId && modes?.find((m) => m.id === modeId)?.label
-    const summary = [modelName, effortName, permName, planActive ? t('cx.pref.plan') : '', modeLabel && modeId !== 'plan' ? modeLabel : ''].filter(Boolean).join(' · ')
-    const optRow = (label: string, control: ReactNode) => <div className="ph-opt-row"><span className="ph-opt-label">{label}</span><span className="ph-opt-control">{control}</span></div>
+    const activeModeObj = modeView.hasModes ? modes!.find((m) => m.id === modeView.activeModeId) : undefined
+    const activeModeText = activeModeObj ? resolveModeLabel(activeModeObj, t) : (planActive ? t('cx.pref.plan') : '')
+    const permName = runtime ? (!modeView.hasModes ? runtime.permission : '') : cli ? t(`cx.perm.${prefs.permission}`) : ''
+    const summary = [modelName, effortName, permName, activeModeText].filter(Boolean).join(' · ')
+    const optRow = (label: string, control: ReactNode, stack = false) => (
+      <div className={cx('ph-opt-row', stack && 'is-stack')}>
+        <span className="ph-opt-label">{label}</span>
+        <span className="ph-opt-control">{control}</span>
+      </div>
+    )
+    const phoneModeGroup = modeView.hasModes ? (
+      <div className="ph-mode-group" role="group" aria-label={t('cx.ph.mode')}>
+        {modes!.map((m) => {
+          const active = m.id === modeView.activeModeId
+          const label = resolveModeLabel(m, t)
+          return (
+            <button
+              key={m.id}
+              type="button"
+              className={cx(
+                'cx-toggle ph-mode-pill',
+                active && 'is-on',
+                m.id === 'plan' && 'cx-plan-badge',
+                m.id === 'plan' && active && 'is-active',
+              )}
+              aria-pressed={active}
+              data-mode={m.id}
+              data-plan-mode={m.id === 'plan' && active ? 'true' : undefined}
+              disabled={disabled}
+              onClick={() => {
+                if (m.id === 'plan' && active) onTogglePlan?.(false)
+                else onConfigure?.({ modeId: m.id })
+              }}
+            >
+              {label}
+            </button>
+          )
+        })}
+      </div>
+    ) : null
     return (
-      <div className="chat-composer cx-composer ph-composer" data-plan-mode={planActive ? 'true' : undefined} data-mode={modeId ?? (planActive ? 'plan' : undefined)}>
+      <div className="chat-composer cx-composer ph-composer" data-plan-mode={planActive ? 'true' : undefined} data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}>
         {lists}
         <div className="ph-input-row">
           <input
@@ -772,7 +918,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
             {quoteAndFiles}
             <div className="ph-field-row">
               {input}
-              {/* session settings (model · effort · permission) live in the field, next to the mic: no extra 44pt row */}
+              {/* session settings (model · effort · mode) live in the field, next to the mic: no extra 44pt row */}
               <button type="button" className="ph-opts-btn" onClick={() => setOptsOpen(true)} aria-label={t('cx.ph.options') + (summary ? ': ' + summary : '')} title={summary || undefined} disabled={disabled && !runtime}>
                 <SlidersHorizontal size={19} strokeWidth={2} aria-hidden />
               </button>
@@ -793,9 +939,9 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
             {runtime ? <>
               {optRow(t('cx.ph.model'), modelSelect ?? <span className="ph-opt-static">{liveModel ?? '—'}</span>)}
               {effortSelect && optRow(t('cx.ph.effort'), effortSelect)}
-              {permissionControl ? optRow(t('cx.ph.permission'), permissionControl) : runtime.permission ? optRow(t('cx.ph.permission'), <span className="ph-opt-static">{runtime.permission}</span>) : null}
-              {showPlanControl && optRow(t('cx.ph.plan'), planToggle)}
-              {modeSelect && optRow(t('cx.ph.mode'), modeSelect)}
+              {!modeView.hasModes && (permissionControl ? optRow(t('cx.ph.permission'), permissionControl) : runtime.permission ? optRow(t('cx.ph.permission'), <span className="ph-opt-static">{runtime.permission}</span>) : null)}
+              {phoneModeGroup && optRow(t('cx.ph.mode'), phoneModeGroup, true)}
+              {modeView.showStandalonePlanToggle && optRow(t('cx.ph.plan'), planToggle)}
             </> : <>
               {optRow(t('cx.ph.model'), demoModel)}
               {demoEffort && optRow(t('cx.ph.effort'), demoEffort)}
@@ -815,7 +961,7 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
     <div
       className="chat-composer cx-composer"
       data-plan-mode={planActive ? 'true' : undefined}
-      data-mode={modeId ?? (planActive ? 'plan' : undefined)}
+      data-mode={modeView.activeModeId ?? (planActive ? 'plan' : undefined)}
       onDragOver={(e) => { if (attachUnavailable) return; if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDrag(true) } }}
       onDragLeave={() => setDrag(false)}
       onDrop={(e) => {
@@ -857,9 +1003,9 @@ export function Composer({ name, cli, engineId, sessionId, liveUpload, draft, on
           {(workspace ?? footerControls) && <div className="aa-composer-context">{workspace ?? footerControls}</div>}
           {runtime ? (
             <>
-              {permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null)}
-              {showPlanControl && planToggle}
-              {modeSelect}
+              {!modeView.hasModes && (permissionControl ?? (runtime.permission ? <span className="aa-permission-label">{runtime.permission}</span> : null))}
+              {modePicker}
+              {modeView.showStandalonePlanToggle && planToggle}
             </>
           ) : cli ? (
             <>

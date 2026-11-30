@@ -70,7 +70,7 @@ export function App() {
   }, [])   // once
 
   if (!prefs.onboardingDone) {
-    const phoneShell = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative
+    const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
     if (phoneShell) return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><MobileFirstRun go={go} /></Suspense>
     if (setupPaused) return <div className="first-run-paused"><h1>{t('first.paused')}</h1><p>{t('first.paused.sub')}</p><Button variant="primary" onClick={() => setSetupPaused(false)}>{t('first.continue')}</Button></div>
     return <Suspense fallback={<div className="first-run-paused" aria-busy="true">AnywhereAI</div>}><FirstRun go={go} onPause={() => setSetupPaused(true)} /></Suspense>

@@ -1,6 +1,6 @@
 /**
  * SshRelayManager: hosts one or more relayed virtual `DeviceNode`s inside a connected local desktop device,
- * connecting remote SSH hosts (e.g. remote-box, cloud VMs) to the Hub over WSS while running all remote agent CLIs
+ * connecting remote SSH hosts (e.g. my-server, cloud VMs) to the Hub over WSS while running all remote agent CLIs
  * over pure `ssh -T` stdio pipes (ZERO SSH port forwarding, ZERO remote daemon/Node installation).
  *
  * Lifecycle:
@@ -63,6 +63,8 @@ export interface SshRelayManagerOptions {
   requestPairingCode: (deviceName: string) => Promise<string>
   /** Optional custom ACP agent definitions available on the desktop. */
   getCustomAcpSpecs?: () => readonly CustomAcpAgentConfig[]
+  /** Whether auto-sync of discovered external sessions is enabled for relayed remote hosts. */
+  getAutoSync?: () => boolean
   /** Optional encrypted TokenStore factory (Electron `safeStorage` in desktop; file store by default). */
   createTokenStore?: (relayId: string, stateDir: string) => TokenStore
   /** Override `ssh` executable for automated tests. */
@@ -198,6 +200,9 @@ export class SshRelayManager {
       identityFile: input.identityFile,
       sshConfigPath: input.sshConfigPath,
     })
+    const probedDefaults = Array.isArray(input.lastProbe?.agents)
+      ? input.lastProbe.agents.filter((a) => a.installed).map((a) => a.id)
+      : []
     const profile: SshRelayProfile = {
       id,
       displayName: validated.displayName,
@@ -206,7 +211,11 @@ export class SshRelayManager {
       ...(validated.port !== undefined ? { port: validated.port } : {}),
       ...(validated.identityFile ? { identityFile: validated.identityFile } : {}),
       ...(validated.sshConfigPath ? { sshConfigPath: validated.sshConfigPath } : {}),
-      agents: Array.isArray(input.agents) && input.agents.length > 0 ? [...new Set(input.agents)] : ['claude', 'codex'],
+      agents: Array.isArray(input.agents) && input.agents.length > 0
+        ? [...new Set(input.agents)]
+        : probedDefaults.length > 0
+          ? [...new Set(probedDefaults)]
+          : ['claude', 'codex'],
       autoConnect: input.autoConnect !== false,
       ...(input.lastProbe ? { lastProbe: input.lastProbe } : {}),
     }
@@ -274,6 +283,7 @@ export class SshRelayManager {
           remote: transport,
           customSpecs,
           defaultCwd: probed.home!,
+          ...(aid === 'antigravity' && probed.hasAntigravityDesktop ? { env: { AGY_APP_DATA_DIR: 'antigravity' } } : {}),
         })
         return [{ id: aid, name: defaultAgentName(aid, customSpecs), adapter }]
       } catch {
@@ -310,6 +320,7 @@ export class SshRelayManager {
       remoteFs: createRemoteFsBridge(transport, remoteHome),
       remoteTerminals: new RemoteTerminalRegistry(transport),
       remoteDiscovery: createRemoteDiscoveryBridge(transport, remoteHome, effectiveIds),
+      ...(this.o.getAutoSync?.() === true ? { discovery: { homeDir: remoteHome, autoSync: true } } : {}),
       remoteAttachments: createRemoteAttachmentStager(transport, remoteHome),
       nodeMeta: {
         transport: 'ssh-relay',

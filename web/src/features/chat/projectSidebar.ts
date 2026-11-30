@@ -2,7 +2,7 @@
  * Pure Desktop Chat sidebar grouping, filtering, and collapsed badge helpers for the Project Mechanism (Feature 19).
  * Zero React dependencies — directly unit-tested by `web/test/projects-m4.test.ts`.
  */
-import type { Agent, ProjectView, Session } from '../../data/types'
+import type { Agent, AgentState, Device, DeviceState, ProjectView, Session } from '../../data/types'
 import { chatListSessions, collectProjectBotIds } from './botUi'
 
 export type SidebarGroupMode = 'project' | 'all' | 'agent'
@@ -135,6 +135,30 @@ export function computeProjectSidebarModel(opts: {
   }
 }
 
+export function computeFloatingMenuPosition(opts: {
+  anchor: { top: number; bottom: number; left: number; right: number }
+  menuWidth: number
+  menuHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  margin?: number
+  gap?: number
+}): { top: number; left: number } {
+  const margin = opts.margin ?? 8
+  const gap = opts.gap ?? 6
+  const width = Math.min(opts.menuWidth, Math.max(160, opts.viewportWidth - margin * 2))
+  const left = Math.max(margin, Math.min(opts.anchor.right - width, opts.viewportWidth - width - margin))
+  const belowTop = opts.anchor.bottom + gap
+  const fitsBelow = belowTop + opts.menuHeight <= opts.viewportHeight - margin
+  const fitsAbove = opts.anchor.top - gap - opts.menuHeight >= margin
+  const top = fitsBelow
+    ? belowTop
+    : fitsAbove
+      ? opts.anchor.top - gap - opts.menuHeight
+      : Math.max(margin, opts.viewportHeight - opts.menuHeight - margin)
+  return { top: Math.round(top), left: Math.round(left) }
+}
+
 export function parseSidebarViewPref(raw: string | null): { group: SidebarGroupMode; filter: SidebarFilterMode } {
   try {
     const v = JSON.parse(raw || '{}') as { group?: unknown; filter?: unknown }
@@ -147,4 +171,43 @@ export function parseSidebarViewPref(raw: string | null): { group: SidebarGroupM
   } catch {
     return { group: 'project', filter: 'active' }
   }
+}
+
+/** Resolve a device group's connectivity state (`online` / `intermittent` / `offline`) for the chat sidebar. */
+export function resolveDeviceGroupPresence(
+  device: Pick<Device, 'state'> | undefined,
+  agents: readonly Pick<Agent, 'state'>[],
+): DeviceState {
+  if (device) return device.state
+  if (agents.length > 0 && agents.every((a) => a.state === 'offline')) return 'offline'
+  return 'online'
+}
+
+/**
+ * Multi-session device agents (`cli` / `device-bot` / `external`) do not have an idle/busy status.
+ * Device connectivity lives on the parent device row; only surface an agent-specific issue (`blocked`,
+ * or an individual `offline` agent while its host device is still online).
+ */
+export function resolveDeviceAgentRowIssue(
+  agent: Pick<Agent, 'state'>,
+  parentDeviceState: DeviceState,
+): 'blocked' | 'offline' | null {
+  if (agent.state === 'blocked') return 'blocked'
+  if (parentDeviceState !== 'offline' && agent.state === 'offline') return 'offline'
+  return null
+}
+
+/** Single-session platform Bots (`super` / `server-bot`) keep a conversation-level status in the sidebar. */
+export function resolveBotDisplayState(
+  agent: Pick<Agent, 'state'>,
+  latestSession?: Pick<Session, 'state' | 'pendingCount'>,
+): AgentState {
+  if (agent.state === 'offline') return 'offline'
+  if (latestSession && (latestSession.state === 'waiting_user' || (latestSession.pendingCount ?? 0) > 0)) {
+    return 'waiting_user'
+  }
+  if (latestSession && (latestSession.state === 'running' || latestSession.state === 'queued')) {
+    return 'working'
+  }
+  return agent.state
 }

@@ -408,6 +408,7 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .mobile-setup-card h1 { font-size: 22px; margin: 0; }
 .mobile-setup-current { display: flex; flex-direction: column; gap: 8px; }
 .mobile-setup-card .textarea, .mobile-setup-card .input { width: 100%; }
+.mobile-setup-card .textarea { resize: none; }
 
 /* Agent installer panel refresh: requirement grid + form card. */
 .agent-setup-head { align-items: flex-start; gap: 10px; }
@@ -432,16 +433,58 @@ button.settings-dev-head:hover { background: var(--surface-2); }
   .agent-setup-req-grid, .agent-setup-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Pairing dialog: intro + success layout (QR centered, code prominent). */
-.pair-intro { display: flex; gap: 10px; align-items: flex-start; }
-.pair-intro-icon { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: none; border-radius: 10px; background: var(--surface-2); }
-.pair-success-head { display: flex; align-items: center; gap: 7px; }
-.pair-success-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+/* Pairing dialog: intro + success layout (QR centered, code prominent, lightweight borderless). */
+.pair-intro { display: flex; gap: 12px; align-items: flex-start; }
+.pair-intro-icon { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: none; border-radius: 12px; background: var(--surface-2); color: var(--text-2); }
+.pair-success-head { display: flex; align-items: center; gap: 8px; }
+.pair-success-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
 .pair-timer { margin-left: auto; font-variant-numeric: tabular-nums; }
-.pair-code { display: block; width: 100%; padding: 12px; border: 1px dashed var(--line); border-radius: 10px; background: var(--surface-2); font-family: var(--font-mono, monospace); font-size: 22px; letter-spacing: .12em; text-align: center; user-select: all; }
-.pair-qr-block { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 0; }
-.pair-qr-block img { border-radius: 10px; }
+.pair-code { display: block; width: 100%; padding: 14px 16px; border: 0; border-radius: 14px; background: var(--surface-2); font-family: var(--mono); font-size: 22px; font-weight: 500; letter-spacing: .14em; text-align: center; user-select: all; }
+.pair-qr-block { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px; border-radius: 16px; background: var(--surface-2); }
+.pair-qr-block img { border-radius: 12px; }
 .pair-link { font-size: 11px; color: var(--text-3); word-break: break-all; user-select: all; text-align: center; }
+
+/* SSH Relay explanation banner & probe panel inside modal */
+.relay-explain-box { display: flex; align-items: flex-start; gap: 12px; padding: 13px 15px; border: 0; border-radius: 14px; background: var(--surface-2); }
+.relay-explain-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 10px; background: var(--surface); color: var(--text-2); flex: none; }
+.relay-explain-title { font-size: var(--fs-ui); font-weight: 500; color: var(--text); line-height: 1.35; }
+.relay-explain-body { margin: 0; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.55; }
+.relay-ssh-box { display: flex; flex-direction: column; border: 0; border-radius: 14px; background: var(--surface-2); overflow: hidden; }
+.relay-ssh-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 9px 12px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-ui); text-align: left; cursor: pointer; transition: background var(--t-micro); }
+.relay-ssh-head:hover { background: var(--surface-3); }
+.relay-ssh-head-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.relay-ssh-head-title { font-size: 13px; font-weight: 500; color: var(--text); white-space: nowrap; }
+.relay-ssh-count { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px; padding: 0 6px; border-radius: var(--r-pill); background: var(--surface); color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.relay-ssh-head-right { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-3); }
+.relay-ssh-picked { max-width: 180px; padding: 2px 9px; border-radius: var(--r-pill); background: var(--surface); color: var(--text); font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-ssh-hint { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.relay-ssh-chev { flex: none; color: var(--text-3); transition: transform var(--t-micro); }
+.relay-ssh-chev.is-open { transform: rotate(180deg); }
+.relay-ssh-panel { display: flex; flex-direction: column; gap: 8px; padding: 0 8px 8px; }
+.relay-ssh-search { display: flex; align-items: center; gap: 7px; padding: 0 10px; height: 34px; border-radius: 10px; background: var(--surface); }
+.relay-ssh-search-ic { flex: none; color: var(--text-3); }
+.relay-ssh-search-input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; outline: none; }
+.relay-ssh-search-input::placeholder { color: var(--text-3); }
+.relay-ssh-match-count { flex: none; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.relay-ssh-search-clear { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: var(--r-pill); background: transparent; color: var(--text-3); cursor: pointer; }
+.relay-ssh-search-clear:hover { background: var(--surface-2); color: var(--text); }
+.relay-ssh-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; max-height: 204px; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text-3) 28%, transparent) transparent; }
+.relay-ssh-grid::-webkit-scrollbar { width: 4px; }
+.relay-ssh-grid::-webkit-scrollbar-track { background: transparent; }
+.relay-ssh-grid::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--text-3) 26%, transparent); border-radius: 999px; }
+.relay-ssh-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; padding: 7px 10px; border: 0; border-radius: 10px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--t-micro); }
+.relay-ssh-item:hover { background: var(--surface); }
+.relay-ssh-item.is-selected { background: var(--surface); box-shadow: var(--shadow-card); }
+.relay-ssh-item-copy { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.relay-ssh-item-alias { font-size: 13px; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-ssh-item-sub { font-size: 11px; font-family: var(--mono); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relay-ssh-item-check { flex: none; color: var(--text); }
+.relay-ssh-empty { margin: 0; padding: 12px 10px; text-align: center; font-size: 12.5px; color: var(--text-3); }
+@media (max-width: 520px) { .relay-ssh-grid { grid-template-columns: 1fr; } }
+.relay-probe-box { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 0; border-radius: 14px; background: var(--surface-2); }
+.relay-probe-agent { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin: 0 -8px; border-radius: 10px; font-size: var(--fs-ui); cursor: pointer; transition: background var(--t-micro); }
+.relay-probe-agent:hover { background: var(--surface-3); }
+.relay-probe-agent input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
 
 /* Onboarding server step & stepper: refined Alabaster Atelier polish */
 .onb-server-card { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-2); }
@@ -797,18 +840,19 @@ button.settings-dev-head:hover { background: var(--surface-2); }
 .settings-content .sources-monitor-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @container (max-width: 520px) { .settings-content .sources-monitor-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
-/* Obsidian Importer modal */
-.obsidian-drop { cursor: pointer; transition: border-color var(--t-micro), background var(--t-micro); }
-.obsidian-drop.is-dragging { border-color: var(--accent); background: var(--surface-2); }
-.obsidian-summary { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: var(--fs-sm); }
+/* Obsidian Importer modal — lightweight borderless cards */
+.obsidian-drop { cursor: pointer; border-radius: 16px; border: 1.5px dashed var(--line-strong); background: var(--surface-2); transition: border-color var(--t-micro), background var(--t-micro); }
+.obsidian-drop:hover { background: var(--surface-3); }
+.obsidian-drop.is-dragging { border-color: var(--accent); background: var(--surface-3); }
+.obsidian-summary { padding: 12px 14px; border-radius: 14px; border: 0; background: var(--surface-2); font-size: var(--fs-sm); }
 .obsidian-summary p { margin: 0; }
-.obsidian-warn-box { padding: 10px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line)); background: var(--warn-soft); color: var(--text); font-size: var(--fs-sm); }
+.obsidian-warn-box { padding: 12px 14px; border-radius: 14px; border: 0; background: var(--warn-soft); color: var(--warn); font-size: var(--fs-sm); }
 .obsidian-warn-list { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-xs); }
-.obsidian-table-wrap { max-height: 44vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--surface); }
-.obsidian-table td, .obsidian-table th { padding: 7px 8px; font-size: var(--fs-xs); vertical-align: top; }
+.obsidian-table-wrap { max-height: 44vh; overflow: auto; border: 0; border-radius: 14px; padding: 8px 12px; background: var(--surface-2); }
+.obsidian-table td, .obsidian-table th { padding: 8px; font-size: var(--fs-xs); vertical-align: top; }
 .obsidian-path { font-family: var(--mono); font-size: 11px; word-break: break-all; }
 .obsidian-issue-hint { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--danger); }
-.obsidian-done-card { padding: 12px 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line)); background: var(--ok-soft); }
+.obsidian-done-card { padding: 14px 16px; border-radius: 14px; border: 0; background: var(--ok-soft); }
 .obsidian-done-card svg { color: var(--ok); flex: none; }
 .obsidian-done-card p { margin: 0; }
 

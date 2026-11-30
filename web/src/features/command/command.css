@@ -1,12 +1,11 @@
 /* ==========================================================================
-   Command Palette (Cmd+K / Ctrl+K) — Alabaster Atelier
+   Command Palette (Cmd+K / Ctrl+K) — Lightweight Airy Floating Palette
    Matches Overlay `.modal` on desktop/tablet and `.sheet` on phone (`<=719px`).
    ========================================================================== */
 .cmd-wrap {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  margin: calc(var(--s4) * -1) calc(var(--s4) * -1) calc(var(--s4) * -1);
+  gap: 10px;
   max-height: inherit;
 }
 
@@ -14,10 +13,19 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--line);
-  background: var(--surface);
+  height: 40px;
+  padding: 0 10px 0 14px;
+  border-radius: var(--r-pill);
+  border: 1px solid transparent;
+  background: var(--surface-2);
   flex: none;
+  transition: background var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro);
+}
+
+.cmd-input-row:focus-within {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  box-shadow: 0 0 0 3px var(--surface-3);
 }
 
 .cmd-search-ic {
@@ -33,9 +41,9 @@
   background: transparent;
   color: var(--text);
   font-family: var(--font);
-  font-size: var(--fs-md);
+  font-size: var(--fs-ui);
   line-height: 1.4;
-  min-height: 32px;
+  min-height: 36px;
 }
 
 .cmd-input::placeholder {
@@ -50,15 +58,16 @@
 
 .cmd-clear {
   flex: none;
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-height: 28px;
-  border-radius: 7px;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: var(--r-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--text-3);
+  transition: background var(--t-micro), color var(--t-micro);
 }
 
 .cmd-clear:hover {
@@ -69,17 +78,18 @@
 .cmd-list {
   flex: 1;
   min-height: 0;
-  max-height: min(440px, 56vh);
+  max-height: min(440px, 54vh);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px;
+  padding: 2px 4px;
+  margin: 0 -4px;
 }
 
 .cmd-group {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  margin-bottom: 8px;
+  gap: 2px;
+  margin-bottom: 12px;
 }
 
 .cmd-group:last-child {
@@ -91,31 +101,31 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px 4px;
-  font-size: 11px;
-  font-weight: 400;
+  padding: 4px 10px 4px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
   color: var(--text-3);
-  letter-spacing: .02em;
+  letter-spacing: .01em;
 }
 
 .cmd-mode-pill {
   font-size: 10.5px;
   color: var(--text-3);
   background: var(--surface-2);
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--r-pill);
-  padding: 1px 7px;
+  padding: 2px 8px;
   line-height: 1.4;
 }
 
 .cmd-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   width: 100%;
-  min-height: 38px;
-  padding: 7px 10px;
-  border-radius: 8px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 12px;
   text-align: left;
   color: var(--text);
   background: transparent;
@@ -124,7 +134,7 @@
 
 .cmd-row:hover,
 .cmd-row.is-active {
-  background: var(--surface-3);
+  background: var(--surface-2);
 }
 
 .cmd-row-ic {
@@ -133,7 +143,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
+  width: 20px;
 }
 
 .cmd-row.is-active .cmd-row-ic {
@@ -157,7 +167,7 @@
 
 .cmd-row-title {
   font-size: var(--fs-ui);
-  font-weight: 400;
+  font-weight: 500;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -165,7 +175,7 @@
 }
 
 .cmd-row-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -173,7 +183,7 @@
 }
 
 .cmd-row-snippet {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--text-2);
   overflow: hidden;
@@ -185,22 +195,26 @@
 .cmd-hl {
   background: var(--terra-soft);
   color: var(--text);
-  border-radius: 3px;
-  padding: 0 2px;
+  border-radius: 4px;
+  padding: 0 3px;
 }
 
 .cmd-row-badge {
   flex: none;
   font-size: 10.5px;
   color: var(--text-3);
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 0;
+  background: var(--surface-2);
   border-radius: var(--r-pill);
-  padding: 1px 7px;
+  padding: 2px 8px;
+}
+
+.cmd-row.is-active .cmd-row-badge {
+  background: var(--surface-3);
 }
 
 .cmd-empty {
-  padding: 28px 16px;
+  padding: 32px 16px;
   text-align: center;
   font-size: var(--fs-sm);
   color: var(--text-3);
@@ -210,9 +224,9 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 8px 14px;
-  border-top: 1px solid var(--line);
-  background: var(--bg);
+  padding: 10px 4px 0;
+  border-top: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
+  background: transparent;
   font-size: 11px;
   color: var(--text-3);
 }

@@ -44,7 +44,7 @@ export function McpAgentBindingsPanel({
       }
       toast(t('mcp.bindings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyId(null)
     }
@@ -61,7 +61,7 @@ export function McpAgentBindingsPanel({
       }
       toast(t('mcp.bindings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyId(null)
     }
@@ -76,7 +76,7 @@ export function McpAgentBindingsPanel({
       })
       toast(t('mcp.bindings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyId(null)
     }
@@ -115,6 +115,9 @@ export function McpAgentBindingsPanel({
             const allowedCount =
               allowedTools === null ? allToolNames.length : allowedTools.length
 
+            const isProjectBot =
+              Boolean(agent.projectId) || agent.role === 'project-bot' || agent.role === '项目管家'
+
             return (
               <div key={agent.id} className="mcp-bind-row">
                 <div className="mcp-bind-top">
@@ -122,8 +125,12 @@ export function McpAgentBindingsPanel({
                   <div className="grow stack">
                     <div className="row gap-2 wrap">
                       <span className="clamp-1">{agent.name}</span>
-                      <Pill tone={agent.kind === 'super' ? 'accent' : 'info'}>
-                        {agent.kind === 'super' ? t('mcp.bindings.kindSuper') : t('mcp.bindings.kindBot')}
+                      <Pill tone={agent.kind === 'super' ? 'accent' : isProjectBot ? 'ok' : 'info'}>
+                        {agent.kind === 'super'
+                          ? t('mcp.bindings.kindSuper')
+                          : isProjectBot
+                            ? t('mcp.bindings.kindProjectBot')
+                            : t('mcp.bindings.kindBot')}
                       </Pill>
                       {agent.deviceName && <span className="settings-hint">{agent.deviceName}</span>}
                     </div>

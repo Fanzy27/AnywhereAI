@@ -1,0 +1,396 @@
+/**
+ * Settings > Agents > Session Memory Digest & Hybrid Retrieval card:
+ * - Toggle lightweight async LLM rolling summarization ON/OFF
+ * - Select a summary model from the user's configured gateway model list (or enter a custom model ID)
+ * - Test summary model connectivity live
+ * - Toggle Hybrid Vector Retrieval (FTS + pgvector / built-in cosine RRF) ON/OFF and configure embedding model
+ */
+import { useCallback, useEffect, useState } from 'react'
+import { ChevronDown, RefreshCw, Sparkles } from 'lucide-react'
+import { Check } from '../../ui/icons'
+import { Button, Card, Pill, cx } from '../../ui'
+import { useT } from '../../lib/i18n'
+import { useStore } from '../../lib/store'
+import { hubClient } from '../../lib/api'
+import { isApiError } from '../../lib/api/client'
+import { errText } from '../../features/live/errors'
+
+interface PublicDigestAiSettings {
+  llmEnabled: boolean
+  llmProtocol: 'openai' | 'anthropic'
+  llmBaseUrl: string | null
+  llmHasApiKey: boolean
+  llmModel: string | null
+  availableModels: string[]
+  embeddingEnabled: boolean
+  embeddingBaseUrl: string | null
+  embeddingHasApiKey: boolean
+  embeddingModel: string | null
+  embeddingConfigured: boolean
+  vectorEngine: 'pgvector' | 'builtin'
+  userConfigured: boolean
+  updatedAt: number
+}
+
+interface DigestTestResult {
+  ok: true
+  latencyMs: number
+  model: string
+  sample: string
+}
+
+const CUSTOM_MODEL_SENTINEL = '__custom__'
+
+export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
+  const t = useT()
+  const { toast } = useStore()
+
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [settings, setSettings] = useState<PublicDigestAiSettings | null>(null)
+
+  const [llmEnabled, setLlmEnabled] = useState(false)
+  const [llmProtocol, setLlmProtocol] = useState<'openai' | 'anthropic'>('openai')
+  const [llmBaseUrl, setLlmBaseUrl] = useState('')
+  const [llmApiKey, setLlmApiKey] = useState('')
+  const [llmModel, setLlmModel] = useState('')
+  const [useCustomModel, setUseCustomModel] = useState(false)
+  const [showGatewayAdvanced, setShowGatewayAdvanced] = useState(false)
+
+  const [embeddingEnabled, setEmbeddingEnabled] = useState(false)
+  const [embeddingBaseUrl, setEmbeddingBaseUrl] = useState('')
+  const [embeddingApiKey, setEmbeddingApiKey] = useState('')
+  const [embeddingModel, setEmbeddingModel] = useState('')
+
+  const [testInfo, setTestInfo] = useState<{ kind: 'idle' } | { kind: 'ok'; latencyMs: number; model: string } | { kind: 'fail'; message: string }>({ kind: 'idle' })
+
+  const applyServerState = useCallback((s: PublicDigestAiSettings) => {
+    setSettings(s)
+    setLlmEnabled(s.llmEnabled)
+    setLlmProtocol(s.llmProtocol)
+    setLlmBaseUrl(s.llmBaseUrl ?? '')
+    setLlmApiKey('')
+    const m = s.llmModel ?? ''
+    setLlmModel(m)
+    setUseCustomModel(Boolean(m && s.availableModels.length > 0 && !s.availableModels.includes(m)))
+    setEmbeddingEnabled(s.embeddingEnabled)
+    setEmbeddingBaseUrl(s.embeddingBaseUrl ?? '')
+    setEmbeddingApiKey('')
+    setEmbeddingModel(s.embeddingModel ?? '')
+  }, [])
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const s = await hubClient.get<PublicDigestAiSettings>('/api/v1/digest/settings')
+      applyServerState(s)
+    } catch {
+      // Keep card quiet if hub is temporarily unreachable
+    } finally {
+      setLoading(false)
+    }
+  }, [applyServerState])
+
+  useEffect(() => {
+    void load()
+  }, [load, refreshKey])
+
+  const save = async () => {
+    if (saving) return
+    setSaving(true)
+    setTestInfo({ kind: 'idle' })
+    try {
+      const body: Record<string, unknown> = {
+        llmEnabled,
+        llmProtocol,
+        llmBaseUrl: llmBaseUrl.trim() || null,
+        llmModel: llmModel.trim() || null,
+        embeddingEnabled,
+        embeddingBaseUrl: embeddingBaseUrl.trim() || null,
+        embeddingModel: embeddingModel.trim() || null,
+      }
+      if (llmApiKey.trim()) body.llmApiKey = llmApiKey.trim()
+      if (embeddingApiKey.trim()) body.embeddingApiKey = embeddingApiKey.trim()
+      const updated = await hubClient.put<PublicDigestAiSettings>('/api/v1/digest/settings', body)
+      applyServerState(updated)
+      toast(t('settings.saved'), { tone: 'ok' })
+    } catch (e) {
+      toast(errText(t, isApiError(e) ? e.code : 'E_INTERNAL'), { tone: 'danger' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const testSummarizer = async () => {
+    if (testing) return
+    setTesting(true)
+    setTestInfo({ kind: 'idle' })
+    try {
+      const body: Record<string, unknown> = {
+        protocol: llmProtocol,
+        ...(llmBaseUrl.trim() ? { baseUrl: llmBaseUrl.trim() } : {}),
+        ...(llmApiKey.trim() ? { apiKey: llmApiKey.trim() } : {}),
+        ...(llmModel.trim() ? { model: llmModel.trim() } : {}),
+      }
+      const res = await hubClient.post<DigestTestResult>('/api/v1/digest/settings/test', body, { timeoutMs: 25_000 })
+      setTestInfo({ kind: 'ok', latencyMs: res.latencyMs, model: res.model })
+    } catch (e) {
+      const msg = isApiError(e) ? (e.message || errText(t, e.code)) : (e instanceof Error ? e.message : t('settings.prov.fail'))
+      setTestInfo({ kind: 'fail', message: msg })
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const availableModels = settings?.availableModels ?? []
+  const selectValue = availableModels.length === 0
+    ? CUSTOM_MODEL_SENTINEL
+    : (useCustomModel || (llmModel !== '' && !availableModels.includes(llmModel)))
+      ? CUSTOM_MODEL_SENTINEL
+      : llmModel
+
+  return (
+    <Card className="settings-card">
+      <div className="stack gap-3">
+        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+          <div className="row gap-2" style={{ alignItems: 'center' }}>
+            <Sparkles size={17} aria-hidden />
+            <h3>{t('settings.digest.title')}</h3>
+            {loading && <span className="settings-hint">{t('common.loading')}</span>}
+          </div>
+          <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+            {settings && (
+              <Pill tone={settings.llmEnabled ? 'ok' : undefined}>
+                {t(settings.llmEnabled ? 'settings.digest.badge.ai' : 'settings.digest.badge.rule')}
+              </Pill>
+            )}
+            {settings?.embeddingEnabled && (
+              <Pill tone="accent">
+                {settings.vectorEngine === 'pgvector' ? 'pgvector' : t('settings.digest.engine.builtin')}
+              </Pill>
+            )}
+            <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void load()}>
+              {t('settings.digest.refresh')}
+            </Button>
+          </div>
+        </div>
+
+        <p className="settings-hint">{t('settings.digest.sub')}</p>
+
+        {/* 1. Async LLM Summarizer */}
+        <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer' }}>
+          <span className="grow stack gap-1">
+            <span style={{ fontWeight: 500 }}>{t('settings.digest.llm.toggle')}</span>
+            <span className="settings-hint">{t('settings.digest.llm.hint')}</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={llmEnabled}
+            disabled={loading || saving}
+            onChange={(e) => {
+              setLlmEnabled(e.target.checked)
+              setTestInfo({ kind: 'idle' })
+            }}
+          />
+        </label>
+
+        {llmEnabled && (
+          <div className="settings-panel stack gap-3">
+            <div className="stack gap-1">
+              <span className="field-label">{t('settings.digest.llm.modelLabel')}</span>
+              {availableModels.length > 0 && (
+                <select
+                  className="input"
+                  value={selectValue}
+                  disabled={saving}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    if (v === CUSTOM_MODEL_SENTINEL) {
+                      setUseCustomModel(true)
+                    } else {
+                      setUseCustomModel(false)
+                      setLlmModel(v)
+                    }
+                    setTestInfo({ kind: 'idle' })
+                  }}
+                >
+                  {availableModels.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                  <option value={CUSTOM_MODEL_SENTINEL}>{t('settings.digest.llm.customOption')}</option>
+                </select>
+              )}
+              {(availableModels.length === 0 || selectValue === CUSTOM_MODEL_SENTINEL) && (
+                <input
+                  className="input"
+                  value={llmModel}
+                  disabled={saving}
+                  onChange={(e) => { setLlmModel(e.target.value); setTestInfo({ kind: 'idle' }) }}
+                  placeholder={t('settings.digest.llm.modelPlaceholder')}
+                />
+              )}
+              <span className="settings-hint" style={{ fontSize: 12 }}>
+                {settings?.llmBaseUrl
+                  ? t('settings.digest.llm.gatewaySynced', { url: settings.llmBaseUrl, protocol: llmProtocol })
+                  : t('settings.digest.llm.gatewayMissing')}
+              </span>
+            </div>
+
+            <div className="settings-collapse">
+              <button
+                type="button"
+                className="settings-collapse-head"
+                aria-expanded={showGatewayAdvanced}
+                onClick={() => setShowGatewayAdvanced((v) => !v)}
+              >
+                <span className="grow stack gap-1" style={{ textAlign: 'left' }}>
+                  <b>{t('settings.digest.llm.advancedTitle')}</b>
+                  <span className="settings-hint">{t('settings.digest.llm.advancedHint')}</span>
+                </span>
+                <ChevronDown size={16} aria-hidden className={cx('settings-chev', showGatewayAdvanced && 'is-open')} />
+              </button>
+              {showGatewayAdvanced && (
+                <div className="settings-collapse-body stack gap-3">
+                  <div className="modal-grid-2">
+                    <label className="stack gap-1">
+                      <span className="field-label">{t('settings.digest.llm.protocol')}</span>
+                      <select
+                        className="input"
+                        value={llmProtocol}
+                        disabled={saving}
+                        onChange={(e) => setLlmProtocol(e.target.value === 'anthropic' ? 'anthropic' : 'openai')}
+                      >
+                        <option value="openai">OpenAI</option>
+                        <option value="anthropic">Anthropic</option>
+                      </select>
+                    </label>
+                    <label className="stack gap-1">
+                      <span className="field-label">{t('settings.prov.url')}</span>
+                      <input
+                        className="input"
+                        value={llmBaseUrl}
+                        disabled={saving}
+                        onChange={(e) => setLlmBaseUrl(e.target.value)}
+                        placeholder="https://api.example.com/v1"
+                      />
+                    </label>
+                  </div>
+                  <label className="stack gap-1">
+                    <span className="field-label">
+                      {t('settings.prov.key')}{' '}
+                      <span className="settings-hint">
+                        ({settings?.llmHasApiKey ? t('settings.prov.key.set') : t('settings.prov.key.unset')})
+                      </span>
+                    </span>
+                    <input
+                      className="input"
+                      type="password"
+                      value={llmApiKey}
+                      disabled={saving}
+                      onChange={(e) => setLlmApiKey(e.target.value)}
+                      placeholder={t('settings.prov.key.placeholder')}
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+              <Button size="sm" variant="secondary" disabled={testing || saving || !llmModel.trim()} onClick={() => void testSummarizer()}>
+                {t(testing ? 'settings.prov.testing' : 'settings.digest.llm.test')}
+              </Button>
+              {testInfo.kind === 'ok' && (
+                <span className="onb-result is-ok" role="status" style={{ margin: 0 }}>
+                  <Check size={14} aria-hidden />
+                  {t('settings.digest.llm.testOk', { ms: testInfo.latencyMs, model: testInfo.model })}
+                </span>
+              )}
+              {testInfo.kind === 'fail' && (
+                <span className="onb-result is-bad" role="alert" style={{ margin: 0 }}>
+                  {testInfo.message}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 2. Hybrid Vector Retrieval */}
+        <label className="row between gap-3" style={{ alignItems: 'center', cursor: 'pointer', paddingTop: 4 }}>
+          <span className="grow stack gap-1">
+            <span className="row gap-2 wrap" style={{ alignItems: 'center' }}>
+              <span style={{ fontWeight: 500 }}>{t('settings.digest.embed.toggle')}</span>
+              {settings && (
+                <Pill>
+                  {settings.vectorEngine === 'pgvector' ? 'pgvector' : t('settings.digest.engine.builtin')}
+                </Pill>
+              )}
+            </span>
+            <span className="settings-hint">{t('settings.digest.embed.hint')}</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={embeddingEnabled}
+            disabled={loading || saving}
+            onChange={(e) => setEmbeddingEnabled(e.target.checked)}
+          />
+        </label>
+
+        {embeddingEnabled && (
+          <div className="settings-panel stack gap-3">
+            <label className="stack gap-1">
+              <span className="field-label">{t('settings.digest.embed.modelLabel')}</span>
+              <input
+                className="input"
+                value={embeddingModel}
+                disabled={saving}
+                onChange={(e) => setEmbeddingModel(e.target.value)}
+                placeholder="text-embedding-3-small / BAAI/bge-m3"
+              />
+            </label>
+            <div className="modal-grid-2">
+              <label className="stack gap-1">
+                <span className="field-label">{t('settings.digest.embed.urlLabel')}</span>
+                <input
+                  className="input"
+                  value={embeddingBaseUrl}
+                  disabled={saving}
+                  onChange={(e) => setEmbeddingBaseUrl(e.target.value)}
+                  placeholder={t('settings.digest.embed.urlPlaceholder')}
+                />
+              </label>
+              <label className="stack gap-1">
+                <span className="field-label">
+                  {t('settings.digest.embed.keyLabel')}{' '}
+                  <span className="settings-hint">
+                    ({settings?.embeddingHasApiKey ? t('settings.prov.key.set') : t('settings.prov.key.unset')})
+                  </span>
+                </span>
+                <input
+                  className="input"
+                  type="password"
+                  value={embeddingApiKey}
+                  disabled={saving}
+                  onChange={(e) => setEmbeddingApiKey(e.target.value)}
+                  placeholder={t('settings.digest.embed.keyPlaceholder')}
+                />
+              </label>
+            </div>
+            <span className="settings-hint" style={{ fontSize: 12 }}>
+              {t('settings.digest.embed.note')}
+            </span>
+          </div>
+        )}
+
+        <div className="row between gap-2 wrap" style={{ alignItems: 'center' }}>
+          <span className="settings-hint" style={{ fontSize: 12 }}>
+            {t('settings.digest.privacyNote')}
+          </span>
+          <Button variant="primary" disabled={loading || saving} onClick={() => void save()}>
+            {t(saving ? 'first.busy' : 'settings.digest.save')}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  )
+}

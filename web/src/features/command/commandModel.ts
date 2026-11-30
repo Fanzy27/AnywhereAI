@@ -403,6 +403,22 @@ export function buildCommandItems(input: CommandBuildInput): CommandBuildResult 
       exec: { kind: 'nav', page: def.page },
     })
   }
+  const mcpLabel = t('mcp.cmd.openMcp')
+  const mcpScore = scoreMatch(ql, [
+    mcpLabel,
+    'mcp', 'apps', 'integrations', 'connectors', 'plugins', 'tools',
+    '应用', '插件', '连接', '工具', 'mcp服务',
+  ])
+  if (!ql || mcpScore > 0) {
+    navItems.push({
+      id: 'nav:settings:mcp',
+      group: 'nav',
+      title: t('cmd.goto', { page: mcpLabel }),
+      subtitle: t('mcp.cmd.openMcpSub'),
+      score: mcpScore,
+      exec: { kind: 'nav', page: 'settings', param: 'mcp' },
+    })
+  }
   navItems.sort((a, b) => b.score - a.score)
 
   // 2. Quick Actions

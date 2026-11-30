@@ -5,7 +5,7 @@ import type { TodoApproval, TodoItem, TodoLaunchMode } from '../../data/types'
 import { useT } from '../../lib/i18n'
 import { useLiveMode } from '../../lib/api'
 import { isPathWithinRoot } from '../../lib/api/projects'
-import { useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'
+import { isExecAgentKind, useTodoLaunch, type LaunchResult } from '../../lib/todoSessions'
 import { DirectoryBrowser, type WorkspaceListing } from '../chat/DirectoryBrowser'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
 
@@ -76,12 +76,12 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
 
   const pv = tl.preview(todo, { agentId, cwd, mode, sessionId, approval, writes: writesOverride })
   const isProjectBot = Boolean(pv.isProjectBotTarget)
-  const isCli = pv.agent?.kind === 'cli' && !isProjectBot
+  const isExec = isExecAgentKind(pv.agent?.kind) && !isProjectBot
   const best = pv.candidates.find((c) => !c.excluded)?.agent.id
   const defaultPrompt = tl.previewPrompt(todo, pv)
   const promptText = customPrompt ?? defaultPrompt
   const typedCwdInvalid = Boolean(
-    isCli && pv.project && cwd !== undefined && cwd.trim() !== '' && !isPathWithinRoot(cwd, pv.project.rootPath),
+    isExec && pv.project && cwd !== undefined && cwd.trim() !== '' && !isPathWithinRoot(cwd, pv.project.rootPath),
   )
   const shownCwd = cwd ?? pv.cwd
 
@@ -165,7 +165,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           </div>
         )}
 
-        {isCli && pv.mode === 'new' && (
+        {isExec && pv.mode === 'new' && (
           <div className="tl-row">
             <label className="tl-label" htmlFor="tl-cwd">{t('todoLaunch.dir')}</label>
             <div className="tl-dir-row">
@@ -184,7 +184,7 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
           </div>
         )}
 
-        {isCli && (
+        {isExec && (
           <div className="tl-row">
             <span className="tl-label">{t('todoLaunch.perm')}</span>
             <Segmented

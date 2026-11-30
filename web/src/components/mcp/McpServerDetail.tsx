@@ -15,6 +15,7 @@ import {
   validateMcpDraft,
   type McpServerFormDraft,
 } from './McpServerForm'
+import { McpAppIcon } from './McpAppIcon'
 import { McpToolsBrowser } from './McpToolsBrowser'
 import { McpAgentBindingsPanel } from './McpAgentBindingsPanel'
 import './mcp.css'
@@ -83,7 +84,7 @@ export function McpServerDetail({
       setDraft((prev) => (prev ? { ...prev, enabled: updated.enabled } : prev))
       toast(t('mcp.form.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
       void refresh()
     } finally {
       setToggling(false)
@@ -114,7 +115,7 @@ export function McpServerDetail({
       setDirty(false)
       toast(t('mcp.form.saved'), { tone: 'ok' })
     } catch (e) {
-      setSaveErr(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'))
+      setSaveErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'))
     } finally {
       setSaving(false)
     }
@@ -127,7 +128,7 @@ export function McpServerDetail({
       await getMcpStore().getState().signOutOAuth(server.id)
       toast(t('mcp.detail.signedOut'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setSigningOut(false)
     }
@@ -142,7 +143,7 @@ export function McpServerDetail({
       toast(t('mcp.detail.deleted', { name }), { tone: 'ok' })
       onBack()
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setDeleting(false)
     }
@@ -193,6 +194,7 @@ export function McpServerDetail({
           <Button type="button" variant="ghost" size="sm" icon={ChevronLeft} onClick={onBack}>
             {t('mcp.back')}
           </Button>
+          <McpAppIcon item={server} size="md" />
           <h3>{server.name}</h3>
           <code className="mcp-server-slug">{server.slug}</code>
           <Pill tone="info">{t(`mcp.transport.${server.transport}`)}</Pill>

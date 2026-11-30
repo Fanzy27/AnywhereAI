@@ -1,0 +1,60 @@
+# Information Sources & 24/7 Monitoring Pipeline
+
+AnywhereAI continuously watches the channels you choose, filters out noise, turns real commitments into structured tasks, calendar entries, and project notes — and escalates complex work to your Super Agent.
+
+---
+
+## Dual-Placement Architecture
+
+Core principle: **run in the cloud 24/7 whenever an official API allows it; fall back to your local device only when data lives solely on your computer.**
+
+| Placement | Where It Runs | Online Behavior | Supported Platforms |
+| --- | --- | --- | --- |
+| **`cloud`** | AnywhereAI Core Server | **7×24 always-on** — works even when your laptop is closed | Gmail, Outlook / M365, IMAP Email, Feishu / Lark, Slack, Discord, Telegram, WeChat ClawBot, External Calendars (ICS / CalDAV / Feishu) |
+| **`local_device`** | Desktop App built-in `DeviceNode` | Runs while your computer is awake; gracefully marks `device_offline` when asleep and **automatically catches up from its last cursor** on wake | WeChat via local open-source **WeFlow** (strictly `127.0.0.1` loopback only) |
+| **`bridge`** | Zero-dependency standalone Node 24 CLI (`bridges/`) | Pushes filtered events over `anywhere.sources/1` HTTP | Headless WeFlow (`bridges/weflow-bridge.mjs`), file watcher (`bridges/source-feed.mjs`), DingTalk, WeCom, WhatsApp, QQ, macOS iMessage, SMS forwarders |
+| **`manual`** | Direct browser / app import | On-demand import | ChatLab JSON exports, meeting transcripts, Quick Capture |
+
+---
+
+## Supported Platforms & Auth Methods
+
+| Platform | Placement | Recommended Connection | Compliance & Privacy Guardrails |
+| --- | --- | --- | --- |
+| **Gmail** | Cloud 24/7 | One-click Google OAuth2 + PKCE popup (`gmail.readonly`) | Strictly read-only; never alters unread flags; automatic `refresh_token` rotation |
+| **Outlook / M365** | Cloud 24/7 | One-click Microsoft Graph OAuth2 + PKCE (`Mail.Read`) | Works with personal Outlook/Hotmail and enterprise M365; strictly read-only |
+| **Universal IMAP** | Cloud 24/7 | Built-in presets (QQ, 163, iCloud, Gmail, Fastmail, Custom) + App Password | Uses `EXAMINE` and `BODY.PEEK[]` only — zero mailbox mutation |
+| **Feishu / Lark** | Cloud 24/7 | One-click OAuth2 + PKCE popup (CN & Global) or App ID/Secret WebSocket | Reads user chats/groups directly without adding bots to every group |
+| **Slack** | Cloud 24/7 | One-click OAuth v2 popup (`user_scope` read-only) or Socket Mode tokens | Supports token rotation; reads only channels you explicitly enable |
+| **Discord** | Cloud 24/7 | Official Bot OAuth2 install popup + Gateway | Official Bot API only (no ToS-violating self-bots); explicit channel scope |
+| **Telegram** | Cloud 24/7 | Official `@BotFather` Bot Token (`getUpdates` long polling) | Supports group monitoring and forwarded messages with original sender attribution |
+| **WeChat (Path A: ClawBot)** | Cloud 24/7 | Official WeChat QR code login (iLink API) | Zero third-party install; forward any chat, voice, or file to ClawBot for 24/7 ingestion |
+| **WeChat (Path B: Local WeFlow)** | Local Device / Bridge | User-installed open-source WeFlow (`http://127.0.0.1:5031` HTTP/SSE) | AnywhereAI never embeds WeFlow or touches WeChat databases directly; strictly loopback-only |
+| **Calendars** | Cloud 24/7 | Feishu Calendar v4 · CalDAV (`If-Match` / `412` conflict cards) · ICS (`304` + RRULE) | Two-way sync with SSRF/loopback protection |
+
+> **Explicit Scope Mandatory**: You cannot enable a source without selecting which exact contacts, groups, channels, or folders to monitor. Scope filtering is enforced **server-side** in Core so unselected messages are never stored or analyzed.
+
+---
+
+## How the Extraction & Triage Pipeline Works
+
+1. **Smart Windowing**: Incoming events per conversation/channel are grouped into coherent windows (triggered after **10 minutes of silence**, **50 messages**, or a meeting end).
+2. **Isolated Read-Only Monitor Bot**: Each window is processed in its own disposable worker session by the built-in **Monitor Bot**, which receives a cached Vault overview and reads your Markdown docs under **4-layer hard read-only isolation** (tool allowlist + `read-only` sandbox + pre-execute gate + 6-tool fail-closed MCP whitelist).
+3. **3-Way Candidate Triage**:
+   - **Document Patch / To-do / Calendar Event (`doc_patch` / `todo`)**: Routed through your source autonomy policy, then written cleanly through Core's 5-layer `commit()` pipeline with one-click Undo.
+   - **Actionable Task Escalation (`task_candidate`)**: Wakes your **Super Agent (Chief)**, which inspects full Vault context and either completes safe internal work directly, files a tracked to-do, or drafts a structured **Proposal** in your Inbox for your approval.
+   - **Noise (`window_skip`)**: Quietly archived without creating Inbox clutter.
+
+---
+
+## Graduated Autonomy Levels
+
+Configure autonomy per source in **Settings → Autonomy**:
+
+| Level | Behavior |
+| --- | --- |
+| **L1 — Ask every time** *(default)* | Every extracted note, task, or proposal lands in your Inbox for review (with one-click batch approval for low-risk items) |
+| **L2 — Auto-apply append-only** | Safe additions (appending a log line, adding a non-conflicting to-do) apply automatically with Undo receipts in Weekly Digest; modifications still ask |
+| **L3 — Auto-apply (explicit opt-in)** | Applies structured document updates automatically; `system/AGENTS.md`, `sealed/` documents, and any external side effects (sending emails, running scripts) remain permanently protected |
+
+For standalone headless bridging, see [bridges/README.md](../../bridges/README.md).

@@ -7,7 +7,7 @@
 //   node --experimental-strip-types run-sim.mjs --monitor-mode bot --concurrency 6 --resume --out results/bot-full
 //   node --experimental-strip-types run-sim.mjs --monitor-mode worker --stratified 64 --concurrency 6 --out results/worker-64
 //   node --experimental-strip-types run-sim.mjs --shard 1/4 --concurrency 4 --resume --out results/bot-full
-//   node --experimental-strip-types run-sim.mjs --persona p0-demo-user --concurrency 4
+//   node --experimental-strip-types run-sim.mjs --persona p1-indie-founder-eng --concurrency 4
 
 import { readFile, writeFile, readdir, mkdir, rename } from 'node:fs/promises'
 import { existsSync } from 'node:fs'

@@ -16,7 +16,7 @@ import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
 import { isBot, isProjectBotAgent } from '../../features/chat/botUi'
-import { buildPhoneProjectActions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
+import { agentDeviceLabel, buildPhoneProjectActions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
 import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { sessionTitle } from '../../features/chat/sessionTitle'
 import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
@@ -67,6 +67,9 @@ export function PhoneChatList({
   loading,
   projectsError,
   onRetryProjects,
+  sessionsError,
+  onRetrySessions,
+  online = true,
   onCreateProject,
   onPickProject,
 }: {
@@ -82,6 +85,9 @@ export function PhoneChatList({
   loading?: boolean
   projectsError?: string | null
   onRetryProjects?: () => void
+  sessionsError?: string | null
+  onRetrySessions?: () => void
+  online?: boolean
   onCreateProject?: () => void
   onPickProject?: (projectId: string) => void
 }) {
@@ -97,13 +103,14 @@ export function PhoneChatList({
         projects,
         sessions: active,
         agents: lookupAgents,
+        devices,
         filter,
         query: q,
         previews,
         projectBotIds,
         translateTitle: (raw) => sessionTitle(raw, t),
       }),
-    [projects, active, lookupAgents, filter, q, previews, projectBotIds, t],
+    [projects, active, lookupAgents, devices, filter, q, previews, projectBotIds, t],
   )
   const waitingAgent = (a: Agent) => active.some((s) => s.agentId === a.id && (s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0))
   const deviceOf = (a?: Agent) => (a?.deviceId ? devices.find((d) => d.id === a.deviceId) : undefined) ?? (a ? devices.find((d) => a.id.startsWith(d.id + ':')) : undefined)
@@ -134,15 +141,21 @@ export function PhoneChatList({
       </label>
       {!q && <div className="ph-agents" role="list" aria-label={t('chat.agents')}>
         {railAgents.map((a) => {
-          const offline = a.state === 'offline' || deviceOf(a)?.state === 'offline'
+          const dev = deviceOf(a)
+          const devState = dev ? dev.state : (a.state === 'offline' ? 'offline' : 'online')
+          const offline = a.state === 'offline' || devState === 'offline'
+          const bot = isBot(a)
+          const devLabel = agentDeviceLabel(a, devices)
+          const shortName = a.name.split(' · ').pop() || a.name
           return (
             <button key={a.id} type="button" role="listitem" className="ph-agent" onClick={() => onPickAgent(a)}
-              aria-label={`${a.name}${waitingAgent(a) ? ' · ' + t('chat.s.waiting') : ''}`}>
+              aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${waitingAgent(a) ? ' · ' + t('chat.s.waiting') : ''}`}>
               <span className={cx('ph-avatar', agentTone(a), waitingAgent(a) && 'is-waiting')}>
                 <AgentGlyph agent={a} size={24} />
-                <span className={cx('ph-presence', offline ? 'is-off' : a.state === 'working' ? 'is-busy' : 'is-on')} />
+                <span className={cx('ph-presence', offline ? 'is-off' : bot && a.state === 'working' ? 'is-busy' : 'is-on')} />
               </span>
-              <span className="ph-agent-name">{a.name.split(' · ').pop()}</span>
+              <span className="ph-agent-name">{shortName}</span>
+              {devLabel && <span className="ph-agent-device">{devLabel}</span>}
             </button>
           )
         })}
@@ -187,7 +200,18 @@ export function PhoneChatList({
           </div>
         </div>
       )}
-      {projectsError && (
+      {(sessionsError || (liveOn && !online)) && (
+        <div className="ph-list-conn" role="status" aria-live="polite">
+          <span className="ph-list-conn-copy">
+            <span className="ph-status-dot" />
+            <span>{sessionsError || t('live.conn.offline.hint')}</span>
+          </span>
+          {onRetrySessions && (
+            <Button size="sm" variant="ghost" onClick={onRetrySessions}>{t('live.conn.retry')}</Button>
+          )}
+        </div>
+      )}
+      {projectsError && !sessionsError && (
         <div className="ph-proj-err" role="alert">
           <span>{projectsError}</span>
           {onRetryProjects && (
@@ -234,7 +258,11 @@ export function PhoneChatList({
                       <span className="ph-proj-l1">
                         <b>{p.name}</b>
                         <span className="ph-proj-dev">
-                          {p.deviceOnline === false && <span className="ph-proj-off-dot" aria-hidden />}
+                          {p.deviceOnline === false
+                            ? <span className="ph-proj-off-dot" aria-hidden />
+                            : p.deviceOnline === true
+                              ? <span className="ph-proj-on-dot" aria-hidden />
+                              : null}
                           {row.deviceShortName}
                         </span>
                       </span>
@@ -252,10 +280,13 @@ export function PhoneChatList({
       <ul className="ph-sessions">
         {model.standaloneRows.map((s) => {
           const a = lookupAgents.find((x) => x.id === s.agentId)
+          const devLabel = a ? agentDeviceLabel(a, devices) : ''
+          const agentShort = a ? (a.name.split(' · ').pop() || a.name) : ''
+          const metaLabel = [agentShort, devLabel].filter(Boolean).join(' · ')
           const waiting = s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0
           const running = s.state === 'running'
           const status = waiting ? t('chat.s.waiting') : running ? t('chat.s.running') : ''
-          const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || a?.name || '')
+          const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || '')
           return (
             <li key={s.id}>
               <button type="button" className="ph-session chat-session-item" data-session={s.id} onClick={() => onPick(s.id)}>
@@ -265,10 +296,13 @@ export function PhoneChatList({
                     <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
                     <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
                   </span>
-                  <span className="ph-session-l2">
-                    <span className="ph-session-preview">{status && <em className={cx(waiting ? 'is-waiting' : 'is-running')}>{status}</em>}{status && ' · '}{preview}</span>
-                    {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
-                  </span>
+                  {metaLabel && <span className="ph-session-meta">{metaLabel}</span>}
+                  {(status || preview || unread[s.id]) && (
+                    <span className="ph-session-l2">
+                      <span className="ph-session-preview">{status && <em className={cx(waiting ? 'is-waiting' : 'is-running')}>{status}</em>}{status && preview && ' · '}{preview}</span>
+                      {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
+                    </span>
+                  )}
                 </span>
               </button>
             </li>
@@ -539,10 +573,10 @@ export function PhoneConvBar({ title, agent, onBack, actions }: {
   title: string; agent?: Agent; onBack: () => void
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
-  const t = useT(); const { devices } = useStore()
+  const t = useT(); const { devices, online } = useStore()
   const [sheet, setSheet] = useState(false)
   const device = agent ? (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':')) : undefined
-  const offline = agent?.state === 'offline' || device?.state === 'offline'
+  const offline = !online || agent?.state === 'offline' || device?.state === 'offline'
   const sub = agent ? [agent.name, isBot(agent) ? t('chat.bot.badge') : device?.name ?? agent.deviceName].filter(Boolean).join(' · ') : ''
   return (
     <header className="ph-conv-bar">

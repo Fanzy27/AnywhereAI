@@ -4,6 +4,7 @@
  *  Coming back online or to the foreground reconnects at once instead of waiting out the backoff. */
 import type { HubClient } from './client'
 import { fetchSseSource, type SseSource } from './stream'
+import { onNativeAppState } from '../native'
 export interface LibraryChange { seq: number; path: string; revision: number; body: string | null; lang: 'zh' | 'en'; updatedAt: number; changesetId: string; change: 'create' | 'update' | 'delete' | 'revert' }
 export interface LibrarySnapshot { asOfSeq: number; docs: { path: string; revision: number; body: string; lang: 'zh' | 'en'; updatedAt: number }[]; folders?: string[]; redirects?: Record<string, string> }
 export interface LibraryStreamOptions {
@@ -39,13 +40,29 @@ export class DocumentStream {
   private live = false
   private everLive = false
   private lastActivityAt = 0
+  private connectStartedAt = 0
   private cursor: number
   private attempt = 0
   private generation = 0
   private lane = Promise.resolve()
+  private offAppState: (() => void) | undefined
+  private netTimer: ReturnType<typeof setTimeout> | undefined
   private readonly onOnline = (): void => { this.kick(true) }
   private readonly onVisible = (): void => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && Date.now() - this.lastActivityAt > RESUME_MS) this.kick(true)
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') this.resumeFromForeground()
+  }
+  private resumeFromForeground(): void {
+    if (this.stopped) return
+    const inFlight = !this.live && !this.timer && Date.now() - this.connectStartedAt < 4_000
+    if (inFlight) return
+    if (!this.live || Date.now() - this.lastActivityAt > RESUME_MS) this.kick(true)
+  }
+  private readonly onNetChange = (): void => {
+    if (this.netTimer) clearTimeout(this.netTimer)
+    this.netTimer = setTimeout(() => {
+      this.netTimer = undefined
+      if (!this.stopped && (!this.live || Date.now() - this.lastActivityAt > 5_000)) this.kick(true)
+    }, 350)
   }
   constructor(private o: LibraryStreamOptions) { this.cursor = o.after }
   start(): void {
@@ -54,6 +71,11 @@ export class DocumentStream {
     this.lastActivityAt = Date.now()
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('online', this.onOnline)
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisible)
+    this.offAppState = onNativeAppState((active) => {
+      if (active) this.resumeFromForeground()
+    })
+    const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined
+    if (conn && typeof conn.addEventListener === 'function') conn.addEventListener('change', this.onNetChange)
     void this.connect()
   }
   setCursor(seq: number, allowReset = false): void {
@@ -100,6 +122,7 @@ export class DocumentStream {
   private async connect(): Promise<void> {
     const gen = ++this.generation
     this.live = false
+    this.connectStartedAt = Date.now()
     this.lastActivityAt = Date.now()
     this.clearWatchdog()
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
@@ -177,8 +200,13 @@ export class DocumentStream {
     this.stopped = true; this.live = false; this.generation++; this.clearWatchdog(); this.source?.close(); this.source = undefined
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    if (this.netTimer) clearTimeout(this.netTimer)
+    this.netTimer = undefined
+    this.offAppState?.(); this.offAppState = undefined
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('online', this.onOnline)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisible)
+    const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined
+    if (conn && typeof conn.removeEventListener === 'function') conn.removeEventListener('change', this.onNetChange)
   }
   get after(): number { return this.cursor }
 }

@@ -11,6 +11,7 @@ import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { Button, Check_, cx } from '../../ui'
+import { TodoSessionChip } from '../../features/todo-launch/TodoSessionChip'
 import { parseFrontmatter } from './validate'
 import { fenceClose, fenceOpen } from '../../lib/mdCore'
 
@@ -21,6 +22,10 @@ export interface MdCtx {
   docPath?: string
   /** Open the TodoDetailSheet for a task item directly from the Docs page / QueryBlock. */
   onOpenTodoDetail?: (todo: TodoItem) => void
+  /** Launch a todo directly into an agent session (opens TodoLaunchPopover). */
+  onStartTodo?: (todo: TodoItem) => void
+  /** Jump to the live chat session bound to a todo. */
+  onOpenTodoSession?: (sessionId: string) => void
   /** Provided only in reading mode: removes the lines an agent wrote. */
   onUndoAgent?: (from: number, to: number, agent: string) => void
 }
@@ -253,6 +258,14 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
               )}
               {x.due && <span className={cx('docs-due', x.due < today && !x.done && 'is-late')}>{x.due.slice(5)}</span>}
               {x.by === 'agent' && <AiMark size={12} className="docs-agent-ic" aria-label={t('common.agent')} />}
+              {(ctx?.onStartTodo || ctx?.onOpenTodoSession) && (
+                <TodoSessionChip
+                  todo={x}
+                  onStart={!x.done && ctx?.onStartTodo ? () => ctx.onStartTodo!(x) : undefined}
+                  onOpenSession={ctx?.onOpenTodoSession}
+                  className="docs-todo-chip"
+                />
+              )}
             </li>
           )
         })}
@@ -319,6 +332,14 @@ export function MdBlocks({ blocks, ctx, live }: { blocks: Block[]; ctx: MdCtx; l
                     <button type="button" className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')} onClick={() => ctx.onOpenTodoDetail!(matchedTodo)} aria-label={t('todoDetail.open', { text: matchedTodo.text })} title={t('todoDetail.title')}>
                       <FileText size={13} aria-hidden />
                     </button>
+                  )}
+                  {matchedTodo && (ctx.onStartTodo || ctx.onOpenTodoSession) && (
+                    <TodoSessionChip
+                      todo={matchedTodo}
+                      onStart={!matchedTodo.done && ctx.onStartTodo ? () => ctx.onStartTodo!(matchedTodo) : undefined}
+                      onOpenSession={ctx.onOpenTodoSession}
+                      className="docs-todo-chip"
+                    />
                   )}
                 </>
               )

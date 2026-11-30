@@ -46,7 +46,17 @@ export function backoffMs(attempt: number, random: () => number, base = 250, cap
 
 export class HubClient {
   private readonly o: Required<Pick<ClientOptions, 'retries' | 'timeoutMs'>> & ClientOptions
+  private readonly reachableListeners = new Set<() => void>()
   constructor(o: ClientOptions) { this.o = { retries: 2, timeoutMs: 15_000, ...o } }
+
+  /** Subscribe to successful HTTP responses from the hub (proves transport reachability so an offline SSE mux can wake immediately). */
+  onReachable(fn: () => void): () => void {
+    this.reachableListeners.add(fn)
+    return () => { this.reachableListeners.delete(fn) }
+  }
+  private emitReachable(): void {
+    for (const fn of this.reachableListeners) { try { fn() } catch { /* isolate listener */ } }
+  }
 
   /** Base URL + token of the current config, or throws E_UNAUTHENTICATED when none is set. */
   private cfg(): { url: string; token: string } {
@@ -83,6 +93,7 @@ export class HubClient {
         if (o.auth !== false) headers.authorization = `Bearer ${token}`
         if (o.body !== undefined) headers['content-type'] = 'application/json'
         const res = await f(this.urlOf(path, o.query), { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: ctl.signal, cache: 'no-store' })
+        if (res.status > 0 && res.status < 500) this.emitReachable()
         let json: unknown = null
         const text = await res.text()
         if (text) { try { json = JSON.parse(text) } catch { json = null } }

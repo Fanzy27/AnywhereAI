@@ -5,7 +5,7 @@
  * switch paid snapshot → (maybe history) → stream-ticket → SSE subscribe, so the UI sat on "connecting" for 1–1.5 s.
  * With one mux the switch is a local operation: the session cache (features/live/sessionStore.ts) paints instantly and
  * this stream keeps it current. Mirrors DSH's single `$events` mux + client store design (deepseek-harness,
- * packages/client/connection, packages/client/store; MIT) — see docs/backend/bugfix-round-2026-11-22.md.
+ * packages/client/connection, packages/client/store; MIT) — see NOTICE.
  *
  * Protocol notes (server: `GET /api/v1/client/events`, client token via `Authorization`, no ticket):
  *  - Frames are protocol `StreamMsg`s: `event` / `meta` / `queue` / `reset` / `snapshot_required` / `device_presence` / `inbox_changed` / `closing`.
@@ -19,6 +19,7 @@ import { hubClient } from './index'
 import { ApiError, AUTH_CODES, backoffMs, isApiError } from './client'
 import { openFetchSse, type SseSource } from './stream'
 import { loadProtocol, type Protocol, type StreamMsg } from './protocol'
+import { onNativeAppState } from '../native'
 
 export type ClientStreamState = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline' | 'auth'
 
@@ -71,7 +72,11 @@ const FRAME_TYPES = [
   'project_status_updated',
   'closing',
 ] as const
-const OFFLINE_AFTER = 3
+const OFFLINE_AFTER = 5
+const CONNECT_TIMEOUT_MS = 12_000
+/** Hub sends `: ka` every 15s; 45s of complete silence on an allegedly live mux means a half-open mobile socket. */
+const STALL_MS = 45_000
+const MAX_BACKOFF_MS = 6_000
 
 /** Session id of a mux frame (the per-session stream used to imply it; the mux must carry it in the payload). */
 export function sessionIdOf(m: StreamMsg): string | undefined {
@@ -102,10 +107,13 @@ export class ClientEventStream {
   private readonly resetListeners = new Set<ResetListener>()
   private readonly waiters: (() => void)[] = []
   private readonly openSse: typeof openFetchSse
+  private readonly connectTimeoutMs: number
+  private readonly staleTimeoutMs: number
   private proto: Protocol | null = null
   private protoPromise: Promise<Protocol> | null = null
   private source: SseSource | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
+  private watchdog: ReturnType<typeof setTimeout> | null = null
   private attempt = 0
   private everLive = false
   private stopped = true
@@ -113,9 +121,12 @@ export class ClientEventStream {
   private epoch = 0
   private hub: HubConfig | null = null
   private lastEventId: string | null = null
+  private connectStartedAt = 0
 
-  constructor(opts?: { openSse?: typeof openFetchSse }) {
+  constructor(opts?: { openSse?: typeof openFetchSse; connectTimeoutMs?: number; staleTimeoutMs?: number }) {
     this.openSse = opts?.openSse ?? openFetchSse
+    this.connectTimeoutMs = opts?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    this.staleTimeoutMs = opts?.staleTimeoutMs ?? STALL_MS
   }
 
   /** Current replay cursor (`Last-Event-ID`). */
@@ -134,6 +145,7 @@ export class ClientEventStream {
     this.stopped = true
     this.epoch++
     this.clearTimer()
+    this.clearWatchdog()
     this.closeSource()
     this.lastEventId = null
     this.setState('idle')
@@ -145,15 +157,26 @@ export class ClientEventStream {
     this.paused = true
     this.epoch++
     this.clearTimer()
+    this.clearWatchdog()
     this.closeSource()
   }
 
-  /** Page visible again: reconnect immediately when we were live before. */
+  /** Page visible again: reconnect immediately when paused, offline, or silently stale across mobile sleep. */
   resume(): void {
-    if (this.stopped || !this.paused) return
-    this.paused = false
-    this.attempt = 0
-    void this.connect()
+    if (this.stopped) return
+    if (this.paused) {
+      this.paused = false
+      this.attempt = 0
+      void this.connect()
+      return
+    }
+    // visibilitychange + window.focus + Capacitor appStateChange fire together in a <100ms burst on mobile resume;
+    // coalesce into the already in-flight handshake instead of aborting and reopening the socket.
+    const inFlight = this.timer === null && (this.state === 'connecting' || this.state === 'reconnecting') && Date.now() - this.connectStartedAt < 4_000
+    if (inFlight) return
+    if (this.state !== 'live' || Date.now() - (this.lastActivityAt ?? 0) > 20_000) {
+      this.kick()
+    }
   }
 
   /** Credentials changed (settings save / logout): rebuild with the new hub, forget the old generation. */
@@ -161,6 +184,7 @@ export class ClientEventStream {
     this.epoch++
     this.closeSource()
     this.clearTimer()
+    this.clearWatchdog()
     this.attempt = 0
     this.everLive = false
     this.lastEventId = null
@@ -177,7 +201,24 @@ export class ClientEventStream {
     this.paused = false
     this.attempt = 0
     this.clearTimer()
+    this.clearWatchdog()
     void this.connect()
+  }
+
+  /** Called when a REST request succeeds against the hub: wake immediately if the mux was offline or waiting on backoff. */
+  notifyReachable(): void {
+    if (this.stopped || this.paused) return
+    if (this.state === 'offline' || (this.state === 'reconnecting' && this.timer !== null)) {
+      this.kick()
+    }
+  }
+
+  /** Called when the mobile network interface changes (Wi-Fi <-> 5G, VPN toggle) so dead sockets reopen without waiting. */
+  onNetworkChange(): void {
+    if (this.stopped || this.paused) return
+    if (this.state !== 'live' || Date.now() - (this.lastActivityAt ?? 0) > 5_000) {
+      this.kick()
+    }
   }
 
   /** Resolves once the mux is live (used by prefetch / tests); never rejects. */
@@ -211,6 +252,25 @@ export class ClientEventStream {
   private clearTimer(): void {
     if (this.timer !== null) { clearTimeout(this.timer); this.timer = null }
   }
+  private clearWatchdog(): void {
+    if (this.watchdog !== null) { clearTimeout(this.watchdog); this.watchdog = null }
+  }
+  private armWatchdog(epoch: number): void {
+    this.clearWatchdog()
+    if (this.stopped || this.paused || epoch !== this.epoch || this.staleTimeoutMs <= 0) return
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null
+      if (!this.stopped && !this.paused && epoch === this.epoch) {
+        this.fail(undefined, 0, true)
+      }
+    }, this.staleTimeoutMs)
+    ;(this.watchdog as unknown as { unref?: () => void }).unref?.()
+  }
+  private touch(epoch: number): void {
+    if (this.stopped || this.paused || epoch !== this.epoch) return
+    this.lastActivityAt = Date.now()
+    if (this.state === 'live') this.armWatchdog(epoch)
+  }
   private closeSource(): void { const s = this.source; this.source = null; if (s) { s.onopen = null; s.onerror = null; try { s.close() } catch { /* already closed */ } } }
 
   private async protocol(): Promise<Protocol> {
@@ -223,15 +283,20 @@ export class ClientEventStream {
   private async connect(): Promise<void> {
     if (this.stopped || this.paused) return
     const epoch = ++this.epoch
+    this.connectStartedAt = Date.now()
     this.closeSource()
+    this.clearWatchdog()
     this.setState(this.everLive || this.attempt > 0 ? 'reconnecting' : 'connecting')
     let url = ''
     let token = ''
+    const cursor = this.lastEventId && /^(0|[1-9][0-9]{0,15})$/.test(this.lastEventId) ? this.lastEventId : undefined
     try {
       this.hub = getHub()
       if (!this.hub) { this.stopped = true; this.setState('idle'); return }
       token = hubClient.connection().token
-      url = hubClient.urlOf('/api/v1/client/events')
+      // Pass replay cursor via `?after=` instead of `Last-Event-ID` header: cross-origin WebViews (Capacitor/Electron)
+      // would otherwise fail CORS preflight against servers whose Access-Control-Allow-Headers lacks `last-event-id`.
+      url = hubClient.urlOf('/api/v1/client/events', cursor ? { after: cursor } : undefined)
       await this.protocol()
     } catch (e) {
       if (!this.stopped && epoch === this.epoch) this.fail(isApiError(e) ? e : undefined)
@@ -240,14 +305,15 @@ export class ClientEventStream {
     if (this.stopped || this.paused || epoch !== this.epoch) return
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
-      ...(this.lastEventId ? { 'last-event-id': this.lastEventId } : {}),
     }
     const h = await this.openSse(url, {
       headers,
-      onActivity: () => { if (epoch === this.epoch) this.lastActivityAt = Date.now() },
+      connectTimeoutMs: this.connectTimeoutMs,
+      onActivity: () => this.touch(epoch),
     })
     if (this.stopped || this.paused || epoch !== this.epoch) { h.close(); return }
     if (!h.ok) {
+      if (h.status === 400 && cursor) this.lastEventId = null
       const auth = h.status === 401 || h.status === 403
       this.fail(auth ? new ApiError('E_UNAUTHENTICATED', 'the hub rejected the client token', h.status) : undefined, h.status)
       return
@@ -264,6 +330,7 @@ export class ClientEventStream {
     this.liveAt = Date.now()
     this.lastActivityAt = this.liveAt
     this.setState('live')
+    this.armWatchdog(epoch)
   }
 
   private emitReset(seq?: number): void {
@@ -271,7 +338,7 @@ export class ClientEventStream {
   }
 
   private async handle(type: string, data: string | undefined, lastEventId?: string): Promise<void> {
-    this.lastActivityAt = Date.now()
+    this.touch(this.epoch)
     const cleanId = lastEventId?.trim()
     if (cleanId) this.lastEventId = cleanId
     let raw: unknown
@@ -340,12 +407,14 @@ export class ClientEventStream {
 
   private fail(error?: ApiError, status = 0, immediate = false): void {
     if (this.stopped || this.paused) return
+    this.clearWatchdog()
     this.closeSource()
     if (error && AUTH_CODES.has(error.code)) { this.stopped = true; this.setState('auth', error); return }
     this.attempt++
     this.setState(this.attempt >= OFFLINE_AFTER ? 'offline' : 'reconnecting', error ?? (status ? new ApiError('E_NETWORK', `hub unreachable (${String(status)})`, status) : undefined))
-    const delay = immediate ? 0 : backoffMs(this.attempt - 1, Math.random, 400, 15_000)
+    const delay = immediate ? 0 : backoffMs(this.attempt - 1, Math.random, 400, MAX_BACKOFF_MS)
     this.timer = setTimeout(() => { this.timer = null; void this.connect() }, delay)
+    ;(this.timer as unknown as { unref?: () => void }).unref?.()
   }
 }
 
@@ -359,7 +428,21 @@ function bindVisibility(): void {
   visibilityBound = true
   const on = (): void => { if (document.visibilityState === 'hidden') singleton?.pause(); else singleton?.resume() }
   document.addEventListener('visibilitychange', on)
-  if (typeof window !== 'undefined') window.addEventListener('online', () => singleton?.kick())
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', () => singleton?.kick())
+    window.addEventListener('focus', () => singleton?.resume())
+  }
+  onNativeAppState((active) => { if (active) singleton?.resume(); else singleton?.pause() })
+  // Android Chromium WebView: `navigator.connection` fires `change` on Wi-Fi <-> 5G and VPN toggles even when `online` does not.
+  const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: EventTarget }).connection : undefined
+  if (conn && typeof conn.addEventListener === 'function') {
+    let netTimer: ReturnType<typeof setTimeout> | null = null
+    conn.addEventListener('change', () => {
+      if (netTimer !== null) clearTimeout(netTimer)
+      netTimer = setTimeout(() => { netTimer = null; singleton?.onNetworkChange() }, 350)
+    })
+  }
+  hubClient.onReachable(() => singleton?.notifyReachable())
 }
 
 /**

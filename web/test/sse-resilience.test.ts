@@ -133,6 +133,7 @@ test('ClientEventStream: tracks Last-Event-ID on reconnect and dispatches global
     stream.start()
     await flush()
     assert.equal(attempts.length, 1)
+    assert.equal(attempts[0]!.url, 'http://hub.test/api/v1/client/events')
     assert.equal(attempts[0]!.headers?.['last-event-id'], undefined)
 
     // Deliver inbox_changed with id=42 -> updates lastEventId
@@ -140,11 +141,12 @@ test('ClientEventStream: tracks Last-Event-ID on reconnect and dispatches global
     await flush()
     assert.equal(stream.cursor, '42')
 
-    // Reconnect sends Last-Event-ID: 42
+    // Reconnect sends ?after=42 (avoids CORS preflight failure on cross-origin mobile/desktop WebViews)
     stream.kick()
     await flush()
     assert.equal(attempts.length, 2)
-    assert.equal(attempts[1]!.headers?.['last-event-id'], '42')
+    assert.equal(attempts[1]!.url, 'http://hub.test/api/v1/client/events?after=42')
+    assert.equal(attempts[1]!.headers?.['last-event-id'], undefined)
 
     // Global reset (no sessionId) is NOT dropped
     attempts[1]!.src.emit('reset', { type: 'reset', resetSeq: 12 })
@@ -162,6 +164,15 @@ test('ClientEventStream: tracks Last-Event-ID on reconnect and dispatches global
     await flush()
     assert.deepEqual(frames, ['reset:se_9'])
     assert.equal(stream.cursor, '43')
+
+    // Burst resume() calls (visibilitychange + focus + Capacitor appStateChange on Android) must coalesce into 1 connect
+    stream.pause()
+    stream.resume()
+    stream.resume()
+    stream.resume()
+    await flush()
+    assert.equal(attempts.length, 3, 'burst resume() calls must not abort & duplicate in-flight SSE reconnect')
+    assert.equal(attempts[2]!.url, 'http://hub.test/api/v1/client/events?after=43')
 
     stream.stop()
   } finally {

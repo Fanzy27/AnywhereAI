@@ -1129,3 +1129,124 @@ test('M5 regression: TaskProposalCard falls back from stale project_bot target t
   assert.ok(zeroCli.includes('绑定设备暂无可用 CLI Agent'), 'downgraded plain project with 0 CLIs shows missingBoundCli warning')
   assert.match(zeroCli, /<button[^>]*disabled=""[^>]*>批准并派活<\/button>/, 'downgraded plain project with 0 CLIs disables Approve')
 })
+
+test('todo-launch regressions: project-scoped attach/resume isolation, device-bot cwd lock, and Docs Start buttons', async () => {
+  const core = await loadTs<{
+    isExecAgentKind: (kind?: string) => boolean
+    resolveLaunchPreview: (ctx: unknown, todo: unknown, override?: unknown) => {
+      agent?: { id: string }
+      mode: string
+      cwd: string
+      cwdLockedRoot?: string
+      boundSession?: { id: string }
+      attachable: { id: string }[]
+    }
+  }>('src/lib/todoLaunchCore.ts')
+
+  const projectA = {
+    id: 'prj_a', name: 'Project A', slug: 'project-a', description: '', status: 'active',
+    deviceId: 'dev_mac', deviceName: 'MacBook Pro', deviceOnline: true, rootPath: '/Users/dev/ProjectA',
+    docPath: 'projects/project-a', hasBot: false, botAgentId: null, botDeviceId: null, botSessionId: null,
+    defaultAgentId: 'dsh', defaultPermission: 'write', defaultModel: null, defaultEffort: null,
+    routingHint: '', autonomyMode: 'auto_low_risk', statusSummary: '', statusMeta: {},
+    createdAt: 1, updatedAt: 100, archivedAt: null,
+  }
+  const devices = [
+    { id: 'dev_mac', name: 'MacBook Pro', platform: 'macos', state: 'online', active: true, lastSeen: '2026-11-30T10:00:00Z', tools: [] },
+  ]
+  const agents = [
+    { id: 'dev_mac:dsh', name: 'DSH', role: 'Device Agent', kind: 'device-bot', deviceId: 'dev_mac', state: 'idle', model: 'sonnet', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    { id: 'dev_mac:claude', name: 'Claude Code', role: 'CLI', kind: 'cli', deviceId: 'dev_mac', state: 'idle', model: 'sonnet', tokensToday: 0, docScope: { read: '*', write: '*' } },
+  ]
+  const sessions = [
+    { id: 'ses_same', agentId: 'dev_mac:claude', title: 'Same project', cwd: '/Users/dev/ProjectA/web', projectId: 'prj_a', state: 'idle', startedBy: 'you', writes: true, engineRef: 'eng_same', lastAt: '2026-11-30T10:00:00Z' },
+    { id: 'ses_other', agentId: 'dev_mac:claude', title: 'Other project', cwd: '/Users/dev/ProjectB', projectId: 'prj_b', state: 'idle', startedBy: 'you', writes: true, engineRef: 'eng_other', lastAt: '2026-11-30T10:01:00Z' },
+    { id: 'ses_unbound', agentId: 'dev_mac:claude', title: 'Unbound session', cwd: '/Users/dev/Scratch', projectId: null, state: 'idle', startedBy: 'you', writes: true, engineRef: 'eng_unbound', lastAt: '2026-11-30T10:02:00Z' },
+  ]
+  const todo = {
+    id: 'td_iso', text: 'Ship feature', done: false, project: 'project-a',
+    sessionIds: ['ses_other', 'ses_unbound'],
+    doc: { path: 'projects/project-a', line: 5 },
+  }
+
+  // 1. device-bot execution agent automatically receives project rootPath & lock
+  assert.equal(core.isExecAgentKind('cli'), true)
+  assert.equal(core.isExecAgentKind('device-bot'), true)
+  assert.equal(core.isExecAgentKind('server-bot'), false)
+  const dshPreview = core.resolveLaunchPreview({ agents, devices, sessions, todos: [todo], projects: [projectA] }, todo, { agentId: 'dev_mac:dsh' })
+  assert.equal(dshPreview.agent?.id, 'dev_mac:dsh')
+  assert.equal(dshPreview.cwd, '/Users/dev/ProjectA')
+  assert.equal(dshPreview.cwdLockedRoot, '/Users/dev/ProjectA')
+
+  // 2. attachable & boundSession strictly exclude cross-project and unbound sessions
+  const claudePreview = core.resolveLaunchPreview({ agents, devices, sessions, todos: [todo], projects: [projectA] }, todo, { agentId: 'dev_mac:claude' })
+  assert.equal(claudePreview.boundSession, undefined, 'cross-project / unbound historical sessions must not become boundSession')
+  assert.equal(claudePreview.mode, 'new', 'must not auto-resume a session from another project')
+  assert.deepEqual(claudePreview.attachable.map((s) => s.id), ['ses_same'], 'attachable must only include sessions belonging to the bound project')
+
+  // Explicit cross-project sessionId override is ignored
+  const crossAttach = core.resolveLaunchPreview({ agents, devices, sessions, todos: [todo], projects: [projectA] }, todo, { agentId: 'dev_mac:claude', sessionId: 'ses_other' })
+  assert.equal(crossAttach.mode, 'new')
+
+  // 3. TodoLaunchPopover uses isExecAgentKind (covers both cli and device-bot) and renders workdir input
+  const popSrc = readFileSync(join(WEB, 'src/features/todo-launch/TodoLaunchPopover.tsx'), 'utf8')
+  assert.ok(popSrc.includes('isExecAgentKind(pv.agent?.kind)'), 'TodoLaunchPopover must treat device-bot execution agents identically to cli for workdir lock')
+  assert.equal(popSrc.includes("pv.agent?.kind === 'cli'"), false, 'TodoLaunchPopover must not hardcode cli-only workdir visibility')
+
+  // 4. Docs Markdown & QueryBlock render Start buttons for open project todos and omit Start on completed todos
+  const seededMod = await loadInlineTsx<{ renderIndexedDoc: () => { html: string; openCount: number; doneCount: number } }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { Markdown } from './src/pages/docs/markdown.tsx'
+    import { StoreProvider, useStore } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+    import { BODIES } from './src/pages/docs/data.ts'
+
+    let captured = { openCount: 0, doneCount: 0 }
+    function Inner() {
+      const { todos } = useStore()
+      const projDoc = Object.keys(BODIES.zh).find((p) => p.startsWith('projects/') && todos.some((t) => t.doc?.path === p && !t.done))
+      if (!projDoc) throw new Error('no demo project doc with open todo')
+      const body = BODIES.zh[projDoc] + '\\n\\n\`\`\`query\\ntasks project=self\\n\`\`\`\\n'
+      const openTodos = todos.filter((t) => t.doc?.path === projDoc && !t.done)
+      const doneTodos = todos.filter((t) => t.doc?.path === projDoc && t.done)
+      captured = { openCount: openTodos.length, doneCount: doneTodos.length }
+      return (
+        <Markdown
+          body={body}
+          ctx={{
+            resolve: () => null,
+            open: () => {},
+            docPath: projDoc,
+            onOpenTodoDetail: () => {},
+            onStartTodo: () => {},
+            onOpenTodoSession: () => {},
+          }}
+        />
+      )
+    }
+
+    export function renderIndexedDoc() {
+      const html = renderToStaticMarkup(
+        <StoreProvider>
+          <I18nProvider lang="zh">
+            <Inner />
+          </I18nProvider>
+        </StoreProvider>
+      )
+      return { html, ...captured }
+    }
+  `)
+  const { html: docHtml, openCount } = seededMod.renderIndexedDoc()
+  assert.ok(openCount >= 1, 'demo project doc should have at least one open todo')
+  assert.ok(docHtml.includes('docs-todo-chip'), 'project doc task lines and query blocks must render TodoSessionChip')
+  assert.ok(docHtml.includes('tl-start docs-todo-chip') || docHtml.includes('tl-chip'), 'open project todos render Start or active session chip')
+  assert.ok(docHtml.includes('docs-query-list'), 'QueryBlock renders project todos')
+  // Every done task list item must NOT contain a Start button
+  const doneItems = [...docHtml.matchAll(/<li[^>]*class="[^"]*is-task[^"]*"[^>]*>[\s\S]*?<\/li>/g)]
+    .map((m) => m[0])
+    .filter((li) => li.includes('docs-struck'))
+  for (const li of doneItems) {
+    assert.equal(li.includes('tl-start'), false, 'completed todo list item must not render Start button')
+  }
+})

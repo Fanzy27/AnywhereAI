@@ -499,16 +499,15 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       )).rows.map((r) => r.tool)
       assert.deepEqual(polRows, [...PROJECT_BOT_TOOLS].sort())
 
-      // Verify McpRegistryService rejects binding MCP server to Project Bot, while userBotId succeeds
+      // Verify McpRegistryService allows explicit MCP binding to both Project Bot and user Bot
       const mcpSrv = (await env.http('POST', '/api/v1/mcp-servers', {
         body: { slug: 'srv-one', name: 'Srv One', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' },
       })).body.server
       const bindProjBot = await env.http('PUT', `/api/v1/mcp-servers/${mcpSrv.id}/bindings/${bot1Id}`, {
         body: { enabled: true },
       })
-      assert.equal(bindProjBot.status, 403)
-      assert.equal(bindProjBot.body.error.code, 'E_FORBIDDEN')
-      assert.equal(await env.core.mcp.isAgentEligibleForMcp(bot1Id), false)
+      assert.equal(bindProjBot.status, 200, JSON.stringify(bindProjBot.body))
+      assert.equal(await env.core.mcp.isAgentEligibleForMcp(bot1Id), true)
 
       const bindUserBot = await env.http('PUT', `/api/v1/mcp-servers/${mcpSrv.id}/bindings/${userBotId}`, {
         body: { enabled: true },
@@ -931,7 +930,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
         assert.equal(collectAttachRes.body.error.code, 'E_FORBIDDEN')
       }
 
-      // McpSyncService excludes active Project Bot even when AgentDecl omits role & projectId
+      // McpSyncService & MCP bindings support active Project Bots while still excluding built-in workers
       const userBotRes = await env.http('POST', '/api/v1/bots', { body: { name: 'User Bot' } })
       assert.equal(userBotRes.status, 201)
       const userBotId = userBotRes.body.agent.id as string
@@ -941,13 +940,53 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
           superDecl('chief', 'Anywhere'),
           { ...botDecl(projectBotId, 'Edge Proj 管家'), role: undefined },
           { ...botDecl(userBotId, 'User Bot'), role: undefined },
+          { ...botDecl('ag_monitor', '监控员'), role: undefined },
+          { ...botDecl('ag_reporter', '报告员'), role: undefined },
         ],
       }, { force: true })
+
+      const mcpSrvRes = await env.http('POST', '/api/v1/mcp-servers', {
+        body: {
+          slug: 'linear-proj',
+          name: 'Linear Project',
+          transport: 'streamable-http',
+          url: 'https://mcp.linear.app/mcp',
+          authType: 'none',
+        },
+      })
+      assert.equal(mcpSrvRes.status, 201, JSON.stringify(mcpSrvRes.body))
+      const mcpSrvId = mcpSrvRes.body.server.id as string
+
+      const bindProjRes = await env.http('PUT', `/api/v1/mcp-servers/${mcpSrvId}/bindings/${projectBotId}`, {
+        body: { enabled: true, allowedTools: ['list_issues'] },
+      })
+      assert.equal(bindProjRes.status, 200, JSON.stringify(bindProjRes.body))
+
+      const bindMonRes = await env.http('PUT', `/api/v1/mcp-servers/${mcpSrvId}/bindings/ag_monitor`, {
+        body: { enabled: true },
+      })
+      assert.equal(bindMonRes.status, 403)
+      assert.equal(bindMonRes.body.error.code, 'E_FORBIDDEN')
 
       const syncPayload = await env.core.mcpSync.buildNodeSyncPayloadForDevice(hostPair.deviceId)
       assert.ok('chief' in syncPayload.agents)
       assert.ok(userBotId in syncPayload.agents)
-      assert.equal(projectBotId in syncPayload.agents, false, 'active Project Bot without role must be excluded from node.mcp.sync')
+      assert.ok(projectBotId in syncPayload.agents, 'active Project Bot must be included in node.mcp.sync')
+      assert.equal(syncPayload.agents[projectBotId]!.length, 1)
+      assert.equal(syncPayload.agents[projectBotId]![0]!.slug, 'linear-proj')
+      assert.deepEqual(syncPayload.agents[projectBotId]![0]!.allowedTools, ['list_issues'])
+      assert.equal('ag_monitor' in syncPayload.agents, false, 'monitor bot must remain excluded from node.mcp.sync')
+      assert.equal('ag_reporter' in syncPayload.agents, false, 'reporter bot must remain excluded from node.mcp.sync')
+
+      // Disabling the Project Bot cleans up its MCP bindings
+      const disableBotRes = await env.http('POST', `/api/v1/projects/${prj.id}/bot`, {
+        body: { enabled: false },
+      })
+      assert.equal(disableBotRes.status, 200)
+      const leftoverBindings = (
+        await env.db.query<{ agent_id: string }>(`SELECT agent_id FROM mcp_agent_bindings WHERE agent_id = $1`, [projectBotId])
+      ).rows
+      assert.equal(leftoverBindings.length, 0, 'disabling Project Bot must clean up mcp_agent_bindings')
 
       hostDev.close()
       execDev.close()
@@ -1567,6 +1606,122 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       }
 
       dev.close()
+    } finally {
+      await env.close()
+    }
+  })
+
+  test('two-device managed project create (dev + separate Super Agent host, create_template, codex) and structured error reasons', async () => {
+    const env = await makeEnv()
+    try {
+      // Unknown route returns 404 E_NOT_FOUND with structured reason and stripped query string
+      const missingRoute = await env.http('POST', '/api/v1/does-not-exist?ticket=secret')
+      assert.equal(missingRoute.status, 404)
+      assert.equal(missingRoute.body.error.code, 'E_NOT_FOUND')
+      assert.equal(missingRoute.body.error.message, 'no such route')
+      assert.deepEqual(missingRoute.body.error.details, {
+        reason: 'no_such_route',
+        method: 'POST',
+        path: '/api/v1/does-not-exist',
+      })
+
+      // Execution device (my-mac) with DSH, Claude Code, Codex (no super agent)
+      const macPair = await env.pairDevice('my-mac')
+      const macDev = new TestDevice(env, macPair.token, 'my-mac')
+      macDev.agents = [
+        cliDecl('dsh', 'DSH'),
+        cliDecl('claude', 'Claude Code'),
+        cliDecl('codex', 'Codex'),
+      ]
+      wireDeviceHandlers(macDev)
+      await macDev.connect()
+      await macDev.upsertSession('ses_anywhere_existing', { agentId: 'codex', cwd: '/Users/alice/data/AnywhereAI' })
+
+      // Before Super Agent host is online, enableBot returns E_NO_AGENT with reason=no_bot_host
+      const noHostRes = await env.http('POST', '/api/v1/projects', {
+        body: {
+          name: 'AnywhereAI',
+          deviceId: macPair.deviceId,
+          rootPath: '/Users/alice/data/AnywhereAI',
+          enableBot: true,
+          collectExisting: true,
+          defaultPermission: 'write',
+          autonomyMode: 'auto_low_risk',
+          defaultAgentId: 'codex',
+          botName: 'AnywhereAI 管家',
+          botColor: '#D97757',
+          docMode: 'create_template',
+          docPath: 'projects/anywhereai',
+        },
+      })
+      assert.equal(noHostRes.status, 404, JSON.stringify(noHostRes.body))
+      assert.equal(noHostRes.body.error.code, 'E_NO_AGENT')
+      assert.equal(noHostRes.body.error.details?.reason, 'no_bot_host')
+
+      // Connect separate Super Agent host device and record exact node.bot.create payload
+      const chiefPair = await env.pairDevice('AnywhereAI Super Agent')
+      const chiefDev = new TestDevice(env, chiefPair.token, 'AnywhereAI Super Agent')
+      chiefDev.agents = [superDecl('chief', 'Anywhere')]
+      wireDeviceHandlers(chiefDev, { nextBotId: () => 'bot_anywhere_keeper' })
+      const botCreatePayloads: any[] = []
+      const origCreate = chiefDev.handlers.get('node.bot.create')!
+      chiefDev.handlers.set('node.bot.create', (p: any) => {
+        botCreatePayloads.push(p)
+        return origCreate(p)
+      })
+      await chiefDev.connect()
+
+      // Now creating the exact project (even with execution agent Codex defaultModel/defaultEffort) succeeds cleanly
+      // and must NOT forward Codex's model/effort to DS-Bot node.bot.create
+      const okRes = await env.http('POST', '/api/v1/projects', {
+        body: {
+          name: 'AnywhereAI',
+          deviceId: macPair.deviceId,
+          rootPath: '/Users/alice/data/AnywhereAI',
+          enableBot: true,
+          collectExisting: true,
+          defaultPermission: 'write',
+          autonomyMode: 'auto_low_risk',
+          defaultAgentId: 'codex',
+          defaultModel: 'gpt-5.4',
+          defaultEffort: 'xhigh',
+          botName: 'AnywhereAI 管家',
+          botColor: '#D97757',
+          docMode: 'create_template',
+          docPath: 'projects/anywhereai',
+        },
+      })
+      assert.equal(okRes.status, 201, JSON.stringify(okRes.body))
+      assert.equal(okRes.body.project.deviceId, macPair.deviceId)
+      assert.equal(okRes.body.project.rootPath, '/Users/alice/data/AnywhereAI')
+      assert.equal(okRes.body.project.defaultAgentId, 'codex')
+      assert.equal(okRes.body.project.defaultModel, 'gpt-5.4')
+      assert.equal(okRes.body.project.defaultEffort, 'xhigh')
+      assert.equal(okRes.body.project.docPath, 'projects/anywhereai')
+      assert.equal(okRes.body.project.hasBot, true)
+      assert.equal(okRes.body.project.botAgentId, 'bot_anywhere_keeper')
+      assert.equal(okRes.body.project.botDeviceId, chiefPair.deviceId)
+      assert.equal(okRes.body.collectedSessions, 1)
+      assert.deepEqual(okRes.body.collectedSessionIds, ['ses_anywhere_existing'])
+      assert.equal(botCreatePayloads.length, 1)
+      assert.equal(botCreatePayloads[0]?.model, undefined, 'execution agent model must not be forwarded to DS-Bot createBot')
+      assert.equal(botCreatePayloads[0]?.effort, undefined, 'execution agent effort must not be forwarded to DS-Bot createBot')
+
+      // Missing device / missing project carry structured reason codes
+      const badDev = await env.http('POST', '/api/v1/projects', {
+        body: { deviceId: 'dev_missing', rootPath: '/tmp/nope' },
+      })
+      assert.equal(badDev.status, 404)
+      assert.equal(badDev.body.error.code, 'E_NOT_FOUND')
+      assert.equal(badDev.body.error.details?.reason, 'device_not_found')
+
+      const badProj = await env.http('GET', '/api/v1/projects/prj_missing')
+      assert.equal(badProj.status, 404)
+      assert.equal(badProj.body.error.code, 'E_NOT_FOUND')
+      assert.equal(badProj.body.error.details?.reason, 'project_not_found')
+
+      chiefDev.close()
+      macDev.close()
     } finally {
       await env.close()
     }

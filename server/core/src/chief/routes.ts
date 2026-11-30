@@ -49,6 +49,31 @@ const DecideConfirmationBody = z.object({
   action: z.enum(['approve', 'reject']),
   reason: z.string().max(2_000).optional(),
 })
+const DigestSettingsPatchBody = z.object({
+  llmEnabled: z.boolean().optional(),
+  llmProtocol: z.enum(['openai', 'anthropic']).optional(),
+  llmBaseUrl: z.string().max(500).nullable().optional(),
+  llmApiKey: z.string().max(1000).nullable().optional(),
+  llmModel: z.string().max(200).nullable().optional(),
+  availableModels: z.array(z.string().max(200)).max(128).optional(),
+  embeddingEnabled: z.boolean().optional(),
+  embeddingBaseUrl: z.string().max(500).nullable().optional(),
+  embeddingApiKey: z.string().max(1000).nullable().optional(),
+  embeddingModel: z.string().max(200).nullable().optional(),
+}).strict()
+const DigestGatewaySyncBody = z.object({
+  protocol: z.enum(['openai', 'anthropic']),
+  baseUrl: z.string().min(1).max(500),
+  apiKey: z.string().max(1000).optional(),
+  primaryModel: z.string().max(200).optional(),
+  models: z.array(z.string().max(200)).max(128).optional(),
+}).strict()
+const DigestTestBody = z.object({
+  protocol: z.enum(['openai', 'anthropic']).optional(),
+  baseUrl: z.string().max(500).optional(),
+  apiKey: z.string().max(1000).optional(),
+  model: z.string().max(200).optional(),
+}).strict()
 
 export interface ChiefRouteDeps { hub: Hub; chief: ChiefService; rest: RateLimiter }
 
@@ -84,6 +109,40 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     await userAuth(req)
     const q = parse(DigestQ, req.query)
     return chief.digest.query({ session: q.session, agent: q.agent, device: q.device, cwd: q.cwd, task: q.task, q: q.q, state: q.state, since: q.since, limit: q.limit, detail: q.detail })
+  })
+  app.get('/api/v1/digest/settings', async (req) => {
+    await userAuth(req)
+    return chief.digest.getAiSettings()
+  })
+  app.put('/api/v1/digest/settings', async (req) => {
+    const p = await userAuth(req, 'write')
+    const b = parse(DigestSettingsPatchBody, req.body ?? {})
+    const updated = await chief.digest.updateAiSettings(b)
+    await hub.auth.audit(p, 'digest.settings.update', 'digest_settings', '1', {
+      llmEnabled: updated.llmEnabled,
+      llmProtocol: updated.llmProtocol,
+      llmModel: updated.llmModel,
+      embeddingEnabled: updated.embeddingEnabled,
+      embeddingModel: updated.embeddingModel,
+    })
+    return updated
+  })
+  app.post('/api/v1/digest/settings/gateway-sync', async (req) => {
+    const p = await userAuth(req, 'write')
+    const b = parse(DigestGatewaySyncBody, req.body ?? {})
+    const updated = await chief.digest.syncGatewaySettings(b)
+    await hub.auth.audit(p, 'digest.settings.gateway_sync', 'digest_settings', '1', {
+      llmEnabled: updated.llmEnabled,
+      llmProtocol: updated.llmProtocol,
+      llmModel: updated.llmModel,
+      modelsCount: updated.availableModels.length,
+    })
+    return updated
+  })
+  app.post('/api/v1/digest/settings/test', async (req) => {
+    await userAuth(req, 'write')
+    const b = parse(DigestTestBody, req.body ?? {})
+    return chief.digest.testAiSummarizer(b)
   })
   app.get('/api/v1/digest/weekly', async (req) => {
     await userAuth(req)
@@ -638,8 +697,11 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
     const after = q.after ?? (typeof le === 'string' && /^[0-9]{1,16}$/.test(le) ? Number(le) : undefined)
     if (q.wait === false) return chief.events.sinceAsync(after ?? 0, kinds)
     reply.hijack()
+    req.socket?.setNoDelay?.(true)
+    req.socket?.setTimeout?.(0)
     const raw = reply.raw
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
+    raw.setTimeout?.(0)
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const ka = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
     ka.unref()

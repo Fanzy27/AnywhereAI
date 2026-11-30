@@ -18,9 +18,11 @@ import { errText } from '../live/errors'
 import { useAgentCatalog } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
 import { Composer } from './Composer'
-import { PermissionControl, WorkspaceControl } from './WorkspaceControl'
+import { WorkspaceControl } from './WorkspaceControl'
+import { derivePermissionTierFromModeId } from './modeControl'
 import { defaultPrefs, type Draft } from './useChatRuns'
 import { Dot, cx, platformIcon } from '../../ui'
+import { isBot } from './botUi'
 import './chat-draft.css'
 
 /** What the user chose on the draft page; the chat page turns it into a real session in the background. */
@@ -74,9 +76,19 @@ export function DraftSession({
 
   const cli = agent.kind === 'cli' || agent.kind === 'device-bot'
   const DevIcon = device ? platformIcon[device.platform] : undefined
-  const presence = agent.state === 'offline' ? 'offline' : device?.state === 'intermittent' ? 'intermittent' : 'online'
+  const presence = device?.state === 'offline' || agent.state === 'offline'
+    ? 'offline'
+    : device?.state === 'intermittent'
+      ? 'intermittent'
+      : 'online'
   const presenceLabel = t(`status.device.${presence}`)
-  const liveModel = model ?? catalog.data?.model ?? agent.model
+  const draftDeviceTitle = [
+    device?.name ?? agent.deviceName ?? '',
+    presenceLabel,
+    ...(isBot(agent) || agent.state === 'blocked' ? [t(`status.agent.${agent.state}`)] : []),
+  ].filter(Boolean).join(' · ')
+  const rawAgentModel = agent.model && !/^acp(?::|$)/i.test(agent.model) ? agent.model : undefined
+  const liveModel = model ?? catalog.data?.model ?? catalog.data?.models[0]?.id ?? rawAgentModel
   const commands = cmdState.data?.commands ?? []
   const modes = cmdState.data?.modes ?? []
   const supportsPlan = Boolean(
@@ -150,12 +162,13 @@ export function DraftSession({
               <span className="chat-draft-device-name">{lockedProject.name}</span>
             </span>
           )}
-          {(device || agent.deviceName) && <span className={cx('chat-draft-device', agent.state === 'offline' && 'is-offline')} title={`${device?.name ?? agent.deviceName ?? ''} · ${presenceLabel} · ${t(`status.agent.${agent.state}`)}`}>
-            <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span>
+          {(device || agent.deviceName) && <span className={cx('chat-draft-device', presence === 'offline' && 'is-offline')} title={draftDeviceTitle}>
+            <Dot state={presence} />{DevIcon && <DevIcon size={12} aria-hidden />}<span className="chat-draft-device-name">{device?.name ?? agent.deviceName}</span><span className="chat-draft-device-state">· {presenceLabel}</span>
           </span>}
         </div>
         <Composer
           name={agent.name}
+          agentLabel={agent.name}
           cli={cli}
           liveUpload
           draft={draft}
@@ -170,11 +183,21 @@ export function DraftSession({
           onStop={() => undefined}
           onCommand={() => undefined}
           catalog={catalog.data ? { ...catalog.data, model: liveModel ?? catalog.data.model, effort: effort ?? catalog.data.effort, loading: catalog.loading } : undefined}
-          catalogNote={!deviceOnline ? t('pick.offline') : catalog.error ? errText(t, catalog.error.code) : undefined}
+          catalogNote={!deviceOnline ? t('pick.offline') : catalog.loading ? t('cx.model.loading') : catalog.error ? errText(t, catalog.error.code) : undefined}
           onConfigure={(patch) => {
-            if (patch.model !== undefined) setModel(patch.model)
+            if (patch.model !== undefined) {
+              setModel(patch.model)
+              const target = catalog.data?.models.find((m) => m.id === patch.model)
+              if (effort && (!target?.efforts?.length || !target.efforts.some((e) => e.id === effort))) {
+                setEffort(undefined)
+              }
+            }
             if (patch.effort !== undefined) setEffort(patch.effort)
-            if (patch.modeId !== undefined) { setModeId(patch.modeId); setPlanMode(patch.modeId === 'plan') }
+            if (patch.modeId !== undefined) {
+              setModeId(patch.modeId)
+              setPlanMode(patch.modeId === 'plan')
+              setMode((prev) => derivePermissionTierFromModeId(patch.modeId, prev))
+            }
           }}
           commands={commands}
           modes={modes}
@@ -185,11 +208,10 @@ export function DraftSession({
           onTogglePlan={togglePlan}
           onExecuteCommand={executeDraftCommand}
           runtime={{
-            model: liveModel,
-            permission: t('cx.perm.' + mode),
+            model: liveModel ?? '',
+            permission: '',
             hint: t('cx.model.current'),
           }}
-          permissionControl={<PermissionControl mode={mode} disabled={false} onChange={setMode} />}
           footerControls={agent.deviceId ? <WorkspaceControl deviceId={agent.deviceId} cwd={cwd} disabled={false} lockedProject={lockedProject ? { name: lockedProject.name, rootPath: lockedProject.rootPath, deviceId: lockedProject.deviceId } : undefined} onChange={setCwd} /> : undefined}
           attachDisabled={offlineReason}
           allowNew={false}

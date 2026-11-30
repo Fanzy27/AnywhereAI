@@ -40,21 +40,13 @@ export function isMcpEligibleBot(
   const id = agent.id?.trim() ?? ''
   const kind = agent.kind?.trim() ?? ''
   const name = agent.name?.trim() ?? ''
-  const role = agent.role?.trim() ?? ''
-  const projectId = agent.projectId?.trim() ?? ''
   if (kind === 'super') return true
   if (kind !== 'server-bot') return false
-  if (role === 'project-bot' || role === '项目管家' || projectId.length > 0) return false
   if (id === BUILTIN_MONITOR_AGENT_ID || id === BUILTIN_REPORTER_AGENT_ID) return false
   const monitorId = resolvedOpts.monitorId?.trim() ?? ''
   const reporterId = resolvedOpts.reporterId?.trim() ?? ''
   if (monitorId.length > 0 && id === monitorId) return false
   if (reporterId.length > 0 && id === reporterId) return false
-  if (resolvedOpts.projectBotIds) {
-    for (const botId of resolvedOpts.projectBotIds) {
-      if (botId.trim() === id && id.length > 0) return false
-    }
-  }
   if (name === BUILTIN_MONITOR_BOT_NAME || name === BUILTIN_REPORTER_BOT_NAME) return false
   return true
 }
@@ -72,6 +64,12 @@ export interface HubBotEntry {
   }
   sessionId?: string
   projectId?: string
+}
+
+function isProjectBotRow(a: Pick<McpEligibleAgent, 'projectId' | 'role'>): boolean {
+  if (a.projectId && a.projectId.trim().length > 0) return true
+  const role = a.role?.trim() ?? ''
+  return role === 'project-bot' || role === '项目管家'
 }
 
 export function filterEligibleMcpBots(
@@ -100,12 +98,16 @@ export function filterEligibleMcpBots(
       ...(a.deviceName ? { deviceName: a.deviceName } : {}),
       online: a.deviceOnline !== false,
       ...(a.role ? { role: a.role } : {}),
+      ...(projectId ? { projectId } : {}),
       ...(row.sessionId ? { sessionId: row.sessionId } : {}),
     })
   }
-  // Super agent (chief) first, then alphabetical user bots
+  // Super agent (chief) first, then user bots, then project bots (alphabetical within each group)
+  const rank = (x: McpEligibleAgent): number => (x.kind === 'super' ? 0 : isProjectBotRow(x) ? 2 : 1)
   out.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'super' ? -1 : 1
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra !== rb) return ra - rb
     return a.name.localeCompare(b.name)
   })
   return out
@@ -444,13 +446,23 @@ export function toggleBotDraftServer(selectedIds: readonly string[], serverId: s
 
 // ── Catalog Presets ───────────────────────────────────────────────────────────────────────────────────────────────
 
-export type McpCatalogCategory = 'coding' | 'docs' | 'monitoring' | 'more'
+export type McpCatalogCategory =
+  | 'productivity'
+  | 'communication'
+  | 'design'
+  | 'coding'
+  | 'monitoring'
+  | 'business'
+  | 'research'
 
 export const MCP_CATALOG_CATEGORIES: readonly McpCatalogCategory[] = [
+  'productivity',
+  'communication',
+  'design',
   'coding',
-  'docs',
   'monitoring',
-  'more',
+  'business',
+  'research',
 ]
 
 export interface McpCatalogVariable {
@@ -476,10 +488,444 @@ export interface McpCatalogPreset {
   authConfig?: McpAuthConfig
   /** Prefilled custom header prompt (e.g. GitHub Copilot MCP Bearer token). */
   headers?: readonly { key: string; prefix?: string }[]
+  /** Required stdio environment variable keys that trigger guided config before creating. */
+  envKeys?: readonly string[]
+  /** Extra search aliases (Chinese/English terms, product names like Jira/Confluence/Twitter). */
+  keywords?: readonly string[]
   variable?: McpCatalogVariable
 }
 
 export const MCP_CATALOG: readonly McpCatalogPreset[] = [
+  // ── 1. Productivity (效率) ──────────────────────────────────────────────────────────────────────
+  {
+    id: 'obsidian',
+    slug: 'obsidian',
+    name: 'Obsidian',
+    category: 'productivity',
+    descKey: 'mcp.cat.obsidian',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'obsidian-mcp', '{vaultPath}'],
+    authType: 'none',
+    keywords: ['notes', 'vault', 'markdown', '笔记', '知识库'],
+    variable: {
+      key: 'vaultPath',
+      labelKey: 'mcp.cat.var.obsidianVault',
+      defaultValue: '.',
+      placeholder: '/Users/you/Documents/ObsidianVault',
+      hintKey: 'mcp.cat.var.obsidianHint',
+    },
+  },
+  {
+    id: 'google-drive',
+    slug: 'google-drive',
+    name: 'Google Drive',
+    category: 'productivity',
+    descKey: 'mcp.cat.googleDrive',
+    transport: 'streamable-http',
+    url: 'https://drivemcp.googleapis.com/mcp/v1',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['google', 'drive', 'docs', 'files', '云盘', '文件'],
+  },
+  {
+    id: 'google-calendar',
+    slug: 'google-calendar',
+    name: 'Google Calendar',
+    category: 'productivity',
+    descKey: 'mcp.cat.googleCalendar',
+    transport: 'streamable-http',
+    url: 'https://calendarmcp.googleapis.com/mcp/v1',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['google', 'calendar', 'schedule', 'events', '日历', '日程'],
+  },
+  {
+    id: 'notion',
+    slug: 'notion',
+    name: 'Notion',
+    category: 'productivity',
+    descKey: 'mcp.cat.notion',
+    transport: 'streamable-http',
+    url: 'https://mcp.notion.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['wiki', 'pages', 'database', '笔记', '文档'],
+  },
+  {
+    id: 'atlassian',
+    slug: 'atlassian',
+    name: 'Atlassian',
+    category: 'productivity',
+    descKey: 'mcp.cat.atlassian',
+    transport: 'streamable-http',
+    url: 'https://mcp.atlassian.com/v2/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['jira', 'confluence', 'issues', 'wiki', '工单', '文档'],
+  },
+  {
+    id: 'google-workspace',
+    slug: 'google-workspace',
+    name: 'Google Workspace',
+    category: 'productivity',
+    descKey: 'mcp.cat.googleWorkspace',
+    transport: 'streamable-http',
+    url: 'https://workspacemcp.googleapis.com/mcp/v1',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['google', 'docs', 'sheets', 'slides', '表格', '文档', '幻灯片'],
+  },
+  {
+    id: 'linear',
+    slug: 'linear',
+    name: 'Linear',
+    category: 'productivity',
+    descKey: 'mcp.cat.linear',
+    transport: 'streamable-http',
+    url: 'https://mcp.linear.app/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['issues', 'tasks', 'project', '需求', '任务', '项目'],
+  },
+  {
+    id: 'asana',
+    slug: 'asana',
+    name: 'Asana',
+    category: 'productivity',
+    descKey: 'mcp.cat.asana',
+    transport: 'streamable-http',
+    url: 'https://mcp.asana.com/v2/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['tasks', 'projects', 'workflow', '任务', '项目'],
+  },
+  {
+    id: 'clickup',
+    slug: 'clickup',
+    name: 'ClickUp',
+    category: 'productivity',
+    descKey: 'mcp.cat.clickup',
+    transport: 'streamable-http',
+    url: 'https://mcp.clickup.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['tasks', 'lists', 'docs', '任务', '列表'],
+  },
+  {
+    id: 'airtable',
+    slug: 'airtable',
+    name: 'Airtable',
+    category: 'productivity',
+    descKey: 'mcp.cat.airtable',
+    transport: 'streamable-http',
+    url: 'https://mcp.airtable.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['tables', 'bases', 'spreadsheet', '多维表', '表格'],
+  },
+  {
+    id: 'monday',
+    slug: 'monday',
+    name: 'monday.com',
+    category: 'productivity',
+    descKey: 'mcp.cat.monday',
+    transport: 'streamable-http',
+    url: 'https://mcp.monday.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['boards', 'projects', 'sprints', '看板', '项目'],
+  },
+  {
+    id: 'todoist',
+    slug: 'todoist',
+    name: 'Todoist',
+    category: 'productivity',
+    descKey: 'mcp.cat.todoist',
+    transport: 'streamable-http',
+    url: 'https://ai.todoist.net/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['todo', 'tasks', 'checklist', '待办'],
+  },
+  {
+    id: 'coda',
+    slug: 'coda',
+    name: 'Coda',
+    category: 'productivity',
+    descKey: 'mcp.cat.coda',
+    transport: 'streamable-http',
+    url: 'https://coda.io/apis/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['docs', 'tables', 'wiki', '文档'],
+  },
+  {
+    id: 'box',
+    slug: 'box',
+    name: 'Box',
+    category: 'productivity',
+    descKey: 'mcp.cat.box',
+    transport: 'streamable-http',
+    url: 'https://mcp.box.com',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['files', 'storage', 'cloud', '网盘', '文件'],
+  },
+  {
+    id: 'zapier',
+    slug: 'zapier',
+    name: 'Zapier',
+    category: 'productivity',
+    descKey: 'mcp.cat.zapier',
+    transport: 'streamable-http',
+    url: 'https://mcp.zapier.com/api/v1/connect',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['automation', 'workflow', 'apps', '自动化', '工作流'],
+  },
+  {
+    id: 'composio',
+    slug: 'composio',
+    name: 'Composio',
+    category: 'productivity',
+    descKey: 'mcp.cat.composio',
+    transport: 'streamable-http',
+    url: 'https://connect.composio.dev/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['gateway', 'x', 'twitter', 'sheets', 'dropbox', 'trello', 'reddit', '聚合', '扩展'],
+  },
+
+  // ── 2. Communication (通信) ─────────────────────────────────────────────────────────────────────
+  {
+    id: 'gmail',
+    slug: 'gmail',
+    name: 'Gmail',
+    category: 'communication',
+    descKey: 'mcp.cat.gmail',
+    transport: 'streamable-http',
+    url: 'https://gmailmcp.googleapis.com/mcp/v1',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['google', 'email', 'mail', '邮件', '邮箱'],
+  },
+  {
+    id: 'outlook',
+    slug: 'outlook',
+    name: 'Outlook / M365',
+    category: 'communication',
+    descKey: 'mcp.cat.outlook',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@softeria/ms-365-mcp-server'],
+    authType: 'none',
+    keywords: ['microsoft', 'email', 'calendar', 'onedrive', '邮箱', '微软'],
+  },
+  {
+    id: 'slack',
+    slug: 'slack',
+    name: 'Slack',
+    category: 'communication',
+    descKey: 'mcp.cat.slack',
+    transport: 'streamable-http',
+    url: 'https://mcp.slack.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['chat', 'channels', 'messages', '团队沟通', '消息'],
+  },
+  {
+    id: 'teams',
+    slug: 'teams',
+    name: 'Teams',
+    category: 'communication',
+    descKey: 'mcp.cat.teams',
+    transport: 'streamable-http',
+    url: 'https://agent365.svc.cloud.microsoft/agents/servers/mcp_TeamsServer',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['microsoft', 'chat', 'meetings', '微软', '会议', '消息'],
+  },
+  {
+    id: 'feishu',
+    slug: 'feishu',
+    name: '飞书 / Lark',
+    category: 'communication',
+    descKey: 'mcp.cat.feishu',
+    transport: 'streamable-http',
+    url: 'https://{site}/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['feishu', 'lark', 'bytedance', '飞书', '文档', '消息', '群聊'],
+    variable: {
+      key: 'site',
+      labelKey: 'mcp.cat.var.feishuSite',
+      defaultValue: 'mcp.feishu.cn',
+      choices: [
+        { name: '飞书（国内）', place: 'China', value: 'mcp.feishu.cn' },
+        { name: 'Lark（国际）', place: 'Global', value: 'api.getlark.ai' },
+      ],
+    },
+  },
+  {
+    id: 'zoom',
+    slug: 'zoom',
+    name: 'Zoom',
+    category: 'communication',
+    descKey: 'mcp.cat.zoom',
+    transport: 'streamable-http',
+    url: 'https://{site}/mcp/zoom/streamable',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['meetings', 'video', 'transcripts', '视频会议', '录制'],
+    variable: {
+      key: 'site',
+      labelKey: 'mcp.cat.var.zoomSite',
+      defaultValue: 'mcp.zoom.us',
+      choices: [
+        { name: 'Global / US', place: 'United States', value: 'mcp.zoom.us' },
+        { name: 'EU', place: 'Europe', value: 'mcp-eu.zoom.us' },
+        { name: 'AU', place: 'Australia', value: 'mcp-au.zoom.us' },
+        { name: 'CA', place: 'Canada', value: 'mcp-ca.zoom.us' },
+        { name: 'IN', place: 'India', value: 'mcp-in.zoom.us' },
+      ],
+    },
+  },
+  {
+    id: 'granola',
+    slug: 'granola',
+    name: 'Granola',
+    category: 'communication',
+    descKey: 'mcp.cat.granola',
+    transport: 'streamable-http',
+    url: 'https://mcp.granola.ai/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['meeting', 'notes', 'transcripts', '会议纪要', '转写'],
+  },
+  {
+    id: 'intercom',
+    slug: 'intercom',
+    name: 'Intercom',
+    category: 'communication',
+    descKey: 'mcp.cat.intercom',
+    transport: 'streamable-http',
+    url: 'https://mcp.{site}/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['support', 'conversations', 'contacts', '客服', '对话'],
+    variable: {
+      key: 'site',
+      labelKey: 'mcp.cat.var.intercomSite',
+      defaultValue: 'intercom.com',
+      choices: [
+        { name: 'US', place: 'United States', value: 'intercom.com' },
+        { name: 'EU', place: 'Europe', value: 'eu.intercom.com' },
+      ],
+    },
+  },
+  {
+    id: 'calendly',
+    slug: 'calendly',
+    name: 'Calendly',
+    category: 'communication',
+    descKey: 'mcp.cat.calendly',
+    transport: 'streamable-http',
+    url: 'https://mcp.calendly.com',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['scheduling', 'booking', 'calendar', '预约', '日程'],
+  },
+  {
+    id: 'discord',
+    slug: 'discord',
+    name: 'Discord',
+    category: 'communication',
+    descKey: 'mcp.cat.discord',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'discord-mcp-server'],
+    authType: 'none',
+    envKeys: ['DISCORD_TOKEN'],
+    keywords: ['chat', 'community', 'bot', '社区', '频道'],
+  },
+  {
+    id: 'telegram',
+    slug: 'telegram',
+    name: 'Telegram',
+    category: 'communication',
+    descKey: 'mcp.cat.telegram',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'telegram-mcp-server'],
+    authType: 'none',
+    envKeys: ['TELEGRAM_BOT_TOKEN'],
+    keywords: ['chat', 'bot', 'messages', '电报', '消息'],
+  },
+
+  // ── 3. Design & Media (设计与媒体) ──────────────────────────────────────────────────────────────
+  {
+    id: 'figma',
+    slug: 'figma',
+    name: 'Figma',
+    category: 'design',
+    descKey: 'mcp.cat.figma',
+    transport: 'streamable-http',
+    url: 'https://mcp.figma.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['design', 'ui', 'prototype', 'components', '设计稿', '组件'],
+  },
+  {
+    id: 'canva',
+    slug: 'canva',
+    name: 'Canva',
+    category: 'design',
+    descKey: 'mcp.cat.canva',
+    transport: 'streamable-http',
+    url: 'https://mcp.canva.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['design', 'poster', 'slides', 'brand', '海报', '可画', '设计'],
+  },
+  {
+    id: 'miro',
+    slug: 'miro',
+    name: 'Miro',
+    category: 'design',
+    descKey: 'mcp.cat.miro',
+    transport: 'streamable-http',
+    url: 'https://mcp.miro.com',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['whiteboard', 'diagram', 'flowchart', '白板', '流程图'],
+  },
+  {
+    id: 'gamma',
+    slug: 'gamma',
+    name: 'Gamma',
+    category: 'design',
+    descKey: 'mcp.cat.gamma',
+    transport: 'streamable-http',
+    url: 'https://mcp.gamma.app/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['slides', 'presentations', 'deck', '演示文稿', 'PPT'],
+  },
+  {
+    id: 'webflow',
+    slug: 'webflow',
+    name: 'Webflow',
+    category: 'design',
+    descKey: 'mcp.cat.webflow',
+    transport: 'streamable-http',
+    url: 'https://mcp.webflow.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['website', 'cms', 'pages', '建站', '页面'],
+  },
+
+  // ── 4. Developer & Code (研发与代码) ────────────────────────────────────────────────────────────
   {
     id: 'github',
     slug: 'github',
@@ -489,93 +935,7 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
     transport: 'streamable-http',
     url: 'https://api.githubcopilot.com/mcp/',
     authType: 'bearer',
-  },
-  {
-    id: 'linear',
-    slug: 'linear',
-    name: 'Linear',
-    category: 'docs',
-    descKey: 'mcp.cat.linear',
-    transport: 'streamable-http',
-    url: 'https://mcp.linear.app/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'notion',
-    slug: 'notion',
-    name: 'Notion',
-    category: 'docs',
-    descKey: 'mcp.cat.notion',
-    transport: 'streamable-http',
-    url: 'https://mcp.notion.com/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'sentry',
-    slug: 'sentry',
-    name: 'Sentry',
-    category: 'monitoring',
-    descKey: 'mcp.cat.sentry',
-    transport: 'streamable-http',
-    url: 'https://mcp.sentry.dev/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'vercel',
-    slug: 'vercel',
-    name: 'Vercel',
-    category: 'coding',
-    descKey: 'mcp.cat.vercel',
-    transport: 'streamable-http',
-    url: 'https://mcp.vercel.com',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'cloudflare',
-    slug: 'cloudflare',
-    name: 'Cloudflare',
-    category: 'coding',
-    descKey: 'mcp.cat.cloudflare',
-    transport: 'streamable-http',
-    url: 'https://mcp.cloudflare.com/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'supabase',
-    slug: 'supabase',
-    name: 'Supabase',
-    category: 'coding',
-    descKey: 'mcp.cat.supabase',
-    transport: 'streamable-http',
-    url: 'https://mcp.supabase.com/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
-  },
-  {
-    id: 'context7',
-    slug: 'context7',
-    name: 'Context7',
-    category: 'coding',
-    descKey: 'mcp.cat.context7',
-    transport: 'streamable-http',
-    url: 'https://mcp.context7.com/mcp',
-    authType: 'none',
-  },
-  {
-    id: 'atlassian',
-    slug: 'atlassian',
-    name: 'Atlassian',
-    category: 'docs',
-    descKey: 'mcp.cat.atlassian',
-    transport: 'streamable-http',
-    url: 'https://mcp.atlassian.com/v2/mcp',
-    authType: 'oauth2',
-    authConfig: { oauthMode: 'auto' },
+    keywords: ['git', 'repo', 'pr', 'issues', 'code', '代码', '仓库'],
   },
   {
     id: 'gitlab',
@@ -587,6 +947,7 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
     url: 'https://{host}/api/v4/mcp',
     authType: 'oauth2',
     authConfig: { oauthMode: 'auto' },
+    keywords: ['git', 'mr', 'issues', 'ci', '代码', '合并请求'],
     variable: {
       key: 'host',
       labelKey: 'mcp.cat.var.gitlabHost',
@@ -594,6 +955,138 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
       placeholder: 'gitlab.example.com',
       hintKey: 'mcp.cat.var.gitlabHint',
     },
+  },
+  {
+    id: 'vercel',
+    slug: 'vercel',
+    name: 'Vercel',
+    category: 'coding',
+    descKey: 'mcp.cat.vercel',
+    transport: 'streamable-http',
+    url: 'https://mcp.vercel.com',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['deploy', 'builds', 'logs', '部署', '构建'],
+  },
+  {
+    id: 'cloudflare',
+    slug: 'cloudflare',
+    name: 'Cloudflare',
+    category: 'coding',
+    descKey: 'mcp.cat.cloudflare',
+    transport: 'streamable-http',
+    url: 'https://mcp.cloudflare.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['workers', 'dns', 'kv', 'r2', '边缘计算'],
+  },
+  {
+    id: 'supabase',
+    slug: 'supabase',
+    name: 'Supabase',
+    category: 'coding',
+    descKey: 'mcp.cat.supabase',
+    transport: 'streamable-http',
+    url: 'https://mcp.supabase.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['postgres', 'database', 'sql', '数据库'],
+  },
+  {
+    id: 'neon',
+    slug: 'neon',
+    name: 'Neon',
+    category: 'coding',
+    descKey: 'mcp.cat.neon',
+    transport: 'streamable-http',
+    url: 'https://mcp.neon.tech/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['postgres', 'sql', 'branches', '数据库'],
+  },
+  {
+    id: 'netlify',
+    slug: 'netlify',
+    name: 'Netlify',
+    category: 'coding',
+    descKey: 'mcp.cat.netlify',
+    transport: 'streamable-http',
+    url: 'https://mcp.netlify.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['deploy', 'sites', 'builds', '部署'],
+  },
+  {
+    id: 'render',
+    slug: 'render',
+    name: 'Render',
+    category: 'coding',
+    descKey: 'mcp.cat.render',
+    transport: 'streamable-http',
+    url: 'https://mcp.render.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['deploy', 'cloud', 'services', '部署', '云服务'],
+  },
+  {
+    id: 'context7',
+    slug: 'context7',
+    name: 'Context7',
+    category: 'coding',
+    descKey: 'mcp.cat.context7',
+    transport: 'streamable-http',
+    url: 'https://mcp.context7.com/mcp',
+    authType: 'none',
+    keywords: ['docs', 'libraries', 'sdk', '文档', '代码示例'],
+  },
+  {
+    id: 'deepwiki',
+    slug: 'deepwiki',
+    name: 'DeepWiki',
+    category: 'coding',
+    descKey: 'mcp.cat.deepwiki',
+    transport: 'streamable-http',
+    url: 'https://mcp.deepwiki.com/mcp',
+    authType: 'none',
+    keywords: ['github', 'repo', 'wiki', '源码', '开源'],
+  },
+  {
+    id: 'huggingface',
+    slug: 'huggingface',
+    name: 'Hugging Face',
+    category: 'coding',
+    descKey: 'mcp.cat.huggingface',
+    transport: 'streamable-http',
+    url: 'https://mcp.huggingface.co/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['ai', 'models', 'datasets', 'papers', '模型', '数据集', '论文'],
+  },
+  {
+    id: 'playwright',
+    slug: 'playwright',
+    name: 'Playwright',
+    category: 'coding',
+    descKey: 'mcp.cat.playwright',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@playwright/mcp@latest'],
+    authType: 'none',
+    keywords: ['browser', 'automation', 'web', '浏览器', '自动化'],
+  },
+
+  // ── 5. Monitoring & Data (监控与数据) ───────────────────────────────────────────────────────────
+  {
+    id: 'sentry',
+    slug: 'sentry',
+    name: 'Sentry',
+    category: 'monitoring',
+    descKey: 'mcp.cat.sentry',
+    transport: 'streamable-http',
+    url: 'https://mcp.sentry.dev/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['errors', 'crashes', 'traces', '错误', '异常'],
   },
   {
     id: 'datadog',
@@ -605,6 +1098,7 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
     url: 'https://mcp.{site}/v1/mcp',
     authType: 'oauth2',
     authConfig: { oauthMode: 'auto' },
+    keywords: ['logs', 'metrics', 'apm', 'monitors', '日志', '告警'],
     variable: {
       key: 'site',
       labelKey: 'mcp.cat.var.datadogSite',
@@ -615,6 +1109,8 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
         { name: 'US5', place: 'US Central', value: 'us5.datadoghq.com' },
         { name: 'EU', place: 'Europe', value: 'datadoghq.eu' },
         { name: 'AP1', place: 'Japan', value: 'ap1.datadoghq.com' },
+        { name: 'AP2', place: 'Australia', value: 'ap2.datadoghq.com' },
+        { name: 'UK1', place: 'United Kingdom', value: 'uk1.datadoghq.com' },
       ],
     },
   },
@@ -628,50 +1124,199 @@ export const MCP_CATALOG: readonly McpCatalogPreset[] = [
     url: 'https://mcp.posthog.com/mcp',
     authType: 'oauth2',
     authConfig: { oauthMode: 'auto' },
+    keywords: ['analytics', 'flags', 'events', '埋点', '分析'],
   },
+  {
+    id: 'postgres',
+    slug: 'postgres',
+    name: 'PostgreSQL',
+    category: 'monitoring',
+    descKey: 'mcp.cat.postgres',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-postgres', '{dsn}'],
+    authType: 'none',
+    keywords: ['sql', 'database', 'pg', '数据库'],
+    variable: {
+      key: 'dsn',
+      labelKey: 'mcp.cat.var.postgresDsn',
+      defaultValue: 'postgresql://localhost:5432/postgres',
+      placeholder: 'postgresql://user:pass@host:5432/dbname',
+      hintKey: 'mcp.cat.var.postgresHint',
+    },
+  },
+  {
+    id: 'sqlite',
+    slug: 'sqlite',
+    name: 'SQLite',
+    category: 'monitoring',
+    descKey: 'mcp.cat.sqlite',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'mcp-server-sqlite', '--db-path', '{dbPath}'],
+    authType: 'none',
+    keywords: ['sql', 'database', 'local', '数据库'],
+    variable: {
+      key: 'dbPath',
+      labelKey: 'mcp.cat.var.sqlitePath',
+      defaultValue: './data.db',
+      placeholder: '/path/to/database.db',
+      hintKey: 'mcp.cat.var.sqliteHint',
+    },
+  },
+
+  // ── 6. Business & Sales (商业与客户) ────────────────────────────────────────────────────────────
   {
     id: 'stripe',
     slug: 'stripe',
     name: 'Stripe',
-    category: 'more',
+    category: 'business',
     descKey: 'mcp.cat.stripe',
     transport: 'streamable-http',
     url: 'https://mcp.stripe.com',
     authType: 'oauth2',
     authConfig: { oauthMode: 'auto' },
+    keywords: ['payments', 'billing', 'subscriptions', '支付', '订阅'],
   },
   {
-    id: 'todoist',
-    slug: 'todoist',
-    name: 'Todoist',
-    category: 'docs',
-    descKey: 'mcp.cat.todoist',
+    id: 'hubspot',
+    slug: 'hubspot',
+    name: 'HubSpot',
+    category: 'business',
+    descKey: 'mcp.cat.hubspot',
     transport: 'streamable-http',
-    url: 'https://ai.todoist.net/mcp',
+    url: 'https://mcp.hubspot.com',
     authType: 'oauth2',
     authConfig: { oauthMode: 'auto' },
+    keywords: ['crm', 'contacts', 'deals', 'sales', '客户', '销售'],
   },
   {
-    id: 'playwright',
-    slug: 'playwright',
-    name: 'Playwright',
-    category: 'coding',
-    descKey: 'mcp.cat.playwright',
-    transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@playwright/mcp@latest'],
+    id: 'salesforce',
+    slug: 'salesforce',
+    name: 'Salesforce',
+    category: 'business',
+    descKey: 'mcp.cat.salesforce',
+    transport: 'streamable-http',
+    url: 'https://mcp.salesforce.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['crm', 'leads', 'accounts', '客户', '商机'],
+  },
+  {
+    id: 'zendesk',
+    slug: 'zendesk',
+    name: 'Zendesk',
+    category: 'business',
+    descKey: 'mcp.cat.zendesk',
+    transport: 'streamable-http',
+    url: 'https://mcp.zendesk.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['support', 'tickets', 'helpdesk', '工单', '客服'],
+  },
+  {
+    id: 'paypal',
+    slug: 'paypal',
+    name: 'PayPal',
+    category: 'business',
+    descKey: 'mcp.cat.paypal',
+    transport: 'streamable-http',
+    url: 'https://mcp.paypal.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['payments', 'invoices', 'orders', '支付', '账单'],
+  },
+  {
+    id: 'square',
+    slug: 'square',
+    name: 'Square',
+    category: 'business',
+    descKey: 'mcp.cat.square',
+    transport: 'streamable-http',
+    url: 'https://mcp.squareup.com/mcp',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['payments', 'pos', 'catalog', '收款', '零售'],
+  },
+
+  // ── 7. Research & Local Tools (搜索与本地工具) ──────────────────────────────────────────────────
+  {
+    id: 'exa',
+    slug: 'exa',
+    name: 'Exa',
+    category: 'research',
+    descKey: 'mcp.cat.exa',
+    transport: 'streamable-http',
+    url: 'https://mcp.exa.ai/mcp',
     authType: 'none',
+    keywords: ['search', 'web', 'research', 'ai', '搜索', '联网'],
+  },
+  {
+    id: 'tavily',
+    slug: 'tavily',
+    name: 'Tavily',
+    category: 'research',
+    descKey: 'mcp.cat.tavily',
+    transport: 'streamable-http',
+    url: 'https://mcp.tavily.com/mcp/',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['search', 'extract', 'crawl', 'research', '搜索', '抓取'],
+  },
+  {
+    id: 'firecrawl',
+    slug: 'firecrawl',
+    name: 'Firecrawl',
+    category: 'research',
+    descKey: 'mcp.cat.firecrawl',
+    transport: 'streamable-http',
+    url: 'https://mcp.firecrawl.dev/v2/mcp-oauth',
+    authType: 'oauth2',
+    authConfig: { oauthMode: 'auto' },
+    keywords: ['scrape', 'crawl', 'web', '网页抓取', '爬虫'],
   },
   {
     id: 'filesystem',
     slug: 'filesystem',
     name: 'Filesystem',
-    category: 'more',
+    category: 'research',
     descKey: 'mcp.cat.filesystem',
     transport: 'stdio',
     command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem', '.'],
+    args: ['-y', '@modelcontextprotocol/server-filesystem', '{path}'],
     authType: 'none',
+    keywords: ['files', 'local', 'folder', '本地文件', '目录'],
+    variable: {
+      key: 'path',
+      labelKey: 'mcp.cat.var.filesystemPath',
+      defaultValue: '.',
+      placeholder: '/Users/you/Projects',
+      hintKey: 'mcp.cat.var.filesystemHint',
+    },
+  },
+  {
+    id: 'memory',
+    slug: 'memory',
+    name: 'Memory',
+    category: 'research',
+    descKey: 'mcp.cat.memory',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-memory'],
+    authType: 'none',
+    keywords: ['knowledge', 'graph', 'memory', '记忆', '知识图谱'],
+  },
+  {
+    id: 'sequential-thinking',
+    slug: 'sequential-thinking',
+    name: 'Sequential Thinking',
+    category: 'research',
+    descKey: 'mcp.cat.sequentialThinking',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-sequential-thinking'],
+    authType: 'none',
+    keywords: ['reasoning', 'plan', 'thinking', '思维链', '推理'],
   },
 ]
 
@@ -682,16 +1327,32 @@ export function mcpCatalogUrl(preset: Pick<McpCatalogPreset, 'url' | 'variable'>
   return preset.url.replace(`{${preset.variable.key}}`, val)
 }
 
+export function mcpCatalogArgs(preset: Pick<McpCatalogPreset, 'args' | 'variable'>, varValue?: string): string[] {
+  const raw = preset.args ?? []
+  if (!preset.variable) return [...raw]
+  const val = varValue?.trim() || preset.variable.defaultValue
+  const token = `{${preset.variable.key}}`
+  return raw.map((arg) => (arg.includes(token) ? arg.replace(token, val) : arg))
+}
+
+export function findCatalogServer<T extends Pick<McpServerSummary, 'slug' | 'url' | 'command'>>(
+  preset: McpCatalogPreset,
+  servers: readonly T[],
+): T | undefined {
+  const bySlug = servers.find((s) => s.slug.toLowerCase() === preset.slug.toLowerCase())
+  if (bySlug) return bySlug
+  if (preset.url && !preset.variable) {
+    const target = preset.url.replace(/\/+$/, '').toLowerCase()
+    return servers.find((s) => s.url?.replace(/\/+$/, '').toLowerCase() === target)
+  }
+  return undefined
+}
+
 export function isCatalogEntryAdded(
   preset: McpCatalogPreset,
   servers: readonly Pick<McpServerSummary, 'slug' | 'url' | 'command'>[],
 ): boolean {
-  if (servers.some((s) => s.slug.toLowerCase() === preset.slug.toLowerCase())) return true
-  if (preset.url && !preset.variable) {
-    const target = preset.url.replace(/\/+$/, '').toLowerCase()
-    return servers.some((s) => s.url?.replace(/\/+$/, '').toLowerCase() === target)
-  }
-  return false
+  return findCatalogServer(preset, servers) !== undefined
 }
 
 // ── REST API DTOs & Client Wrapper ────────────────────────────────────────────────────────────────────────────────

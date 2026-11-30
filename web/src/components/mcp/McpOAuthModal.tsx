@@ -72,6 +72,8 @@ export function McpOAuthModal({
     settledFlowRef.current = flowId
     pollActiveRef.current = null
     try { popupRef.current?.close() } catch { /* ignore */ }
+    const sid = activeSessionRef.current.serverId
+    if (sid) void getMcpStore().getState().testServer(sid).catch(() => undefined)
     toastRef.current(tRef.current('mcp.oauth.completed', { name: serverNameRef.current }), { tone: 'ok' })
     if (autoCloseTimerRef.current !== null) {
       clearTimeout(autoCloseTimerRef.current)
@@ -189,7 +191,7 @@ export function McpOAuthModal({
       }
       setFinishErr(
         isApiError(e)
-          ? errText(tRef.current, e.code, e.details)
+          ? errText(tRef.current, e.code, e.details, e.message)
           : tRef.current('mcp.oauth.failed', { error: 'E_NETWORK' }),
       )
     }
@@ -286,13 +288,14 @@ export function McpOAuthModal({
         settledFlowRef.current = flow.flowId
         stopTimers()
         try { popupRef.current?.close() } catch { /* ignore */ }
+        void getMcpStore().getState().testServer(serverId).catch(() => undefined)
         toast(t('mcp.oauth.completed', { name: serverName }), { tone: 'ok' })
         onClose()
       } else {
         setFinishErr(res.error || t('mcp.oauth.failed', { error: res.authStatus }))
       }
     } catch (e) {
-      setFinishErr(isApiError(e) ? errText(t, e.code, e.details) : t('mcp.oauth.failed', { error: 'E_NETWORK' }))
+      setFinishErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('mcp.oauth.failed', { error: 'E_NETWORK' }))
     } finally {
       setFinishing(false)
     }

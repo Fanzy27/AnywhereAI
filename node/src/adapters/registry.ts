@@ -1,14 +1,16 @@
 /**
  * Unified local & remote agent discovery and adapter factory registry
- * (Claude SDK/stream-json, Codex Shared Pool, 22 built-in ACP Dialects, and user-defined custom ACP agents).
+ * (Claude SDK/stream-json, Codex Shared Pool, built-in ACP Dialects, and user-defined custom ACP agents).
  */
 import { homedir } from 'node:os'
-import { findExecutable, probeVersion } from './env.ts'
+import { findExecutable, probeVersion, refreshSearchDirs } from './env.ts'
 import {
   ACP_LAUNCH_SPECS,
+  commandsForAcpSpec,
   extraSearchDirsForAcp,
   getAcpAgentSpec,
   specFromCustomAcp,
+  type AcpAgentSpec,
   type AcpInteropInfo,
   type CustomAcpAgentConfig,
 } from './acp-dialects.ts'
@@ -41,12 +43,57 @@ export function isKnownAgentId(id: string, customSpecs?: readonly CustomAcpAgent
   return id === 'claude' || id === 'codex' || id === 'dsh' || getAcpAgentSpec(id, customSpecs) !== undefined
 }
 
-/** Concurrently probe all 22 built-in ACP coding agents plus any user-defined custom ACP agents. */
+/** Resolve the first installed executable path across a spec's primary command and any aliases. */
+export function resolveAcpExecutable(
+  spec: AcpAgentSpec,
+  opts: { homeDir?: string; searchPath?: string; includeShellPath?: boolean } = {},
+): { command: string; path: string } | undefined {
+  const home = opts.homeDir ?? homedir()
+  const searchPath = opts.searchPath ?? (process.env['PATH'] ?? process.env['Path'] ?? '')
+  const extraDirs = extraSearchDirsForAcp(spec, home, { includeShellPath: opts.includeShellPath ?? true })
+  for (const cmd of commandsForAcpSpec(spec)) {
+    const bin = findExecutable(cmd, searchPath, extraDirs)
+    if (bin !== undefined) return { command: cmd, path: bin }
+  }
+  return undefined
+}
+
+async function probeAcpInstall(bin: string, custom?: boolean): Promise<{ installed: boolean; version?: string }> {
+  const probed = await probeVersion(bin).catch(() => ({ ok: false, version: undefined as string | undefined, spawnErrorCode: 'UNKNOWN', exitCode: null as number | null, timedOut: false }))
+  if (probed.ok) {
+    return { installed: true, ...(probed.version ? { version: probed.version } : {}) }
+  }
+  // Fatal launch failure (broken symlink, non-executable, missing interpreter, timeout) means unusable.
+  const fatalLaunch = Boolean(probed.spawnErrorCode) || probed.exitCode === 126 || probed.exitCode === 127 || Boolean(probed.timedOut)
+  if (fatalLaunch) {
+    return { installed: false }
+  }
+  // Some CLIs don't accept `--version` (only `-V` or `--help`). Probe lightweight fallbacks before giving up.
+  const altV = await probeVersion(bin, ['-V']).catch(() => ({ ok: false, version: undefined as string | undefined }))
+  if (altV.ok) {
+    return { installed: true, ...(altV.version ? { version: altV.version } : {}) }
+  }
+  const altHelp = await probeVersion(bin, ['--help']).catch(() => ({ ok: false }))
+  if (altHelp.ok) {
+    return { installed: true }
+  }
+  // Custom ACP wrappers sometimes only speak stdio ACP without version/help flags, yet spawned cleanly.
+  return { installed: Boolean(custom) }
+}
+
+/** Concurrently probe all built-in ACP coding agents plus any user-defined custom ACP agents. */
 export async function scanInstalledAcpAgents(opts: {
   homeDir?: string
   includeMissing?: boolean
   customSpecs?: readonly CustomAcpAgentConfig[]
+  skipShellRefresh?: boolean
+  includeShellPath?: boolean
+  searchPath?: string
 } = {}): Promise<ScannedAcpAgent[]> {
+  const includeShellPath = opts.includeShellPath ?? true
+  if (!opts.skipShellRefresh && includeShellPath) {
+    await refreshSearchDirs().catch(() => undefined)
+  }
   const home = opts.homeDir ?? homedir()
   const allSpecs = [
     ...ACP_LAUNCH_SPECS,
@@ -56,11 +103,15 @@ export async function scanInstalledAcpAgents(opts: {
   ]
   const results = await Promise.all(
     allSpecs.map(async (spec): Promise<ScannedAcpAgent> => {
-      const bin = findExecutable(spec.command, process.env['PATH'] ?? '', extraSearchDirsForAcp(spec, home))
+      const resolved = resolveAcpExecutable(spec, {
+        homeDir: home,
+        ...(opts.searchPath !== undefined ? { searchPath: opts.searchPath } : {}),
+        includeShellPath,
+      })
       const base: ScannedAcpAgent = {
         id: spec.id,
         name: spec.name,
-        command: spec.command,
+        command: resolved?.command ?? spec.command,
         args: spec.args({}),
         installed: false,
         transport: 'acp',
@@ -69,14 +120,12 @@ export async function scanInstalledAcpAgents(opts: {
         ...(spec.installHint ? { installHint: spec.installHint } : {}),
         ...(spec.interop ? { interop: spec.interop } : {}),
       }
-      if (!bin) return base
-      const probed = await probeVersion(bin).catch(() => ({ ok: false, version: undefined }))
-      // Some custom/ACP binaries don't support `--version` (non-zero exit), yet exist and are executable.
-      const installed = spec.custom ? true : probed.ok
+      if (!resolved) return base
+      const probed = await probeAcpInstall(resolved.path, spec.custom)
       return {
         ...base,
-        installed,
-        path: bin,
+        installed: probed.installed,
+        path: resolved.path,
         ...(probed.version ? { version: probed.version.slice(0, 200) } : {}),
       }
     }),

@@ -16,9 +16,26 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 interface Entry { value: unknown; at: number }
 const mem = new Map<string, Entry>()
+const inFlight = new Map<string, Promise<unknown>>()
+const keyListeners = new Map<string, Set<() => void>>()
 const LS_PREFIX = 'aa.cache.'
 const LS_MAX_BYTES = 200_000   // one snapshot larger than this is not worth the main-thread JSON cost
 let lsBudget = 512_000         // total across all snapshots; trimmed oldest-first when exceeded
+
+function subscribeKey(key: string, fn: () => void): () => void {
+  let set = keyListeners.get(key)
+  if (!set) { set = new Set(); keyListeners.set(key, set) }
+  set.add(fn)
+  return () => {
+    set!.delete(fn)
+    if (set!.size === 0) keyListeners.delete(key)
+  }
+}
+function notifyKey(key: string): void {
+  const set = keyListeners.get(key)
+  if (!set) return
+  for (const fn of set) { try { fn() } catch { /* isolate subscriber */ } }
+}
 
 const readLS = (key: string): Entry | null => {
   try {
@@ -52,6 +69,7 @@ export function snapshot<T>(key: string): { value: T; at: number } | null {
 export function put<T>(key: string, value: T, persist = false) {
   const at = Date.now()
   mem.set(key, { value, at })
+  notifyKey(key)
   if (!persist) return
   try {
     const raw = JSON.stringify({ value, at })
@@ -81,8 +99,8 @@ export interface Cached<T> {
   stale: boolean
   /** Rejections from the fetcher (kept; the page decides what to show). */
   error: unknown
-  /** Force a refresh now (pull-to-refresh, retry button). */
-  refresh: () => Promise<void>
+  /** Force a refresh now (pull-to-refresh, retry button). Optional `coalesceMs` skips redundant refreshes if updated recently. */
+  refresh: (opts?: { coalesceMs?: number }) => Promise<void>
 }
 
 export interface CachedOptions {
@@ -117,29 +135,49 @@ export function useCached<T>(key: string, fetcher: () => Promise<T> | T, opts: C
   const hit = state.key === key ? null : snapshot<T>(key)
   const current = state.key === key ? state : { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false }
 
-  const run = useCallback(async (force = false) => {
+  const run = useCallback(async (force = false, coalesceMs = 0) => {
     if (activeKey.current !== key) return
     const hit = snapshot<T>(key)
-    const fresh = hit && !force && Date.now() - hit.at < ttl
+    const now = Date.now()
+    const fresh = hit && !force && now - hit.at < ttl
+    const coalesced = hit && force && coalesceMs > 0 && now - hit.at < coalesceMs
     // Adopt anything newer that another component already fetched for this key.
-    setState((s) => s.key !== key ? { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false } : (hit && hit.at > s.at ? { ...s, data: hit.value, at: hit.at } : s))
-    if (fresh) return
+    setState((s) => s.key !== key ? { key, data: hit?.value, at: hit?.at ?? 0, error: null, refreshing: false } : (hit && hit.at > s.at ? { ...s, data: hit.value, at: hit.at, error: null } : s))
+    if (fresh || coalesced) return
     const mine = ++seq.current
     setState((s) => ({ ...s, refreshing: true }))
     try {
-      const value = await fetchRef.current()
+      let pending = inFlight.get(key) as Promise<T> | undefined
+      if (!pending) {
+        pending = Promise.resolve(fetchRef.current()).then((value) => {
+          put(key, value, persist)
+          return value
+        })
+        inFlight.set(key, pending)
+        void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key) }).catch(() => {})
+      }
+      const value = await pending
       if (mine !== seq.current) return
-      put(key, value, persist)
-      setState({ key, data: value, at: Date.now(), error: null, refreshing: false })
+      const updated = snapshot<T>(key)
+      setState({ key, data: value, at: updated?.at ?? Date.now(), error: null, refreshing: false })
     } catch (error) {
       if (mine !== seq.current) return
       setState((s) => ({ ...s, error, refreshing: false }))
     }
   }, [key, ttl, persist])
 
-  useEffect(() => { if (enabled) void run(); return () => { seq.current++ } }, [enabled, run])
+  useEffect(() => {
+    if (!enabled) return
+    const off = subscribeKey(key, () => {
+      const hit = snapshot<T>(key)
+      if (!hit) return
+      setState((s) => (s.key !== key || hit.at >= s.at ? { key, data: hit.value, at: hit.at, error: null, refreshing: false } : s))
+    })
+    void run()
+    return () => { off(); seq.current++ }
+  }, [enabled, key, run])
 
-  const refresh = useCallback(() => run(true), [run])
+  const refresh = useCallback((opts?: { coalesceMs?: number }) => run(true, opts?.coalesceMs ?? 0), [run])
   const age = Date.now() - current.at
   return { data: current.data, refreshing: current.refreshing, stale: current.at === 0 || age > ttl, error: current.error, refresh }
 }

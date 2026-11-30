@@ -302,6 +302,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private mode: PermissionTier = 'write'
   private planMode = false
   private modeId = 'acceptEdits'
+  private lastNonPlanModeId: ClaudePermissionMode = 'acceptEdits'
   private effort: string | undefined
   private cwd = ''
   private discoveredCommands: SlashCommandDecl[] = []
@@ -355,6 +356,9 @@ export class ClaudeSdkSession implements AdapterSession {
         ? (opts.modeId as ClaudePermissionMode)
         : mapPermissionTierToClaudeMode(this.mode)
     this.modeId = permMode
+    this.lastNonPlanModeId = permMode !== 'plan'
+      ? permMode
+      : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
 
     const canUseTool: CanUseTool = (toolName, input, ctx) => this.handleCanUseTool(toolName, input, ctx)
 
@@ -598,6 +602,7 @@ export class ClaudeSdkSession implements AdapterSession {
         if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
           const nextPlan = perm === 'plan'
+          if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
           if (perm !== this.modeId || nextPlan !== this.planMode) {
             this.modeId = perm
             this.planMode = nextPlan
@@ -609,6 +614,7 @@ export class ClaudeSdkSession implements AdapterSession {
         if (typeof msg['permissionMode'] === 'string' && msg['permissionMode'] !== '') {
           const perm = msg['permissionMode']
           const nextPlan = perm === 'plan'
+          if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
           if (perm !== this.modeId || nextPlan !== this.planMode) {
             this.modeId = perm
             this.planMode = nextPlan
@@ -848,6 +854,7 @@ export class ClaudeSdkSession implements AdapterSession {
   /** Live permission tier switching without restarting the process. */
   async setPermissionTier(tier: PermissionTier): Promise<void> {
     this.mode = tier
+    if (tier !== 'read') this.lastNonPlanModeId = mapPermissionTierToClaudeMode(tier)
     if (this.planMode) return
     const target = mapPermissionTierToClaudeMode(tier)
     this.modeId = target
@@ -860,7 +867,7 @@ export class ClaudeSdkSession implements AdapterSession {
   /** Live plan mode toggle without dropping the session or write lease. */
   async setPlanMode(enabled: boolean): Promise<void> {
     this.planMode = enabled
-    const target: ClaudePermissionMode = enabled ? 'plan' : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
+    const target: ClaudePermissionMode = enabled ? 'plan' : this.lastNonPlanModeId
     this.modeId = target
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(target)
@@ -880,6 +887,7 @@ export class ClaudeSdkSession implements AdapterSession {
     }
     this.planMode = false
     this.modeId = modeId
+    this.lastNonPlanModeId = modeId as ClaudePermissionMode
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(modeId as ClaudePermissionMode)
     }

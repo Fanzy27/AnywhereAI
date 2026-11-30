@@ -34,6 +34,11 @@ export const CODEX_NATIVE_COMMANDS: readonly SlashCommandDecl[] = [
   { name: 'plan', description: 'Toggle or enter Codex plan collaboration mode', argumentHint: '[on|off|<task>]', source: 'native', scope: 'builtin', modeAction: 'plan' },
   { name: 'compact', description: 'Compact thread context history', source: 'native', scope: 'builtin', modeAction: 'compact' },
   { name: 'review', description: 'Review changes in this repository', argumentHint: '[--base <branch> | --commit <sha> | <instructions>]', source: 'native', scope: 'builtin', modeAction: 'review' },
+  { name: 'model', description: 'Switch or inspect the active Codex model', argumentHint: '[<model>]', source: 'native', scope: 'builtin' },
+  { name: 'effort', description: 'Set reasoning effort level', argumentHint: '<low|medium|high|xhigh|max>', source: 'native', scope: 'builtin' },
+  { name: 'rename', description: 'Rename the current session', argumentHint: '<title>', source: 'native', scope: 'builtin' },
+  { name: 'mcp', description: 'Inspect configured MCP servers', source: 'native', scope: 'builtin' },
+  { name: 'status', description: 'Show current session model, mode, and usage', source: 'native', scope: 'builtin', aliases: ['usage'] },
 ]
 
 function mapCodexScope(rawScope: unknown, pluginId: unknown): CommandScope | undefined {
@@ -83,6 +88,49 @@ export function buildCodexUserInputs(
 }
 
 const SANDBOX = { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' } as const
+
+type CodexPermissionModeId = 'read-only' | 'workspace-write' | 'danger-full-access'
+
+const CODEX_PERMISSION_PROFILES: Record<CodexPermissionModeId, {
+  sandbox: CodexPermissionModeId
+  approvalPolicy: 'on-request' | 'never'
+  label: string
+  description: string
+}> = {
+  'read-only': {
+    sandbox: 'read-only',
+    approvalPolicy: 'on-request',
+    label: 'Read Only',
+    description: 'Read-only sandbox; file edits and shell mutations are blocked',
+  },
+  'workspace-write': {
+    sandbox: 'workspace-write',
+    approvalPolicy: 'on-request',
+    label: 'Workspace Write',
+    description: 'Write inside the workspace; wider actions require approval',
+  },
+  'danger-full-access': {
+    sandbox: 'danger-full-access',
+    approvalPolicy: 'never',
+    label: 'Full Access',
+    description: 'Full file access without approval prompts',
+  },
+}
+
+const CODEX_PERMISSION_ORDER: readonly CodexPermissionModeId[] = ['read-only', 'workspace-write', 'danger-full-access']
+
+function mapCodexPermissionProfileId(raw: unknown): CodexPermissionModeId | undefined {
+  if (typeof raw !== 'string') return undefined
+  const clean = raw.trim().replace(/^:+/, '')
+  if (clean === 'read-only') return 'read-only'
+  if (clean === 'workspace' || clean === 'workspace-write') return 'workspace-write'
+  if (clean === 'danger-full-access') return 'danger-full-access'
+  return undefined
+}
+
+function isCodexPermissionModeId(raw: unknown): raw is CodexPermissionModeId {
+  return raw === 'read-only' || raw === 'workspace-write' || raw === 'danger-full-access'
+}
 
 /**
  * The argument object a tool item carries, verbatim. The real item types keep their arguments in different fields
@@ -228,6 +276,8 @@ class CodexSession implements AdapterSession {
   effort: string | undefined
   planMode = false
   modeId: string | undefined
+  lastPermissionModeId: CodexPermissionModeId | undefined
+  pendingSettingsUpdates = 0
   /** Sub-agent lane: this session shares its parent's emitter and tags every event with its nested `agentPath`. */
   readonly childOf: CodexSession | undefined
   /** The synthetic parent-side "spawn subagent" tool row that owns this child lane. */
@@ -294,7 +344,7 @@ class CodexSession implements AdapterSession {
     const wireAtts = stripLocalAttachments(attachments)
     this.emit({ kind: 'user_message', input: text, inputId, evidence: 'acknowledged', ...(origin ? { origin } : {}), ...(wireAtts ? { attachments: wireAtts } : {}) })
     const skills = promptText.trimStart().startsWith('/') ? await this.host.listSkills(this.cwd) : undefined
-    const collab = this.planMode || this.modeId === 'plan' || this.modeId === 'default'
+    const collab = this.planMode || this.modeId !== undefined
       ? await this.host.buildCollaborationMode(this, this.planMode ? 'plan' : 'default')
       : undefined
     const reply = (await this.host.peer().request('turn/start', {
@@ -318,10 +368,16 @@ class CodexSession implements AdapterSession {
   }
   async listCommands(): Promise<CommandListResult> {
     const res = await this.host.listCommandsForCwd(this.cwd)
+    const effectiveModeId = this.modeId
+      ?? (this.planMode
+        ? 'plan'
+        : (this.lastPermissionModeId && res.modes.some((m) => m.id === this.lastPermissionModeId)
+          ? this.lastPermissionModeId
+          : undefined))
     return {
       ...res,
       planMode: this.planMode,
-      ...(this.modeId ? { modeId: this.modeId } : {}),
+      ...(effectiveModeId ? { modeId: effectiveModeId } : {}),
       source: 'runtime',
     }
   }
@@ -386,6 +442,106 @@ class CodexSession implements AdapterSession {
         const msg = e instanceof Error ? e.message : String(e)
         return { ok: false, handled: false, error: msg.slice(0, 2_000) }
       }
+    }
+
+    if (cmd === 'model') {
+      if (!cleanArgs) {
+        let available: string[] = []
+        try {
+          const r = (await this.host.peer().request('model/list', {}, { timeout: 10_000 })) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> } | undefined
+          available = (r?.data ?? r?.models ?? [])
+            .map((m) => (typeof m.model === 'string' ? m.model : typeof m.id === 'string' ? m.id : ''))
+            .filter(Boolean)
+            .slice(0, 12)
+        } catch { /* best effort */ }
+        const cur = this.model ?? 'default'
+        const suffix = available.length > 0 ? ` (available: ${available.join(', ')})` : ''
+        return { ok: true, handled: true, output: `Current model: ${cur}${suffix}` }
+      }
+      const nextModel = cleanArgs.toLowerCase() === 'default' ? undefined : cleanArgs.slice(0, 120)
+      this.model = nextModel
+      if (this.threadId) {
+        try {
+          await this.host.peer().request('thread/settings/update', { threadId: this.threadId, model: nextModel ?? null }, { timeout: 15_000 })
+        } catch {
+          // Graceful fallback on older Codex CLI builds; turn/start carries overrides
+        }
+      }
+      if (nextModel) this.emit({ kind: 'model', model: nextModel })
+      return { ok: true, handled: true, output: `Model set to ${nextModel ?? 'default'}` }
+    }
+
+    if (cmd === 'effort') {
+      if (!cleanArgs) {
+        return { ok: true, handled: true, output: `Current reasoning effort: ${this.effort ?? 'default'}` }
+      }
+      const lower = cleanArgs.toLowerCase()
+      if (!/^(minimal|low|medium|high|xhigh|max|none|default)$/.test(lower)) {
+        return { ok: false, handled: true, error: 'Usage: /effort <low|medium|high|xhigh|max|default>' }
+      }
+      const nextEffort = lower === 'default' ? undefined : lower
+      this.effort = nextEffort
+      if (this.threadId) {
+        try {
+          await this.host.peer().request('thread/settings/update', { threadId: this.threadId, effort: nextEffort ?? null }, { timeout: 15_000 })
+        } catch {
+          // Graceful fallback on older Codex CLI builds; turn/start carries overrides
+        }
+      }
+      if (nextEffort) this.emit({ kind: 'effort', effort: nextEffort })
+      return { ok: true, handled: true, output: `Reasoning effort set to ${nextEffort ?? 'default'}` }
+    }
+
+    if (cmd === 'rename') {
+      const title = cleanArgs.replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (!title) return { ok: false, handled: true, error: 'Usage: /rename <title>' }
+      if (!this.threadId) return { ok: false, handled: true, error: 'Codex thread is not active yet' }
+      try {
+        await this.host.peer().request('thread/name/set', { threadId: this.threadId, name: title }, { timeout: 10_000 })
+        this.emit({ kind: 'session_title', title, source: 'codex' })
+        return { ok: true, handled: true, output: `Session renamed to "${title}"` }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, handled: true, error: msg.slice(0, 2_000) }
+      }
+    }
+
+    if (cmd === 'mcp') {
+      try {
+        const r = (await this.host.peer().request('mcpServerStatus/list', {}, { timeout: 10_000 })) as { data?: Array<Record<string, unknown>> } | undefined
+        const servers = Array.isArray(r?.data) ? r.data : []
+        if (servers.length === 0) {
+          return { ok: true, handled: true, output: 'No Codex MCP servers configured.' }
+        }
+        const summary = servers.map((srv) => {
+          const name = typeof srv.name === 'string' ? srv.name : 'unknown'
+          const auth = typeof srv.authStatus === 'string' ? srv.authStatus : undefined
+          const tools = srv.tools && typeof srv.tools === 'object' ? Object.keys(srv.tools as Record<string, unknown>).length : undefined
+          const parts = [auth, tools !== undefined ? `${tools} tools` : undefined].filter(Boolean)
+          return parts.length > 0 ? `${name} (${parts.join(', ')})` : name
+        }).join('; ')
+        return { ok: true, handled: true, output: `MCP servers (${servers.length}): ${summary}` }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, handled: true, error: msg.slice(0, 2_000) }
+      }
+    }
+
+    if (cmd === 'status' || cmd === 'usage') {
+      const parts = [
+        `model=${this.model ?? 'default'}`,
+        ...(this.effort ? [`effort=${this.effort}`] : []),
+        `mode=${this.modeId ?? (this.planMode ? 'plan' : 'default')}`,
+        ...(this.cwd ? [`cwd=${this.cwd}`] : []),
+      ]
+      try {
+        const limits = (await this.host.peer().request('account/rateLimits/read', {}, { timeout: 5_000 })) as { rateLimits?: { primary?: { usedPercent?: unknown }; secondary?: { usedPercent?: unknown } } } | undefined
+        const p = limits?.rateLimits?.primary?.usedPercent
+        const s = limits?.rateLimits?.secondary?.usedPercent
+        if (typeof p === 'number') parts.push(`primary=${p}%`)
+        if (typeof s === 'number') parts.push(`secondary=${s}%`)
+      } catch { /* gateway auth may not expose rate limits */ }
+      return { ok: true, handled: true, output: `Codex status: ${parts.join(' · ')}` }
     }
 
     const skills = await this.host.listSkills(this.cwd)
@@ -521,12 +677,17 @@ class CodexHost {
   private readonly retired = new Set<string>()
   private readonly skillsCache = new Map<string, { skills: CodexSkillEntry[]; fetchedAt: number }>()
   private modesCache: AgentModeDecl[] | undefined
+  private permissionProfilesSupported = false
   private defaultModelCache: string | undefined
   private readonly spec: LaunchSpec
   private readonly pool: CodexSharedServerPool
   constructor(spec: LaunchSpec, pool: CodexSharedServerPool) {
     this.spec = spec
     this.pool = pool
+  }
+
+  hasPermissionProfiles(): boolean {
+    return this.permissionProfilesSupported
   }
 
   async listSkills(cwd?: string, forceReload = false): Promise<CodexSkillEntry[]> {
@@ -576,6 +737,27 @@ class CodexHost {
     }
   }
 
+  private async listPermissionProfiles(): Promise<CodexPermissionModeId[]> {
+    try {
+      const rpc = await this.ensure()
+      const r = (await rpc.request('permissionProfile/list', {}, { timeout: 10_000 })) as {
+        data?: unknown[]
+        profiles?: unknown[]
+      } | undefined
+      const rawProfiles = Array.isArray(r?.data) ? r.data : Array.isArray(r?.profiles) ? r.profiles : []
+      const allowed = new Set<CodexPermissionModeId>()
+      for (const raw of rawProfiles) {
+        const p = recOf(raw)
+        if (!p || p.allowed === false) continue
+        const mapped = mapCodexPermissionProfileId(p.id)
+        if (mapped) allowed.add(mapped)
+      }
+      return CODEX_PERMISSION_ORDER.filter((id) => allowed.has(id))
+    } catch {
+      return []
+    }
+  }
+
   async listCollaborationModes(): Promise<AgentModeDecl[]> {
     if (this.modesCache !== undefined) return this.modesCache
     const fallback: AgentModeDecl[] = [
@@ -584,12 +766,12 @@ class CodexHost {
     ]
     try {
       const rpc = await this.ensure()
-      const r = (await rpc.request('collaborationMode/list', {}, { timeout: 10_000 })) as {
-        data?: unknown[]
-        modes?: unknown[]
-      } | undefined
+      const [r, profiles] = await Promise.all([
+        rpc.request('collaborationMode/list', {}, { timeout: 10_000 }) as Promise<{ data?: unknown[]; modes?: unknown[] } | undefined>,
+        this.listPermissionProfiles(),
+      ])
       const rawModes = Array.isArray(r?.data) ? r.data : Array.isArray(r?.modes) ? r.modes : []
-      const out: AgentModeDecl[] = []
+      const collabOut: AgentModeDecl[] = []
       const seen = new Set<string>()
       for (const raw of rawModes) {
         const m = recOf(raw)
@@ -599,9 +781,22 @@ class CodexHost {
         seen.add(id)
         const label = nonEmptyStr(m.name) ?? nonEmptyStr(m.label) ?? id
         const desc = nonEmptyStr(m.description)
-        out.push({ id: id.slice(0, 120), label: label.slice(0, 200), ...(desc ? { description: desc.slice(0, 2_000) } : {}) })
+        collabOut.push({ id: id.slice(0, 120), label: label.slice(0, 200), ...(desc ? { description: desc.slice(0, 2_000) } : {}) })
       }
-      this.modesCache = out.length > 0 ? out : fallback
+      if (profiles.length > 0) {
+        this.permissionProfilesSupported = true
+        const unified: AgentModeDecl[] = profiles.map((id) => ({
+          id,
+          label: CODEX_PERMISSION_PROFILES[id].label,
+          description: CODEX_PERMISSION_PROFILES[id].description,
+        }))
+        const planDecl = collabOut.find((m) => m.id === 'plan')
+          ?? { id: 'plan', label: 'Plan', description: 'Read-only exploration and planning mode' }
+        unified.push(planDecl)
+        this.modesCache = unified
+        return this.modesCache
+      }
+      this.modesCache = collabOut.length > 0 ? collabOut : fallback
       return this.modesCache
     } catch {
       return fallback
@@ -676,9 +871,13 @@ class CodexHost {
   async applyCollaborationMode(s: CodexSession, mode: 'plan' | 'default'): Promise<void> {
     const prevPlan = s.planMode
     const prevModeId = s.modeId
+    const nextModeId = mode === 'plan'
+      ? 'plan'
+      : (s.lastPermissionModeId && this.permissionProfilesSupported ? s.lastPermissionModeId : 'default')
     s.planMode = mode === 'plan'
-    s.modeId = mode
+    s.modeId = nextModeId
     if (s.threadId) {
+      s.pendingSettingsUpdates += 1
       try {
         const rpc = await this.ensure()
         await rpc.request('thread/settings/update', {
@@ -687,10 +886,12 @@ class CodexHost {
         }, { timeout: 15_000 })
       } catch {
         // Older Codex CLIs may not implement thread/settings/update; turn/start still passes collaborationMode
+      } finally {
+        s.pendingSettingsUpdates = Math.max(0, s.pendingSettingsUpdates - 1)
       }
     }
-    if (prevPlan !== s.planMode || prevModeId !== mode) {
-      s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: mode })
+    if (prevPlan !== s.planMode || prevModeId !== nextModeId) {
+      s.emit({ kind: 'mode_changed', planMode: s.planMode, modeId: nextModeId })
     }
   }
 
@@ -1146,21 +1347,36 @@ class CodexHost {
       }
       case 'thread/settings/updated': {
         // The engine's own read-back of the model/effort/collaborationMode in effect (not an echo of our request).
+        if (t.pendingSettingsUpdates > 0) break
         const settings = (p.threadSettings ?? p.settings ?? {}) as Record<string, unknown>
         const model = typeof settings.model === 'string' ? settings.model : typeof p.model === 'string' ? p.model : undefined
         const effort = typeof settings.effort === 'string' ? settings.effort : typeof p.effort === 'string' ? p.effort : undefined
         if (model !== undefined) { t.model = model; t.emit({ kind: 'model', model }) }
         if (effort !== undefined) { t.effort = effort; t.emit({ kind: 'effort', effort }) }
+        const rawSandbox = settings.sandbox ?? p.sandbox
+        const sandboxMode = mapCodexPermissionProfileId(rawSandbox)
+        if (sandboxMode !== undefined) t.lastPermissionModeId = sandboxMode
         const rawMode = settings.collaborationMode ?? p.collaborationMode
-        const modeId = typeof rawMode === 'string'
+        const collabModeId = typeof rawMode === 'string'
           ? rawMode
           : typeof recOf(rawMode)?.mode === 'string'
             ? String(recOf(rawMode)!.mode)
             : undefined
-        if (modeId !== undefined && (modeId !== t.modeId || (modeId === 'plan') !== t.planMode)) {
-          t.modeId = modeId
-          t.planMode = modeId === 'plan'
-          t.emit({ kind: 'mode_changed', planMode: t.planMode, modeId })
+        if (collabModeId !== undefined) {
+          const nextPlan = collabModeId === 'plan'
+          const nextModeId = nextPlan
+            ? 'plan'
+            : (collabModeId === 'default' && t.lastPermissionModeId && (this.permissionProfilesSupported || isCodexPermissionModeId(t.modeId))
+              ? t.lastPermissionModeId
+              : collabModeId)
+          if (nextModeId !== t.modeId || nextPlan !== t.planMode) {
+            t.modeId = nextModeId
+            t.planMode = nextPlan
+            t.emit({ kind: 'mode_changed', planMode: t.planMode, modeId: nextModeId })
+          }
+        } else if (sandboxMode !== undefined && !t.planMode && sandboxMode !== t.modeId && this.permissionProfilesSupported) {
+          t.modeId = sandboxMode
+          t.emit({ kind: 'mode_changed', planMode: false, modeId: sandboxMode })
         }
         break
       }
@@ -1443,19 +1659,40 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       }
       let modeChanged = false
       if (opts.planMode !== undefined || opts.modeId !== undefined) {
-        const target: 'plan' | 'default' = opts.planMode === true || opts.modeId === 'plan' ? 'plan' : 'default'
-        if (s.planMode !== (target === 'plan') || s.modeId !== target) {
-          s.planMode = target === 'plan'
-          s.modeId = target
-          modeChanged = true
+        if (isCodexPermissionModeId(opts.modeId)) {
+          const prof = CODEX_PERMISSION_PROFILES[opts.modeId]
+          if (s.planMode !== false || s.modeId !== opts.modeId) {
+            s.planMode = false
+            s.modeId = opts.modeId
+            s.lastPermissionModeId = opts.modeId
+            modeChanged = true
+          }
+          updateParams.sandbox = prof.sandbox
+          updateParams.approvalPolicy = prof.approvalPolicy
+          updateParams.collaborationMode = await host.buildCollaborationMode(s, 'default')
+        } else {
+          const targetCollab: 'plan' | 'default' = opts.planMode === true || opts.modeId === 'plan' ? 'plan' : 'default'
+          const nextModeId = targetCollab === 'plan'
+            ? 'plan'
+            : (opts.modeId === 'default'
+              ? 'default'
+              : (s.lastPermissionModeId && host.hasPermissionProfiles() ? s.lastPermissionModeId : 'default'))
+          if (s.planMode !== (targetCollab === 'plan') || s.modeId !== nextModeId) {
+            s.planMode = targetCollab === 'plan'
+            s.modeId = nextModeId
+            modeChanged = true
+          }
+          updateParams.collaborationMode = await host.buildCollaborationMode(s, targetCollab)
         }
-        updateParams.collaborationMode = await host.buildCollaborationMode(s, target)
       }
       if (Object.keys(updateParams).length > 1) {
+        s.pendingSettingsUpdates += 1
         try {
           await rpc.request('thread/settings/update', updateParams, { timeout: 15_000 })
         } catch {
           // Graceful fallback on older Codex CLI builds; turn/start carries overrides
+        } finally {
+          s.pendingSettingsUpdates = Math.max(0, s.pendingSettingsUpdates - 1)
         }
       }
       if (modeChanged && s.modeId) {
@@ -1518,18 +1755,27 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       const s = new CodexSession(opts.sessionId, host, idleMs)
       host.trackThread(s)
       lastSessionCwd = opts.cwd
+      const explicitProf = isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined
       const params = {
         cwd: opts.cwd,
         ...(opts.system ? { developerInstructions: opts.system } : {}),
         ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
-        ...(opts.mode ? { sandbox: SANDBOX[opts.mode], approvalPolicy: opts.mode === 'full' ? 'never' : 'on-request' } : {}),
+        ...(explicitProf
+          ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
+          : opts.mode
+            ? { sandbox: SANDBOX[opts.mode], approvalPolicy: opts.mode === 'full' ? 'never' : 'on-request' }
+            : {}),
       }
       s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
       s.effort = opts.effort
       s.cwd = opts.cwd
+      s.lastPermissionModeId = explicitProf ? explicitProf.sandbox : opts.mode ? SANDBOX[opts.mode] : 'workspace-write'
       if (opts.planMode === true || opts.modeId === 'plan') {
         s.planMode = true
         s.modeId = 'plan'
+      } else if (explicitProf) {
+        s.planMode = false
+        s.modeId = explicitProf.sandbox
       } else if (opts.modeId === 'default' || opts.planMode === false) {
         s.planMode = false
         s.modeId = 'default'

@@ -8,6 +8,7 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { buildChiefBoard } from '../src/chief/board.ts'
 import { makeEnv, stopShared, TestDevice, nodeHello, type Env } from './helpers.ts'
 
 let env: Env
@@ -18,9 +19,9 @@ let externalTurns = 1
 
 before(async () => {
   env = await makeEnv()
-  const p = await env.pairDevice('remote-box-relay')
+  const p = await env.pairDevice('my-server-relay')
   devId = p.deviceId
-  dev = new TestDevice(env, p.token, 'remote-box-relay')
+  dev = new TestDevice(env, p.token, 'my-server-relay')
   dev.agents = [
     {
       id: 'codex',
@@ -181,8 +182,8 @@ before(async () => {
   })
 
   await dev.connect({ hello: false })
-  const hello = nodeHello('remote-box-relay', 1, dev.agents, [])
-  hello.meta = { transport: 'ssh-relay', sshHost: 'remote-box', relayedBy: 'dev_mac_1' }
+  const hello = nodeHello('my-server-relay', 1, dev.agents, [])
+  hello.meta = { transport: 'ssh-relay', sshHost: 'my-server', relayedBy: 'dev_mac_1' }
   await dev.rpc('core.hello', { protocolVersions: ['1.0'], deviceToken: dev.token, client: { kind: 'node', version: '0' }, node: hello })
 })
 
@@ -197,7 +198,7 @@ test('GET /api/v1/devices exposes ssh-relay metadata from NodeHello', async () =
   assert.equal(r.status, 200)
   const found = (r.body.devices as Array<Record<string, unknown>>).find((d) => d['id'] === devId)
   assert.ok(found)
-  assert.deepEqual(found!['meta'], { transport: 'ssh-relay', sshHost: 'remote-box', relayedBy: 'dev_mac_1' })
+  assert.deepEqual(found!['meta'], { transport: 'ssh-relay', sshHost: 'my-server', relayedBy: 'dev_mac_1' })
 })
 
 test('external-sessions discover, full import, idempotent re-import, incremental sync, and title writeback work end-to-end', async () => {
@@ -265,4 +266,618 @@ test('external-sessions discover, full import, idempotent re-import, incremental
   const syncNotif = dev.notifications.find((n) => n.method === 'node.session.title_sync')
   assert.ok(syncNotif, 'expected node.session.title_sync notification')
   assert.deepEqual(syncNotif!.params, { sessionId, title: 'Synced Renamed Title' })
+})
+
+test('imported sessions auto-link to matching project directories and immediately extract Super Agent summaries without live wake spam', async () => {
+  // Create two projects on devId: parent `/home/dev/workspace` and nested `/home/dev/workspace/billing`
+  const parentProj = await env.http('POST', '/api/v1/projects', {
+    body: {
+      deviceId: devId,
+      rootPath: '/home/dev/workspace',
+      name: 'Workspace Root',
+      collectExisting: false,
+    },
+  })
+  assert.equal(parentProj.status, 201, JSON.stringify(parentProj.body))
+  const parentId = parentProj.body.project.id as string
+
+  const nestedProj = await env.http('POST', '/api/v1/projects', {
+    body: {
+      deviceId: devId,
+      rootPath: '/home/dev/workspace/billing',
+      name: 'Billing Service',
+      collectExisting: false,
+    },
+  })
+  assert.equal(nestedProj.status, 201, JSON.stringify(nestedProj.body))
+  const nestedId = nestedProj.body.project.id as string
+
+  // Override discover + import_history + open handlers for multi-session scenarios
+  const prevDiscover = dev.handlers.get('node.session.discover')!
+  const prevImport = dev.handlers.get('node.session.import_history')!
+  const prevOpen = dev.handlers.get('node.session.open')!
+  let retroHasSecondTurn = false
+
+  dev.handlers.set('node.session.discover', () => ({
+    sessions: [
+      {
+        agentId: 'codex',
+        engine: 'codex',
+        engineRef: 'ext-billing-sub',
+        title: 'Fix Stripe webhook idempotency',
+        cwd: '/home/dev/workspace/billing/packages/api',
+        model: 'gpt-5.2',
+        lastAt: 1_795_900_000_000,
+        sourceStore: 'codex-desktop',
+        sourceLabel: 'Codex Desktop (~/.codex)',
+        canImportHistory: true,
+      },
+      {
+        agentId: 'codex',
+        engine: 'codex',
+        engineRef: 'ext-symlink-proj',
+        title: 'Symlink workspace session',
+        cwd: '/home/dev/workspace',
+        model: 'gpt-5.2',
+        lastAt: 1_795_900_000_100,
+        sourceStore: 'codex-cli',
+        sourceLabel: 'Codex CLI',
+        canImportHistory: true,
+      },
+      {
+        agentId: 'codex',
+        engine: 'codex',
+        engineRef: 'ext-retro-proj',
+        title: 'Early standalone chat',
+        cwd: '/home/dev/later-project',
+        model: 'gpt-5.2',
+        lastAt: 1_795_900_000_200,
+        sourceStore: 'codex-cli',
+        sourceLabel: 'Codex CLI',
+        canImportHistory: true,
+      },
+    ],
+  }))
+
+  dev.handlers.set('node.session.open', (params: Record<string, unknown>) => {
+    // Simulate a device resolving `/home/dev/workspace` symlink to `/mnt/ssd/workspace`
+    const resolvedCwd = params['engineRef'] === 'ext-symlink-proj' ? '/mnt/ssd/workspace' : params['cwd']
+    return {
+      session: {
+        id: params['sessionId'],
+        agentId: params['agentId'],
+        title: params['title'] ?? '',
+        cwd: resolvedCwd,
+        engineRef: params['engineRef'],
+        state: 'idle',
+        startedBy: params['startedBy'] ?? 'device',
+        writes: params['writes'] ?? true,
+        permissionMode: params['permissionMode'] ?? 'write',
+      },
+    }
+  })
+
+  dev.handlers.set('node.session.import_history', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    const ref = String(params['engineRef'])
+    const after = typeof params['afterSourceSeq'] === 'number' ? params['afterSourceSeq'] : -1
+    if (ref === 'ext-billing-sub') {
+      const all = [
+        {
+          kind: 'user_message',
+          input: 'Inspect Stripe webhook retries and add idempotency guard',
+          evidence: 'conversation',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_000_000,
+          source: { streamId: `import:${ref}`, seq: 0, index: 0 },
+        },
+        {
+          kind: 'turn_started',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_000_001,
+          source: { streamId: `import:${ref}`, seq: 1, index: 0 },
+        },
+        {
+          kind: 'tool_call_started',
+          callId: 'c1',
+          tool: 'edit_file',
+          toolKind: 'edit',
+          locations: [{ path: '/home/dev/workspace/billing/packages/api/webhook.ts' }],
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_000_002,
+          source: { streamId: `import:${ref}`, seq: 2, index: 0 },
+        },
+        {
+          kind: 'text_delta',
+          text: 'Added idempotency_key deduplication in webhook.ts and passed all unit tests.',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_000_003,
+          source: { streamId: `import:${ref}`, seq: 3, index: 0 },
+        },
+        {
+          kind: 'turn_ended',
+          outcome: { kind: 'completed' },
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_000_004,
+          source: { streamId: `import:${ref}`, seq: 4, index: 0 },
+        },
+        {
+          kind: 'user_message',
+          input: 'Also add exponential backoff metrics',
+          evidence: 'conversation',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_010_000,
+          source: { streamId: `import:${ref}`, seq: 5, index: 0 },
+        },
+        {
+          kind: 'turn_started',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_010_001,
+          source: { streamId: `import:${ref}`, seq: 6, index: 0 },
+        },
+        {
+          kind: 'text_delta',
+          text: 'Instrumented webhook retry latency histogram and verified metrics output.',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_010_002,
+          source: { streamId: `import:${ref}`, seq: 7, index: 0 },
+        },
+        {
+          kind: 'turn_ended',
+          outcome: { kind: 'completed' },
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_010_003,
+          source: { streamId: `import:${ref}`, seq: 8, index: 0 },
+        },
+      ]
+      const filtered = all.filter((e) => e.source.seq > after)
+      return {
+        title: 'Fix Stripe webhook idempotency',
+        cwd: '/home/dev/workspace/billing/packages/api',
+        model: 'gpt-5.2',
+        events: filtered,
+        nextSourceSeq: filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after),
+        hasMore: false,
+        truncated: false,
+      }
+    }
+    if (ref === 'ext-symlink-proj') {
+      const all = [
+        {
+          kind: 'user_message',
+          input: 'Check workspace root lint rules',
+          evidence: 'conversation',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_001_000,
+          source: { streamId: `import:${ref}`, seq: 0, index: 0 },
+        },
+        {
+          kind: 'turn_started',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_001_001,
+          source: { streamId: `import:${ref}`, seq: 1, index: 0 },
+        },
+        {
+          kind: 'text_delta',
+          text: 'All lint rules pass.',
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_001_002,
+          source: { streamId: `import:${ref}`, seq: 2, index: 0 },
+        },
+        {
+          kind: 'turn_ended',
+          outcome: { kind: 'completed' },
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_900_001_003,
+          source: { streamId: `import:${ref}`, seq: 3, index: 0 },
+        },
+      ]
+      const filtered = all.filter((e) => e.source.seq > after)
+      return {
+        title: 'Symlink workspace session',
+        cwd: '/home/dev/workspace',
+        model: 'gpt-5.2',
+        events: filtered,
+        nextSourceSeq: filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after),
+        hasMore: false,
+        truncated: false,
+      }
+    }
+    const retroAll = [
+      {
+        kind: 'user_message',
+        input: 'Bootstrap later project repo',
+        evidence: 'conversation',
+        sessionId: sid,
+        agentPath: [],
+        receivedAt: 1_795_900_002_000,
+        source: { streamId: `import:${ref}`, seq: 0, index: 0 },
+      },
+      {
+        kind: 'turn_started',
+        sessionId: sid,
+        agentPath: [],
+        receivedAt: 1_795_900_002_001,
+        source: { streamId: `import:${ref}`, seq: 1, index: 0 },
+      },
+      {
+        kind: 'text_delta',
+        text: 'Scaffolded initial repo layout.',
+        sessionId: sid,
+        agentPath: [],
+        receivedAt: 1_795_900_002_002,
+        source: { streamId: `import:${ref}`, seq: 2, index: 0 },
+      },
+      {
+        kind: 'turn_ended',
+        outcome: { kind: 'completed' },
+        sessionId: sid,
+        agentPath: [],
+        receivedAt: 1_795_900_002_003,
+        source: { streamId: `import:${ref}`, seq: 3, index: 0 },
+      },
+      ...(retroHasSecondTurn
+        ? [
+            {
+              kind: 'user_message',
+              input: 'Add healthcheck endpoint',
+              evidence: 'conversation',
+              sessionId: sid,
+              agentPath: [],
+              receivedAt: 1_795_900_020_000,
+              source: { streamId: `import:${ref}`, seq: 4, index: 0 },
+            },
+            {
+              kind: 'turn_started',
+              sessionId: sid,
+              agentPath: [],
+              receivedAt: 1_795_900_020_001,
+              source: { streamId: `import:${ref}`, seq: 5, index: 0 },
+            },
+            {
+              kind: 'text_delta',
+              text: 'Exposed /healthz returning 200 OK.',
+              sessionId: sid,
+              agentPath: [],
+              receivedAt: 1_795_900_020_002,
+              source: { streamId: `import:${ref}`, seq: 6, index: 0 },
+            },
+            {
+              kind: 'turn_ended',
+              outcome: { kind: 'completed' },
+              sessionId: sid,
+              agentPath: [],
+              receivedAt: 1_795_900_020_003,
+              source: { streamId: `import:${ref}`, seq: 7, index: 0 },
+            },
+          ]
+        : []),
+    ]
+    const filtered = retroAll.filter((e) => e.source.seq > after)
+    return {
+      title: 'Early standalone chat',
+      cwd: '/home/dev/later-project',
+      model: 'gpt-5.2',
+      events: filtered,
+      nextSourceSeq: filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after),
+      hasMore: false,
+      truncated: false,
+    }
+  })
+
+  try {
+    // 1. Discovery annotates deepest matching project on device
+    const disc = await env.http('GET', `/api/v1/devices/${devId}/external-sessions`)
+    assert.equal(disc.status, 200)
+    const rows = disc.body.sessions as Array<Record<string, unknown>>
+    const billingRow = rows.find((r) => r['engineRef'] === 'ext-billing-sub')
+    const symlinkRow = rows.find((r) => r['engineRef'] === 'ext-symlink-proj')
+    const retroRow = rows.find((r) => r['engineRef'] === 'ext-retro-proj')
+    assert.equal(billingRow?.['matchedProjectId'], nestedId, 'subdirectory must match deepest nested project')
+    assert.equal(billingRow?.['matchedProjectName'], 'Billing Service')
+    assert.equal(symlinkRow?.['matchedProjectId'], parentId)
+    assert.equal(symlinkRow?.['matchedProjectName'], 'Workspace Root')
+    assert.equal(retroRow?.['matchedProjectId'], undefined)
+
+    // 2. Import multi-turn session under nested project; verify project auto-link & immediate Super Agent digest extraction
+    const chiefTurnDoneBefore = env.core.chief.events.since(0).events.filter((e) => e.kind === 'turn_done').length
+    const impBilling = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: 'ext-billing-sub', sourceStore: 'codex-desktop' },
+    })
+    assert.equal(impBilling.status, 201, JSON.stringify(impBilling.body))
+    const billingSid = impBilling.body.session.id as string
+    assert.equal(impBilling.body.session.projectId, nestedId)
+    assert.equal(impBilling.body.session.projectPin, 'auto')
+    assert.deepEqual(impBilling.body.project, { id: nestedId, name: 'Billing Service' })
+    assert.equal(impBilling.body.digest.entries, 2)
+    assert.ok(typeof impBilling.body.digest.rollingSummary === 'string' && impBilling.body.digest.rollingSummary.includes('idempotency'))
+    assert.ok(Array.isArray(impBilling.body.digest.topics) && impBilling.body.digest.topics.includes('webhook.ts'))
+
+    // Verify DB digest head & entries immediately (without sleeping)
+    const headRow = (await env.db.query<{
+      project_id: string | null; rolling_summary: string | null; topics: string[] | null; turn_count: number; digest_state: string; live_query: string | null; last_turn_at: number | null
+    }>(`SELECT project_id, rolling_summary, topics, turn_count, digest_state, live_query, last_turn_at FROM session_digest_head WHERE session_id=$1`, [billingSid])).rows[0]
+    assert.ok(headRow, 'session_digest_head must exist immediately after import')
+    assert.equal(headRow!.project_id, nestedId)
+    assert.equal(headRow!.turn_count, 2)
+    assert.equal(headRow!.digest_state, 'fresh')
+    assert.equal(headRow!.live_query, null, 'historical import must not leave a stale live_query')
+    assert.equal(Number(headRow!.last_turn_at), 1_795_900_010_003)
+    assert.ok(headRow!.rolling_summary?.includes('Stripe webhook'))
+
+    const entryRows = (await env.db.query<{
+      turn: number; source: string; query_summary: string | null; reply_summary: string | null; files_touched: { paths: string[]; total: number } | null
+    }>(`SELECT turn, source, query_summary, reply_summary, files_touched FROM session_digest_entry WHERE session_id=$1 ORDER BY turn ASC`, [billingSid])).rows
+    assert.equal(entryRows.length, 2)
+    assert.equal(entryRows[0]!.source, 'pull')
+    assert.equal(entryRows[1]!.source, 'pull')
+    assert.ok(entryRows[0]!.query_summary?.includes('Stripe webhook'))
+    assert.ok(entryRows[0]!.reply_summary?.includes('idempotency_key'))
+    assert.deepEqual(entryRows[0]!.files_touched?.paths, ['/home/dev/workspace/billing/packages/api/webhook.ts'])
+    assert.ok(entryRows[1]!.reply_summary?.includes('retry latency histogram'))
+
+    // Verify Super Agent surfaces (buildChiefBoard, agent_digest FTS, and Project Board) immediately see project & summary
+    const board = await buildChiefBoard(env.db)
+    assert.ok(board.text.includes(billingSid), `Chief board must list imported session: ${board.text}`)
+    assert.ok(board.text.includes('[Billing Service]'), `Chief board must tag matched project: ${board.text}`)
+    assert.ok(board.text.includes('retry latency histogram') || board.text.includes('backoff metrics'), `Chief board must include extracted summary: ${board.text}`)
+
+    const ftsRes = await env.core.chief.digest.query({ q: 'idempotency_key', project: nestedId, limit: 10, detail: 'entries' })
+    assert.equal(ftsRes.items.length, 1)
+    assert.equal(ftsRes.items[0]!.head.sessionId, billingSid)
+    assert.equal(ftsRes.items[0]!.head.projectId, nestedId)
+
+    const projBoard = await env.http('GET', `/api/v1/projects/${nestedId}/board`)
+    assert.equal(projBoard.status, 200)
+    const boardSess = (projBoard.body.sessions as Array<Record<string, unknown>>).find((s) => s['id'] === billingSid)
+    assert.ok(boardSess, 'imported session must appear in project board')
+    assert.ok(typeof boardSess!['rollingSummary'] === 'string' && (boardSess!['rollingSummary'] as string).length > 0)
+
+    // Historical import must NOT emit live turn_done events to Chief
+    await env.core.chief.idle()
+    const chiefTurnDoneAfter = env.core.chief.events.since(0).events.filter((e) => e.kind === 'turn_done').length
+    assert.equal(chiefTurnDoneAfter, chiefTurnDoneBefore, 'historical imported turns must not emit live turn_done chief events')
+
+    // 3. Symlink-drifted cwd on node.session.open still keeps matched project pinned
+    const impSymlink = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: 'ext-symlink-proj' },
+    })
+    assert.equal(impSymlink.status, 201, JSON.stringify(impSymlink.body))
+    assert.equal(impSymlink.body.session.projectId, parentId)
+    assert.equal(impSymlink.body.session.projectPin, 'manual', 'symlink-drifted cwd must pin project so later upserts do not unlink it')
+    assert.deepEqual(impSymlink.body.project, { id: parentId, name: 'Workspace Root' })
+
+    // 4. Retroactive auto-linking + digest update on sync-external when a matching project is created later
+    const impRetro = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: 'ext-retro-proj' },
+    })
+    assert.equal(impRetro.status, 201, JSON.stringify(impRetro.body))
+    const retroSid = impRetro.body.session.id as string
+    assert.equal(impRetro.body.session.projectId, null)
+    assert.equal(impRetro.body.project, null)
+    assert.equal(impRetro.body.digest.entries, 1)
+
+    const laterProj = await env.http('POST', '/api/v1/projects', {
+      body: {
+        deviceId: devId,
+        rootPath: '/home/dev/later-project',
+        name: 'Later Project',
+        collectExisting: false,
+      },
+    })
+    assert.equal(laterProj.status, 201)
+    const laterProjId = laterProj.body.project.id as string
+
+    retroHasSecondTurn = true
+    const retroSync = await env.http('POST', `/api/v1/sessions/${retroSid}/sync-external`, { body: {} })
+    assert.equal(retroSync.status, 200, JSON.stringify(retroSync.body))
+    assert.equal(retroSync.body.session.projectId, laterProjId)
+    assert.deepEqual(retroSync.body.project, { id: laterProjId, name: 'Later Project' })
+    assert.equal(retroSync.body.digest.entries, 2)
+    assert.ok(retroSync.body.digest.rollingSummary?.includes('/healthz'))
+
+    const retroHead = (await env.db.query<{ project_id: string | null; rolling_summary: string | null }>(
+      `SELECT project_id, rolling_summary FROM session_digest_head WHERE session_id=$1`,
+      [retroSid],
+    )).rows[0]
+    assert.equal(retroHead?.project_id, laterProjId)
+    assert.ok(retroHead?.rolling_summary?.includes('/healthz'))
+  } finally {
+    dev.handlers.set('node.session.discover', prevDiscover)
+    dev.handlers.set('node.session.import_history', prevImport)
+    dev.handlers.set('node.session.open', prevOpen)
+  }
+})
+
+test('core.sessions.sync proactively full-imports new/updated external sessions, ?prefetch=1 skips heavy catch-up, and dev: sessions recover from E_SESSION_NOT_FOUND', async () => {
+  const prevImport = dev.handlers.get('node.session.import_history')!
+  const prevOpen = dev.handlers.get('node.session.open')!
+  const prevConfigure = dev.handlers.get('node.session.configure')!
+  const prevSend = dev.handlers.get('node.session.send')
+  const prevList = dev.handlers.get('node.session.list')
+  const prevCommands = dev.handlers.get('node.session.commands')
+
+  const importCalls: string[] = []
+  const openedIds = new Set<string>()
+  const autoSid = 'dev:codex:auto-sync-ref-1'
+  const prefetchSid = 'dev:codex:prefetch-only-ref-2'
+  let autoTurns = 1
+
+  dev.handlers.set('node.session.import_history', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    const ref = String(params['engineRef'])
+    const after = typeof params['afterSourceSeq'] === 'number' ? params['afterSourceSeq'] : -1
+    importCalls.push(ref)
+    const turns = ref === 'auto-sync-ref-1' ? autoTurns : 1
+    const all: Array<Record<string, unknown>> = []
+    let seq = 0
+    for (let t = 0; t < turns; t++) {
+      const ts = 1_795_900_000_000 + t * 5_000
+      all.push(
+        { kind: 'user_message', input: `Turn ${String(t + 1)} prompt for ${ref}`, evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: ts, source: { streamId: `import:${ref}`, seq: seq++, index: 0 } },
+        { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: ts + 1, source: { streamId: `import:${ref}`, seq: seq++, index: 0 } },
+        { kind: 'text_delta', text: `Turn ${String(t + 1)} reply for ${ref}`, sessionId: sid, agentPath: [], receivedAt: ts + 2, source: { streamId: `import:${ref}`, seq: seq++, index: 0 } },
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: sid, agentPath: [], receivedAt: ts + 3, source: { streamId: `import:${ref}`, seq: seq++, index: 0 } },
+      )
+    }
+    const events = all.filter((e) => ((e['source'] as { seq: number }).seq) > after)
+    return {
+      title: `Title for ${ref}`,
+      cwd: '/home/dev/app',
+      events,
+      nextSourceSeq: events.length > 0 ? (events[events.length - 1]!['source'] as { seq: number }).seq : Math.max(0, after),
+      hasMore: false,
+      truncated: false,
+    }
+  })
+
+  // Simulate an older DeviceNode whose `node.session.list` includes `dev:` BEFORE `node.session.open` is called,
+  // and throws E_SESSION_NOT_FOUND on send/configure/commands until opened.
+  dev.handlers.set('node.session.list', () => ({
+    sessions: [
+      { id: autoSid, agentId: 'codex', deviceId: devId, title: 'Auto Sync', engineRef: 'auto-sync-ref-1', state: 'idle', startedBy: 'device', writes: false },
+    ],
+  }))
+  dev.handlers.set('node.session.open', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    openedIds.add(sid)
+    return {
+      session: {
+        id: sid,
+        agentId: params['agentId'],
+        title: params['title'] ?? '',
+        cwd: params['cwd'] ?? '/home/dev/app',
+        engineRef: params['engineRef'],
+        state: 'idle',
+        startedBy: params['startedBy'] ?? 'device',
+        writes: params['writes'] ?? true,
+        permissionMode: params['permissionMode'] ?? 'write',
+      },
+    }
+  })
+  dev.handlers.set('node.session.send', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    if (!openedIds.has(sid)) throw Object.assign(new Error('unknown session'), { code: 'E_SESSION_NOT_FOUND' })
+    return { sessionId: sid, inputId: params['inputId'], landed: 'prompt', queued: false }
+  })
+  dev.handlers.set('node.session.configure', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    if (!openedIds.has(sid)) throw Object.assign(new Error('unknown session'), { code: 'E_SESSION_NOT_FOUND' })
+    return {
+      session: { id: sid, agentId: 'codex', title: params['title'] ?? '', cwd: '/home/dev/app', state: 'idle', startedBy: 'device', writes: true, permissionMode: 'write' },
+    }
+  })
+  dev.handlers.set('node.session.commands', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    if (!openedIds.has(sid)) throw Object.assign(new Error('unknown session'), { code: 'E_SESSION_NOT_FOUND' })
+    return { sessionId: sid, commands: [] }
+  })
+
+  try {
+    // 1. core.sessions.sync for a new external session proactively triggers full background history import!
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'codex',
+      sessions: [
+        {
+          id: autoSid,
+          agentId: 'codex',
+          deviceId: devId,
+          title: 'Auto Sync',
+          cwd: '/home/dev/app',
+          engineRef: 'auto-sync-ref-1',
+          state: 'idle',
+          startedBy: 'device',
+          writes: false,
+          lastAt: 1_795_900_000_000,
+        },
+      ],
+      complete: false,
+    })
+
+    // Wait for proactive background full-import to populate events
+    for (let i = 0; i < 40; i++) {
+      const snap = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(autoSid)}/snapshot?prefetch=1`)
+      if ((snap.body.events as unknown[])?.length >= 4) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const afterAuto = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(autoSid)}/snapshot?prefetch=1`)
+    assert.equal(afterAuto.status, 200)
+    assert.equal((afterAuto.body.events as unknown[]).length, 4, 'proactive auto-import must load full history')
+
+    // 2. When the external session gets a newer turn (higher lastAt), core.sessions.sync pulls incremental updates automatically
+    autoTurns = 2
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'codex',
+      sessions: [
+        {
+          id: autoSid,
+          agentId: 'codex',
+          deviceId: devId,
+          title: 'Auto Sync',
+          cwd: '/home/dev/app',
+          engineRef: 'auto-sync-ref-1',
+          state: 'idle',
+          startedBy: 'device',
+          writes: false,
+          lastAt: 1_795_900_050_000,
+        },
+      ],
+      complete: false,
+    })
+    for (let i = 0; i < 40; i++) {
+      const snap = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(autoSid)}/snapshot?prefetch=1`)
+      if ((snap.body.events as unknown[])?.length >= 8) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const afterTurn2 = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(autoSid)}/snapshot?prefetch=1`)
+    assert.equal((afterTurn2.body.events as unknown[]).length, 8, 'new external turn must auto-sync incrementally')
+
+    // 3. Seed an empty device session directly in store and verify ?prefetch=1 skips import while real snapshot triggers it
+    await dev.upsertSession(prefetchSid, { agentId: 'codex', title: 'Prefetch check', engineRef: 'prefetch-only-ref-2', startedBy: 'device', writes: false, cwd: '/home/dev/app' })
+    const beforeCalls = importCalls.filter((x) => x === 'prefetch-only-ref-2').length
+    const pref = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(prefetchSid)}/snapshot?prefetch=1`)
+    assert.equal(pref.status, 200)
+    assert.equal((pref.body.events as unknown[]).length, 0)
+    assert.equal(importCalls.filter((x) => x === 'prefetch-only-ref-2').length, beforeCalls, '?prefetch=1 must not invoke node.session.import_history')
+
+    const realSnap = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(prefetchSid)}/snapshot`)
+    assert.equal(realSnap.status, 200)
+    assert.equal((realSnap.body.events as unknown[]).length, 4, 'real snapshot open must lazily import history')
+
+    // 4. Sending a message, patching, and listing commands on `dev:` recover via forceOpen even when node.session.list returned `dev:`
+    assert.equal(openedIds.has(autoSid), false)
+    const sendRes = await env.http('POST', `/api/v1/sessions/${encodeURIComponent(autoSid)}/messages`, {
+      body: { text: 'Hello resumed external session', when: 'now', clientMessageId: 'cm_dev_resume_001' },
+    })
+    assert.equal(sendRes.status, 202, JSON.stringify(sendRes.body))
+    assert.equal(openedIds.has(autoSid), true, 'Hub must forceOpen dev: session on E_SESSION_NOT_FOUND')
+
+    openedIds.delete(autoSid)
+    const patchRes = await env.http('PATCH', `/api/v1/sessions/${encodeURIComponent(autoSid)}`, { body: { model: 'gpt-5.2' } })
+    assert.equal(patchRes.status, 200, JSON.stringify(patchRes.body))
+
+    openedIds.delete(autoSid)
+    const cmdRes = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(autoSid)}/commands`)
+    assert.equal(cmdRes.status, 200, JSON.stringify(cmdRes.body))
+  } finally {
+    dev.handlers.set('node.session.import_history', prevImport)
+    dev.handlers.set('node.session.open', prevOpen)
+    dev.handlers.set('node.session.configure', prevConfigure)
+    if (prevSend) dev.handlers.set('node.session.send', prevSend); else dev.handlers.delete('node.session.send')
+    if (prevList) dev.handlers.set('node.session.list', prevList); else dev.handlers.delete('node.session.list')
+    if (prevCommands) dev.handlers.set('node.session.commands', prevCommands); else dev.handlers.delete('node.session.commands')
+  }
 })

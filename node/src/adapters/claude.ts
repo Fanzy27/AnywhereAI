@@ -236,6 +236,7 @@ class ClaudeSession implements AdapterSession {
   private mode: PermissionTier = 'write'
   private planMode = false
   private modeId = 'acceptEdits'
+  private lastNonPlanModeId = 'acceptEdits'
   private effort: string | undefined
   private cwd = ''
   private initSlashCommands: string[] = []
@@ -311,12 +312,15 @@ class ClaudeSession implements AdapterSession {
     if (opts.system !== undefined) args.push('--append-system-prompt', opts.system)
     if (this.planMode) {
       this.modeId = 'plan'
+      this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[this.mode]
       args.push('--permission-mode', 'plan')
     } else if (opts.modeId) {
       this.modeId = opts.modeId
+      this.lastNonPlanModeId = opts.modeId
       args.push('--permission-mode', opts.modeId)
     } else if (opts.mode !== undefined) {
       this.modeId = MODE_FLAG[opts.mode]
+      this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[opts.mode]
       args.push('--permission-mode', MODE_FLAG[opts.mode])
     } else {
       this.modeId = 'acceptEdits'
@@ -419,6 +423,7 @@ class ClaudeSession implements AdapterSession {
           if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
             const nextPlan = perm === 'plan'
+            if (!nextPlan) this.lastNonPlanModeId = perm
             if (perm !== this.modeId || nextPlan !== this.planMode) {
               this.modeId = perm
               this.planMode = nextPlan
@@ -431,6 +436,7 @@ class ClaudeSession implements AdapterSession {
           if (typeof ev.permissionMode === 'string' && ev.permissionMode !== '') {
             const perm = ev.permissionMode
             const nextPlan = perm === 'plan'
+            if (!nextPlan) this.lastNonPlanModeId = perm
             if (perm !== this.modeId || nextPlan !== this.planMode) {
               this.modeId = perm
               this.planMode = nextPlan
@@ -630,6 +636,7 @@ class ClaudeSession implements AdapterSession {
 
   async setPermissionTier(tier: PermissionTier): Promise<void> {
     this.mode = tier
+    if (tier !== 'read') this.lastNonPlanModeId = MODE_FLAG[tier]
     if (this.planMode || this.dead) return
     const target = MODE_FLAG[tier]
     this.modeId = target
@@ -639,7 +646,7 @@ class ClaudeSession implements AdapterSession {
 
   async setPlanMode(enabled: boolean): Promise<void> {
     this.planMode = enabled
-    const target = enabled ? 'plan' : (this.mode === 'read' ? 'default' : MODE_FLAG[this.mode])
+    const target = enabled ? 'plan' : this.lastNonPlanModeId
     this.modeId = target
     if (!this.dead) {
       this.send({ type: 'control_request', request_id: `cfg-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode: target } })
@@ -658,6 +665,7 @@ class ClaudeSession implements AdapterSession {
     }
     this.planMode = false
     this.modeId = modeId
+    this.lastNonPlanModeId = modeId
     if (!this.dead) {
       this.send({ type: 'control_request', request_id: `cfg-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode: modeId } })
     }

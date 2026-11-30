@@ -6,7 +6,7 @@
  *  - One-time pairing codes (with QR), folded web/API tokens, and device revoke
  */
 import { useCallback, useEffect, useState } from 'react'
-import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw, Search } from 'lucide-react'
+import { KeyRound, ShieldOff, Server, Plug, Unplug, Trash2, RefreshCw } from 'lucide-react'
 import { ChevronDown, Copy, Laptop, Plus, Smartphone } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Overlay, Pill, QrCode, StatusLabel, cx } from '../../ui'
@@ -18,11 +18,10 @@ import { isApiError } from '../../lib/api/client'
 import type { HubDevice } from '../../lib/api/mappers'
 import {
   setupValue,
-  type RemoteHostProbeResult,
-  type SshHostEntry,
   type SshRelayStatus,
 } from '../../lib/setup'
 import { useLiveDevices } from '../../features/live/useLive'
+import { SshRelayModal } from '../../features/chat/SshRelayForm'
 import { errText } from '../../features/live/errors'
 import type { Device } from '../../data/types'
 
@@ -264,192 +263,6 @@ export function DevicesLive() {
       <ConfirmDialog open={!!revoke} danger title={t('settings.dev.revoke.title', { name: revoke?.name ?? '' })} body={t('settings.dev.revoke.body', { name: revoke?.name ?? '' })} confirmLabel={t('settings.dev.revoke.confirm')}
         onConfirm={() => { if (revoke) void doRevoke(revoke) }} onClose={() => setRevoke(null)} />
     </div>
-  )
-}
-
-function SshRelayModal({ open, onClose, onConnected }: { open: boolean; onClose: () => void; onConnected: () => Promise<void> }) {
-  const t = useT()
-  const { toast } = useStore()
-  const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
-  const [host, setHost] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [user, setUser] = useState('')
-  const [port, setPort] = useState('')
-  const [identityFile, setIdentityFile] = useState('')
-  const [autoConnect, setAutoConnect] = useState(true)
-  const [probing, setProbing] = useState(false)
-  const [probe, setProbe] = useState<RemoteHostProbeResult | null>(null)
-  const [selectedAgents, setSelectedAgents] = useState<string[]>([])
-  const [connecting, setConnecting] = useState(false)
-  const [err, setErr] = useState('')
-
-  useEffect(() => {
-    if (!open) return
-    setErr('')
-    setProbe(null)
-    if (window.aaSetup?.scanSshHosts) {
-      void setupValue(window.aaSetup.scanSshHosts()).then(setSshHosts).catch(() => setSshHosts([]))
-    }
-  }, [open])
-
-  const pickHost = (entry: SshHostEntry) => {
-    setHost(entry.alias)
-    setDisplayName(entry.alias)
-    setUser(entry.user ?? '')
-    setPort(entry.port ? String(entry.port) : '')
-    setIdentityFile(entry.identityFile ?? '')
-    setProbe(null)
-    setErr('')
-  }
-
-  const runProbe = async () => {
-    if (!window.aaRemote || !host.trim() || probing) return
-    setProbing(true)
-    setErr('')
-    setProbe(null)
-    try {
-      const res = await setupValue(window.aaRemote.probe({
-        host: host.trim(),
-        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        ...(user.trim() ? { user: user.trim() } : {}),
-        ...(port.trim() ? { port: Number(port) } : {}),
-        ...(identityFile.trim() ? { identityFile: identityFile.trim() } : {}),
-      }))
-      setProbe(res)
-      if (!res.ok) {
-        setErr(res.error || t('settings.relay.probeFailed'))
-      } else {
-        setSelectedAgents(res.agents.filter((a) => a.installed).map((a) => a.id))
-      }
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : t('settings.relay.probeFailed'))
-    } finally {
-      setProbing(false)
-    }
-  }
-
-  const saveAndConnect = async () => {
-    if (!window.aaRemote || !host.trim() || connecting) return
-    setConnecting(true)
-    setErr('')
-    try {
-      const added = await setupValue(window.aaRemote.add({
-        displayName: displayName.trim() || host.trim(),
-        host: host.trim(),
-        ...(user.trim() ? { user: user.trim() } : {}),
-        ...(port.trim() ? { port: Number(port) } : {}),
-        ...(identityFile.trim() ? { identityFile: identityFile.trim() } : {}),
-        agents: selectedAgents.length > 0 ? selectedAgents : ['claude', 'codex'],
-        autoConnect,
-      }))
-      if (probe?.ok) {
-        await setupValue(window.aaRemote.connect({ id: added.id }))
-        toast(t('settings.relay.connected', { name: added.displayName }), { tone: 'ok' })
-      } else {
-        toast(t('settings.relay.saved', { name: added.displayName }), { tone: 'ok' })
-      }
-      await onConnected()
-      onClose()
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : t('settings.relay.connectFailed'))
-    } finally {
-      setConnecting(false)
-    }
-  }
-
-  const installedProbed = probe?.agents.filter((a) => a.installed) ?? []
-
-  return (
-    <Overlay open={open} onClose={() => !connecting && onClose()} title={t('settings.relay.modalTitle')}>
-      <div className="stack gap-3">
-        <p className="settings-hint">{t('settings.relay.complianceNote')}</p>
-
-        {sshHosts.length > 0 && (
-          <div className="stack gap-1">
-            <span className="settings-label">{t('settings.relay.pickSshConfig')}</span>
-            <div className="row gap-2 wrap">
-              {sshHosts.slice(0, 12).map((h) => (
-                <Button key={h.alias} size="sm" variant={host === h.alias ? 'primary' : 'ghost'} onClick={() => pickHost(h)}>
-                  {h.alias}
-                </Button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="row gap-2 wrap">
-          <label className="stack gap-1 grow" style={{ minWidth: 160 }}>
-            <span className="settings-label">{t('settings.relay.host')}</span>
-            <input className="settings-input" value={host} onChange={(e) => setHost(e.target.value)} placeholder="remote-box / 10.0.0.12" />
-          </label>
-          <label className="stack gap-1 grow" style={{ minWidth: 160 }}>
-            <span className="settings-label">{t('settings.relay.displayName')}</span>
-            <input className="settings-input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="RemoteBox" />
-          </label>
-        </div>
-
-        <div className="row gap-2 wrap">
-          <label className="stack gap-1 grow" style={{ minWidth: 120 }}>
-            <span className="settings-label">{t('live.server.agent.user')}</span>
-            <input className="settings-input" value={user} onChange={(e) => setUser(e.target.value)} placeholder={t('settings.relay.optional')} />
-          </label>
-          <label className="stack gap-1" style={{ width: 96 }}>
-            <span className="settings-label">{t('live.server.agent.port')}</span>
-            <input className="settings-input" value={port} onChange={(e) => setPort(e.target.value)} placeholder="22" />
-          </label>
-          <label className="stack gap-1 grow" style={{ minWidth: 160 }}>
-            <span className="settings-label">{t('live.server.agent.key')}</span>
-            <input className="settings-input" value={identityFile} onChange={(e) => setIdentityFile(e.target.value)} placeholder="~/.ssh/id_ed25519" />
-          </label>
-        </div>
-
-        <label className="row gap-2" style={{ alignItems: 'center', cursor: 'pointer' }}>
-          <input type="checkbox" checked={autoConnect} onChange={(e) => setAutoConnect(e.target.checked)} />
-          <span className="settings-hint">{t('settings.relay.autoConnect')}</span>
-        </label>
-
-        <div className="row gap-2">
-          <Button size="sm" variant="ghost" icon={Search} disabled={probing || !host.trim()} onClick={() => void runProbe()}>
-            {probing ? t('settings.relay.probing') : t('settings.relay.probe')}
-          </Button>
-        </div>
-
-        {probe?.ok && (
-          <div className="stack gap-2" style={{ padding: 10, borderRadius: 8, border: '1px solid var(--line, rgba(128,128,128,0.2))' }}>
-            <div className="row between gap-2 wrap settings-hint" style={{ fontSize: 12 }}>
-              <span>{probe.hostname ?? probe.host} · {probe.osName ?? probe.platform} {probe.arch ?? ''}</span>
-              <span>{probe.home} · {probe.latencyMs}ms</span>
-            </div>
-            {installedProbed.length === 0 ? (
-              <p className="settings-hint">{t('settings.relay.noAgents')}</p>
-            ) : (
-              <div className="stack gap-1">
-                <span className="settings-label">{t('settings.relay.detectedAgents', { n: installedProbed.length })}</span>
-                {installedProbed.map((a) => (
-                  <label key={a.id} className="row gap-2" style={{ alignItems: 'center', cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={selectedAgents.includes(a.id)}
-                      onChange={(e) => setSelectedAgents((cur) => e.target.checked ? [...cur, a.id] : cur.filter((x) => x !== a.id))}
-                    />
-                    <span>{a.name}{a.version ? ` · ${a.version}` : ''}</span>
-                  </label>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {err && <p className="settings-err" role="alert">{err}</p>}
-
-        <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
-          <Button variant="ghost" disabled={connecting} onClick={onClose}>{t('common.cancel')}</Button>
-          <Button variant="primary" disabled={connecting || !host.trim()} onClick={() => void saveAndConnect()}>
-            {connecting ? t('settings.relay.connecting') : probe?.ok ? t('settings.relay.saveAndConnect') : t('settings.relay.saveOnly')}
-          </Button>
-        </div>
-      </div>
-    </Overlay>
   )
 }
 

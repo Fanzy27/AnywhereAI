@@ -6,7 +6,7 @@
  *  - Edit mode: preserves 1:1 (deviceId, rootPath), allows updating metadata/Bot/doc binding, and Archive Project with ConfirmDialog.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronRight, Folder, FolderOpen, Shield } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, FolderOpen, Plug, Shield } from 'lucide-react'
 import type {
   Agent,
   ProjectAutonomyMode,
@@ -31,12 +31,15 @@ import {
 } from '../../lib/api/projects'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { docSync } from '../live/docSync'
-import { errText } from '../live/errors'
+import { errText, isUnsupportedRouteError } from '../live/errors'
+import { getMcpStore, useBotMcpBindings, useMcpServers } from '../mcp/mcpStore'
+import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import {
   BotAvatarPicker,
   Button,
   ConfirmDialog,
   Overlay,
+  Pill,
   Switch,
   cx,
   isQuietCatAgent,
@@ -129,6 +132,12 @@ export function ProjectModal({
   const [error, setError] = useState('')
   const [archiveConfirm, setArchiveConfirm] = useState(false)
 
+  const existingBotId = mode === 'edit' && project?.hasBot && project.botAgentId ? project.botAgentId : null
+  const { servers: mcpServers } = useMcpServers(open)
+  const liveBotMcp = useBotMcpBindings(existingBotId, Boolean(open && existingBotId))
+  const [selectedMcpIds, setSelectedMcpIds] = useState<string[]>([])
+  const [mcpOpen, setMcpOpen] = useState(false)
+
   // Vault `projects/*` docs available locally
   const vaultProjectDocs = useMemo(() => {
     const set = new Set<string>()
@@ -158,6 +167,8 @@ export function ProjectModal({
     setBusy(false)
     setArchiveConfirm(false)
     setAdvancedOpen(false)
+    setSelectedMcpIds([])
+    setMcpOpen(false)
 
     if (mode === 'edit' && project) {
       setDeviceId(project.deviceId)
@@ -387,6 +398,19 @@ export function ProjectModal({
         })
         if (res.project.botAgentId) {
           saveBotAvatar({ id: res.project.botAgentId, name: botName.trim() || cleanName }, avatar)
+          if (selectedMcpIds.length > 0) {
+            let bindFailed = 0
+            for (const sid of selectedMcpIds) {
+              try {
+                await getMcpStore().getState().upsertBinding(sid, res.project.botAgentId, { enabled: true })
+              } catch {
+                bindFailed++
+              }
+            }
+            if (bindFailed > 0) {
+              toast(t('mcp.botPicker.bindPartialFail', { n: bindFailed }), { tone: 'danger' })
+            }
+          }
         }
         if (enableBot && docMode === 'create_template') {
           void docSync.hydrate().catch(() => undefined)
@@ -429,6 +453,19 @@ export function ProjectModal({
         })
         if (updated.botAgentId) {
           saveBotAvatar({ id: updated.botAgentId, name: botName.trim() || cleanName }, avatar)
+          if (!existingBotId && selectedMcpIds.length > 0) {
+            let bindFailed = 0
+            for (const sid of selectedMcpIds) {
+              try {
+                await getMcpStore().getState().upsertBinding(sid, updated.botAgentId, { enabled: true })
+              } catch {
+                bindFailed++
+              }
+            }
+            if (bindFailed > 0) {
+              toast(t('mcp.botPicker.bindPartialFail', { n: bindFailed }), { tone: 'danger' })
+            }
+          }
         }
         if (docMode === 'create_template') {
           void docSync.hydrate().catch(() => undefined)
@@ -442,7 +479,14 @@ export function ProjectModal({
       onClose()
     } catch (err) {
       if (isApiError(err)) {
-        setError(errText(t, err.code, { ...(typeof err.details === 'object' && err.details ? err.details as Record<string, unknown> : {}), scope: 'project' }))
+        setError(errText(
+          t,
+          err.code,
+          { ...(typeof err.details === 'object' && err.details ? err.details as Record<string, unknown> : {}), scope: 'project' },
+          err.message,
+        ))
+      } else if (err instanceof Error && err.message.trim()) {
+        setError(err.message.trim())
       } else {
         setError(errText(t, 'E_NETWORK'))
       }
@@ -462,7 +506,14 @@ export function ProjectModal({
       await Promise.resolve(onArchived?.(project.id)).catch(() => undefined)
       onClose()
     } catch (err) {
-      setError(errText(t, isApiError(err) ? err.code : 'E_NETWORK', isApiError(err) ? err.details : undefined))
+      setError(isApiError(err)
+        ? errText(
+            t,
+            err.code,
+            { ...(typeof err.details === 'object' && err.details ? err.details as Record<string, unknown> : {}), scope: 'project' },
+            err.message,
+          )
+        : errText(t, 'E_NETWORK'))
     } finally {
       setBusy(false)
     }
@@ -477,6 +528,9 @@ export function ProjectModal({
         : docMode === 'create_template'
           ? t('projects.modal.submitTemplate')
           : t('projects.modal.submitManaged')
+
+  const serverProjectsUnsupported = isUnsupportedRouteError(projects.error)
+  const visibleError = error || (serverProjectsUnsupported ? errText(t, 'E_NOT_FOUND', { reason: 'no_such_route', scope: 'project' }, projects.error?.message) : '')
 
   const noExistingDocs = vaultProjectDocs.length === 0
 
@@ -719,6 +773,51 @@ export function ProjectModal({
                   )}
                 </div>
 
+                {(existingBotId ? mcpServers.length > 0 : mcpServers.some((s) => s.enabled)) && (
+                  <div className="settings-collapse">
+                    <button
+                      type="button"
+                      className="settings-collapse-head"
+                      aria-expanded={mcpOpen}
+                      onClick={() => setMcpOpen((v) => !v)}
+                    >
+                      <Plug size={15} aria-hidden />
+                      <span className="grow stack gap-1">
+                        <span className="row gap-2">
+                          <strong>{t('mcp.botPicker.title')}</strong>
+                          {(existingBotId
+                            ? liveBotMcp.bindings.filter((b) => b.enabled).length
+                            : selectedMcpIds.length) > 0 && (
+                            <Pill tone="accent">
+                              {t('mcp.botPicker.selectedCount', {
+                                n: existingBotId
+                                  ? liveBotMcp.bindings.filter((b) => b.enabled).length
+                                  : selectedMcpIds.length,
+                              })}
+                            </Pill>
+                          )}
+                        </span>
+                        <span className="settings-hint">{t('mcp.botPicker.sub')}</span>
+                      </span>
+                      <ChevronDown size={16} aria-hidden className={cx('settings-chev', mcpOpen && 'is-open')} />
+                    </button>
+                    {mcpOpen && (
+                      <div className="settings-collapse-body">
+                        {existingBotId ? (
+                          <BotMcpBindingPicker mode="live" agentId={existingBotId} />
+                        ) : (
+                          <BotMcpBindingPicker
+                            mode="draft"
+                            selectedServerIds={selectedMcpIds}
+                            disabled={busy}
+                            onChange={setSelectedMcpIds}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="prj-bot-shield-foot">
                   <Shield size={13} strokeWidth={1.75} aria-hidden />
                   <span>
@@ -854,7 +953,7 @@ export function ProjectModal({
             )}
           </div>
 
-          {error && <p className="chat-bot-error" role="alert">{error}</p>}
+          {visibleError && <p className="chat-bot-error" role="alert">{visibleError}</p>}
 
           <div className="prj-modal-footer">
             {mode === 'edit' && project && (

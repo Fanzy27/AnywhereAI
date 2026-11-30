@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 980" width="1200" height="980">
+<defs>
+  <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+    <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#000000" flood-opacity="0.30" />
+  </filter>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e6d68" />
+  </marker>
+  <marker id="arrowTerra" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e08364" />
+  </marker>
+  <marker id="arrowAgent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#b5a7df" />
+  </marker>
+</defs>
+<rect width="1200" height="980" rx="18" fill="#141414" stroke="#323236" stroke-width="1" />
+<text x="40" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="22" font-weight="600" fill="#f2f1ee">AnywhereAI Platform Architecture</text>
+<text x="40" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" fill="#92908a">Personal Hub + Super Agent + Multi-Device Federation + Validated Markdown Vault</text>
+<circle cx="1146" cy="50" r="16" fill="#34221c" stroke="#e08364" stroke-opacity="0.35" />
+<circle cx="1146" cy="50" r="5" fill="#e08364" />
+<line x1="40" y1="88" x2="1160" y2="88" stroke="#323236" stroke-width="1" />
+<rect x="36" y="106" width="1128" height="162" rx="14" fill="#1b1b1c" stroke="#323236" />
+<rect x="52" y="118" width="225" height="22" rx="11" fill="#1b2830" /><text x="63" y="133" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#a2cde0">LAYER 1 · ALWAYS-ON INPUTS</text>
+<text x="292" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#f2f1ee">Life &amp; Work Information Sources</text>
+<rect x="52" y="152" width="352" height="102" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="52" y="166" width="3.5" height="18" rx="1.75" fill="#89b5c9" />
+<text x="66" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">24/7 Cloud Connectors</text>
+<text x="66" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">Gmail &amp; Outlook (OAuth2 PKCE) · IMAP</text>
+<text x="66" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">Feishu / Lark · Slack · Discord · Telegram</text>
+<text x="66" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">WeChat ClawBot · External CalDAV / ICS</text>
+<rect x="424" y="152" width="352" height="102" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="424" y="166" width="3.5" height="18" rx="1.75" fill="#7fc498" />
+<text x="438" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Local Device &amp; Bridges</text>
+<text x="438" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">WeChat via local WeFlow (loopback only)</text>
+<text x="438" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">CLI Bridges: source-feed / weflow-bridge</text>
+<text x="438" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">SMS, Webhooks, ChatLab &amp; Obsidian Import</text>
+<rect x="796" y="152" width="352" height="102" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="796" y="166" width="3.5" height="18" rx="1.75" fill="#e08364" />
+<text x="810" y="179" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Direct Human Capture</text>
+<text x="810" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">Quick Capture (⌘⇧Space) &amp; Voice Notes</text>
+<text x="810" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">Desktop / Mobile Share &amp; File Attachments</text>
+<text x="810" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c4c2bd">Natural Chat &amp; Slash Commands (/skills)</text>
+<line x1="600" y1="268" x2="600" y2="306" stroke="#e08364" stroke-width="1.8" marker-end="url(#arrowTerra)" />
+<rect x="360" y="276" width="480" height="22" rx="11" fill="#1f1f21" stroke="#44444a" />
+<text x="600" y="291" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#c4c2bd">Unified Ingest API · Scoped Policies · Windowing (10 min / 50 msgs)</text>
+<rect x="36" y="312" width="1128" height="208" rx="14" fill="#1b1b1c" stroke="#e08364" stroke-opacity="0.45" stroke-width="1.3" />
+<rect x="52" y="324" width="350" height="22" rx="11" fill="#34221c" /><text x="63" y="339" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#f0a084">LAYER 2 · YOUR PERSONAL SERVER (SELF-HOSTED 24/7)</text>
+<text x="418" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#f2f1ee">Personal Hub &amp; Server Agent Runtime</text>
+<rect x="52" y="358" width="510" height="146" rx="11" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="52" y="358" width="510" height="4" rx="2" fill="#e08364" />
+<text x="70" y="384" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#f2f1ee">Platform Core (@anywhereai/core)</text>
+<text x="70" y="403" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#f0a084">TypeScript · Fastify · Postgres 16 + pgvector</text>
+<circle cx="74" cy="423" r="2.7" fill="#e08364" /><text x="84" y="427" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">5-Layer Validated Vault commit() + Revisions &amp; Undo</text>
+<circle cx="74" cy="443" r="2.7" fill="#e08364" /><text x="84" y="447" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Durable Session Timeline (seq) + SSE Replay &amp; Web Push</text>
+<circle cx="74" cy="463" r="2.7" fill="#e08364" /><text x="84" y="467" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Unified MCP Registry + AES-256-GCM SecretVault</text>
+<circle cx="74" cy="483" r="2.7" fill="#e08364" /><text x="84" y="487" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Device &amp; Agent Registry · Autonomy Matrix · Audit</text>
+<line x1="564" y1="432" x2="634" y2="432" stroke="#b5a7df" stroke-width="1.8" marker-start="url(#arrowAgent)" marker-end="url(#arrowAgent)" />
+<rect x="568" y="406" width="64" height="19" rx="9.5" fill="#262235" />
+<text x="600" y="419" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#c9bef0">MCP + SSE</text>
+<rect x="638" y="358" width="510" height="146" rx="11" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="638" y="358" width="510" height="4" rx="2" fill="#b5a7df" />
+<text x="656" y="384" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="15" font-weight="600" fill="#f2f1ee">Server Agent Runtime (@anywhereai/agents)</text>
+<text x="656" y="403" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#c9bef0">Super Agent (Chief) · Read-Only Monitor · Project Bots</text>
+<circle cx="660" cy="423" r="2.7" fill="#b5a7df" /><text x="670" y="427" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Chief: Orchestrates work &amp; life across every device</text>
+<circle cx="660" cy="443" r="2.7" fill="#b5a7df" /><text x="670" y="447" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Monitor Bot: 4-layer read-only vault + 3-way triage</text>
+<circle cx="660" cy="463" r="2.7" fill="#b5a7df" /><text x="670" y="467" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">anywhere-bridge: Live board, vault overview &amp; MCP</text>
+<circle cx="660" cy="483" r="2.7" fill="#b5a7df" /><text x="670" y="487" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Proposals, Daily/Weekly Digests &amp; Safe Escalation</text>
+<line x1="330" y1="524" x2="330" y2="562" stroke="#6e6d68" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+<line x1="870" y1="524" x2="870" y2="562" stroke="#6e6d68" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+<rect x="315" y="531" width="570" height="22" rx="11" fill="#1f1f21" stroke="#44444a" />
+<text x="600" y="546" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#c4c2bd">Outbound WSS + Device Token (No Inbound Ports Needed · Per-Agent × Device Permission Tiers)</text>
+<rect x="36" y="568" width="1128" height="196" rx="14" fill="#1b1b1c" stroke="#323236" />
+<rect x="52" y="580" width="265" height="22" rx="11" fill="#1b2d22" /><text x="63" y="595" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#96d6ad">LAYER 3 · MULTI-DEVICE FEDERATION</text>
+<text x="332" y="596" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#f2f1ee">Your Computers &amp; Remote Hosts</text>
+<rect x="52" y="612" width="538" height="136" rx="11" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="52" y="612" width="538" height="4" rx="2" fill="#7fc498" />
+<text x="70" y="638" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14.5" font-weight="600" fill="#f2f1ee">Desktop Nodes (macOS · Windows · Linux)</text>
+<text x="70" y="656" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" fill="#96d6ad">Electron App + @anywhereai/node</text>
+<circle cx="74" cy="674.0" r="2.7" fill="#7fc498" /><text x="84" y="678.0" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Claude Code (SDK/CLI) · OpenAI Codex · DSH</text>
+<circle cx="74" cy="692.5" r="2.7" fill="#7fc498" /><text x="84" y="696.5" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">28+ Built-in ACP CLI Agents + Custom ACP</text>
+<circle cx="74" cy="711.0" r="2.7" fill="#7fc498" /><text x="84" y="715.0" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Directory Write Leases · Native Session Interop</text>
+<circle cx="74" cy="729.5" r="2.7" fill="#7fc498" /><text x="84" y="733.5" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Device Tools: FS · Terminal · Browser · Computer Use</text>
+<rect x="610" y="612" width="538" height="136" rx="11" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<rect x="610" y="612" width="538" height="4" rx="2" fill="#89b5c9" />
+<text x="628" y="638" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14.5" font-weight="600" fill="#f2f1ee">Remote SSH Relays &amp; Dev Servers</text>
+<text x="628" y="656" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#a2cde0">Linux Workstations · Cloud VMs · GPU Clusters</text>
+<circle cx="632" cy="674.0" r="2.7" fill="#89b5c9" /><text x="642" y="678.0" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Zero-install remote agent execution over SSH</text>
+<circle cx="632" cy="692.5" r="2.7" fill="#89b5c9" /><text x="642" y="696.5" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Remote workspace file tree, diffs &amp; PTY terminal</text>
+<circle cx="632" cy="711.0" r="2.7" fill="#89b5c9" /><text x="642" y="715.0" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Staged attachments &amp; bounded output streaming</text>
+<circle cx="632" cy="729.5" r="2.7" fill="#89b5c9" /><text x="642" y="733.5" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12.5" fill="#c4c2bd">Keep long experiments running when laptop sleeps</text>
+<rect x="36" y="784" width="1128" height="146" rx="14" fill="#1b1b1c" stroke="#323236" />
+<rect x="52" y="796" width="292" height="22" rx="11" fill="#262629" /><text x="63" y="811" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#c4c2bd">LAYER 4 · CALM MULTI-PLATFORM CLIENTS</text>
+<text x="360" y="812" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="14" font-weight="600" fill="#f2f1ee">Consistent Calm UX Everywhere</text>
+<rect x="52" y="828" width="262" height="86" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<circle cx="70" cy="852" r="4" fill="#f2f1ee" />
+<text x="82" y="856" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Desktop App</text>
+<text x="68" y="878" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.8" fill="#c4c2bd">macOS · Windows · Linux</text>
+<text x="68" y="897" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#92908a">Tray, Dock Badge &amp; ⌘⇧Space</text>
+<rect x="330" y="828" width="262" height="86" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<circle cx="348" cy="852" r="4" fill="#e08364" />
+<text x="360" y="856" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Mobile Companion</text>
+<text x="346" y="878" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.8" fill="#c4c2bd">iOS &amp; Android (Capacitor)</text>
+<text x="346" y="897" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#92908a">Approvals, Voice &amp; QR Pairing</text>
+<rect x="608" y="828" width="262" height="86" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<circle cx="626" cy="852" r="4" fill="#89b5c9" />
+<text x="638" y="856" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Web / PWA</text>
+<text x="624" y="878" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.8" fill="#c4c2bd">Any Modern Browser</text>
+<text x="624" y="897" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#92908a">VAPID Web Push · Offline Cache</text>
+<rect x="886" y="828" width="262" height="86" rx="10" fill="#1f1f21" stroke="#323236" filter="url(#cardShadow)" />
+<circle cx="904" cy="852" r="4" fill="#b5a7df" />
+<text x="916" y="856" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" fill="#f2f1ee">Human-in-the-Loop</text>
+<text x="902" y="878" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.8" fill="#c4c2bd">Blocking Cards · Diff Preview</text>
+<text x="902" y="897" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="11.5" fill="#92908a">One-Click Atomic Undo</text>
+<text x="600" y="958" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Geist', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="12" fill="#92908a">Zero vendor lock-in · Plain Markdown source of truth · Bring your own models, CLI agents, and server</text>
+</svg>

@@ -104,6 +104,10 @@ export const ExternalSessionItemSchema = looseObject({
   sourceLabel: z.string().max(200).optional(),
   /** Platform sessionId if this engineRef is already imported/linked on this device. */
   importedSessionId: Id.optional(),
+  /** Non-archived project ID on this device matching the session's cwd (or the imported session's project). */
+  matchedProjectId: Id.optional(),
+  /** Human-readable name of the matched project on this device. */
+  matchedProjectName: z.string().max(200).optional(),
   /** Whether full history import is available (false = metadata attach only). */
   canImportHistory: z.boolean().optional(),
 })

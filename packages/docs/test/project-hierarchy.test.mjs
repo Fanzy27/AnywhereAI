@@ -90,6 +90,47 @@ test('mdIndex derives projectPath and projectAncestors for nested sub-project to
   assert.equal(tLog?.project, '降方差子项目')
 })
 
+test('mdIndex resolves @project(<slug>) tags in inbox/tasks to projectPath & projectAncestors', () => {
+  const docs = [
+    { path: 'projects/anywhere-ai', title: 'AnywhereAI 平台', type: 'project' },
+    { path: 'projects/anywhere-ai/mobile', title: '移动端', type: 'project' },
+    { path: 'projects/alpha/exp', title: 'Alpha 实验', type: 'project' },
+    { path: 'projects/beta/exp', title: 'Beta 实验', type: 'project' },
+    { path: 'inbox/tasks', title: '待办', type: 'tasks' },
+  ]
+  const bodies = {
+    'projects/anywhere-ai': '---\ntype: project\ncreated: 2026-11-20\n---\n# AnywhereAI 平台\n',
+    'projects/anywhere-ai/mobile': '---\ntype: project\ncreated: 2026-11-21\n---\n# 移动端\n',
+    'projects/alpha/exp': '---\ntype: project\ncreated: 2026-11-21\n---\n# Alpha 实验\n',
+    'projects/beta/exp': '---\ntype: project\ncreated: 2026-11-21\n---\n# Beta 实验\n',
+    'inbox/tasks': [
+      '---',
+      'type: tasks',
+      'created: 2026-11-25',
+      '---',
+      '# 待办',
+      '- [ ] 按 slug 关联根项目 @project(anywhere-ai) <!-- todo:td_slug_root -->',
+      '- [ ] 按 slug 关联子项目 @project(mobile) <!-- todo:td_slug_sub -->',
+      '- [ ] 按路径带后缀关联 @project(projects/anywhere-ai.md) <!-- todo:td_slug_md -->',
+      '- [ ] 歧义子目录名不误归属 @project(exp) <!-- todo:td_slug_amb -->',
+    ].join('\n') + '\n',
+  }
+  const idx = buildIndex(docs, (p) => bodies[p])
+  const tRoot = idx.todos.find((t) => t.id === 'td_slug_root')
+  const tSub = idx.todos.find((t) => t.id === 'td_slug_sub')
+  const tMd = idx.todos.find((t) => t.id === 'td_slug_md')
+  const tAmb = idx.todos.find((t) => t.id === 'td_slug_amb')
+
+  assert.equal(tRoot?.projectPath, 'projects/anywhere-ai')
+  assert.equal(tRoot?.projectAncestors, undefined)
+
+  assert.equal(tSub?.projectPath, 'projects/anywhere-ai/mobile')
+  assert.deepEqual(tSub?.projectAncestors, ['projects/anywhere-ai'])
+
+  assert.equal(tMd?.projectPath, 'projects/anywhere-ai')
+  assert.equal(tAmb?.projectPath, undefined)
+})
+
 test('withFolderNodes preserves empty folders and shapeTree coalesces folder + owner doc cleanly', () => {
   const bodies = {
     'projects/a': '---\ntype: project\ncreated: 2026-11-20\n---\n# Project A\n',

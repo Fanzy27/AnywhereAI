@@ -215,10 +215,20 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
   if (!res.ok || !res.body) { base.source.onerror?.({}); return { ok: false, status: res.status } }
   o.onActivity?.()
   void (async () => {
+    // Yield to the next macrotask so all async callers awaiting `openFetchSse` finish attaching `onerror` and event listeners before reading begins.
+    await new Promise<void>((resolve) => {
+      if (base.ctl.signal.aborted) { resolve(); return }
+      const onDone = () => { clearTimeout(t); resolve() }
+      const t = setTimeout(() => { base.ctl.signal.removeEventListener('abort', onDone); resolve() }, 0)
+      ;(t as unknown as { unref?: () => void }).unref?.()
+      base.ctl.signal.addEventListener('abort', onDone, { once: true })
+    })
+    if (base.ctl.signal.aborted) { base.release(); return }
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     try {
       base.source.onopen?.({})
       const dec = new TextDecoder(); let buf = ''
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      const feed = (chunk: Uint8Array) => {
         o.onActivity?.()
         buf += dec.decode(chunk, { stream: true })
         if (buf.includes('\r')) buf = buf.replace(/\r\n/g, '\n')
@@ -235,9 +245,26 @@ async function pump(base: SourceBase, url: string, f: typeof fetch, headers: Rec
           for (const cb of base.listeners.get(type) ?? []) cb({ data, lastEventId: id })
         }
       }
+      const body = res.body as ReadableStream<Uint8Array> & Partial<AsyncIterable<Uint8Array>>
+      if (typeof body.getReader === 'function') {
+        reader = body.getReader()
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done || base.ctl.signal.aborted) break
+          if (value) feed(value)
+        }
+      } else {
+        for await (const chunk of body as AsyncIterable<Uint8Array>) {
+          if (base.ctl.signal.aborted) break
+          feed(chunk)
+        }
+      }
       if (!base.ctl.signal.aborted) base.source.onerror?.({})
     } catch { if (!base.ctl.signal.aborted) base.source.onerror?.({}) }
-    finally { base.release() }
+    finally {
+      if (reader) { try { reader.releaseLock() } catch { /* already released */ } }
+      base.release()
+    }
   })()
   return { ok: true, status: res.status }
 }

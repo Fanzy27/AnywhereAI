@@ -863,6 +863,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const mode = pv.mode
     const target = mode === 'attach' ? sessions.find((x) => x.id === o.sessionId) : mode === 'resume' ? sessions.find((x) => x.id === (o.sessionId ?? pv.boundSession?.id)) : undefined
     if (mode !== 'new' && (!target || target.state === 'archived')) return { ok: false, code: 'E_SESSION_NOT_FOUND' }
+    if (pv.project && !pv.isProjectBotTarget && target && target.projectId !== pv.project.id) {
+      return { ok: false, code: 'E_LAUNCH_FAILED', detail: 'E_FORBIDDEN' }
+    }
     if (pv.project && !pv.isProjectBotTarget && pv.cwd && !isPathWithinRoot(pv.cwd, pv.project.rootPath)) {
       return { ok: false, code: 'E_LAUNCH_FAILED', detail: 'E_FORBIDDEN' }
     }

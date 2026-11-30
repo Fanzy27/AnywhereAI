@@ -499,4 +499,80 @@ test('isProjectBot, fetchProjectBots, provisionProjectBotToken, and makeCreateBo
   assert.equal(mountedConfigs.length, 0, 'fail-closed: Chief MCP is never mounted when projectId is not yet committed')
 })
 
+test('makeCreateBot distinguishes duplicate-name E_CONFLICT from other DS-Bot bot/refused errors and HostChannel preserves error details', async () => {
+  const { EventEmitter } = await import('node:events')
+  // @ts-expect-error production runtime is plain ESM
+  const { HostChannel } = await import('../runtime/channel.mjs')
+
+  // 1. True duplicate Bot name -> E_CONFLICT + E_BOT_NAME_TAKEN + details.reason=bot_name_taken
+  const dupCreate = makeCreateBot({
+    api: async () => {
+      throw new Error('E_DSH_BOT_REQUEST {"code":"bot/refused","message":"A Bot named AnywhereAI 管家 already exists","details":{}}')
+    },
+    ensureBotTools: async () => ({ agent: undefined, toolNames: [] }),
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: 'p',
+    workDir: '/tmp/w',
+  })
+  await assert.rejects(dupCreate({ name: 'AnywhereAI 管家' }), (err: any) => {
+    assert.equal(err.code, 'E_CONFLICT')
+    assert.equal(err.message, 'E_BOT_NAME_TAKEN')
+    assert.equal(err.details?.reason, 'bot_name_taken')
+    return true
+  })
+
+  // 2. Non-duplicate bot/refused (e.g. unavailable model/effort) -> E_VALIDATION with exact DS-Bot refusal message (NOT E_BOT_NAME_TAKEN)
+  const modelCreate = makeCreateBot({
+    api: async () => {
+      throw new Error('E_DSH_BOT_REQUEST {"code":"bot/refused","message":"Model deepseek-official/gpt-5.4 is not available. Available models: deepseek-official/deepseek-flash","details":{}}')
+    },
+    ensureBotTools: async () => ({ agent: undefined, toolNames: [] }),
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: 'p',
+    workDir: '/tmp/w',
+  })
+  await assert.rejects(modelCreate({ name: 'AnywhereAI 管家', model: 'gpt-5.4' }), (err: any) => {
+    assert.equal(err.code, 'E_VALIDATION')
+    assert.match(err.message, /Model deepseek-official\/gpt-5\.4 is not available/)
+    assert.equal(err.details?.reason, 'bot_refused')
+    assert.equal(err.details?.botCode, 'bot/refused')
+    return true
+  })
+
+  // 3. HostChannel preserves errorMessage and errorDetails across IPC
+  const fakeChild = Object.assign(new EventEmitter(), {
+    connected: true,
+    exitCode: null,
+    signalCode: null,
+    kill() {},
+    send(msg: any, cb?: (e?: Error | null) => void) {
+      cb?.(null)
+      if (msg?.type === 'request') {
+        queueMicrotask(() => {
+          fakeChild.emit('message', {
+            type: 'response',
+            id: msg.id,
+            error: 'E_CONFLICT',
+            errorMessage: 'E_BOT_NAME_TAKEN',
+            errorDetails: { reason: 'bot_name_taken' },
+          })
+        })
+      }
+    },
+  })
+  const ch = new HostChannel(fakeChild)
+  fakeChild.emit('message', { type: 'ready' })
+  await assert.rejects(ch.request('bot.create', { name: 'Dup' }), (err: any) => {
+    assert.equal(err.code, 'E_CONFLICT')
+    assert.equal(err.message, 'E_BOT_NAME_TAKEN')
+    assert.deepEqual(err.details, { reason: 'bot_name_taken' })
+    return true
+  })
+})
+
+
 

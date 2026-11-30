@@ -229,6 +229,72 @@ test('Feature #11: buildSlashEntries isolates agents, scopes docs skills, dedupl
     args: 'src/',
     hasArgs: true,
   })
+
+  // pickNonEmptyList never lets an empty [] short-circuit fallback lists
+  assert.deepEqual(sc.pickNonEmptyList([], undefined, [], [{ name: 'plan' }]), [{ name: 'plan' }])
+  assert.deepEqual(sc.pickNonEmptyList(null, [{ name: 'review' }], [{ name: 'plan' }]), [{ name: 'review' }])
+  assert.deepEqual(sc.pickNonEmptyList([], null, undefined), [])
+
+  // commandRequiresArgs distinguishes required <arg> from optional [arg]
+  assert.equal(sc.commandRequiresArgs('<title>'), true)
+  assert.equal(sc.commandRequiresArgs('<low|medium|high|max>'), true)
+  assert.equal(sc.commandRequiresArgs('[on|off|<task>]'), false)
+  assert.equal(sc.commandRequiresArgs('[--base <branch> | <instructions>]'), false)
+  assert.equal(sc.commandRequiresArgs('[<model>]'), false)
+  assert.equal(sc.commandRequiresArgs(undefined), false)
+
+  // Substring + alias search ranking (prefix > alias > substring) and badgeKind metadata
+  const richCmds = [
+    { name: 'review', description: 'Review changes', source: 'native' as const, scope: 'builtin' as const, aliases: ['code-review'] },
+    { name: 'security-review', description: 'Run security audit', source: 'native' as const, scope: 'builtin' as const },
+    { name: 'rename', description: 'Rename current session', argumentHint: '<title>', source: 'native' as const, scope: 'builtin' as const },
+    { name: 'android-cli', description: 'Android CLI helper', source: 'skill' as const, scope: 'plugin' as const },
+  ]
+  const revMatches = sc.buildSlashEntries({
+    text: '/rev',
+    runtime: true,
+    cli: true,
+    commands: richCmds,
+    includeDocsSkills: false,
+    lang: 'en',
+    allowCompact: true,
+    allowNew: true,
+    showPlanToggle: true,
+    engineModels: [],
+    engineEfforts: false,
+  })
+  assert.deepEqual(revMatches.map((e) => e.key), ['review'])
+  const aliasMatch = sc.buildSlashEntries({
+    text: '/code-rev',
+    runtime: true,
+    cli: true,
+    commands: richCmds,
+    includeDocsSkills: false,
+    lang: 'en',
+    allowCompact: true,
+    allowNew: true,
+    showPlanToggle: true,
+    engineModels: [],
+    engineEfforts: false,
+  })
+  assert.equal(aliasMatch[0]?.key, 'review')
+  const allRich = sc.buildSlashEntries({
+    text: '/',
+    runtime: true,
+    cli: true,
+    commands: richCmds,
+    includeDocsSkills: false,
+    lang: 'en',
+    allowCompact: true,
+    allowNew: true,
+    showPlanToggle: true,
+    engineModels: [],
+    engineEfforts: false,
+  })
+  assert.equal(allRich.find((e) => e.key === 'rename')?.requiresArg, true)
+  assert.equal(allRich.find((e) => e.key === 'android-cli')?.badgeKind, 'plugin')
+  assert.equal(allRich.find((e) => e.key === 'review')?.badgeKind, 'agent')
+  assert.equal(allRich.find((e) => e.key === 'stop')?.badgeKind, 'platform')
 })
 
 test('Feature #11: agentEvents & sessionStore handle commands/modes and isolate subagent agentPath', async () => {
@@ -551,4 +617,90 @@ test('Feature #12: draftBlobStore & draft persistence helpers preserve images, s
 test('Feature #11 & #12: en/zh i18n keys for chat.ts and live.ts are 1:1 symmetric', () => {
   assert.deepEqual(Object.keys(enChat).sort(), Object.keys(zhChat).sort())
   assert.deepEqual(Object.keys(enLive).sort(), Object.keys(zhLive).sort())
+})
+
+test('Unified composer modeControl deduplicates Plan Mode and resolves native defaults for Claude, Codex, DSH/Super Agent, and ACP', async () => {
+  const mc = await loadTs<typeof import('../src/features/chat/modeControl.ts')>('../src/features/chat/modeControl.ts')
+
+  const claudeModes = [
+    { id: 'default', label: 'Ask before edits' },
+    { id: 'acceptEdits', label: 'Accept edits' },
+    { id: 'plan', label: 'Plan Mode' },
+    { id: 'bypassPermissions', label: 'Bypass permissions' },
+  ]
+  const dshModes = [
+    { id: 'read-only', label: 'read-only' },
+    { id: 'workspace-write', label: 'workspace-write' },
+    { id: 'danger-full-access', label: 'danger-full-access' },
+    { id: 'plan', label: 'Plan' },
+  ]
+  const acpNoPlan = [
+    { id: 'code', label: 'Code' },
+    { id: 'ask', label: 'Ask' },
+  ]
+
+  // 1. Claude with modes containing plan -> NEVER renders standalone planToggle; defaults to acceptEdits
+  const claudeDefault = mc.resolveComposerModeState({ hasRuntime: true, modes: claudeModes, planActive: false, showPlanControl: true })
+  assert.equal(claudeDefault.hasModes, true)
+  assert.equal(claudeDefault.modesIncludePlan, true)
+  assert.equal(claudeDefault.activeModeId, 'acceptEdits')
+  assert.equal(claudeDefault.showStandalonePlanToggle, false)
+
+  // 2. Plan active overrides activeModeId to 'plan' while keeping single control
+  const claudePlan = mc.resolveComposerModeState({ hasRuntime: true, modes: claudeModes, modeId: 'acceptEdits', planActive: true, showPlanControl: true })
+  assert.equal(claudePlan.activeModeId, 'plan')
+  assert.equal(claudePlan.showStandalonePlanToggle, false)
+
+  // 3. DSH / Codex / Super Agent defaults to workspace-write
+  const dshDefault = mc.resolveComposerModeState({ hasRuntime: true, modes: dshModes, planActive: false, showPlanControl: true })
+  assert.equal(dshDefault.activeModeId, 'workspace-write')
+  assert.equal(dshDefault.showStandalonePlanToggle, false)
+
+  // 4. ACP without 'plan' in modes still permits standalone planToggle if supportsPlan is true
+  const acpView = mc.resolveComposerModeState({ hasRuntime: true, modes: acpNoPlan, planActive: false, showPlanControl: true })
+  assert.equal(acpView.hasModes, true)
+  assert.equal(acpView.modesIncludePlan, false)
+  assert.equal(acpView.activeModeId, 'code')
+  assert.equal(acpView.showStandalonePlanToggle, true)
+
+  // 5. No modes yet (cold/offline) -> falls back to standalone planToggle cleanly
+  const coldView = mc.resolveComposerModeState({ hasRuntime: true, modes: [], planActive: false, showPlanControl: true })
+  assert.equal(coldView.hasModes, false)
+  assert.equal(coldView.showStandalonePlanToggle, true)
+
+  // 6. Localized label resolution distinguishes Claude 'Ask before edits' vs generic 'Default'
+  const tZh = (k: string) => zhChat[k] ?? k
+  const tEn = (k: string) => enChat[k] ?? k
+  assert.equal(mc.resolveModeLabel({ id: 'default', label: 'Ask before edits' }, tZh), '询问批准')
+  assert.equal(mc.resolveModeLabel({ id: 'default', label: 'Default' }, tZh), '默认模式')
+  assert.equal(mc.resolveModeLabel({ id: 'workspace-write', label: 'workspace-write' }, tZh), '工作区可写')
+  assert.equal(mc.resolveModeLabel({ id: 'danger-full-access', label: 'danger-full-access' }, tEn), 'Full access')
+  assert.equal(mc.resolveModeLabel({ id: 'plan', label: 'Plan Mode' }, tEn), 'Plan mode')
+  assert.equal(mc.resolveModeLabel({ id: 'custom_x', label: 'Custom X' }, tZh), 'Custom X')
+
+  // 7. Draft permission tier derivation preserves write lease on plan toggle
+  assert.equal(mc.derivePermissionTierFromModeId('read-only', 'write'), 'read')
+  assert.equal(mc.derivePermissionTierFromModeId('danger-full-access', 'write'), 'full')
+  assert.equal(mc.derivePermissionTierFromModeId('bypassPermissions', 'write'), 'full')
+  assert.equal(mc.derivePermissionTierFromModeId('bypass', 'write'), 'full')
+  assert.equal(mc.derivePermissionTierFromModeId('workspace-write', 'read'), 'write')
+  assert.equal(mc.derivePermissionTierFromModeId('accept-edits', 'read'), 'write')
+  assert.equal(mc.derivePermissionTierFromModeId('plan', 'write'), 'write')
+
+  // 8. Antigravity & Orca ACP hyphenated modes (default / accept-edits / auto / plan) collapse cleanly into one ModePicker
+  const agyModes = [
+    { id: 'default', label: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
+    { id: 'accept-edits', label: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
+    { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions.' },
+    { id: 'plan', label: 'Plan', description: 'Plan carefully before executing a task.' },
+  ]
+  const agyView = mc.resolveComposerModeState({ hasRuntime: true, modes: agyModes, planActive: false, showPlanControl: true })
+  assert.equal(agyView.hasModes, true)
+  assert.equal(agyView.modesIncludePlan, true)
+  assert.equal(agyView.activeModeId, 'accept-edits')
+  assert.equal(agyView.showStandalonePlanToggle, false)
+  assert.equal(mc.resolveModeLabel(agyModes[0]!, tZh), '询问批准')
+  assert.equal(mc.resolveModeLabel(agyModes[1]!, tZh), '自动接受编辑')
+  assert.equal(mc.resolveModeLabel(agyModes[2]!, tZh), '自动审查')
+  assert.equal(mc.resolveModeLabel(agyModes[3]!, tZh), '计划模式')
 })

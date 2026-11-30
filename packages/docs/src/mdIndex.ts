@@ -27,13 +27,36 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
   const typeByPath = new Map<string, string>()
   const titleByPath = new Map<string, string>()
   const projectPathByTitle = new Map<string, string>()
+  const projectPathBySlug = new Map<string, string>()
+  const slugAmbiguous = new Set<string>()
+  const normalizeDocPath = (raw: string): string => raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
   for (const d of docs) {
     const md = bodyOf(d.path)
     const type = d.type ?? bodyType(md) ?? 'note'
     const title = d.title ?? bodyTitle(d.path, md) ?? d.path
     typeByPath.set(d.path, type)
     titleByPath.set(d.path, title)
-    if (type === 'project') projectPathByTitle.set(title.toLowerCase(), d.path)
+    if (type === 'project') {
+      projectPathByTitle.set(title.toLowerCase(), d.path)
+      const norm = normalizeDocPath(d.path)
+      const segs = norm.split('/')
+      const slug = (segs[segs.length - 1] ?? '').toLowerCase()
+      if (slug) {
+        const isTopLevel = segs.length === 2 && segs[0] === 'projects'
+        const prev = projectPathBySlug.get(slug)
+        if (!prev) {
+          projectPathBySlug.set(slug, d.path)
+        } else if (isTopLevel) {
+          // Canonical top-level `projects/<slug>` wins over nested sub-projects sharing a basename
+          projectPathBySlug.set(slug, d.path)
+          slugAmbiguous.delete(slug)
+        } else {
+          const prevSegs = normalizeDocPath(prev).split('/')
+          const prevIsTopLevel = prevSegs.length === 2 && prevSegs[0] === 'projects'
+          if (!prevIsTopLevel) slugAmbiguous.add(slug)
+        }
+      }
+    }
   }
 
   for (const d of docs) {
@@ -48,9 +71,14 @@ export function buildIndex(docs: DocInfo[], bodyOf: (path: string) => string | u
       // Resolve derived project hierarchy for subtree queries & homepage rollups.
       let projPath: string | undefined
       if (t.project) {
-        if (ownProjectPath && titleByPath.get(ownProjectPath) === t.project) projPath = ownProjectPath
-        else if (typeByPath.get(t.project) === 'project') projPath = t.project
-        else projPath = projectPathByTitle.get(t.project.toLowerCase())
+        const rawProj = t.project.trim()
+        const normProj = normalizeDocPath(rawProj)
+        const lowerProj = rawProj.toLowerCase()
+        if (ownProjectPath && titleByPath.get(ownProjectPath) === rawProj) projPath = ownProjectPath
+        else if (typeByPath.get(normProj) === 'project') projPath = normProj
+        else if (typeByPath.get(`projects/${lowerProj}`) === 'project') projPath = `projects/${lowerProj}`
+        else if (projectPathByTitle.has(lowerProj)) projPath = projectPathByTitle.get(lowerProj)
+        else if (!slugAmbiguous.has(lowerProj)) projPath = projectPathBySlug.get(lowerProj)
       }
       if (projPath) {
         t.projectPath = projPath

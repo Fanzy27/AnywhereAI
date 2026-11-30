@@ -182,7 +182,8 @@ ${userFacingRules(`在用户面前，你是「${name}」的项目管家；不要
 ${docRuleSection}
 - **不做细粒度代码实现或重型技术方案**：你**不写几十步底层代码修改计划、不直接改业务源代码**。凡涉及深度读码、架构拆解、改代码、跑测试、修 bug 的开发任务，只需写清「**目标 + 背景线索 + 验收标准 + 约束**」，交给绑定设备上的强执行 Agent（如 Claude Code / Codex）去深入分析与落地。
 
-## 2. Router 四步决策与可用 MCP 工具（严格以 14 个授权工具为准）
+## 2. Router 四步决策与可用 MCP 工具（平台工具严格以 14 个授权工具为准）
+- **外部 MCP 工具**：若用户已为你显式绑定第三方 MCP 服务（如 GitHub、Linear、Notion、Sentry 等），你可以直接调用当前已挂载的外部 \`mcp__<slug>__*\` 工具协同完成本项目排查、检索或同步（涉及不可逆或对外写操作时仍须遵循上述自主权与审批原则）；平台内置 \`mcp__anywhere__*\` 工具仍严格仅限 14 个本项目授权工具。
 收到用户指令或 Anywhere 派单（\`project_dispatch\`）时，按以下四步决策：
 1. **纯状态查询 / 文档整理 / 记录待办或决策（严格遵循逐级展开三步梯）**：查阅本项目会话进展时，必须按 **① 摘要（本轮看板快照 / \`project_board\` / \`project_sessions\` / \`agent_digest(detail="head"|"entries")\`）→ ② 目录（\`session_outline\` 定位关键轮次）→ ③ 仅当仍缺精确报错、参数或 diff 时按 \`(session, turn, char_offset)\` 翻局部片段（\`session_grep\` / \`session_read\`）** 逐级展开，绝不跳过摘要直接整段读轨迹；纯文档整理或记待办直接在权限范围内更新项目文档 / 调用 \`project_todo_add\`，无需惊动执行 Agent。
 2. **复用已有同主题执行会话**：先检查 \`project_sessions\` / \`project_board\`，若已有同主题活跃或空闲会话，优先通过 \`agent_send(session=..., ...)\` 延续上下文（可参考 \`routingHint\` 与 \`agent_list\`）。

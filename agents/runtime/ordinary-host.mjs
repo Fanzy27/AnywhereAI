@@ -18,10 +18,13 @@ import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
 import { sendPromptWithAttachments } from './host-attachments.mjs'
 import {
+  applyDshMode,
   executeDshCommand,
+  hasModeIntent,
   listDshCommands,
   listDshSkills,
   parseSlashInput,
+  readDshModeState,
   readPlanState,
   resolveLiveAgent,
   resolvePresetService,
@@ -110,11 +113,10 @@ try {
         // DSH's `never` means reject every escalation, not auto-approve.
         // Full file access is the sandbox mode; other privileged tools still ask.
         setApprovalPolicy(agent.session,'ask')
-        const wantPlan=targetPlanFromParams(p)
-        if(wantPlan!==undefined)setPlanState(ctx,agent,wantPlan)
-        const planState=readPlanState(ctx,agent)
+        if(hasModeIntent(p))applyDshMode(ctx,agent,p)
+        const modeState=readDshModeState(ctx,agent)
         bindings.set(p.platformSessionId,sessionId);owned.add(sessionId)
-        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name),...(planState!==undefined?{planMode:planState.active,modeId:planState.modeId}:{})}
+        value={engineRef:sessionId,role:'agent',runtime:'native-dsh',tools:agent.ctx.get('tools').definitions(agent).map(t=>t.name),...(modeState!==undefined?{planMode:modeState.active,modeId:modeState.modeId}:{})}
       }else if(message.method==='models'){
         const held=selections.get(p.platformSessionId)
         value={models:discovered.models.map(m=>({id:String(m.id),name:String(m.name??m.id),...(Array.isArray(m.efforts)&&m.efforts.length?{efforts:m.efforts.map(e=>({id:String(e.id),name:String(e.name??e.id)}))}:{}),...(typeof m.defaultEffort==='string'?{defaultEffort:m.defaultEffort}:{})})),model:held?.model??model,...(held?.effort?{effort:held.effort}:{}),canSwitch:true,source:discovered.source}
@@ -129,8 +131,8 @@ try {
           selections.set(p.platformSessionId,{model:nextModel,...(nextEffort?{effort:nextEffort}:{})})
           out={model:nextModel,...(nextEffort?{effort:nextEffort}:{})}
         }
-        const wantPlan=targetPlanFromParams(p)
-        if(p.permissionMode!==undefined||wantPlan!==undefined){
+        const modeIntent=hasModeIntent(p)
+        if(p.permissionMode!==undefined||modeIntent){
           const agent=await resolveLiveAgent(ctx,sessionId)
           if(agent){
             if(p.permissionMode!==undefined){
@@ -139,9 +141,9 @@ try {
               setSandboxMode(agent.session,sbMode)
               out={...out,permissionMode:p.permissionMode,hotSwitched:true}
             }
-            if(wantPlan!==undefined){
-              const appliedPlan=setPlanState(ctx,agent,wantPlan)
-              if(appliedPlan!==undefined)out={...out,planMode:appliedPlan.active,modeId:appliedPlan.modeId}
+            if(modeIntent){
+              const applied=applyDshMode(ctx,agent,p)
+              if(applied!==undefined)out={...out,planMode:applied.planMode,modeId:applied.modeId,...(applied.hotSwitched?{hotSwitched:true}:{})}
             }
           }
         }
@@ -155,15 +157,16 @@ try {
       }else if(message.method==='plan.get'){
         const sessionId=nativeFor(p.platformSessionId)
         const agent=await resolveLiveAgent(ctx,sessionId)
-        const planState=agent?readPlanState(ctx,agent):undefined
-        value=planState?{active:planState.active,loggedActive:planState.loggedActive,...(planState.pending!==undefined?{pending:planState.pending}:{}),modeId:planState.modeId}:{active:false,modeId:'default'}
+        const modeState=agent?readDshModeState(ctx,agent):undefined
+        value=modeState?{active:modeState.active,...(modeState.loggedActive!==undefined?{loggedActive:modeState.loggedActive}:{}),...(modeState.pending!==undefined?{pending:modeState.pending}:{}),modeId:modeState.modeId}:{active:false,modeId:'default'}
       }else if(message.method==='plan.set'){
         const sessionId=nativeFor(p.platformSessionId)
         const agent=await resolveLiveAgent(ctx,sessionId)
         if(!agent)throw Object.assign(new Error('E_DSH_SESSION_NOT_FOUND'),{code:'E_DSH_SESSION_NOT_FOUND'})
         const appliedPlan=setPlanState(ctx,agent,Boolean(p.active))
         if(!appliedPlan)throw Object.assign(new Error('E_DSH_PLAN_UNAVAILABLE'),{code:'E_DSH_PLAN_UNAVAILABLE'})
-        value=appliedPlan
+        const modeState=readDshModeState(ctx,agent)
+        value={...appliedPlan,...(modeState?.modeId?{modeId:modeState.modeId}:{})}
       }else if(message.method==='commands.execute'){
         const sessionId=nativeFor(p.platformSessionId)
         const agent=await resolveLiveAgent(ctx,sessionId)

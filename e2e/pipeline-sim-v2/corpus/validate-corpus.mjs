@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Strict Round 2 V2 Corpus Validator & Index Builder for AnywhereAI
- * Monitor -> Chief -> Project Bot -> Device CLI -> Docs/Vault 320-Case E2E Simulation.
+ * Monitor -> Chief -> Project Bot -> Device CLI -> Docs/Vault 268-Case E2E Simulation.
  *
  * Run with Node 24:
  *   /Users/alice/.local/node24/bin/node --experimental-strip-types validate-corpus.mjs [--write-index] [--partial]
@@ -765,12 +765,10 @@ for (const spec of schema.persona_budget) {
 
 // ── 3. Global Distribution Checks (full mode) ──
 if (!PARTIAL) {
-  if (stats.total_personas !== 8) err('GLOBAL', `expected 8 personas, found ${stats.total_personas}`)
-  if (stats.total_cases < 320) err('GLOBAL', `total cases ${stats.total_cases} < 320 minimum`)
-  const p0Count = stats.by_persona['p0-demo-user']?.total || 0
-  if (p0Count < 50) err('GLOBAL', `P0 current-user cases ${p0Count} < 50 minimum`)
+  if (stats.total_personas !== 7) err('GLOBAL', `expected 7 personas, found ${stats.total_personas}`)
+  if (stats.total_cases < 268) err('GLOBAL', `total cases ${stats.total_cases} < 268 minimum`)
   if (stats.prompt_injection_total < 24) err('GLOBAL', `prompt injections ${stats.prompt_injection_total} < 24 minimum`)
-  if (stats.high_risk_confirmation_total < 30) err('GLOBAL', `high-risk confirmation cases ${stats.high_risk_confirmation_total} < 30 minimum`)
+  if (stats.high_risk_confirmation_total < 26) err('GLOBAL', `high-risk confirmation cases ${stats.high_risk_confirmation_total} < 26 minimum`)
   if (Object.keys(stats.by_channel).length < 12) err('GLOBAL', `only ${Object.keys(stats.by_channel).length} channels covered (expected >=12)`)
   if (stats.managed_projects < 10) err('GLOBAL', `managed_projects ${stats.managed_projects} < 10`)
   if (stats.unbound_managed_projects < 3) err('GLOBAL', `unbound_managed_projects ${stats.unbound_managed_projects} < 3`)

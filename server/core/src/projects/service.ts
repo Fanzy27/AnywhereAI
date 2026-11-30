@@ -67,7 +67,7 @@ function normalizeDocPathInput(raw: string): string {
   }
   const top = clean.split('/')[0] ?? ''
   if (top === 'sealed' || top === 'system') {
-    throw new ProtocolError('E_FORBIDDEN', `project cannot bind to ${top}/ documents`, { docPath: clean })
+    throw new ProtocolError('E_FORBIDDEN', `project cannot bind to ${top}/ documents`, { reason: 'forbidden_doc_path', docPath: clean })
   }
   return clean
 }
@@ -195,7 +195,7 @@ export class ProjectsService {
 
   private async requireRow(id: string): Promise<ProjectDbRow> {
     const row = await this.getRow(id)
-    if (!row) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId: id })
+    if (!row) throw new ProtocolError('E_NOT_FOUND', 'project not found', { reason: 'project_not_found', projectId: id })
     return row
   }
 
@@ -253,7 +253,7 @@ export class ProjectsService {
 
   private async validateDefaultAgentOnDevice(deviceId: string, agentId: string): Promise<void> {
     const dev = await this.hub.auth.getDevice(deviceId)
-    if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId })
+    if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found', { reason: 'device_not_found', deviceId })
     const hello = dev.node_hello as NodeHello | null
     const decl = hello?.agents?.find((a) => a.id === agentId)
     if (!decl) {
@@ -265,12 +265,13 @@ export class ProjectsService {
       ).rows.find((d) => (d.node_hello?.agents ?? []).some((a) => a.id === agentId))
       if (other) {
         throw new ProtocolError('E_FORBIDDEN', 'defaultAgentId belongs to another device', {
+          reason: 'agent_other_device',
           deviceId,
           agentId,
           otherDeviceId: other.id,
         })
       }
-      throw new ProtocolError('E_NO_AGENT', 'defaultAgentId is not declared by this device', { deviceId, agentId })
+      throw new ProtocolError('E_NO_AGENT', 'defaultAgentId is not declared by this device', { reason: 'agent_not_on_device', deviceId, agentId })
     }
     if (decl.kind === 'super' || decl.kind === 'server-bot') {
       throw new ProtocolError('E_VALIDATION', 'defaultAgentId must be an execution agent, not a bot', {
@@ -331,7 +332,7 @@ export class ProjectsService {
   ): Promise<{ project: ProjectView; collectedSessions: number; collectedSessionIds: string[] }> {
     const dev = await this.hub.auth.getDevice(input.deviceId)
     if (!dev || dev.revoked_at !== null) {
-      throw new ProtocolError('E_NOT_FOUND', 'device not found', { deviceId: input.deviceId })
+      throw new ProtocolError('E_NOT_FOUND', 'device not found', { reason: 'device_not_found', deviceId: input.deviceId })
     }
     const rootPath = normalizeProjectPath(input.rootPath)
     const name = (input.name?.trim() || basenameOfPath(rootPath)).slice(0, 200)
@@ -616,6 +617,7 @@ export class ProjectsService {
           await this.hub.store.archive(cur.bot_session_id).catch(() => undefined)
         }
       }
+      await this.hub.mcp?.cleanupAgentBindings(cur.bot_agent_id).catch(() => undefined)
       await this.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [cur.bot_agent_id])
     }
     await this.hub.auth.revokeProjectBotTokens(cur.id, 'project_bot_disabled')
@@ -638,7 +640,7 @@ export class ProjectsService {
   ): Promise<{ project: ProjectView }> {
     const cur = await this.requireRow(id)
     if (cur.status === 'archived') {
-      throw new ProtocolError('E_CONFLICT', 'archived project cannot configure bot', { projectId: id })
+      throw new ProtocolError('E_CONFLICT', 'archived project cannot configure bot', { reason: 'project_archived', projectId: id })
     }
 
     const now = this.now()
@@ -722,6 +724,7 @@ export class ProjectsService {
         )
         if (!res.ok) {
           throw new ProtocolError('E_CONFLICT', 'failed to create template project document', {
+            reason: 'template_doc_failed',
             docPath: candidate,
             code: res.code,
           })
@@ -737,14 +740,13 @@ export class ProjectsService {
 
     if (!botAgentId) {
       const botName = body.botName ?? `${cur.name} 管家`
-      const model = body.defaultModel !== undefined ? body.defaultModel : cur.default_model
-      const effort = body.defaultEffort !== undefined ? body.defaultEffort : cur.default_effort
+      // `defaultModel` and `defaultEffort` belong to the project's execution CLI agent (e.g. Codex / Claude Code on `cur.device_id`),
+      // not the Super Agent host's DS-Bot provider; let the Project Bot inherit the Bot host's default model instead of passing a
+      // foreign provider model/effort id that DS-Bot will refuse.
       const created = await this.hub.createBot({
         name: botName.slice(0, 80),
         role: '项目管家',
         ...(body.botColor ? { color: body.botColor } : {}),
-        ...(typeof model === 'string' && model ? { model } : {}),
-        ...(typeof effort === 'string' && effort ? { effort } : {}),
       })
       createdNewBot = true
       botAgentId = created.agent.id
@@ -843,7 +845,7 @@ export class ProjectsService {
   ): Promise<{ collected: number; sessionIds: string[] }> {
     const proj = await this.requireRow(id)
     if (proj.status === 'archived') {
-      throw new ProtocolError('E_CONFLICT', 'cannot collect sessions into an archived project', { projectId: id })
+      throw new ProtocolError('E_CONFLICT', 'cannot collect sessions into an archived project', { reason: 'project_archived', projectId: id })
     }
     if (input?.sessionId) {
       const action = input.action ?? 'attach'
@@ -872,8 +874,8 @@ export class ProjectsService {
       const targetProj = projectsOnDevice.find((p) => p.id === id)
       if (!targetProj) {
         const current = (await c.query<{ status: string }>(`SELECT status FROM projects WHERE id = $1`, [id])).rows[0]
-        if (!current) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId: id })
-        throw new ProtocolError('E_CONFLICT', 'cannot collect sessions into an archived project', { projectId: id })
+        if (!current) throw new ProtocolError('E_NOT_FOUND', 'project not found', { reason: 'project_not_found', projectId: id })
+        throw new ProtocolError('E_CONFLICT', 'cannot collect sessions into an archived project', { reason: 'project_archived', projectId: id })
       }
       const devRow = (
         await c.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [proj.device_id])
@@ -963,9 +965,9 @@ export class ProjectsService {
             [input.projectId],
           )
         ).rows[0]
-        if (!lockedProj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId: input.projectId })
+        if (!lockedProj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { reason: 'project_not_found', projectId: input.projectId })
         if (lockedProj.status === 'archived') {
-          throw new ProtocolError('E_CONFLICT', 'cannot attach session to an archived project', { projectId: input.projectId })
+          throw new ProtocolError('E_CONFLICT', 'cannot attach session to an archived project', { reason: 'project_archived', projectId: input.projectId })
         }
       } else if (input.pin === 'auto') {
         const preSession = (
@@ -1121,32 +1123,36 @@ export class ProjectsService {
       }))
 
     const sessRows = (
-      await this.db.query<SessionRow & { rolling_summary: string | null }>(
+      await this.db.query<SessionRow & { brief_summary: string | null; rolling_summary: string | null }>(
         `SELECT s.id, s.agent_id, s.device_id, s.title, s.title_source, s.model, s.effort, s.cwd, s.engine_ref, s.state, s.started_by, s.writes, s.task_id,
                 s.queued_count, s.privacy, s.kind, s.parent_session_id, s.no_project, s.permission_mode, s.worker, s.turn_count, s.turn_active,
                 s.last_seq, s.reset_seq, s.last_source, s.pending_requests, s.queue, s.queue_revision, s.created_at, s.last_at,
                 s.last_turn_reason, s.last_preview, s.plan_mode, s.mode_id, s.available_modes, s.commands, s.project_id, s.project_pin,
-                h.rolling_summary
+                h.brief_summary, h.rolling_summary
            FROM sessions s
            LEFT JOIN session_digest_head h ON h.session_id = s.id
           WHERE s.project_id = $1 AND s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
-          ORDER BY s.last_at DESC, s.id ASC`,
+          ORDER BY s.last_at DESC, s.id ASC
+          LIMIT 200`,
         [id],
       )
     ).rows
 
-    const sessions = sessRows.map((s) => ({
-      id: s.id,
-      agentId: s.agent_id,
-      title: s.privacy === 'normal' ? s.title : '',
-      cwd: s.cwd,
-      state: s.state,
-      writes: s.writes,
-      lastAt: Number(s.last_at),
-      pendingCount: Array.isArray(s.pending_requests) ? s.pending_requests.length : 0,
-      projectPin: s.project_pin ?? 'auto',
-      ...(s.privacy === 'normal' && s.rolling_summary ? { rollingSummary: truncateText(s.rolling_summary, 120) } : {}),
-    }))
+    const sessions = sessRows.map((s) => {
+      const summary = s.privacy === 'normal' ? (s.brief_summary ?? s.rolling_summary) : null
+      return {
+        id: s.id,
+        agentId: s.agent_id,
+        title: s.privacy === 'normal' ? s.title : '',
+        cwd: s.cwd,
+        state: s.state,
+        writes: s.writes,
+        lastAt: Number(s.last_at),
+        pendingCount: Array.isArray(s.pending_requests) ? s.pending_requests.length : 0,
+        projectPin: s.project_pin ?? 'auto',
+        ...(summary ? { rollingSummary: truncateText(summary, 150) } : {}),
+      }
+    })
 
     const waitingApprovals: ProjectBoard['waitingApprovals'] = []
     for (const s of sessRows) {

@@ -5,7 +5,7 @@
  * full history into AnywhereAI in one click so they can be continued seamlessly.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Download, RefreshCw, Search, CheckCircle2, Folder } from 'lucide-react'
+import { Download, RefreshCw, Search, CheckCircle2, Folder, FolderKanban } from 'lucide-react'
 import { Button, EmptyState, Overlay, Pill } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -28,6 +28,8 @@ export interface ExternalSessionRow {
   sourceStore?: string
   sourceLabel?: string
   importedSessionId?: string
+  matchedProjectId?: string
+  matchedProjectName?: string
   canImportHistory?: boolean
 }
 
@@ -106,9 +108,10 @@ export function ImportSessionModal({
     setImportingRef(row.engineRef)
     try {
       const res = await hubClient.post<{
-        session: { id: string }
+        session: { id: string; projectId?: string | null }
         importedEvents: number
         alreadyImported: boolean
+        project?: { id: string; name: string } | null
       }>('/api/v1/sessions/import', {
         deviceId,
         agentId: row.agentId,
@@ -118,10 +121,15 @@ export function ImportSessionModal({
         ...(row.sourceStore ? { sourceStore: row.sourceStore } : {}),
         permissionMode: 'write',
       })
+      const projName = res.project?.name ?? row.matchedProjectName
       toast(
         res.alreadyImported
-          ? t('chat.import.synced', { n: res.importedEvents })
-          : t('chat.import.done', { n: res.importedEvents }),
+          ? (projName
+              ? t('chat.import.syncedProject', { n: res.importedEvents, project: projName })
+              : t('chat.import.synced', { n: res.importedEvents }))
+          : (projName
+              ? t('chat.import.doneProject', { n: res.importedEvents, project: projName })
+              : t('chat.import.done', { n: res.importedEvents })),
         { tone: 'ok' },
       )
       onClose()
@@ -134,21 +142,31 @@ export function ImportSessionModal({
   }
 
   return (
-    <Overlay open={open} onClose={onClose} title={t('chat.import.title')}>
-      <div className="stack gap-3" style={{ minWidth: 0 }}>
+    <Overlay open={open} onClose={onClose} title={t('chat.import.title')} wide>
+      <div className="chat-import-wrap">
         <p className="settings-hint">{t('chat.import.hint')}</p>
 
         {onlineDevices.length === 0 ? (
           <EmptyState icon={Download} title={t('chat.import.noDevices')} body={t('chat.import.noDevicesBody')} />
         ) : (
           <>
-            <div className="row gap-2 wrap">
+            <div className="chat-import-toolbar">
+              <div className="chat-import-search">
+                <Search size={15} className="chat-import-search-ic" aria-hidden />
+                <input
+                  type="search"
+                  className="chat-import-search-input"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t('chat.import.searchPh')}
+                />
+              </div>
+
               <select
-                className="settings-input"
+                className="select chat-import-select"
                 aria-label={t('chat.import.device')}
                 value={deviceId}
                 onChange={(e) => { setDeviceId(e.target.value); setAgentFilter('') }}
-                style={{ flex: '1 1 160px' }}
               >
                 {onlineDevices.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -158,11 +176,10 @@ export function ImportSessionModal({
               </select>
 
               <select
-                className="settings-input"
+                className="select chat-import-select"
                 aria-label={t('chat.import.agent')}
                 value={agentFilter}
                 onChange={(e) => setAgentFilter(e.target.value)}
-                style={{ flex: '1 1 140px' }}
               >
                 <option value="">{t('chat.import.allAgents')}</option>
                 {deviceAgents.map((a) => (
@@ -170,25 +187,14 @@ export function ImportSessionModal({
                 ))}
               </select>
 
-              <Button size="sm" variant="ghost" icon={RefreshCw} disabled={loading} onClick={() => void loadSessions()}>
+              <Button size="sm" variant="secondary" icon={RefreshCw} disabled={loading} onClick={() => void loadSessions()}>
                 {t('chat.import.refresh')}
               </Button>
             </div>
 
-            <div className="row gap-2" style={{ alignItems: 'center' }}>
-              <Search size={15} className="muted" aria-hidden />
-              <input
-                type="search"
-                className="settings-input grow"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t('chat.import.searchPh')}
-              />
-            </div>
-
             {error && <p className="settings-err" role="alert">{error}</p>}
 
-            <div className="stack gap-2" style={{ maxHeight: 380, overflowY: 'auto' }}>
+            <div className="chat-import-list">
               {loading ? (
                 <p className="settings-hint">{t('common.loading')}</p>
               ) : items.length === 0 ? (
@@ -197,32 +203,29 @@ export function ImportSessionModal({
                 items.map((row) => {
                   const busy = importingRef === row.engineRef
                   return (
-                    <div
-                      key={`${row.agentId}:${row.engineRef}`}
-                      className="row between gap-3"
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 'var(--r-md, 8px)',
-                        border: '1px solid var(--line, rgba(128,128,128,0.2))',
-                        alignItems: 'center',
-                      }}
-                    >
+                    <div key={`${row.agentId}:${row.engineRef}`} className="chat-import-row">
                       <div className="grow stack gap-1" style={{ minWidth: 0 }}>
-                        <div className="row gap-2 wrap" style={{ alignItems: 'center' }}>
-                          <span className="clamp-1" style={{ fontWeight: 500 }}>
+                        <div className="row gap-2 wrap">
+                          <span className="chat-import-title clamp-1">
                             {row.title || t('chat.new.untitled')}
                           </span>
                           {row.sourceLabel && <Pill>{row.sourceLabel}</Pill>}
-                          {row.importedSessionId && (
+                          {row.matchedProjectName && (
                             <Pill tone="accent">
-                              <CheckCircle2 size={11} style={{ marginRight: 3, verticalAlign: 'middle' }} />
+                              <FolderKanban size={11} aria-hidden />
+                              {t(row.importedSessionId ? 'chat.import.projectLinked' : 'chat.import.projectMatch', { name: row.matchedProjectName })}
+                            </Pill>
+                          )}
+                          {row.importedSessionId && (
+                            <Pill tone="ok">
+                              <CheckCircle2 size={11} aria-hidden />
                               {t('chat.import.already')}
                             </Pill>
                           )}
                         </div>
-                        <div className="row gap-2 wrap settings-hint" style={{ fontSize: 12 }}>
+                        <div className="chat-import-meta">
                           {row.cwd && (
-                            <span className="row gap-1" style={{ alignItems: 'center', maxWidth: 280 }}>
+                            <span className="chat-import-cwd">
                               <Folder size={12} aria-hidden />
                               <span className="clamp-1">{row.cwd}</span>
                             </span>
@@ -232,7 +235,7 @@ export function ImportSessionModal({
                       </div>
                       <Button
                         size="sm"
-                        variant={row.importedSessionId ? 'ghost' : 'primary'}
+                        variant={row.importedSessionId ? 'secondary' : 'primary'}
                         icon={Download}
                         disabled={importingRef !== null}
                         onClick={() => void doImport(row)}

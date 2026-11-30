@@ -3,14 +3,31 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as zlib from 'node:zlib'
 import {
+  DiscoveryBaselineStore,
+  findCodexRolloutFile,
+  importAntigravityTranscript,
   importClaudeTranscript,
   importCodexRollout,
+  importGeminiTranscript,
+  importOpenCodeStoreTranscript,
+  importSimpleRoleJsonlTranscript,
   listCodexStoreSessions,
   mirrorCodexThread,
+  sanitizeImportedBatch,
+  scanCodexSessions,
+  scanNativeAcpStores,
   updateCodexStoreTitle,
   writeClaudeCustomTitle,
 } from '../src/discovery/index.ts'
+import { resolveAntigravityAppDataDir, getAcpAgentSpec } from '../src/adapters/acp-dialects.ts'
+import { createAcpAdapter } from '../src/adapters/acp.ts'
+import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
+import { DeviceNode } from '../src/node.ts'
+import { fileTokenStore } from '../src/link/token-store.ts'
+import { parseResult } from '@anywhereai/protocol'
+import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 async function initFakeCodexStateDb(codexHome: string) {
   const { DatabaseSync } = (await import('node:sqlite')) as {
@@ -212,5 +229,471 @@ test('CodexDesktopMirror mirrors rollouts & SQLite threads bidirectionally witho
     assert.equal(readFileSync(join(desktopHome, 'auth.json'), 'utf8'), desktopAuth)
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('scanNativeAcpStores discovers Antigravity Desktop/CLI, OpenCode v2 SQLite, Gemini CLI, Cursor, and skips subagents/phantoms', async () => {
+  const { DatabaseSync } = (await import('node:sqlite')) as {
+    DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...a: unknown[]): unknown }; close(): void }
+  }
+  const home = mkdtempSync(join(tmpdir(), 'aa-native-stores-'))
+  try {
+    // 1. Antigravity Desktop (`~/.gemini/antigravity`) + CLI (`~/.gemini/antigravity-cli`)
+    const agyDesktop = join(home, '.gemini', 'antigravity')
+    const agyCli = join(home, '.gemini', 'antigravity-cli')
+    mkdirSync(join(agyDesktop, 'conversations'), { recursive: true })
+    mkdirSync(join(agyDesktop, 'brain', '11111111-1111-4111-8111-111111111111', '.system_generated', 'logs'), { recursive: true })
+    mkdirSync(join(agyCli, 'conversations'), { recursive: true })
+    writeFileSync(join(agyDesktop, 'conversations', '11111111-1111-4111-8111-111111111111.db'), 'sqlite-stub')
+    const agyTranscriptPath = join(agyDesktop, 'brain', '11111111-1111-4111-8111-111111111111', '.system_generated', 'logs', 'transcript.jsonl')
+    writeFileSync(
+      agyTranscriptPath,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-11-30T01:00:00Z', content: '<USER_REQUEST>\nFix cross-platform sync\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-11-30T01:00:05Z', model: 'gemini-4-hydrogen-tiered-high', thinking: 'Inspecting stores', tool_calls: [{ name: 'read_file', args: { Path: '/repo/node.ts' } }] }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: '2026-11-30T01:00:06Z', content: 'file contents' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-11-30T01:00:09Z', model: 'gemini-4-hydrogen-tiered-high', content: 'All synced cleanly!' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const createAgySummaries = (dir: string) => {
+      const db = new DatabaseSync(join(dir, 'conversation_summaries.db'))
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          preview TEXT,
+          step_count INTEGER,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER
+        );
+      `)
+      db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        '11111111-1111-4111-8111-111111111111', 'Sync Everything', '', 12, '2026-11-30 05:00:00+00:00', '["file:///Users/dev/AnywhereAI"]', '', 0,
+      )
+      // Subagent row — MUST be skipped
+      db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        '22222222-2222-4222-8222-222222222222', 'Child Subagent', '', 5, '2026-11-30 05:01:00+00:00', '["file:///Users/dev/AnywhereAI"]', '11111111-1111-4111-8111-111111111111', 1,
+      )
+      // Empty 0-step probe row — MUST be skipped
+      db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        '33333333-3333-4333-8333-333333333333', 'Empty Probe', '', 0, '2026-11-30 05:02:00+00:00', '[]', '', 0,
+      )
+      db.close()
+    }
+    createAgySummaries(agyDesktop)
+    // CLI has synced summary row for 1111... but NO local .db or transcript -> MUST NOT duplicate Desktop!
+    createAgySummaries(agyCli)
+
+    // 2. OpenCode v2 SQLite (`~/.local/share/opencode/opencode.db`)
+    const ocDir = join(home, '.local', 'share', 'opencode')
+    mkdirSync(ocDir, { recursive: true })
+    const ocDb = new DatabaseSync(join(ocDir, 'opencode.db'))
+    ocDb.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
+    `)
+    ocDb.prepare(`INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, NULL, NULL)`).run('ses_oc2_1', 'OpenCode V2 Thread', '/repo/oc', 1795900000000, 1795900010000)
+    ocDb.prepare(`INSERT INTO message VALUES (?, ?, ?, ?)`).run('m1', 'ses_oc2_1', 1795900001000, JSON.stringify({ role: 'user' }))
+    ocDb.prepare(`INSERT INTO part VALUES (?, ?, ?, ?)`).run('p1', 'm1', 1795900001000, JSON.stringify({ type: 'text', text: 'Hello OpenCode 2' }))
+    ocDb.prepare(`INSERT INTO message VALUES (?, ?, ?, ?)`).run('m2', 'ses_oc2_1', 1795900002000, JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4' }))
+    ocDb.prepare(`INSERT INTO part VALUES (?, ?, ?, ?)`).run('p2', 'm2', 1795900002000, JSON.stringify({ type: 'text', text: 'Hi from SQLite!' }))
+    ocDb.close()
+
+    // 3. Gemini CLI (`~/.gemini/tmp/<hash>/chats/session-*.json`)
+    const gemProj = join(home, '.gemini', 'tmp', 'projhash1')
+    mkdirSync(join(gemProj, 'chats'), { recursive: true })
+    writeFileSync(join(gemProj, '.project_root'), '/repo/gemini-app\n', 'utf8')
+    const gemFile = join(gemProj, 'chats', 'session-gem-1.json')
+    writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: 'gem-ses-1',
+        startTime: '2026-11-30T02:00:00Z',
+        lastUpdated: '2026-11-30T02:05:00Z',
+        messages: [
+          { type: 'user', timestamp: '2026-11-30T02:00:00Z', content: 'Refactor API routes' },
+          { type: 'gemini', timestamp: '2026-11-30T02:01:00Z', model: 'gemini-2.5-pro', thoughts: [{ subject: 'Plan', description: 'Check router' }], content: 'Done refactoring routes.' },
+        ],
+      }),
+      'utf8',
+    )
+
+    // 4. Cursor Agent (`~/.cursor/projects/<proj>/agent-transcripts/<id>.jsonl`)
+    const cursorDir = join(home, '.cursor', 'projects', 'demo', 'agent-transcripts')
+    mkdirSync(cursorDir, { recursive: true })
+    const cursorFile = join(cursorDir, 'cur-ses-1.jsonl')
+    writeFileSync(
+      cursorFile,
+      [
+        JSON.stringify({ role: 'user', cwd: '/repo/cursor', timestamp: '2026-11-30T03:00:00Z', content: 'Fix cursor bug' }),
+        JSON.stringify({ role: 'assistant', timestamp: '2026-11-30T03:00:04Z', content: 'Fixed it.' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const discovered = scanNativeAcpStores(home)
+
+    const agyHits = discovered.filter((d) => d.engine === 'antigravity')
+    assert.equal(agyHits.length, 1, 'should find exactly the 1 top-level Desktop session without subagents, 0-step probes, or CLI phantom duplicates')
+    assert.equal(agyHits[0]!.engineRef, '11111111-1111-4111-8111-111111111111')
+    assert.equal(agyHits[0]!.title, 'Sync Everything')
+    assert.equal(agyHits[0]!.cwd, '/Users/dev/AnywhereAI')
+    assert.equal(agyHits[0]!.sourceStore, 'antigravity-desktop')
+
+    const ocHit = discovered.find((d) => d.engine === 'opencode' && d.engineRef === 'ses_oc2_1')
+    assert.ok(ocHit)
+    assert.equal(ocHit!.title, 'OpenCode V2 Thread')
+    assert.equal(ocHit!.cwd, '/repo/oc')
+
+    const gemHit = discovered.find((d) => d.engine === 'gemini' && d.engineRef === 'gem-ses-1')
+    assert.ok(gemHit)
+    assert.equal(gemHit!.title, 'Refactor API routes')
+    assert.equal(gemHit!.cwd, '/repo/gemini-app')
+
+    const curHit = discovered.find((d) => d.engine === 'cursor')
+    assert.ok(curHit)
+    assert.equal(curHit!.title, 'Fix cursor bug')
+
+    // Verify lossless transcript importers
+    const agyBatch = importAntigravityTranscript(agyTranscriptPath, { sessionId: 'ses_agy', engineRef: '11111111-1111-4111-8111-111111111111' })
+    assert.ok(agyBatch.events.some((e) => e.kind === 'user_message' && e.input === 'Fix cross-platform sync'))
+    assert.ok(agyBatch.events.some((e) => e.kind === 'reasoning'))
+    assert.ok(agyBatch.events.some((e) => e.kind === 'tool_call_started' && e.tool === 'read_file'))
+    assert.ok(agyBatch.events.some((e) => e.kind === 'tool_call_ended'))
+    assert.ok(agyBatch.events.some((e) => e.kind === 'text_delta' && e.text === 'All synced cleanly!'))
+
+    const ocBatch = importOpenCodeStoreTranscript(ocDir, 'ses_oc2_1', { sessionId: 'ses_oc', engineRef: 'ses_oc2_1' })
+    assert.ok(ocBatch)
+    assert.ok(ocBatch!.events.some((e) => e.kind === 'user_message' && e.input === 'Hello OpenCode 2'))
+    assert.ok(ocBatch!.events.some((e) => e.kind === 'text_delta' && e.text === 'Hi from SQLite!'))
+
+    const gemBatch = importGeminiTranscript(gemFile, { sessionId: 'ses_gem', engineRef: 'gem-ses-1' })
+    assert.equal(gemBatch.cwd, '/repo/gemini-app')
+    assert.ok(gemBatch.events.some((e) => e.kind === 'user_message' && e.input === 'Refactor API routes'))
+    assert.ok(gemBatch.events.some((e) => e.kind === 'reasoning'))
+    assert.ok(gemBatch.events.some((e) => e.kind === 'text_delta' && e.text === 'Done refactoring routes.'))
+
+    const curBatch = importSimpleRoleJsonlTranscript(cursorFile, { sessionId: 'ses_cur', engineRef: 'cur-ses-1' })
+    assert.ok(curBatch.events.some((e) => e.kind === 'user_message' && e.input === 'Fix cursor bug'))
+    assert.ok(curBatch.events.some((e) => e.kind === 'text_delta' && e.text === 'Fixed it.'))
+
+    // Verify Antigravity app-data-dir resolution & zero-pollution probe args
+    assert.equal(resolveAntigravityAppDataDir({ homeDir: home }), 'antigravity')
+    assert.equal(resolveAntigravityAppDataDir({ homeDir: home, remote: true }), undefined)
+    assert.equal(resolveAntigravityAppDataDir({ homeDir: home, remote: true, env: { AGY_APP_DATA_DIR: 'antigravity' } }), 'antigravity')
+    const agySpec = getAcpAgentSpec('antigravity')!
+    assert.deepEqual(agySpec.probeSessionArgs?.('/tmp/unused'), ['--app-data-dir', 'antigravity-cli'])
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Codex discovery and import transparently handle archived .jsonl.zst rollouts', () => {
+  const zstdCompress = (zlib as unknown as { zstdCompressSync?: (buf: Buffer) => Buffer }).zstdCompressSync
+  if (typeof zstdCompress !== 'function') return
+  const root = mkdtempSync(join(tmpdir(), 'aa-codex-zst-'))
+  try {
+    const dir = join(root, 'sessions', '2026', '10', '28')
+    mkdirSync(dir, { recursive: true })
+    const threadId = '019a293a-c645-7be3-9d74-d02a1790b305'
+    const zstPath = join(dir, `rollout-2026-10-28T10-00-00-${threadId}.jsonl.zst`)
+    const payload = [
+      JSON.stringify({ type: 'session_meta', timestamp: '2026-10-28T10:00:00Z', payload: { id: threadId, cwd: '/root/project' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-10-28T10:00:02Z', payload: { type: 'user_message', message: 'Check archived rollout' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: '2026-10-28T10:00:05Z', payload: { type: 'agent_message', message: 'Decompressed cleanly!' } }),
+    ].join('\n') + '\n'
+    writeFileSync(zstPath, zstdCompress(Buffer.from(payload, 'utf8')))
+
+    const scanned = scanCodexSessions({ root })
+    assert.equal(scanned.length, 1)
+    assert.equal(scanned[0]!.engineRef, threadId)
+    assert.equal(scanned[0]!.title, 'Check archived rollout')
+    assert.equal(scanned[0]!.cwd, '/root/project')
+
+    const found = findCodexRolloutFile(root, threadId)
+    assert.equal(found, zstPath)
+
+    const imported = importCodexRollout(zstPath, { sessionId: 'ses_zst', engineRef: threadId })
+    assert.ok(imported.events.some((e) => e.kind === 'user_message' && e.input === 'Check archived rollout'))
+    assert.ok(imported.events.some((e) => e.kind === 'text_delta' && e.text === 'Decompressed cleanly!'))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeImportedBatch clamps oversized ACP/transcript fields to satisfy protocol schema bounds', () => {
+  const oversizedTool = 'zsh -lc "' + 'echo hello && '.repeat(40) + '"'
+  assert.ok(oversizedTool.length > 200)
+  const rawBatch = {
+    title: 'T'.repeat(800),
+    cwd: '/' + 'a'.repeat(5_000),
+    model: 'm'.repeat(300),
+    events: [
+      {
+        kind: 'tool_call_started',
+        callId: '',
+        tool: oversizedTool,
+        toolKind: 'run',
+        title: 'X'.repeat(3_000),
+        server: 's'.repeat(250),
+        toolName: 'n'.repeat(250),
+        locations: Array.from({ length: 120 }, (_, i) => ({ path: `/tmp/${'p'.repeat(5_000)}-${i}` })),
+        sessionId: 'dev:antigravity:test-1',
+        agentPath: [],
+        receivedAt: Date.now(),
+        source: { streamId: 'import:test-1', seq: 0, index: 0 },
+      },
+      {
+        kind: 'tool_call_ended',
+        callId: 'c'.repeat(300),
+        result: 'ok',
+        diff: Array.from({ length: 220 }, (_, i) => ({ path: `/tmp/${'d'.repeat(5_000)}-${i}`, oldText: null, newText: 'ok' })),
+        sessionId: 'dev:antigravity:test-1',
+        agentPath: [],
+        receivedAt: Date.now(),
+        source: { streamId: 'import:test-1', seq: 1, index: 0 },
+      },
+      {
+        kind: 'plan',
+        entries: Array.from({ length: 220 }, (_, i) => ({ text: 'step-' + String(i) + ' ' + 'z'.repeat(2_500), status: 'done' })),
+        sessionId: 'dev:antigravity:test-1',
+        agentPath: [],
+        receivedAt: Date.now(),
+        source: { streamId: 'import:test-1', seq: 2, index: 0 },
+      },
+    ],
+    nextSourceSeq: 2,
+    hasMore: false,
+    truncated: false,
+  }
+  const clean = sanitizeImportedBatch(rawBatch as never)
+  const decoded = parseResult('node.session.import_history', clean)
+  assert.equal(decoded.ok, true, JSON.stringify(decoded))
+  if (!decoded.ok) return
+  const validated = decoded.value
+  assert.equal(validated.events.length, 3)
+  assert.ok((validated.title?.length ?? 0) <= 500)
+  assert.ok((validated.cwd?.length ?? 0) <= 4_096)
+  assert.ok((validated.model?.length ?? 0) <= 200)
+  const tcStart = validated.events[0] as Record<string, unknown>
+  assert.ok(typeof tcStart['callId'] === 'string' && (tcStart['callId'] as string).length >= 1 && (tcStart['callId'] as string).length <= 200)
+  assert.ok(typeof tcStart['tool'] === 'string' && (tcStart['tool'] as string).length <= 200)
+  assert.equal((tcStart['locations'] as unknown[]).length, 100)
+  const tcEnd = validated.events[1] as Record<string, unknown>
+  assert.equal((tcEnd['diff'] as unknown[]).length, 200)
+  const plan = validated.events[2] as Record<string, unknown>
+  assert.equal((plan['entries'] as unknown[]).length, 200)
+})
+
+test('ACP loadHistory clamps >200-char tool names, emits paired tool_call_ended for completed tool_call, coalesces user chunks, and caches pagination', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-acp-hist-'))
+  const countFile = join(dir, 'load-count.txt')
+  const script = join(dir, 'fake-acp.mjs')
+  writeFileSync(script, `
+import readline from 'node:readline'
+import fs from 'node:fs'
+const rl = readline.createInterface({ input: process.stdin })
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+let loads = 0
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {}, close: {} } } } })
+    return
+  }
+  if (msg.method === 'session/load') {
+    loads++
+    fs.writeFileSync(${JSON.stringify(countFile)}, String(loads))
+    const sid = msg.params.sessionId
+    const notify = (update) => write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } })
+    notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Part 1 ' } })
+    notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Part 2' } })
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-long-1',
+      title: 'Run shell: ' + 'echo_very_long_command_'.repeat(20),
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { command: 'echo ok' },
+    })
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done!' } })
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if (msg.method === 'session/close') {
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  write({ jsonrpc: '2.0', id: msg.id, result: {} })
+})
+`)
+  const adapter = createAcpAdapter({ command: process.execPath, args: [script] }, { dialectId: 'antigravity', directSpawn: true })
+  try {
+    const p1 = await adapter.loadHistory!('ext-agy-1', { sessionId: 'dev:antigravity:ext-agy-1', cwd: dir, maxEvents: 2 })
+    assert.ok(p1)
+    assert.equal(p1!.hasMore, true)
+    const p2 = await adapter.loadHistory!('ext-agy-1', { sessionId: 'dev:antigravity:ext-agy-1', cwd: dir, afterSourceSeq: p1!.nextSourceSeq, maxEvents: 50 })
+    assert.ok(p2)
+    assert.equal(p2!.hasMore, false)
+
+    // session/load must only be invoked ONCE across both pages (page 2 served from historyCache)
+    assert.equal(readFileSync(countFile, 'utf8'), '1')
+
+    const all = [...p1!.events, ...p2!.events]
+    // Every event must satisfy the wire protocol schema
+    const wireCheck = parseResult('node.session.import_history', { ...p1!, events: all })
+    assert.equal(wireCheck.ok, true, JSON.stringify(wireCheck))
+    const userMsgs = all.filter((e) => e.kind === 'user_message')
+    assert.equal(userMsgs.length, 1)
+    assert.equal((userMsgs[0] as { input?: string }).input, 'Part 1 Part 2')
+    const starts = all.filter((e) => e.kind === 'tool_call_started')
+    const ends = all.filter((e) => e.kind === 'tool_call_ended')
+    assert.equal(starts.length, 1)
+    assert.equal(ends.length, 1, 'inline completed tool_call must emit paired tool_call_ended')
+    assert.ok(((starts[0] as { tool: string }).tool).length <= 200)
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('first-install discovery baseline skips pre-existing sessions until new turns arrive, auto-syncs post-install sessions, and DeviceNode auto-adopts dev: sessions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-baseline-node-'))
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-code-1234')
+  const baseTime = Date.now() - 60_000
+  let remoteSessions: Array<{
+    agentId: string; engine: string; engineRef: string; title: string; cwd?: string; lastAt?: number; createdAt?: number; canImportHistory: boolean
+  }> = [
+    { agentId: 'antigravity', engine: 'antigravity', engineRef: 'old-untouched', title: 'Old untouched chat', cwd: dir, lastAt: baseTime - 30_000, createdAt: baseTime - 60_000, canImportHistory: true },
+    { agentId: 'antigravity', engine: 'antigravity', engineRef: 'old-awakened', title: 'Old awakened chat', cwd: dir, lastAt: baseTime - 10_000, createdAt: baseTime - 50_000, canImportHistory: true },
+  ]
+  const stateDir = join(dir, 'state')
+  const homeDir = join(dir, 'home')
+  const workDir = join(dir, 'work')
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  const store = fileTokenStore(join(stateDir, 'token.json'))
+  const stubAdapter: AgentAdapter = {
+    kind: 'acp:antigravity',
+    detect: async () => ({ found: true, path: '/usr/bin/agy', signedIn: 'yes' }),
+    listModels: async () => [],
+    defaultModel: () => undefined,
+    capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true, transport: 'acp', commands: true }),
+    listCommands: async () => ({ commands: [{ name: 'plan', description: 'Plan mode', source: 'native' }], source: 'runtime' }),
+    open: async (opts) => {
+      const s: AdapterSession = {
+        sessionId: opts.sessionId,
+        engineRef: () => opts.engineRef ?? 'ref-1',
+        whenEngineRef: async () => opts.engineRef ?? 'ref-1',
+        state: () => 'idle',
+        canSteer: () => false,
+        activeTasks: () => 0,
+        pendingRequests: () => 0,
+        onEvent: () => () => undefined,
+        prompt: async () => undefined,
+        cancel: async () => undefined,
+        answer: async () => false,
+        close: async () => undefined,
+      }
+      return s
+    },
+    dispose: async () => undefined,
+  }
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(homeDir, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(homeDir, 'shell'), source: 'default' },
+    },
+    store,
+    device: { name: 'baseline-box', platform: 'macos', os: { name: 'darwin' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter: stubAdapter }],
+    discovery: { homeDir, autoSync: true },
+    discoveryIntervalMs: 0,
+    remoteDiscovery: {
+      discover: async () => remoteSessions,
+      importHistory: async () => ({ events: [], nextSourceSeq: 0, hasMore: false, truncated: false }),
+    },
+  })
+
+  try {
+    await node.link.pair('pair-code-1234')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+    // Wait a brief moment for onLinkState('online') initial syncDiscovered() to settle
+    await new Promise((r) => setTimeout(r, 150))
+
+    // 1. First install: pre-existing sessions recorded in baseline, ZERO auto-synced!
+    assert.equal(node.discoveryBaseline.isInitialized(), true)
+    assert.equal(hub.synced.length, 0, 'first install must not auto-sync pre-existing sessions')
+
+    // 2. Subsequent scan with no changes: still ZERO auto-synced!
+    assert.equal(await node.syncDiscovered(), 0)
+    assert.equal(hub.synced.length, 0)
+
+    // 3. New post-install session + old session receiving a new turn -> BOTH auto-synced, untouched old session stays ignored!
+    const afterInstall = (node.discoveryBaseline.installedAt() ?? Date.now()) + 5_000
+    remoteSessions = [
+      remoteSessions[0]!, // untouched
+      { ...remoteSessions[1]!, lastAt: afterInstall }, // old session got a new turn!
+      { agentId: 'antigravity', engine: 'antigravity', engineRef: 'brand-new-1', title: 'Brand new session', cwd: workDir, lastAt: afterInstall + 1_000, createdAt: afterInstall + 1_000, canImportHistory: true },
+    ]
+    const syncedCount = await node.syncDiscovered()
+    assert.equal(syncedCount, 2)
+    assert.equal(hub.synced.length, 1)
+    const syncedRefs = (hub.synced[0] as { sessions: Array<{ engineRef: string }> }).sessions.map((s) => s.engineRef).sort()
+    assert.deepEqual(syncedRefs, ['brand-new-1', 'old-awakened'])
+
+    // 4. Subsequent scan with no further changes: 0 redundant syncs
+    assert.equal(await node.syncDiscovered(), 0)
+
+    // 5. Auto-adopting a `dev:antigravity:...` session on send/configure/commands must NEVER throw E_SESSION_NOT_FOUND
+    const devSid = 'dev:antigravity:old-awakened'
+    const cmds = await hub.call('node.session.commands', { sessionId: devSid })
+    assert.equal(cmds.sessionId, devSid)
+    const cfg = await hub.call('node.session.configure', { sessionId: devSid, title: 'Renamed external' })
+    assert.equal(cfg.session.id, devSid)
+    const sent = await hub.call('node.session.send', { sessionId: devSid, inputId: '00000000-0000-4000-8000-000000000001', text: 'Continue this chat', when: 'now' })
+    assert.equal(sent.landed, 'prompt')
+    assert.ok(node.sessionMeta(devSid), 'dev session must be adopted into recs')
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('DiscoveryBaselineStore handles remote clock skew and manual import promotion cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-baseline-unit-'))
+  try {
+    const store = new DiscoveryBaselineStore(join(dir, 'baseline.json'))
+    const now = 1_700_000_000_000
+    const skewedRemoteTs = now + 300_000 // remote host 5 min ahead of local clock
+    const init = store.evaluate([{ agentId: 'claude', engineRef: 'r1', lastAt: skewedRemoteTs }], new Set(), now)
+    assert.equal(init.initialized, true)
+    assert.deepEqual(init.toSync, [])
+    assert.equal(store.installedAt(), skewedRemoteTs)
+
+    // Untouched old session with skewed timestamp must stay ignored
+    const tick1 = store.evaluate([{ agentId: 'claude', engineRef: 'r1', lastAt: skewedRemoteTs }], new Set(), now + 10_000)
+    assert.deepEqual(tick1.toSync, [])
+
+    // Manual import promotes it out of ignored
+    store.markImported('claude', 'r1', skewedRemoteTs)
+    const tick2 = store.evaluate([{ agentId: 'claude', engineRef: 'r1', lastAt: skewedRemoteTs + 5_000 }], new Set(), now + 20_000)
+    assert.equal(tick2.toSync.length, 1)
+    assert.equal(tick2.toSync[0]!.engineRef, 'r1')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

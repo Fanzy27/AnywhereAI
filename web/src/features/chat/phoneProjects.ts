@@ -2,7 +2,7 @@
  * Pure helpers for mobile (<720px) chat list, 3-way filter, project rows & push-nav Level 2 Project Detail (Feature 23).
  * Zero React dependencies — unit-tested directly by `web/test/projects-m5.test.ts`.
  */
-import type { Agent, ProjectView, Session } from '../../data/types'
+import type { Agent, Device, ProjectView, Session } from '../../data/types'
 import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
 import { computeProjectSidebarModel } from './projectSidebar'
 import { isNonNormalPrivacy } from './sessionPreview'
@@ -34,11 +34,30 @@ export interface PhoneProjectAction {
   danger?: boolean
 }
 
-/** Sort avatar rail agents: `super` (Anywhere) first, then global `server-bot`s, then device CLIs/device-bots. */
-export function sortPhoneRailAgents<T extends Pick<Agent, 'kind' | 'name'>>(agents: readonly T[]): T[] {
+/** Sort avatar rail agents: `super` (Anywhere) first, then global `server-bot`s, then device agents grouped by device. */
+export function sortPhoneRailAgents<T extends Pick<Agent, 'kind' | 'name'> & { deviceId?: string | null; deviceName?: string | null }>(agents: readonly T[]): T[] {
   const rank = (kind: Agent['kind']): number =>
     kind === 'super' ? 0 : kind === 'server-bot' ? 1 : kind === 'device-bot' ? 2 : 3
-  return [...agents].sort((a, b) => rank(a.kind) - rank(b.kind))
+  return [...agents].sort((a, b) => {
+    const r = rank(a.kind) - rank(b.kind)
+    if (r !== 0) return r
+    const da = (a.deviceName ?? a.deviceId ?? '').trim()
+    const db = (b.deviceName ?? b.deviceId ?? '').trim()
+    if (da !== db) return da.localeCompare(db)
+    return 0
+  })
+}
+
+/** Human-readable device label for a device-bound agent (empty for global Chief / server-bots). */
+export function agentDeviceLabel(
+  agent: Pick<Agent, 'id' | 'kind' | 'deviceId' | 'deviceName'>,
+  devices: readonly Pick<Device, 'id' | 'name'>[],
+): string {
+  if (agent.kind === 'super' || agent.kind === 'server-bot') return ''
+  const dev = (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined)
+    ?? devices.find((d) => agent.id.startsWith(d.id + ':'))
+  const raw = (dev?.name ?? agent.deviceName ?? (agent.deviceId ? agent.deviceId.replace(/^dev_/, '') : '')).trim()
+  return raw
 }
 
 function findBotAgent(project: ProjectView, agents: readonly Agent[]): Agent | undefined {
@@ -64,13 +83,14 @@ export function computePhoneChatListModel(opts: {
   projects: readonly ProjectView[]
   sessions: readonly Session[]
   agents: readonly Agent[]
+  devices?: readonly Pick<Device, 'id' | 'name'>[]
   filter: PhoneFilterMode
   query: string
   previews: Record<string, string>
   projectBotIds?: ReadonlySet<string>
   translateTitle: (rawTitle: string) => string
 }): PhoneChatListModel {
-  const { projects, sessions, agents, filter, query, previews, projectBotIds, translateTitle } = opts
+  const { projects, sessions, agents, devices = [], filter, query, previews, projectBotIds, translateTitle } = opts
   const needle = query.trim().toLowerCase()
   const model = computeProjectSidebarModel({
     projects,
@@ -120,7 +140,10 @@ export function computePhoneChatListModel(opts: {
     ? allStandalone.filter((s) => {
         const title = translateTitle(s.title).toLowerCase()
         const prev = isNonNormalPrivacy(s.privacy) ? '' : (previews[s.id] ?? '').toLowerCase()
-        return title.includes(needle) || prev.includes(needle)
+        const agent = agents.find((a) => a.id === s.agentId)
+        const agentName = (agent?.name ?? '').toLowerCase()
+        const devLabel = agent ? agentDeviceLabel(agent, devices).toLowerCase() : ''
+        return title.includes(needle) || prev.includes(needle) || agentName.includes(needle) || devLabel.includes(needle)
       })
     : allStandalone
 

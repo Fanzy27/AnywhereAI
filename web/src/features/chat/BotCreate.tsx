@@ -6,10 +6,15 @@
  * to “inherit”. Submit = `POST /api/v1/bots`; the caller refreshes the live agents/sessions and we enter the returned
  * session. A failure is shown with its exact hub error code (§6.1).
  *
- * Tab 2 添加本机 Agent — lists what each device already declares (`useLiveAgents`) with kind/state, and explains that a
- * CLI appears here once it is installed/signed in on that device. Installing is Settings › Agents, not this dialog.
+ * Tab 2 添加本机 Agent — scans local CLIs / ACP agents on THIS desktop machine and connects checked ones.
+ *
+ * Tab 3 添加远程 Agent — connects CLI / ACP agents on a remote SSH host via THIS computer's SSH stdio relay
+ * (registered as its own device in AnywhereAI).
+ *
+ * Plus a direct quick-action in the top bar to open External Session Import (`ImportSessionModal`).
  */
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Download } from 'lucide-react'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
@@ -18,25 +23,29 @@ import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
 import { BotAvatarPicker, BrandIcon, Button, Overlay, Pill, Segmented, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
 import { ChevronDown, Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { useLiveAgents } from '../live/useLive'
+import { useLiveAgents, useLiveDevices } from '../live/useLive'
 import { errText } from '../live/errors'
 import { getMcpStore, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { setupValue, type ScanAgent } from '../../lib/setup'
+import { SshRelayForm } from './SshRelayForm'
 import './chat-ext.css'
 
-type Tab = 'create' | 'add'
+type Tab = 'create' | 'add' | 'remote'
 
-export function BotCreate({ open, onClose, go, onCreated }: {
+export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
   open: boolean
   onClose: () => void
   go: PageProps['go']
   /** Refresh the chat page's live agents/sessions after a create (awaited before navigating into the new session). */
   onCreated?: () => void | Promise<void>
+  /** Open the external Agent session importer directly from this modal. */
+  onImportSessions?: () => void
 }) {
   const t = useT()
   const { toast } = useStore()
   const agents = useLiveAgents()
+  const devices = useLiveDevices()
   const [tab, setTab] = useState<Tab>('create')
   const [name, setName] = useState('')
   const [role, setRole] = useState('')
@@ -136,7 +145,7 @@ export function BotCreate({ open, onClose, go, onCreated }: {
     } catch (e) {
       // §6.1: a failed create shows the concrete hub error code, next to the human-readable reason when we have one.
       const code = isApiError(e) ? e.code : 'E_NETWORK'
-      setError(`${t('chat.bot.failed', { code })} · ${errText(t, code)}`)
+      setError(`${t('chat.bot.failed', { code })} · ${errText(t, code, isApiError(e) ? e.details : undefined, isApiError(e) ? e.message : undefined)}`)
     } finally { setBusy(false) }
   }
 
@@ -145,10 +154,24 @@ export function BotCreate({ open, onClose, go, onCreated }: {
   return (
     <Overlay open={open} onClose={onClose} title={t('chat.bot.title')} wide>
       <div className="stack gap-4">
-        <Segmented value={tab} onChange={setTab} label={t('chat.bot.title')} options={[
-          { value: 'create', label: t('chat.bot.tab.create') },
-          { value: 'add', label: t('chat.bot.tab.add') },
-        ]} />
+        <div className="chat-bot-bar">
+          <Segmented value={tab} onChange={setTab} label={t('chat.bot.title')} options={[
+            { value: 'create', label: t('chat.bot.tab.create') },
+            { value: 'add', label: t('chat.bot.tab.add') },
+            { value: 'remote', label: t('chat.bot.tab.remote') },
+          ]} />
+          {onImportSessions && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              icon={Download}
+              onClick={() => { onClose(); onImportSessions() }}
+            >
+              {t('chat.import.open')}
+            </Button>
+          )}
+        </div>
         {tab === 'create' ? (
           <form className="chat-bot-form" onSubmit={create}>
             <div className="chat-bot-field">
@@ -225,13 +248,13 @@ export function BotCreate({ open, onClose, go, onCreated }: {
               <Button variant="primary" type="submit" disabled={!name.trim() || busy}>{busy ? t('chat.bot.creating') : t('chat.bot.create')}</Button>
             </div>
           </form>
-        ) : (
+        ) : tab === 'add' ? (
           <div className="chat-bot-form">
             <p className="chat-bot-hint">{t('chat.bot.addAgent.hint')}</p>
             {!window.aaSetup ? <p className="chat-bot-hint">{t('chat.bot.addAgent.unavailable')}</p> : (
               <>
                 <div className="chat-bot-actions" style={{ justifyContent: 'flex-start', marginTop: 0 }}>
-                  <Button variant="ghost" size="sm" disabled={scanBusy || connecting} onClick={() => void scanLocal()}>{scanBusy ? t('chat.bot.addAgent.scanning') : t('chat.bot.addAgent.rescan')}</Button>
+                  <Button variant="secondary" size="sm" disabled={scanBusy || connecting} onClick={() => void scanLocal()}>{scanBusy ? t('chat.bot.addAgent.scanning') : t('chat.bot.addAgent.rescan')}</Button>
                 </div>
                 {scanError && <p className="chat-bot-error" role="alert">{errText(t, scanError)}</p>}
                 {!scanBusy && scan.length === 0 && <p className="chat-bot-hint">{t('chat.bot.addAgent.nothing')}</p>}
@@ -251,12 +274,24 @@ export function BotCreate({ open, onClose, go, onCreated }: {
                   })}
                 </ul>
                 <div className="chat-bot-actions">
+                  <Button variant="ghost" style={{ marginRight: 'auto' }} onClick={() => { onClose(); go('settings', 'agents') }}>{t('chat.bot.addAgent.settings')}</Button>
+                  <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
                   <Button variant="primary" disabled={connecting || chosen.length === 0} onClick={() => void connectChosen()}>{connecting ? t('chat.bot.addAgent.connecting') : t('chat.bot.addAgent.connect', { n: chosen.length })}</Button>
-                  <Button variant="ghost" onClick={() => { onClose(); go('settings', 'agents') }}>{t('chat.bot.addAgent.settings')}</Button>
                 </div>
               </>
             )}
           </div>
+        ) : (
+          <SshRelayForm
+            active={open && tab === 'remote'}
+            onCancel={onClose}
+            onOpenDevices={() => { onClose(); go('settings', 'devices') }}
+            onConnected={async () => {
+              await Promise.all([devices.refresh(), agents.refresh()]).catch(() => undefined)
+              try { await onCreated?.() } catch { /* live hooks catch up */ }
+              onClose()
+            }}
+          />
         )}
       </div>
     </Overlay>

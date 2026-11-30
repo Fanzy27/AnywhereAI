@@ -179,17 +179,20 @@ describe('@anywhereai/protocol project mechanism schemas', () => {
     }
   })
 
-  test('isSuperAgentEligibleForMcp excludes Project Bots via role, projectId, or projectBotIds', () => {
+  test('isSuperAgentEligibleForMcp allows Project Bots while still excluding built-in workers & CLIs', () => {
     assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-user-1', kind: 'server-bot', name: 'Release Bot' }), true)
-    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-1', kind: 'server-bot', role: 'project-bot', name: 'App 管家' }), false)
-    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-2', kind: 'server-bot', role: '项目管家', name: 'App 管家' }), false)
-    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-3', kind: 'server-bot', projectId: 'prj_1' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-1', kind: 'server-bot', role: 'project-bot', name: 'App 管家' }), true)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-2', kind: 'server-bot', role: '项目管家', name: 'App 管家' }), true)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'bot-prj-3', kind: 'server-bot', projectId: 'prj_1' }), true)
     assert.equal(
       isSuperAgentEligibleForMcp(
         { id: 'bot-prj-4', kind: 'server-bot', name: 'App 管家' },
         { projectBotIds: ['bot-prj-4'] },
       ),
-      false,
+      true,
     )
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'ag_monitor', kind: 'server-bot', projectId: 'prj_1' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'ag_reporter', kind: 'server-bot', role: 'project-bot' }), false)
+    assert.equal(isSuperAgentEligibleForMcp({ id: 'claude', kind: 'cli', projectId: 'prj_1' }), false)
   })
 })

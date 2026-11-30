@@ -1024,13 +1024,13 @@ await ok('chat receipts: observer-mirrored doc writes are hidden, explicit doc t
   assert.deepEqual(tr.nodes.filter((n) => n.k === 'doc').map((n) => n.path), ['notes/explicit'])
 })
 await ok('hub-event injections parse into activity items (session, type, payload, model hint)', () => {
-  const text = '[Anywhere hub event]\n- turn_done: sessionId=ses_SlCzns3ap2fxcNt2 deviceId=dev_demo000000000001 · Delivery chief-asktest completed (done) · 连通性测试完成\nCheck with agent_digest / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.'
+  const text = '[Anywhere hub event]\n- turn_done: sessionId=ses_SlCzns3ap2fxcNt2 deviceId=dev_xxxxxxxxxxxxxxxx · Delivery chief-asktest completed (done) · 连通性测试完成\nCheck with agent_digest / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.'
   const parsed = HUB.parseHubEvent(text)
   assert.equal(parsed.count, 1)
   assert.equal(parsed.items.length, 1)
   assert.equal(parsed.items[0].type, 'turn_done')
   assert.equal(parsed.items[0].sessionId, 'ses_SlCzns3ap2fxcNt2')
-  assert.equal(parsed.items[0].deviceId, 'dev_demo000000000001')
+  assert.equal(parsed.items[0].deviceId, 'dev_xxxxxxxxxxxxxxxx')
   assert.ok(parsed.items[0].text.includes('连通性测试完成'))
   assert.ok(parsed.hint.includes('agent_digest'), 'the model-facing instruction is kept as a hint, not the title')
   assert.equal(HUB.hubSessionId(parsed), 'ses_SlCzns3ap2fxcNt2')

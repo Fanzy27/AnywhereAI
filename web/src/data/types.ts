@@ -199,5 +199,6 @@ export interface McpEligibleAgent {
   deviceName?: string
   online: boolean
   role?: string
+  projectId?: string
   sessionId?: string
 }

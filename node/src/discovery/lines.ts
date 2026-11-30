@@ -1,7 +1,30 @@
-/** Tolerant JSONL reading: head + tail windows only, malformed lines counted and skipped. Own work. */
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+/** Tolerant JSONL reading: head + tail windows only (including `.jsonl.zst` zstd archives), malformed lines counted and skipped. Own work. */
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
+import * as zlib from 'node:zlib'
 
 export interface JsonlWindow { head: unknown[]; tail: unknown[]; skipped: number; size: number }
+
+const MAX_ZST_READ_BYTES = 24 * 1024 * 1024
+
+/** Read a plain UTF-8 text file or a `.zst` zstd-compressed file into a bounded UTF-8 string. */
+export function readPossiblyZstText(file: string, maxBytes = MAX_ZST_READ_BYTES): { text: string; truncated: boolean } {
+  if (file.toLowerCase().endsWith('.zst')) {
+    const zstdDecompress = (zlib as unknown as { zstdDecompressSync?: (buf: Buffer) => Buffer }).zstdDecompressSync
+    if (typeof zstdDecompress !== 'function') return { text: '', truncated: false }
+    const compressed = readFileSync(file)
+    if (compressed.length > maxBytes) return { text: '', truncated: true }
+    const decompressed = zstdDecompress(compressed)
+    if (decompressed.length <= maxBytes) {
+      return { text: decompressed.toString('utf8'), truncated: false }
+    }
+    return { text: decompressed.subarray(decompressed.length - maxBytes).toString('utf8'), truncated: true }
+  }
+  const buf = readFileSync(file)
+  if (buf.length <= maxBytes) {
+    return { text: buf.toString('utf8'), truncated: false }
+  }
+  return { text: buf.subarray(buf.length - maxBytes).toString('utf8'), truncated: true }
+}
 
 function readRange(fd: number, start: number, length: number): string {
   const buf = Buffer.alloc(length)
@@ -22,8 +45,26 @@ function parseLines(text: string, dropFirst: boolean, dropLast: boolean, out: un
   return skipped
 }
 
-/** Read the first `headBytes` and the last `tailBytes` of a JSONL file (partial first/last lines of a window are dropped). */
+/** Read the first `headBytes` and the last `tailBytes` of a JSONL (or `.jsonl.zst`) file (partial first/last lines of a window are dropped). */
 export function readJsonlWindow(file: string, headBytes = 65_536, tailBytes = 65_536): JsonlWindow {
+  if (file.toLowerCase().endsWith('.zst')) {
+    try {
+      const { text } = readPossiblyZstText(file, MAX_ZST_READ_BYTES)
+      const head: unknown[] = []
+      const tail: unknown[] = []
+      const size = Buffer.byteLength(text, 'utf8')
+      if (size <= headBytes + tailBytes) {
+        const skipped = parseLines(text, false, false, head)
+        return { head, tail: [], skipped, size }
+      }
+      const buf = Buffer.from(text, 'utf8')
+      let skipped = parseLines(buf.subarray(0, headBytes).toString('utf8'), false, true, head)
+      skipped += parseLines(buf.subarray(buf.length - tailBytes).toString('utf8'), true, false, tail)
+      return { head, tail, skipped, size }
+    } catch {
+      return { head: [], tail: [], skipped: 0, size: 0 }
+    }
+  }
   const fd = openSync(file, 'r')
   try {
     const size = fstatSync(fd).size

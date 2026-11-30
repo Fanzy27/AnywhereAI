@@ -1,4 +1,4 @@
-// One-shot reproduction against the REAL hub (https://<your-server>) in isolated headless Chrome.
+// One-shot reproduction against a REAL hub (set AA_BASE, e.g. https://<your-server>) in isolated headless Chrome.
 // Credentials come from AA_HUB_TOKEN (issued client token); nothing is printed, no user profile is touched.
 import { createRequire } from 'node:module'
 import { createServer, request as httpRequest } from 'node:http'
@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs'
 import { join, extname } from 'node:path'
 import assert from 'node:assert/strict'
 const { chromium } = createRequire(process.env.AA_BROWSER_TOOLS_MANIFEST)('playwright-core')
-const remote = process.env.AA_BASE ?? 'https://<your-server>'
+const remote = process.env.AA_BASE
+assert.ok(remote, 'AA_BASE missing (https://<your-server>)')
 const webDist = join(import.meta.dirname, '..', 'desktop', 'dist', 'mac-arm64', 'AnywhereAI.app', 'Contents', 'Resources', 'web')
 const token = process.env.AA_HUB_TOKEN
 assert.ok(token && token.length > 20, 'AA_HUB_TOKEN missing')

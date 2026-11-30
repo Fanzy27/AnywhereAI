@@ -11,6 +11,8 @@ import type { Log } from '../util/logger.ts'
 import { DigestService, type EntryEvent } from '../digest/service.ts'
 import type { Summarizer } from '../digest/summarize.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
+import type { EmbeddingClient } from '../docs/embeddings.ts'
+import type { SecretVault } from '../sources/secrets.ts'
 import { MessageLedger } from './ledger.ts'
 import { TaskService } from './tasks.ts'
 import { ChiefEvents } from './events.ts'
@@ -46,7 +48,7 @@ export class ChiefService {
   private readonly wakeJobs = new Set<Promise<void>>()
   private readonly now: () => number
 
-  constructor(o: { hub: Hub; cfg: Config; log: Log; tokenize?: Tokenizer | undefined; summarizer?: Summarizer | undefined; now?: (() => number) | undefined }) {
+  constructor(o: { hub: Hub; cfg: Config; log: Log; tokenize?: Tokenizer | undefined; summarizer?: Summarizer | undefined; embedder?: EmbeddingClient | undefined; vault?: SecretVault | undefined; llmFetch?: typeof fetch | undefined; now?: (() => number) | undefined }) {
     this.hub = o.hub; this.cfg = o.cfg; this.log = o.log; this.now = o.now ?? Date.now
     this.events = new ChiefEvents({ now: this.now, ...(o.hub.sseReplay ? { replay: o.hub.sseReplay } : {}) })
     this.proactivity = new ProactivitySettings(o.hub.db, o.log, this.now)
@@ -73,6 +75,7 @@ export class ChiefService {
     this.tasks = new TaskService(o.hub.db, this.now)
     this.digest = new DigestService({
       db: o.hub.db, log: o.log, store: o.hub.store, tokenize: o.tokenize, summarizer: o.summarizer, now: o.now,
+      cfg: o.cfg, vault: o.vault, embedder: o.embedder, pgvectorEnabled: o.cfg.AA_PGVECTOR, llmFetch: o.llmFetch,
       offlineSince: (id) => o.hub.offlineSinceOf(id), offlineDegradedMs: o.cfg.AA_DIGEST_OFFLINE_DEGRADED_MIN * 60_000,
       onEntry: (e) => this.onEntry(e),
       callDevice: (deviceId, params) => o.hub.callDevice(deviceId, 'node.session.digest_pull', params, 30_000),
@@ -102,7 +105,7 @@ export class ChiefService {
     for (const off of this.offs) off()
     this.offs = []
     await Promise.allSettled([...this.deviceJobs])
-    await this.digest.idle()
+    await this.digest.flushAi()
     await Promise.allSettled([...this.receiptJobs])
     await Promise.allSettled([...this.wakeJobs])
     await this.events.flush()

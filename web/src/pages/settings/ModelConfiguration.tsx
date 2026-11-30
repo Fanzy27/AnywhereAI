@@ -405,7 +405,7 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
   )
 }
 
-export function ModelConfiguration() {
+export function ModelConfiguration({ onConfigured }: { onConfigured?: () => void } = {}) {
   const t = useT()
   const bridge = window.aaSetup
   const [configured, setConfigured] = useState(false)
@@ -422,7 +422,10 @@ export function ModelConfiguration() {
           <ModelApiForm
             idPrefix="settings-api"
             onStatusLoaded={(s) => setConfigured(s.configured)}
-            onConfigured={() => setConfigured(true)}
+            onConfigured={() => {
+              setConfigured(true)
+              onConfigured?.()
+            }}
           />
         </div>
       </div>

@@ -405,7 +405,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
             return {
               testingIds,
               testResultsById: { ...s.testResultsById, [id]: res },
-              ...(prevDetail
+              ...(prevDetail && res?.server
                 ? {
                     detailsById: {
                       ...s.detailsById,
@@ -415,7 +415,7 @@ export function createMcpStore(deps: McpStoreDeps): StoreApi<McpStoreState> {
                 : {}),
             }
           })
-          syncSummaryInList(res.server)
+          if (res?.server) syncSummaryInList(res.server)
           return res
         } catch (e) {
           set((s) => {

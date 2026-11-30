@@ -79,7 +79,7 @@ test('MCP pure helpers in web match @anywhereai/protocol contracts exactly', asy
   }
 })
 
-test('mapMcpEligibleAgents & mcpWireAgentId preserve raw agentId and exclude built-ins/project bots', async () => {
+test('mapMcpEligibleAgents & mcpWireAgentId preserve raw agentId, include Project Bots, and exclude built-ins/CLIs', async () => {
   const mappers = await loadTs<typeof import('../src/lib/api/mappers.ts')>('../src/lib/api/mappers.ts')
   assert.equal(mappers.mcpWireAgentId({ id: 'dev_1:ag_bot_9', deviceId: 'dev_1' }), 'ag_bot_9')
   assert.equal(mappers.mcpWireAgentId({ id: 'chief', deviceId: null }), 'chief')
@@ -97,11 +97,14 @@ test('mapMcpEligibleAgents & mcpWireAgentId preserve raw agentId and exclude bui
     'ag_custom_mon',
   )
 
-  assert.equal(mapped.length, 2)
+  assert.equal(mapped.length, 3)
   assert.equal(mapped[0]!.id, 'chief')
   assert.equal(mapped[0]!.uiId, 'dev_1:chief')
   assert.equal(mapped[1]!.id, 'ag_bot_2')
   assert.equal(mapped[1]!.uiId, 'dev_1:ag_bot_2')
+  assert.equal(mapped[2]!.id, 'ag_proj')
+  assert.equal(mapped[2]!.uiId, 'dev_1:ag_proj')
+  assert.equal(mapped[2]!.projectId, 'proj_1')
 })
 
 test('mcpApi wraps endpoints, timeouts, waitOAuth retries:0, and propagates ApiError details to errText', async () => {

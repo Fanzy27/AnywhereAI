@@ -105,7 +105,7 @@ export default function Page({ param, go }: PageProps) {
   const hubOn = useLiveMode()
   const noticeUnread = useNotificationUnread()
 
-  const phoneShell = typeof window !== 'undefined' && typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative
+  const phoneShell = typeof window !== 'undefined' && (Boolean(window.Capacitor?.isNativePlatform?.()) || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !window.aaNative))
   const closeWizard = prefs.onboardingDone ? () => go('settings') : undefined
   if (param === 'onboarding') return phoneShell ? <MobileOnboarding go={go} onClose={closeWizard} /> : <Onboarding go={go} onPause={closeWizard} />
 

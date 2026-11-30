@@ -11,7 +11,7 @@ import {
   SlashCommandDeclSchema,
 } from '@anywhereai/protocol'
 // @ts-expect-error production runtime is plain ESM
-import { DEFAULT_DSH_MODES, executeDshCommand, listDshCommands, listDshSkills, mapDshCommandToDecl, parseSlashInput, readPlanState, resolveConfigureTargetSessionId, sanitizeAgentModes, sanitizeSlashCommands, setPlanState } from '../runtime/host-commands.mjs'
+import { applyDshMode, DEFAULT_DSH_MODES, executeDshCommand, listDshCommands, listDshSkills, mapDshCommandToDecl, parseSlashInput, readDshModes, readDshModeState, readPlanState, resolveConfigureTargetSessionId, sanitizeAgentModes, sanitizeSlashCommands, setPlanState } from '../runtime/host-commands.mjs'
 
 function makeFakeDshHarness({ cwd, dshHome, agentsHome }: { cwd: string; dshHome: string; agentsHome: string }) {
   const scopeKey = { preset: 'standard' }
@@ -523,4 +523,88 @@ test('host.mjs configure resolves targetSessionId from selectedBot when unbound,
 
   const ordSrc = readFileSync(new URL('../runtime/ordinary-host.mjs', import.meta.url), 'utf8')
   assert.match(ordSrc, /setSandboxMode\(agent\.session,sbMode\)\s*out=\{\.\.\.out,permissionMode:p\.permissionMode,hotSwitched:true\}/)
+})
+
+test('DSH permissionPresets exposes native read-only / workspace-write / danger-full-access + plan and enforces lockPermissions', async () => {
+  let activePlan = false
+  let currentPreset = 'workspace-write'
+  const appliedCalls: Array<{ name: string; policy: string }> = []
+  const approvalCalls: string[] = []
+  const policyByPreset: Record<string, string> = {
+    'read-only': 'ask',
+    'workspace-write': 'ask',
+    'danger-full-access': 'never',
+  }
+  const permissionPresetsSvc = {
+    names: ['read-only', 'workspace-write', 'danger-full-access'],
+    catalog() {
+      return {
+        options: [
+          { value: 'read-only', name: 'read-only' },
+          { value: 'workspace-write', name: 'workspace-write', description: 'Write inside workspace' },
+          { value: 'danger-full-access', name: 'danger-full-access', description: 'Full access' },
+        ],
+        defaultPreset: 'workspace-write',
+      }
+    },
+    current() {
+      return currentPreset
+    },
+    apply(_session: unknown, name: string, setApproval: (policy: string) => void) {
+      currentPreset = name
+      const policy = policyByPreset[name] ?? 'ask'
+      setApproval(policy)
+      appliedCalls.push({ name, policy })
+    },
+  }
+  const planModeSvc = {
+    get: () => ({ active: activePlan }),
+    set: (_agent: unknown, active: boolean) => {
+      activePlan = active
+      return 'committed'
+    },
+  }
+  const approvalSvc = {
+    setPolicy: (_agent: unknown, policy: string) => {
+      approvalCalls.push(policy)
+    },
+  }
+  const liveAgent = { id: 'chief-1', cwd: '/tmp', session: { id: 'chief-s1', header: { cwd: '/tmp' } } }
+  const ctx = {
+    get(name: string) {
+      if (name === 'permissionPresets') return permissionPresetsSvc
+      if (name === 'planMode') return planModeSvc
+      if (name === 'approval') return approvalSvc
+      if (name === 'agents') return { get: (id: string) => (id === 'chief-s1' ? liveAgent : undefined) }
+      if (name === 'commands') return { list: () => [{ definitionId: '@deepseek-ai/dsh-permission-presets', name: 'permission', description: 'Switch preset' }], find: () => undefined }
+      return undefined
+    },
+  }
+
+  // 1. Unlocked Chief / Ordinary DSH exposes all native permissionPresets + plan
+  const modes = readDshModes(ctx, liveAgent)
+  assert.deepEqual(modes.map((m: any) => m.id), ['read-only', 'workspace-write', 'danger-full-access', 'plan'])
+  assert.equal(readDshModeState(ctx, liveAgent)?.modeId, 'workspace-write')
+
+  // 2. Switching to danger-full-access updates preset & approval policy natively
+  const fullRes = applyDshMode(ctx, liveAgent, { modeId: 'danger-full-access' })
+  assert.equal(fullRes?.planMode, false)
+  assert.equal(fullRes?.modeId, 'danger-full-access')
+  assert.equal(fullRes?.hotSwitched, true)
+  assert.deepEqual(appliedCalls.at(-1), { name: 'danger-full-access', policy: 'never' })
+  assert.equal(approvalCalls.at(-1), 'never')
+
+  // 3. Entering plan mode overrides active modeId to 'plan', exiting restores 'danger-full-access'
+  const planOn = applyDshMode(ctx, liveAgent, { modeId: 'plan' })
+  assert.equal(planOn?.planMode, true)
+  assert.equal(planOn?.modeId, 'plan')
+  const planOff = applyDshMode(ctx, liveAgent, { planMode: false })
+  assert.equal(planOff?.planMode, false)
+  assert.equal(planOff?.modeId, 'danger-full-access')
+
+  // 4. Policy-locked bot (Monitor / Reporter / Project Bot) hides presets, filters /permission, and rejects preset switch
+  const lockedList = await listDshCommands({ ctx, sessionId: 'chief-s1', isBotChat: true, lockPermissions: true })
+  assert.deepEqual(lockedList.modes.map((m: any) => m.id), ['default', 'plan'])
+  assert.equal(lockedList.commands.some((c: any) => c.name === 'permission'), false)
+  assert.throws(() => applyDshMode(ctx, liveAgent, { modeId: 'danger-full-access' }, { lockPermissions: true }), (e: any) => e.code === 'E_FORBIDDEN')
 })

@@ -9,8 +9,24 @@ import { LIMITS } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import { truncateText } from '../digest/summarize.ts'
 
+/** L0 hot-pulse board cap: max unfolded hot/warm sessions injected per turn into Chief. */
+export const SUPER_AGENT_BOARD_MAX_SESSIONS = 8
+/** L1 index cap: max session summary cards returned per Super Agent list/board call (`agent_digest`, `agent_sessions`, `project_sessions`, `project_board`). */
+export const SUPER_AGENT_MAX_SESSION_DIGESTS = 10
+/** Topic / hybrid-search cap: max matched sessions × max hit snippets per session (prevents N×M blowups). */
+export const SUPER_AGENT_TOPIC_MAX_SESSIONS = 5
+export const SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION = 2
+/** L2 single-session drill-down cap: recent turn summaries returned alongside compressed history prefix. */
+export const SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES = 10
+/** L1 short one-sentence summary cap per session card. */
+export const SUPER_AGENT_BRIEF_MAX_CHARS = 150
+/** Dormant sessions older than 7 days without active work/tasks are excluded from L0 default board (still searchable via FTS/hybrid). */
+export const SUPER_AGENT_WARM_WINDOW_MS = 7 * 24 * 3_600_000
+
 export interface BoardOpts {
   maxChars?: number
+  /** Hard cap on unfolded hot/warm session summary lines shown on the L0 board (default: `SUPER_AGENT_BOARD_MAX_SESSIONS = 8`). */
+  maxSessions?: number
   now?: number
   /** live presence; without it the roster shows devices without an online flag */
   isOnline?: (deviceId: string) => boolean
@@ -44,9 +60,9 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id LIMIT 50`)).rows
   const sessions = (await db.query<{
     id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; privacy: string; task_id: string | null; project_id: string | null; last_at: number; pending_requests: string[]
-    live_query: string | null; live_since: number | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
+    live_query: string | null; live_since: number | null; brief_summary: string | null; query_summary: string | null; reply_summary: string | null; outcome: string | null
   }>(
-    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.project_id, s.last_at, s.pending_requests, h.live_query, h.live_since,
+    `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.privacy, s.task_id, s.project_id, s.last_at, s.pending_requests, h.live_query, h.live_since, h.brief_summary,
             e.query_summary, e.reply_summary, e.outcome
        FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
        LEFT JOIN LATERAL (SELECT query_summary, reply_summary, outcome FROM session_digest_entry WHERE session_id = s.id ORDER BY turn DESC LIMIT 1) e ON true
@@ -128,7 +144,8 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     if (density === 'minimal') return `${base}${s.task_id ? ` · task=${s.task_id}` : ''}`
     const q = s.state === 'running' ? s.live_query ?? s.query_summary : s.query_summary
     if (density === 'compact') return `${base}${q ? ` · 「${truncateText(q, 28)}」` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
-    return `${base}${q ? ` · 「${truncateText(q, 36)}」` : ''}${s.reply_summary && s.state !== 'running' ? ` · last: ${truncateText(s.reply_summary, 60)}` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
+    const lastText = s.brief_summary?.trim() || s.reply_summary
+    return `${base}${q ? ` · 「${truncateText(q, 36)}」` : ''}${lastText && s.state !== 'running' ? ` · last: ${truncateText(lastText, 64)}` : ''}${s.task_id ? ` · task=${s.task_id}` : ''}`
   }
 
   const headText = head.join('\n')
@@ -168,15 +185,20 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     }
   }
 
-  const sessionSectionHeader = managedProjects.length > 0 && unfolded.length > 0
+  const maxSessions = Math.max(1, o.maxSessions ?? SUPER_AGENT_BOARD_MAX_SESSIONS)
+  // L0 hot/warm gate: dormant sessions older than 7 days with no active work or task stay searchable via agent_digest(topic=...) instead of crowding L0.
+  const isHotOrWarm = (s: (typeof sessions)[number]): boolean =>
+    s.state === 'running' || s.state === 'waiting_user' || Boolean(s.task_id) || (now - s.last_at < SUPER_AGENT_WARM_WINDOW_MS)
+  const visible = unfolded.filter(isHotOrWarm).slice(0, maxSessions)
+  const sessionSectionHeader = managedProjects.length > 0 && visible.length > 0
     ? '== Sessions (Plain Projects without Bot + Standalone) =='
     : undefined
   const headerLen = sessionSectionHeader ? sessionSectionHeader.length + 1 : 0
   const sessionBudget = Math.max(0, max - text.length - headerLen - reserve)
-  // Pick the richest density where ALL unfolded sessions fit before falling back to partial listing.
+  // Pick the richest density where the visible top-N sessions fit before falling back to partial listing.
   let density: 'full' | 'compact' | 'minimal' = 'full'
   for (const d of ['full', 'compact', 'minimal'] as const) {
-    const need = unfolded.reduce((acc, s) => acc + line(s, d).length + 1, 0)
+    const need = visible.reduce((acc, s) => acc + line(s, d).length + 1, 0)
     density = d
     if (need <= sessionBudget) break
   }
@@ -185,7 +207,7 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
     text += '\n' + sessionSectionHeader
   }
   let shown = 0
-  for (const s of unfolded) {
+  for (const s of visible) {
     const l = line(s, density)
     if (text.length + 1 + l.length + reserve > max) break
     text += '\n' + l; shown++

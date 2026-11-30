@@ -235,7 +235,7 @@ test('McpServerForm replaces misleading single-secret Clear button with Replace 
   assert.deepEqual(creds, { bearerToken: { keep: true } })
 })
 
-test('isAgentManageRowMcpEligible strictly rejects Project Bots, built-ins, and CLIs even when eligibleMcpAgents is empty', async () => {
+test('isAgentManageRowMcpEligible allows Chief, user Bots & Project Bots from eligibleIdSet while strictly rejecting built-ins & CLIs (and never falling back when empty)', async () => {
   const agentsPage = await loadTs<typeof import('../src/pages/settings/Agents.tsx')>('../src/pages/settings/Agents.tsx')
 
   const projectBot = { id: 'dev_1:ag_proj_1', kind: 'server-bot' as const, name: 'Alpha管家', deviceId: 'dev_1' }
@@ -246,15 +246,15 @@ test('isAgentManageRowMcpEligible strictly rejects Project Bots, built-ins, and 
   const customMon = { id: 'dev_1:ag_mon_custom', kind: 'server-bot' as const, name: 'CustomMon', deviceId: 'dev_1' }
   const cli = { id: 'dev_1:claude', kind: 'cli' as const, name: 'Claude', deviceId: 'dev_1' }
 
-  // When eligibleMcpAgents is empty ([]), Project Bot and ALL rows must return false (no fallback!)
+  // When eligibleMcpAgents is empty ([]), ALL rows must return false (no fallback!)
   const emptySet = new Set<string>()
   assert.equal(agentsPage.isAgentManageRowMcpEligible(projectBot, emptySet, 'ag_mon_custom'), false)
   assert.equal(agentsPage.isAgentManageRowMcpEligible(userBot, emptySet, 'ag_mon_custom'), false)
   assert.equal(agentsPage.isAgentManageRowMcpEligible(chief, emptySet, 'ag_mon_custom'), false)
 
-  // When populated from /api/v1/bots, only chief and userBot are eligible
-  const populatedSet = new Set<string>(['chief', 'ag_user_1'])
-  assert.equal(agentsPage.isAgentManageRowMcpEligible(projectBot, populatedSet, 'ag_mon_custom'), false)
+  // When populated from /api/v1/bots, chief, userBot, and projectBot are eligible; built-in workers & CLIs remain rejected
+  const populatedSet = new Set<string>(['chief', 'ag_user_1', 'ag_proj_1'])
+  assert.equal(agentsPage.isAgentManageRowMcpEligible(projectBot, populatedSet, 'ag_mon_custom'), true)
   assert.equal(agentsPage.isAgentManageRowMcpEligible(monitor, populatedSet, 'ag_mon_custom'), false)
   assert.equal(agentsPage.isAgentManageRowMcpEligible(reporter, populatedSet, 'ag_mon_custom'), false)
   assert.equal(agentsPage.isAgentManageRowMcpEligible(customMon, populatedSet, 'ag_mon_custom'), false)

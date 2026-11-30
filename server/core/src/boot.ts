@@ -24,6 +24,7 @@ import { DailyDigest } from './digest/daily.ts'
 import { ProactiveScheduler } from './chief/proactive.ts'
 import { Notifications } from './notifications/service.ts'
 import { SourceConnectorManager } from './sources/manager.ts'
+import { SecretVault } from './sources/secrets.ts'
 import { PeriodicReportRunner } from './reports/runner.ts'
 import { PushService } from './push/service.ts'
 import { AttachmentStore } from './attachments/store.ts'
@@ -46,7 +47,7 @@ export function printSetupToken(log: Log, raw: string): void {
 }
 
 /** `tokenizer`: undefined = try nodejieba (optional dependency); `false` = none (simple tsvector + substring only). `docNow` = clock of the document write limiter (tests). */
-export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient } = {}): Promise<Core> {
+export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: boolean; tokenizer?: Tokenizer | false; docNow?: () => number; summarizer?: Summarizer; chiefNow?: () => number; embedder?: EmbeddingClient; llmFetch?: typeof fetch } = {}): Promise<Core> {
   const mig = await runMigrations(db, { pgvector: cfg.AA_PGVECTOR })
   if (mig.deferred.length > 0) log.info({ deferred: mig.deferred }, 'conditional migrations not applied (AA_PGVECTOR is off)')
   const auth = new AuthService(db, log, { adminToken: cfg.AA_ADMIN_TOKEN, pairingCodeTtlSec: cfg.AA_PAIRING_TTL_SEC, serverVersion: PROTOCOL_VERSION, setupMaxFailures: cfg.AA_SETUP_MAX_FAILURES, setupLockSec: cfg.AA_SETUP_LOCK_SEC })
@@ -76,7 +77,8 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   const embedder = opts.embedder ?? embeddingClientFromConfig(cfg)
   const docEmbedder = new DocEmbedder({ db, embedder, pgvectorEnabled: cfg.AA_PGVECTOR, log })
   docEmbedder.start()
-  const chief = new ChiefService({ hub, cfg, log, tokenize, summarizer: opts.summarizer, now: opts.chiefNow })
+  const secretVault = SecretVault.fromDataDir(cfg.AA_DATA_DIR, cfg.AA_SOURCE_SECRET_KEY)
+  const chief = new ChiefService({ hub, cfg, log, tokenize, summarizer: opts.summarizer, embedder, vault: secretVault, llmFetch: opts.llmFetch, now: opts.chiefNow })
   hub.wakes = chief.wakes
   hub.proactivity = chief.proactivity
   push.setProactivity(chief.proactivity)

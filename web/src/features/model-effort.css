@@ -3,3 +3,7 @@
 .mep-label { font-size: var(--fs-xs); color: var(--text-3); }
 .mep-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
 .mep-note { font-size: var(--fs-sm); color: var(--text-3); }
+@media (max-width: 719px) {
+  .mep { flex-direction: column; gap: 10px; }
+  .mep-field { flex: none; width: 100%; }
+}

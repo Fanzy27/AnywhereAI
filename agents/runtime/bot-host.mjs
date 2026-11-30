@@ -155,6 +155,27 @@ export async function ensureBotTools({ sessionController, mcpClient, bot, config
   return { agent, toolNames: names }
 }
 
+function parseDshBotError(reason) {
+  const idx = reason.indexOf('{')
+  if (idx >= 0) {
+    try {
+      const parsed = JSON.parse(reason.slice(idx))
+      if (parsed && typeof parsed === 'object') {
+        return {
+          botCode: typeof parsed.code === 'string' ? parsed.code : undefined,
+          botMessage: typeof parsed.message === 'string' ? parsed.message.trim() : undefined,
+        }
+      }
+    } catch { /* truncated JSON: fall back to regex */ }
+  }
+  const msgMatch = /"message"\s*:\s*"([^"]+)"/.exec(reason)
+  const codeMatch = /"code"\s*:\s*"([^"]+)"/.exec(reason)
+  return {
+    botCode: codeMatch?.[1],
+    botMessage: msgMatch?.[1]?.trim(),
+  }
+}
+
 /**
  * The `bot.create` command: DS-Bot creates (and persists) the Bot, the platform tools are mounted on
  * its agent scope, then the host state is refreshed so every device sees the new Bot. Returns the
@@ -177,9 +198,23 @@ export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provid
         platformInstructions: effectiveInstructions, workDir: effectiveWorkDir,
       }))
     } catch (error) {
-      // DS-Bot refuses duplicate Bot names; surface that as a conflict instead of a generic runtime failure.
+      // DS-Bot uses `bot/refused` for ALL non-internal refusals (duplicate name, unavailable model/effort, invalid name/workDir, etc.).
+      // Map only true duplicate-name errors to E_CONFLICT/E_BOT_NAME_TAKEN; preserve the actual refusal message for other refusals.
       const reason = error instanceof Error ? error.message : String(error)
-      if (/already exists|bot\/refused/i.test(reason)) throw Object.assign(new Error('E_BOT_NAME_TAKEN'), { code: 'E_CONFLICT' })
+      const { botCode, botMessage } = parseDshBotError(reason)
+      const detail = (botMessage || reason).slice(0, 240)
+      if (/already exists/i.test(detail)) {
+        throw Object.assign(new Error('E_BOT_NAME_TAKEN'), {
+          code: 'E_CONFLICT',
+          details: { reason: 'bot_name_taken', detail },
+        })
+      }
+      if (botCode === 'bot/refused' || botCode === 'bot/invalid' || /bot\/(refused|invalid)/i.test(reason)) {
+        throw Object.assign(new Error(detail), {
+          code: 'E_VALIDATION',
+          details: { reason: 'bot_refused', ...(botCode ? { botCode } : {}) },
+        })
+      }
       throw error
     }
     await mountTools(bot)

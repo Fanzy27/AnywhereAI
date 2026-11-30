@@ -8,6 +8,13 @@ export const DEFAULT_DSH_MODES = Object.freeze([
   { id: 'plan', label: 'Plan', description: 'Read-only exploration and planning mode' },
 ])
 
+const PRESET_FALLBACK_DESC = Object.freeze({
+  'read-only': 'Read-only sandbox; file edits and shell mutations are blocked',
+  'workspace-write': 'Write inside the workspace; wider actions require approval',
+  'danger-full-access': 'Full file access without approval prompts',
+  auto: 'Automatic review per action',
+})
+
 export const MAX_COMMANDS = 500
 export const MAX_MODES = 50
 export const MAX_COMMAND_NAME = 120
@@ -257,6 +264,142 @@ export function setPlanState(ctx, agent, active) {
   }
 }
 
+export function readDshPermissionPresets(ctx, agent) {
+  const svc = resolvePresetService(ctx, agent, 'permissionPresets')
+  if (!svc || typeof svc.catalog !== 'function') return undefined
+  return svc
+}
+
+export function readDshCurrentPreset(ctx, agent) {
+  const svc = readDshPermissionPresets(ctx, agent)
+  if (!svc || !agent?.session || typeof svc.current !== 'function') return undefined
+  try {
+    const cur = svc.current(agent.session)
+    if (typeof cur === 'string' && cur.trim() !== '' && cur.trim() !== 'custom') {
+      return cleanModeId(cur)
+    }
+  } catch {}
+  return undefined
+}
+
+export function readDshModes(ctx, agent, { lockPermissions = false } = {}) {
+  if (lockPermissions) return sanitizeAgentModes(DEFAULT_DSH_MODES) ?? DEFAULT_DSH_MODES
+  const svc = readDshPermissionPresets(ctx, agent)
+  if (!svc) return sanitizeAgentModes(DEFAULT_DSH_MODES) ?? DEFAULT_DSH_MODES
+  try {
+    const cat = svc.catalog()
+    const options = Array.isArray(cat?.options) ? cat.options : []
+    const out = []
+    for (const opt of options) {
+      const id = cleanModeId(opt?.value)
+      if (!id || id === 'custom' || id === 'plan') continue
+      const label = typeof opt?.name === 'string' && opt.name.trim() !== '' ? opt.name.trim() : id
+      const description = typeof opt?.description === 'string' && opt.description.trim() !== ''
+        ? opt.description.trim()
+        : PRESET_FALLBACK_DESC[id]
+      out.push({ id, label, ...(description ? { description } : {}) })
+    }
+    if (out.length === 0) return sanitizeAgentModes(DEFAULT_DSH_MODES) ?? DEFAULT_DSH_MODES
+    out.push({ id: 'plan', label: 'Plan', description: 'Read-only exploration and planning mode' })
+    return sanitizeAgentModes(out) ?? DEFAULT_DSH_MODES
+  } catch {
+    return sanitizeAgentModes(DEFAULT_DSH_MODES) ?? DEFAULT_DSH_MODES
+  }
+}
+
+export function readDshModeState(ctx, agent, { lockPermissions = false } = {}) {
+  const planState = agent ? readPlanState(ctx, agent) : undefined
+  const preset = !lockPermissions && agent ? readDshCurrentPreset(ctx, agent) : undefined
+  if (planState === undefined && preset === undefined) return undefined
+  const active = Boolean(planState?.active)
+  const modeId = active ? 'plan' : (preset ?? 'default')
+  return {
+    active,
+    ...(planState?.loggedActive !== undefined ? { loggedActive: planState.loggedActive } : {}),
+    ...(planState?.pending !== undefined ? { pending: planState.pending } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    modeId,
+  }
+}
+
+export function hasModeIntent(p = {}) {
+  return p.planMode !== undefined || p.modeId !== undefined
+}
+
+export function applyDshMode(ctx, agent, p = {}, { lockPermissions = false } = {}) {
+  if (!agent || !hasModeIntent(p)) return undefined
+  const rawModeId = cleanModeId(p.modeId)
+  const svc = readDshPermissionPresets(ctx, agent)
+  const presetNames = svc && Array.isArray(svc.names) ? svc.names : []
+
+  // Explicit plan-on request
+  if (rawModeId === 'plan' || p.planMode === true) {
+    const applied = setPlanState(ctx, agent, true)
+    const st = readDshModeState(ctx, agent, { lockPermissions })
+    if (applied === undefined && st === undefined) return undefined
+    const active = st?.active ?? true
+    return {
+      active,
+      planMode: active,
+      modeId: active ? 'plan' : (st?.modeId ?? 'default'),
+      ...(applied?.pending !== undefined ? { pending: applied.pending } : {}),
+      hotSwitched: true,
+    }
+  }
+
+  // Native DSH permission preset switch (e.g. read-only / workspace-write / danger-full-access / auto)
+  if (rawModeId && presetNames.includes(rawModeId)) {
+    if (lockPermissions) {
+      throw Object.assign(new Error('E_DSH_PERMISSION_LOCKED'), { code: 'E_FORBIDDEN' })
+    }
+    setPlanState(ctx, agent, false)
+    const approval = resolvePresetService(ctx, agent, 'approval')
+    if (typeof svc.apply === 'function' && approval && typeof approval.setPolicy === 'function') {
+      svc.apply(agent.session, rawModeId, (policy) => {
+        approval.setPolicy(agent, policy)
+      })
+    } else if (typeof svc.set === 'function') {
+      svc.set(agent.session, rawModeId)
+    }
+    const st = readDshModeState(ctx, agent, { lockPermissions })
+    const active = st?.active ?? false
+    return {
+      active,
+      planMode: active,
+      modeId: st?.modeId ?? rawModeId,
+      hotSwitched: true,
+    }
+  }
+
+  // Plan-off / default / clear
+  if (rawModeId === 'default' || p.planMode === false || p.planMode === null || p.modeId === null) {
+    const applied = setPlanState(ctx, agent, false)
+    const st = readDshModeState(ctx, agent, { lockPermissions })
+    if (applied === undefined && st === undefined) return undefined
+    const active = st?.active ?? false
+    return {
+      active,
+      planMode: active,
+      modeId: st?.modeId ?? 'default',
+      ...(applied?.pending !== undefined ? { pending: applied.pending } : {}),
+      hotSwitched: true,
+    }
+  }
+
+  // Unrecognized modeId: fall back to leaving plan mode cleanly
+  const applied = setPlanState(ctx, agent, false)
+  const st = readDshModeState(ctx, agent, { lockPermissions })
+  if (applied === undefined && st === undefined) return undefined
+  const active = st?.active ?? false
+  return {
+    active,
+    planMode: active,
+    modeId: st?.modeId ?? 'default',
+    ...(applied?.pending !== undefined ? { pending: applied.pending } : {}),
+    hotSwitched: true,
+  }
+}
+
 export function targetPlanFromParams(p = {}) {
   if (p.planMode === null || p.modeId === null) return false
   if (typeof p.planMode === 'boolean') return p.planMode
@@ -277,7 +420,7 @@ async function withScopeOrAgent({ ctx, sessionId }, fn) {
   }
 }
 
-export async function listDshCommands({ ctx, sessionId, cwd, isBotChat = false } = {}) {
+export async function listDshCommands({ ctx, sessionId, cwd, isBotChat = false, lockPermissions = false } = {}) {
   return withScopeOrAgent({ ctx, sessionId }, async ({ agent, scopeOrAgent }) => {
     const cmdService = resolvePresetService(ctx, agent, 'commands')
     const rawCmds = cmdService && typeof cmdService.list === 'function' ? cmdService.list(scopeOrAgent) : []
@@ -286,6 +429,7 @@ export async function listDshCommands({ ctx, sessionId, cwd, isBotChat = false }
     for (const desc of Array.isArray(rawCmds) ? rawCmds : []) {
       if (commands.length >= MAX_COMMANDS) break
       if (isBotChat && desc?.name === 'goal') continue
+      if (lockPermissions && desc?.name === 'permission') continue
       const mapped = mapDshCommandToDecl(desc)
       if (!mapped) continue
       const key = mapped.name.toLowerCase()
@@ -313,12 +457,13 @@ export async function listDshCommands({ ctx, sessionId, cwd, isBotChat = false }
       commands.push(mapped)
     }
 
-    const planState = agent ? readPlanState(ctx, agent) : undefined
-    const modeId = planState !== undefined ? cleanModeId(planState.modeId) : undefined
+    const modeState = agent ? readDshModeState(ctx, agent, { lockPermissions }) : undefined
+    const modeId = modeState !== undefined ? cleanModeId(modeState.modeId) : undefined
+    const modes = readDshModes(ctx, agent, { lockPermissions })
     return {
       commands: sanitizeSlashCommands(commands),
-      modes: sanitizeAgentModes(DEFAULT_DSH_MODES) ?? DEFAULT_DSH_MODES,
-      ...(planState !== undefined ? { planMode: planState.active, ...(modeId !== undefined ? { modeId } : {}) } : {}),
+      modes,
+      ...(modeState !== undefined ? { planMode: modeState.active, ...(modeId !== undefined ? { modeId } : {}) } : {}),
     }
   })
 }
@@ -358,6 +503,7 @@ export async function executeDshCommand({
   attachments,
   cwd,
   isBotChat = false,
+  lockPermissions = false,
   dispatchPrompt,
   signal,
   fsImpl,
@@ -369,6 +515,9 @@ export async function executeDshCommand({
 
   if (isBotChat && cmd === 'goal') {
     return { ok: false, handled: true, command: cmd, error: '/goal is not available in Bot chats' }
+  }
+  if (lockPermissions && cmd === 'permission') {
+    return { ok: false, handled: true, command: cmd, error: '/permission is locked for this bot' }
   }
   if (!agent) {
     throw Object.assign(new Error('E_DSH_SESSION_NOT_FOUND'), { code: 'E_DSH_SESSION_NOT_FOUND' })
@@ -387,8 +536,8 @@ export async function executeDshCommand({
     if (res === undefined) {
       return { ok: false, handled: false, command: cmd, error: clipText(`Unknown command: /${cmd}`, MAX_COMMAND_ERROR) }
     }
-    const planState = readPlanState(ctx, agent)
-    const modeId = planState !== undefined ? cleanModeId(planState.modeId) : undefined
+    const modeState = readDshModeState(ctx, agent, { lockPermissions })
+    const modeId = modeState !== undefined ? cleanModeId(modeState.modeId) : undefined
     const ok = res?.result?.kind !== 'error'
     const text = typeof res?.result?.text === 'string' ? res.result.text : undefined
     return {
@@ -398,8 +547,8 @@ export async function executeDshCommand({
       ...(res?.commandId ? { commandId: res.commandId } : {}),
       ...(ok && text !== undefined ? { output: clipText(text, MAX_COMMAND_OUTPUT) } : {}),
       ...(!ok ? { error: clipText(text && text.trim() !== '' ? text : `Command /${cmd} failed`, MAX_COMMAND_ERROR) } : {}),
-      ...(planState !== undefined ? { planMode: planState.active, ...(modeId !== undefined ? { modeId } : {}) } : {}),
-      ...(planState !== undefined ? { stateDelta: { planMode: planState.active, ...(modeId !== undefined ? { modeId } : {}) } } : {}),
+      ...(modeState !== undefined ? { planMode: modeState.active, ...(modeId !== undefined ? { modeId } : {}) } : {}),
+      ...(modeState !== undefined ? { stateDelta: { planMode: modeState.active, ...(modeId !== undefined ? { modeId } : {}) } } : {}),
     }
   }
 

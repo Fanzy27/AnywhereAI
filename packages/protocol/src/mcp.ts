@@ -23,13 +23,15 @@ export interface McpEligibleAgentLike {
 export interface McpEligibilityOpts {
   monitorId?: string | undefined
   reporterId?: string | undefined
+  /** @deprecated Project Bots are now eligible for explicit MCP bindings; retained for backward type compatibility. */
   projectBotIds?: Iterable<string> | undefined
 }
 
 /**
  * Pure classification predicate determining whether an agent is a Super Agent eligible for MCP bindings/tools.
- * Returns `true` ONLY for `kind === 'super'` (`chief`) OR `kind === 'server-bot'` NOT matching built-in workers
- * (`ag_monitor`, `ag_reporter`, `opts.monitorId`, `opts.reporterId`, `'监控员'`, `'报告员'`) or Project Bots.
+ * Returns `true` ONLY for `kind === 'super'` (`chief`) OR `kind === 'server-bot'` (including user Bots and
+ * Managed Project Bots) NOT matching built-in background workers (`ag_monitor`, `ag_reporter`, `opts.monitorId`,
+ * `opts.reporterId`, `'监控员'`, `'报告员'`).
  */
 export function isSuperAgentEligibleForMcp(
   agent: McpEligibleAgentLike | null | undefined,
@@ -39,21 +41,13 @@ export function isSuperAgentEligibleForMcp(
   const id = agent.id?.trim() ?? ''
   const kind = agent.kind?.trim() ?? ''
   const name = agent.name?.trim() ?? ''
-  const role = agent.role?.trim() ?? ''
-  const projectId = agent.projectId?.trim() ?? ''
   if (kind === 'super') return true
   if (kind !== 'server-bot') return false
-  if (role === 'project-bot' || role === '项目管家' || projectId.length > 0) return false
   if (id === BUILTIN_MONITOR_AGENT_ID || id === BUILTIN_REPORTER_AGENT_ID) return false
   const monitorId = opts?.monitorId?.trim() ?? ''
   const reporterId = opts?.reporterId?.trim() ?? ''
   if (monitorId.length > 0 && id === monitorId) return false
   if (reporterId.length > 0 && id === reporterId) return false
-  if (opts?.projectBotIds) {
-    for (const botId of opts.projectBotIds) {
-      if (botId.trim() === id && id.length > 0) return false
-    }
-  }
   if (name === BUILTIN_MONITOR_BOT_NAME || name === BUILTIN_REPORTER_BOT_NAME) return false
   return true
 }

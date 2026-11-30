@@ -48,3 +48,34 @@ export function phoneBackOf(page: PageId, param?: string): { page: PageId; param
   if (page === 'calendar' || page === 'sources' || page === 'console') return { page: 'settings', label: 'nav.more' }
   return null
 }
+
+export interface NativeKeyboardViewport {
+  /** Shell viewport height in CSS px (`--ph-vvh`). */
+  viewportHeight: number
+  /** Remaining keyboard height NOT already absorbed by a native WebView resize (`--ph-kb-offset`). */
+  extraInset: number
+  /** Whether a soft keyboard is currently shown. */
+  open: boolean
+}
+
+/**
+ * Pure phone viewport calculation when Capacitor Keyboard reports `keyboardHeight` (CSS px).
+ * - On iOS (`resize: "none"`), `window.innerHeight` stays full height while the keyboard opens (`nativeShrink === 0`),
+ *   so we subtract `keyboardHeight` to lift the composer above the keyboard.
+ * - On Android (`resizeOnFullScreen: true` / `adjustResize`), Android already shrinks the WebView (`window.innerHeight`
+ *   drops by the keyboard height). Subtracting `keyboardHeight` again would double-shrink the shell and leave a huge
+ *   blank band between the composer and the soft keyboard. Once `nativeShrink >= 80`, we trust `window.innerHeight`.
+ */
+export function computeNativeKeyboardViewport(opts: {
+  innerHeight: number
+  baseHeight: number
+  keyboardHeight: number
+}): NativeKeyboardViewport {
+  const inner = Math.max(0, Math.round(opts.innerHeight))
+  const base = Math.max(inner, Math.round(opts.baseHeight))
+  const kb = Math.max(0, Math.round(opts.keyboardHeight))
+  const nativeShrink = Math.max(0, base - inner)
+  const extraInset = kb > 0 ? (nativeShrink >= 80 ? 0 : Math.max(0, kb - nativeShrink)) : 0
+  const viewportHeight = Math.max(200, inner - extraInset)
+  return { viewportHeight, extraInset, open: kb > 0 }
+}

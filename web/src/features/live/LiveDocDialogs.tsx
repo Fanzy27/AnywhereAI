@@ -87,15 +87,15 @@ function ConflictDialog({ entries, errors }: { entries: ConflictEntry[]; errors:
           {entries.map((e) => {
             const err = errors[e.path]
             return (
-              <li key={e.path} className="stack gap-1" style={{ paddingBottom: 'var(--space-3)', borderBottom: '1px solid var(--border)' }}>
-                <code style={{ fontSize: 'var(--fs-sm)' }}>{e.path}</code>
-                <div className="row gap-2" style={{ flexWrap: 'wrap', marginTop: 4 }}>
+              <li key={e.path} className="stack gap-2" style={{ padding: '12px 14px', borderRadius: 14, background: 'var(--surface-2)' }}>
+                <code style={{ fontSize: 'var(--fs-sm)', fontWeight: 500 }}>{e.path}</code>
+                <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
                   <ChoiceBtn value="upload" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.upload')} hint={t('live.doc.conflict.upload.hint')} onSelect={(v) => setChoice(e.path, v)} />
                   <ChoiceBtn value="useServer" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.useServer')} hint={t('live.doc.conflict.useServer.hint')} onSelect={(v) => setChoice(e.path, v)} />
                   <ChoiceBtn value="copy" disabled={busy} current={effectiveChoice(e.path) ?? null} label={t('live.doc.conflict.copy')} hint={t('live.doc.conflict.copy.hint')} onSelect={(v) => setChoice(e.path, v)} />
                 </div>
                 {err && (
-                  <div className="stack gap-1" style={{ marginTop: 6, padding: '8px 10px', borderRadius: 'var(--radius)', background: 'var(--danger-soft, #fef2f2)', color: 'var(--danger, #b91c1c)', fontSize: 'var(--fs-xs, 12px)' }}>
+                  <div className="stack gap-1" style={{ marginTop: 4, padding: '9px 12px', borderRadius: 12, background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: 'var(--fs-xs)' }}>
                     <strong>{errText(t, err.issues[0]?.code ?? err.code)}</strong>
                     {err.issues.slice(0, 3).map((i, idx) => (
                       <span key={idx}>
@@ -126,7 +126,19 @@ function ChoiceBtn({ value, current, disabled, label, hint, onSelect }: { value:
       disabled={disabled}
       aria-pressed={active}
       onClick={() => onSelect(value)}
-      style={{ minHeight: 44, padding: '6px 12px', borderRadius: 'var(--radius)', border: `1px solid ${active ? 'var(--color-accent, #4f80f0)' : 'var(--border)'}`, background: active ? 'var(--color-accent-muted, #eef2ff)' : 'transparent', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1, fontSize: 'var(--fs-sm)', fontWeight: 400 }}
+      style={{
+        minHeight: 34,
+        padding: '0 14px',
+        borderRadius: 'var(--r-pill)',
+        border: 0,
+        background: active ? 'var(--accent)' : 'var(--surface)',
+        color: active ? 'var(--on-accent)' : 'var(--text-2)',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.5 : 1,
+        fontSize: 'var(--fs-sm)',
+        fontWeight: active ? 500 : 400,
+        transition: 'background var(--t-micro), color var(--t-micro)',
+      }}
     >
       {label}
     </button>
@@ -146,7 +158,7 @@ export function UnsyncedBanner() {
   const n = s.unsyncedConflicts.length
   if (!n) return null
   return (
-    <div role="status" aria-live="polite" style={{ padding: '6px 12px', fontSize: 'var(--fs-xs, 12px)', color: 'var(--color-warn-fg, #92400e)', background: 'var(--color-warn-bg, #fef3c7)', borderBottom: '1px solid var(--color-warn-border, #fcd34d)' }}>
+    <div role="status" aria-live="polite" style={{ padding: '7px 14px', fontSize: 'var(--fs-xs)', color: 'var(--warn)', background: 'var(--warn-soft)', borderBottom: '1px solid var(--line)' }}>
       {t('live.doc.conflict.banner', { n })}
       {' '}
       <button type="button" style={{ background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', fontSize: 'inherit', color: 'inherit' }} onClick={() => { void docSync.reopenConflicts() }}>

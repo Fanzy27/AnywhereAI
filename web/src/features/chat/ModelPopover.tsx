@@ -75,8 +75,9 @@ export function ModelPopover({
   const t = useT()
   const [open, setOpen] = useState(false)
   const [activeSub, setActiveSub] = useState<SubKey | null>(null)
+  const [cardShift, setCardShift] = useState(0)
   const [subSide, setSubSide] = useState<'right' | 'left'>('right')
-  const [subPos, setSubPos] = useState<{ top?: number; bottom?: number }>({ bottom: 0 })
+  const [subPos, setSubPos] = useState<{ top: number; maxWidth?: number }>({ top: 0 })
 
   const wrapRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
@@ -112,7 +113,7 @@ export function ModelPopover({
     closeTimer.current = window.setTimeout(() => {
       closeTimer.current = null
       setActiveSub(null)
-    }, 140)
+    }, 150)
   }, [clearTimer])
 
   useEffect(() => () => clearTimer(), [clearTimer])
@@ -137,8 +138,37 @@ export function ModelPopover({
     }
   }, [open, activeSub, closeAll])
 
-  // Compute cascading submenu side (prefer right like Cursor; flip left if near right viewport edge)
-  // and align top with active row while clamping inside viewport height.
+  // Reserve space on the right when opening so cascading submenus (Model / Effort / Context)
+  // always expand cleanly to the RIGHT matching the `›` chevron without shifting under the cursor.
+  useLayoutEffect(() => {
+    if (!open) return
+    const updateShift = () => {
+      const wrap = wrapRef.current
+      if (!wrap) return
+      const wrapRect = wrap.getBoundingClientRect()
+      const cardW = cardRef.current?.offsetWidth || 212
+      const maxSubW = canPickModel ? 240 : hasUsage ? 216 : canPickEffort ? 168 : 0
+      if (maxSubW === 0) {
+        setCardShift(0)
+        return
+      }
+      const spaceRight = window.innerWidth - wrapRect.right
+      const neededRight = maxSubW + 6 + 14
+      if (spaceRight >= neededRight) {
+        setCardShift(0)
+      } else {
+        const wantShift = neededRight - spaceRight
+        const maxShift = Math.max(0, wrapRect.right - cardW - 14)
+        setCardShift(Math.round(Math.min(wantShift, maxShift)))
+      }
+    }
+    updateShift()
+    window.addEventListener('resize', updateShift)
+    return () => window.removeEventListener('resize', updateShift)
+  }, [open, canPickModel, canPickEffort, hasUsage])
+
+  // Position cascading submenu on the right side aligned cleanly to the hovered row (clamped so it never
+  // drops below the root card onto the composer bar or overflows the top of the viewport).
   useLayoutEffect(() => {
     if (!open || !activeSub) return
     const card = cardRef.current
@@ -147,25 +177,24 @@ export function ModelPopover({
 
     const cardRect = card.getBoundingClientRect()
     const subRect = subRef.current?.getBoundingClientRect()
-    const subW = subRect?.width && subRect.width > 0 ? subRect.width : (activeSub === 'model' ? 256 : 210)
-    const subH = subRect?.height && subRect.height > 0 ? subRect.height : 180
+    const subW = subRect?.width && subRect.width > 0
+      ? subRect.width
+      : (activeSub === 'model' ? 240 : activeSub === 'context' ? 216 : 168)
+    const subH = subRect?.height && subRect.height > 0 ? subRect.height : 160
     const spaceRight = window.innerWidth - cardRect.right
     const spaceLeft = cardRect.left
 
-    const nextSide: 'right' | 'left' = spaceRight >= subW + 14 || spaceRight >= spaceLeft ? 'right' : 'left'
+    const nextSide: 'right' | 'left' = spaceRight >= subW + 10 || spaceRight >= 156 || spaceRight >= spaceLeft ? 'right' : 'left'
     setSubSide(nextSide)
 
-    if (nextSide === 'left') {
-      // Opening to the left (above the composer): anchor bottom to match the main card so the composer stays clear.
-      setSubPos({ bottom: 0 })
-    } else {
-      // Opening to the right (matching Cursor): align top with hovered row, clamped inside viewport height.
-      const desiredTop = row.offsetTop - 4
-      const maxTop = window.innerHeight - cardRect.top - subH - 12
-      const minTop = -cardRect.top + 12
-      setSubPos({ top: Math.round(Math.max(minTop, Math.min(desiredTop, maxTop))) })
-    }
-  }, [open, activeSub, models.length, efforts.length])
+    const availW = nextSide === 'right' ? spaceRight - 14 : spaceLeft - 14
+    const maxWidth = availW > 0 && availW < subW ? Math.max(152, Math.floor(availW)) : undefined
+
+    const desiredTop = row.offsetTop - 5
+    const maxTop = Math.min(cardRect.height - subH, window.innerHeight - cardRect.top - subH - 12)
+    const minTop = -cardRect.top + 12
+    setSubPos({ top: Math.round(Math.max(minTop, Math.min(desiredTop, maxTop))), ...(maxWidth ? { maxWidth } : {}) })
+  }, [open, activeSub, cardShift, models.length, efforts.length])
 
   const pct = hasUsage ? Math.min(100, Math.round((usage!.used / usage!.window) * 100)) : 0
   const contextSummary = hasUsage
@@ -204,6 +233,7 @@ export function ModelPopover({
         <div
           className="cx-mp-card"
           ref={cardRef}
+          style={cardShift > 0 ? { right: `${cardShift}px` } : undefined}
           role="menu"
           aria-label={t('cx.pref.model')}
           onMouseEnter={clearTimer}
@@ -225,7 +255,7 @@ export function ModelPopover({
                 <span className="cx-mp-row-label">{t('cx.pref.context')}</span>
                 <span className={cx('cx-mp-row-val', pct > 80 && 'is-hot')}>
                   <span>{contextSummary}</span>
-                  <ChevronRight size={14} className="cx-mp-row-chev" aria-hidden />
+                  <ChevronRight size={13} className="cx-mp-row-chev" aria-hidden />
                 </span>
               </button>
             )}
@@ -246,7 +276,7 @@ export function ModelPopover({
                 <span className="cx-mp-row-label">{t('cx.pref.effort')}</span>
                 <span className="cx-mp-row-val">
                   <span>{effortName || '—'}</span>
-                  {canPickEffort && <ChevronRight size={14} className="cx-mp-row-chev" aria-hidden />}
+                  {canPickEffort && <ChevronRight size={13} className="cx-mp-row-chev" aria-hidden />}
                 </span>
               </button>
             )}
@@ -268,7 +298,7 @@ export function ModelPopover({
               <span className="cx-mp-row-label">{t('cx.pref.model')}</span>
               <span className="cx-mp-row-val">
                 <span className="cx-mp-row-val-text">{modelName || '—'}</span>
-                {canPickModel && <ChevronRight size={14} className="cx-mp-row-chev" aria-hidden />}
+                {canPickModel && <ChevronRight size={13} className="cx-mp-row-chev" aria-hidden />}
               </span>
             </button>
 
@@ -278,8 +308,13 @@ export function ModelPopover({
           {activeSub && (
             <div
               ref={subRef}
-              className={cx('cx-mp-submenu', `is-${subSide}`, activeSub === 'model' && 'is-wide')}
-              style={subPos.top !== undefined ? { top: `${subPos.top}px` } : { bottom: `${subPos.bottom ?? 0}px` }}
+              className={cx(
+                'cx-mp-submenu',
+                `is-${subSide}`,
+                activeSub === 'model' && 'is-wide',
+                activeSub === 'context' && 'is-ctx',
+              )}
+              style={{ top: `${subPos.top}px`, ...(subPos.maxWidth ? { maxWidth: `${subPos.maxWidth}px` } : {}) }}
               role="menu"
               aria-label={t(`cx.pref.${activeSub}`)}
               onMouseEnter={clearTimer}
@@ -302,7 +337,7 @@ export function ModelPopover({
                         }}
                       >
                         <span className="cx-mp-opt-name">{ef.name}</span>
-                        {active && <Check size={15} strokeWidth={2} className="cx-mp-opt-check" aria-hidden />}
+                        {active && <Check size={14} strokeWidth={2} className="cx-mp-opt-check" aria-hidden />}
                       </button>
                     )
                   })}
@@ -329,7 +364,7 @@ export function ModelPopover({
                           <span className="cx-mp-opt-name">{m.name}</span>
                           {m.name !== m.id && <span className="cx-mp-opt-id">{m.id}</span>}
                         </span>
-                        {active && <Check size={15} strokeWidth={2} className="cx-mp-opt-check" aria-hidden />}
+                        {active && <Check size={14} strokeWidth={2} className="cx-mp-opt-check" aria-hidden />}
                       </button>
                     )
                   })}

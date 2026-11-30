@@ -22,6 +22,21 @@ export function parseSlashInvocation(text: string): SlashInvocation | null {
   }
 }
 
+/** Return the first non-empty list so an empty `[]` does not short-circuit fallback sources (e.g. agent-level commands). */
+export function pickNonEmptyList<T>(...lists: ReadonlyArray<readonly T[] | null | undefined>): readonly T[] {
+  for (const list of lists) {
+    if (Array.isArray(list) && list.length > 0) return list
+  }
+  return []
+}
+
+/** True when `argumentHint` contains a required `<arg>` outside optional `[...]` brackets. */
+export function commandRequiresArgs(hint?: string): boolean {
+  if (!hint) return false
+  const stripped = hint.replace(/\[[^\]]*\]/g, '').trim()
+  return /<[^>]+>/.test(stripped)
+}
+
 export type SlashActionKind =
   | 'plan'
   | 'compact'
@@ -34,15 +49,44 @@ export type SlashActionKind =
   | 'demo_effort'
   | 'demo_perm'
 
+export type SlashBadgeKind =
+  | 'agent'
+  | 'skill'
+  | 'project'
+  | 'plugin'
+  | 'custom'
+  | 'platform'
+  | 'docs_skill'
+
 export interface SlashEntryDesc {
   key: string
   labelKey: string
   label?: string
   hint?: string
   isSkill?: boolean
+  requiresArg?: boolean
+  badgeKind?: SlashBadgeKind
   actionKind: SlashActionKind
   payload?: string
   commandDecl?: SlashCommandDecl
+}
+
+function badgeKindOf(cmd: SlashCommandDecl): SlashBadgeKind {
+  if (cmd.scope === 'plugin') return 'plugin'
+  if (cmd.scope === 'project') return 'project'
+  if (cmd.source === 'skill') return 'skill'
+  if (cmd.source === 'custom') return 'custom'
+  if (cmd.source === 'platform') return 'platform'
+  return 'agent'
+}
+
+function matchRank(entry: SlashEntryDesc, q: string): number {
+  const key = entry.key.toLowerCase()
+  if (key === q) return 0
+  if (key.startsWith(q)) return 1
+  const aliases = entry.commandDecl?.aliases?.map((a) => a.toLowerCase()) ?? []
+  if (aliases.some((a) => a === q || a.startsWith(q))) return 2
+  return -1
 }
 
 export function buildSlashEntries(opts: {
@@ -77,6 +121,8 @@ export function buildSlashEntries(opts: {
       const lower = name.toLowerCase()
       const isCompact = lower === 'compact' || cmd.modeAction === 'compact'
       if (isCompact && !opts.allowCompact) continue
+      const badgeKind = badgeKindOf(cmd)
+      const requiresArg = commandRequiresArgs(cmd.argumentHint)
       if (cmd.source === 'skill') {
         push({
           key: name,
@@ -84,6 +130,7 @@ export function buildSlashEntries(opts: {
           label: cmd.description || name,
           ...(cmd.argumentHint ? { hint: cmd.argumentHint } : {}),
           isSkill: true,
+          badgeKind,
           actionKind: 'skill',
           commandDecl: cmd,
         })
@@ -93,6 +140,7 @@ export function buildSlashEntries(opts: {
           labelKey: cmd.description ? '' : 'cx.cmd.plan',
           ...(cmd.description ? { label: cmd.description } : {}),
           ...(cmd.argumentHint ? { hint: cmd.argumentHint } : {}),
+          badgeKind,
           actionKind: 'plan',
           commandDecl: cmd,
         })
@@ -102,6 +150,7 @@ export function buildSlashEntries(opts: {
           labelKey: cmd.description ? '' : 'cx.cmd.compact',
           ...(cmd.description ? { label: cmd.description } : {}),
           ...(cmd.argumentHint ? { hint: cmd.argumentHint } : {}),
+          badgeKind,
           actionKind: 'compact',
           commandDecl: cmd,
         })
@@ -111,15 +160,17 @@ export function buildSlashEntries(opts: {
           labelKey: '',
           label: cmd.description || name,
           ...(cmd.argumentHint ? { hint: cmd.argumentHint } : {}),
+          ...(requiresArg ? { requiresArg: true } : {}),
+          badgeKind,
           actionKind: 'runtime',
           commandDecl: cmd,
         })
       }
     }
-    if (opts.showPlanToggle) push({ key: 'plan', labelKey: 'cx.cmd.plan', actionKind: 'plan' })
-    if (opts.allowCompact) push({ key: 'compact', labelKey: 'cx.cmd.compact', actionKind: 'compact' })
-    push({ key: 'stop', labelKey: 'cx.cmd.stop', actionKind: 'stop' })
-    if (opts.allowNew) push({ key: 'new', labelKey: 'cx.cmd.new', actionKind: 'new' })
+    if (opts.showPlanToggle) push({ key: 'plan', labelKey: 'cx.cmd.plan', badgeKind: 'platform', actionKind: 'plan' })
+    if (opts.allowCompact) push({ key: 'compact', labelKey: 'cx.cmd.compact', badgeKind: 'platform', actionKind: 'compact' })
+    push({ key: 'stop', labelKey: 'cx.cmd.stop', badgeKind: 'platform', actionKind: 'stop' })
+    if (opts.allowNew) push({ key: 'new', labelKey: 'cx.cmd.new', badgeKind: 'platform', actionKind: 'new' })
     if (opts.includeDocsSkills) {
       for (const sk of SKILLS) {
         push({
@@ -127,38 +178,45 @@ export function buildSlashEntries(opts: {
           labelKey: '',
           label: sk.label[opts.lang as 'zh' | 'en'] ?? sk.label.en,
           isSkill: true,
+          badgeKind: 'docs_skill',
           actionKind: 'docs_skill',
         })
       }
     }
   } else {
-    push({ key: 'plan', labelKey: 'cx.cmd.plan', actionKind: 'plan' })
-    if (opts.allowCompact) push({ key: 'compact', labelKey: 'cx.cmd.compact', actionKind: 'compact' })
-    push({ key: 'stop', labelKey: 'cx.cmd.stop', actionKind: 'stop' })
-    if (opts.allowNew) push({ key: 'new', labelKey: 'cx.cmd.new', actionKind: 'new' })
+    push({ key: 'plan', labelKey: 'cx.cmd.plan', badgeKind: 'platform', actionKind: 'plan' })
+    if (opts.allowCompact) push({ key: 'compact', labelKey: 'cx.cmd.compact', badgeKind: 'platform', actionKind: 'compact' })
+    push({ key: 'stop', labelKey: 'cx.cmd.stop', badgeKind: 'platform', actionKind: 'stop' })
+    if (opts.allowNew) push({ key: 'new', labelKey: 'cx.cmd.new', badgeKind: 'platform', actionKind: 'new' })
     for (const sk of SKILLS) {
       push({
         key: sk.id,
         labelKey: '',
         label: sk.label[opts.lang as 'zh' | 'en'] ?? sk.label.en,
         isSkill: true,
+        badgeKind: 'docs_skill',
         actionKind: 'docs_skill',
       })
     }
     for (const m of opts.engineModels) {
-      push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', actionKind: 'demo_model', payload: m.id })
+      push({ key: `model ${m.id}`, labelKey: 'cx.cmd.model', badgeKind: 'platform', actionKind: 'demo_model', payload: m.id })
     }
     if (opts.engineEfforts) {
       for (const x of EFFORTS) {
-        push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', actionKind: 'demo_effort', payload: x })
+        push({ key: `effort ${x}`, labelKey: 'cx.cmd.effort', badgeKind: 'platform', actionKind: 'demo_effort', payload: x })
       }
     }
     if (opts.cli) {
       for (const x of PERMISSIONS) {
-        push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', actionKind: 'demo_perm', payload: x })
+        push({ key: `permission ${x}`, labelKey: 'cx.cmd.permission', badgeKind: 'platform', actionKind: 'demo_perm', payload: x })
       }
     }
   }
 
-  return all.filter((c) => c.key.toLowerCase().startsWith(q))
+  if (!q) return all
+  return all
+    .map((entry, idx) => ({ entry, idx, rank: matchRank(entry, q) }))
+    .filter((item) => item.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((item) => item.entry)
 }

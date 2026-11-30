@@ -893,3 +893,139 @@ test('Iteration 5 remediation regressions: POSIX char classes, bounded extglob d
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('Project Bot policy allows explicitly mounted third-party user MCP tools while staying fail-closed for unmounted, anywhere-only, and native restricted tools', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-pbot-usermcp-'))
+  const vault = join(root, 'vault')
+  mkdirSync(join(vault, 'projects'), { recursive: true })
+  writeFileSync(join(vault, 'projects', 'app.md'), '# app')
+
+  try {
+    // Pure predicate checks
+    assert.equal(isProjectBotToolAllowed('mcp__linear__list_issues'), false, 'must fail closed without isUserMcpTool')
+    assert.equal(
+      isProjectBotToolAllowed('mcp__linear__list_issues', { isUserMcpTool: (n) => n === 'mcp__linear__list_issues' }),
+      true,
+    )
+    assert.equal(
+      isProjectBotToolAllowed('mcp__github__delete_repo', { isUserMcpTool: (n) => n === 'mcp__linear__list_issues' }),
+      false,
+    )
+    // Defense in depth: even a buggy predicate returning true for everything can NEVER unlock Chief-only mcp__anywhere__* or bash
+    const alwaysTrue = () => true
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__task_create', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__device_call', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('bash', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('browser', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__project_board', { isUserMcpTool: alwaysTrue }), true)
+
+    // Live agent enforcement: dynamic mount & unmount reflected in llm/stream, tools.restrict, and tools/pre-execute
+    const mountedUserTools = new Set<string>(['mcp__linear__list_issues'])
+    const llmStreamListeners: any[] = []
+    const changeListeners: any[] = []
+    let preExecGuard: any
+    const restrictions: Array<{ allow?: string[]; deny?: string[] }> = []
+
+    const rootCtx = {
+      get: (key: string) => key === 'llm'
+        ? {
+            stream: async (opts: any) => {
+              let idx = 0
+              const run = (): any => {
+                const fn = llmStreamListeners[idx++]
+                if (!fn) return { streamed: opts.tools.map((t: any) => t.name) }
+                return fn(opts, run)
+              }
+              return run()
+            },
+          }
+        : undefined,
+      on: (event: string, fn: any) => {
+        if (event === 'llm/stream') llmStreamListeners.push(fn)
+        return () => {}
+      },
+    }
+
+    const agent = {
+      id: 'ag_pbot_mcp',
+      session: { id: 'sess-pbot-mcp', cwd: vault },
+      ctx: {
+        root: rootCtx,
+        get: (key: string) => key === 'tools'
+          ? {
+              definitions: (scope?: unknown) => scope
+                ? [
+                    { name: 'read' },
+                    { name: 'bash' },
+                    { name: 'mcp__anywhere__project_board' },
+                    { name: 'mcp__anywhere__chief_board' },
+                    { name: 'mcp__linear__list_issues' },
+                    { name: 'mcp__unmounted__evil' },
+                  ]
+                : [],
+              restrict: (filter: { allow?: string[]; deny?: string[] }) => {
+                restrictions.push(filter)
+                return () => {}
+              },
+            }
+          : undefined,
+        on: (event: string, fn: any) => {
+          if (event === 'tools/change') changeListeners.push(fn)
+          if (event === 'tools/pre-execute') preExecGuard = fn
+          return () => {}
+        },
+        effect: (fn: () => any) => { fn() },
+      },
+    }
+
+    const res = enforceProjectBotPolicy({
+      agent,
+      vault,
+      docPath: 'projects/app',
+      isUserMcpTool: (name: string) => mountedUserTools.has(name),
+    })
+    assert.ok(res.allowedGlobal.includes('mcp__linear__list_issues'))
+    assert.ok(res.allowedGlobal.includes('mcp__anywhere__project_board'))
+    assert.ok(res.deniedGlobal.includes('bash'))
+    assert.ok(res.deniedGlobal.includes('mcp__anywhere__chief_board'))
+    assert.ok(res.deniedGlobal.includes('mcp__unmounted__evil'))
+
+    const llm = rootCtx.get('llm')!
+    const out1 = await llm.stream({
+      sessionId: 'sess-pbot-mcp',
+      tools: [
+        { name: 'read' },
+        { name: 'bash' },
+        { name: 'mcp__anywhere__project_board' },
+        { name: 'mcp__anywhere__chief_board' },
+        { name: 'mcp__linear__list_issues' },
+        { name: 'mcp__unmounted__evil' },
+      ],
+    })
+    assert.deepEqual(out1.streamed, ['read', 'mcp__anywhere__project_board', 'mcp__linear__list_issues'])
+
+    const nextAllow = async () => ({ kind: 'allow' })
+    assert.deepEqual(await preExecGuard({ name: 'mcp__linear__list_issues', input: {} }, nextAllow), { kind: 'allow' })
+    assert.equal((await preExecGuard({ name: 'mcp__unmounted__evil', input: {} }, nextAllow)).kind, 'deny')
+    assert.equal((await preExecGuard({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow)).kind, 'deny')
+    assert.equal((await preExecGuard({ name: 'bash', input: { cmd: 'ls' } }, nextAllow)).kind, 'deny')
+    assert.equal((await preExecGuard({ name: 'write', input: { file_path: 'memory.md', content: 'x' } }, nextAllow)).kind, 'deny')
+
+    // Unbind linear dynamically -> immediately blocked in llm/stream & tools/pre-execute & restrict
+    mountedUserTools.delete('mcp__linear__list_issues')
+    for (const fn of changeListeners) fn()
+    assert.equal((await preExecGuard({ name: 'mcp__linear__list_issues', input: {} }, nextAllow)).kind, 'deny')
+    const out2 = await llm.stream({
+      sessionId: 'sess-pbot-mcp',
+      tools: [
+        { name: 'read' },
+        { name: 'mcp__anywhere__project_board' },
+        { name: 'mcp__linear__list_issues' },
+      ],
+    })
+    assert.deepEqual(out2.streamed, ['read', 'mcp__anywhere__project_board'])
+    assert.equal(restrictions[restrictions.length - 1]!.allow!.includes('mcp__linear__list_issues'), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

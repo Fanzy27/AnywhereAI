@@ -11,11 +11,21 @@ export type { AcpAdapterOptions, AcpAgentSpec, AcpDialectHooks, CustomAcpAgentCo
 export { AcpJsonRpcPeer, AcpConnectionClosedError, AcpRpcError } from './acp-peer.ts'
 export {
   ACP_LAUNCH_SPECS,
+  commandsForAcpSpec,
+  discardAgyListingSession,
+  discardHermesListingSession,
   getAcpAgentSpec,
+  groupAntigravityModels,
   extraSearchDirsForAcp,
   validateCustomAcpAgent,
   specFromCustomAcp,
+  stripAnsiAndSpinner,
+  parseAgyModelListing,
+  parseKiroModelListing,
   parseLineModelListing,
+  readCursorModelCatalog,
+  readGrokModelCatalog,
+  resolveAntigravityWireModel,
 } from './acp-dialects.ts'
 export type { AcpPermissionModes, AcpInteropInfo } from './acp-dialects.ts'
 export {
@@ -23,6 +33,7 @@ export {
   BUILTIN_ACP_AGENT_IDS,
   ALL_KNOWN_AGENT_IDS,
   isKnownAgentId,
+  resolveAcpExecutable,
   scanInstalledAcpAgents,
   createRegisteredAdapter,
 } from './registry.ts'

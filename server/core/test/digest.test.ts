@@ -408,3 +408,347 @@ test('worker sessions are excluded from DigestService and DailyDigest, while Dai
   assert.match(run.prompt, /严格防重复/)
   assert.match(run.prompt, /projects\/apollo/)
 })
+
+test('session digest caps entries at 100 turns: when >100 turns, first 80 turns compress into one paragraph at the front (including repeated compaction & import re-runs)', async () => {
+  const sid = await newSession({ title: 'Long 181-turn session' })
+  const baseTs = Date.now() - 200_000
+
+  // Helper to push N turns cleanly via core.digest.push (fast, tests live-equivalent compaction)
+  const makeEntries = (from: number, count: number) =>
+    Array.from({ length: count }, (_, idx) => {
+      const turn = from + idx
+      return {
+        sessionId: sid,
+        turn,
+        queryOrigin: 'you',
+        queryText: turn === 0 ? 'X'.repeat(2_200) + ' initial architecture prompt' : `Step ${String(turn + 1)} work`,
+        replyText: `Completed step ${String(turn + 1)} successfully.`,
+        replyLen: 40,
+        replyTruncated: false,
+        outcome: 'done' as const,
+        ...(turn % 10 === 0 ? { filesTouched: { paths: [`/repo/src/mod${String(turn)}.ts`], total: 1 } } : {}),
+        toolsUsed: { Edit: 1 },
+        startedAt: baseTs + turn * 1000,
+        endedAt: baseTs + turn * 1000 + 500,
+      }
+    })
+
+  // 1. Exactly 100 turns (0..99) + >1600-char prompt (must clamp safely without DB check failure) -> NO compaction yet
+  await digest().push(devId, { entries: makeEntries(0, 100) })
+  const r100 = await rows(sid)
+  assert.equal(r100.length, 100, '100 turns must not trigger compaction yet')
+  assert.equal(r100[0].turn_ref?.compacted, undefined)
+  assert.ok(r100[0].query_text.length <= 1_600, 'query_text must stay within DB check limit')
+
+  // 2. Turn 101 (turn=100) -> exceeds 100 turns -> earliest 80 turns (0..79) compressed into ONE paragraph at turn=0!
+  await digest().push(devId, { entries: makeEntries(100, 1) })
+  const r101 = await rows(sid)
+  assert.equal(r101.length, 22, '1 front compressed paragraph + 21 remaining turns (80..100)')
+  assert.equal(r101[0].turn, 0, 'compressed paragraph must sit at the very front (turn=0)')
+  assert.deepEqual(r101[0].turn_ref, { compacted: true, fromTurn: 0, toTurn: 79, turnsCompacted: 80 })
+  assert.ok(typeof r101[0].reply_summary === 'string' && r101[0].reply_summary.includes('前 80 轮'))
+  assert.ok(!r101[0].reply_summary.includes('\n'), 'compressed summary must be a single paragraph')
+  assert.equal(r101[1].turn, 80)
+  assert.equal(r101[r101.length - 1].turn, 100)
+
+  const sessView101 = await digest().forSession(sid, { limit: 100 })
+  assert.ok(sessView101.head.compressedPrefix, 'head must expose compressedPrefix')
+  assert.equal(sessView101.head.compressedPrefix!.turnsCompacted, 80)
+  assert.equal(sessView101.head.compressedPrefix!.fromTurn, 0)
+  assert.equal(sessView101.head.compressedPrefix!.toTurn, 79)
+  assert.ok(sessView101.head.rollingSummary?.includes('前 80 轮'))
+  const frontEntry = sessView101.entries.find((x) => x.turn === 0)
+  assert.deepEqual(frontEntry?.compacted, { fromTurn: 0, toTurn: 79, turnsCompacted: 80 })
+
+  // 3. 80 more turns (101..180 => 181 total turns) -> second compaction merges turns 80..159 into front paragraph (160 turns)!
+  await digest().push(devId, { entries: makeEntries(101, 80) })
+  const r181 = await rows(sid)
+  assert.equal(r181.length, 22, '1 merged front compressed paragraph (0..159) + 21 remaining turns (160..180)')
+  assert.deepEqual(r181[0].turn_ref, { compacted: true, fromTurn: 0, toTurn: 159, turnsCompacted: 160 })
+  assert.ok(r181[0].reply_summary.includes('前 160 轮'))
+  assert.equal(r181[1].turn, 160)
+  assert.equal(r181[r181.length - 1].turn, 180)
+
+  // 4. Imported session with 105 turns via extractImportedSession compacts first 80 turns AND re-running never re-inserts 0..79
+  const impSid = await newSession({ title: 'Imported 105-turn session', startedBy: 'device' })
+  const impEvents: Draft[] = []
+  let seq = 0
+  for (let t = 0; t < 105; t++) {
+    const ts = baseTs + t * 500
+    impEvents.push(
+      { kind: 'user_message', input: `Imported question ${String(t + 1)}`, evidence: 'conversation', sessionId: impSid, agentPath: [], receivedAt: ts, source: { streamId: 'import:ext-105', seq: seq++, index: 0 } } as unknown as Draft,
+      { kind: 'turn_started', sessionId: impSid, agentPath: [], receivedAt: ts + 1, source: { streamId: 'import:ext-105', seq: seq++, index: 0 } } as unknown as Draft,
+      { kind: 'text_delta', text: `Imported answer ${String(t + 1)}`, sessionId: impSid, agentPath: [], receivedAt: ts + 2, source: { streamId: 'import:ext-105', seq: seq++, index: 0 } } as unknown as Draft,
+      { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: impSid, agentPath: [], receivedAt: ts + 3, source: { streamId: 'import:ext-105', seq: seq++, index: 0 } } as unknown as Draft,
+    )
+  }
+  // Append in chunks of 200 events (protocol frame limit)
+  for (let i = 0; i < impEvents.length; i += 200) {
+    await dev.append(impSid, impEvents.slice(i, i + 200))
+  }
+  const ex1 = await digest().extractImportedSession(impSid)
+  assert.equal(ex1.entries, 105, 'head turnCount reflects all 105 logical turns')
+  const impRows1 = await rows(impSid)
+  assert.equal(impRows1.length, 26, '1 front compressed paragraph (0..79) + 25 remaining turns (80..104)')
+  assert.deepEqual(impRows1[0].turn_ref, { compacted: true, fromTurn: 0, toTurn: 79, turnsCompacted: 80 })
+  assert.equal(impRows1[1].turn, 80)
+
+  // Re-running extractImportedSession must NOT re-insert already compacted turns 0..79
+  const ex2 = await digest().extractImportedSession(impSid)
+  assert.equal(ex2.newEntries, 0)
+  const impRows2 = await rows(impSid)
+  assert.equal(impRows2.length, 26)
+})
+
+test('configurable async LLM rolling summarizer (OpenAI + Anthropic gateways), gateway-sync model selection, and privacy isolation', async () => {
+  const { pickDefaultCheapModel } = await import('../src/digest/memory-ai.ts')
+
+  // Unit check: pickDefaultCheapModel selects economical models strictly from the user's list (never invents presets)
+  assert.equal(pickDefaultCheapModel(['deepseek-reasoner', 'deepseek-chat']), 'deepseek-chat')
+  assert.equal(pickDefaultCheapModel(['deepseek-v4.1', 'deepseek-v4.1-flash']), 'deepseek-v4.1-flash')
+  assert.equal(pickDefaultCheapModel(['claude-sonnet-4-6', 'claude-haiku-4-5']), 'claude-haiku-4-5')
+  assert.equal(pickDefaultCheapModel(['my-private-model'], 'my-private-model'), 'my-private-model')
+  assert.equal(pickDefaultCheapModel([]), null)
+
+  const calls: { url: string; headers: Record<string, string>; body: any }[] = []
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const headers = Object.fromEntries(new Headers(init?.headers).entries())
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url, headers, body })
+
+    // Simulate OpenAI gateway that returns 404 on /chat/completions and succeeds on /responses
+    if (url.endsWith('/chat/completions') && url.includes('responses-only')) {
+      return new Response('not found', { status: 404 })
+    }
+    if (url.endsWith('/responses')) {
+      return new Response(JSON.stringify({
+        object: 'response',
+        model: body.model,
+        output_text: JSON.stringify({
+          briefSummary: 'Responses-API 精简摘要：已完成支付回调修复',
+          rollingSummary: '目标：修复支付回调。\n进展：通过 OpenAI Responses 网关异步生成摘要。',
+        }),
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.endsWith('/chat/completions')) {
+      return new Response(JSON.stringify({
+        model: body.model,
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              briefSummary: 'DeepSeek 异步摘要：重构鉴权中间件并补齐单测',
+              rollingSummary: '目标：重构鉴权中间件。\n状态：已修复 token 刷新竞态并补充单测。',
+            }),
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.endsWith('/v1/messages') || url.endsWith('/messages')) {
+      return new Response(JSON.stringify({
+        model: body.model,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            briefSummary: 'Anthropic 异步摘要：排查数据库连接池泄漏',
+            rollingSummary: '目标：排查连接池泄漏。\n结论：释放异常分支的 client 连接。',
+          }),
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response('unexpected url ' + url, { status: 500 })
+  }) as typeof fetch
+
+  const aiEnv = await makeEnv({}, { llmFetch: mockFetch })
+  try {
+    const d = await aiEnv.pairDevice('ai-dev')
+    const dv = new TestDevice(aiEnv, d.token, 'ai-dev')
+    await dv.connect()
+
+    // 1. Gateway sync picks deepseek-chat automatically, enables AI summary, and never returns plaintext API key over REST
+    const sync1 = await aiEnv.http('POST', '/api/v1/digest/settings/gateway-sync', {
+      body: {
+        protocol: 'openai',
+        baseUrl: 'https://gateway.example.test/v1',
+        apiKey: 'sk-super-secret-gateway-key-999999',
+        primaryModel: 'deepseek-reasoner',
+        models: ['deepseek-reasoner', 'deepseek-chat'],
+      },
+    })
+    assert.equal(sync1.status, 200, JSON.stringify(sync1.body))
+    assert.equal(sync1.body.llmEnabled, true)
+    assert.equal(sync1.body.llmModel, 'deepseek-chat')
+    assert.equal(sync1.body.llmHasApiKey, true)
+    assert.equal(sync1.body.userConfigured, false)
+    assert.ok(!JSON.stringify(sync1.body).includes('sk-super-secret-gateway-key-999999'), 'API key must NEVER leak over REST')
+
+    // Raw DB column must be encrypted (v1:...), never plaintext
+    const dbRow = (await aiEnv.db.query<{ llm_api_key_enc: string }>(`SELECT llm_api_key_enc FROM digest_settings WHERE id = 1`)).rows[0]!
+    assert.ok(dbRow.llm_api_key_enc.startsWith('v1:'))
+    assert.ok(!dbRow.llm_api_key_enc.includes('sk-super-secret-gateway-key-999999'))
+
+    // 2. Capture normal session turn -> async LLM upgrades brief_summary + rolling_summary + summary_model
+    const sid = aiEnv.store.newId('ses')
+    await dv.upsertSession(sid, { title: 'Auth refactor' })
+    await dv.append(sid, turnEvents(sid, {
+      query: '重构鉴权中间件，修复 token sk-proj-1234567890abcdefghijklmnop 泄露',
+      final: '已修复竞态并补齐单测',
+    }))
+    await aiEnv.core.chief.digest.flushAi()
+    const head1 = (await aiEnv.db.query(`SELECT brief_summary, rolling_summary, summary_model FROM session_digest_head WHERE session_id = $1`, [sid])).rows[0]!
+    assert.equal(head1.brief_summary, 'DeepSeek 异步摘要：重构鉴权中间件并补齐单测')
+    assert.ok(String(head1.rolling_summary).includes('重构鉴权中间件'))
+    assert.equal(head1.summary_model, 'deepseek-chat')
+    assert.ok(!JSON.stringify(calls).includes('sk-proj-1234567890abcdefghijklmnop'), 'secrets must be scrubbed before calling LLM')
+
+    // 3. Private session must NEVER invoke LLM summarizer
+    const callsBeforePrivate = calls.length
+    const privSid = aiEnv.store.newId('ses')
+    await dv.upsertSession(privSid, { privacy: 'private', title: 'Private secret' })
+    await dv.append(privSid, turnEvents(privSid, { query: 'private secret question', final: 'private secret answer' }))
+    await aiEnv.core.chief.digest.flushAi()
+    assert.equal(calls.length, callsBeforePrivate, 'private session must NEVER call summary LLM')
+    const privHead = (await aiEnv.db.query(`SELECT brief_summary, rolling_summary FROM session_digest_head WHERE session_id = $1`, [privSid])).rows[0]!
+    assert.equal(privHead.brief_summary, null)
+    assert.equal(privHead.rolling_summary, null)
+
+    // 4. Test OpenAI /responses fallback via /api/v1/digest/settings/test
+    const testResp = await aiEnv.http('POST', '/api/v1/digest/settings/test', {
+      body: { protocol: 'openai', baseUrl: 'https://responses-only.example.test/v1', model: 'deepseek-chat' },
+    })
+    assert.equal(testResp.status, 200, JSON.stringify(testResp.body))
+    assert.equal(testResp.body.ok, true)
+    assert.equal(testResp.body.model, 'deepseek-chat')
+
+    // 5. Switch to Anthropic gateway via PUT settings -> uses /v1/messages & x-api-key
+    const putAnth = await aiEnv.http('PUT', '/api/v1/digest/settings', {
+      body: {
+        llmEnabled: true,
+        llmProtocol: 'anthropic',
+        llmBaseUrl: 'https://anthropic-gw.example.test',
+        llmApiKey: 'anth-key-secret-12345678',
+        llmModel: 'claude-haiku-4-5',
+      },
+    })
+    assert.equal(putAnth.status, 200, JSON.stringify(putAnth.body))
+    assert.equal(putAnth.body.userConfigured, true)
+
+    const sid2 = aiEnv.store.newId('ses')
+    await dv.upsertSession(sid2, { title: 'Pool leak' })
+    await dv.append(sid2, turnEvents(sid2, { query: '排查连接池泄漏', final: '定位到异常分支未释放连接' }))
+    await aiEnv.core.chief.digest.flushAi()
+    const head2 = (await aiEnv.db.query(`SELECT brief_summary, summary_model FROM session_digest_head WHERE session_id = $1`, [sid2])).rows[0]!
+    assert.equal(head2.brief_summary, 'Anthropic 异步摘要：排查数据库连接池泄漏')
+    assert.equal(head2.summary_model, 'claude-haiku-4-5')
+    assert.ok(calls.some((c) => c.url === 'https://anthropic-gw.example.test/v1/messages' && c.headers['x-api-key'] === 'anth-key-secret-12345678'))
+
+    // 6. User turns LLM OFF via PUT -> subsequent gateway-sync MUST respect OFF and NOT re-enable or override model!
+    const putOff = await aiEnv.http('PUT', '/api/v1/digest/settings', { body: { llmEnabled: false } })
+    assert.equal(putOff.status, 200)
+    assert.equal(putOff.body.llmEnabled, false)
+
+    const syncAfterOff = await aiEnv.http('POST', '/api/v1/digest/settings/gateway-sync', {
+      body: {
+        protocol: 'openai',
+        baseUrl: 'https://gateway.example.test/v1',
+        apiKey: 'sk-another-key-88888888',
+        primaryModel: 'deepseek-v4',
+        models: ['deepseek-v4', 'deepseek-chat'],
+      },
+    })
+    assert.equal(syncAfterOff.status, 200)
+    assert.equal(syncAfterOff.body.llmEnabled, false, 'gateway-sync must never re-enable after user explicitly disabled LLM summaries')
+    assert.equal(syncAfterOff.body.llmModel, 'claude-haiku-4-5', 'gateway-sync must never overwrite user-chosen model')
+    assert.ok(syncAfterOff.body.availableModels.includes('deepseek-v4'), 'gateway-sync still refreshes availableModels list')
+
+    const callsWhenOff = calls.length
+    const sid3 = aiEnv.store.newId('ses')
+    await dv.upsertSession(sid3, { title: 'Rule-only turn' })
+    await dv.append(sid3, turnEvents(sid3, { query: '优化构建脚本', final: '已缩短构建耗时 40%' }))
+    await aiEnv.core.chief.digest.flushAi()
+    assert.equal(calls.length, callsWhenOff, 'LLM must not be called when llmEnabled=false')
+    const head3 = (await aiEnv.db.query(`SELECT brief_summary, rolling_summary FROM session_digest_head WHERE session_id = $1`, [sid3])).rows[0]!
+    assert.ok(String(head3.brief_summary).includes('优化构建脚本'), 'deterministic brief_summary still populates when LLM is off')
+
+    dv.close()
+  } finally {
+    await aiEnv.close()
+  }
+})
+
+test('hybrid vector + FTS RRF search recalls semantically similar sessions with zero lexical overlap and degrades cleanly when disabled', async () => {
+  // Deterministic semantic embedder: maps database-perf vocabulary to axis 0, UI-theme vocabulary to axis 1, billing to axis 2.
+  const semanticVec = (text: string): number[] => {
+    const s = text.toLowerCase()
+    const v0 = /(postgres|sql|index|query|latency|database|慢查询|索引|数据库)/.test(s) ? 1 : 0.01
+    const v1 = /(dark mode|css|palette|theme|配色|主题|深色)/.test(s) ? 1 : 0.01
+    const v2 = /(invoice|stripe|billing|payment|账单|支付)/.test(s) ? 1 : 0.01
+    const norm = Math.hypot(v0, v1, v2)
+    return [v0 / norm, v1 / norm, v2 / norm]
+  }
+  const fakeEmbedder = {
+    configured: true,
+    model: 'test-semantic-embed-v1',
+    async embed(texts: string[]) {
+      return texts.map(semanticVec)
+    },
+  }
+
+  const hybEnv = await makeEnv({}, { embedder: fakeEmbedder })
+  try {
+    const d = await hybEnv.pairDevice('hyb-dev')
+    const dv = new TestDevice(hybEnv, d.token, 'hyb-dev')
+    await dv.connect()
+
+    // Enable hybrid vector search via REST API
+    const put = await hybEnv.http('PUT', '/api/v1/digest/settings', {
+      body: { embeddingEnabled: true, embeddingModel: 'test-semantic-embed-v1' },
+    })
+    assert.equal(put.status, 200, JSON.stringify(put.body))
+    assert.equal(put.body.embeddingEnabled, true)
+    assert.equal(put.body.embeddingConfigured, true)
+
+    const dbSid = hybEnv.store.newId('ses')
+    const uiSid = hybEnv.store.newId('ses')
+    const privSid = hybEnv.store.newId('ses')
+    await dv.upsertSession(dbSid, { title: 'PG tuning' })
+    await dv.upsertSession(uiSid, { title: 'Theme work' })
+    await dv.upsertSession(privSid, { privacy: 'private', title: 'Secret PG tuning' })
+
+    await dv.append(dbSid, turnEvents(dbSid, { query: 'Fix Postgres index scan latency', final: 'Added composite B-tree index on sessions table' }))
+    await dv.append(uiSid, turnEvents(uiSid, { query: 'Update CSS dark mode palette', final: 'Adjusted surface contrast variables' }))
+    await dv.append(privSid, turnEvents(privSid, { query: 'Private Postgres index work', final: 'Hidden from vector index' }))
+    await hybEnv.core.chief.digest.flushAi()
+
+    // Verify embeddings stored for normal sessions and NEVER for private session
+    const embNormal = (await hybEnv.db.query(`SELECT embedding_vec, embedding_model FROM session_digest_entry WHERE session_id = $1`, [dbSid])).rows[0]!
+    assert.ok(Array.isArray(embNormal.embedding_vec) && embNormal.embedding_vec.length === 3)
+    assert.equal(embNormal.embedding_model, 'test-semantic-embed-v1')
+    const embPriv = (await hybEnv.db.query(`SELECT embedding_vec FROM session_digest_entry WHERE session_id = $1`, [privSid])).rows[0]!
+    assert.equal(embPriv.embedding_vec, null, 'private sessions must never be embedded')
+
+    // Zero-lexical-overlap semantic query ("数据库 慢查询" vs English "Postgres index scan latency")!
+    const hybridRes = await hybEnv.core.chief.digest.query({ q: '数据库 慢查询', limit: 5, detail: 'entries' })
+    assert.equal(hybridRes.mode, 'hybrid', 'enabled vector search must return mode=hybrid')
+    assert.equal(hybridRes.items.length, 1, 'must semantically recall only the matching database session')
+    assert.equal(hybridRes.items[0]!.head.sessionId, dbSid)
+
+    // Flipping dbSid to private immediately strips its embedding_vec & brief_summary so it can no longer be recalled
+    await dv.upsertSession(dbSid, { privacy: 'private' })
+    await hybEnv.core.chief.digest.idle()
+    const afterStrip = (await hybEnv.db.query(`SELECT embedding_vec FROM session_digest_entry WHERE session_id = $1`, [dbSid])).rows[0]!
+    assert.equal(afterStrip.embedding_vec, null, 'stripText must wipe embedding_vec when session turns private')
+    const afterRes = await hybEnv.core.chief.digest.query({ q: '数据库 慢查询', limit: 5, detail: 'entries' })
+    assert.equal(afterRes.items.length, 0)
+
+    // Disabling embeddingEnabled cleanly degrades to FTS / substring
+    await hybEnv.http('PUT', '/api/v1/digest/settings', { body: { embeddingEnabled: false } })
+    const ftsRes = await hybEnv.core.chief.digest.query({ q: 'palette', limit: 5, detail: 'entries' })
+    assert.notEqual(ftsRes.mode, 'hybrid')
+    assert.equal(ftsRes.items[0]?.head.sessionId, uiSid)
+
+    dv.close()
+  } finally {
+    await hybEnv.close()
+  }
+})

@@ -1,6 +1,6 @@
 /**
  * Pure `ssh -T` stdio transport for running remote agent CLIs (Claude, Codex, 22+ ACP CLIs)
- * and POSIX workspace/probe helpers on remote hosts (e.g. remote-box, cloud VMs, lab servers).
+ * and POSIX workspace/probe helpers on remote hosts (e.g. my-server, cloud VMs, lab servers).
  *
  * Strict compliance & security invariants:
  *  - NEVER uses SSH port forwarding (`-L`, `-R`, `-D`, `-W`, LocalForward, RemoteForward, DynamicForward).
@@ -10,16 +10,18 @@
  *  - Requires ZERO daemon, Node.js, or port installation on the remote host.
  */
 import { execFile } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
-import { ACP_LAUNCH_SPECS, specFromCustomAcp, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
+import { ACP_LAUNCH_SPECS, commandsForAcpSpec, specFromCustomAcp, type CustomAcpAgentConfig } from '../adapters/acp-dialects.ts'
 import type { RemoteExecResult, RemoteSpawnTransport } from '../adapters/types.ts'
 
 export interface SshTargetConfig {
   id: string
   displayName: string
-  /** SSH config alias (e.g. `remote-box`) or hostname/IP. */
+  /** SSH config alias (e.g. `my-server`) or hostname/IP. */
   host: string
   user?: string | undefined
   port?: number | undefined
@@ -53,6 +55,8 @@ export interface RemoteHostProbeResult {
   arch?: string
   home?: string
   defaultCwd?: string
+  /** True when the remote host has an Antigravity Desktop / Hub Server conversation store (`~/.gemini/antigravity`). */
+  hasAntigravityDesktop?: boolean
   agents: RemoteProbedAgent[]
   latencyMs: number
   error?: string
@@ -107,6 +111,40 @@ export function sshDestination(target: SshTargetConfig): string {
   return clean.user ? `${clean.user}@${clean.host}` : clean.host
 }
 
+const MAX_CONTROL_PATH_BYTES = 80 // macOS sun_path is 104 bytes; OpenSSH appends a 17-char temp suffix on bind()
+
+function ensurePrivateSocketDir(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const st = lstatSync(dir)
+    if (!st.isDirectory() || st.isSymbolicLink()) return false
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false
+    try { chmodSync(dir, 0o700) } catch { /* ignore */ }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve a safe OpenSSH `ControlPath` that NEVER contains whitespace/quotes (which OpenSSH splits in `-o ControlPath=...`)
+ * and stays strictly within macOS's 104-byte Unix domain socket `sun_path` ceiling (leaving headroom for OpenSSH's mux suffix).
+ */
+export function resolveSshControlPath(controlDir: string | undefined, target: SshTargetConfig): string | undefined {
+  if (!controlDir || target.disableControlMaster || process.platform === 'win32') return undefined
+  const key = `${target.user ?? ''}@${target.host}:${String(target.port ?? '')}:${target.sshConfigPath ?? ''}`
+  const sockName = `c-${createHash('sha256').update(key).digest('hex').slice(0, 16)}`
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u'
+  const candidates = [controlDir, `/tmp/aa-ssh-${uid}`, join(tmpdir(), `aa-ssh-${uid}`)]
+  for (const dir of candidates) {
+    if (!dir || /[\s"'\r\n\0]/.test(dir)) continue
+    const full = join(dir, sockName)
+    if (Buffer.byteLength(full, 'utf8') > MAX_CONTROL_PATH_BYTES) continue
+    if (ensurePrivateSocketDir(dir)) return full
+  }
+  return undefined
+}
+
 /**
  * Build hardened OpenSSH CLI arguments.
  * Guarantees ZERO port forwarding (`ClearAllForwardings=yes`, never `-L/-R/-D`) and non-interactive `BatchMode=yes`.
@@ -124,16 +162,18 @@ export function buildSshBaseArgs(target: SshTargetConfig, opts: { tty?: boolean;
   if (clean.sshConfigPath) args.push('-F', clean.sshConfigPath)
   if (clean.port !== undefined) args.push('-p', String(clean.port))
   if (clean.identityFile) args.push('-i', clean.identityFile)
-  if (clean.controlDir && !clean.disableControlMaster && process.platform !== 'win32') {
-    try { mkdirSync(clean.controlDir, { recursive: true, mode: 0o700 }) } catch { /* ignore */ }
-    const controlPath = join(clean.controlDir, 'aa-%C')
+  const controlPath = resolveSshControlPath(clean.controlDir, clean)
+  if (controlPath) {
     args.push('-o', 'ControlMaster=auto', '-o', 'ControlPersist=120', '-o', `ControlPath=${controlPath}`)
   }
   return args
 }
 
 const REMOTE_PATH_PREAMBLE =
-  'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+  'export PATH="$HOME/.local/bin:$HOME/.gemini/bin:$HOME/.gemini/antigravity/bin:$HOME/.antigravity/antigravity/bin:$HOME/.claude/local:$HOME/.claude/bin:$HOME/.codex/bin:$HOME/.opencode/bin:$HOME/.kimi-code/bin:$HOME/.kimi/bin:$HOME/.kilo/bin:$HOME/.grok/bin:$HOME/.mimocode/bin:$HOME/.hermes/bin:$HOME/.cursor/bin:$HOME/.codebuddy/bin:$HOME/.qwen/bin:$HOME/.goose/bin:$HOME/.kiro/bin:$HOME/.cline/bin:$HOME/.factory/bin:$HOME/.omp/bin:$HOME/.augment/bin:$HOME/.qoder/bin:$HOME/.local/share/devin/cli/_versions/current/bin:$HOME/.volta/bin:$HOME/.bun/bin:$HOME/.npm/node_modules/bin:$HOME/.npm/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/Library/pnpm:$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/go/bin:$HOME/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH"; for _aa_d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$_aa_d" ] && PATH="$_aa_d:$PATH"; done; export PATH'
+
+const REMOTE_LOGIN_PATH_SNIPPET =
+  '_aa_sh="${SHELL:-/bin/sh}"; if [ -x "$_aa_sh" ]; then if command -v timeout >/dev/null 2>&1; then _aa_lp=$(timeout 3 "$_aa_sh" -lc \'printf "__AA_RPATH_S__%s__AA_RPATH_E__" "$PATH"\' </dev/null 2>/dev/null || true); else _aa_lp=$("$_aa_sh" -lc \'printf "__AA_RPATH_S__%s__AA_RPATH_E__" "$PATH"\' </dev/null 2>/dev/null || true); fi; case "$_aa_lp" in *__AA_RPATH_S__*__AA_RPATH_E__*) _aa_lp=${_aa_lp#*__AA_RPATH_S__}; _aa_lp=${_aa_lp%%__AA_RPATH_E__*}; if [ -n "$_aa_lp" ]; then export PATH="$PATH:$_aa_lp"; printf \'RPATH\\t%s\\n\' "$_aa_lp"; fi ;; esac; fi'
 
 /** Build a POSIX remote command string for running an executable with optional cwd and env vars. */
 export function buildRemoteShellCommand(opts: {
@@ -146,7 +186,7 @@ export function buildRemoteShellCommand(opts: {
 }): string {
   const parts: string[] = [REMOTE_PATH_PREAMBLE]
   if (opts.extraDirs && opts.extraDirs.length > 0) {
-    const safeDirs = opts.extraDirs.filter((d) => d && !/[\r\n\0]/.test(d)).map(shellQuote).join(':')
+    const safeDirs = [...new Set(opts.extraDirs.filter((d) => d && !/[\r\n\0]/.test(d)))].map(shellQuote).join(':')
     if (safeDirs) parts.push(`export PATH=${safeDirs}:"$PATH"`)
   }
   if (opts.cwd) {
@@ -170,11 +210,23 @@ export class SshTransport implements RemoteSpawnTransport {
   readonly label: string
   readonly target: SshTargetConfig
   private readonly whichCache = new Map<string, { at: number; path: string | undefined }>()
+  private remoteExtraDirs: string[] = []
+  private antigravityDesktopDetected = false
 
   constructor(target: SshTargetConfig) {
     this.target = validateSshTarget(target)
     this.id = this.target.id
     this.label = `${this.target.displayName} (${this.target.host})`
+  }
+
+  /** Whether the remote host was detected to have `~/.gemini/antigravity` Desktop/Hub Server data. */
+  hasAntigravityDesktop(): boolean {
+    return this.antigravityDesktopDetected
+  }
+
+  /** Extra PATH directories learned from the remote user's login shell during `probeHost()`. */
+  learnedRemoteDirs(): readonly string[] {
+    return this.remoteExtraDirs
   }
 
   private sshBin(): string {
@@ -231,6 +283,7 @@ export class SshTransport implements RemoteSpawnTransport {
       ...(opts.args ? { args: opts.args } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(this.remoteExtraDirs.length > 0 ? { extraDirs: this.remoteExtraDirs } : {}),
       execReplace: true,
     })
     return this.execShell(remoteCmd, {
@@ -250,6 +303,7 @@ export class SshTransport implements RemoteSpawnTransport {
       args: opts.args,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(this.remoteExtraDirs.length > 0 ? { extraDirs: this.remoteExtraDirs } : {}),
       execReplace: true,
     })
     const sshArgs = [...buildSshBaseArgs(this.target, { tty: false }), sshDestination(this.target), remoteCmd]
@@ -267,10 +321,11 @@ export class SshTransport implements RemoteSpawnTransport {
 
   async which(command: string, extraDirs: readonly string[] = []): Promise<string | undefined> {
     if (!command || /[\r\n\0]/.test(command)) return undefined
-    const key = `${command}\u0000${extraDirs.join(':')}`
+    const mergedDirs = [...new Set([...extraDirs, ...this.remoteExtraDirs])]
+    const key = `${command}\u0000${mergedDirs.join(':')}`
     const hit = this.whichCache.get(key)
     if (hit && Date.now() - hit.at < 60_000) return hit.path
-    const dirPrefix = extraDirs.filter((d) => d && !/[\r\n\0]/.test(d)).map(shellQuote).join(':')
+    const dirPrefix = mergedDirs.filter((d) => d && !/[\r\n\0]/.test(d)).map(shellQuote).join(':')
     const script = [
       REMOTE_PATH_PREAMBLE,
       ...(dirPrefix ? [`export PATH=${dirPrefix}:"$PATH"`] : []),
@@ -283,19 +338,19 @@ export class SshTransport implements RemoteSpawnTransport {
   }
 
   /**
-   * Single-roundtrip probe of the remote host: detects OS, arch, hostname, `$HOME`, and all installed
-   * built-in agents (`claude`, `codex`, 22 ACP CLIs) plus any custom ACP specs.
+   * Single-roundtrip probe of the remote host: detects OS, arch, hostname, `$HOME`, login-shell PATH,
+   * and all installed built-in agents (`claude`, `codex`, built-in ACP CLIs) plus any custom ACP specs.
    */
   async probeHost(customSpecs: readonly CustomAcpAgentConfig[] = []): Promise<RemoteHostProbeResult> {
     const started = Date.now()
-    const candidates: Array<{ id: string; name: string; command: string; transport: RemoteProbedAgent['transport']; custom?: boolean }> = [
-      { id: 'claude', name: 'Claude Code', command: 'claude', transport: 'cli' },
-      { id: 'codex', name: 'Codex', command: 'codex', transport: 'app-server' },
-      ...ACP_LAUNCH_SPECS.map((s) => ({ id: s.id, name: s.name, command: s.command, transport: 'acp' as const })),
+    const candidates: Array<{ id: string; name: string; command: string; commands: readonly string[]; transport: RemoteProbedAgent['transport']; custom?: boolean }> = [
+      { id: 'claude', name: 'Claude Code', command: 'claude', commands: ['claude'], transport: 'cli' },
+      { id: 'codex', name: 'Codex', command: 'codex', commands: ['codex'], transport: 'app-server' },
+      ...ACP_LAUNCH_SPECS.map((s) => ({ id: s.id, name: s.name, command: s.command, commands: commandsForAcpSpec(s), transport: 'acp' as const })),
       ...customSpecs.flatMap((c) => {
         try {
           const spec = specFromCustomAcp(c)
-          return [{ id: spec.id, name: spec.name, command: spec.command, transport: 'acp' as const, custom: true }]
+          return [{ id: spec.id, name: spec.name, command: spec.command, commands: commandsForAcpSpec(spec), transport: 'acp' as const, custom: true }]
         } catch {
           return []
         }
@@ -303,21 +358,23 @@ export class SshTransport implements RemoteSpawnTransport {
     ]
 
     const checks = candidates.map((c) => {
-      const qCmd = shellQuote(c.command)
       const qId = shellQuote(c.id)
-      return `p=$(command -v ${qCmd} 2>/dev/null || true); if [ -n "$p" ]; then v=$("$p" --version 2>&1 | head -n 1 | tr '\\t\\r\\n' '   '); printf 'AGENT\\t%s\\t%s\\t%s\\n' ${qId} "$p" "$v"; fi`
+      const resolveChain = c.commands.map((cmd) => `command -v ${shellQuote(cmd)} 2>/dev/null`).join(' || ')
+      return `p=$(${resolveChain} || true); if [ -n "$p" ]; then v=$("$p" --version 2>&1 | head -n 1 | tr '\\t\\r\\n' '   '); [ -z "$v" ] && v=$("$p" -V 2>&1 | head -n 1 | tr '\\t\\r\\n' '   '); printf 'AGENT\\t%s\\t%s\\t%s\\n' ${qId} "$p" "$v"; fi`
     })
 
     const script = [
       REMOTE_PATH_PREAMBLE,
+      REMOTE_LOGIN_PATH_SNIPPET,
       `printf 'HOST\\t%s\\n' "$(hostname 2>/dev/null || uname -n)"`,
       `printf 'OS\\t%s\\n' "$(uname -s 2>/dev/null || echo Linux)"`,
       `printf 'ARCH\\t%s\\n' "$(uname -m 2>/dev/null || echo x86_64)"`,
       `printf 'HOME\\t%s\\n' "$HOME"`,
+      `[ -d "$HOME/.gemini/antigravity/conversations" ] && printf 'AGY_DESKTOP\\t1\\n'`,
       ...checks,
     ].join('; ')
 
-    const res = await this.execShell(script, { timeoutMs: 20_000 })
+    const res = await this.execShell(script, { timeoutMs: 25_000 })
     const latencyMs = Date.now() - started
     if (res.code !== 0 && !res.stdout.includes('HOME\t')) {
       return {
@@ -334,6 +391,8 @@ export class SshTransport implements RemoteSpawnTransport {
     let osName: string | undefined
     let arch: string | undefined
     let home: string | undefined
+    let hasAgyDesktop = false
+    const learnedDirs = new Set<string>()
     const foundById = new Map<string, { path: string; version?: string }>()
 
     for (const line of res.stdout.split(/\r?\n/)) {
@@ -342,11 +401,30 @@ export class SshTransport implements RemoteSpawnTransport {
       else if (parts[0] === 'OS' && parts[1]) osName = parts[1].trim()
       else if (parts[0] === 'ARCH' && parts[1]) arch = parts[1].trim()
       else if (parts[0] === 'HOME' && parts[1]) home = parts[1].trim()
-      else if (parts[0] === 'AGENT' && parts[1] && parts[2]) {
+      else if (parts[0] === 'AGY_DESKTOP' && parts[1]?.trim() === '1') hasAgyDesktop = true
+      else if (parts[0] === 'RPATH' && parts[1]) {
+        for (const dir of parts[1].split(':')) {
+          const clean = dir.trim()
+          if (clean.startsWith('/') && !/[\r\n\0]/.test(clean)) learnedDirs.add(clean)
+        }
+      } else if (parts[0] === 'AGENT' && parts[1] && parts[2]) {
         const ver = parts[3]?.trim().slice(0, 200)
-        foundById.set(parts[1], { path: parts[2].trim(), ...(ver ? { version: ver } : {}) })
-        this.whichCache.set(`${candidates.find((c) => c.id === parts[1])?.command ?? parts[1]}\u0000`, { at: Date.now(), path: parts[2].trim() })
+        const binPath = parts[2].trim()
+        foundById.set(parts[1], { path: binPath, ...(ver ? { version: ver } : {}) })
+        const dir = binPath.includes('/') ? binPath.slice(0, binPath.lastIndexOf('/')) : ''
+        if (dir.startsWith('/')) learnedDirs.add(dir)
       }
+    }
+
+    if (learnedDirs.size > 0) {
+      this.remoteExtraDirs = [...learnedDirs]
+    }
+    this.antigravityDesktopDetected = hasAgyDesktop
+    for (const [id, hit] of foundById) {
+      const cand = candidates.find((c) => c.id === id)
+      const cmd = cand?.command ?? id
+      this.whichCache.set(`${cmd}\u0000${this.remoteExtraDirs.join(':')}`, { at: Date.now(), path: hit.path })
+      this.whichCache.set(`${cmd}\u0000`, { at: Date.now(), path: hit.path })
     }
 
     const lowerOs = (osName ?? '').toLowerCase()
@@ -373,6 +451,7 @@ export class SshTransport implements RemoteSpawnTransport {
       ...(osName ? { osName } : {}),
       ...(arch ? { arch } : {}),
       ...(home ? { home, defaultCwd: home } : {}),
+      ...(hasAgyDesktop ? { hasAntigravityDesktop: true } : {}),
       agents,
       latencyMs,
     }
@@ -380,8 +459,8 @@ export class SshTransport implements RemoteSpawnTransport {
 
   /** Gracefully close any OpenSSH ControlMaster socket for this target (best-effort). */
   async closeControlMaster(): Promise<void> {
-    if (!this.target.controlDir || this.target.disableControlMaster || process.platform === 'win32') return
-    const controlPath = join(this.target.controlDir, 'aa-%C')
+    const controlPath = resolveSshControlPath(this.target.controlDir, this.target)
+    if (!controlPath) return
     const args = ['-O', 'exit', '-o', `ControlPath=${controlPath}`, sshDestination(this.target)]
     await new Promise<void>((resolve) => {
       execFile(this.sshBin(), args, { timeout: 5_000, env: this.localEnv(), windowsHide: true }, () => resolve())

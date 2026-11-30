@@ -70,7 +70,7 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 const SEARCH_LIST_TOOLS = new Set(['glob', 'grep', 'ls', 'list', 'find', 'search'])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文档读写工具（限 Vault 文档库与本项目关联文档子树）、ask_user 与已授权的 14 个项目 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文档读写工具（限 Vault 文档库与本项目关联文档子树）、ask_user、已授权的 14 个项目 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export const PROJECT_BOT_READ_ONLY_VAULT_REASON =
   '项目管家只能读取文档库（Vault）内非 sealed 目录的文档，禁止读取 sealed/ 或 Vault 之外的任意路径。'
@@ -81,10 +81,26 @@ export const PROJECT_BOT_UNBOUND_WRITE_REASON =
 export const PROJECT_BOT_DOC_SUBTREE_REASON =
   '项目管家只能修改本项目关联的文档及其同名子目录（<doc_path>.md 与 <doc_path>/**），禁止写入日记、memory.md、inbox/tasks、system/** 或其他项目文档。'
 
-export function isProjectBotToolAllowed(name) {
+/**
+ * Matches third-party MCP tool names (`mcp__<slug>__<tool>`) while strictly excluding reserved platform
+ * `mcp__anywhere__*` tools (which must pass `PROJECT_BOT_MCP_TOOLS` explicitly).
+ */
+export function isUserMcpToolName(name) {
+  return (
+    typeof name === 'string' &&
+    name.startsWith('mcp__') &&
+    !name.startsWith('mcp__anywhere__') &&
+    name.indexOf('__', 5) > 5
+  )
+}
+
+export function isProjectBotToolAllowed(name, opts) {
   if (typeof name !== 'string' || name === '') return false
   if (PROJECT_BOT_NATIVE_TOOLS.has(name)) return true
   if (PROJECT_BOT_MCP_TOOLS.has(name)) return true
+  if (typeof opts?.isUserMcpTool === 'function' && isUserMcpToolName(name)) {
+    return Boolean(opts.isUserMcpTool(name))
+  }
   return false
 }
 
@@ -1226,11 +1242,12 @@ function registerPromptSection(agent, contractText) {
 
 /**
  * Lock one Project Bot agent scope to native Vault read (non-sealed), bound `docPath` subtree write (or no native
- * write when `docPath` is null), `ask_user`, and its granted 14 `mcp__anywhere__*` tools.
+ * write when `docPath` is null), `ask_user`, its granted 14 `mcp__anywhere__*` tools, and explicitly bound/mounted
+ * third-party user MCP tools approved by `isUserMcpTool`.
  * Uses a WeakMap per agent instance so repeated calls with unchanged args are idempotent no-ops, while live updates to
- * `docPath` or `contractText` refresh enforcement and prompt sections without stacking listeners.
+ * `docPath`, `contractText`, or `isUserMcpTool` refresh enforcement and prompt sections without stacking listeners.
  */
-export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vault, docPath = null, contractText } = {}) {
+export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vault, docPath = null, contractText, isUserMcpTool } = {}) {
   if (!agent || !agent.ctx) {
     return {
       alreadyApplied: false,
@@ -1244,14 +1261,16 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     }
   }
 
-  registerSessionLlmToolFilter(agent, isProjectBotToolAllowed)
   const normalizedDocPath = normalizeProjectDocPath(docPath)
   const existing = agentStates.get(agent)
   if (existing) {
     const nextContract = typeof contractText === 'string' ? contractText : existing.contractText
+    const nextUserMcpTool = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const docChanged = existing.docPath !== normalizedDocPath
     const promptChanged = nextContract !== existing.contractText
-    if (!docChanged && !promptChanged) {
+    const mcpPredicateChanged = nextUserMcpTool !== existing.isUserMcpTool
+    registerSessionLlmToolFilter(agent, existing.checkToolAllowed)
+    if (!docChanged && !promptChanged && !mcpPredicateChanged) {
       return {
         alreadyApplied: true,
         updated: false,
@@ -1264,6 +1283,10 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
       }
     }
     existing.docPath = normalizedDocPath
+    existing.isUserMcpTool = nextUserMcpTool
+    if (mcpPredicateChanged && typeof existing.reapplyRestriction === 'function') {
+      existing.reapplyRestriction()
+    }
     if (promptChanged) {
       if (typeof existing.disposePrompt === 'function') existing.disposePrompt()
       existing.contractText = nextContract
@@ -1284,9 +1307,14 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
   const state = {
     docPath: normalizedDocPath,
     contractText: typeof contractText === 'string' ? contractText : '',
+    isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     disposePrompt: undefined,
+    reapplyRestriction: undefined,
+    checkToolAllowed: null,
   }
+  state.checkToolAllowed = (name) => isProjectBotToolAllowed(name, { isUserMcpTool: state.isUserMcpTool })
   agentStates.set(agent, state)
+  registerSessionLlmToolFilter(agent, state.checkToolAllowed)
 
   const allowedGlobal = []
   const deniedGlobal = []
@@ -1297,8 +1325,8 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     let lastKey = ''
     const applyRestriction = (recordInitial) => {
       const candidateNames = resolveRestrictableToolNames(agent, scopedTools, globalSource)
-      const allow = candidateNames.filter((n) => PROJECT_BOT_NATIVE_TOOLS.has(n)).sort()
-      const deny = candidateNames.filter((n) => !PROJECT_BOT_NATIVE_TOOLS.has(n)).sort()
+      const allow = candidateNames.filter((n) => state.checkToolAllowed(n)).sort()
+      const deny = candidateNames.filter((n) => !state.checkToolAllowed(n)).sort()
       const key = allow.length > 0 ? `allow:${allow.join(',')}` : deny.length > 0 ? `deny:${deny.join(',')}` : ''
       if (key === '' || key === lastKey) return
       lastKey = key
@@ -1319,6 +1347,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
         }
       }
     }
+    state.reapplyRestriction = () => applyRestriction(false)
     applyRestriction(true)
     if (typeof agent.ctx.on === 'function') {
       agent.ctx.on('tools/change', () => applyRestriction(false))
@@ -1335,7 +1364,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
   if (typeof agent.ctx.on === 'function') {
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
       const name = exec?.name
-      if (!isProjectBotToolAllowed(name)) {
+      if (!state.checkToolAllowed(name)) {
         return { kind: 'deny', reason: PROJECT_BOT_DENY_REASON }
       }
       const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params

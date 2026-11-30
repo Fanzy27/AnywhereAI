@@ -258,12 +258,38 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       await channel.ready
       if(sessions.has(opts.sessionId))return sessions.get(opts.sessionId)
       const emitter=new DraftEmitter(opts.sessionId)
-      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,executingCommandCount:0}
+      const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,lastProjectedModeId:undefined,lastNonPlanModeId:undefined,executingCommandCount:0}
       sessions.set(s.sessionId,s)
+      const emitModeChange=(planMode,rawModeId,reason)=>{
+        const nextModeId=cleanModeId(rawModeId)??(typeof planMode==='boolean'?(planMode?'plan':(s.lastNonPlanModeId??'default')):undefined)
+        const planChanged=typeof planMode==='boolean'&&planMode!==s.lastProjectedPlanMode
+        const modeChanged=nextModeId!==undefined&&nextModeId!==s.lastProjectedModeId
+        if(!planChanged&&!modeChanged)return
+        if(typeof planMode==='boolean'){
+          s.lastProjectedPlanMode=planMode
+          s.projector.syncPlanMode?.(planMode)
+        }
+        if(nextModeId!==undefined){
+          s.lastProjectedModeId=nextModeId
+          if(nextModeId!=='plan')s.lastNonPlanModeId=nextModeId
+        }
+        s.emitter.emit({
+          kind:'mode_changed',
+          ...(typeof planMode==='boolean'?{planMode}:{}),
+          ...(nextModeId!==undefined?{modeId:nextModeId}:{}),
+          ...(typeof reason==='string'&&reason.trim()!==''?{reason:clipText(reason.trim(),2_000)}:{}),
+        })
+      }
+      s.emitModeChange=emitModeChange
       const emitFromProjector=e=>{
         if(e?.kind==='mode_changed'&&typeof e.planMode==='boolean'){
           if(e.planMode===s.lastProjectedPlanMode)return
           s.lastProjectedPlanMode=e.planMode
+          const resolvedModeId=e.planMode?'plan':(s.lastNonPlanModeId??cleanModeId(e.modeId)??'default')
+          s.lastProjectedModeId=resolvedModeId
+          if(resolvedModeId!=='plan')s.lastNonPlanModeId=resolvedModeId
+          s.emitter.emit({...e,modeId:resolvedModeId})
+          return
         }
         if(e?.kind==='command_result'&&s.executingCommandCount>0){
           return
@@ -338,15 +364,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
             s.projector.suppressCommandResult?.(cmdId)
           }
           const modeId=cleanModeId(res.modeId)
-          if(typeof res.planMode==='boolean'&&res.planMode!==s.lastProjectedPlanMode){
-            s.lastProjectedPlanMode=res.planMode
-            s.projector.syncPlanMode?.(res.planMode)
-            emitter.emit({
-              kind:'mode_changed',
-              planMode:res.planMode,
-              modeId:modeId??(res.planMode?'plan':'default'),
-              ...(typeof res.reason==='string'&&res.reason.trim()!==''?{reason:clipText(res.reason.trim(),2_000)}:{}),
-            })
+          if(typeof res.planMode==='boolean'||modeId!==undefined){
+            emitModeChange(typeof res.planMode==='boolean'?res.planMode:undefined,modeId,res.reason)
           }
           const output=typeof res.output==='string'?boundText(res.output,1_000_000,{mode:'head-tail'}).text:undefined
           const error=typeof res.error==='string'?clipText(res.error,2_000):undefined
@@ -380,15 +399,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
           if(res&&typeof res==='object'&&res.handledAsCommand===true){
             s.projector.clearExpectedInput?.(inputId)
             const modeId=cleanModeId(res.modeId)
-            if(typeof res.planMode==='boolean'&&res.planMode!==s.lastProjectedPlanMode){
-              s.lastProjectedPlanMode=res.planMode
-              s.projector.syncPlanMode?.(res.planMode)
-              emitter.emit({
-                kind:'mode_changed',
-                planMode:res.planMode,
-                modeId:modeId??(res.planMode?'plan':'default'),
-                ...(typeof res.reason==='string'&&res.reason.trim()!==''?{reason:clipText(res.reason.trim(),2_000)}:{}),
-              })
+            if(typeof res.planMode==='boolean'||modeId!==undefined){
+              emitModeChange(typeof res.planMode==='boolean'?res.planMode:undefined,modeId,res.reason)
             }
             const cmdId=typeof res.commandId==='string'?res.commandId:undefined
             if(!res.routedAsPrompt&&!s.projector.hasCommandResult?.(cmdId)){
@@ -431,14 +443,9 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         if(!s.observing){
           s.observing=true
           for(const [id,r]of routes)if(r.sessionId===s.sessionId){const buffered=unrouted.get(id)??[];unrouted.delete(id);for(const message of buffered)routeMessage(message)}
-          if(typeof held?.planMode==='boolean'&&(opts.planMode!==undefined||opts.modeId!==undefined||held.planMode===true)&&s.lastProjectedPlanMode!==held.planMode){
-            s.lastProjectedPlanMode=held.planMode
-            s.projector.syncPlanMode?.(held.planMode)
-            emitter.emit({
-              kind:'mode_changed',
-              planMode:held.planMode,
-              modeId:cleanModeId(held.modeId)??(held.planMode?'plan':'default'),
-            })
+          const initModeId=cleanModeId(held?.modeId)
+          if((typeof held?.planMode==='boolean'||initModeId!==undefined)&&(opts.planMode!==undefined||opts.modeId!==undefined||held?.planMode===true||(initModeId!==undefined&&initModeId!=='default'))){
+            emitModeChange(typeof held?.planMode==='boolean'?held.planMode:undefined,initModeId)
           }
         }
         void s.snapshot().catch(()=>emitter.emit({kind:'notice',tone:'error',code:'E_DSH_PENDING_SYNC'}))
@@ -461,15 +468,8 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       if(opts.model)applied.model=opts.model
       if(opts.effort!==undefined)applied.effort=opts.effort??undefined
       const s=sessions.get(opts.sessionId)
-      if(s&&typeof r?.planMode==='boolean'&&r.planMode!==s.lastProjectedPlanMode){
-        s.lastProjectedPlanMode=r.planMode
-        s.projector.syncPlanMode?.(r.planMode)
-        s.emitter.emit({
-          kind:'mode_changed',
-          planMode:r.planMode,
-          modeId:cleanModeId(r.modeId)??(r.planMode?'plan':'default'),
-          ...(typeof r.reason==='string'&&r.reason.trim()!==''?{reason:clipText(r.reason.trim(),2_000)}:{}),
-        })
+      if(s&&(typeof r?.planMode==='boolean'||cleanModeId(r?.modeId)!==undefined)){
+        s.emitModeChange?.(typeof r?.planMode==='boolean'?r.planMode:undefined,r?.modeId,r?.reason)
       }
       return r??{}
     },

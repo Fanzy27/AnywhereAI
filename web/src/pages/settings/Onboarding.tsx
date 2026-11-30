@@ -320,7 +320,7 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
     if (!connection) throw new Error('E_CONNECTION_REQUIRED')
     const checked = await checkServer(connection.hub)
     patch({ dailyEnabled, dailyTime })
-    await saveDailySchedule(checked.hub)
+    if (checked.documents === 0 || dailyTouchedRef.current) await saveDailySchedule(checked.hub)
     if (checked.documents > 0) {
       setConnection(checked)
       setPrefs({ packApplied: true })

@@ -26,7 +26,8 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
   onOpenDoc?: (path: string) => void
 }) {
   const t = useT()
-  const { updateTodo, ensureTodoDetailDoc, agents, docs, toast } = useStore()
+  const { updateTodo, ensureTodoDetailDoc, agents, devices, docs, toast } = useStore()
+  const deviceLabel = (a: (typeof agents)[number]) => a.deviceName ?? (a.deviceId ? devices.find((d) => d.id === a.deviceId)?.name : undefined)
   const [text, setText] = useState(todo.text)
   const [notes, setNotes] = useState(todo.notes ?? '')
   const [accept, setAccept] = useState((todo.acceptance ?? []).join('\n'))
@@ -135,7 +136,10 @@ export function TodoDetailSheet({ todo, open, onClose, onStart, onOpenDoc }: {
           <label className="tl-label" htmlFor="td-agent">{t('todoDetail.agent')}</label>
           <select id="td-agent" className="td-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
             <option value="">{t('todoDetail.agentAuto')}</option>
-            {eligible.map((a) => <option key={a.id} value={a.id}>{a.state === 'offline' ? t('todoDetail.agentOffline', { name: a.name }) : a.name}{a.deviceName ? ` · ${a.deviceName}` : ''}</option>)}
+            {eligible.map((a) => {
+              const dev = deviceLabel(a)
+              return <option key={a.id} value={a.id}>{a.state === 'offline' ? t('todoDetail.agentOffline', { name: a.name }) : a.name}{dev ? ` · ${dev}` : ''}</option>
+            })}
             {agentId && !eligible.some((a) => a.id === agentId) && <option value={agentId}>{agentId}</option>}
           </select>
         </div>

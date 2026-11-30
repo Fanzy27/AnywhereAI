@@ -898,7 +898,15 @@ export default function Page({ param, go }: PageProps) {
   const draft = cur ? drafts[cur.node.path] ?? curBody : ''
   const issues = useMemo(() => (isEditing ? validate(draft) : []), [isEditing, draft])
 
-  const ctx: MdCtx = { resolve, open: openDoc, docPath: cur?.node.path, onOpenTodoDetail: (td) => setDetailTodoId(td.id), onUndoAgent: undoAgent }
+  const ctx: MdCtx = {
+    resolve,
+    open: openDoc,
+    docPath: cur?.node.path,
+    onOpenTodoDetail: (td) => setDetailTodoId(td.id),
+    onStartTodo: (td) => setLaunchingTodoId(td.id),
+    onOpenTodoSession: (sid) => go('chat', sid),
+    onUndoAgent: undoAgent,
+  }
   const previewCtx: MdCtx = { resolve, open: () => {} }
   const toggle = (p: string) => setOpen((o) => { const n = new Set(o); if (n.has(p)) n.delete(p); else n.add(p); return n })
   const collapseAll = () => setOpen(new Set())

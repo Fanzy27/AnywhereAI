@@ -5,7 +5,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Play } from 'lucide-react'
-import { Copy, RefreshCw } from '../../ui/icons'
+import { Copy, MessageCircle, RefreshCw } from '../../ui/icons'
+import type { PageProps } from '../../App'
 import { useLang, useT } from '../../lib/i18n'
 import { copyText } from '../../lib/clipboard'
 import { useStore } from '../../lib/store'
@@ -16,12 +17,13 @@ import {
   type AnalysisBlockReason, type CandidateKind, type PolicyPreset, type SourceAnalysis, type SourceWindow,
 } from '../../lib/api/extraction'
 import { errText } from '../live/errors'
+import { MonitorSessionDrawer } from './MonitorSessionDrawer'
 import './extraction.css'
 
 const PRESETS: PolicyPreset[] = ['conservative', 'daily', 'hands_off']
 const CANDIDATE_KINDS: CandidateKind[] = ['doc_patch', 'todo', 'task']
 
-export function SourceAnalysis({ sourceId }: { sourceId: string }) {
+export function SourceAnalysis({ sourceId, go }: { sourceId: string; go?: PageProps['go'] }) {
   const t = useT(), lang = useLang()
   const { toast } = useStore()
   const [status, setStatus] = useState<SourceAnalysis | null>(null)
@@ -35,6 +37,7 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
   const [pendingPreset, setPendingPreset] = useState<PolicyPreset | null>(null)
   const [retrying, setRetrying] = useState<string | null>(null)
   const [windowError, setWindowError] = useState<string | null>(null)
+  const [inspectWindow, setInspectWindow] = useState<SourceWindow | null>(null)
   const alive = useRef(true)
 
   const load = useCallback(async (): Promise<void> => {
@@ -43,6 +46,7 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
       const [analysis, list] = await Promise.all([getAnalysis(sourceId), listWindows(sourceId)])
       if (!alive.current) return
       setStatus(analysis); setWindows(list)
+      setInspectWindow((cur) => (cur ? (list.find((item) => item.id === cur.id) ?? cur) : null))
     } catch (e) {
       if (alive.current) setError(errorCodeOf(e))
     } finally {
@@ -52,6 +56,7 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
 
   useEffect(() => {
     alive.current = true
+    setInspectWindow(null)
     void load()
     return () => { alive.current = false }
   }, [load])
@@ -112,7 +117,9 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
       if (!ok) setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, 'E_CONFLICT') }))
       else {
         toast(t('sources.analysis.windows.retried'), { tone: 'ok' })
-        setWindows(await listWindows(sourceId))
+        const list = await listWindows(sourceId)
+        setWindows(list)
+        setInspectWindow((cur) => (cur ? (list.find((item) => item.id === cur.id) ?? cur) : null))
       }
     } catch (e) {
       setWindowError(t('sources.analysis.windows.retryFailed', { error: errText(t, errorCodeOf(e)) }))
@@ -122,14 +129,15 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
   }
 
   /**
-   * Worker sessions are monitor-only conversations: the chat page filters the monitor and its sessions out of the
-   * session list and resolves `#/chat/<id>` against that list, so a link would land on "no conversation selected".
-   * Degrade honestly: copy the session id (it can be correlated with the hub / device logs) instead of a dead link.
+   * Monitor worker sessions are intentionally excluded from the main chat sidebar; users inspect them in place
+   * through the temporary right-side `MonitorSessionDrawer`, or copy the session id to correlate with hub logs.
    */
   const copyWindowSession = async (sessionId: string): Promise<void> => {
     const ok = await copyText(sessionId)
     toast(ok ? t('sources.analysis.windows.sessionCopied') : t('sources.analysis.windows.sessionCopyFailed'), { tone: ok ? 'ok' : 'danger' })
   }
+
+  const closeInspect = useCallback(() => setInspectWindow(null), [])
 
   const currentPreset = status ? policyPresetOf(status.policy) : undefined
   const blocked: AnalysisBlockReason | null =
@@ -251,8 +259,9 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
           <ol className="sources-window-list">
             {windows.slice(0, 5).map((w) => {
               const sid = w.sessionId
+              const inspecting = inspectWindow?.id === w.id
               return (
-                <li key={w.id}>
+                <li key={w.id} className={cx(inspecting && 'is-inspecting')}>
                   <div className="row gap-2 wrap">
                     <span className={cx('sources-window-state', `is-${w.state}`)}>{t(`sources.analysis.windows.state.${w.state}`)}</span>
                     <span className="faint">{t('sources.analysis.windows.events', { n: w.eventCount })}</span>
@@ -265,6 +274,17 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
                     {w.state === 'failed' && (
                       <Button size="sm" variant="ghost" disabled={retrying !== null} onClick={() => void retry(w.id)}>
                         {retrying === w.id ? t('common.loading') : t('sources.analysis.windows.retry')}
+                      </Button>
+                    )}
+                    {sid && (
+                      <Button
+                        size="sm"
+                        variant={inspecting ? 'secondary' : 'ghost'}
+                        icon={MessageCircle}
+                        aria-pressed={inspecting}
+                        onClick={() => setInspectWindow((cur) => (cur?.id === w.id ? null : w))}
+                      >
+                        {t('sources.analysis.windows.openSession')}
                       </Button>
                     )}
                     {sid && (
@@ -282,6 +302,13 @@ export function SourceAnalysis({ sourceId }: { sourceId: string }) {
         )}
         {windowError && <p className="sources-error" role="alert">{windowError}</p>}
       </div>
+
+      <MonitorSessionDrawer
+        window={inspectWindow}
+        onClose={closeInspect}
+        onCopySession={(sid) => void copyWindowSession(sid)}
+        go={go}
+      />
 
       <ConfirmDialog
         open={pendingPreset === 'hands_off'}

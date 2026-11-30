@@ -24,14 +24,21 @@ import { LeaseStore } from './leases.ts'
 import { SessionQueue } from './queue.ts'
 import { AttachmentCache, type RemoteAttachmentStager } from './attachments.ts'
 import { LineageTable } from './discovery/lineage.ts'
+import { DiscoveryBaselineStore } from './discovery/baseline.ts'
 import { DigestLedger } from './digest.ts'
 import { scanClaudeSessions } from './discovery/claude.ts'
 import { scanCodexSessions } from './discovery/codex.ts'
 import {
   findClaudeTranscriptFile,
   findCodexRolloutFile,
+  findNativeAcpTranscriptFile,
+  importAntigravityTranscript,
   importClaudeTranscript,
   importCodexRollout,
+  importGeminiTranscript,
+  importOpenCodeStoreTranscript,
+  importSimpleRoleJsonlTranscript,
+  sanitizeImportedBatch,
   scanNativeAcpStores,
 } from './discovery/transcript-import.ts'
 import {
@@ -59,6 +66,12 @@ export interface DiscoveryRoots {
   homeDir?: string
   /** Auto-sync discovered external sessions to Hub on a timer. Defaults to `true` when discovery roots are provided unless explicitly `false`. */
   autoSync?: boolean
+  /**
+   * When `true`, auto-sync pre-existing sessions immediately on first install (used by legacy fixture tests).
+   * Defaults to `false`: first install records a baseline without auto-importing old unimported sessions, then
+   * auto-imports all newly created sessions AND any old sessions that receive new turns (full history import).
+   */
+  includePreexisting?: boolean
   /** Mirror AnywhereAI Codex sessions into `codexDesktop` (`~/.codex`) safely (rollouts + SQLite index only; never touches config.toml/auth.json). */
   mirrorCodexToDesktop?: boolean
 }
@@ -335,9 +348,12 @@ export class DeviceNode {
   readonly link: HubLink
   readonly leases: LeaseStore
   readonly lineage: LineageTable
+  readonly discoveryBaseline: DiscoveryBaselineStore
   readonly digest: DigestLedger
   private readonly o: DeviceNodeOptions
   private readonly recs = new Map<string, Rec>()
+  /** Last discovered metadata keyed by `dev:<agentId>:<engineRef>` so first-touch auto-adoption keeps cwd/title/model. */
+  private readonly discoveredMetaCache = new Map<string, SessionMeta>()
   private revision = 1
   private leaseTimer: NodeJS.Timeout | undefined
   private scanTimer: NodeJS.Timeout | undefined
@@ -385,6 +401,7 @@ export class DeviceNode {
     this.tools = new Map((o.tools ?? []).map((t) => [t.decl.name, t]))
     this.leases = new LeaseStore(this.localId, join(o.stateDir, 'leases.json'))
     this.lineage = new LineageTable(join(o.stateDir, 'lineage.json'))
+    this.discoveryBaseline = new DiscoveryBaselineStore(join(o.stateDir, 'discovery-baseline.json'))
     this.digest = new DigestLedger({ file: join(o.stateDir, 'digest.jsonl') })
     this.attachments = new AttachmentCache({
       rootDir: (o.remoteAttachments || o.remoteFs) ? join(o.stateDir, 'attachments') : join(o.locations.home.path, 'attachments'),
@@ -439,7 +456,8 @@ export class DeviceNode {
    */
   async agentCatalog(agentId: string): Promise<AgentCatalog> {
     const cached = this.catalogCache.get(agentId)
-    if (cached !== undefined && Date.now() - cached.at < 60_000) return cached.catalog
+    const ttlMs = cached !== undefined && cached.catalog.models.length === 0 ? 5_000 : 60_000
+    if (cached !== undefined && Date.now() - cached.at < ttlMs) return cached.catalog
     const a = this.agent(agentId)
     // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
     let timer: NodeJS.Timeout | undefined
@@ -549,7 +567,7 @@ export class DeviceNode {
       void r.agent.adapter.syncTitle(ref, title, r.meta.cwd).catch(() => undefined)
     }
     const d = this.o.discovery
-    if (r.agent.adapter.kind === 'codex' && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop) {
+    if ((r.agent.adapter.kind === 'codex' || r.agent.id === 'codex-acp') && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop) {
       if (d.mirrorCodexToDesktop) {
         void mirrorCodexThread({
           sourceHome: d.codex,
@@ -568,15 +586,6 @@ export class DeviceNode {
 
   /** Browse external sessions across all native stores + live adapter `listSessions` (on-demand for UI import modal). */
   async discoverExternalSessions(p: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>> {
-    if (this.o.remoteDiscovery) {
-      const items = await this.o.remoteDiscovery.discover(p)
-      const annotated = items.map((item) => {
-        const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
-        return { ...item, ...(linked ? { importedSessionId: linked } : {}) }
-      })
-      return { sessions: annotated.slice(0, p.limit) }
-    }
-
     const d = this.o.discovery
     const byKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
     const addItem = (item: ResultOf<'node.session.discover'>['sessions'][number]): void => {
@@ -584,105 +593,49 @@ export class DeviceNode {
       if (p.cwd && item.cwd !== p.cwd) return
       const key = `${item.agentId}\u0000${item.engineRef}`
       const prev = byKey.get(key)
-      if (!prev || (item.lastAt ?? 0) > (prev.lastAt ?? 0) || (item.canImportHistory && !prev.canImportHistory)) {
-        const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
-        byKey.set(key, {
-          ...prev,
-          ...item,
-          ...(linked ? { importedSessionId: linked } : {}),
-        })
+      const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
+      if (!prev) {
+        byKey.set(key, { ...item, ...(linked ? { importedSessionId: linked } : {}) })
+        return
       }
+      const prevUntitled = !prev.title || prev.title === '(untitled)' || prev.title === prev.engineRef.slice(0, 60)
+      const itemUntitled = !item.title || item.title === '(untitled)' || item.title === item.engineRef.slice(0, 60)
+      const pickNewer = (item.lastAt ?? 0) > (prev.lastAt ?? 0)
+      const mergedTitle = !itemUntitled && (prevUntitled || pickNewer) ? item.title : prev.title
+      const mergedCwd = item.cwd ?? prev.cwd
+      const mergedModel = item.model ?? prev.model
+      const mergedLastAt = Math.max(prev.lastAt ?? 0, item.lastAt ?? 0) || undefined
+      const mergedCreatedAt = prev.createdAt !== undefined && item.createdAt !== undefined
+        ? Math.min(prev.createdAt, item.createdAt)
+        : (prev.createdAt ?? item.createdAt)
+      // Preserve specific on-disk store labels (e.g. "Antigravity Desktop") over generic "acp-rpc"
+      const keepPrevSource = prev.sourceStore && prev.sourceStore !== 'acp-rpc' && item.sourceStore === 'acp-rpc'
+      byKey.set(key, {
+        ...prev,
+        ...item,
+        title: mergedTitle,
+        ...(mergedCwd ? { cwd: mergedCwd } : {}),
+        ...(mergedModel ? { model: mergedModel } : {}),
+        ...(mergedCreatedAt !== undefined ? { createdAt: mergedCreatedAt } : {}),
+        ...(mergedLastAt !== undefined ? { lastAt: mergedLastAt } : {}),
+        ...(keepPrevSource ? { sourceStore: prev.sourceStore, ...(prev.sourceLabel ? { sourceLabel: prev.sourceLabel } : {}) } : {}),
+        canImportHistory: Boolean(prev.canImportHistory || item.canImportHistory),
+        ...(linked ? { importedSessionId: linked } : {}),
+      })
     }
 
-    const agentForEngine = (engine: string): string | undefined => {
-      const exact = this.o.agents.find((a) => a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`)
-      return exact?.id
-    }
-
-    // 1. Claude Code on-disk transcripts
-    if (d?.claude) {
-      const claudeAgentId = agentForEngine('claude')
-      if (claudeAgentId && (!p.agentId || p.agentId === claudeAgentId)) {
-        for (const s of scanClaudeSessions({ root: d.claude, maxFiles: 400 })) {
-          if (s.parentEngineRef) continue
-          addItem({
-            agentId: claudeAgentId,
-            engine: 'claude',
-            engineRef: s.engineRef,
-            title: s.title,
-            ...(s.cwd ? { cwd: s.cwd } : {}),
-            ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
-            ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
-            sourceStore: 'claude-code',
-            sourceLabel: 'Claude Code',
-            canImportHistory: true,
-          })
-        }
-      }
-    }
-
-    // 2. Codex CLI + Codex Desktop stores (supports dual CODEX_HOME like ~/.codex-gw + ~/.codex!)
-    const codexAgentId = agentForEngine('codex')
-    if (codexAgentId && (!p.agentId || p.agentId === codexAgentId)) {
-      const codexStores: Array<{ root: string; id: string; label: string }> = []
-      if (d?.codexDesktop) {
-        codexStores.push({ root: d.codexDesktop, id: 'codex-desktop', label: 'Codex Desktop (~/.codex)' })
-      }
-      if (d?.codex && d.codex !== d.codexDesktop) {
-        codexStores.push({
-          root: d.codex,
-          id: 'codex-cli',
-          label: d.codexDesktop ? `Codex CLI (${basename(d.codex)})` : 'Codex',
-        })
-      }
-      for (const store of codexStores) {
-        const list = await listCodexStoreSessions({ root: store.root, sourceStore: store.id, sourceLabel: store.label, limit: 200 }).catch(() => [])
-        for (const s of list) {
-          if (s.parentEngineRef) continue
-          addItem({
-            agentId: codexAgentId,
-            engine: 'codex',
-            engineRef: s.engineRef,
-            title: s.title,
-            ...(s.cwd ? { cwd: s.cwd } : {}),
-            ...(s.model ? { model: s.model } : {}),
-            ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
-            ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
-            sourceStore: s.sourceStore ?? store.id,
-            sourceLabel: s.sourceLabel ?? store.label,
-            canImportHistory: s.canImportHistory ?? true,
-          })
-        }
-      }
-    }
-
-    // 3. On-disk ACP native stores (OpenCode, CodeBuddy, Qwen Code, etc.)
-    const scanHome = d?.homeDir ?? this.o.homeDir
-    if (d && scanHome) {
-      for (const s of scanNativeAcpStores(scanHome)) {
-        const aid = agentForEngine(s.engine)
-        if (!aid || (p.agentId && p.agentId !== aid)) continue
-        addItem({
-          agentId: aid,
-          engine: s.engine,
-          engineRef: s.engineRef,
-          title: s.title,
-          ...(s.cwd ? { cwd: s.cwd } : {}),
-          ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
-          ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
-          ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
-          ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
-          canImportHistory: s.canImportHistory ?? true,
-        })
-      }
-    }
-
-    // 4. Live RPC `adapter.listSessions()` for ACP agents (or Codex if no local root)
-    for (const entry of this.o.agents) {
-      if (p.agentId && entry.id !== p.agentId) continue
-      if (typeof entry.adapter.listSessions !== 'function') continue
-      if (entry.adapter.kind === 'codex' && (d?.codex || d?.codexDesktop)) continue
-      const live = await entry.adapter.listSessions(p.cwd).catch(() => [])
+    const listAdapterSessionsWithTimeout = async (entry: AgentEntry): Promise<void> => {
+      if (p.agentId && entry.id !== p.agentId) return
+      if (typeof entry.adapter.listSessions !== 'function') return
+      if (!this.o.remoteDiscovery && entry.adapter.kind === 'codex' && (d?.codex || d?.codexDesktop)) return
+      let timer: NodeJS.Timeout | undefined
+      const live = await Promise.race([
+        entry.adapter.listSessions(p.cwd).catch(() => []),
+        new Promise<never[]>((resolve) => {
+          timer = setTimeout(() => resolve([]), 8_000)
+          timer.unref()
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer) })
       for (const s of live) {
         if (s.parentEngineRef) continue
         addItem({
@@ -701,7 +654,147 @@ export class DeviceNode {
       }
     }
 
+    if (this.o.remoteDiscovery) {
+      const [remoteItems] = await Promise.all([
+        this.o.remoteDiscovery.discover({
+          ...(p.agentId ? { agentId: p.agentId } : {}),
+          ...(p.cwd ? { cwd: p.cwd } : {}),
+          limit: Math.max(p.limit, 100),
+        }).catch(() => []),
+        Promise.all(this.o.agents.map((entry) => listAdapterSessionsWithTimeout(entry))),
+      ])
+      for (const item of remoteItems) addItem(item)
+    } else {
+      const agentsForEngine = (engine: string): string[] => {
+        const ids: string[] = []
+        for (const a of this.o.agents) {
+          if (a.id === engine || a.adapter.kind === engine || a.adapter.kind === `acp:${engine}`) {
+            ids.push(a.id)
+          }
+        }
+        // Map claude-acp -> claude store, codex-acp -> codex store when registered
+        if (engine === 'claude' && this.o.agents.some((a) => a.id === 'claude-acp') && !ids.includes('claude-acp')) {
+          ids.push('claude-acp')
+        }
+        if (engine === 'codex' && this.o.agents.some((a) => a.id === 'codex-acp') && !ids.includes('codex-acp')) {
+          ids.push('codex-acp')
+        }
+        return ids
+      }
+
+      // 1. Claude Code on-disk transcripts (`claude` + `claude-acp`)
+      if (d?.claude) {
+        const claudeAgentIds = agentsForEngine('claude').filter((aid) => !p.agentId || p.agentId === aid)
+        if (claudeAgentIds.length > 0) {
+          const scanned = scanClaudeSessions({ root: d.claude, maxFiles: 400 })
+          for (const claudeAgentId of claudeAgentIds) {
+            for (const s of scanned) {
+              if (s.parentEngineRef) continue
+              addItem({
+                agentId: claudeAgentId,
+                engine: 'claude',
+                engineRef: s.engineRef,
+                title: s.title,
+                ...(s.cwd ? { cwd: s.cwd } : {}),
+                ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+                ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+                sourceStore: 'claude-code',
+                sourceLabel: 'Claude Code',
+                canImportHistory: true,
+              })
+            }
+          }
+        }
+      }
+
+      // 2. Codex CLI + Codex Desktop stores (`codex` + `codex-acp`; supports dual CODEX_HOME like ~/.codex-gw + ~/.codex!)
+      const codexAgentIds = agentsForEngine('codex').filter((aid) => !p.agentId || p.agentId === aid)
+      if (codexAgentIds.length > 0) {
+        const codexStores: Array<{ root: string; id: string; label: string }> = []
+        if (d?.codexDesktop) {
+          codexStores.push({ root: d.codexDesktop, id: 'codex-desktop', label: 'Codex Desktop (~/.codex)' })
+        }
+        if (d?.codex && d.codex !== d.codexDesktop) {
+          codexStores.push({
+            root: d.codex,
+            id: 'codex-cli',
+            label: d.codexDesktop ? `Codex CLI (${basename(d.codex)})` : 'Codex',
+          })
+        }
+        for (const store of codexStores) {
+          const list = await listCodexStoreSessions({ root: store.root, sourceStore: store.id, sourceLabel: store.label, limit: 200 }).catch(() => [])
+          for (const codexAgentId of codexAgentIds) {
+            for (const s of list) {
+              if (s.parentEngineRef) continue
+              addItem({
+                agentId: codexAgentId,
+                engine: 'codex',
+                engineRef: s.engineRef,
+                title: s.title,
+                ...(s.cwd ? { cwd: s.cwd } : {}),
+                ...(s.model ? { model: s.model } : {}),
+                ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+                ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+                sourceStore: s.sourceStore ?? store.id,
+                sourceLabel: s.sourceLabel ?? store.label,
+                canImportHistory: s.canImportHistory ?? true,
+              })
+            }
+          }
+        }
+      }
+
+      // 3. On-disk ACP native stores (Antigravity Desktop & CLI, OpenCode/2, Kilo, MiMo, CodeBuddy, Qwen, Qoder, Gemini, Kimi, Cursor, Droid, Copilot, Cline, Kiro, Devin, Grok, Hermes, Goose, OMP)
+      const scanHome = d?.homeDir ?? this.o.homeDir
+      if (d && scanHome) {
+        for (const s of scanNativeAcpStores(scanHome)) {
+          for (const aid of agentsForEngine(s.engine)) {
+            if (p.agentId && p.agentId !== aid) continue
+            addItem({
+              agentId: aid,
+              engine: s.engine,
+              engineRef: s.engineRef,
+              title: s.title,
+              ...(s.cwd ? { cwd: s.cwd } : {}),
+              ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
+              ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+              ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
+              ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+              canImportHistory: s.canImportHistory ?? true,
+            })
+          }
+        }
+      }
+
+      // 4. Live RPC `adapter.listSessions()` concurrently with bounded per-agent timeout
+      await Promise.all(this.o.agents.map((entry) => listAdapterSessionsWithTimeout(entry)))
+    }
+
     let items = [...byKey.values()]
+    for (const item of items) {
+      const devId = `dev:${item.agentId}:${item.engineRef}`
+      if (!this.discoveredMetaCache.has(devId) || item.cwd || item.model) {
+        if (this.discoveredMetaCache.size >= 1_000) {
+          const oldest = this.discoveredMetaCache.keys().next().value
+          if (oldest !== undefined) this.discoveredMetaCache.delete(oldest)
+        }
+        this.discoveredMetaCache.set(devId, {
+          id: devId,
+          agentId: item.agentId,
+          deviceId: this.localId,
+          title: item.title,
+          titleSource: 'engine',
+          ...(item.cwd ? { cwd: item.cwd } : {}),
+          ...(item.model ? { model: item.model } : {}),
+          engineRef: item.engineRef,
+          state: 'idle',
+          startedBy: 'device',
+          writes: false,
+          ...(item.createdAt !== undefined ? { createdAt: item.createdAt } : {}),
+          ...(item.lastAt !== undefined ? { lastAt: item.lastAt } : {}),
+        })
+      }
+    }
     if (p.query && p.query.trim()) {
       const q = p.query.trim().toLowerCase()
       items = items.filter((s) =>
@@ -718,12 +811,34 @@ export class DeviceNode {
 
   /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
   async importSessionHistory(p: ParamsOf<'node.session.import_history'>): Promise<ResultOf<'node.session.import_history'>> {
+    const finish = (batch: ImportedHistoryBatch): ResultOf<'node.session.import_history'> =>
+      sanitizeImportedBatch(batch) as unknown as ResultOf<'node.session.import_history'>
     const agent = this.agent(p.agentId)
     this.lineage.record(p.sessionId, p.engineRef)
+    this.discoveryBaseline.markImported(agent.id, p.engineRef)
 
     if (this.o.remoteDiscovery) {
-      const batch = await this.o.remoteDiscovery.importHistory(p)
-      return batch as unknown as ResultOf<'node.session.import_history'>
+      const batch = await this.o.remoteDiscovery.importHistory(p).catch(() => undefined)
+      if (batch && batch.events.length > 0) {
+        return finish(batch)
+      }
+      // Fall back to remote ACP `session/load` when no on-disk file matched (e.g. OpenCode SQLite, Kimi, Antigravity DB)
+      if (typeof agent.adapter.loadHistory === 'function') {
+        const rpcBatch = await agent.adapter.loadHistory(p.engineRef, {
+          sessionId: p.sessionId,
+          ...(p.cwd ? { cwd: p.cwd } : {}),
+          ...(p.afterSourceSeq !== undefined ? { afterSourceSeq: p.afterSourceSeq } : {}),
+          maxEvents: p.maxEvents,
+          maxBytes: p.maxBytes,
+        }).catch(() => undefined)
+        if (rpcBatch) return finish(rpcBatch)
+      }
+      return finish(batch ?? {
+        events: [],
+        nextSourceSeq: Math.max(0, p.afterSourceSeq ?? 0),
+        hasMore: false,
+        truncated: false,
+      })
     }
 
     const d = this.o.discovery
@@ -735,16 +850,16 @@ export class DeviceNode {
       maxBytes: p.maxBytes,
     }
 
-    // 1. Claude Code transcript JSONL
-    if (agent.adapter.kind === 'claude' && d?.claude) {
+    // 1. Claude Code / Claude ACP transcript JSONL
+    if ((agent.adapter.kind === 'claude' || agent.id === 'claude-acp') && d?.claude) {
       const file = findClaudeTranscriptFile(d.claude, p.engineRef)
       if (file) {
-        return importClaudeTranscript(file, importOpts) as unknown as ResultOf<'node.session.import_history'>
+        return finish(importClaudeTranscript(file, importOpts))
       }
     }
 
-    // 2. Codex rollout JSONL (checks both CLI CODEX_HOME and Codex Desktop ~/.codex; mirrors into CLI home for resume!)
-    if (agent.adapter.kind === 'codex') {
+    // 2. Codex / Codex ACP rollout JSONL (checks both CLI CODEX_HOME and Codex Desktop ~/.codex; supports `.jsonl.zst`; mirrors into CLI home for resume!)
+    if (agent.adapter.kind === 'codex' || agent.id === 'codex-acp') {
       const preferredRoots: Array<{ root: string; isDesktop: boolean }> = []
       if (p.sourceStore === 'codex-desktop') {
         if (d?.codexDesktop) preferredRoots.push({ root: d.codexDesktop, isDesktop: true })
@@ -757,8 +872,6 @@ export class DeviceNode {
         const file = findCodexRolloutFile(candidate.root, p.engineRef)
         if (!file) continue
         let mirroredForResume = false
-        // If importing from Codex Desktop (~/.codex) while CLI uses a separate CODEX_HOME (e.g. ~/.codex-gw),
-        // mirror the rollout + SQLite index into the CLI's home so `thread/resume` succeeds immediately!
         if (candidate.isDesktop && d?.codex && d.codex !== candidate.root) {
           const res = await mirrorCodexThread({
             sourceHome: candidate.root,
@@ -770,7 +883,28 @@ export class DeviceNode {
           mirroredForResume = res.mirrored
         }
         const batch = importCodexRollout(file, importOpts)
-        return { ...batch, ...(mirroredForResume ? { mirroredForResume: true } : {}) } as unknown as ResultOf<'node.session.import_history'>
+        return finish({ ...batch, ...(mirroredForResume ? { mirroredForResume: true } : {}) })
+      }
+    }
+
+    const importNativeFallback = (): ImportedHistoryBatch | undefined => {
+      const home = d?.homeDir ?? this.o.homeDir
+      if (!home) return undefined
+      const hit = findNativeAcpTranscriptFile(home, agent.id, p.engineRef, p.sourceStore)
+      if (!hit) return undefined
+      if (hit.kind === 'claude') return importClaudeTranscript(hit.file, importOpts)
+      if (hit.kind === 'antigravity') return importAntigravityTranscript(hit.file, importOpts)
+      if (hit.kind === 'gemini') return importGeminiTranscript(hit.file, importOpts)
+      if (hit.kind === 'opencode-dir') return importOpenCodeStoreTranscript(hit.file, p.engineRef, importOpts)
+      return importSimpleRoleJsonlTranscript(hit.file, importOpts)
+    }
+
+    // If importing a session explicitly from `antigravity-cli` while `agy acp` targets Desktop `antigravity`,
+    // read its on-disk transcript directly first so Desktop's `session/load` isn't queried for a CLI-only id.
+    if (agent.id === 'antigravity' && p.sourceStore === 'antigravity-cli') {
+      const cliBatch = importNativeFallback()
+      if (cliBatch && cliBatch.events.length > 0) {
+        return finish(cliBatch)
       }
     }
 
@@ -783,25 +917,21 @@ export class DeviceNode {
         maxEvents: p.maxEvents,
         maxBytes: p.maxBytes,
       }).catch(() => undefined)
-      if (batch) return batch as unknown as ResultOf<'node.session.import_history'>
-    }
-
-    // 4. Fallback for Claude-compatible ACP stores (CodeBuddy / Qwen Code)
-    const home = d?.homeDir ?? this.o.homeDir
-    if (home) {
-      const storeRoot = agent.id === 'codebuddy' ? join(home, '.codebuddy') : agent.id === 'qwen-code' ? join(home, '.qwen') : undefined
-      if (storeRoot) {
-        const file = findClaudeTranscriptFile(storeRoot, p.engineRef)
-        if (file) return importClaudeTranscript(file, importOpts) as unknown as ResultOf<'node.session.import_history'>
+      if (batch && (batch.events.length > 0 || (p.afterSourceSeq ?? -1) >= 0)) {
+        return finish(batch)
       }
     }
 
-    return {
+    // 4. Universal on-disk transcript fallback across all native ACP stores
+    const fallback = importNativeFallback()
+    if (fallback) return finish(fallback)
+
+    return finish({
       events: [],
       nextSourceSeq: Math.max(0, p.afterSourceSeq ?? 0),
       hasMore: false,
       truncated: false,
-    }
+    })
   }
 
   /** Workspace paths are local policy; the server supplies a path, never an executable. */
@@ -935,7 +1065,7 @@ export class DeviceNode {
       this.offlineSince = undefined
       clearTimeout(this.leaseTimer)
       for (const r of this.recs.values()) this.pushQueue(r)
-      if (this.o.discovery?.autoSync !== false) void this.syncDiscovered()
+      if (this.o.discovery && this.o.discovery.autoSync !== false) void this.syncDiscovered()
     } else if (this.offlineSince === undefined && s !== 'idle') {
       this.offlineSince = Date.now()
       clearTimeout(this.leaseTimer)
@@ -954,14 +1084,31 @@ export class DeviceNode {
   }
 
   // ── discovery ───────────────────────────────────────────────────────────────────────────────────────────────────
-  discover(): DiscoveredSession[] {
+  discover(opts: { maxFiles?: number; maxPerAgent?: number } = {}): DiscoveredSession[] {
     const d = this.o.discovery
     if (d === undefined) return []
-    return [...(d.claude ? scanClaudeSessions({ root: d.claude }) : []), ...(d.codex ? scanCodexSessions({ root: d.codex }) : [])]
+    const out: DiscoveredSession[] = []
+    if (d.claude) out.push(...scanClaudeSessions({ root: d.claude, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) }))
+    const codexSeen = new Set<string>()
+    for (const root of [d.codex, d.codexDesktop].filter((r): r is string => Boolean(r))) {
+      for (const s of scanCodexSessions({ root, ...(opts.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {}) })) {
+        if (codexSeen.has(s.engineRef)) continue
+        codexSeen.add(s.engineRef)
+        out.push(s)
+      }
+    }
+    const scanHome = d.homeDir ?? this.o.homeDir
+    if (scanHome && !this.o.remoteDiscovery) {
+      for (const s of scanNativeAcpStores(scanHome, { maxPerAgent: opts.maxPerAgent ?? 50 })) {
+        const hasAgent = this.o.agents.some((a) => a.id === s.engine || a.adapter.kind === s.engine || a.adapter.kind === `acp:${s.engine}`)
+        if (hasAgent) out.push(s)
+      }
+    }
+    return out
   }
 
   private metaOfDiscovered(s: DiscoveredSession): SessionMeta {
-    const agentId = this.o.agents.find((a) => a.adapter.kind === s.engine)?.id ?? s.engine
+    const agentId = this.o.agents.find((a) => a.id === s.engine || a.adapter.kind === s.engine || a.adapter.kind === `acp:${s.engine}`)?.id ?? s.engine
     return {
       id: `dev:${agentId}:${s.engineRef}`, agentId, deviceId: this.localId, title: s.title, titleSource: 'engine', ...(s.cwd ? { cwd: s.cwd } : {}), engineRef: s.engineRef,
       state: 'idle', startedBy: 'device', writes: false, ...(s.lastAt ? { lastAt: s.lastAt } : {}), ...(s.createdAt ? { createdAt: s.createdAt } : {}),
@@ -969,19 +1116,151 @@ export class DeviceNode {
     }
   }
 
-  /** Discovered CLI sessions that the platform does not already own (resume lineage prevents re-announcing a resumed copy). */
+  /** Discovered CLI/desktop sessions that the platform does not already own (resume lineage prevents re-announcing a resumed copy). */
   discoveredMetas(): SessionMeta[] {
     return this.discover().filter((s) => !this.lineage.isKnown(s.engineRef)).map((s) => this.metaOfDiscovered(s))
   }
 
   async syncDiscovered(): Promise<number> {
-    if (this.o.discovery === undefined || this.link.state() !== 'online') return 0
-    const metas = this.discoveredMetas()
-    const byAgent = new Map<string, SessionMeta[]>()
-    for (const m of metas) byAgent.set(m.agentId, [...(byAgent.get(m.agentId) ?? []), m])
+    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
+    const isBaselineInit = this.o.discovery.includePreexisting !== true && !this.discoveryBaseline.isInitialized()
+    const allDiscovered: SessionMeta[] = []
+    const seenKeys = new Set<string>()
+    const collect = (m: SessionMeta): void => {
+      if (!m.engineRef) return
+      const key = `${m.agentId}\u0000${m.engineRef}`
+      if (seenKeys.has(key)) return
+      seenKeys.add(key)
+      this.discoveredMetaCache.set(m.id, m)
+      allDiscovered.push(m)
+    }
+
+    if (this.o.remoteDiscovery) {
+      let remote: ResultOf<'node.session.discover'>['sessions']
+      try {
+        remote = await this.o.remoteDiscovery.discover({ limit: isBaselineInit ? 500 : 250 })
+      } catch {
+        // Do not initialize an empty baseline on a transient SSH failure; retry on the next scan.
+        return 0
+      }
+      for (const s of remote) {
+        collect({
+          id: `dev:${s.agentId}:${s.engineRef}`,
+          agentId: s.agentId,
+          deviceId: this.localId,
+          title: s.title,
+          titleSource: 'engine',
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.model ? { model: s.model } : {}),
+          engineRef: s.engineRef,
+          state: 'idle',
+          startedBy: 'device',
+          writes: false,
+          ...(s.lastAt ? { lastAt: s.lastAt } : {}),
+          ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+        })
+      }
+    } else {
+      // Include Codex SQLite titles from both CLI and Desktop stores + all sync-discovered Claude & native ACP stores
+      const d = this.o.discovery
+      const codexEntry = this.o.agents.find((a) => a.adapter.kind === 'codex' || a.id === 'codex-acp')
+      if (codexEntry && (d?.codexDesktop || d?.codex)) {
+        const codexLimit = isBaselineInit ? 500 : 80
+        for (const root of [...new Set([d.codexDesktop, d.codex].filter((x): x is string => Boolean(x)))]) {
+          const list = await listCodexStoreSessions({ root, sourceStore: 'codex', sourceLabel: 'Codex', limit: codexLimit }).catch(() => [])
+          for (const s of list) {
+            if (s.parentEngineRef) continue
+            collect({
+              id: `dev:${codexEntry.id}:${s.engineRef}`,
+              agentId: codexEntry.id,
+              deviceId: this.localId,
+              title: s.title,
+              titleSource: 'engine',
+              ...(s.cwd ? { cwd: s.cwd } : {}),
+              ...(s.model ? { model: s.model } : {}),
+              engineRef: s.engineRef,
+              state: 'idle',
+              startedBy: 'device',
+              writes: false,
+              ...(s.lastAt ? { lastAt: s.lastAt } : {}),
+              ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+            })
+          }
+        }
+      }
+      const scanned = this.discover(isBaselineInit ? { maxFiles: 1_000, maxPerAgent: 500 } : { maxPerAgent: 60 })
+      for (const s of scanned) collect(this.metaOfDiscovered(s))
+    }
+
+    const ownedRefs = new Set<string>()
+    const activeRecByRef = new Map<string, Rec>()
+    for (const r of this.recs.values()) {
+      if (r.meta.engineRef && r.meta.state !== 'archived') {
+        ownedRefs.add(r.meta.engineRef)
+        activeRecByRef.set(`${r.meta.agentId}\u0000${r.meta.engineRef}`, r)
+      }
+    }
+    for (const m of allDiscovered) {
+      if (m.engineRef && this.lineage.isKnown(m.engineRef)) ownedRefs.add(m.engineRef)
+    }
+
+    const byAgent = new Map<string, { sessions: SessionMeta[]; baselineItems: Array<{ agentId: string; engineRef: string; lastAt?: number; createdAt?: number }> }>()
+    const queueForSync = (m: SessionMeta, baselineItem: { agentId: string; engineRef: string; lastAt?: number; createdAt?: number }): void => {
+      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [] }
+      bucket.sessions.push(m)
+      bucket.baselineItems.push(baselineItem)
+      byAgent.set(m.agentId, bucket)
+    }
+
+    if (this.o.discovery.includePreexisting === true) {
+      for (const m of allDiscovered) {
+        if (!m.engineRef || ownedRefs.has(m.engineRef)) continue
+        queueForSync(m, { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt })
+      }
+    } else {
+      const evalCandidates = allDiscovered
+        .filter((m): m is SessionMeta & { engineRef: string } => typeof m.engineRef === 'string' && m.engineRef !== '')
+        .map((m) => ({ meta: m, agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt }))
+      const result = this.discoveryBaseline.evaluate(evalCandidates, ownedRefs)
+      if (result.initialized) return 0
+
+      for (const hit of result.toSync) {
+        queueForSync(hit.meta, { agentId: hit.agentId, engineRef: hit.engineRef, lastAt: hit.lastAt, createdAt: hit.createdAt })
+      }
+
+      // Also sync incremental external turns for already-imported/adopted idle external sessions when their store file advances.
+      for (const m of allDiscovered) {
+        if (!m.engineRef || m.lastAt === undefined) continue
+        const rec = activeRecByRef.get(`${m.agentId}\u0000${m.engineRef}`)
+        if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state !== 'idle' || rec.session?.state() === 'running') continue
+        const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
+        if (m.lastAt > prevTs + 1_000) {
+          queueForSync(
+            { ...rec.meta, lastAt: m.lastAt, ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}) },
+            { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
+          )
+        }
+      }
+    }
+
     let n = 0
-    for (const [agentId, sessions] of byAgent) {
-      try { await this.link.request('core.sessions.sync', { agentId, sessions: sessions.slice(0, 500), complete: true }); n += sessions.length } catch { /* retried at the next tick */ }
+    for (const [agentId, bucket] of byAgent) {
+      const paired = bucket.sessions
+        .map((s, idx) => ({ s, b: bucket.baselineItems[idx]! }))
+        .sort((a, b) => (b.s.lastAt ?? 0) - (a.s.lastAt ?? 0))
+        .slice(0, 60)
+      const sorted = paired.map((x) => x.s)
+      try {
+        await this.link.request('core.sessions.sync', {
+          agentId,
+          sessions: sorted,
+          complete: this.o.discovery.includePreexisting === true,
+        })
+        if (this.o.discovery.includePreexisting !== true) {
+          this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
+        }
+        n += sorted.length
+      } catch { /* retried at the next tick */ }
     }
     return n
   }
@@ -1000,7 +1279,62 @@ export class DeviceNode {
   private newRec(meta: SessionMeta, agent: AgentEntry): Rec {
     return { meta, agent, session: undefined, queue: new SessionQueue(), node: new DraftEmitter(meta.id), capture: undefined, off: undefined }
   }
-  private rec(id: string): Rec { const r = this.recs.get(id); if (r === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never); return r }
+  /**
+   * Auto-adopt a `dev:<agentId>:<engineRef>` external session into `this.recs` on first interaction
+   * (`send`, `configure`, `commands`, `command`, `stop`, `archive`, `terminal`, etc.) so auto-synced
+   * external sessions never fail with `E_SESSION_NOT_FOUND` on either local or remote Hubs.
+   */
+  private adoptDiscoveredRec(id: string): Rec | undefined {
+    if (!id.startsWith('dev:')) return undefined
+    const secondColon = id.indexOf(':', 4)
+    if (secondColon <= 4 || secondColon >= id.length - 1) return undefined
+    const agentId = id.slice(4, secondColon)
+    const engineRef = id.slice(secondColon + 1)
+    const agent = this.o.agents.find((a) => a.id === agentId)
+    if (!agent) return undefined
+    const cached = this.discoveredMetaCache.get(id)
+    const diskHit = !cached && !this.o.remoteDiscovery
+      ? this.discover().find((s) => s.engineRef === engineRef && (s.engine === agentId || agent.adapter.kind === s.engine || agent.adapter.kind === `acp:${s.engine}`))
+      : undefined
+    const rawCwd = cached?.cwd ?? diskHit?.cwd
+    let safeCwd = this.o.locations.workspace.path
+    if (rawCwd) {
+      if (this.o.remoteFs) {
+        safeCwd = rawCwd
+      } else {
+        try { safeCwd = this.sessionCwd(rawCwd) } catch { safeCwd = this.o.locations.workspace.path }
+      }
+    }
+    const rawTitle = (cached?.title ?? diskHit?.title ?? '').trim()
+    const meta: SessionMeta = {
+      id,
+      agentId,
+      deviceId: this.localId,
+      title: rawTitle.slice(0, 500),
+      titleSource: rawTitle ? 'engine' : 'default',
+      cwd: safeCwd,
+      engineRef,
+      state: 'idle',
+      startedBy: 'device',
+      writes: true,
+      permissionMode: 'write',
+      ...(cached?.model ? { model: cached.model } : {}),
+      createdAt: cached?.createdAt ?? diskHit?.createdAt ?? Date.now(),
+      lastAt: cached?.lastAt ?? diskHit?.lastAt ?? Date.now(),
+    }
+    const r = this.newRec(meta, agent)
+    try { this.leases.acquire(safeCwd, id) } catch { /* best effort */ }
+    this.recs.set(id, r)
+    this.lineage.record(id, engineRef)
+    this.discoveryBaseline.markImported(agentId, engineRef, meta.lastAt)
+    this.persist()
+    return r
+  }
+  private rec(id: string): Rec {
+    const r = this.recs.get(id) ?? this.adoptDiscoveredRec(id)
+    if (r === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never)
+    return r
+  }
   private agent(id: string): AgentEntry { const a = this.o.agents.find((x) => x.id === id); if (a === undefined) throw new ProtocolError('E_NO_AGENT', 'unknown agent', { agentId: id } as never); return a }
 
   private nodeEvent(r: Rec, body: { kind: string; [k: string]: unknown }): void { this.link.emit(r.node.emit(body)) }
@@ -1014,6 +1348,25 @@ export class DeviceNode {
 
   private async ensureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
     if (r.session !== undefined && r.session.state() !== 'closed') return r.session
+    // If resuming a Codex Desktop thread (~/.codex) while the CLI runs on a separate CODEX_HOME (e.g. ~/.codex-gw),
+    // ensure the rollout + SQLite row exist in the CLI's home before `thread/resume`.
+    const d = this.o.discovery
+    if (
+      r.meta.engineRef
+      && (r.agent.adapter.kind === 'codex' || r.agent.id === 'codex-acp')
+      && d?.codex && d.codexDesktop && d.codex !== d.codexDesktop
+      && !findCodexRolloutFile(d.codex, r.meta.engineRef)
+      && findCodexRolloutFile(d.codexDesktop, r.meta.engineRef)
+    ) {
+      await mirrorCodexThread({
+        sourceHome: d.codexDesktop,
+        targetHome: d.codex,
+        threadId: r.meta.engineRef,
+        ...(r.meta.title ? { title: r.meta.title } : {}),
+        ...(r.meta.cwd ? { cwd: r.meta.cwd } : {}),
+        originator: 'anywhereai-node',
+      }).catch(() => undefined)
+    }
     const prevPlanMode = r.meta.planMode
     const prevModeId = r.meta.modeId
     const s = await r.agent.adapter.open({
@@ -1096,6 +1449,7 @@ export class DeviceNode {
       if (ref === undefined) return
       // Resume may mint a NEW engine id: remember every id so discovery does not announce the resumed copy as a new device session.
       this.lineage.record(r.meta.id, ref)
+      this.discoveryBaseline.markImported(r.meta.agentId, ref, r.meta.lastAt)
       if (r.meta.engineRef !== ref) { r.meta.engineRef = ref; this.persist(); void this.link.request('core.session.upsert', { session: r.meta }).catch(() => undefined) }
       this.adoptEngineTitle(r)
     })
@@ -1413,6 +1767,11 @@ export class DeviceNode {
           if (oldest !== undefined) this.commandsCache.delete(oldest)
         }
         this.commandsCache.set(cacheKey, { at: Date.now(), value: result })
+        // A disposable ACP session probe may also have populated runtime models; drop any empty cached catalog.
+        const cachedCat = this.catalogCache.get(p.agentId)
+        if (cachedCat !== undefined && cachedCat.catalog.models.length === 0) {
+          this.catalogCache.delete(p.agentId)
+        }
       }
       return result
     }) as never)
@@ -1496,6 +1855,9 @@ export class DeviceNode {
       }
       if (p.modeId === null && p.planMode === undefined && isPlanModeId(r.meta.modeId) && nextPlanMode === true) {
         nextPlanMode = undefined
+      }
+      if (p.modeId !== undefined && p.modeId !== null && p.planMode === undefined) {
+        nextPlanMode = isPlanModeId(nextModeId)
       }
       const changed = nextCwd !== oldCwd || nextPermission !== oldPermission || nextModel !== r.meta.model || nextEffort !== r.meta.effort || nextNoProject !== r.meta.noProject || nextPlanMode !== r.meta.planMode || nextModeId !== r.meta.modeId
       if (!changed) return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
@@ -2047,9 +2409,15 @@ export class DeviceNode {
     const r = this.recs.get(id)
     if (r !== undefined) return { meta: r.meta, agent: r.agent, rec: r, recent: [] }
     const found = this.discover().find((s) => this.metaOfDiscovered(s).id === id)
-    if (found === undefined) throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never)
-    const meta = this.metaOfDiscovered(found)
-    return { meta, agent: this.agent(meta.agentId), rec: undefined, recent: found.recent }
+    if (found !== undefined) {
+      const meta = this.metaOfDiscovered(found)
+      return { meta, agent: this.agent(meta.agentId), rec: undefined, recent: found.recent }
+    }
+    const cached = this.discoveredMetaCache.get(id)
+    if (cached !== undefined) {
+      return { meta: cached, agent: this.agent(cached.agentId), rec: undefined, recent: [] }
+    }
+    throw new ProtocolError('E_SESSION_NOT_FOUND', 'unknown session', { sessionId: id } as never)
   }
 
   /** Bounded final-text view: per turn the query and the final reply (tools are never stored, so `includeTools` is accepted and ignored). */

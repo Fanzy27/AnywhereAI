@@ -1,5 +1,5 @@
 // Per-Super-Agent user MCP sync controller for DSH host.mjs.
-// Isolates Chief and user-created server-bots via UnifiedMcpBridge while strictly excluding built-in workers.
+// Isolates Chief, user-created server-bots, and Managed Project Bots via UnifiedMcpBridge while strictly excluding built-in workers.
 import {
   BUILTIN_MONITOR_AGENT_ID,
   BUILTIN_MONITOR_BOT_NAME,
@@ -8,8 +8,8 @@ import {
   NodeMcpSyncParamsSchema,
   isSuperAgentEligibleForMcp,
 } from '@anywhereai/protocol'
-import { UnifiedMcpBridge } from '../dist/index.js'
-import { CHIEF_BOT_NAME, DEFAULT_BOT_ROLE, botList, isProjectBot } from './bot-host.mjs'
+import { UnifiedMcpBridge } from '@anywhereai/agents/core'
+import { CHIEF_BOT_NAME, DEFAULT_BOT_ROLE, botList } from './bot-host.mjs'
 import { resolveLiveAgent } from './host-commands.mjs'
 
 const PREFIXED_REVISION_RE = /^(.*)-(\d+)$/
@@ -80,7 +80,6 @@ export function createHostMcpSyncController({
     }
     if (bot) {
       if (isMonitorBot(bot) || isReporterBot(bot)) return false
-      if (isProjectBot(bot, projectBotsByAgentId)) return false
     }
     return isSuperAgentEligibleForMcp(
       {
@@ -132,6 +131,10 @@ export function createHostMcpSyncController({
 
   return {
     bridge,
+    hasMountedTool(agentId, toolName) {
+      if (typeof agentId !== 'string' || agentId === '' || typeof toolName !== 'string' || toolName === '') return false
+      return typeof bridge.hasMountedTool === 'function' ? bridge.hasMountedTool(agentId, toolName) : false
+    },
     getLatestSync() {
       return latestSync
     },

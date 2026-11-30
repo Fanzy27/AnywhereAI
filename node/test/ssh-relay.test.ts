@@ -30,7 +30,7 @@ function createFakeSshEnv() {
   mkdirSync(remoteWork, { recursive: true })
   mkdirSync(join(remoteHome, '.ssh'), { recursive: true })
   writeFileSync(join(remoteHome, '.ssh', 'id_ed25519'), 'SECRET-KEY-DO-NOT-READ', 'utf8')
-  writeFileSync(join(remoteWork, 'hello.txt'), 'hello from remote-box\n', 'utf8')
+  writeFileSync(join(remoteWork, 'hello.txt'), 'hello from my-server\n', 'utf8')
 
   // Fake remote Claude CLI (`stream-json`)
   const fakeClaude = join(remoteBin, 'claude')
@@ -115,7 +115,7 @@ rl.on('line', (line) => {
   writeFileSync(
     join(remoteClaudeProj, 'remote-ses-42.jsonl'),
     [
-      JSON.stringify({ type: 'user', sessionId: 'remote-ses-42', cwd: remoteWork, timestamp: '2026-11-28T09:00:00Z', message: { role: 'user', content: 'Deploy service on remote-box' } }),
+      JSON.stringify({ type: 'user', sessionId: 'remote-ses-42', cwd: remoteWork, timestamp: '2026-11-28T09:00:00Z', message: { role: 'user', content: 'Deploy service on staging' } }),
       JSON.stringify({ type: 'assistant', sessionId: 'remote-ses-42', cwd: remoteWork, timestamp: '2026-11-28T09:00:05Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Deployed cleanly.' }] } }),
     ].join('\n') + '\n',
     'utf8',
@@ -151,15 +151,33 @@ child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
 }
 
 test('validateSshTarget and buildSshBaseArgs enforce strict non-forwarding compliance', () => {
-  const args = buildSshBaseArgs({ id: 'r1', displayName: 'RemoteBox', host: 'remote-box', user: 'alice', port: 2222 })
+  const args = buildSshBaseArgs({ id: 'r1', displayName: 'MyServer', host: 'my-server', user: 'alice', port: 2222 })
   assert.ok(args.includes('-T'))
   assert.ok(args.includes('BatchMode=yes'))
   assert.ok(args.includes('ClearAllForwardings=yes'))
   assert.ok(!args.some((a) => /^-[LRDW]/.test(a)))
 
   assert.throws(() => validateSshTarget({ id: 'bad1', displayName: 'x', host: '-oProxyCommand=evil' }))
-  assert.throws(() => validateSshTarget({ id: 'bad2', displayName: 'x', host: 'remote-box', user: '-root' }))
-  assert.throws(() => validateSshTarget({ id: 'bad3', displayName: 'x', host: 'remote-box', port: 99999 }))
+  assert.throws(() => validateSshTarget({ id: 'bad2', displayName: 'x', host: 'my-server', user: '-root' }))
+  assert.throws(() => validateSshTarget({ id: 'bad3', displayName: 'x', host: 'my-server', port: 99999 }))
+})
+
+test('buildSshBaseArgs produces whitespace-free, sun_path-safe ControlPath even when stateDir contains spaces (macOS Application Support)', () => {
+  const spacedDir = '/Users/example/Library/Application Support/AnywhereAI/ssh-relays/ssh-ctl'
+  const args = buildSshBaseArgs({
+    id: 'r-mac',
+    displayName: 'MyServer',
+    host: 'my-server',
+    user: 'root',
+    port: 36000,
+    identityFile: '~/.ssh/id_ed25519',
+    controlDir: spacedDir,
+  })
+  const cpArg = args.find((a) => a.startsWith('ControlPath='))
+  assert.ok(cpArg, 'expected ControlPath option on POSIX')
+  const cpVal = cpArg!.slice('ControlPath='.length)
+  assert.ok(!/\s/.test(cpVal), `ControlPath must not contain whitespace: ${cpVal}`)
+  assert.ok(Buffer.byteLength(cpVal, 'utf8') <= 80, `ControlPath must stay <= 80 bytes for macOS sun_path: ${cpVal}`)
 })
 
 test('SshTransport probes remote host and executes Claude, Codex, ACP turns + remote fs/discovery over fake SSH stdio', async () => {
@@ -167,8 +185,8 @@ test('SshTransport probes remote host and executes Claude, Codex, ACP turns + re
   try {
     const transport = new SshTransport({
       id: 'relay-1',
-      displayName: 'RemoteBox Test',
-      host: 'remote-box',
+      displayName: 'MyServer Test',
+      host: 'my-server',
       sshBinary: env.fakeSsh,
       disableControlMaster: true,
     })
@@ -246,16 +264,32 @@ test('SshTransport probes remote host and executes Claude, Codex, ACP turns + re
 
     const tools = new Map(buildRemoteDeviceTools(transport, env.remoteHome).map((t) => [t.decl.name, t]))
     const readRes = (await tools.get('fs.read')!.run({ path: join(env.remoteWork, 'hello.txt') })) as { text: string }
-    assert.equal(readRes.text, 'hello from remote-box\n')
+    assert.equal(readRes.text, 'hello from my-server\n')
     await tools.get('fs.write')!.run({ path: join(env.remoteWork, 'written.txt'), content: 'atomic ok' })
     assert.equal(readFileSync(join(env.remoteWork, 'written.txt'), 'utf8'), 'atomic ok')
     await assert.rejects(() => tools.get('fs.read')!.run({ path: join(env.remoteHome, '.ssh', 'id_ed25519') }))
 
-    // 6. Remote external session discovery & full-history import
-    const discovery = createRemoteDiscoveryBridge(transport, env.remoteHome, ['claude', 'codex'])
+    // 6. Remote external session discovery & full-history import (real titles, NOT UUIDs, plus CodeBuddy + Codex .zst + Antigravity)
+    const cbProj = join(env.remoteHome, '.codebuddy', 'projects', '-remote-repo')
+    mkdirSync(cbProj, { recursive: true })
+    writeFileSync(
+      join(cbProj, 'cb-remote-7.jsonl'),
+      [
+        JSON.stringify({ type: 'user', sessionId: 'cb-remote-7', cwd: env.remoteWork, timestamp: '2026-11-29T10:00:00Z', message: { role: 'user', content: 'Review remote CodeBuddy PR' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'cb-remote-7', cwd: env.remoteWork, timestamp: '2026-11-29T10:00:03Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Looks great!' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const discovery = createRemoteDiscoveryBridge(transport, env.remoteHome, ['claude', 'codex', 'codebuddy'])
     const found = await discovery.discover({ limit: 20 })
-    assert.equal(found.length, 1)
-    assert.equal(found[0]!.engineRef, 'remote-ses-42')
+    assert.equal(found.length, 2)
+    const claudeRow = found.find((s) => s.agentId === 'claude' && s.engineRef === 'remote-ses-42')
+    assert.ok(claudeRow)
+    assert.equal(claudeRow!.title, 'Deploy service on staging', 'remote discovery must extract real human-readable titles, not raw UUIDs')
+    const cbRow = found.find((s) => s.agentId === 'codebuddy' && s.engineRef === 'cb-remote-7')
+    assert.ok(cbRow)
+    assert.equal(cbRow!.title, 'Review remote CodeBuddy PR')
+
     const imported = await discovery.importHistory({
       agentId: 'claude',
       engineRef: 'remote-ses-42',
@@ -263,8 +297,18 @@ test('SshTransport probes remote host and executes Claude, Codex, ACP turns + re
       maxEvents: 100,
       maxBytes: 500_000,
     })
-    assert.ok(imported.events.some((e) => e.kind === 'user_message' && e.input === 'Deploy service on remote-box'))
+    assert.ok(imported.events.some((e) => e.kind === 'user_message' && e.input === 'Deploy service on staging'))
     assert.ok(imported.events.some((e) => e.kind === 'text_delta' && e.text === 'Deployed cleanly.'))
+
+    const importedCb = await discovery.importHistory({
+      agentId: 'codebuddy',
+      engineRef: 'cb-remote-7',
+      sessionId: 'ses_remote_cb',
+      maxEvents: 100,
+      maxBytes: 500_000,
+    })
+    assert.ok(importedCb.events.some((e) => e.kind === 'user_message' && e.input === 'Review remote CodeBuddy PR'))
+    assert.ok(importedCb.events.some((e) => e.kind === 'text_delta' && e.text === 'Looks great!'))
 
     // 7. Verify EVERY single ssh invocation passed ClearAllForwardings=yes and ZERO -L/-R/-D
     const logged = readFileSync(env.argLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[])
@@ -295,7 +339,7 @@ test('SshRelayManager pairs, connects, declares ssh-relay metadata on Hub, and c
       disableControlMaster: true,
     })
 
-    const added = mgr.add({ displayName: 'RemoteBox Container', host: 'remote-box', agents: ['claude', 'opencode'], autoConnect: true })
+    const added = mgr.add({ displayName: 'MyServer Container', host: 'my-server', agents: ['claude', 'opencode'], autoConnect: true })
     assert.equal(added.state, 'disconnected')
 
     const connected = await mgr.connect(added.id)
@@ -313,10 +357,10 @@ test('SshRelayManager pairs, connects, declares ssh-relay metadata on Hub, and c
       meta?: Record<string, unknown>
       agents: Array<{ id: string }>
     }
-    assert.equal(hello.device.name, 'RemoteBox Container')
+    assert.equal(hello.device.name, 'MyServer Container')
     assert.equal(hello.meta?.['transport'], 'ssh-relay')
     assert.equal(hello.meta?.['relayedBy'], 'dev_local_mac')
-    assert.equal(hello.meta?.['sshHost'], 'remote-box')
+    assert.equal(hello.meta?.['sshHost'], 'my-server')
     assert.ok(hello.agents.some((a) => a.id === 'claude'))
     assert.ok(hello.agents.some((a) => a.id === 'opencode'))
 
@@ -352,8 +396,8 @@ test('Remote SSH attachment staging caches locally in stateDir, stages onto remo
   try {
     const transport = new SshTransport({
       id: 'relay-att',
-      displayName: 'RemoteBox Att',
-      host: 'remote-box',
+      displayName: 'MyServer Att',
+      host: 'my-server',
       sshBinary: env.fakeSsh,
       disableControlMaster: true,
     })

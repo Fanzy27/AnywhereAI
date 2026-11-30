@@ -1,4 +1,4 @@
-# Generated stdout artifacts. Sanitized results.json and REPORT.md are intentional evidence.
+# Generated artifacts (run outputs and reports are not committed).
 baseline-*.log
 run*.log
 release-path.txt
@@ -9,3 +9,10 @@ browser-run.log
 remote-local-validation.log
 pipeline-sim/results/
 pipeline-sim-v2/results/
+*results*.json
+results*.json
+*REPORT*.md
+pipeline-sim/audit/*.json
+pipeline-sim/audit/*.md
+pipeline-sim-v2/audit/*.json
+pipeline-sim-v2/audit/*.md

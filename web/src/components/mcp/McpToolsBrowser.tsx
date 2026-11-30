@@ -41,7 +41,7 @@ export function McpToolsBrowser({ server }: { server: McpServerView }) {
         setTestErr(t('mcp.tools.testFail', { error: msg }))
       }
     } catch (e) {
-      const msg = isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK')
+      const msg = isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK')
       setTestErr(t('mcp.tools.testFail', { error: msg }))
     }
   }

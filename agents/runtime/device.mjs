@@ -65,10 +65,13 @@ const botHost = isChief ? {
       const r = await channel.request('bot.create', input)
       return { agent: serverBotAgent({ id: r.agentId, name: r.name, model: r.model ?? model }) }
     } catch (error) {
-      // Keep the runtime's platform-known code (E_CONFLICT for a duplicate Bot name): the hub turns it into the right HTTP
-      // status and the create dialog explains it instead of a generic runtime failure.
+      // Keep the runtime's platform-known code/message/details (E_CONFLICT for duplicate Bot name, E_VALIDATION for DS-Bot refusal):
+      // the hub turns it into the right HTTP status and the UI explains the real reason instead of a generic conflict/failure.
       const code = typeof error?.code === 'string' && /^E_[A-Z0-9_]+$/.test(error.code) ? error.code : 'E_INTERNAL'
-      throw new ProtocolError(code, error instanceof Error ? error.message : 'bot create failed')
+      const msg = error instanceof Error ? error.message : 'bot create failed'
+      const rawDetails = error && typeof error === 'object' && error.details && typeof error.details === 'object' && !Array.isArray(error.details) ? error.details : undefined
+      const details = rawDetails ?? (msg === 'E_BOT_NAME_TAKEN' ? { reason: 'bot_name_taken' } : undefined)
+      throw new ProtocolError(code, msg, details)
     } finally {
       if (typeof input?.name === 'string') pendingBotNames.delete(input.name)
     }

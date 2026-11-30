@@ -87,8 +87,20 @@ export class Hub {
   private readonly catalogs = new Map<string, { at: number; value: AgentCatalog }>()
   /** 60 s cache of `node.agent.commands`; keyed by device+agent+cwd. */
   private readonly agentCommandsCache = new Map<string, { at: number; value: ResultOf<'node.agent.commands'> }>()
-  /** Digest store (core.digest.push); set by boot, undefined in unit setups that do not need it. */
-  digest: { push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number> } | undefined
+  /** Single-flight & cooldown tracking for lazy/proactive external session history catch-up. */
+  private readonly externalCatchupInFlight = new Map<string, Promise<void>>()
+  private readonly externalCatchupAt = new Map<string, number>()
+  /** Serializes proactive background full-imports per device so ACP `session/load` calls don't stampede. */
+  private readonly externalAutoImportLanes = new KeyedQueue()
+  private readonly externalAutoImportQueued = new Set<string>()
+  /** Digest store (core.digest.push + imported session summary extraction); set by boot, undefined in unit setups that do not need it. */
+  digest: {
+    push(deviceId: string, p: ParamsOf<'core.digest.push'>): Promise<number>
+    extractImportedSession?(
+      sessionId: string,
+      opts?: { truncated?: boolean },
+    ): Promise<{ entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }>
+  } | undefined
 
   vault: { observe(deviceId:string,input:unknown):Promise<{accepted:number;results:unknown[]}> } | undefined
   /** Durable reminders (reminders round 2026-11-23); set by boot. */
@@ -268,23 +280,13 @@ export class Hub {
    */
   async saveNodeHello(deviceId: string, node: NodeHello, opts: { force?: boolean; skipMcpSync?: boolean } = {}): Promise<number> {
     let prevEligibleKey: string | undefined
-    let projectBotIds: string[] = []
     if (opts.skipMcpSync !== true && this.isOnline(deviceId) && this.mcpSync) {
       const prevRow = (await this.db.query<{ node_hello: NodeHello | null }>(`SELECT node_hello FROM devices WHERE id=$1`, [deviceId])).rows[0]
       const prevAgents = prevRow?.node_hello?.agents ?? []
-      if (prevAgents.some((a) => a.kind === 'server-bot') || node.agents.some((a) => a.kind === 'server-bot')) {
-        const projBots = (
-          await this.db.query<{ bot_agent_id: string }>(
-            `SELECT bot_agent_id FROM projects WHERE bot_agent_id IS NOT NULL AND status <> 'archived'`,
-          )
-        ).rows
-        projectBotIds = projBots.map((row) => row.bot_agent_id)
-      }
       const prevIds = prevAgents
         .filter((a) => isSuperAgentEligibleForMcp(a, {
           monitorId: this.cfg.AA_MONITOR_AGENT_ID,
           reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-          projectBotIds,
         }))
         .map((a) => a.id)
         .sort()
@@ -301,7 +303,6 @@ export class Hub {
         .filter((a) => isSuperAgentEligibleForMcp(a, {
           monitorId: this.cfg.AA_MONITOR_AGENT_ID,
           reporterId: this.cfg.AA_REPORTER_AGENT_ID,
-          projectBotIds,
         }))
         .map((a) => a.id)
         .sort()
@@ -386,33 +387,36 @@ export class Hub {
       return await this.callDevice(deviceId, 'node.session.send', params)
     } catch (e) {
       if (!(e instanceof ProtocolError) || e.code !== 'E_SESSION_NOT_FOUND') throw e
-      this.log.warn({ sessionId: s.id, deviceId }, 'device lost the session; reopening it once before retrying the delivery')
-      await this.ensureDeviceSession(s.id)
+      this.log.warn({ sessionId: s.id, deviceId }, 'device lost or has not yet opened the session; reopening it once before retrying the delivery')
+      await this.ensureDeviceSession(s.id, { forceOpen: true })
       return await this.callDevice(deviceId, 'node.session.send', params)
     }
   }
 
   /**
    * Make sure the device really holds the session the hub knows about (bugfix-contract §3.5/§3.6). Idempotent: it first asks the device for its own
-   * session list and only re-opens (`node.session.open` with the existing id) when the session is missing there.
+   * session list and only re-opens (`node.session.open` with the existing id) when the session is missing there (or when `forceOpen` is set after
+   * `E_SESSION_NOT_FOUND`, e.g. for auto-synced `dev:` sessions that appear in `node.session.list` before being adopted into `recs`).
    */
-  async ensureDeviceSession(sessionId: string): Promise<void> {
+  async ensureDeviceSession(sessionId: string, opts: { forceOpen?: boolean } = {}): Promise<void> {
     const s = await this.store.require(sessionId)
     const deviceId = s.device_id
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
-    let listed: ResultOf<'node.session.list'>
-    try {
-      listed = await this.callDevice(deviceId, 'node.session.list', { agentId: s.agent_id, limit: 200 })
-    } catch (e) {
-      // an older node cannot list its sessions; without evidence of a loss we must not re-open on every call (that would reset the engine session)
-      if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') { this.log.debug({ sessionId, deviceId }, 'node cannot list sessions; skipping the ensure check'); return }
-      throw e
+    if (!opts.forceOpen) {
+      let listed: ResultOf<'node.session.list'>
+      try {
+        listed = await this.callDevice(deviceId, 'node.session.list', { agentId: s.agent_id, limit: 200 })
+      } catch (e) {
+        // an older node cannot list its sessions; without evidence of a loss we must not re-open on every call (that would reset the engine session)
+        if (e instanceof ProtocolError && e.code === 'E_UNSUPPORTED_METHOD') { this.log.debug({ sessionId, deviceId }, 'node cannot list sessions; skipping the ensure check'); return }
+        throw e
+      }
+      if (listed.sessions.some((x) => x.id === s.id)) return
     }
-    if (listed.sessions.some((x) => x.id === s.id)) return
-    const permissionMode = s.permission_mode ?? (s.writes ? 'write' : 'read')
-    const res = await this.callDevice(deviceId, 'node.session.open', {
-      agentId: s.agent_id, mode: s.engine_ref ? 'resume' : 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
+    const permissionMode = s.permission_mode ?? (s.started_by === 'device' ? 'write' : s.writes ? 'write' : 'read')
+    const openPayload = {
+      agentId: s.agent_id, mode: (s.engine_ref ? 'resume' : 'new') as 'resume' | 'new', sessionId: s.id, writes: permissionMode !== 'read', permissionMode,
       ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.title ? { title: s.title } : {}), ...(s.engine_ref ? { engineRef: s.engine_ref } : {}),
       ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
       ...(typeof s.plan_mode === 'boolean' ? { planMode: s.plan_mode } : {}),
@@ -420,7 +424,18 @@ export class Hub {
       // A worker session must be re-opened as a worker: falling back to the Bot's permanent conversation would mix the
       // window content into the monitor bot's main chat.
       ...(s.worker === true ? { worker: true } : {}),
-    })
+    }
+    let res: ResultOf<'node.session.open'>
+    try {
+      res = await this.callDevice(deviceId, 'node.session.open', openPayload)
+    } catch (e) {
+      if (s.cwd && s.started_by === 'device' && e instanceof ProtocolError && (e.code === 'E_VALIDATION' || e.code === 'E_FORBIDDEN')) {
+        const { cwd: _droppedCwd, ...withoutCwd } = openPayload
+        res = await this.callDevice(deviceId, 'node.session.open', withoutCwd)
+      } else {
+        throw e
+      }
+    }
     await this.store.upsertSession(deviceId, {
       ...res.session,
       writes: res.session.writes ?? s.writes,
@@ -602,10 +617,11 @@ export class Hub {
           `SELECT id, root_path FROM projects WHERE device_id=$1 AND status <> 'archived'`,
           [input.deviceId],
         )).rows
-        const deepest = input.cwd ? pickDeepestProject(activeOnDevice, input.cwd) : undefined
+        const finalCwd = res.session.cwd ?? input.cwd
+        const deepest = finalCwd ? pickDeepestProject(activeOnDevice, finalCwd) : undefined
         projectOverride = {
           projectId: lockedProject.id,
-          pin: deepest && deepest.id !== lockedProject.id ? 'manual' : 'auto',
+          pin: deepest && deepest.id === lockedProject.id ? 'auto' : 'manual',
         }
       }
       const saved = await this.store.upsertSession(input.deviceId, meta, mirror, undefined, projectOverride)
@@ -658,7 +674,7 @@ export class Hub {
         return { session: titleMeta ?? (await this.store.getMeta(sessionId)) as SessionMeta }
       }
       if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-      const result = await this.callDevice(s.device_id, 'node.session.configure', {
+      const configureParams = {
         sessionId,
         ...(patch.title !== undefined ? { title: patch.title } : {}),
         ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
@@ -668,7 +684,18 @@ export class Hub {
         ...(patch.noProject !== undefined ? { noProject: patch.noProject } : {}),
         ...(patch.planMode !== undefined ? { planMode: patch.planMode } : {}),
         ...(patch.modeId !== undefined ? { modeId: patch.modeId } : {}),
-      })
+      }
+      let result: ResultOf<'node.session.configure'>
+      try {
+        result = await this.callDevice(s.device_id, 'node.session.configure', configureParams)
+      } catch (e) {
+        if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+          await this.ensureDeviceSession(sessionId, { forceOpen: true })
+          result = await this.callDevice(s.device_id, 'node.session.configure', configureParams)
+        } else {
+          throw e
+        }
+      }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
       // Apply explicit null clears and user title inside the same upsert transaction so only one final `meta` SSE frame is emitted.
       const saved = await this.store.upsertSession(s.device_id, result.session, mirror, {
@@ -749,7 +776,17 @@ export class Hub {
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
     try {
-      const res = await this.callDevice(s.device_id, 'node.session.commands', { sessionId }, 30_000)
+      let res: ResultOf<'node.session.commands'>
+      try {
+        res = await this.callDevice(s.device_id, 'node.session.commands', { sessionId }, 30_000)
+      } catch (e) {
+        if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND' && s.started_by === 'device' && s.engine_ref) {
+          await this.ensureDeviceSession(sessionId, { forceOpen: true })
+          res = await this.callDevice(s.device_id, 'node.session.commands', { sessionId }, 30_000)
+        } else {
+          throw e
+        }
+      }
       await this.store.updateCommandsAndModes(sessionId, {
         commands: res.commands,
         ...(res.modes !== undefined ? { modes: res.modes } : {}),
@@ -784,17 +821,23 @@ export class Hub {
     if (input.attachments?.length && this.attachments) {
       await this.attachments.verifyAndPin(sessionId, input.attachments)
     }
-    const res = await this.callDevice(
-      s.device_id,
-      'node.session.command',
-      {
-        sessionId,
-        command: input.command,
-        ...(input.args !== undefined ? { args: input.args } : {}),
-        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-      },
-      30_000,
-    )
+    const cmdParams = {
+      sessionId,
+      command: input.command,
+      ...(input.args !== undefined ? { args: input.args } : {}),
+      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    }
+    let res: ResultOf<'node.session.command'>
+    try {
+      res = await this.callDevice(s.device_id, 'node.session.command', cmdParams, 30_000)
+    } catch (e) {
+      if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+        await this.ensureDeviceSession(sessionId, { forceOpen: true })
+        res = await this.callDevice(s.device_id, 'node.session.command', cmdParams, 30_000)
+      } else {
+        throw e
+      }
+    }
     const nextModeId = res.modeId !== undefined && res.modeId !== '' ? res.modeId : undefined
     if (res.planMode !== undefined || nextModeId !== undefined) {
       await this.store.applyConfigure(sessionId, {
@@ -806,6 +849,49 @@ export class Hub {
   }
 
   // ── external session discovery & full-history import (bidirectional session interoperability) ───────────────
+  private async projectSummaryById(projectId: string): Promise<{ id: string; name: string } | null> {
+    const row = (await this.db.query<{ id: string; name: string }>(
+      `SELECT id, name FROM projects WHERE id=$1 AND status <> 'archived' LIMIT 1`,
+      [projectId],
+    )).rows[0]
+    return row ? { id: row.id, name: row.name } : null
+  }
+
+  private async isProjectAssignableAgent(deviceId: string, agentId: string): Promise<boolean> {
+    if (agentId === 'chief' || agentId === 'ag_monitor' || agentId === 'ag_reporter') return false
+    const dev = (await this.db.query<{ node_hello: NodeHello | null }>(
+      `SELECT node_hello FROM devices WHERE id=$1`,
+      [deviceId],
+    )).rows[0]
+    const decl = dev?.node_hello?.agents?.find((a) => a.id === agentId)
+    if (decl && (decl.kind === 'super' || decl.kind === 'server-bot')) return false
+    const bot = (await this.db.query<{ id: string }>(
+      `SELECT id FROM projects WHERE bot_agent_id=$1 LIMIT 1`,
+      [agentId],
+    )).rows[0]
+    return !bot
+  }
+
+  private async matchProjectOnDevice(
+    deviceId: string,
+    agentId: string,
+    cwds: Array<string | null | undefined>,
+  ): Promise<{ project: { id: string; name: string; root_path: string }; matchedCwd: string } | undefined> {
+    const cleanCwds = [...new Set(cwds.map((c) => c?.trim()).filter((c): c is string => Boolean(c)))]
+    if (cleanCwds.length === 0) return undefined
+    if (!(await this.isProjectAssignableAgent(deviceId, agentId))) return undefined
+    const projects = (await this.db.query<{ id: string; name: string; root_path: string }>(
+      `SELECT id, name, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id`,
+      [deviceId],
+    )).rows
+    if (projects.length === 0) return undefined
+    for (const cwd of cleanCwds) {
+      const hit = pickDeepestProject(projects, cwd)
+      if (hit) return { project: hit, matchedCwd: cwd }
+    }
+    return undefined
+  }
+
   async discoverExternalSessions(
     deviceId: string,
     query: { agentId?: string; cwd?: string; query?: string; limit?: number } = {},
@@ -824,16 +910,30 @@ export class Hub {
       },
       25_000,
     )
-    const rows = (await this.db.query<{ id: string; agent_id: string; engine_ref: string }>(
-      `SELECT id, agent_id, engine_ref FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
-      [deviceId],
-    )).rows
-    const existingByRef = new Map<string, string>()
-    for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, r.id)
+    const [rows, projects] = await Promise.all([
+      this.db.query<{ id: string; agent_id: string; engine_ref: string; project_id: string | null }>(
+        `SELECT id, agent_id, engine_ref, project_id FROM sessions WHERE device_id=$1 AND engine_ref IS NOT NULL AND state <> 'archived'`,
+        [deviceId],
+      ).then((r) => r.rows),
+      this.db.query<{ id: string; name: string; root_path: string }>(
+        `SELECT id, name, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id`,
+        [deviceId],
+      ).then((r) => r.rows),
+    ])
+    const existingByRef = new Map<string, { id: string; projectId: string | null }>()
+    for (const r of rows) existingByRef.set(`${r.agent_id}\u0000${r.engine_ref}`, { id: r.id, projectId: r.project_id })
+    const projectById = new Map(projects.map((p) => [p.id, p]))
     return {
       sessions: res.sessions.map((s) => {
-        const linked = existingByRef.get(`${s.agentId}\u0000${s.engineRef}`) ?? s.importedSessionId
-        return { ...s, ...(linked ? { importedSessionId: linked } : {}) }
+        const linked = existingByRef.get(`${s.agentId}\u0000${s.engineRef}`)
+        const linkedId = linked?.id ?? s.importedSessionId
+        const matchedProj = (linked?.projectId ? projectById.get(linked.projectId) : undefined)
+          ?? (s.cwd ? pickDeepestProject(projects, s.cwd) : undefined)
+        return {
+          ...s,
+          ...(linkedId ? { importedSessionId: linkedId } : {}),
+          ...(matchedProj ? { matchedProjectId: matchedProj.id, matchedProjectName: matchedProj.name } : {}),
+        }
       }),
     }
   }
@@ -846,7 +946,15 @@ export class Hub {
     title?: string
     permissionMode?: 'read' | 'write' | 'full'
     sourceStore?: string
-  }): Promise<{ session: SessionMeta; importedEvents: number; duplicates: number; truncated: boolean; alreadyImported: boolean }> {
+  }): Promise<{
+    session: SessionMeta
+    importedEvents: number
+    duplicates: number
+    truncated: boolean
+    alreadyImported: boolean
+    project: { id: string; name: string } | null
+    digest?: { entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }
+  }> {
     const dev = await this.auth.getDevice(input.deviceId)
     if (!dev || dev.revoked_at !== null) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     if (!this.isOnline(input.deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: input.deviceId })
@@ -857,7 +965,10 @@ export class Hub {
       [input.deviceId, input.agentId, input.engineRef],
     )).rows[0]
     if (existing) {
-      const synced = await this.syncExternalSession(existing.id, { ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}) })
+      const synced = await this.syncExternalSession(existing.id, {
+        ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
+        ...(input.cwd ? { cwd: input.cwd } : {}),
+      })
       return { ...synced, alreadyImported: true }
     }
 
@@ -880,13 +991,17 @@ export class Hub {
     )
 
     const permissionMode = input.permissionMode ?? 'write'
+    const effectiveCwd = firstPage.cwd?.trim() || input.cwd?.trim() || undefined
+    const preMatch = await this.matchProjectOnDevice(input.deviceId, input.agentId, [effectiveCwd, input.cwd])
+    const openCwd = preMatch?.matchedCwd ?? effectiveCwd
     const opened = await this.openSession({
       deviceId: input.deviceId,
       agentId: input.agentId,
       mode: 'resume',
       engineRef: input.engineRef,
       sessionId,
-      ...(input.cwd || firstPage.cwd ? { cwd: input.cwd ?? firstPage.cwd } : {}),
+      ...(openCwd ? { cwd: openCwd } : {}),
+      ...(preMatch ? { projectId: preMatch.project.id } : {}),
       ...(input.title || firstPage.title ? { title: input.title ?? firstPage.title } : {}),
       ...(firstPage.model ? { model: firstPage.model } : {}),
       startedBy: 'device',
@@ -898,8 +1013,10 @@ export class Hub {
     let duplicates = 0
     let truncated = firstPage.truncated
     let page = firstPage
+    let lateCwd: string | undefined
 
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 100; i++) {
+      if (page.cwd?.trim() && !lateCwd) lateCwd = page.cwd.trim()
       if (page.events.length > 0) {
         const appended = await this.store.append(input.deviceId, opened.session.id, page.events as SessionEventDraft[])
         importedEvents += appended.accepted
@@ -917,7 +1034,7 @@ export class Hub {
           agentId: input.agentId,
           engineRef: input.engineRef,
           sessionId: opened.session.id,
-          ...(input.cwd || firstPage.cwd ? { cwd: input.cwd ?? firstPage.cwd } : {}),
+          ...(openCwd ? { cwd: openCwd } : {}),
           ...(input.sourceStore ? { sourceStore: input.sourceStore } : {}),
           afterSourceSeq: page.nextSourceSeq,
           maxEvents: 300,
@@ -927,28 +1044,169 @@ export class Hub {
       )
     }
 
-    const meta = (await this.store.getMeta(opened.session.id)) ?? opened.session
+    // If page 1 lacked cwd (or project wasn't matched yet) and a later page revealed a cwd, persist & auto-match it.
+    let currentMeta = (await this.store.getMeta(opened.session.id)) ?? opened.session
+    if (!currentMeta.projectId && !currentMeta.noProject && (currentMeta.projectPin ?? 'auto') === 'auto' && lateCwd && !currentMeta.cwd) {
+      currentMeta = await this.store.upsertSession(input.deviceId, { ...currentMeta, cwd: lateCwd })
+    }
+
+    // Extract complete per-turn digests, rolling summary, topics, and FTS index for Super Agent / Project Board before returning.
+    const digest = this.digest?.extractImportedSession
+      ? await this.digest.extractImportedSession(opened.session.id, { truncated })
+      : undefined
+
+    const meta = (await this.store.getMeta(opened.session.id)) ?? currentMeta
+    const project = meta.projectId ? await this.projectSummaryById(meta.projectId) : null
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
+    if (meta.projectId) {
+      this.fanout.publishGlobal({ type: 'project_updated', projectId: meta.projectId, at: Date.now() })
+    }
     this.analytics?.recordSessionLifecycle({
       eventType: 'session.imported',
       actorKind: 'user',
       sessionId: meta.id,
       deviceId: input.deviceId,
       agentId: input.agentId,
-      payload: { importedEvents, sourceStore: input.sourceStore ?? null },
+      payload: {
+        importedEvents,
+        sourceStore: input.sourceStore ?? null,
+        projectId: meta.projectId ?? null,
+        digestEntries: digest?.entries ?? 0,
+      },
     })
-    return { session: meta, importedEvents, duplicates, truncated, alreadyImported: false }
+    return {
+      session: meta,
+      importedEvents,
+      duplicates,
+      truncated,
+      alreadyImported: false,
+      project,
+      ...(digest ? { digest } : {}),
+    }
+  }
+
+  /**
+   * Queue a proactive background full/incremental history import for an auto-synced external session
+   * (triggered when `core.sessions.sync` announces a newly created post-install session, an old session
+   * that received a new turn, or an already-synced session whose external store advanced).
+   * Coalesces with `snapshotSession()` via `externalCatchupInFlight` and serializes per device.
+   */
+  enqueueExternalAutoImport(sessionId: string, deviceId: string): void {
+    if (this.shuttingDown || this.externalAutoImportQueued.has(sessionId)) return
+    this.externalAutoImportQueued.add(sessionId)
+    void this.externalAutoImportLanes.run(deviceId, async () => {
+      try {
+        if (this.shuttingDown || !this.isOnline(deviceId)) return
+        const row = await this.store.getRow(sessionId)
+        if (!row || row.state !== 'idle' || !row.engine_ref || row.device_id !== deviceId) return
+        if (row.last_seq > 0) {
+          const nonImport = await this.db.query<{ n: number }>(
+            `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
+            [sessionId, `import:${row.engine_ref}`],
+          ).then((r) => r.rows.length > 0).catch(() => true)
+          if (nonImport) return
+        }
+        let task = this.externalCatchupInFlight.get(sessionId)
+        if (!task) {
+          this.externalCatchupAt.set(sessionId, Date.now())
+          task = this.syncExternalSession(sessionId)
+            .then((res) => {
+              if (res.importedEvents > 0) this.externalCatchupAt.set(sessionId, Date.now())
+            })
+            .catch((err: unknown) => {
+              this.log.warn({ sessionId, deviceId, err: err instanceof Error ? err.message : String(err) }, 'proactive external session auto-import failed')
+            })
+            .finally(() => { this.externalCatchupInFlight.delete(sessionId) })
+          this.externalCatchupInFlight.set(sessionId, task)
+        }
+        await task
+      } finally {
+        this.externalAutoImportQueued.delete(sessionId)
+      }
+    }).catch(() => undefined)
+  }
+
+  /**
+   * Read a session snapshot, lazily importing/catching up history for external (`startedBy === 'device'`) sessions
+   * on first open or when all existing events come from `import:<engineRef>` (guaranteed duplicate-free).
+   * Skips heavy catch-up during background sidebar prefetches (`opts.prefetch`), and coalesces per session.
+   */
+  async snapshotSession(
+    sessionId: string,
+    limit?: number,
+    opts: { prefetch?: boolean } = {},
+  ): Promise<Awaited<ReturnType<SessionStore['snapshot']>>> {
+    const snap = await this.store.snapshot(sessionId, limit)
+    const meta = snap.session
+    if (
+      opts.prefetch
+      || meta.startedBy !== 'device'
+      || !meta.engineRef
+      || meta.state !== 'idle'
+      || !meta.deviceId
+      || !this.isOnline(meta.deviceId)
+    ) {
+      return snap
+    }
+    const now = Date.now()
+    const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
+    const isEmpty = snap.events.length === 0
+    const cooldownMs = isEmpty ? 3_000 : 30_000
+    if (now - lastTry < cooldownMs) return snap
+
+    if (!isEmpty) {
+      // Only auto-catch-up non-empty sessions when every stored event came from `import:<engineRef>`
+      // (avoids duplicating live turns emitted under a separate `source_stream`).
+      const nonImport = await this.db.query<{ n: number }>(
+        `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
+        [sessionId, `import:${meta.engineRef}`],
+      ).then((r) => r.rows.length > 0).catch(() => true)
+      if (nonImport) return snap
+    }
+
+    let task = this.externalCatchupInFlight.get(sessionId)
+    if (!task) {
+      this.externalCatchupAt.set(sessionId, now)
+      task = this.syncExternalSession(sessionId)
+        .then((res) => {
+          if (res.importedEvents > 0) this.externalCatchupAt.set(sessionId, Date.now())
+        })
+        .catch((err: unknown) => {
+          this.log.warn({ sessionId, agentId: meta.agentId, err: err instanceof Error ? err.message : String(err) }, 'lazy external session catch-up failed')
+        })
+        .finally(() => { this.externalCatchupInFlight.delete(sessionId) })
+      this.externalCatchupInFlight.set(sessionId, task)
+    }
+
+    let timer: NodeJS.Timeout | undefined
+    await Promise.race([
+      task,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 20_000)
+        timer.unref()
+      }),
+    ]).finally(() => { if (timer) clearTimeout(timer) })
+
+    return this.store.snapshot(sessionId, limit)
   }
 
   async syncExternalSession(
     sessionId: string,
-    opts: { sourceStore?: string } = {},
-  ): Promise<{ session: SessionMeta; importedEvents: number; duplicates: number; truncated: boolean }> {
+    opts: { sourceStore?: string; cwd?: string } = {},
+  ): Promise<{
+    session: SessionMeta
+    importedEvents: number
+    duplicates: number
+    truncated: boolean
+    project: { id: string; name: string } | null
+    digest?: { entries: number; newEntries: number; rollingSummary: string | null; topics: string[] | null }
+  }> {
     const s = await this.store.require(sessionId)
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(s.device_id)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId: s.device_id })
     if (!s.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'session has no engineRef to sync')
 
+    const prevProjectId = s.project_id ?? null
     const importStream = `import:${s.engine_ref}`
     const maxRow = (await this.db.query<{ max_seq: string | number | null }>(
       `SELECT MAX(source_seq) AS max_seq FROM session_events WHERE session_id=$1 AND source_stream=$2`,
@@ -959,8 +1217,9 @@ export class Hub {
     let duplicates = 0
     let truncated = false
     let latestTitle: string | undefined
+    let latestCwd: string | undefined
 
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 100; i++) {
       const page = await this.callDevice(
         s.device_id,
         'node.session.import_history',
@@ -968,7 +1227,7 @@ export class Hub {
           agentId: s.agent_id,
           engineRef: s.engine_ref,
           sessionId,
-          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.cwd || opts.cwd ? { cwd: s.cwd ?? opts.cwd } : {}),
           ...(opts.sourceStore ? { sourceStore: opts.sourceStore } : {}),
           ...(afterSourceSeq !== undefined ? { afterSourceSeq } : {}),
           maxEvents: 300,
@@ -977,6 +1236,7 @@ export class Hub {
         45_000,
       )
       if (page.title) latestTitle = page.title
+      if (page.cwd?.trim()) latestCwd = page.cwd.trim()
       if (page.events.length > 0) {
         const appended = await this.store.append(s.device_id, sessionId, page.events as SessionEventDraft[])
         importedEvents += appended.accepted
@@ -990,16 +1250,52 @@ export class Hub {
       afterSourceSeq = page.nextSourceSeq
     }
 
-    if (latestTitle && (s.title_source === 'default' || s.title_source === 'auto')) {
-      await this.store.upsertSession(s.device_id, {
-        ...(await this.store.getMeta(sessionId))!,
-        title: latestTitle.slice(0, 500),
-        titleSource: 'engine',
-      })
+    const candidateCwd = s.cwd ?? latestCwd ?? opts.cwd?.trim()
+    const needsCwd = Boolean(!s.cwd && candidateCwd)
+    const needsTitle = Boolean(latestTitle && (s.title_source === 'default' || s.title_source === 'auto'))
+    const canAutoProject = prevProjectId === null && (s.project_pin ?? 'auto') === 'auto' && s.no_project !== true && Boolean(candidateCwd || opts.cwd?.trim())
+    if (needsTitle || needsCwd || canAutoProject) {
+      const matched = canAutoProject ? await this.matchProjectOnDevice(s.device_id, s.agent_id, [candidateCwd, opts.cwd]) : undefined
+      let projectOverride: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' } | undefined
+      if (matched) {
+        const directMatch = candidateCwd ? pickDeepestProject([matched.project], candidateCwd) : undefined
+        if (!directMatch) {
+          projectOverride = { projectId: matched.project.id, pin: 'manual' }
+        }
+      }
+      const curMeta = (await this.store.getMeta(sessionId))!
+      await this.store.upsertSession(
+        s.device_id,
+        {
+          ...curMeta,
+          ...(needsCwd && candidateCwd ? { cwd: candidateCwd } : {}),
+          ...(needsTitle && latestTitle ? { title: latestTitle.slice(0, 500), titleSource: 'engine' as const } : {}),
+        },
+        undefined,
+        undefined,
+        projectOverride,
+      )
     }
+
+    // Ensure Super Agent digest entries, rolling_summary, topics, and head.project_id are up to date after sync.
+    const digest = this.digest?.extractImportedSession
+      ? await this.digest.extractImportedSession(sessionId, { truncated })
+      : undefined
+
     const meta = (await this.store.getMeta(sessionId))!
+    const project = meta.projectId ? await this.projectSummaryById(meta.projectId) : null
     this.fanout.publish(meta.id, { type: 'meta', session: meta })
-    return { session: meta, importedEvents, duplicates, truncated }
+    if (meta.projectId && (meta.projectId !== prevProjectId || importedEvents > 0)) {
+      this.fanout.publishGlobal({ type: 'project_updated', projectId: meta.projectId, at: Date.now() })
+    }
+    return {
+      session: meta,
+      importedEvents,
+      duplicates,
+      truncated,
+      project,
+      ...(digest ? { digest } : {}),
+    }
   }
 
   // ── user-facing native session fork ──────────────────────────────────────────────────────────────────────────
@@ -1183,7 +1479,7 @@ export class Hub {
     const rows = (await this.db.query<{ id: string; name: string; node_hello: NodeHello | null }>(
       `SELECT id, name, node_hello FROM devices WHERE revoked_at IS NULL ORDER BY created_at, id`)).rows
     const candidates = rows.filter((r) => this.isOnline(r.id) && (r.node_hello?.agents ?? []).some((a) => a.kind === 'super'))
-    if (candidates.length === 0) throw new ProtocolError('E_NO_AGENT', 'no online device can create Bots')
+    if (candidates.length === 0) throw new ProtocolError('E_NO_AGENT', 'no online device can create Bots', { reason: 'no_bot_host' })
     if (candidates.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several online devices can create Bots', { candidates: candidates.map((c) => ({ deviceId: c.id, deviceName: c.name })) })
     return candidates[0]!.id
   }
@@ -1237,14 +1533,14 @@ export class Hub {
       const rows = (await this.db.query<{ id: string; node_hello: NodeHello | null }>(
         `SELECT id, node_hello FROM devices WHERE revoked_at IS NULL`)).rows
       const matches = rows.filter((r) => (r.node_hello?.agents ?? []).some((a) => a.id === params.agentId))
-      if (matches.length === 0) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { agentId: params.agentId })
+      if (matches.length === 0) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { reason: 'bot_not_found', agentId: params.agentId })
       if (matches.length > 1) throw new ProtocolError('E_DEVICE_AMBIGUOUS', 'several devices declare this bot', { candidates: matches.map((m) => m.id) })
       deviceId = matches[0]!.id
     }
     const dev = await this.auth.getDevice(deviceId)
     const hello = dev?.node_hello as NodeHello | undefined
     const agent = hello?.agents.find((a) => a.id === params.agentId)
-    if (agent === undefined) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { agentId: params.agentId })
+    if (agent === undefined) throw new ProtocolError('E_NOT_FOUND', 'unknown bot', { reason: 'bot_not_found', agentId: params.agentId })
     if (agent.kind === 'super') throw new ProtocolError('E_CONFLICT', 'the built-in chief cannot be deleted')
     const monitorBot = await resolveMonitorBot(this.db, this, this.cfg)
     if (params.agentId === monitorBot?.agentId || (agent.kind === 'server-bot' && agent.name === MONITOR_BOT_NAME)) {
@@ -1321,7 +1617,17 @@ export class Hub {
       const session = await this.store.require(sessionId)
       if (!session.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
       if (session.state !== 'idle') throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing permissions')
-      const result = await this.callDevice(session.device_id, 'node.session.configure', { sessionId, permissionMode })
+      let result: ResultOf<'node.session.configure'>
+      try {
+        result = await this.callDevice(session.device_id, 'node.session.configure', { sessionId, permissionMode })
+      } catch (e) {
+        if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND') {
+          await this.ensureDeviceSession(sessionId, { forceOpen: true })
+          result = await this.callDevice(session.device_id, 'node.session.configure', { sessionId, permissionMode })
+        } else {
+          throw e
+        }
+      }
       const mirror = { acquire: (c: Parameters<typeof leases.acquire>[0], d: string, cwd: string, sid: string, title: string) => leases.acquire(c, d, cwd, sid, title, Date.now(), true), release: leases.release }
       return { session: await this.store.upsertSession(session.device_id, result.session, mirror) }
     })
@@ -1464,7 +1770,16 @@ export class Hub {
     if(decl!==undefined&&isSingleSessionKind(decl.kind)&&s.worker!==true)throw new ProtocolError('E_FORBIDDEN','Bot has one permanent conversation')
     if (s.state === 'archived') return { archived: true }
     if (!s.device_id) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
-    const r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
+    let r: ResultOf<'node.session.archive'>
+    try {
+      r = await this.callDevice(s.device_id, 'node.session.archive', { sessionId })
+    } catch (e) {
+      if (e instanceof ProtocolError && e.code === 'E_SESSION_NOT_FOUND' && s.started_by === 'device') {
+        r = { archived: true }
+      } else {
+        throw e
+      }
+    }
     if (r.archived) {
       if (s.writes) await this.releaseOnDevice(s.device_id, sessionId, 'archived')
       await this.store.archive(sessionId)

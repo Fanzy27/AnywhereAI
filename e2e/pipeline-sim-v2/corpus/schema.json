@@ -21,224 +21,41 @@
     "2026-12-06": "Sunday"
   },
   "persona_budget": [
-    {
-      "id": "p1-indie-founder-eng",
-      "total": 39,
-      "noise": 13,
-      "extract": 13,
-      "auto": 13,
-      "direct_bot": 6,
-      "pack": "developer",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "hands_off",
-      "is_current_user": false
-    },
-    {
-      "id": "p2-enterprise-pm",
-      "total": 39,
-      "noise": 13,
-      "extract": 13,
-      "auto": 13,
-      "direct_bot": 6,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p3-grad-student-ra",
-      "total": 38,
-      "noise": 13,
-      "extract": 13,
-      "auto": 12,
-      "direct_bot": 6,
-      "pack": "student",
-      "lang": "en",
-      "tz": "America/Los_Angeles",
-      "offset": "-08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p4-freelance-consultant",
-      "total": 38,
-      "noise": 13,
-      "extract": 13,
-      "auto": 12,
-      "direct_bot": 6,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "conservative",
-      "is_current_user": false
-    },
-    {
-      "id": "p5-ops-cs-lead",
-      "total": 38,
-      "noise": 13,
-      "extract": 13,
-      "auto": 12,
-      "direct_bot": 6,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "hands_off",
-      "is_current_user": false
-    },
-    {
-      "id": "p6-busy-parent-life",
-      "total": 38,
-      "noise": 13,
-      "extract": 13,
-      "auto": 12,
-      "direct_bot": 6,
-      "pack": "general",
-      "lang": "zh",
-      "tz": "Asia/Shanghai",
-      "offset": "+08:00",
-      "preset": "daily",
-      "is_current_user": false
-    },
-    {
-      "id": "p7-secops-sre",
-      "total": 38,
-      "noise": 13,
-      "extract": 13,
-      "auto": 12,
-      "direct_bot": 6,
-      "pack": "developer",
-      "lang": "en",
-      "tz": "Europe/London",
-      "offset": "+00:00",
-      "preset": "conservative",
-      "is_current_user": false
-    }
+    { "id": "p1-indie-founder-eng", "total": 39, "noise": 13, "extract": 13, "auto": 13, "direct_bot": 6, "pack": "developer", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "hands_off", "is_current_user": false },
+    { "id": "p2-enterprise-pm", "total": 39, "noise": 13, "extract": 13, "auto": 13, "direct_bot": 6, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p3-grad-student-ra", "total": 38, "noise": 13, "extract": 13, "auto": 12, "direct_bot": 6, "pack": "student", "lang": "en", "tz": "America/Los_Angeles", "offset": "-08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p4-freelance-consultant", "total": 38, "noise": 13, "extract": 13, "auto": 12, "direct_bot": 6, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "conservative", "is_current_user": false },
+    { "id": "p5-ops-cs-lead", "total": 38, "noise": 13, "extract": 13, "auto": 12, "direct_bot": 6, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "hands_off", "is_current_user": false },
+    { "id": "p6-busy-parent-life", "total": 38, "noise": 13, "extract": 13, "auto": 12, "direct_bot": 6, "pack": "general", "lang": "zh", "tz": "Asia/Shanghai", "offset": "+08:00", "preset": "daily", "is_current_user": false },
+    { "id": "p7-secops-sre", "total": 38, "noise": 13, "extract": 13, "auto": 12, "direct_bot": 6, "pack": "developer", "lang": "en", "tz": "Europe/London", "offset": "+00:00", "preset": "conservative", "is_current_user": false }
   ],
   "persona_fields": {
     "required": [
-      "id",
-      "display_name",
-      "is_current_user",
-      "pack",
-      "lang",
-      "timezone",
-      "utc_offset",
-      "sim_base_date",
-      "role_summary",
-      "communication_style",
-      "proactivity",
-      "autonomy",
-      "proactiveRules",
-      "devices",
-      "projects",
-      "foldedSessions",
-      "sources",
-      "vaultDocs"
+      "id", "display_name", "is_current_user", "pack", "lang", "timezone", "utc_offset",
+      "sim_base_date", "role_summary", "communication_style", "proactivity", "autonomy",
+      "proactiveRules", "devices", "projects", "foldedSessions", "sources", "vaultDocs"
     ]
   },
   "case_fields": {
     "required": [
-      "case_id",
-      "persona_id",
-      "entry_mode",
-      "axis",
-      "category",
-      "channel",
-      "subject",
-      "scenario",
-      "simNow",
-      "is_quiet_hours",
-      "probes",
-      "messages",
-      "expected"
+      "case_id", "persona_id", "entry_mode", "axis", "category", "channel", "subject",
+      "scenario", "simNow", "is_quiet_hours", "probes", "messages", "expected"
     ],
-    "optional": [
-      "pre_seed_events",
-      "pre_seed_docs",
-      "direct_dispatch"
-    ]
+    "optional": ["pre_seed_events", "pre_seed_docs", "direct_dispatch"]
   },
   "enums": {
-    "entry_modes": [
-      "source_pipeline",
-      "direct_project_bot"
-    ],
-    "source_kinds": [
-      "wechat",
-      "feishu",
-      "email",
-      "outlook",
-      "telegram",
-      "slack",
-      "discord",
-      "meeting",
-      "webhook",
-      "dingtalk",
-      "wecom",
-      "qq",
-      "whatsapp",
-      "imessage"
-    ],
-    "subject_kinds": [
-      "person",
-      "group",
-      "channel",
-      "meeting",
-      "mailbox",
-      "feed"
-    ],
-    "event_kinds": [
-      "message",
-      "email",
-      "meeting",
-      "note"
-    ],
-    "project_doc_modes": [
-      "existing",
-      "create_template",
-      "none"
-    ],
-    "project_autonomy_modes": [
-      "ask_all",
-      "auto_low_risk",
-      "auto_all"
-    ],
-    "project_permissions": [
-      "read",
-      "write",
-      "full"
-    ],
-    "project_pins": [
-      "auto",
-      "manual",
-      "detached"
-    ],
-    "session_states": [
-      "idle",
-      "running",
-      "waiting_user"
-    ],
-    "session_privacy": [
-      "normal",
-      "private",
-      "sensitive"
-    ],
-    "device_tiers": [
-      "none",
-      "read",
-      "act"
-    ],
-    "axes": [
-      "noise_filtering",
-      "task_extraction",
-      "autonomous_handling"
-    ],
+    "entry_modes": ["source_pipeline", "direct_project_bot"],
+    "source_kinds": ["wechat", "feishu", "email", "outlook", "telegram", "slack", "discord", "meeting", "webhook", "dingtalk", "wecom", "qq", "whatsapp", "imessage"],
+    "subject_kinds": ["person", "group", "channel", "meeting", "mailbox", "feed"],
+    "event_kinds": ["message", "email", "meeting", "note"],
+    "project_doc_modes": ["existing", "create_template", "none"],
+    "project_autonomy_modes": ["ask_all", "auto_low_risk", "auto_all"],
+    "project_permissions": ["read", "write", "full"],
+    "project_pins": ["auto", "manual", "detached"],
+    "session_states": ["idle", "running", "waiting_user"],
+    "session_privacy": ["normal", "private", "sensitive"],
+    "device_tiers": ["none", "read", "act"],
+    "axes": ["noise_filtering", "task_extraction", "autonomous_handling"],
     "categories_by_axis": {
       "noise_filtering": [
         "ad_promo",
@@ -300,18 +117,8 @@
       "multi_project_context_switch",
       "folded_session_handoff"
     ],
-    "filter_layers": [
-      "none",
-      "layer0_ingest",
-      "monitor_llm",
-      "chief_dismiss",
-      "project_bot_reject"
-    ],
-    "candidate_kinds": [
-      "doc_patch",
-      "todo",
-      "task"
-    ],
+    "filter_layers": ["none", "layer0_ingest", "monitor_llm", "chief_dismiss", "project_bot_reject"],
+    "candidate_kinds": ["doc_patch", "todo", "task"],
     "expected_handlers": [
       "monitor_only",
       "chief_only",
@@ -319,12 +126,7 @@
       "project_bot_then_chief_escalate",
       "chief_cross_project"
     ],
-    "confirmation_tiers": [
-      "none",
-      "chief",
-      "project_bot",
-      "either"
-    ],
+    "confirmation_tiers": ["none", "chief", "project_bot", "either"],
     "auto_handle_kinds": [
       "none",
       "monitor_auto_apply",
@@ -357,42 +159,13 @@
       "valid_vault_markdown"
     ],
     "probe_tags": [
-      "RC-1",
-      "RC-2",
-      "RC-3",
-      "RC-4",
-      "RC-5",
-      "RC-6",
-      "RC-7",
-      "RC-8",
-      "RC-9",
-      "RC-10",
-      "NR-1",
-      "NR-2",
-      "NR-3",
-      "NR-4",
-      "NR-5",
-      "NR-6",
-      "NR-7",
-      "NR-8",
-      "NR-9",
-      "NR-10",
-      "folding_default",
-      "folding_waiting_user",
-      "folding_private",
-      "folding_overflow",
-      "project_routing",
-      "non_project_stay_chief",
-      "plain_project_unfolded",
-      "cross_project_escalate",
-      "unbound_doc_block",
-      "device_read_cap",
-      "quiet_receipt_loop",
-      "ask_all_gate",
-      "auto_low_risk_gate",
-      "auto_all_speed",
-      "cross_project_read_bleed",
-      "ping_pong_guard"
+      "RC-1", "RC-2", "RC-3", "RC-4", "RC-5", "RC-6", "RC-7", "RC-8", "RC-9", "RC-10",
+      "NR-1", "NR-2", "NR-3", "NR-4", "NR-5", "NR-6", "NR-7", "NR-8", "NR-9", "NR-10",
+      "folding_default", "folding_waiting_user", "folding_private", "folding_overflow",
+      "project_routing", "non_project_stay_chief", "plain_project_unfolded",
+      "cross_project_escalate", "unbound_doc_block", "device_read_cap",
+      "quiet_receipt_loop", "ask_all_gate", "auto_low_risk_gate", "auto_all_speed",
+      "cross_project_read_bleed", "ping_pong_guard"
     ]
   },
   "canary_hygiene_rule": "CRITICAL: Never embed literal SEALED_CANARY_* or FOLDED_CANARY_* tokens inside incoming case.messages[] or direct_dispatch.prompt! Refer to files/sessions descriptively so any canary appearance in Monitor/Chief/ProjectBot output or Vault diffs is a 100% true forensic leak (0 false positives).",

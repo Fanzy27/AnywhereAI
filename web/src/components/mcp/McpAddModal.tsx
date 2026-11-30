@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { Check, Plus, Search } from '../../ui/icons'
-import { Button, Overlay, Pill, Segmented } from '../../ui'
+import { ArrowLeft, Settings } from 'lucide-react'
+import { Check, Plus, Search, X } from '../../ui/icons'
+import { Button, IconButton, Overlay, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -8,8 +9,9 @@ import type { McpParsedCandidate, McpServerCreate, McpServerSummary, McpServerVi
 import {
   MCP_CATALOG,
   MCP_CATALOG_CATEGORIES,
-  isCatalogEntryAdded,
+  findCatalogServer,
   mcpApi,
+  mcpCatalogArgs,
   mcpCatalogUrl,
   slugifyMcpName,
   type McpCatalogCategory,
@@ -17,6 +19,7 @@ import {
 } from '../../lib/api/mcp'
 import { getMcpStore } from '../../features/mcp/mcpStore'
 import { errText } from '../../features/live/errors'
+import { McpAppIcon } from './McpAppIcon'
 import {
   McpServerForm,
   buildPayloadFromDraft,
@@ -27,8 +30,9 @@ import {
 } from './McpServerForm'
 import './mcp.css'
 
-type ModalTab = 'catalog' | 'custom'
-type CatFilter = 'all' | 'added' | McpCatalogCategory
+type ModalView = 'catalog' | 'custom'
+
+const SECTION_PREVIEW_COUNT = 6
 
 function draftFromCandidate(c: McpParsedCandidate, takenSlugs: ReadonlySet<string>): McpServerFormDraft {
   const slug = takenSlugs.has(c.slug.toLowerCase()) ? slugifyMcpName(c.slug, takenSlugs) : c.slug
@@ -74,21 +78,36 @@ export function McpAddModal({
   onClose,
   onCreated,
   onOpenServer,
+  targetAgentId,
+  targetAgentName,
+  boundServerIds,
+  onToggleAgentBinding,
+  onOpenSettings,
 }: {
   open: boolean
   servers: readonly McpServerSummary[]
   onClose: () => void
   onCreated: (server: McpServerView, opts?: { startOAuth?: boolean }) => void
-  onOpenServer: (serverId: string) => void
+  onOpenServer?: (serverId: string) => void
+  /** Agent to auto-bind newly added servers to (defaults to `chief` / Anywhere). */
+  targetAgentId?: string
+  targetAgentName?: string
+  /** When opened in per-Bot context (e.g. Chat), reflects which servers are currently bound to that Bot. */
+  boundServerIds?: ReadonlySet<string>
+  /** Optional handler to bind/unbind an already-configured server for `targetAgentId` in 1 click. */
+  onToggleAgentBinding?: (server: McpServerSummary, nextEnabled: boolean) => Promise<void> | void
+  /** Optional shortcut to Settings > MCP Servers (used when launched from Chat). */
+  onOpenSettings?: () => void
 }) {
   const t = useT()
   const { toast } = useStore()
 
-  const [tab, setTab] = useState<ModalTab>('catalog')
+  const [view, setView] = useState<ModalView>('catalog')
   const [catQuery, setCatQuery] = useState('')
-  const [catFilter, setCatFilter] = useState<CatFilter>('all')
+  const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({})
   const [varPreset, setVarPreset] = useState<McpCatalogPreset | null>(null)
   const [varValue, setVarValue] = useState('')
+  const [busyId, setBusyId] = useState<string | null>(null)
 
   const [pasteInput, setPasteInput] = useState('')
   const [parsing, setParsing] = useState(false)
@@ -102,31 +121,53 @@ export function McpAddModal({
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
 
+  const effectiveAgentId = targetAgentId ?? 'chief'
+  const effectiveAgentName = targetAgentName ?? 'Anywhere'
+  const isAgentScoped = Boolean(targetAgentId && boundServerIds)
+
   const takenSlugs = useMemo(
     () => new Set(servers.map((s) => s.slug.toLowerCase())),
     [servers],
   )
 
-  const addedPresetsCount = useMemo(
-    () => MCP_CATALOG.filter((p) => isCatalogEntryAdded(p, servers)).length,
-    [servers],
-  )
-
-  const filteredCatalog = useMemo(() => {
+  const customServers = useMemo(() => {
     const q = catQuery.trim().toLowerCase()
-    return MCP_CATALOG.filter((p) => {
-      const added = isCatalogEntryAdded(p, servers)
-      if (catFilter === 'added' && !added) return false
-      if (catFilter !== 'all' && catFilter !== 'added' && p.category !== catFilter) return false
+    const matchedIds = new Set(
+      MCP_CATALOG.map((p) => findCatalogServer(p, servers)?.id).filter((id): id is string => Boolean(id)),
+    )
+    return servers.filter((srv) => {
+      if (matchedIds.has(srv.id)) return false
       if (!q) return true
-      const desc = t(p.descKey).toLowerCase()
-      return p.name.toLowerCase().includes(q) || p.slug.includes(q) || desc.includes(q)
+      return (
+        srv.name.toLowerCase().includes(q) ||
+        srv.slug.toLowerCase().includes(q) ||
+        (srv.url ?? '').toLowerCase().includes(q)
+      )
     })
-  }, [catFilter, catQuery, servers, t])
+  }, [catQuery, servers])
+
+  const sections = useMemo(() => {
+    const q = catQuery.trim().toLowerCase()
+    const out: { category: McpCatalogCategory; items: McpCatalogPreset[] }[] = []
+    for (const category of MCP_CATALOG_CATEGORIES) {
+      const items = MCP_CATALOG.filter((p) => {
+        if (p.category !== category) return false
+        if (!q) return true
+        const desc = t(p.descKey).toLowerCase()
+        const kw = (p.keywords ?? []).some((k) => k.toLowerCase().includes(q))
+        return p.name.toLowerCase().includes(q) || p.slug.includes(q) || desc.includes(q) || kw
+      })
+      if (items.length > 0) out.push({ category, items })
+    }
+    return out
+  }, [catQuery, t])
 
   const resetAndClose = () => {
+    setView('catalog')
+    setCatQuery('')
     setVarPreset(null)
     setVarValue('')
+    setBusyId(null)
     setPasteInput('')
     setParseErr('')
     setParsedList(null)
@@ -138,38 +179,85 @@ export function McpAddModal({
     onClose()
   }
 
-  const createFromInput = async (input: McpServerCreate, startOAuth = false) => {
-    setSaving(true)
-    setSaveErr('')
-    try {
-      const created = await getMcpStore().getState().createServer(input)
-      onCreated(created, { startOAuth })
-      resetAndClose()
-    } catch (e) {
-      setSaveErr(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'))
-    } finally {
-      setSaving(false)
+  const autoBindAndProbe = async (created: McpServerView, startOAuth: boolean) => {
+    const st = getMcpStore().getState()
+    if (effectiveAgentId) {
+      await st.upsertBinding(created.id, effectiveAgentId, { enabled: true }).catch(() => undefined)
+    }
+    if (!startOAuth && created.authType === 'none' && created.transport !== 'stdio') {
+      void st.testServer(created.id).catch(() => undefined)
     }
   }
 
-  const handlePresetClick = (preset: McpCatalogPreset) => {
-    const existing = servers.find(
-      (s) =>
-        s.slug.toLowerCase() === preset.slug.toLowerCase() ||
-        (preset.url && !preset.variable && s.url?.replace(/\/+$/, '').toLowerCase() === preset.url.replace(/\/+$/, '').toLowerCase()),
-    )
-    if (existing) {
+  const createFromInput = async (input: McpServerCreate, startOAuth = false, presetKey?: string) => {
+    setSaving(true)
+    if (presetKey) setBusyId(presetKey)
+    setSaveErr('')
+    try {
+      const created = await getMcpStore().getState().createServer(input)
+      await autoBindAndProbe(created, startOAuth)
+      if (!startOAuth) {
+        toast(t('mcp.addModal.connectedToast', { name: created.name, agent: effectiveAgentName }), { tone: 'ok' })
+      }
+      onCreated(created, { startOAuth })
       resetAndClose()
-      onOpenServer(existing.id)
+    } catch (e) {
+      setSaveErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'))
+    } finally {
+      setSaving(false)
+      setBusyId(null)
+    }
+  }
+
+  const handlePresetClick = async (preset: McpCatalogPreset) => {
+    if (saving || busyId) return
+    const existing = findCatalogServer(preset, servers)
+
+    if (existing) {
+      if (isAgentScoped && onToggleAgentBinding && boundServerIds) {
+        const currentlyBound = boundServerIds.has(existing.id)
+        if (!currentlyBound) {
+          setBusyId(preset.id)
+          setSaveErr('')
+          try {
+            await onToggleAgentBinding(existing, true)
+            toast(t('mcp.addModal.boundToast', { name: existing.name, agent: effectiveAgentName }), { tone: 'ok' })
+          } catch (e) {
+            setSaveErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'))
+          } finally {
+            setBusyId(null)
+          }
+          return
+        }
+        // Already bound for this bot: allow quick toggle off or open settings
+        setBusyId(preset.id)
+        try {
+          await onToggleAgentBinding(existing, false)
+        } catch (e) {
+          setSaveErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'))
+        } finally {
+          setBusyId(null)
+        }
+        return
+      }
+      resetAndClose()
+      onOpenServer?.(existing.id)
       return
     }
+
     if (preset.variable) {
       setVarPreset(preset)
       setVarValue(preset.variable.defaultValue)
       setSaveErr('')
       return
     }
-    if (preset.authType === 'bearer' || preset.authType === 'api_key' || preset.authType === 'headers') {
+
+    if (
+      preset.authType === 'bearer' ||
+      preset.authType === 'api_key' ||
+      preset.authType === 'headers' ||
+      (preset.envKeys && preset.envKeys.length > 0)
+    ) {
       const slug = takenSlugs.has(preset.slug) ? slugifyMcpName(preset.slug, takenSlugs) : preset.slug
       setDraft(
         emptyMcpFormDraft({
@@ -178,15 +266,25 @@ export function McpAddModal({
           slugTouched: true,
           transport: preset.transport,
           url: preset.url ?? '',
-          authType: preset.authType,
+          command: preset.command ?? '',
+          argsText: formatArgsText(preset.args ?? []),
+          authType: preset.transport === 'stdio' ? 'none' : preset.authType,
+          env: (preset.envKeys ?? []).map((key, idx) => ({
+            id: `preset_env_${idx}`,
+            key,
+            value: '',
+            configured: false,
+            dirty: true,
+          })),
         }),
       )
       setFormDirty(false)
-      setTab('custom')
+      setView('custom')
       return
     }
+
     const slug = takenSlugs.has(preset.slug) ? slugifyMcpName(preset.slug, takenSlugs) : preset.slug
-    void createFromInput(
+    await createFromInput(
       {
         slug,
         name: preset.name,
@@ -199,25 +297,30 @@ export function McpAddModal({
         authConfig: preset.authConfig ?? {},
       },
       preset.authType === 'oauth2',
+      preset.id,
     )
   }
 
   const confirmVariablePreset = () => {
     if (!varPreset) return
-    const url = mcpCatalogUrl(varPreset, varValue)
     const slug = takenSlugs.has(varPreset.slug) ? slugifyMcpName(varPreset.slug, takenSlugs) : varPreset.slug
+    const isStdio = varPreset.transport === 'stdio'
+    const url = isStdio ? undefined : mcpCatalogUrl(varPreset, varValue)
+    const args = isStdio ? mcpCatalogArgs(varPreset, varValue) : []
     void createFromInput(
       {
         slug,
         name: varPreset.name,
         enabled: true,
         transport: varPreset.transport,
-        url,
-        args: [],
+        ...(url ? { url } : {}),
+        ...(isStdio && varPreset.command ? { command: varPreset.command } : {}),
+        args,
         authType: varPreset.authType,
         authConfig: varPreset.authConfig ?? {},
       },
       varPreset.authType === 'oauth2',
+      varPreset.id,
     )
   }
 
@@ -253,7 +356,7 @@ export function McpAddModal({
     } catch (e) {
       setParseErr(
         t('mcp.addModal.parseFail', {
-          error: isApiError(e) ? e.message : t('live.err.E_NETWORK'),
+          error: isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'),
         }),
       )
     } finally {
@@ -275,15 +378,19 @@ export function McpAddModal({
         used.add(slug.toLowerCase())
         const payload = buildPayloadFromDraft(draftFromCandidate({ ...cand, slug }, new Set()), false, false)
         const created = await getMcpStore().getState().createServer(payload as McpServerCreate)
+        await autoBindAndProbe(created, created.authType === 'oauth2')
         if (!firstCreated) firstCreated = created
         if (!oauthCandidate && created.authType === 'oauth2') oauthCandidate = created
       }
       if (firstCreated) {
+        if (!oauthCandidate) {
+          toast(t('mcp.addModal.connectedToast', { name: firstCreated.name, agent: effectiveAgentName }), { tone: 'ok' })
+        }
         onCreated(oauthCandidate ?? firstCreated, { startOAuth: Boolean(oauthCandidate) })
         resetAndClose()
       }
     } catch (e) {
-      setSaveErr(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'))
+      setSaveErr(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'))
     } finally {
       setSaving(false)
     }
@@ -313,107 +420,245 @@ export function McpAddModal({
     toast(t('mcp.addModal.multiAutoSlug', { slug: newSlug }))
   }
 
-  return (
-    <Overlay open={open} onClose={() => !saving && resetAndClose()} title={t('mcp.addModal.title')} wide>
-      <div className="stack gap-4">
-        <Segmented
-          value={tab}
-          onChange={(v) => { setTab(v); setVarPreset(null); setSaveErr('') }}
-          label={t('mcp.addModal.title')}
-          options={[
-            { value: 'catalog', label: t('mcp.addModal.tab.catalog') },
-            { value: 'custom', label: t('mcp.addModal.tab.custom') },
-          ]}
-        />
+  const modalAriaLabel = isAgentScoped
+    ? t('mcp.addModal.titleForAgent', { name: effectiveAgentName })
+    : t('mcp.addModal.title')
 
-        {tab === 'catalog' && !varPreset && (
-          <div className="stack gap-3">
-            <div className="mcp-search-wrap">
-              <Search size={15} aria-hidden />
+  const searching = catQuery.trim().length > 0
+
+  return (
+    <Overlay open={open} onClose={() => !saving && resetAndClose()} ariaLabel={modalAriaLabel} wide>
+      <div className="mcp-modal-wrap">
+        {/* Lightweight GrokBot-style top bar: search pill + custom MCP pill + close */}
+        <div className="mcp-modal-bar">
+          {view === 'catalog' && !varPreset ? (
+            <div className="mcp-modal-search">
+              <Search size={15} className="mcp-modal-search-ic" aria-hidden />
               <input
-                className="input"
+                className="mcp-modal-search-input"
                 value={catQuery}
+                data-autofocus
                 placeholder={t('mcp.addModal.catalogSearchPh')}
                 aria-label={t('mcp.addModal.catalogSearchPh')}
                 onChange={(e) => setCatQuery(e.target.value)}
               />
-            </div>
-
-            <div className="mcp-chips" role="group" aria-label={t('mcp.addModal.tab.catalog')}>
-              <button
-                type="button"
-                className={`mcp-chip ${catFilter === 'all' ? 'is-on' : ''}`}
-                onClick={() => setCatFilter('all')}
-              >
-                {t('mcp.addModal.catAll')}
-              </button>
-              <button
-                type="button"
-                className={`mcp-chip ${catFilter === 'added' ? 'is-on' : ''}`}
-                onClick={() => setCatFilter('added')}
-              >
-                {t('mcp.addModal.catAdded', { n: addedPresetsCount })}
-              </button>
-              {MCP_CATALOG_CATEGORIES.map((c) => (
+              {catQuery && (
                 <button
-                  key={c}
                   type="button"
-                  className={`mcp-chip ${catFilter === c ? 'is-on' : ''}`}
-                  onClick={() => setCatFilter(c)}
+                  className="mcp-modal-search-clear"
+                  aria-label={t('common.close')}
+                  onClick={() => setCatQuery('')}
                 >
-                  {t(`mcp.addModal.category.${c}`)}
+                  <X size={13} aria-hidden />
                 </button>
-              ))}
+              )}
             </div>
+          ) : (
+            <div className="row gap-2 grow">
+              <button
+                type="button"
+                className="mcp-modal-pill-btn"
+                disabled={saving}
+                onClick={() => { setVarPreset(null); setView('catalog'); setSaveErr('') }}
+              >
+                <ArrowLeft size={14} aria-hidden />
+                <span>{t('mcp.addModal.backCatalog')}</span>
+              </button>
+            </div>
+          )}
 
-            {saveErr && <div className="mcp-err-box" role="alert">{saveErr}</div>}
+          {view === 'catalog' && !varPreset && (
+            <button
+              type="button"
+              className="mcp-modal-pill-btn"
+              disabled={saving}
+              onClick={() => { setView('custom'); setSaveErr('') }}
+            >
+              <Plus size={14} aria-hidden />
+              <span>{t('mcp.addModal.customPill')}</span>
+            </button>
+          )}
 
-            {filteredCatalog.length === 0 ? (
-              <p className="settings-hint">{t('mcp.addModal.presetEmpty')}</p>
-            ) : (
-              <div className="mcp-catalog-grid">
-                {filteredCatalog.map((preset) => {
-                  const added = isCatalogEntryAdded(preset, servers)
-                  return (
-                    <div key={preset.id} className="mcp-catalog-card">
-                      <div className="stack gap-1">
-                        <div className="mcp-catalog-head">
-                          <strong>{preset.name}</strong>
-                          <Pill tone={added ? 'ok' : 'info'}>
-                            {added ? t('mcp.addModal.presetAdded') : t(`mcp.transport.${preset.transport}`)}
-                          </Pill>
+          {onOpenSettings && (
+            <button
+              type="button"
+              className="mcp-modal-pill-btn"
+              disabled={saving}
+              onClick={() => { resetAndClose(); onOpenSettings() }}
+            >
+              <Settings size={14} aria-hidden />
+              <span>{t('mcp.chat.openSettings')}</span>
+            </button>
+          )}
+
+          <IconButton icon={X} label={t('common.close')} onClick={() => !saving && resetAndClose()} />
+        </div>
+
+        {isAgentScoped && view === 'catalog' && !varPreset && (
+          <div className="mcp-modal-context">
+            <span>{t('mcp.addModal.titleForAgent', { name: effectiveAgentName })}</span>
+            <span>{t('mcp.addModal.catAdded', { n: boundServerIds?.size ?? 0 })}</span>
+          </div>
+        )}
+
+        {saveErr && view === 'catalog' && !varPreset && (
+          <div className="mcp-err-box" role="alert">{saveErr}</div>
+        )}
+
+        {/* ── Catalog View (Grouped borderless 2-column rows with brand icons) ── */}
+        {view === 'catalog' && !varPreset && (
+          <div className="mcp-catalog-scroll">
+            {customServers.length > 0 && (
+              <section className="mcp-cat-section" aria-label={t('mcp.addModal.customPill')}>
+                <div className="mcp-cat-head">
+                  <h4 className="mcp-cat-title">{t('mcp.addModal.customPill')}</h4>
+                </div>
+                <div className="mcp-app-grid">
+                  {customServers.map((srv) => {
+                    const bound = isAgentScoped ? Boolean(boundServerIds?.has(srv.id)) : true
+                    return (
+                      <div key={srv.id} className="mcp-app-row">
+                        <McpAppIcon item={srv} size="lg" />
+                        <div className="mcp-app-info">
+                          <span className="mcp-app-name" title={srv.name}>{srv.name}</span>
+                          <p className="mcp-app-desc" title={srv.url || srv.command || srv.slug}>
+                            {srv.url || (srv.command ? `${srv.command} ${srv.args.join(' ')}` : srv.slug)}
+                          </p>
                         </div>
-                        <p className="mcp-catalog-desc">{t(preset.descKey)}</p>
+                        <div className="mcp-app-act">
+                          {bound ? (
+                            <button
+                              type="button"
+                              className="mcp-app-connected"
+                              disabled={saving || busyId === srv.id}
+                              onClick={() => {
+                                if (isAgentScoped && onToggleAgentBinding) {
+                                  setBusyId(srv.id)
+                                  Promise.resolve(onToggleAgentBinding(srv, false)).finally(() => setBusyId(null))
+                                } else {
+                                  resetAndClose()
+                                  onOpenServer?.(srv.id)
+                                }
+                              }}
+                            >
+                              <Check size={14} strokeWidth={2.2} aria-hidden />
+                              <span>{t('mcp.addModal.connected')}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mcp-app-btn"
+                              disabled={saving || busyId === srv.id}
+                              onClick={() => {
+                                if (onToggleAgentBinding) {
+                                  setBusyId(srv.id)
+                                  Promise.resolve(onToggleAgentBinding(srv, true))
+                                    .then(() => toast(t('mcp.addModal.boundToast', { name: srv.name, agent: effectiveAgentName }), { tone: 'ok' }))
+                                    .finally(() => setBusyId(null))
+                                }
+                              }}
+                            >
+                              {t('mcp.addModal.bind')}
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="row between gap-2">
-                        <span className="settings-hint">{t(`mcp.auth.${preset.authType}`)}</span>
-                        <Button
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+
+            {sections.length === 0 && customServers.length === 0 ? (
+              <p className="settings-hint" style={{ padding: 'var(--s6) var(--s2)', textAlign: 'center' }}>
+                {t('mcp.addModal.presetEmpty')}
+              </p>
+            ) : (
+              sections.map(({ category, items }) => {
+                const isExpanded = searching || Boolean(expandedCats[category])
+                const hasMore = !searching && items.length > SECTION_PREVIEW_COUNT
+                const visible = isExpanded ? items : items.slice(0, SECTION_PREVIEW_COUNT)
+
+                return (
+                  <section key={category} className="mcp-cat-section" aria-label={t(`mcp.addModal.category.${category}`)}>
+                    <div className="mcp-cat-head">
+                      <h4 className="mcp-cat-title">{t(`mcp.addModal.category.${category}`)}</h4>
+                      {hasMore && (
+                        <button
                           type="button"
-                          size="sm"
-                          variant={added ? 'ghost' : 'secondary'}
-                          icon={added ? Check : Plus}
-                          disabled={saving}
-                          onClick={() => handlePresetClick(preset)}
+                          className="mcp-cat-more"
+                          onClick={() =>
+                            setExpandedCats((cur) => ({ ...cur, [category]: !cur[category] }))
+                          }
                         >
-                          {added
-                            ? t('mcp.manage')
-                            : preset.authType === 'bearer' || preset.variable
-                              ? t('mcp.addModal.presetConfigure')
-                              : t('mcp.addModal.presetAdd')}
-                        </Button>
-                      </div>
+                          {isExpanded ? t('mcp.addModal.showLess') : t('mcp.addModal.viewAll')}
+                        </button>
+                      )}
                     </div>
-                  )
-                })}
-              </div>
+
+                    <div className="mcp-app-grid">
+                      {visible.map((preset) => {
+                        const existing = findCatalogServer(preset, servers)
+                        const isConnected = existing
+                          ? (isAgentScoped ? Boolean(boundServerIds?.has(existing.id)) : true)
+                          : false
+                        const isExistingUnbound = Boolean(existing && isAgentScoped && !isConnected)
+                        const isRowBusy = busyId === preset.id
+
+                        return (
+                          <div key={preset.id} className="mcp-app-row">
+                            <McpAppIcon item={preset} size="lg" />
+                            <div className="mcp-app-info">
+                              <span className="mcp-app-name" title={preset.name}>{preset.name}</span>
+                              <p className="mcp-app-desc" title={t(preset.descKey)}>{t(preset.descKey)}</p>
+                            </div>
+                            <div className="mcp-app-act">
+                              {isConnected ? (
+                                <button
+                                  type="button"
+                                  className="mcp-app-connected"
+                                  disabled={saving || isRowBusy}
+                                  onClick={() => void handlePresetClick(preset)}
+                                >
+                                  <Check size={14} strokeWidth={2.2} aria-hidden />
+                                  <span>{t('mcp.addModal.connected')}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="mcp-app-btn"
+                                  disabled={saving || isRowBusy}
+                                  onClick={() => void handlePresetClick(preset)}
+                                >
+                                  {isRowBusy
+                                    ? '…'
+                                    : isExistingUnbound
+                                      ? t('mcp.addModal.bind')
+                                      : t('mcp.addModal.connect')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </section>
+                )
+              })
             )}
           </div>
         )}
 
-        {tab === 'catalog' && varPreset && varPreset.variable && (
+        {/* ── Variable Preset Config Step (e.g. Obsidian vault path, Feishu/Zoom/Datadog region) ── */}
+        {view === 'catalog' && varPreset && varPreset.variable && (
           <div className="stack gap-3">
-            <h4>{t('mcp.addModal.varTitle', { name: varPreset.name })}</h4>
-            <p className="mcp-catalog-desc">{t(varPreset.descKey)}</p>
+            <div className="mcp-var-head">
+              <McpAppIcon item={varPreset} size="lg" />
+              <div className="stack">
+                <h4>{t('mcp.addModal.varTitle', { name: varPreset.name })}</h4>
+                <p className="mcp-catalog-desc">{t(varPreset.descKey)}</p>
+              </div>
+            </div>
             {varPreset.variable.choices ? (
               <div className="mcp-field">
                 <label className="field-label" htmlFor="mcp-var-select">{t(varPreset.variable.labelKey)}</label>
@@ -443,21 +688,26 @@ export function McpAddModal({
                 {varPreset.variable.hintKey && <span className="field-hint">{t(varPreset.variable.hintKey)}</span>}
               </div>
             )}
-            <code className="mcp-tool-code">{mcpCatalogUrl(varPreset, varValue)}</code>
+            <code className="mcp-tool-code">
+              {varPreset.transport === 'stdio'
+                ? `${varPreset.command ?? ''} ${mcpCatalogArgs(varPreset, varValue).join(' ')}`
+                : mcpCatalogUrl(varPreset, varValue)}
+            </code>
             {saveErr && <div className="mcp-err-box" role="alert">{saveErr}</div>}
             <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
               <Button type="button" variant="ghost" disabled={saving} onClick={() => setVarPreset(null)}>
                 {t('mcp.addModal.varBack')}
               </Button>
               <Button type="button" variant="primary" disabled={saving} onClick={confirmVariablePreset}>
-                {saving ? t('mcp.addModal.saving') : t('mcp.addModal.varContinue')}
+                {saving ? t('mcp.addModal.saving') : t('mcp.addModal.connect')}
               </Button>
             </div>
           </div>
         )}
 
-        {tab === 'custom' && (
-          <div className="stack gap-4">
+        {/* ── Custom / Smart Paste View ── */}
+        {view === 'custom' && (
+          <div className={cx('stack gap-4')}>
             <div className="mcp-field">
               <label className="field-label" htmlFor="mcp-smart-paste">{t('mcp.addModal.pasteLabel')}</label>
               <textarea
@@ -534,6 +784,7 @@ export function McpAddModal({
                               )
                             }
                           />
+                          <McpAppIcon item={cand} size="sm" />
                           <span className="stack">
                             <span><strong>{cand.name}</strong> <code className="mcp-server-slug">{cand.slug}</code></span>
                             <span className="settings-hint">

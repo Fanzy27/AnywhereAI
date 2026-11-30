@@ -73,7 +73,9 @@ export interface PreviewCtx { agents: Agent[]; devices: Device[]; sessions: Sess
 
 const CODE_RE = /实验|脚本|代码|跑|训练|评测|bug|repo|run |script|code|experiment|eval|seed|train|fix |refactor/i
 const DOC_RE = /整理|回复|阅读|读完|写|纪要|提纲|总结|summar|read|draft|reply|write|notes|outline|path|answer/i
+export const isExecAgentKind = (kind?: Agent['kind']): boolean => kind === 'cli' || kind === 'device-bot'
 const eligible = (a: Agent) => (a.kind === 'cli' || a.kind === 'server-bot' || a.kind === 'device-bot') && !/提取|Extract/i.test(a.role)
+const sessionBelongsToProject = (session: Pick<Session, 'projectId'>, project: ProjectView): boolean => session.projectId === project.id
 
 function matchesProjectBotAgent(agent: Pick<Agent, 'id' | 'deviceId' | 'projectId'>, project: ProjectView): boolean {
   if (!project.hasBot || !project.botAgentId) return false
@@ -176,7 +178,7 @@ export function rankAgents(ctx: PreviewCtx, todo: TodoItem): Candidate[] {
       score += 100
       reasons.push({ key: 'todoLaunch.why.projectBot' })
     } else {
-      if (wantsCode && agent.kind === 'cli') { score += 3; reasons.push({ key: 'todoLaunch.why.code' }) }
+      if (wantsCode && isExecAgentKind(agent.kind)) { score += 3; reasons.push({ key: 'todoLaunch.why.code' }) }
       if (wantsDoc && !wantsCode && agent.kind === 'server-bot') { score += 3; reasons.push({ key: 'todoLaunch.why.docs' }) }
       if (!wantsCode && !wantsDoc && agent.kind === 'server-bot') score += 1
       if (boundProject?.defaultAgentId && (agent.id === boundProject.defaultAgentId || wireAgentId(boundProject.deviceId, agent.id) === boundProject.defaultAgentId)) {
@@ -184,7 +186,10 @@ export function rankAgents(ctx: PreviewCtx, todo: TodoItem): Candidate[] {
       }
     }
     if (todo.launch?.agentId === agent.id) { score += 5; reasons.push({ key: 'todoLaunch.why.saved' }) }
-    if (todo.sessionIds?.some((id) => ctx.sessions.find((s) => s.id === id)?.agentId === agent.id)) { score += 4; reasons.push({ key: 'todoLaunch.why.history' }) }
+    if (todo.sessionIds?.some((id) => {
+      const s = ctx.sessions.find((x) => x.id === id)
+      return s?.agentId === agent.id && (!boundProject || sessionBelongsToProject(s, boundProject))
+    })) { score += 4; reasons.push({ key: 'todoLaunch.why.history' }) }
     if (todo.sensitive) { if (agent.deviceId) { score += 1; reasons.push({ key: 'todoLaunch.why.private' }) } }
     const load = ctx.sessions.filter((s) => s.agentId === agent.id && (s.state === 'running' || s.state === 'waiting_user')).length
     if (load && !isBotTarget) { score -= load; reasons.push({ key: 'todoLaunch.why.busy', n: load }) }
@@ -200,17 +205,20 @@ export function resolveLaunchPreview(ctx: PreviewCtx, todo: TodoItem, o: Partial
   const saved = todo.launch ?? {}
   const boundProject = ctx.projects?.length ? resolveTodoProject(ctx.projects, todo) : undefined
   const bound = (todo.sessionIds ?? []).map((id) => ctx.sessions.find((s) => s.id === id)).filter((s): s is Session => !!s && s.state !== 'archived')
-  const boundSessionRaw = bound[bound.length - 1]
+  const boundForProject = boundProject ? bound.filter((s) => sessionBelongsToProject(s, boundProject)) : bound
+  const boundSessionRaw = boundForProject[boundForProject.length - 1]
   const activeSession = TODO_ACTIVE.includes(state) ? ctx.sessions.find((s) => s.id === todo.activeSessionId && s.state !== 'archived') : undefined
   const candidates = rankAgents(ctx, todo)
   const allowedAgentIds = new Set(candidates.map((c) => c.agent.id))
 
-  const target = o.sessionId ? ctx.sessions.find((s) => s.id === o.sessionId) : undefined
+  const rawTarget = o.sessionId ? ctx.sessions.find((s) => s.id === o.sessionId) : undefined
+  const target = rawTarget && (!boundProject || sessionBelongsToProject(rawTarget, boundProject)) ? rawTarget : undefined
   const firstBest = candidates.find((c) => !c.excluded)?.agent.id
   const savedAgentOk = saved.agentId && (!boundProject || allowedAgentIds.has(saved.agentId)) ? saved.agentId : undefined
-  const boundSessionOk = boundSessionRaw && (!boundProject || allowedAgentIds.has(boundSessionRaw.agentId)) ? boundSessionRaw : undefined
+  const boundSessionOk = boundSessionRaw && (!boundProject || (allowedAgentIds.has(boundSessionRaw.agentId) && sessionBelongsToProject(boundSessionRaw, boundProject))) ? boundSessionRaw : undefined
 
-  const prelimMode: TodoLaunchMode = o.mode ?? (target ? 'attach' : boundSessionOk?.engineRef && !activeSession ? 'resume' : saved.mode ?? 'new')
+  const savedMode = saved.mode === 'resume' && !boundSessionOk ? 'new' : saved.mode
+  const prelimMode: TodoLaunchMode = o.mode ?? (target ? 'attach' : boundSessionOk?.engineRef && !activeSession ? 'resume' : savedMode ?? 'new')
   const prelimModeSession = prelimMode === 'resume' ? (target ?? boundSessionOk) : prelimMode === 'attach' ? target : undefined
   const modeAgentOk = prelimModeSession?.agentId && (!boundProject || allowedAgentIds.has(prelimModeSession.agentId)) ? prelimModeSession.agentId : undefined
   const explicitAgentOk = o.agentId && (!boundProject || allowedAgentIds.has(o.agentId)) ? o.agentId : undefined
@@ -230,11 +238,13 @@ export function resolveLaunchPreview(ctx: PreviewCtx, todo: TodoItem, o: Partial
     ? boundDeviceOnline
     : (!!agent && agent.state !== 'offline' && (!device || device.state !== 'offline'))
 
-  const liveSessions = isProjectBotTarget ? [] : ctx.sessions.filter((s) => s.agentId === agentId && s.state !== 'archived')
-  const rawCwdCandidates = [saved.cwd, modeSession?.cwd, ...bound.map((s) => s.cwd), ...liveSessions.map((s) => s.cwd)].filter((c): c is string => !!c)
+  const liveSessions = isProjectBotTarget
+    ? []
+    : ctx.sessions.filter((s) => s.agentId === agentId && s.state !== 'archived' && (!boundProject || sessionBelongsToProject(s, boundProject)))
+  const rawCwdCandidates = [saved.cwd, modeSession?.cwd, ...boundForProject.map((s) => s.cwd), ...liveSessions.map((s) => s.cwd)].filter((c): c is string => !!c)
   let cwdSuggestions: string[] = []
   let cwd = ''
-  if (!isProjectBotTarget && agent?.kind === 'cli') {
+  if (!isProjectBotTarget && isExecAgentKind(agent?.kind)) {
     if (boundProject) {
       const within = rawCwdCandidates.filter((c) => isPathWithinRoot(c, boundProject.rootPath))
       for (const candidate of [boundProject.rootPath, ...within]) {

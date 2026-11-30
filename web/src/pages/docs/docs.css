@@ -133,6 +133,10 @@
 .docs-todo-detail-btn { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; margin-top: 1px; border: 0; border-radius: var(--r-control); background: transparent; color: var(--text-3); opacity: 0.45; cursor: pointer; transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro); }
 .docs-todo-detail-btn.has-detail { opacity: 0.9; color: var(--accent); }
 .docs-li.is-task:hover .docs-todo-detail-btn, .docs-query-list li:hover .docs-todo-detail-btn, .docs-todo-detail-btn:focus-visible { opacity: 1; background: var(--surface-3); color: var(--text); }
+.docs-todo-chip { flex: none; max-width: 220px; }
+.docs-li.is-task .docs-todo-chip { margin-top: 1px; }
+.docs-li.is-task .tl-start.docs-todo-chip, .docs-query-list li .tl-start.docs-todo-chip { border-color: var(--line); background: var(--surface); color: var(--text-2); }
+.docs-li.is-task .tl-start.docs-todo-chip:hover, .docs-query-list li .tl-start.docs-todo-chip:hover { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
 @media (pointer: coarse) { .docs-todo-detail-btn { opacity: 0.85; width: 32px; height: 32px; } }
 .docs-d1 { margin-left: var(--s5); } .docs-d2 { margin-left: var(--s10); } .docs-d3 { margin-left: var(--s12); }
 .docs-cb { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; border-radius: 5px; border: 1.5px solid var(--line-strong); background: var(--surface); color: var(--on-accent); }
@@ -200,7 +204,8 @@ button.docs-wl:hover { text-decoration-color: var(--text); }
 .docs-issues-h strong { color: var(--danger); }
 .docs-issues-h .muted { font-size: var(--fs-sm); color: var(--text); }
 .docs-issues-l { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
-.docs-issue { display: flex; flex-direction: column; gap: var(--s1); width: 100%; padding: var(--s3); text-align: left; background: var(--surface); border: 1px solid transparent; border-radius: var(--r-control); transition: border-color var(--t-micro); }
+.docs-issue { display: flex; flex-direction: column; gap: var(--s1); width: 100%; padding: var(--s3); text-align: left; background: var(--surface); border: 1px solid transparent; border-radius: 12px; transition: border-color var(--t-micro), background var(--t-micro); }
+:is(.modal, .sheet) .docs-issue { background: var(--surface-2); }
 .docs-issue:hover { border-color: var(--danger); }
 .docs-issue-top { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 .docs-ecode { font-family: var(--mono); font-size: var(--fs-xs); font-weight: 500; padding: 1px var(--s2); border-radius: 5px; background: var(--danger-soft); color: var(--danger); }

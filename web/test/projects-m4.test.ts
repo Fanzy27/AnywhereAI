@@ -1621,3 +1621,80 @@ test('anywhere_send receipt avoids cross-device project misattribution when targ
   assert.equal(ambigHtml.includes('SamePathMac'), false, `ambiguous cross-device cwd must not guess SamePathMac, got: ${ambigHtml}`)
   assert.equal(ambigHtml.includes('SamePathWin'), false, `ambiguous cross-device cwd must not guess SamePathWin, got: ${ambigHtml}`)
 })
+
+test('computeFloatingMenuPosition keeps portaled sidebar popover inside viewport bounds', async () => {
+  const { computeFloatingMenuPosition } = await loadTs<typeof import('../src/features/chat/projectSidebar.ts')>(
+    '../src/features/chat/projectSidebar.ts',
+  )
+
+  // Default 224px sidebar beside 50px icon rail: right-aligned to filter button, floats cleanly over rail without left clipping
+  const normal = computeFloatingMenuPosition({
+    anchor: { top: 120, bottom: 146, left: 206, right: 232 },
+    menuWidth: 208,
+    menuHeight: 280,
+    viewportWidth: 1280,
+    viewportHeight: 800,
+  })
+  assert.deepEqual(normal, { top: 152, left: 24 })
+
+  // Narrow viewport/sidebar where anchor.right < menuWidth: clamps to 8px left margin instead of going negative
+  const narrow = computeFloatingMenuPosition({
+    anchor: { top: 120, bottom: 146, left: 160, right: 186 },
+    menuWidth: 208,
+    menuHeight: 280,
+    viewportWidth: 360,
+    viewportHeight: 800,
+  })
+  assert.deepEqual(narrow, { top: 152, left: 8 })
+
+  // Anchor near bottom of viewport: flips above anchor
+  const nearBottom = computeFloatingMenuPosition({
+    anchor: { top: 680, bottom: 706, left: 206, right: 232 },
+    menuWidth: 208,
+    menuHeight: 280,
+    viewportWidth: 1280,
+    viewportHeight: 740,
+  })
+  assert.deepEqual(nearBottom, { top: 394, left: 24 })
+})
+
+test('errText & isUnsupportedRouteError distinguish 404 unsupported route vs device/project/bot/validation/bot-host errors', async () => {
+  const { errText, isUnsupportedRouteError } = await loadTs<typeof import('../src/features/live/errors.ts')>('../src/features/live/errors.ts')
+  const { default: enLive } = await loadTs<{ default: Record<string, string> }>('../src/i18n/en/live.ts')
+  const { default: zhLive } = await loadTs<{ default: Record<string, string> }>('../src/i18n/zh/live.ts')
+  const makeT = (dict: Record<string, string>) => (k: string, vars?: Record<string, string | number>) => {
+    let v = dict[k] ?? k
+    if (vars) for (const [vk, vv] of Object.entries(vars)) v = v.replaceAll(`{${vk}}`, String(vv))
+    return v
+  }
+  const tEn = makeT(enLive)
+  const tZh = makeT(zhLive)
+
+  // Old Core server 404 without details (exact Fastify payload: code=E_NOT_FOUND, message="no such route")
+  assert.equal(isUnsupportedRouteError({ code: 'E_NOT_FOUND', message: 'no such route' }), true)
+  assert.equal(isUnsupportedRouteError({ code: 'E_NOT_FOUND', message: 'device not found', details: { deviceId: 'd1' } }), false)
+  assert.equal(errText(tZh, 'E_NOT_FOUND', { scope: 'project' }, 'no such route'), zhLive['live.err.notFound.unsupportedRoute'])
+  assert.equal(errText(tEn, 'E_NOT_FOUND', { scope: 'project' }, 'no such route'), enLive['live.err.notFound.unsupportedRoute'])
+
+  // New Core server 404 with structured reason
+  assert.equal(isUnsupportedRouteError({ code: 'E_NOT_FOUND', details: { reason: 'no_such_route' } }), true)
+  assert.equal(errText(tZh, 'E_NOT_FOUND', { reason: 'no_such_route' }), zhLive['live.err.notFound.unsupportedRoute'])
+
+  // Specific resource not-found errors never degrade to bare "没有找到"
+  assert.equal(errText(tZh, 'E_NOT_FOUND', { reason: 'device_not_found', deviceId: 'dev_1' }), zhLive['live.err.notFound.device'])
+  assert.equal(errText(tZh, 'E_NOT_FOUND', { projectId: 'prj_1' }), zhLive['live.err.notFound.project'])
+  assert.equal(errText(tZh, 'E_NOT_FOUND', { agentId: 'bot_1' }), zhLive['live.err.notFound.bot'])
+  assert.ok(errText(tZh, 'E_NOT_FOUND', undefined, 'source missing').includes('source missing'))
+
+  // Project Bot host offline, agent mismatch, duplicate bot name, template doc fail, archived, forbidden, validation issues
+  assert.equal(errText(tZh, 'E_NO_AGENT', { scope: 'project' }, 'no online device can create Bots'), zhLive['live.err.project.noBotHost'])
+  assert.equal(errText(tEn, 'E_NO_AGENT', { reason: 'no_bot_host' }), enLive['live.err.project.noBotHost'])
+  assert.ok(errText(tZh, 'E_NO_AGENT', { reason: 'agent_not_on_device', deviceId: 'd1', agentId: 'codex' }).includes('codex'))
+  assert.equal(errText(tZh, 'E_CONFLICT', { scope: 'project' }, 'E_BOT_NAME_TAKEN'), zhLive['live.err.project.botNameTaken'])
+  assert.ok(errText(tZh, 'E_CONFLICT', { reason: 'template_doc_failed', docPath: 'projects/anywhereai' }).includes('projects/anywhereai'))
+  assert.equal(errText(tZh, 'E_CONFLICT', { reason: 'project_archived' }), zhLive['live.err.project.archived'])
+  assert.equal(errText(tZh, 'E_FORBIDDEN', { otherDeviceId: 'dev_other' }), zhLive['live.err.project.agentOtherDevice'])
+  assert.ok(errText(tZh, 'E_FORBIDDEN', { reason: 'forbidden_doc_path', docPath: 'sealed/secret' }).includes('sealed/secret'))
+  assert.ok(errText(tZh, 'E_VALIDATION', { issues: [{ path: ['rootPath'], message: 'Required' }] }).includes('rootPath: Required'))
+  assert.ok(errText(tEn, 'E_VALIDATION', undefined, 'path must be an absolute path').includes('path must be an absolute path'))
+})

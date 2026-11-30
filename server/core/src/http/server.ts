@@ -116,7 +116,10 @@ const JoinBody = z.object({
 })
 const TicketBody = z.object({ sessionId: Id })
 const SessionsQuery = z.object({ deviceId: Id.optional(), agentId: Id.optional(), projectId: Id.optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50), before: z.coerce.number().int().min(0).optional(), hidden: z.enum(['true', 'false']).optional() })
-const SnapshotQuery = z.object({ limit: Limit.default(LIMITS.defaultPageEvents) })
+const SnapshotQuery = z.object({
+  limit: Limit.default(LIMITS.defaultPageEvents),
+  prefetch: z.enum(['0', '1', 'true', 'false']).optional(),
+})
 const AfterQuery = z.object({ after: Cursor, limit: Limit.default(LIMITS.defaultPageEvents) })
 const HistoryQuery = z.object({ beforeOrderSeq: z.coerce.number().pipe(Seq), limit: Limit.default(LIMITS.defaultPageEvents) })
 const StreamQuery = z.object({ after: Cursor.optional(), ticket: z.string().min(8).max(128).optional() })
@@ -137,7 +140,16 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
     if (e.code === 'E_INTERNAL') req.log.error({ err: (err as Error).stack }, 'unhandled error')
     void reply.status(httpStatusOf(e.code)).send({ error: e })
   })
-  app.setNotFoundHandler((_req, reply) => { void reply.status(404).send({ error: { code: 'E_NOT_FOUND', message: 'no such route' } }) })
+  app.setNotFoundHandler((req, reply) => {
+    const path = typeof req.url === 'string' ? (req.url.split('?')[0] ?? '') : ''
+    void reply.status(404).send({
+      error: {
+        code: 'E_NOT_FOUND',
+        message: 'no such route',
+        details: { reason: 'no_such_route', method: req.method, path },
+      },
+    })
+  })
 
   const principalOf = new WeakMap<FastifyRequest, Principal>()
   /** Authenticate + authorise as a client (client token or admin); `need` = the token scope the endpoint requires (default read). */
@@ -181,7 +193,7 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
   app.addHook('onRequest', async (req, reply) => {
     reply.header('access-control-allow-origin', '*')
     reply.header('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-    reply.header('access-control-allow-headers', 'authorization,content-type,accept,x-attachment-name,x-attachment-kind,x-session-id')
+    reply.header('access-control-allow-headers', 'authorization,content-type,accept,last-event-id,x-attachment-name,x-attachment-kind,x-session-id')
     reply.header('access-control-max-age', '600')
   })
   // Explicit OPTIONS routes: Fastify runs request hooks only after a route matches, so the wildcard hook above
@@ -546,7 +558,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
   })
   app.get('/api/v1/sessions/:id/snapshot', async (req) => {
     await clientAuth(req)
-    return hub.store.snapshot(parse(IdParam, req.params).id, parse(SnapshotQuery, req.query).limit)
+    const q = parse(SnapshotQuery, req.query)
+    return hub.snapshotSession(parse(IdParam, req.params).id, q.limit, { prefetch: q.prefetch === '1' || q.prefetch === 'true' })
   })
   app.get('/api/v1/sessions/:id/events', async (req) => {
     await clientAuth(req)
@@ -581,7 +594,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       sourceStore: z.string().max(100).optional(),
     }), req.body ?? {})
     const r = await hub.importExternalSession(b)
-    await hub.auth.audit(p, 'session.import', 'session', r.session.id, { deviceId: b.deviceId, agentId: b.agentId, importedEvents: r.importedEvents })
+    await hub.auth.audit(p, 'session.import', 'session', r.session.id, { deviceId: b.deviceId, agentId: b.agentId, importedEvents: r.importedEvents, projectId: r.session.projectId ?? null })
     void reply.status(r.alreadyImported ? 200 : 201)
     return r
   })
@@ -591,7 +604,7 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const b = parse(z.object({ sourceStore: z.string().max(100).optional() }), req.body ?? {})
     const r = await hub.syncExternalSession(id, b)
-    await hub.auth.audit(p, 'session.sync_external', 'session', id, { importedEvents: r.importedEvents })
+    await hub.auth.audit(p, 'session.sync_external', 'session', id, { importedEvents: r.importedEvents, projectId: r.session.projectId ?? null })
     return r
   })
 
@@ -745,8 +758,11 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const s = await hub.store.require(id)
 
     reply.hijack()
+    req.socket?.setNoDelay?.(true)
+    req.socket?.setTimeout?.(0)
     const raw = reply.raw
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
+    raw.setTimeout?.(0)
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { /* gone */ } }, 15_000)
     keepalive.unref()
@@ -808,8 +824,11 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
         : (typeof le === 'string' && /^(0|[1-9][0-9]{0,15})$/.test(le) ? Number(le) : undefined)
 
     reply.hijack()
+    req.socket?.setNoDelay?.(true)
+    req.socket?.setTimeout?.(0)
     const raw = reply.raw
-    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
+    raw.setTimeout?.(0)
+    raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-store, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no', 'access-control-allow-origin': '*' })
     raw.write(': ok\n\n')
     const maxBacklog = 4_000_000
     let closed = false

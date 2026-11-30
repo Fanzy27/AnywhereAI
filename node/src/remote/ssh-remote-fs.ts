@@ -10,7 +10,13 @@ import { basename, dirname, join, posix } from 'node:path'
 import type { IPty } from 'node-pty'
 import { ProtocolError, type ParamsOf, type ResultOf, type TerminalInfo, type TerminalReadResult } from '@anywhereai/protocol'
 import { buildSshBaseArgs, shellQuote, sshDestination, type SshTransport } from './ssh-transport.ts'
-import { importClaudeTranscript, importCodexRollout } from '../discovery/transcript-import.ts'
+import {
+  importAntigravityTranscript,
+  importClaudeTranscript,
+  importCodexRollout,
+  importGeminiTranscript,
+  importSimpleRoleJsonlTranscript,
+} from '../discovery/transcript-import.ts'
 import type { DeviceTool, RemoteDiscoveryBridge, RemoteFsBridge, TerminalController } from '../node.ts'
 import type { ImportedHistoryBatch } from '../adapters/types.ts'
 import { sanitizeSegment, type RemoteAttachmentStager } from '../attachments.ts'
@@ -305,37 +311,487 @@ export function createRemoteAttachmentStager(transport: SshTransport, remoteHome
   }
 }
 
-/** Remote external session discovery and lossless full-history import over `ssh -T`. */
+type RemoteImportKind = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'simple-jsonl'
+
+const REMOTE_DISCOVER_PY = String.raw`
+import glob, json, os, re, sqlite3, sys
+from urllib.parse import unquote, urlparse
+
+home = sys.argv[1]
+host = sys.argv[2]
+enabled = set(x for x in sys.argv[3].split(',') if x)
+limit_per = 120
+noise_claude = ('<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted')
+noise_codex = ('<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions')
+
+def clip(s, n=200):
+    s = re.sub(r'\s+', ' ', str(s or '')).strip()
+    return (s[:n-1] + '…') if len(s) > n else s
+
+def to_ms(v):
+    if isinstance(v, (int, float)) and v > 0:
+        return int(v * 1000) if v < 1e11 else int(v)
+    if isinstance(v, str) and v.strip():
+        s = v.strip().replace(' ', 'T').replace('Z', '+00:00')
+        try:
+            from datetime import datetime
+            return int(datetime.fromisoformat(s).timestamp() * 1000)
+        except Exception:
+            return None
+    return None
+
+def text_of(c):
+    if isinstance(c, str): return c
+    if isinstance(c, list):
+        parts = []
+        for b in c:
+            if isinstance(b, dict) and b.get('type') in ('text', 'input_text', 'output_text') and isinstance(b.get('text'), str):
+                parts.append(b['text'])
+        return '\n'.join(parts)
+    return ''
+
+def read_jsonl_window(path):
+    try:
+        sz = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            if sz <= 65536:
+                raw = f.read().decode('utf-8', 'ignore')
+                return raw.splitlines()
+            head = f.read(32768).decode('utf-8', 'ignore').splitlines()[:-1]
+            f.seek(max(0, sz - 16384))
+            tail = f.read(16384).decode('utf-8', 'ignore').splitlines()[1:]
+            return head + tail
+    except Exception:
+        return []
+
+def emit(rec):
+    sys.stdout.write('JSON\t' + json.dumps(rec, ensure_ascii=False) + '\n')
+
+def scan_claude_like(agent_id, engine, root_dir, store_id, label):
+    proj_root = os.path.join(root_dir, 'projects')
+    if not os.path.isdir(proj_root): return
+    files = []
+    for p in glob.glob(os.path.join(proj_root, '*', '*.jsonl')):
+        bn = os.path.basename(p)
+        if bn.startswith('agent-'): continue
+        try: files.append((os.path.getmtime(p), p))
+        except Exception: pass
+    files.sort(reverse=True)
+    for mtime, p in files[:limit_per]:
+        sid = os.path.splitext(os.path.basename(p))[0]
+        cwd = title = first_user = None
+        created = last = None
+        for line in read_jsonl_window(p):
+            try: rec = json.loads(line)
+            except Exception: continue
+            if not isinstance(rec, dict) or rec.get('isSidechain') is True: continue
+            if not cwd and isinstance(rec.get('cwd'), str) and rec['cwd']: cwd = rec['cwd']
+            at = to_ms(rec.get('timestamp'))
+            if at:
+                created = at if created is None else min(created, at)
+                last = at if last is None else max(last, at)
+            t = rec.get('type')
+            if t == 'summary' and isinstance(rec.get('summary'), str) and rec['summary'].strip():
+                title = title or rec['summary']
+            elif t in ('custom-title', 'ai-title'):
+                ct = rec.get('customTitle') or rec.get('title') or rec.get('aiTitle')
+                if isinstance(ct, str) and ct.strip(): title = ct
+            elif t == 'user' and not first_user:
+                msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
+                txt = text_of(msg.get('content')).strip()
+                if txt and not any(txt.startswith(n) for n in noise_claude):
+                    first_user = txt
+        emit({
+            'agentId': agent_id, 'engine': engine, 'engineRef': sid,
+            'title': clip(title or first_user or '(untitled)'),
+            'cwd': cwd, 'createdAt': created, 'lastAt': last or int(mtime * 1000),
+            'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'claude',
+        })
+
+def scan_codex_store(agent_id, root_dir, store_id, label):
+    if not os.path.isdir(root_dir): return
+    by_id = {}
+    # 1. SQLite state_*.sqlite
+    dbs = []
+    try:
+        for n in os.listdir(root_dir):
+            m = re.match(r'^state_(\d+)\.sqlite$', n)
+            if m: dbs.append((int(m.group(1)), os.path.join(root_dir, n)))
+    except Exception: pass
+    dbs.sort(reverse=True)
+    if dbs:
+        try:
+            con = sqlite3.connect('file:' + dbs[0][1] + '?mode=ro', uri=True, timeout=2.0)
+            cols = {r[1] for r in con.execute('PRAGMA table_info(threads)')}
+            if 'id' in cols and 'rollout_path' in cols:
+                sel = [c for c in ('id', 'rollout_path', 'created_at', 'updated_at', 'created_at_ms', 'updated_at_ms', 'cwd', 'title', 'name', 'first_user_message', 'model', 'archived', 'source') if c in cols]
+                where = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
+                order = 'updated_at_ms' if 'updated_at_ms' in cols else ('updated_at' if 'updated_at' in cols else 'rowid')
+                for row in con.execute(f'SELECT {", ".join(sel)} FROM threads {where} ORDER BY {order} DESC LIMIT ?', (limit_per,)):
+                    d = dict(zip(sel, row))
+                    sid = d.get('id')
+                    src = str(d.get('source') or '')
+                    if not sid or 'subAgent' in src or 'subagent' in src or src == 'internal': continue
+                    rp = d.get('rollout_path') or ''
+                    raw_t = d.get('name') or d.get('title') or d.get('first_user_message') or '(untitled)'
+                    by_id[sid] = {
+                        'agentId': agent_id, 'engine': 'codex', 'engineRef': sid,
+                        'title': clip(raw_t), 'cwd': d.get('cwd') or None, 'model': d.get('model') or None,
+                        'createdAt': to_ms(d.get('created_at_ms')) or to_ms(d.get('created_at')),
+                        'lastAt': to_ms(d.get('updated_at_ms')) or to_ms(d.get('updated_at')),
+                        'sourceStore': store_id, 'sourceLabel': label,
+                        'file': rp if (rp and os.path.isfile(rp)) else '', 'importKind': 'codex',
+                    }
+            con.close()
+        except Exception: pass
+    # 2. On-disk rollout-*.jsonl and rollout-*.jsonl.zst
+    sess_dir = os.path.join(root_dir, 'sessions')
+    if os.path.isdir(sess_dir):
+        files = []
+        for r, _, fns in os.walk(sess_dir):
+            for fn in fns:
+                if fn.startswith('rollout-') and (fn.endswith('.jsonl') or fn.endswith('.jsonl.zst')):
+                    p = os.path.join(r, fn)
+                    try: files.append((os.path.getmtime(p), p))
+                    except Exception: pass
+        files.sort(reverse=True)
+        uuid_re = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$', re.I)
+        for mtime, p in files[:limit_per]:
+            m = uuid_re.search(p)
+            sid = m.group(1) if m else os.path.splitext(os.path.basename(p))[0]
+            if sid in by_id:
+                if not by_id[sid]['file']: by_id[sid]['file'] = p
+                continue
+            cwd = title = first_user = None
+            created = last = None
+            if p.endswith('.jsonl'):
+                for line in read_jsonl_window(p):
+                    try: rec = json.loads(line)
+                    except Exception: continue
+                    if not isinstance(rec, dict): continue
+                    at = to_ms(rec.get('timestamp'))
+                    if at:
+                        created = at if created is None else min(created, at)
+                        last = at if last is None else max(last, at)
+                    t = rec.get('type')
+                    pl = rec.get('payload') if isinstance(rec.get('payload'), dict) else None
+                    if t == 'session_meta' and pl:
+                        cwd = cwd or pl.get('cwd')
+                        title = title or pl.get('title') or pl.get('name')
+                    elif t == 'turn_context' and pl:
+                        cwd = cwd or pl.get('cwd')
+                    elif t == 'response_item' and pl and pl.get('type') == 'message' and pl.get('role') == 'user' and not first_user:
+                        txt = text_of(pl.get('content')).strip()
+                        if txt and not any(txt.startswith(n) for n in noise_codex): first_user = txt
+                    elif t == 'event_msg' and pl and pl.get('type') == 'user_message' and not first_user:
+                        txt = str(pl.get('message') or '').strip()
+                        if txt and not any(txt.startswith(n) for n in noise_codex): first_user = txt
+            by_id[sid] = {
+                'agentId': agent_id, 'engine': 'codex', 'engineRef': sid,
+                'title': clip(title or first_user or sid[:40]), 'cwd': cwd,
+                'createdAt': created, 'lastAt': last or int(mtime * 1000),
+                'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'codex',
+            }
+    for rec in sorted(by_id.values(), key=lambda x: x.get('lastAt') or 0, reverse=True)[:limit_per]:
+        emit(rec)
+
+def scan_antigravity_store(app_dir, store_id, label):
+    if not os.path.isdir(app_dir): return
+    conv_dir = os.path.join(app_dir, 'conversations')
+    brain_dir = os.path.join(app_dir, 'brain')
+    def find_transcript(cid):
+        for fn in ('transcript_full.jsonl', 'transcript.jsonl'):
+            p = os.path.join(brain_dir, cid, '.system_generated', 'logs', fn)
+            if os.path.isfile(p): return p
+        return ''
+    dbp = os.path.join(app_dir, 'conversation_summaries.db')
+    seen = set()
+    if os.path.isfile(dbp):
+        try:
+            con = sqlite3.connect('file:' + dbp + '?mode=ro', uri=True, timeout=2.0)
+            cols = {r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}
+            if 'conversation_id' in cols:
+                sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth') if c in cols]
+                wh = []
+                if 'parent_conversation_id' in cols: wh.append("COALESCE(parent_conversation_id, '') = ''")
+                if 'nesting_depth' in cols: wh.append('COALESCE(nesting_depth, 0) = 0')
+                if 'step_count' in cols: wh.append('COALESCE(step_count, 0) > 0')
+                wsql = ('WHERE ' + ' AND '.join(wh)) if wh else ''
+                order = 'last_modified_time' if 'last_modified_time' in cols else 'rowid'
+                for row in con.execute(f'SELECT {", ".join(sel)} FROM conversation_summaries {wsql} ORDER BY {order} DESC LIMIT ?', (limit_per * 2,)):
+                    d = dict(zip(sel, row))
+                    cid = d.get('conversation_id')
+                    if not cid: continue
+                    tf = find_transcript(cid)
+                    has_db = os.path.isfile(os.path.join(conv_dir, cid + '.db'))
+                    if not has_db and not tf: continue
+                    cwd = None
+                    wuris = d.get('workspace_uris')
+                    if isinstance(wuris, str) and wuris.strip():
+                        try:
+                            arr = json.loads(wuris)
+                            if isinstance(arr, list):
+                                for u in arr:
+                                    if isinstance(u, str) and u.startswith('file://'):
+                                        cwd = unquote(urlparse(u).path)
+                                        break
+                                    elif isinstance(u, str) and u.startswith('/'):
+                                        cwd = u; break
+                        except Exception: pass
+                    seen.add(cid)
+                    emit({
+                        'agentId': 'antigravity', 'engine': 'antigravity', 'engineRef': cid,
+                        'title': clip(d.get('title') or d.get('preview') or '(untitled)'),
+                        'cwd': cwd, 'lastAt': to_ms(d.get('last_modified_time')),
+                        'sourceStore': store_id, 'sourceLabel': label,
+                        'file': tf, 'importKind': 'antigravity' if tf else '',
+                    })
+            con.close()
+        except Exception: pass
+
+def scan_opencode_like(agent_id, engine, share_dir, store_id, label, db_names):
+    if not os.path.isdir(share_dir): return
+    by_id = {}
+    for dbn in db_names:
+        dbp = os.path.join(share_dir, dbn)
+        if not os.path.isfile(dbp): continue
+        try:
+            con = sqlite3.connect('file:' + dbp + '?mode=ro', uri=True, timeout=2.0)
+            for tbl in ('session_v2', 'session'):
+                cols = {r[1] for r in con.execute(f'PRAGMA table_info({tbl})')}
+                if 'id' not in cols: continue
+                sel = [c for c in ('id', 'title', 'directory', 'time_created', 'time_updated') if c in cols]
+                wh = []
+                if 'parent_id' in cols: wh.append('parent_id IS NULL')
+                if 'time_archived' in cols: wh.append('time_archived IS NULL')
+                wsql = ('WHERE ' + ' AND '.join(wh)) if wh else ''
+                order = 'time_updated' if 'time_updated' in cols else ('time_created' if 'time_created' in cols else 'rowid')
+                for row in con.execute(f'SELECT {", ".join(sel)} FROM {tbl} {wsql} ORDER BY {order} DESC LIMIT ?', (limit_per,)):
+                    d = dict(zip(sel, row))
+                    sid = d.get('id')
+                    if not sid or sid in by_id: continue
+                    by_id[sid] = {
+                        'agentId': agent_id, 'engine': engine, 'engineRef': sid,
+                        'title': clip(d.get('title') or '(untitled)'),
+                        'cwd': d.get('directory') or None,
+                        'createdAt': to_ms(d.get('time_created')),
+                        'lastAt': to_ms(d.get('time_updated')) or to_ms(d.get('time_created')),
+                        'sourceStore': store_id, 'sourceLabel': label, 'file': '', 'importKind': '',
+                    }
+            con.close()
+        except Exception: pass
+    sdir = os.path.join(share_dir, 'storage', 'session')
+    if os.path.isdir(sdir):
+        for p in glob.glob(os.path.join(sdir, '*', '*.json')) + glob.glob(os.path.join(sdir, '*.json')):
+            try:
+                raw = json.load(open(p, 'r', encoding='utf-8'))
+                if not isinstance(raw, dict) or raw.get('parentID') or raw.get('parent_id'): continue
+                sid = raw.get('id') or os.path.splitext(os.path.basename(p))[0]
+                if sid in by_id: continue
+                tm = raw.get('time') if isinstance(raw.get('time'), dict) else {}
+                by_id[sid] = {
+                    'agentId': agent_id, 'engine': engine, 'engineRef': sid,
+                    'title': clip(raw.get('title') or '(untitled)'),
+                    'cwd': raw.get('directory') or raw.get('cwd') or None,
+                    'createdAt': to_ms(tm.get('created') or raw.get('createdAt')),
+                    'lastAt': to_ms(tm.get('updated') or raw.get('updatedAt')) or int(os.path.getmtime(p) * 1000),
+                    'sourceStore': store_id, 'sourceLabel': label, 'file': '', 'importKind': '',
+                }
+            except Exception: pass
+    for rec in sorted(by_id.values(), key=lambda x: x.get('lastAt') or 0, reverse=True)[:limit_per]:
+        emit(rec)
+
+def scan_gemini():
+    root = os.path.join(home, '.gemini', 'tmp')
+    if not os.path.isdir(root): return
+    items = []
+    for p in glob.glob(os.path.join(root, '*', 'chats', 'session-*.json')):
+        try:
+            raw = json.load(open(p, 'r', encoding='utf-8'))
+            if not isinstance(raw, dict): continue
+            sid = raw.get('sessionId') or os.path.splitext(os.path.basename(p))[0]
+            cwd = None
+            marker = os.path.join(os.path.dirname(os.path.dirname(p)), '.project_root')
+            if os.path.isfile(marker):
+                cwd = open(marker, 'r', encoding='utf-8').read().strip() or None
+            first_u = None
+            for m in (raw.get('messages') or []):
+                if isinstance(m, dict) and m.get('type') in ('user', None) and (m.get('type') == 'user' or m.get('role') == 'user'):
+                    txt = text_of(m.get('content')).strip()
+                    if txt: first_u = txt; break
+            items.append({
+                'agentId': 'gemini', 'engine': 'gemini', 'engineRef': sid,
+                'title': clip(raw.get('title') or first_u or '(untitled)'),
+                'cwd': cwd, 'createdAt': to_ms(raw.get('startTime')),
+                'lastAt': to_ms(raw.get('lastUpdated')) or int(os.path.getmtime(p) * 1000),
+                'sourceStore': 'remote-gemini', 'sourceLabel': f'Gemini CLI ({host})', 'file': p, 'importKind': 'gemini',
+            })
+        except Exception: pass
+    for rec in sorted(items, key=lambda x: x.get('lastAt') or 0, reverse=True)[:limit_per]:
+        emit(rec)
+
+def scan_simple_jsonl(agent_id, engine, patterns, store_id, label):
+    files = []
+    for pat in patterns:
+        for p in glob.glob(pat, recursive=True):
+            if os.path.isfile(p):
+                try: files.append((os.path.getmtime(p), p))
+                except Exception: pass
+    files.sort(reverse=True)
+    for mtime, p in files[:limit_per]:
+        sid = cwd = title = first_u = None
+        created = last = None
+        for line in read_jsonl_window(p):
+            try: rec = json.loads(line)
+            except Exception: continue
+            if not isinstance(rec, dict): continue
+            sid = sid or rec.get('sessionId') or rec.get('session_id') or rec.get('id')
+            cwd = cwd or rec.get('cwd') or rec.get('workingDirectory') or rec.get('directory')
+            title = title or rec.get('title') or (rec.get('summary') if rec.get('type') == 'summary' else None)
+            at = to_ms(rec.get('timestamp') or rec.get('createdAt') or rec.get('created_at'))
+            if at:
+                created = at if created is None else min(created, at)
+                last = at if last is None else max(last, at)
+            msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
+            role = msg.get('role') or rec.get('role') or (rec.get('type') if rec.get('type') == 'user' else None)
+            if role == 'user' and not first_u:
+                txt = text_of(msg.get('content') or rec.get('content') or msg.get('text')).strip()
+                if txt: first_u = txt
+        emit({
+            'agentId': agent_id, 'engine': engine, 'engineRef': sid or os.path.splitext(os.path.basename(p))[0],
+            'title': clip(title or first_u or '(untitled)'), 'cwd': cwd,
+            'createdAt': created, 'lastAt': last or int(mtime * 1000),
+            'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'simple-jsonl',
+        })
+
+if 'claude' in enabled:
+    scan_claude_like('claude', 'claude', os.path.join(home, '.claude'), 'remote-claude', f'Claude ({host})')
+if 'claude-acp' in enabled:
+    scan_claude_like('claude-acp', 'claude-acp', os.path.join(home, '.claude'), 'remote-claude-acp', f'Claude ACP ({host})')
+if 'codex' in enabled:
+    scan_codex_store('codex', os.path.join(home, '.codex'), 'remote-codex', f'Codex ({host})')
+    gw = os.path.join(home, '.codex-gw')
+    if os.path.isdir(gw): scan_codex_store('codex', gw, 'remote-codex-gw', f'Codex CLI ({host})')
+if 'codex-acp' in enabled:
+    scan_codex_store('codex-acp', os.path.join(home, '.codex'), 'remote-codex-acp', f'Codex ACP ({host})')
+if 'codebuddy' in enabled:
+    scan_claude_like('codebuddy', 'codebuddy', os.path.join(home, '.codebuddy'), 'remote-codebuddy', f'CodeBuddy ({host})')
+if 'qwen-code' in enabled:
+    scan_claude_like('qwen-code', 'qwen-code', os.path.join(home, '.qwen'), 'remote-qwen-code', f'Qwen Code ({host})')
+if 'qoder' in enabled:
+    scan_claude_like('qoder', 'qoder', os.path.join(home, '.qoder'), 'remote-qoder', f'Qoder ({host})')
+if 'antigravity' in enabled:
+    scan_antigravity_store(os.path.join(home, '.gemini', 'antigravity'), 'remote-antigravity-desktop', f'Antigravity ({host})')
+    scan_antigravity_store(os.path.join(home, '.gemini', 'antigravity-cli'), 'remote-antigravity-cli', f'Antigravity CLI ({host})')
+if 'opencode' in enabled:
+    scan_opencode_like('opencode', 'opencode', os.path.join(home, '.local', 'share', 'opencode'), 'remote-opencode', f'OpenCode ({host})', ('opencode.db',))
+if 'opencode2' in enabled:
+    scan_opencode_like('opencode2', 'opencode2', os.path.join(home, '.local', 'share', 'opencode'), 'remote-opencode2', f'OpenCode 2 ({host})', ('opencode.db',))
+if 'kilo' in enabled:
+    scan_opencode_like('kilo', 'kilo', os.path.join(home, '.local', 'share', 'kilo'), 'remote-kilo', f'Kilo ({host})', ('kilo.db',))
+if 'mimo' in enabled:
+    scan_opencode_like('mimo', 'mimo', os.path.join(home, '.local', 'share', 'mimocode'), 'remote-mimo', f'MiMo ({host})', ())
+if 'gemini' in enabled:
+    scan_gemini()
+if 'cursor' in enabled:
+    scan_simple_jsonl('cursor', 'cursor', [os.path.join(home, '.cursor', 'projects', '**', 'agent-transcripts', '*.jsonl')], 'remote-cursor', f'Cursor ({host})')
+if 'droid' in enabled:
+    scan_simple_jsonl('droid', 'droid', [os.path.join(home, '.factory', 'sessions', '**', '*.jsonl'), os.path.join(home, '.factory', 'projects', '**', '*.jsonl')], 'remote-droid', f'Droid ({host})')
+if 'copilot' in enabled:
+    scan_simple_jsonl('copilot', 'copilot', [os.path.join(home, '.copilot', 'session-state', '**', '*.jsonl')], 'remote-copilot', f'Copilot ({host})')
+if 'omp' in enabled:
+    scan_simple_jsonl('omp', 'omp', [os.path.join(home, '.omp', 'agent', 'sessions', '**', '*.jsonl'), os.path.join(home, '.pi', 'agent', 'sessions', '**', '*.jsonl')], 'remote-omp', f'Oh My Pi ({host})')
+`
+
+/** Remote external session discovery and lossless full-history import over `ssh -T` across all installed agent stores. */
 export function createRemoteDiscoveryBridge(
   transport: SshTransport,
   remoteHome: string,
   enabledAgentIds: readonly string[],
 ): RemoteDiscoveryBridge {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
-  const fileIndex = new Map<string, { engine: 'claude' | 'codex'; file: string }>()
+  const fileIndex = new Map<string, { kind: RemoteImportKind; file: string }>()
+
+  const buildPosixFallbackScript = (agents: readonly string[]): string => {
+    const parts: string[] = []
+    const addClaudeLike = (tag: string, dir: string): void => {
+      const root = shellQuote(posix.join(cleanHome, dir, 'projects'))
+      parts.push(
+        `if [ -d ${root} ]; then find ${root} -maxdepth 2 -type f -name '*.jsonl' ! -name 'agent-*' 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800); printf '${tag}\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
+      )
+    }
+    if (agents.includes('claude')) addClaudeLike('CLAUDE', '.claude')
+    if (agents.includes('claude-acp')) addClaudeLike('CLAUDE_ACP', '.claude')
+    if (agents.includes('codebuddy')) addClaudeLike('CODEBUDDY', '.codebuddy')
+    if (agents.includes('qwen-code')) addClaudeLike('QWEN', '.qwen')
+    if (agents.includes('qoder')) addClaudeLike('QODER', '.qoder')
+    if (agents.includes('codex') || agents.includes('codex-acp')) {
+      for (const dir of ['.codex', '.codex-gw']) {
+        const root = shellQuote(posix.join(cleanHome, dir, 'sessions'))
+        parts.push(
+          `if [ -d ${root} ]; then find ${root} -maxdepth 5 -type f \\( -name 'rollout-*.jsonl' -o -name 'rollout-*.jsonl.zst' \\) 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=""; case "$f" in *.jsonl) h=$(head -n 6 "$f" | tr '\\r\\n' '  ' | cut -c1-800) ;; esac; printf 'CODEX\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
+        )
+      }
+    }
+    return parts.join('; ')
+  }
 
   return {
     async discover(params: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>['sessions']> {
-      const wantClaude = enabledAgentIds.includes('claude') && (!params.agentId || params.agentId === 'claude')
-      const wantCodex = enabledAgentIds.includes('codex') && (!params.agentId || params.agentId === 'codex')
-      const scriptParts: string[] = []
-      if (wantClaude) {
-        const root = shellQuote(posix.join(cleanHome, '.claude', 'projects'))
-        scriptParts.push(
-          `if [ -d ${root} ]; then find ${root} -maxdepth 2 -type f -name '*.jsonl' 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=$(head -n 3 "$f" | tr '\\r\\n' '  ' | cut -c1-400); printf 'CLAUDE\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
-        )
+      const targetAgents = params.agentId
+        ? enabledAgentIds.filter((a) => a === params.agentId)
+        : [...enabledAgentIds]
+      if (targetAgents.length === 0) return []
+
+      const posixFallback = buildPosixFallbackScript(targetAgents)
+      const pyScriptB64 = Buffer.from(REMOTE_DISCOVER_PY, 'utf8').toString('base64')
+      const pyCmd = `python3 -c "import base64,sys; exec(base64.b64decode('${pyScriptB64}').decode('utf-8'))" ${shellQuote(cleanHome)} ${shellQuote(transport.target.host)} ${shellQuote(targetAgents.join(','))}`
+      const script = posixFallback
+        ? `if command -v python3 >/dev/null 2>&1; then ${pyCmd}; else ${posixFallback}; fi`
+        : `if command -v python3 >/dev/null 2>&1; then ${pyCmd}; fi`
+
+      const res = await transport.execShell(script, { timeoutMs: 25_000 })
+      const byKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
+      const add = (item: ResultOf<'node.session.discover'>['sessions'][number]): void => {
+        if (params.agentId && item.agentId !== params.agentId) return
+        if (params.cwd && item.cwd !== params.cwd) return
+        const k = `${item.agentId}\u0000${item.engineRef}`
+        const prev = byKey.get(k)
+        if (!prev || (item.lastAt ?? 0) > (prev.lastAt ?? 0)) byKey.set(k, item)
       }
-      if (wantCodex) {
-        const root = shellQuote(posix.join(cleanHome, '.codex', 'sessions'))
-        scriptParts.push(
-          `if [ -d ${root} ]; then find ${root} -maxdepth 5 -type f -name 'rollout-*.jsonl' 2>/dev/null | head -n 120 | while IFS= read -r f; do m=$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || echo 0); h=$(head -n 3 "$f" | tr '\\r\\n' '  ' | cut -c1-400); printf 'CODEX\\t%s\\t%s\\t%s\\n' "$m" "$f" "$h"; done; fi`,
-        )
-      }
-      if (scriptParts.length === 0) return []
-      const res = await transport.execShell(scriptParts.join('; '), { timeoutMs: 20_000 })
-      const out: ResultOf<'node.session.discover'>['sessions'] = []
-      const uuidTail = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
+
+      const uuidTail = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i
       for (const line of res.stdout.split(/\r?\n/)) {
+        if (line.startsWith('JSON\t')) {
+          try {
+            const raw = JSON.parse(line.slice(5)) as Record<string, unknown>
+            const agentId = typeof raw['agentId'] === 'string' ? raw['agentId'] : ''
+            const engine = typeof raw['engine'] === 'string' ? raw['engine'] : agentId
+            const engineRef = typeof raw['engineRef'] === 'string' ? raw['engineRef'] : ''
+            if (!agentId || !engineRef) continue
+            const file = typeof raw['file'] === 'string' ? raw['file'] : ''
+            const importKind = typeof raw['importKind'] === 'string' ? raw['importKind'] as RemoteImportKind | '' : ''
+            if (file.startsWith('/') && importKind) {
+              fileIndex.set(`${agentId}:${engineRef}`, { kind: importKind, file })
+            }
+            add({
+              agentId,
+              engine,
+              engineRef,
+              title: typeof raw['title'] === 'string' && raw['title'].trim() ? raw['title'].trim().slice(0, 200) : '(untitled)',
+              ...(typeof raw['cwd'] === 'string' && raw['cwd'] ? { cwd: raw['cwd'] } : {}),
+              ...(typeof raw['model'] === 'string' && raw['model'] ? { model: raw['model'] } : {}),
+              ...(typeof raw['createdAt'] === 'number' && Number.isFinite(raw['createdAt']) ? { createdAt: raw['createdAt'] } : {}),
+              ...(typeof raw['lastAt'] === 'number' && Number.isFinite(raw['lastAt']) ? { lastAt: raw['lastAt'] } : {}),
+              ...(typeof raw['sourceStore'] === 'string' ? { sourceStore: raw['sourceStore'] } : {}),
+              ...(typeof raw['sourceLabel'] === 'string' ? { sourceLabel: raw['sourceLabel'] } : {}),
+              canImportHistory: true,
+            })
+          } catch { /* ignore malformed line */ }
+          continue
+        }
+
+        // Pure-POSIX fallback parser
         const p1 = line.indexOf('\t')
         if (p1 < 0) continue
         const kind = line.slice(0, p1)
@@ -348,44 +804,62 @@ export function createRemoteDiscoveryBridge(
         const file = p3 >= 0 ? rest2.slice(0, p3) : rest2
         const snippet = p3 >= 0 ? rest2.slice(p3 + 1) : ''
         if (!file.startsWith('/')) continue
-        const cwdMatch = /"cwd"\s*:\s*"([^"]+)"/.exec(snippet)
-        const cwd = cwdMatch?.[1]
-        if (params.cwd && cwd !== params.cwd) continue
-        if (kind === 'CLAUDE') {
+        const cwd = /"cwd"\s*:\s*"([^"]+)"/.exec(snippet)?.[1]
+        const extractedTitle =
+          /"(?:customTitle|aiTitle|summary|title)"\s*:\s*"([^"]{1,180})"/.exec(snippet)?.[1]
+          ?? /"content"\s*:\s*"([^"<]{1,180})"/.exec(snippet)?.[1]
+        const claudeMap: Record<string, { agentId: string; engine: string; store: string; label: string }> = {
+          CLAUDE: { agentId: 'claude', engine: 'claude', store: 'remote-claude', label: `Claude (${transport.target.host})` },
+          CLAUDE_ACP: { agentId: 'claude-acp', engine: 'claude-acp', store: 'remote-claude-acp', label: `Claude ACP (${transport.target.host})` },
+          CODEBUDDY: { agentId: 'codebuddy', engine: 'codebuddy', store: 'remote-codebuddy', label: `CodeBuddy (${transport.target.host})` },
+          QWEN: { agentId: 'qwen-code', engine: 'qwen-code', store: 'remote-qwen-code', label: `Qwen Code (${transport.target.host})` },
+          QODER: { agentId: 'qoder', engine: 'qoder', store: 'remote-qoder', label: `Qoder (${transport.target.host})` },
+        }
+        const cm = claudeMap[kind]
+        if (cm) {
           const id = posix.basename(file, '.jsonl')
           if (id.startsWith('agent-')) continue
-          fileIndex.set(`claude:${id}`, { engine: 'claude', file })
-          out.push({
-            agentId: 'claude',
-            engine: 'claude',
+          fileIndex.set(`${cm.agentId}:${id}`, { kind: 'claude', file })
+          add({
+            agentId: cm.agentId,
+            engine: cm.engine,
             engineRef: id,
-            title: id.slice(0, 60),
+            title: extractedTitle?.trim() || id.slice(0, 60),
             ...(cwd ? { cwd } : {}),
             ...(Number.isFinite(mtimeSec) && mtimeSec > 0 ? { lastAt: mtimeSec * 1000 } : {}),
-            sourceStore: 'remote-claude',
-            sourceLabel: `Claude (${transport.target.host})`,
+            sourceStore: cm.store,
+            sourceLabel: cm.label,
             canImportHistory: true,
           })
         } else if (kind === 'CODEX') {
-          const id = uuidTail.exec(file)?.[1] ?? posix.basename(file, '.jsonl')
-          fileIndex.set(`codex:${id}`, { engine: 'codex', file })
-          out.push({
-            agentId: 'codex',
-            engine: 'codex',
-            engineRef: id,
-            title: id.slice(0, 60),
-            ...(cwd ? { cwd } : {}),
-            ...(Number.isFinite(mtimeSec) && mtimeSec > 0 ? { lastAt: mtimeSec * 1000 } : {}),
-            sourceStore: 'remote-codex',
-            sourceLabel: `Codex (${transport.target.host})`,
-            canImportHistory: true,
-          })
+          const id = uuidTail.exec(file)?.[1] ?? posix.basename(file).replace(/\.jsonl(?:\.zst)?$/i, '')
+          for (const aid of ['codex', 'codex-acp'].filter((a) => targetAgents.includes(a))) {
+            fileIndex.set(`${aid}:${id}`, { kind: 'codex', file })
+            add({
+              agentId: aid,
+              engine: 'codex',
+              engineRef: id,
+              title: extractedTitle?.trim() || id.slice(0, 60),
+              ...(cwd ? { cwd } : {}),
+              ...(Number.isFinite(mtimeSec) && mtimeSec > 0 ? { lastAt: mtimeSec * 1000 } : {}),
+              sourceStore: aid === 'codex' ? 'remote-codex' : 'remote-codex-acp',
+              sourceLabel: `${aid === 'codex' ? 'Codex' : 'Codex ACP'} (${transport.target.host})`,
+              canImportHistory: true,
+            })
+          }
         }
       }
-      let filtered = out
+
+      let filtered = [...byKey.values()]
       if (params.query && params.query.trim()) {
         const q = params.query.trim().toLowerCase()
-        filtered = filtered.filter((s) => s.title.toLowerCase().includes(q) || s.engineRef.toLowerCase().includes(q) || (s.cwd?.toLowerCase().includes(q) ?? false))
+        filtered = filtered.filter((s) =>
+          s.title.toLowerCase().includes(q)
+          || s.engineRef.toLowerCase().includes(q)
+          || (s.cwd?.toLowerCase().includes(q) ?? false)
+          || (s.sourceLabel?.toLowerCase().includes(q) ?? false)
+          || s.agentId.toLowerCase().includes(q),
+        )
       }
       filtered.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))
       return filtered.slice(0, params.limit)
@@ -394,26 +868,53 @@ export function createRemoteDiscoveryBridge(
     async importHistory(params: ParamsOf<'node.session.import_history'>): Promise<ImportedHistoryBatch> {
       const key = `${params.agentId}:${params.engineRef}`
       let entry = fileIndex.get(key)
-      if (!entry && (params.agentId === 'claude' || params.agentId === 'codex')) {
+      if (!entry) {
         const safeRef = params.engineRef.replace(/[^A-Za-z0-9._-]/g, '')
-        const findCmd = params.agentId === 'claude'
-          ? `find ${shellQuote(posix.join(cleanHome, '.claude', 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
-          : `find ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} -maxdepth 5 -type f -name ${shellQuote(`*${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
-        const found = await transport.execShell(findCmd, { timeoutMs: 10_000 })
-        const file = found.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
-        if (file) entry = { engine: params.agentId, file }
+        let findCmd = ''
+        let kind: RemoteImportKind | undefined
+        if (params.agentId === 'claude' || params.agentId === 'claude-acp') {
+          kind = 'claude'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.claude', 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'codebuddy' || params.agentId === 'qwen-code' || params.agentId === 'qoder') {
+          kind = 'claude'
+          const dir = params.agentId === 'codebuddy' ? '.codebuddy' : params.agentId === 'qwen-code' ? '.qwen' : '.qoder'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, dir, 'projects'))} -maxdepth 2 -type f -name ${shellQuote(`${safeRef}.jsonl`)} 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'codex' || params.agentId === 'codex-acp') {
+          kind = 'codex'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.codex', 'sessions'))} ${shellQuote(posix.join(cleanHome, '.codex-gw', 'sessions'))} -maxdepth 5 -type f \\( -name ${shellQuote(`*${safeRef}.jsonl`)} -o -name ${shellQuote(`*${safeRef}.jsonl.zst`)} \\) 2>/dev/null | head -n 1`
+        } else if (params.agentId === 'antigravity') {
+          kind = 'antigravity'
+          findCmd = `for d in antigravity antigravity-cli; do for fn in transcript_full.jsonl transcript.jsonl; do p=${shellQuote(posix.join(cleanHome, '.gemini'))}/"$d"/brain/${shellQuote(safeRef)}/.system_generated/logs/"$fn"; [ -f "$p" ] && { printf '%s\\n' "$p"; exit 0; }; done; done`
+        } else if (params.agentId === 'gemini') {
+          kind = 'gemini'
+          findCmd = `find ${shellQuote(posix.join(cleanHome, '.gemini', 'tmp'))} -maxdepth 3 -type f -name ${shellQuote(`*${safeRef}*.json`)} 2>/dev/null | head -n 1`
+        }
+        if (findCmd && kind) {
+          const found = await transport.execShell(findCmd, { timeoutMs: 10_000 })
+          const file = found.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
+          if (file) entry = { kind, file }
+        }
       }
       if (!entry) {
         return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
       }
-      const res = await transport.execShell(`cat ${shellQuote(entry.file)}`, { timeoutMs: 25_000 })
+      const isZst = entry.file.toLowerCase().endsWith('.zst')
+      const fetchCmd = isZst
+        ? `base64 ${shellQuote(entry.file)} | tr -d '\\r\\n'`
+        : `cat ${shellQuote(entry.file)}`
+      const res = await transport.execShell(fetchCmd, { timeoutMs: 30_000 })
       if (res.code !== 0 || !res.stdout) {
         return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
       }
       const tmpDir = mkdtempSync(join(tmpdir(), 'aa-ssh-import-'))
       try {
-        const localFile = join(tmpDir, 'transcript.jsonl')
-        writeFileSync(localFile, res.stdout, 'utf8')
+        const ext = isZst ? 'transcript.jsonl.zst' : entry.kind === 'gemini' ? 'session.json' : 'transcript.jsonl'
+        const localFile = join(tmpDir, ext)
+        if (isZst) {
+          writeFileSync(localFile, Buffer.from(res.stdout.trim(), 'base64'))
+        } else {
+          writeFileSync(localFile, res.stdout, 'utf8')
+        }
         const opts = {
           sessionId: params.sessionId,
           engineRef: params.engineRef,
@@ -421,9 +922,11 @@ export function createRemoteDiscoveryBridge(
           maxEvents: params.maxEvents,
           maxBytes: params.maxBytes,
         }
-        return entry.engine === 'claude'
-          ? importClaudeTranscript(localFile, opts)
-          : importCodexRollout(localFile, opts)
+        if (entry.kind === 'claude') return importClaudeTranscript(localFile, opts)
+        if (entry.kind === 'codex') return importCodexRollout(localFile, opts)
+        if (entry.kind === 'antigravity') return importAntigravityTranscript(localFile, opts)
+        if (entry.kind === 'gemini') return importGeminiTranscript(localFile, opts)
+        return importSimpleRoleJsonlTranscript(localFile, opts)
       } finally {
         try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }

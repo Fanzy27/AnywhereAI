@@ -12,7 +12,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   decodeFrame, encodeFrame, parseRequest, parseNotification, describeFrame, parseCursor, parseResult, ProtocolError, LIMITS, METHODS,
   SUPPORTED_PROTOCOL_VERSIONS, FEATURES, negotiateVersion, negotiateFeatures,
-  type Frame, type RequestFrame, type ResponseFrame, type NotificationFrame, type MethodName, type ParamsOf, type ResultOf, type SessionEventDraft, type JsonValue, type ErrorObject,
+  type Frame, type RequestFrame, type ResponseFrame, type NotificationFrame, type MethodName, type ParamsOf, type ResultOf, type SessionEventDraft, type SessionMeta, type JsonValue, type ErrorObject,
 } from '@anywhereai/protocol'
 import type { Hub } from './hub.ts'
 import { requireScope } from '../auth/service.ts'
@@ -180,12 +180,40 @@ export class DeviceLink {
       }
       case 'core.sessions.sync': {
         const p = params as ParamsOf<'core.sessions.sync'>
+        const deviceId = this.dev()
         let count = 0
+        const touchedProjects = new Set<string>()
+        const autoImportIds: string[] = []
         for (const s of p.sessions) {
-          try { await hub.store.upsertSession(this.dev(), s, leases); count++ }
-          catch (e) {
-            if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') { await hub.store.upsertSession(this.dev(), { ...s, writes: false }, leases); count++ } else throw e
+          const prev = await hub.store.getRow(s.id)
+          let saved: SessionMeta
+          try {
+            saved = await hub.store.upsertSession(deviceId, s, leases)
           }
+          catch (e) {
+            if (e instanceof ProtocolError && e.code === 'E_WRITE_LEASE_TAKEN') {
+              saved = await hub.store.upsertSession(deviceId, { ...s, writes: false }, leases)
+            } else throw e
+          }
+          if (saved.projectId) touchedProjects.add(saved.projectId)
+          count++
+          if (
+            saved.startedBy === 'device'
+            && saved.engineRef
+            && saved.state !== 'archived'
+            && (p.complete === false || !prev || prev.last_seq === 0 || (s.lastAt !== undefined && s.lastAt > prev.last_at))
+          ) {
+            autoImportIds.push(saved.id)
+          }
+        }
+        if (touchedProjects.size > 0) {
+          const at = Date.now()
+          for (const projectId of touchedProjects) {
+            hub.fanout.publishGlobal({ type: 'project_updated', projectId, at })
+          }
+        }
+        for (const sid of autoImportIds) {
+          hub.enqueueExternalAutoImport(sid, deviceId)
         }
         return { count }
       }

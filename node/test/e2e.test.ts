@@ -25,7 +25,7 @@ async function setup(opts: { discovery?: boolean; leaseDisconnectMs?: number } =
     hubUrl: hub.url, stateDir, locations, homeDir, store,
     device: { name: 'Test Mac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'anywhereai-node', version: '0.1.0' } },
     agents: [{ id: 'claude-1', name: 'Claude', adapter: createClaudeAdapter({ command: process.execPath, args: [FAKE] }, { idleReclaimMs: 60_000 }) }],
-    ...(opts.discovery ? { discovery: { claude: join(FIX, 'claude'), codex: join(FIX, 'codex') }, discoveryIntervalMs: 0 } : {}),
+    ...(opts.discovery ? { discovery: { claude: join(FIX, 'claude'), codex: join(FIX, 'codex'), includePreexisting: true }, discoveryIntervalMs: 0 } : {}),
     ...(opts.leaseDisconnectMs ? { leaseDisconnectMs: opts.leaseDisconnectMs } : {}),
     backoff: { baseMs: 20, capMs: 100 },
   })

@@ -294,3 +294,101 @@ test('maintenance: finished ledgers older than the TTL are purged (answer_ledger
   await assert.rejects(env.db.query(`DELETE FROM message_ledger`), /append-only/)
   await assert.rejects(env.db.query(`UPDATE message_ledger SET summary='x'`), /append-only/)
 })
+
+test('Super Agent memory pyramid (L0=8 warm/hot, L1=10 anti-NxM index, L1 search=5x2, L2 single session) while preserving Web UI & FTS recall', async () => {
+  // Create a plain project with 25 sessions:
+  // - session #0 is dormant (>10 days old) and carries a unique historical needle
+  // - sessions #1..#24 are recent (within last minute), session #2 has multiple turns matching a shared topic
+  const projRes = await env.http('POST', '/api/v1/projects', {
+    body: { deviceId: devId, rootPath: '/w/cap20', name: 'Pyramid Project', collectExisting: false },
+  })
+  assert.equal(projRes.status, 201, JSON.stringify(projRes.body))
+  const projId = projRes.body.project.id as string
+
+  let oldestSid = ''
+  const topicSids: string[] = []
+  const nowMs = Date.now()
+  for (let i = 0; i < 25; i++) {
+    const s = await sess('plain', { title: `pyr-${String(i)}`, cwd: '/w/cap20' })
+    if (i === 0) {
+      oldestSid = s
+      await turn(s, 'Resolved needle_token_z9876 in payment webhook', 'Investigate needle_token_z9876')
+      const coldTs = nowMs - 10 * 24 * 3_600_000
+      await env.db.query(`UPDATE sessions SET project_id=$2, last_at=$3 WHERE id=$1`, [s, projId, coldTs])
+      await env.db.query(`UPDATE session_digest_head SET last_turn_at=$2 WHERE session_id=$1`, [s, coldTs])
+    } else if (i <= 7) {
+      topicSids.push(s)
+      await turn(s, `SharedTopicGamma part 1 in session ${String(i)}`, `Topic query A ${String(i)}`)
+      await turn(s, `SharedTopicGamma part 2 in session ${String(i)}`, `Topic query B ${String(i)}`)
+      await turn(s, `SharedTopicGamma part 3 in session ${String(i)}`, `Topic query C ${String(i)}`)
+      await env.db.query(`UPDATE sessions SET project_id=$2, last_at=$3 WHERE id=$1`, [s, projId, nowMs - (30 - i) * 1_000])
+    } else {
+      await turn(s, `Finished task ${String(i)}`, `Work item ${String(i)}`)
+      await env.db.query(`UPDATE sessions SET project_id=$2, last_at=$3 WHERE id=$1`, [s, projId, nowMs - (30 - i) * 1_000])
+    }
+  }
+
+  // 1. L0 buildChiefBoard caps unfolded hot/warm sessions at 8 even with generous maxChars=20_000, and hides >7d cold sessions
+  const bigBoard = await buildChiefBoard(env.db, { maxChars: 20_000, now: nowMs, isOnline: (id) => env.hub.isOnline(id) })
+  const sessionLines = bigBoard.text.split('\n').filter((l) => /^ses_/.test(l))
+  assert.equal(sessionLines.length, 8, `L0 chief board must cap unfolded sessions at 8, got ${String(sessionLines.length)}`)
+  assert.ok(!bigBoard.text.includes(oldestSid), 'cold dormant session (>7d idle, no open task) must not unfold in L0 board')
+  assert.equal(bigBoard.truncated, true)
+  assert.match(bigBoard.text, /\+\d+ more sessions/)
+
+  // 2. L1 agent_digest (multi-session without session/topic) clamps limit=50 to 10 AND forces head-only (anti-NxM) even when detail="entries" is passed
+  const digAll = (await call('agent_digest', { device: devId, limit: 50, detail: 'entries' })) as any
+  assert.equal(digAll.ok, true, JSON.stringify(digAll))
+  assert.equal(digAll.tier, 'L1_index')
+  assert.equal(digAll.downgraded, true, 'requesting detail=entries without session/topic must downgrade cleanly to L1_index')
+  assert.ok(typeof digAll.hint === 'string' && digAll.hint.length > 0)
+  assert.equal(digAll.items.length, 10, 'L1 agent_digest must clamp returned sessions to 10')
+  for (const it of digAll.items) {
+    assert.deepEqual(it.entries, [], 'L1_index must never return per-turn entries')
+    assert.equal(it.head.compressed_prefix, undefined, 'L1_index must omit compressed_prefix')
+    if (typeof it.head.rolling_summary === 'string') {
+      assert.ok(it.head.rolling_summary.length <= 150, `L1 brief summary must stay <=150 chars, got ${String(it.head.rolling_summary.length)}`)
+    }
+  }
+
+  // 3. L1 topic search caps at Top 5 sessions × max 2 entries per session, AND still recalls dormant >7d session #0!
+  const digTopicMany = (await call('agent_digest', { device: devId, topic: 'SharedTopicGamma', limit: 20 })) as any
+  assert.equal(digTopicMany.ok, true, JSON.stringify(digTopicMany))
+  assert.equal(digTopicMany.tier, 'L1_search')
+  assert.equal(digTopicMany.items.length, 5, 'L1 topic search must cap sessions at 5')
+  for (const it of digTopicMany.items) {
+    assert.ok(it.entries.length >= 1 && it.entries.length <= 2, `L1 topic search must cap entries per session at 2, got ${String(it.entries.length)}`)
+  }
+
+  const digSearchOld = (await call('agent_digest', { device: devId, topic: 'needle_token_z9876', limit: 20 })) as any
+  assert.equal(digSearchOld.ok, true, JSON.stringify(digSearchOld))
+  assert.ok(digSearchOld.items.some((it: any) => it.head.session_id === oldestSid), 'topic search must still find dormant sessions older than 7 days and beyond top 10')
+
+  // 4. L2 single-session drill-down returns entries and full rolling summary
+  const l2Single = (await call('agent_digest', { session: topicSids[0] })) as any
+  assert.equal(l2Single.ok, true, JSON.stringify(l2Single))
+  assert.equal(l2Single.tier, 'L2_session')
+  assert.equal(l2Single.items.length, 1)
+  assert.equal(l2Single.items[0].entries.length, 3)
+
+  // 5. agent_sessions clamps limit=50 cleanly to 10
+  const agSess = (await call('agent_sessions', { agent: 'plain', device: devId, limit: 50 })) as any
+  assert.equal(agSess.ok, true, JSON.stringify(agSess))
+  assert.equal(agSess.sessions.length, 10, 'agent_sessions must clamp returned sessions to 10')
+
+  // 6. project_sessions clamps limit=100 cleanly to 10
+  const prjSess = (await call('project_sessions', { project: projId, limit: 100 })) as any
+  assert.equal(prjSess.ok, true, JSON.stringify(prjSess))
+  assert.equal(prjSess.sessions.length, 10, 'project_sessions must clamp returned sessions to 10')
+
+  // 7. MCP project_board caps sessions at 10 with sessions_total/sessions_omitted, while Web HTTP board keeps all 25
+  const mcpBoard = (await call('project_board', { project: projId })) as any
+  assert.equal(mcpBoard.ok, true, JSON.stringify(mcpBoard))
+  assert.equal(mcpBoard.board.sessions.length, 10, 'MCP project_board must cap visible sessions to 10')
+  assert.equal(mcpBoard.board.sessions_total, 25)
+  assert.equal(mcpBoard.board.sessions_omitted, 15)
+
+  const webBoard = await env.http('GET', `/api/v1/projects/${projId}/board`)
+  assert.equal(webBoard.status, 200)
+  assert.equal((webBoard.body.sessions as unknown[]).length, 25, 'Web HTTP project board must still show all 25 sessions')
+})

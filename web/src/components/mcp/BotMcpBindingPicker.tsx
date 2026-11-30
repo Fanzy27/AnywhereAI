@@ -7,6 +7,7 @@ import { isApiError } from '../../lib/api/client'
 import { toggleAllowedTool, toggleBotDraftServer } from '../../lib/api/mcp'
 import { getMcpStore, useBotMcpBindings, useMcpServers } from '../../features/mcp/mcpStore'
 import { errText } from '../../features/live/errors'
+import { McpAppIcon } from './McpAppIcon'
 import './mcp.css'
 
 export function BotMcpBindingPicker(
@@ -58,13 +59,13 @@ export function BotMcpBindingPicker(
                   disabled={props.disabled}
                   onChange={() => props.onChange(toggleBotDraftServer(props.selectedServerIds, srv.id))}
                 />
+                <McpAppIcon item={srv} size="sm" />
                 <span className="stack">
                   <span className="row gap-2 wrap">
                     <strong>{srv.name}</strong>
-                    <code className="mcp-server-slug">{srv.slug}</code>
                   </span>
                   <span className="settings-hint">
-                    {t(`mcp.transport.${srv.transport}`)} · {t(`mcp.auth.${srv.authType}`)}
+                    {t('mcp.toolsCount', { n: srv.toolCount })}
                   </span>
                 </span>
               </label>
@@ -89,7 +90,7 @@ export function BotMcpBindingPicker(
       }
       toast(t('mcp.bindings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyServerId(null)
     }
@@ -104,7 +105,7 @@ export function BotMcpBindingPicker(
       })
       toast(t('mcp.bindings.saved'), { tone: 'ok' })
     } catch (e) {
-      toast(isApiError(e) ? errText(t, e.code, e.details) : t('live.err.E_NETWORK'), { tone: 'danger' })
+      toast(isApiError(e) ? errText(t, e.code, e.details, e.message) : t('live.err.E_NETWORK'), { tone: 'danger' })
     } finally {
       setBusyServerId(null)
     }
@@ -125,15 +126,14 @@ export function BotMcpBindingPicker(
           return (
             <div key={srv.id} className="stack gap-2">
               <div className="mcp-bot-picker-row">
+                <McpAppIcon item={srv} size="sm" />
                 <div className="grow stack">
                   <div className="row gap-2 wrap">
                     <strong>{srv.name}</strong>
-                    <code className="mcp-server-slug">{srv.slug}</code>
-                    <Pill tone="info">{t(`mcp.transport.${srv.transport}`)}</Pill>
                     {!srv.enabled && <Pill tone="warn">{t('mcp.disabled')}</Pill>}
                   </div>
                   <span className="settings-hint">
-                    {t(`mcp.auth.${srv.authType}`)} · {t('mcp.toolsCount', { n: srv.toolCount })}
+                    {t('mcp.toolsCount', { n: srv.toolCount })}
                   </span>
                 </div>
 

@@ -729,6 +729,21 @@ export class UnifiedMcpBridge {
     }))
   }
 
+  /**
+   * Returns `true` iff `toolName` is currently mounted on `agentId` through this bridge (non-`anywhere`,
+   * already filtered by `allowedTools`). Used by Project Bot runtime policy to authorize explicitly bound
+   * third-party MCP tools while failing closed for any unregistered `mcp__*` tool name.
+   */
+  hasMountedTool(agentId: string, toolName: string): boolean {
+    if (!agentId || !toolName) return false
+    const map = this.agents.get(agentId)
+    if (!map) return false
+    for (const entry of map.values()) {
+      if (!entry.closed && entry.disposers.has(toolName)) return true
+    }
+    return false
+  }
+
   getClientForTest(agentId: string, serverId: string): Client | undefined {
     return this.agents.get(agentId)?.get(serverId)?.client
   }
@@ -1088,15 +1103,24 @@ export class UnifiedMcpBridge {
     entry.disposers.clear()
 
     const nextDisposers = new Map<string, () => void>()
+    entry.disposers = nextDisposers
     try {
       for (const [publicName, def] of staged) {
-        nextDisposers.set(publicName, registry.register(def))
+        // Pre-mark key so synchronous `tools/change` listeners triggered during `register(def)`
+        // immediately observe `hasMountedTool(agentId, publicName) === true`.
+        nextDisposers.set(publicName, () => {})
+        try {
+          nextDisposers.set(publicName, registry.register(def))
+        } catch (err) {
+          nextDisposers.delete(publicName)
+          throw err
+        }
       }
-      entry.disposers = nextDisposers
     } catch (err) {
       for (const dispose of nextDisposers.values()) {
         try { dispose() } catch { /* ignore */ }
       }
+      entry.disposers = new Map()
       throw err
     }
   }

@@ -10,13 +10,13 @@ import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useT } from '../lib/i18n'
 import { Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
-import { isFullscreen, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
+import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
 import { CommandPalette } from '../features/command/CommandPalette'
 import { isImeComposing } from '../features/command/commandModel'
 import { useWindowBarHost, WindowBarProvider } from './WindowBar'
-import { phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
+import { computeNativeKeyboardViewport, phoneBackOf, phoneHasLargeTitle, phoneImmersive, phoneOwnBar, phoneTabOf, PHONE_TABS } from './phone'
 
 export const NAV: { id: PageId; icon: LucideIcon; primary: boolean }[] = [
   { id: 'today', icon: House, primary: true },
@@ -214,17 +214,47 @@ function TopStrip({ page, phone, refs, panelWidth, shortcutHint, onOpenCommand }
  */
 function usePhoneKeyboard(enabled: boolean): boolean {
   const [open, setOpen] = useState(false)
-  // Mobile app: the keyboard plugin reports the keyboard height before it animates; the shell takes that height off its
-  // own box at once (CSS animates it with the keyboard) instead of following visualViewport, which iOS updates late.
+  // Mobile app: Capacitor Keyboard reports keyboardHeight (CSS px). On iOS (`resize: none`) the WebView keeps its full
+  // height so we subtract `height` and animate smoothly; on Android (`resizeOnFullScreen: true` / `adjustResize`) the
+  // OS already shrinks `window.innerHeight`, so `computeNativeKeyboardViewport` avoids double-subtracting `height`.
   useEffect(() => {
     if (!enabled) return
     const root = document.documentElement
+    const isIos = nativePlatform() === 'ios'
     let height = 0
-    const apply = () => { root.style.setProperty('--ph-vvh', `${window.innerHeight - height}px`); root.style.setProperty('--ph-vvtop', '0px') }
-    const off = onNativeKeyboard((h) => { height = h; root.classList.add('kb-native'); apply(); setOpen(h > 0) })
+    let baseHeight = window.innerHeight
+    let lastWidth = window.innerWidth
+    const apply = () => {
+      if (window.innerWidth !== lastWidth) {
+        lastWidth = window.innerWidth
+        baseHeight = window.innerHeight
+      } else if (height === 0 && window.innerHeight >= baseHeight - 80) {
+        baseHeight = window.innerHeight
+      } else if (window.innerHeight > baseHeight) {
+        baseHeight = window.innerHeight
+      }
+      const m = computeNativeKeyboardViewport({ innerHeight: window.innerHeight, baseHeight, keyboardHeight: height })
+      root.style.setProperty('--ph-vvh', `${m.viewportHeight}px`)
+      root.style.setProperty('--ph-vvtop', '0px')
+      root.style.setProperty('--ph-kb-offset', `${m.extraInset}px`)
+      setOpen(m.open)
+    }
+    const off = onNativeKeyboard((h) => {
+      height = h
+      if (isIos) root.classList.add('kb-native')
+      apply()
+    })
     if (!off) return
+    apply()
     window.addEventListener('resize', apply)
-    return () => { off(); window.removeEventListener('resize', apply); root.classList.remove('kb-native'); root.style.removeProperty('--ph-vvh'); root.style.removeProperty('--ph-vvtop') }
+    return () => {
+      off()
+      window.removeEventListener('resize', apply)
+      root.classList.remove('kb-native')
+      root.style.removeProperty('--ph-vvh')
+      root.style.removeProperty('--ph-vvtop')
+      root.style.removeProperty('--ph-kb-offset')
+    }
   }, [enabled])
   useEffect(() => {
     const vv = window.visualViewport
@@ -233,8 +263,10 @@ function usePhoneKeyboard(enabled: boolean): boolean {
     let frame = 0
     const apply = () => {
       frame = 0
+      const kbOffset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
       root.style.setProperty('--ph-vvh', `${Math.round(vv.height)}px`)
       root.style.setProperty('--ph-vvtop', `${Math.round(vv.offsetTop)}px`)
+      root.style.setProperty('--ph-kb-offset', `${kbOffset > 80 ? kbOffset : 0}px`)
       setOpen(window.innerHeight - vv.height > 120)
     }
     const schedule = () => { if (!frame) frame = requestAnimationFrame(apply) }
@@ -243,7 +275,7 @@ function usePhoneKeyboard(enabled: boolean): boolean {
     return () => {
       cancelAnimationFrame(frame)
       vv.removeEventListener('resize', schedule); vv.removeEventListener('scroll', schedule)
-      root.style.removeProperty('--ph-vvh'); root.style.removeProperty('--ph-vvtop')
+      root.style.removeProperty('--ph-vvh'); root.style.removeProperty('--ph-vvtop'); root.style.removeProperty('--ph-kb-offset')
     }
   }, [enabled])
   return open

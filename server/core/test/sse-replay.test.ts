@@ -200,6 +200,19 @@ test('SSE replay across Core restarts: zero missed events, monotonic IDs, live h
     const pollJson = (await pollRes.json()) as { gap: boolean; events: unknown[] }
     assert.equal(pollJson.gap, true)
 
+    // CORS preflight for cross-origin mobile/desktop WebViews must allow `last-event-id`
+    const preflight = await fetch(`${base2}/api/v1/client/events`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://localhost',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'authorization, last-event-id',
+      },
+    })
+    assert.equal(preflight.status, 204)
+    const allowHeaders = (preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase()
+    assert.ok(allowHeaders.includes('last-event-id'), `expected last-event-id in access-control-allow-headers, got: ${allowHeaders}`)
+
     // Cursor ahead of DB max -> reset with reason=cursor_ahead
     const aheadGap = await openRawSse(`${base2}/api/v1/client/events?after=9999999`, ADMIN)
     openHandles.push(aheadGap)

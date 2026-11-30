@@ -551,6 +551,18 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: tid, turn: { id: turnId, status: 'completed' } } })
     return
   }
+  if (msg.method === 'thread/name/set') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  if (msg.method === 'mcpServerStatus/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { data: [{ name: 'docs', authStatus: 'connected', tools: { search: {} } }], nextCursor: null } })
+    return
+  }
+  if (msg.method === 'account/rateLimits/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { rateLimits: { primary: { usedPercent: 12 } } } })
+    return
+  }
   send({ jsonrpc: '2.0', id: msg.id, result: {} })
 })
 `,
@@ -565,7 +577,7 @@ rl.on('line', (line) => {
     assert.equal(adapter.capabilities().compact, true)
 
     const pre = await adapter.listCommands!({ cwd: '/repo' })
-    assert.deepEqual(pre.commands.map((c) => c.name), ['plan', 'compact', 'review', 'triage'])
+    assert.deepEqual(pre.commands.map((c) => c.name), ['plan', 'compact', 'review', 'model', 'effort', 'rename', 'mcp', 'status', 'triage'])
     assert.deepEqual(pre.modes?.map((m) => m.id), ['default', 'plan'])
 
     const s = await adapter.open({ sessionId: 'cx-1', cwd: '/repo', mode: 'write' })
@@ -590,11 +602,26 @@ rl.on('line', (line) => {
     const updated = evs.find((e) => e.kind === 'commands_updated') as Extract<SessionEventDraft, { kind: 'commands_updated' }>
     assert.ok(updated.commands.some((c) => c.name === 'audit'))
 
-    // /compact and /review
+    // /compact, /review, /model, /effort, /rename, /mcp, /status
     assert.equal((await s.executeCommand!({ command: 'compact' })).ok, true)
     await waitFor(() => evs.some((e) => e.kind === 'compaction_ended'), 3000, 'compaction_ended')
     assert.equal((await s.executeCommand!({ command: 'review', args: '--base main' })).ok, true)
     await waitFor(() => evs.filter((e) => e.kind === 'turn_ended').length >= 3, 3000, 'review turn_ended')
+    const mList = await s.executeCommand!({ command: 'model' })
+    assert.equal(mList.ok, true)
+    assert.match(mList.output ?? '', /gpt-5\.3/)
+    const eSet = await s.executeCommand!({ command: 'effort', args: 'high' })
+    assert.equal(eSet.ok, true)
+    assert.match(eSet.output ?? '', /high/)
+    const rSet = await s.executeCommand!({ command: 'rename', args: 'Fix auth' })
+    assert.equal(rSet.ok, true)
+    assert.match(rSet.output ?? '', /Fix auth/)
+    const mcpRes = await s.executeCommand!({ command: 'mcp' })
+    assert.equal(mcpRes.ok, true)
+    assert.match(mcpRes.output ?? '', /docs/)
+    const stRes = await s.executeCommand!({ command: 'status' })
+    assert.equal(stRes.ok, true)
+    assert.match(stRes.output ?? '', /primary=12%/)
 
     // Verify wire calls
     const calls = readFileSync(logFile, 'utf8').trim().split('\n').map((l: string) => JSON.parse(l)) as Array<{ m: string; p: any }>
@@ -1671,5 +1698,101 @@ rl.on('line', (line) => {
     await geminiAdapter.dispose()
     await plainAdapter.dispose()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Codex adapter integrates native permissionProfile/list with plan mode and restores prior profile on /plan off', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-perm-prof-'))
+  const logFile = join(dir, 'rpc.jsonl')
+  const fakeCodex = join(dir, 'fake-codex-perm.mjs')
+  writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
+const rl = createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const log = (m, p) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ m, p }) + '\\n')
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (!msg.id) return
+  log(msg.method, msg.params)
+  if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex/0.171' } })
+  if (msg.method === 'model/list') return send({ jsonrpc: '2.0', id: msg.id, result: { data: [{ model: 'gpt-5.3', displayName: 'GPT 5.3', isDefault: true }] } })
+  if (msg.method === 'skills/list') return send({ jsonrpc: '2.0', id: msg.id, result: { data: [] } })
+  if (msg.method === 'permissionProfile/list') {
+    return send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        data: [
+          { id: ':read-only', allowed: true },
+          { id: ':workspace', allowed: true },
+          { id: ':danger-full-access', allowed: true },
+        ],
+      },
+    })
+  }
+  if (msg.method === 'collaborationMode/list') {
+    return send({ jsonrpc: '2.0', id: msg.id, result: { data: [{ name: 'Default', mode: 'default' }, { name: 'Plan', mode: 'plan' }] } })
+  }
+  if (msg.method === 'thread/start') {
+    const id = 'thr-perm-1'
+    send({ jsonrpc: '2.0', method: 'thread/started', params: { thread: { id, cwd: msg.params?.cwd } } })
+    return send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id }, model: 'gpt-5.3' } })
+  }
+  if (msg.method === 'thread/settings/update') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} })
+    send({
+      jsonrpc: '2.0',
+      method: 'thread/settings/updated',
+      params: {
+        threadId: msg.params.threadId,
+        threadSettings: {
+          ...(msg.params.sandbox ? { sandbox: msg.params.sandbox } : {}),
+          collaborationMode: msg.params.collaborationMode,
+        },
+      },
+    })
+    return
+  }
+  send({ jsonrpc: '2.0', id: msg.id, result: {} })
+})
+`,
+  )
+  chmodSync(fakeCodex, 0o755)
+  const adapter = createCodexAdapter({ command: process.execPath, args: [fakeCodex] })
+  try {
+    const listed = await adapter.listCommands!({ cwd: dir })
+    assert.deepEqual(listed.modes?.map((m) => m.id), ['read-only', 'workspace-write', 'danger-full-access', 'plan'])
+
+    const s = await adapter.open({ sessionId: 'cx-perm-1', cwd: dir, mode: 'write' })
+    const evs: SessionEventDraft[] = []
+    s.onEvent((e) => evs.push(e))
+
+    const sListed = await s.listCommands!()
+    assert.equal(sListed.modeId, 'workspace-write')
+    assert.equal(sListed.planMode, false)
+
+    // Switch to danger-full-access via native modeId
+    const fullCfg = (await adapter.configure!({ sessionId: 'cx-perm-1', modeId: 'danger-full-access' })) as { planMode?: boolean; modeId?: string }
+    assert.equal(fullCfg.planMode, false)
+    assert.equal(fullCfg.modeId, 'danger-full-access')
+
+    // Switch to plan, then toggle off -> restores danger-full-access
+    await adapter.configure!({ sessionId: 'cx-perm-1', modeId: 'plan' })
+    const offRes = await s.executeCommand!({ command: 'plan', args: 'off' })
+    assert.equal(offRes.ok, true)
+    assert.equal(offRes.planMode, false)
+    assert.equal(offRes.modeId, 'danger-full-access')
+
+    const entries = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { m: string; p: Record<string, unknown> })
+    const fullUpdate = entries.find((e) => e.m === 'thread/settings/update' && e.p.sandbox === 'danger-full-access')
+    assert.ok(fullUpdate, 'expected thread/settings/update with sandbox: danger-full-access')
+    assert.equal(fullUpdate.p.approvalPolicy, 'never')
+    assert.ok(evs.some((e) => e.kind === 'mode_changed' && (e as { modeId?: string }).modeId === 'danger-full-access'))
+  } finally {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -27,6 +27,8 @@ export interface InteropPrefs {
     codexCliHome: string
     codexDesktopHome: string
     dualCodexHome: boolean
+    antigravityDesktopHome?: string
+    antigravityDesktopExists?: boolean
   }
 }
 export interface RemoteProbedAgent {

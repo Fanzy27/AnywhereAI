@@ -4,9 +4,9 @@
  *  - Project Child Session view: 📁 ProjectName › Title · Agent @ Device · [Back to Project Bot | Plain-dir badge]
  */
 import { FileText, Folder, Plus, Shield } from 'lucide-react'
-import type { Agent, Device, ProjectView, Session } from '../../data/types'
+import type { Agent, Device, DeviceState, ProjectView, Session } from '../../data/types'
 import type { PageProps } from '../../App'
-import { BotAvatar } from '../../ui'
+import { BotAvatar, Dot } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { basenameOfPath } from '../../lib/api/projects'
 import { sessionTitle } from './sessionTitle'
@@ -35,6 +35,13 @@ export function ProjectContextBar({
   if (botProject) {
     const dev = devices.find((d) => d.id === botProject.deviceId)
     const devName = botProject.deviceName ?? dev?.name ?? botProject.deviceId
+    const devState: DeviceState | undefined = dev
+      ? dev.state
+      : botProject.deviceOnline === false
+        ? 'offline'
+        : botProject.deviceOnline === true
+          ? 'online'
+          : undefined
     const rootTail = basenameOfPath(botProject.rootPath)
     const docScope = botProject.docPath
       ? t('projects.ctx.scopeDocWrite')
@@ -46,8 +53,12 @@ export function ProjectContextBar({
           <BotAvatar agent={agent} size={17} />
           <span className="chat-ctx-title">{agent.name}</span>
           <span className="chat-ctx-sep" aria-hidden>·</span>
-          <span className="chat-ctx-path" title={`${devName}: ${botProject.rootPath}`}>
-            {devName}: …/{rootTail}
+          <span
+            className="chat-ctx-path"
+            title={`${devName}${devState ? ` (${t(`status.device.${devState}`)})` : ''}: ${botProject.rootPath}`}
+          >
+            {devState && <Dot state={devState} />}
+            <span className="chat-ctx-path-text">{devName}: …/{rootTail}</span>
           </span>
           <span className="chat-ctx-shield">
             <Shield size={12} strokeWidth={1.75} aria-hidden />
@@ -82,6 +93,13 @@ export function ProjectContextBar({
   if (ownerProject) {
     const dev = devices.find((d) => d.id === ownerProject.deviceId)
     const devName = ownerProject.deviceName ?? dev?.name ?? agent.deviceName ?? ownerProject.deviceId
+    const devState: DeviceState | undefined = dev
+      ? dev.state
+      : ownerProject.deviceOnline === false
+        ? 'offline'
+        : ownerProject.deviceOnline === true
+          ? 'online'
+          : undefined
     const title = sessionTitle(session.title, t)
     const onProjectClick = () => {
       if (ownerProject.hasBot && ownerProject.botSessionId) {
@@ -105,8 +123,9 @@ export function ProjectContextBar({
           </button>
           <span className="chat-ctx-sep" aria-hidden>›</span>
           <span className="chat-ctx-title">{title}</span>
-          <span className="chat-ctx-meta">
-            · {agent.name}{devName ? ` @ ${devName}` : ''}
+          <span className="chat-ctx-meta" title={devName && devState ? `${devName} · ${t(`status.device.${devState}`)}` : undefined}>
+            <span>· {agent.name}{devName ? ` @ ${devName}` : ''}</span>
+            {devName && devState && <Dot state={devState} />}
           </span>
         </div>
         <div className="chat-ctx-right">

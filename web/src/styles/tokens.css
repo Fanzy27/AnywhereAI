@@ -59,14 +59,14 @@
 
   /* shape */
   --border: var(--line); --text-muted: var(--text-3); --r1: 6px; --r2: 8px; --r3: 11px; --shadow-1: var(--shadow-card);
-  --r-control: 7px; --r-card: 12px; --r-sheet: 18px; --r-pill: 999px;
+  --r-control: 7px; --r-card: 12px; --r-sheet: 22px; --r-pill: 999px;
 
   /* type scale (Orca exact scale: 11px meta · 12px sub · 13px sidebar/list · 14px body/chat) */
   --fs-xs: 11px; --fs-sm: 12px; --fs-ui: 13px; --fs-md: 14px; --fs-lg: 16px; --fs-xl: 18px; --fs-2xl: 22px;
 
   /* elevation */
   --shadow-card: 0 1px 2px rgba(10, 10, 10, 0.04), 0 2px 6px rgba(10, 10, 10, 0.02);
-  --shadow-float: 0 10px 28px rgba(10, 10, 10, 0.12), 0 2px 6px rgba(10, 10, 10, 0.05);
+  --shadow-float: 0 18px 48px rgba(10, 10, 10, 0.13), 0 4px 12px rgba(10, 10, 10, 0.05);
 
   /* motion */
   --ease: cubic-bezier(.2, .7, .2, 1);

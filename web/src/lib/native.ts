@@ -55,7 +55,7 @@ export const nativePlatform = (): 'macos' | 'windows' | 'linux' | 'android' | 'i
   return p === 'ios' || p === 'android' ? p : 'web'
 }
 
-const cap = (name: string) => window.Capacitor?.Plugins?.[name]
+const cap = (name: string) => (typeof window === 'undefined' ? undefined : window.Capacitor?.Plugins?.[name])
 
 /** Show a notification now. Returns false if nothing could be shown (permission denied etc.). */
 export async function notifyNow(title: string, body: string): Promise<boolean> {
@@ -131,9 +131,13 @@ export function onNativeKeyboard(cb: (height: number) => void): (() => void) | n
   if (!kb?.addListener) return null
   try { if (nativePlatform() === 'ios') void kb.setAccessoryBarVisible?.({ isVisible: false }) } catch { /* best effort */ }
   const subs: Promise<{ remove: () => void }>[] = []
+  const onShow = (e: { keyboardHeight?: number }) => cb(Math.max(0, Math.round(e?.keyboardHeight ?? 0)))
+  const onHide = () => cb(0)
   try {
-    subs.push(Promise.resolve(kb.addListener('keyboardWillShow', (e: { keyboardHeight?: number }) => cb(Math.max(0, Math.round(e?.keyboardHeight ?? 0))))))
-    subs.push(Promise.resolve(kb.addListener('keyboardWillHide', () => cb(0))))
+    subs.push(Promise.resolve(kb.addListener('keyboardWillShow', onShow)))
+    subs.push(Promise.resolve(kb.addListener('keyboardDidShow', onShow)))
+    subs.push(Promise.resolve(kb.addListener('keyboardWillHide', onHide)))
+    subs.push(Promise.resolve(kb.addListener('keyboardDidHide', onHide)))
   } catch { return null }
   return () => { for (const s of subs) void s.then((h) => h?.remove?.()).catch(() => {}) }
 }
@@ -229,6 +233,19 @@ export function onNativeDeepLink(cb: (url: string) => void): () => void {
   try {
     sub = Promise.resolve(app.addListener('appUrlOpen', (e: { url?: string }) => {
       if (typeof e?.url === 'string' && e.url.trim()) cb(e.url.trim())
+    }))
+  } catch { return () => {} }
+  return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }
+}
+
+/** Mobile (Capacitor): listen for app foreground/background state changes (`appStateChange`). */
+export function onNativeAppState(cb: (active: boolean) => void): () => void {
+  const app = cap('App')
+  if (!app?.addListener) return () => {}
+  let sub: Promise<{ remove: () => void }> | undefined
+  try {
+    sub = Promise.resolve(app.addListener('appStateChange', (e: { isActive?: boolean }) => {
+      if (typeof e?.isActive === 'boolean') cb(e.isActive)
     }))
   } catch { return () => {} }
   return () => { void sub?.then((h) => h?.remove?.()).catch(() => {}) }

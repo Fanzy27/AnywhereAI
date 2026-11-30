@@ -28,7 +28,16 @@ import { scrubText } from '../digest/scrub.ts'
 import { MessageLedger, ledgerText, type LedgerCtx } from './ledger.ts'
 import { TaskService, TERMINAL } from './tasks.ts'
 import type { ChiefEvents } from './events.ts'
-import { buildChiefBoard, buildMonitorSessionContext } from './board.ts'
+import {
+  buildChiefBoard,
+  buildMonitorSessionContext,
+  SUPER_AGENT_BOARD_MAX_SESSIONS,
+  SUPER_AGENT_MAX_SESSION_DIGESTS,
+  SUPER_AGENT_TOPIC_MAX_SESSIONS,
+  SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION,
+  SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES,
+  SUPER_AGENT_BRIEF_MAX_CHARS,
+} from './board.ts'
 import { toToolError, fail } from './errors.ts'
 import { SourcesService } from '../sources/service.ts'
 import { insertCandidates, listCandidates, getCandidate, markCandidate, applyCandidate, type CandidateRow } from '../extract/candidates.ts'
@@ -220,11 +229,11 @@ export class ToolRouter {
       t('sources_list', 'Read source health and counts only. No message bodies, credentials, or authority to act on incoming content.', 'read', z.object({}).strict(), async () => ({ sources: (await new SourcesService(d.hub.db).list()).map(s => ({ id:s.id, kind:s.kind, state:s.state, events_24h:s.events24h, event_count:s.eventCount, last_received_at:s.lastReceivedAt, last_heartbeat_at:s.lastHeartbeatAt })) })),
       t('agent_list', 'List agents on all paired devices (or the scoped project device for a Project Bot) with state, device receipt, fork capability and ask modes. Each online agent also lists `models`: the models and reasoning efforts its device really offers.', 'read',
         z.object({ kind: z.string().max(40).optional(), ...Opt, project: Id.optional(), state: z.string().max(40).optional(), include_offline: z.boolean().default(true), include_models: z.boolean().default(true).describe('false skips reading the per-agent model catalogue (faster)') }), (c, a) => this.agentList(c, a)),
-      t('agent_sessions', "Step 1 (summaries): list an agent's sessions (not archived by default) with digest freshness and a short rolling summary (<=300c). For Chief/Monitor, managed project child sessions are folded unless `project` (id or slug) or `include_project_children=true` is passed.", 'read',
-        z.object({ agent: Id, device: Id.optional(), project: Id.optional(), include_project_children: z.boolean().default(false), active: z.boolean().optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), limit: z.number().int().min(1).max(50).default(20) }), (c, a) => this.agentSessions(c, a)),
-      t('agent_digest', 'Step 1 (summaries): read the session digest ledger (Hub DB only, works offline). Progressive disclosure: `detail="head"` returns session rolling summaries only (cheapest; default when listing multiple sessions without `session`/`topic`); `detail="entries"` returns turn-level query/reply summaries without raw text (default when `session` or `topic` is set); `detail="full"` includes raw digest text (never allowed on private/sensitive sessions). Managed project child sessions are folded unless drilling down via `session`, `project` (id or slug), `task`, or `include_project_children=true`.', 'read',
+      t('agent_sessions', `L1 index (summaries): list an agent's sessions (not archived by default, capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with digest freshness and a concise 1-sentence brief summary (<=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c). For Chief/Monitor, managed project child sessions are folded unless \`project\` (id or slug) or \`include_project_children=true\` is passed.`, 'read',
+        z.object({ agent: Id, device: Id.optional(), project: Id.optional(), include_project_children: z.boolean().default(false), active: z.boolean().optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS) }), (c, a) => this.agentSessions(c, a), DRILLDOWN_CAP),
+      t('agent_digest', `L1/L2 memory pyramid (Hub DB only, works offline): multi-session listing without \`session\`/\`topic\` enforces L1 index mode (max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, 1-sentence brief summary <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no turn entries); \`topic\` runs hybrid/FTS search (top ${String(SUPER_AGENT_TOPIC_MAX_SESSIONS)} sessions x up to ${String(SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION)} matched entries); passing \`session\` opens L2 single-session memory (full rolling summary + compressedPrefix + up to ${String(SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES)} recent turns; \`detail="full"\` never allowed on private/sensitive sessions). Managed project child sessions are folded unless drilling down via \`session\`, \`project\`, \`task\`, or \`include_project_children=true\`.`, 'read',
         z.object({ session: Id.optional(), ...Opt, project: Id.optional(), include_project_children: z.boolean().default(false), cwd: z.string().max(4096).optional(), task: Id.optional(), topic: z.string().max(200).optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(),
-          since: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).default(10), detail: z.enum(['head', 'entries', 'full']).optional() }), (c, a) => this.agentDigest(c, a), DRILLDOWN_CAP),
+          since: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS), detail: z.enum(['head', 'entries', 'full']).optional() }), (c, a) => this.agentDigest(c, a), DRILLDOWN_CAP),
       t('session_outline', 'Step 2 (turn TOC): inspect the turn-by-turn outline of one session from durable session_events — turn number, outcome, short query/reply previews & lengths, tools used, files touched, error flag, and subagents (NO full raw turn/tool payloads). Call after Step 1 summaries and before session_read.', 'read',
         z.object({
           session: Id,
@@ -292,7 +301,7 @@ export class ToolRouter {
         z.object({ task: Id, evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).min(1).max(50), result: z.string().max(20_000).optional() }), (c, a) => this.taskAccept(c, a)),
       t('review_request', 'Create a durable acceptance card in the user inbox for a task that is in review. Use after checking the bound session result.', 'act',
         z.object({ task: Id, summary: z.string().min(1).max(4_000), evidence: z.array(z.union([z.number().int(), z.string().max(2_000)])).max(50).optional() }), (c, a) => this.reviewRequest(c, a)),
-      t('chief_board', 'The compact board of devices, agents, sessions, approvals and open tasks (<= 2,500 chars). `hash` changes only when the content changes.', 'read',
+      t('chief_board', `L0 hot pulse board of devices, agents, up to ${String(SUPER_AGENT_BOARD_MAX_SESSIONS)} active/warm sessions (<=7d), approvals and open tasks (<= 2,500 chars). \`hash\` changes only when the content changes.`, 'read',
         z.object({}), () => this.board()),
       // ── server-side browser for the Super Agent (persistent login profile) ─────────────────────────────
       t('browser_open', 'Open an http(s) URL in the hub\'s headless browser and return title, URL, page text and links. The browser profile is persistent, so sites signed in earlier stay signed in.', 'act',
@@ -836,10 +845,10 @@ export class ToolRouter {
         }), (c, a) => this.todoLaunchCall(c, a)),
 
       // ── Project Mechanism MCP tools (Project Bot + Chief project_dispatch) ─────────────────────────────────
-      t('project_board', 'Step 1 (overview): read a project board (device online state, effective tier, agents on bound device, child sessions with compact rolling summaries, waiting approvals, and doc overview). Accepts project id or slug; optional for Project Bots (locked to own project).', 'read',
-        z.object({ project: Id.optional(), project_id: Id.optional() }), (c, a) => this.projectBoardCall(c, a)),
-      t('project_sessions', 'Step 1 (summaries): list non-worker sessions belonging to a project with privacy masking and rolling summaries (<=300c, no raw transcripts). Accepts project id or slug; optional for Project Bots (locked to own project). Call before session_outline / session_read.', 'read',
-        z.object({ project: Id.optional(), project_id: Id.optional(), active: z.boolean().optional(), agent: Id.optional(), limit: z.number().int().min(1).max(100).default(30) }), (c, a) => this.projectSessionsCall(c, a)),
+      t('project_board', `L1 overview: read a project board (device online state, effective tier, agents on bound device, top ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} child sessions with concise 1-sentence summaries, waiting approvals, and doc overview). Accepts project id or slug; optional for Project Bots (locked to own project).`, 'read',
+        z.object({ project: Id.optional(), project_id: Id.optional() }), (c, a) => this.projectBoardCall(c, a), DRILLDOWN_CAP),
+      t('project_sessions', `L1 index (summaries): list non-worker sessions belonging to a project (capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with privacy masking and concise 1-sentence brief summaries (<=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no raw transcripts). Accepts project id or slug; optional for Project Bots (locked to own project). Call before session_outline / session_read.`, 'read',
+        z.object({ project: Id.optional(), project_id: Id.optional(), active: z.boolean().optional(), agent: Id.optional(), limit: z.number().int().min(1).max(100).default(SUPER_AGENT_MAX_SESSION_DIGESTS) }), (c, a) => this.projectSessionsCall(c, a), DRILLDOWN_CAP),
       t('project_status_update', 'Update a project live status_summary and status_meta (focus, blockers, next_steps). Accepts project id or slug; optional for Project Bots. Refreshes boards, reports, and UI live via SSE.', 'act',
         z.object({
           project: Id.optional(),
@@ -1571,11 +1580,12 @@ export class ToolRouter {
       }
     }
 
-    args.push(a.limit)
+    const effectiveLimit = Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
+    args.push(effectiveLimit)
     const unfolded = (await this.hub.db.query<{
-      id: string; title: string; cwd: string | null; state: string; writes: boolean; queued_count: number; task_id: string | null; project_id: string | null; project_name: string | null; privacy: string; started_by: string; turn_count: number; last_at: number; digest_state: string | null; last_turn_at: number | null; rolling_summary: string | null
+      id: string; title: string; cwd: string | null; state: string; writes: boolean; queued_count: number; task_id: string | null; project_id: string | null; project_name: string | null; privacy: string; started_by: string; turn_count: number; last_at: number; digest_state: string | null; last_turn_at: number | null; brief_summary: string | null; rolling_summary: string | null
     }>(
-      `SELECT s.id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.project_id, p.name AS project_name, s.privacy, s.started_by, s.turn_count, s.last_at, h.digest_state, h.last_turn_at, h.rolling_summary
+      `SELECT s.id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.project_id, p.name AS project_name, s.privacy, s.started_by, s.turn_count, s.last_at, h.digest_state, h.last_turn_at, h.brief_summary, h.rolling_summary
          FROM sessions s
          LEFT JOIN session_digest_head h ON h.session_id = s.id
          LEFT JOIN projects p ON p.id = s.project_id
@@ -1633,37 +1643,68 @@ export class ToolRouter {
         entry.child_count++
         if (r.state === 'running') entry.running_count++
         if (r.state === 'waiting_user') entry.waiting_count++
-        entry.child_session_ids.push(r.id)
+        if (entry.child_session_ids.length < SUPER_AGENT_MAX_SESSION_DIGESTS) {
+          entry.child_session_ids.push(r.id)
+        }
       }
     }
 
     const foldedProjects = [...foldedMap.values()]
     return {
       device: this.receipt(dev, dev.id),
-      sessions: unfolded.map((r) => ({
-        id: r.id,
-        title: r.privacy === 'private' ? '' : r.title,
-        cwd: r.cwd,
-        state: r.state,
-        writes: r.writes,
-        queued: r.queued_count,
-        task_id: r.task_id,
-        ...(r.project_id ? { project_id: r.project_id, ...(r.project_name ? { project_name: r.project_name } : {}) } : {}),
-        privacy: r.privacy,
-        started_by: r.started_by,
-        turn_count: r.turn_count,
-        last_at: r.last_at,
-        digest_state: r.digest_state ?? 'fresh',
-        last_turn_at: r.last_turn_at,
-        rolling_summary: r.privacy === 'normal' && r.rolling_summary ? truncateText(r.rolling_summary, 300) : null,
-      })),
+      sessions: unfolded.map((r) => {
+        const brief = r.privacy === 'normal'
+          ? (r.brief_summary ? truncateText(r.brief_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : (r.rolling_summary ? truncateText(r.rolling_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : null))
+          : null
+        return {
+          id: r.id,
+          title: r.privacy === 'private' ? '' : r.title,
+          cwd: r.cwd,
+          state: r.state,
+          writes: r.writes,
+          queued: r.queued_count,
+          task_id: r.task_id,
+          ...(r.project_id ? { project_id: r.project_id, ...(r.project_name ? { project_name: r.project_name } : {}) } : {}),
+          privacy: r.privacy,
+          started_by: r.started_by,
+          turn_count: r.turn_count,
+          last_at: r.last_at,
+          digest_state: r.digest_state ?? 'fresh',
+          last_turn_at: r.last_turn_at,
+          brief_summary: brief,
+          rolling_summary: brief,
+        }
+      }),
       ...(foldedProjects.length > 0 ? { folded_projects: foldedProjects } : {}),
     }
   }
 
   private async agentDigest(c: Ctx, a: { session?: string; agent?: string; device?: string; project?: string; include_project_children: boolean; cwd?: string; task?: string; topic?: string; state?: 'running' | 'waiting_user' | 'idle' | 'queued' | 'archived'; since?: number; limit: number; detail?: 'head' | 'entries' | 'full' }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
-    const detail: 'head' | 'entries' | 'full' = a.detail ?? (a.session || a.topic ? 'entries' : 'head')
+    const hasSession = Boolean(a.session)
+    const hasTopic = Boolean(a.topic?.trim())
+    const tier: 'L1_index' | 'L1_search' | 'L2_session' = hasSession ? 'L2_session' : (hasTopic ? 'L1_search' : 'L1_index')
+    // Anti-N×M enforcement:
+    // - L1_index (multi-session without session/topic): strictly head-only (no per-turn entries), max 10 sessions.
+    // - L1_search (topic search without session): max 5 sessions × 2 matched entries, no multi-session raw `full` dump.
+    // - L2_session (single session): full rolling summary + compressedPrefix + up to 10 recent turns.
+    const downgraded = (tier === 'L1_index' && a.detail !== undefined && a.detail !== 'head')
+      || (tier === 'L1_search' && a.detail === 'full')
+    const detail: 'head' | 'entries' | 'full' = tier === 'L1_index'
+      ? 'head'
+      : tier === 'L1_search'
+        ? (a.detail === 'head' ? 'head' : 'entries')
+        : (a.detail ?? 'entries')
+    const effectiveLimit = tier === 'L2_session'
+      ? 1
+      : tier === 'L1_search'
+        ? Math.min(a.limit, SUPER_AGENT_TOPIC_MAX_SESSIONS)
+        : Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
+    const entriesPerSession = tier === 'L1_index'
+      ? 0
+      : tier === 'L1_search'
+        ? SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION
+        : SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES
     let targetProject: string | undefined
     if (scope) {
       if (a.device && a.device !== scope.deviceId) {
@@ -1717,8 +1758,9 @@ export class ToolRouter {
       q: a.topic,
       state: a.state,
       since: a.since,
-      limit: a.limit,
+      limit: effectiveLimit,
       detail,
+      entriesPerSession,
     })
     const devs = new Map((await this.devices()).map((d) => [d.id, d]))
     const allProjNames = new Map(
@@ -1776,21 +1818,49 @@ export class ToolRouter {
             child_count: ch.length,
             running_count: ch.filter((x) => x.state === 'running').length,
             waiting_count: ch.filter((x) => x.state === 'waiting_user').length,
-            child_session_ids: ch.map((x) => x.id),
+            child_session_ids: ch.slice(0, SUPER_AGENT_MAX_SESSION_DIGESTS).map((x) => x.id),
           }
         })
     }
 
     return snake({
-      items: items.map((it) => ({
-        head: {
-          ...it.head,
-          ...(it.head.projectId && allProjNames.has(it.head.projectId) ? { projectName: allProjNames.get(it.head.projectId) } : {}),
-          device: this.receipt(devs.get(it.head.deviceId ?? ''), it.head.deviceId),
-        },
-        entries: it.entries,
-        private: it.private,
-      })),
+      tier,
+      ...(downgraded ? {
+        downgraded: true,
+        hint: tier === 'L1_index'
+          ? `Multi-session listing enforces L1 index mode (head only, max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions). Pass session="<id>" for L2 turns or topic="<query>" for hybrid search.`
+          : 'Topic search across multiple sessions caps detail at "entries". Pass session="<id>" with detail="full" or session_read for verbatim turns.',
+      } : {}),
+      items: items.map((it) => {
+        const isL1 = tier !== 'L2_session'
+        const compactBrief = it.head.privacy === 'normal'
+          ? (it.head.briefSummary
+              ? truncateText(it.head.briefSummary, SUPER_AGENT_BRIEF_MAX_CHARS)
+              : (it.head.rollingSummary ? truncateText(it.head.rollingSummary, isL1 ? SUPER_AGENT_BRIEF_MAX_CHARS : 200) : null))
+          : null
+        const { compressedPrefix: fullPrefix, ...headWithoutPrefix } = it.head
+        const headOut = isL1
+          ? {
+              ...headWithoutPrefix,
+              briefSummary: compactBrief,
+              rollingSummary: tier === 'L1_search' && it.head.privacy === 'normal' && it.head.rollingSummary
+                ? truncateText(it.head.briefSummary ?? it.head.rollingSummary, 200)
+                : compactBrief,
+            }
+          : {
+              ...it.head,
+              ...(fullPrefix ? { compressedPrefix: fullPrefix } : {}),
+            }
+        return {
+          head: {
+            ...headOut,
+            ...(it.head.projectId && allProjNames.has(it.head.projectId) ? { projectName: allProjNames.get(it.head.projectId) } : {}),
+            device: this.receipt(devs.get(it.head.deviceId ?? ''), it.head.deviceId),
+          },
+          entries: tier === 'L1_index' ? [] : it.entries,
+          private: it.private,
+        }
+      }),
       ...(foldedProjects.length > 0 ? { foldedProjects } : {}),
       asOf: res.asOf, stale: res.stale, ...(res.mode ? { searchMode: res.mode } : {}),
     }) as Record<string, unknown>
@@ -2661,8 +2731,10 @@ export class ToolRouter {
         }
       }
 
+      const normDoc = (raw: string): string => raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
       const projCandidates = (await this.hub.db.query<{
         id: string
+        name: string
         slug: string
         device_id: string
         root_path: string
@@ -2671,19 +2743,38 @@ export class ToolRouter {
         autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
         default_agent_id: string | null
       }>(
-        `SELECT id, slug, device_id, root_path, doc_path, bot_agent_id, autonomy_mode, default_agent_id
+        `SELECT id, name, slug, device_id, root_path, doc_path, bot_agent_id, autonomy_mode, default_agent_id
            FROM projects
-          WHERE status <> 'archived'
-            AND (slug = $1 OR id = $1 OR doc_path IS NOT NULL)`,
-        [todo.project ?? ''],
+          WHERE status <> 'archived'`,
       )).rows
-      const byTag = todo.project
-        ? projCandidates.find((p) => p.slug === todo.project || p.id === todo.project)
+      let projectTag = todo.project?.trim()
+      if (!projectTag && todo.text) {
+        const m = /@project\(([^)]+)\)/i.exec(todo.text)
+        if (m?.[1]?.trim()) projectTag = m[1].trim()
+      }
+      const bySlugOrId = projectTag
+        ? projCandidates.find((p) => p.slug === projectTag || p.id === projectTag)
         : undefined
-      const byDoc = projCandidates
-        .filter((p) => p.doc_path !== null && (doc.path === p.doc_path || doc.path.startsWith(p.doc_path + '/')))
-        .sort((x, y) => (y.doc_path!.length - x.doc_path!.length) || x.id.localeCompare(y.id))[0]
-      const proj = byTag ?? byDoc
+      const normTodoDoc = normDoc(doc.path)
+      const byDoc = !bySlugOrId && normTodoDoc
+        ? projCandidates
+            .map((p) => ({ p, normP: p.doc_path ? normDoc(p.doc_path) : '' }))
+            .filter(({ normP }) => normP !== '' && (normTodoDoc === normP || normTodoDoc.startsWith(normP + '/')))
+            .sort((x, y) => (y.normP.length - x.normP.length) || x.p.id.localeCompare(y.p.id))[0]?.p
+        : undefined
+      const byName = !bySlugOrId && !byDoc && projectTag
+        ? projCandidates.find((p) => p.name.trim().toLowerCase() === projectTag!.toLowerCase())
+        : undefined
+      const launchCwd = todo.launch?.cwd?.trim()
+      const byCwd = !bySlugOrId && !byDoc && !byName && launchCwd
+        ? pickDeepestProject(
+            todo.launch?.deviceId
+              ? projCandidates.filter((p) => p.device_id === todo.launch?.deviceId)
+              : projCandidates,
+            launchCwd,
+          )
+        : undefined
+      const proj = bySlugOrId ?? byDoc ?? byName ?? byCwd
 
       if (proj && a.device && a.device !== proj.device_id) {
         throw new ProtocolError('E_FORBIDDEN', 'todo belongs to a project locked to another device', {
@@ -2736,14 +2827,24 @@ export class ToolRouter {
           }
         }
         if (proj) {
-          const rawCwd = a.cwd ?? todo.launch?.cwd ?? proj.root_path
-          lockedCwd = normalizeProjectPath(rawCwd)
-          if (!isPathWithinRoot(lockedCwd, proj.root_path)) {
-            throw new ProtocolError('E_FORBIDDEN', 'cwd must be within project root_path', {
-              projectId: proj.id,
-              cwd: lockedCwd,
-              rootPath: proj.root_path,
-            })
+          if (a.cwd !== undefined) {
+            lockedCwd = normalizeProjectPath(a.cwd)
+            if (!isPathWithinRoot(lockedCwd, proj.root_path)) {
+              throw new ProtocolError('E_FORBIDDEN', 'cwd must be within project root_path', {
+                projectId: proj.id,
+                cwd: lockedCwd,
+                rootPath: proj.root_path,
+              })
+            }
+          } else {
+            let savedCwd: string | undefined
+            if (todo.launch?.cwd) {
+              try {
+                const candidate = normalizeProjectPath(todo.launch.cwd)
+                if (isPathWithinRoot(candidate, proj.root_path)) savedCwd = candidate
+              } catch { /* ignore stale or malformed saved cwd */ }
+            }
+            lockedCwd = savedCwd ?? normalizeProjectPath(proj.root_path)
           }
         } else {
           lockedCwd = a.cwd ?? todo.launch?.cwd
@@ -3093,7 +3194,18 @@ export class ToolRouter {
     if (!scope) {
       await this.needTier(board.project.deviceId, 'read', 'reading project board')
     }
-    return { board: snake(board) as JsonValue }
+    const isPriority = (s: (typeof board.sessions)[number]): number =>
+      s.state === 'running' || s.state === 'waiting_user' || s.pendingCount > 0 ? 0 : 1
+    const rankedSessions = [...board.sessions].sort((a, b) => isPriority(a) - isPriority(b) || b.lastAt - a.lastAt || (a.id < b.id ? -1 : 1))
+    const cappedBoard = rankedSessions.length > SUPER_AGENT_MAX_SESSION_DIGESTS
+      ? {
+          ...board,
+          sessions: rankedSessions.slice(0, SUPER_AGENT_MAX_SESSION_DIGESTS),
+          sessionsTotal: rankedSessions.length,
+          sessionsOmitted: rankedSessions.length - SUPER_AGENT_MAX_SESSION_DIGESTS,
+        }
+      : { ...board, sessions: rankedSessions }
+    return { board: snake(cappedBoard) as JsonValue }
   }
 
   private async projectSessionsCall(c: Ctx, a: { project?: string; project_id?: string; active?: boolean; agent?: string; limit: number }): Promise<Record<string, unknown>> {
@@ -3117,14 +3229,15 @@ export class ToolRouter {
       args.push(this.monitorExcludedAgents())
       w.push(`NOT (s.agent_id = ANY($${String(args.length)}::text[]))`)
     }
-    args.push(a.limit)
+    const effectiveLimit = Math.min(a.limit, SUPER_AGENT_MAX_SESSION_DIGESTS)
+    args.push(effectiveLimit)
     const rows = (await this.hub.db.query<{
       id: string; agent_id: string; device_id: string | null; title: string; cwd: string | null; state: string; writes: boolean
       queued_count: number; task_id: string | null; privacy: string; started_by: string; turn_count: number; last_at: number
-      digest_state: string | null; last_turn_at: number | null; rolling_summary: string | null
+      digest_state: string | null; last_turn_at: number | null; brief_summary: string | null; rolling_summary: string | null
     }>(
       `SELECT s.id, s.agent_id, s.device_id, s.title, s.cwd, s.state, s.writes, s.queued_count, s.task_id, s.privacy, s.started_by, s.turn_count, s.last_at,
-              h.digest_state, h.last_turn_at, h.rolling_summary
+              h.digest_state, h.last_turn_at, h.brief_summary, h.rolling_summary
          FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id
         WHERE ${w.join(' AND ')}
         ORDER BY s.last_at DESC, s.id
@@ -3148,23 +3261,29 @@ export class ToolRouter {
       project_id: proj.id,
       project_name: proj.name,
       device_id: proj.device_id,
-      sessions: visibleRows.map((r) => ({
-        id: r.id,
-        agent_id: r.agent_id,
-        title: r.privacy === 'private' ? '' : r.title,
-        cwd: r.cwd,
-        state: r.state,
-        writes: r.writes,
-        queued: r.queued_count,
-        task_id: r.task_id,
-        privacy: r.privacy,
-        started_by: r.started_by,
-        turn_count: r.turn_count,
-        last_at: r.last_at,
-        digest_state: r.digest_state ?? 'fresh',
-        last_turn_at: r.last_turn_at,
-        rolling_summary: r.privacy === 'normal' && r.rolling_summary ? truncateText(r.rolling_summary, 300) : null,
-      })),
+      sessions: visibleRows.map((r) => {
+        const brief = r.privacy === 'normal'
+          ? (r.brief_summary ? truncateText(r.brief_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : (r.rolling_summary ? truncateText(r.rolling_summary, SUPER_AGENT_BRIEF_MAX_CHARS) : null))
+          : null
+        return {
+          id: r.id,
+          agent_id: r.agent_id,
+          title: r.privacy === 'private' ? '' : r.title,
+          cwd: r.cwd,
+          state: r.state,
+          writes: r.writes,
+          queued: r.queued_count,
+          task_id: r.task_id,
+          privacy: r.privacy,
+          started_by: r.started_by,
+          turn_count: r.turn_count,
+          last_at: r.last_at,
+          digest_state: r.digest_state ?? 'fresh',
+          last_turn_at: r.last_turn_at,
+          brief_summary: brief,
+          rolling_summary: brief,
+        }
+      }),
     }
   }
 
