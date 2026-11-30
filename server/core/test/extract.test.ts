@@ -652,11 +652,14 @@ test('candidate_write regression: advertises item schema, keeps window open on v
   for (const toolName of BOT_TOOLS) {
     await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_wechat_reg',$1,true,$2)`, [toolName, Date.now()])
   }
-  // 1) MCP tools/list exposes real candidate item properties instead of an empty `{}`
+  // 1) MCP tools/list exposes real candidate item properties (including todo line.notes / acceptance / links) instead of an empty `{}`
   const listed = await mcp(bot, { method: 'tools/list' })
   const cwSchema = listed.body.result.tools.find((t: { name: string }) => t.name === 'candidate_write')?.inputSchema
   const itemProps = cwSchema?.properties?.candidates?.items?.properties
   assert.ok(itemProps && 'kind' in itemProps && 'line' in itemProps && 'patch' in itemProps && 'goal' in itemProps, 'candidate_write must advertise structured candidate fields')
+  const lineVariants = (itemProps.line?.anyOf ?? itemProps.line?.oneOf ?? []) as Array<{ properties?: Record<string, unknown> }>
+  const lineObjProps = lineVariants.find((v) => v.properties && 'text' in v.properties)?.properties
+  assert.ok(lineObjProps && 'notes' in lineObjProps && 'acceptance' in lineObjProps && 'links' in lineObjProps, 'candidate_write line schema must advertise notes, acceptance, and links')
 
   // 2) If all candidates fail validation/evidence, candidate_write returns E_VALIDATION with reasons AND keeps window open for retry
   const src = await makeSource('微信回归来源')
@@ -777,6 +780,11 @@ test('task_candidate hands off to Anywhere: context-first wake, candidate_resolv
   assert.equal(toTodoBody.todoCandidate.status, 'applied')
   const tasksDoc = await getDoc(env.db, 'inbox/tasks')
   assert.match(tasksDoc!.body, /完成 Cursor 接入调研与配置/)
+  const detailLinkMatch = tasksDoc!.body.match(/完成 Cursor 接入调研与配置[^\n]*\[\[([^\]|]+)\|详情\]\]/)
+  assert.ok(detailLinkMatch?.[1], 'candidate_to_todo must link companion detail doc on the todo line')
+  const todoDetailDoc = await getDoc(env.db, detailLinkMatch![1]!)
+  assert.ok(todoDetailDoc, 'companion detail doc must exist in Vault')
+  assert.doesNotMatch(todoDetailDoc!.body, /已核对 Vault 文档/, 'internal candidate_to_todo.reason must NEVER leak into user/agent-facing todo detail doc')
   assert.equal((await env.db.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [cTodoId])).rows[0]?.status, 'superseded')
 
   // 5) Decision B: Anywhere executes the task itself and closes via candidate_resolve(outcome="done")
@@ -1436,4 +1444,79 @@ test('RC-10 & 小毛刺 1: nudgeIdleProcessingWindows recovers unclosed windows 
   assert.equal(winAfter.state, 'closed')
   assert.equal(winAfter.session_archived, true)
   assert.ok(Number(winAfter.next_attempt_at) <= tNow + 35_000, 'must requeue within ~30s instead of 15m')
+})
+
+test('todo candidate keeps list line concise and writes notes/acceptance to companion detail doc without leaking internal why', async () => {
+  const bot = await agentToken('bot_todo_detail_sep')
+  for (const toolName of BOT_TOOLS) {
+    await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ('bot_todo_detail_sep',$1,true,$2)`, [toolName, Date.now()])
+  }
+  const src = await makeSource('微信课程通知')
+  const tNow = T0 + 2_500_000
+  await ingest(src.token, [{
+    externalId: 'wx:paper_1',
+    occurredAt: new Date(tNow - 60_000).toISOString(),
+    text: '期末大作业要求：2000-5000字学术论文，PDF命名【姓名-学号】发至 course@example.edu，GB/T 7714-2015 引用格式，文末披露AI使用情况。',
+  }])
+  await buildWindows(env.db, { idleMinutes: 1 }, tNow)
+  await env.db.query(`UPDATE source_windows SET state='done' WHERE source_id <> $1 AND state IN ('closed','processing')`, [src.id])
+  const win = await claimWindow(env.db, tNow)
+  assert.ok(win)
+
+  const submit = await mcp(bot, {
+    method: 'tools/call',
+    params: {
+      name: 'candidate_write',
+      arguments: {
+        window: win!.id,
+        candidates: [{
+          kind: 'todo',
+          title: '提交课程期末论文',
+          confidence: 0.92,
+          target: { path: 'inbox/tasks', section: '## 待办', base_revision: 0 },
+          line: {
+            text: '提交课程期末论文',
+            notes: '2000-5000字学术规范论文，PDF 命名【姓名-学号】发送至 course@example.edu。',
+            acceptance: [
+              '字数控制在 2000-5000 字',
+              '使用 GB/T 7714-2015 引用格式',
+              '文末披露大模型/AI 使用情况',
+            ],
+            prio: 'high',
+          },
+          evidence: [{ externalId: 'wx:paper_1', quote: '期末大作业要求：2000-5000字学术论文，PDF命名【姓名-学号】发至 course@example.edu' }],
+          why: '已核对 memory.md 与待办文档确认未重复，属于纯静态备忘条目无需唤醒 Anywhere',
+        }],
+      },
+    },
+  })
+  const submitBody = submit.body.result.structuredContent
+  assert.equal(submitBody.ok, true, JSON.stringify(submitBody))
+  const candId = (submitBody.candidates as { id: string }[])[0]!.id
+
+  const candRow = (await env.db.query<any>(`SELECT * FROM candidates WHERE id=$1`, [candId])).rows[0]
+  assert.ok(candRow)
+  if (candRow.status !== 'applied') {
+    const approve = await env.http('POST', `/api/v1/candidates/${candId}/decide`, { body: { action: 'approve' } })
+    assert.equal(approve.status, 200, JSON.stringify(approve.body))
+  }
+
+  const tasksDoc = await getDoc(env.db, 'inbox/tasks')
+  assert.ok(tasksDoc)
+  const todoLine = tasksDoc!.body.split('\n').find((l) => l.includes('提交课程期末论文'))
+  assert.ok(todoLine, 'todo list must contain concise title')
+  assert.ok(!todoLine!.includes('course@example.edu'), 'todo list line must stay concise and not cram full requirements')
+  assert.ok(!todoLine!.includes('GB/T 7714-2015'), 'todo list line must not contain detailed formatting specs')
+  const linkMatch = todoLine!.match(/\[\[([^\]|]+)\|详情\]\]/)
+  assert.ok(linkMatch?.[1], 'todo list line must link to companion detail doc')
+
+  const detailDoc = await getDoc(env.db, linkMatch![1]!)
+  assert.ok(detailDoc, 'companion detail doc must be created')
+  assert.match(detailDoc!.body, /## 背景与说明/)
+  assert.match(detailDoc!.body, /course@example\.edu/)
+  assert.match(detailDoc!.body, /## 验收条件/)
+  assert.match(detailDoc!.body, /GB\/T 7714-2015/)
+  assert.match(detailDoc!.body, /文末披露大模型\/AI 使用情况/)
+  assert.doesNotMatch(detailDoc!.body, /已核对 memory\.md/, 'internal why rationale must NEVER leak into todo detail doc')
+  assert.doesNotMatch(detailDoc!.body, /静态备忘条目/, 'internal triage narration must NEVER leak into todo detail doc')
 })

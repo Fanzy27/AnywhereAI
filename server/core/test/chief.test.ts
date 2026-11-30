@@ -366,3 +366,20 @@ test('answers: the per-value cap is the explicit LIMITS.answerValueMaxBytes (40,
   const mb = await post('中'.repeat(13_334)); assert.equal(mb.status, 413, '13,334 x 3 bytes = 40,002 > cap')
   const at = await post('a'.repeat(40_000)); assert.equal(at.status, 202)
 })
+
+test('MCP tools/list schemas are valid JSON Schema 2020-12 (no draft-7 array items / additionalItems that LLM providers reject)', async () => {
+  const res = await env.http('POST', '/api/v1/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })
+  assert.equal(res.status, 200)
+  const tools = (res.body?.result?.tools ?? []) as Array<{ name: string; inputSchema: Record<string, unknown> }>
+  assert.ok(tools.length >= 20, `expected >=20 MCP tools, got ${tools.length}`)
+  const issues: string[] = []
+  const walk = (tool: string, path: string, node: unknown) => {
+    if (!node || typeof node !== 'object') return
+    const obj = node as Record<string, unknown>
+    if (Array.isArray(obj['items'])) issues.push(`${tool}:${path}/items is array (draft-7 tuple rejected by DeepSeek/Anthropic/OpenAI)`)
+    if ('additionalItems' in obj) issues.push(`${tool}:${path}/additionalItems is draft-7 only`)
+    for (const [k, v] of Object.entries(obj)) walk(tool, `${path}/${k}`, v)
+  }
+  for (const tool of tools) walk(tool.name, '', tool.inputSchema)
+  assert.deepEqual(issues, [], `invalid tool schemas: ${issues.join('; ')}`)
+})

@@ -881,3 +881,219 @@ test('core.sessions.sync proactively full-imports new/updated external sessions,
     if (prevCommands) dev.handlers.set('node.session.commands', prevCommands); else dev.handlers.delete('node.session.commands')
   }
 })
+
+test('turn-atomic multi-page import prevents mid-turn running wedge, self-heals already-wedged sessions, and repairs project attribution from cwd and touched file paths', async () => {
+  const projRes = await env.http('POST', '/api/v1/projects', {
+    body: {
+      deviceId: devId,
+      rootPath: '/home/dev/anywhere-proj',
+      name: 'Anywhere Proj',
+      collectExisting: false,
+    },
+  })
+  assert.equal(projRes.status, 201, JSON.stringify(projRes.body))
+  const projId = projRes.body.project.id as string
+
+  const prevImport = dev.handlers.get('node.session.import_history')!
+  const prevOpen = dev.handlers.get('node.session.open')!
+  const prevDiscover = dev.handlers.get('node.session.discover')!
+
+  let failPage2Once = true
+  dev.handlers.set('node.session.open', (params: Record<string, unknown>) => ({
+    session: {
+      id: params['sessionId'],
+      agentId: params['agentId'],
+      title: params['title'] ?? '',
+      // Simulate defaultCwd fallback when import starts without cwd
+      cwd: params['cwd'] ?? '/home/dev/default-workspace',
+      engineRef: params['engineRef'],
+      state: 'idle',
+      startedBy: params['startedBy'] ?? 'device',
+      writes: params['writes'] ?? true,
+      permissionMode: params['permissionMode'] ?? 'write',
+    },
+  }))
+
+  dev.handlers.set('node.session.import_history', (params: Record<string, unknown>) => {
+    const sid = String(params['sessionId'])
+    const ref = String(params['engineRef'])
+    const after = typeof params['afterSourceSeq'] === 'number' ? params['afterSourceSeq'] : -1
+    if (ref === 'atomic-split-ref') {
+      if (after < 0) {
+        // Page 1: Turn 1 complete (0..3) + Turn 2 OPEN mid-tool (4..6), NO cwd yet!
+        return {
+          title: 'Multi-page split import',
+          events: [
+            { kind: 'user_message', input: 'Turn 1', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: 1_795_910_000_000, source: { streamId: `import:${ref}`, seq: 0, index: 0 } },
+            { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: 1_795_910_000_001, source: { streamId: `import:${ref}`, seq: 1, index: 0 } },
+            { kind: 'text_delta', text: 'Done 1', sessionId: sid, agentPath: [], receivedAt: 1_795_910_000_002, source: { streamId: `import:${ref}`, seq: 2, index: 0 } },
+            { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: sid, agentPath: [], receivedAt: 1_795_910_000_003, source: { streamId: `import:${ref}`, seq: 3, index: 0 } },
+            { kind: 'user_message', input: 'Turn 2', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_000, source: { streamId: `import:${ref}`, seq: 4, index: 0 } },
+            { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_001, source: { streamId: `import:${ref}`, seq: 5, index: 0 } },
+            {
+              kind: 'tool_call_started',
+              callId: 'split-tool-1',
+              tool: 'edit_file',
+              toolKind: 'edit',
+              locations: [{ path: '/home/dev/anywhere-proj/src/ui.css' }],
+              sessionId: sid,
+              agentPath: [],
+              receivedAt: 1_795_910_010_002,
+              source: { streamId: `import:${ref}`, seq: 6, index: 0 },
+            },
+          ],
+          nextSourceSeq: 6,
+          hasMore: true,
+          truncated: true,
+        }
+      }
+      if (failPage2Once) {
+        failPage2Once = false
+        throw Object.assign(new Error('transient frame failure'), { code: 'E_PAYLOAD_TOO_LARGE' })
+      }
+      // On retry from Turn 1's last committed seq (3), return Turn 2 completely
+      const turn2 = [
+        { kind: 'user_message', input: 'Turn 2', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_000, source: { streamId: `import:${ref}`, seq: 4, index: 0 } },
+        { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_001, source: { streamId: `import:${ref}`, seq: 5, index: 0 } },
+        {
+          kind: 'tool_call_started',
+          callId: 'split-tool-1',
+          tool: 'edit_file',
+          toolKind: 'edit',
+          locations: [{ path: '/home/dev/anywhere-proj/src/ui.css' }],
+          sessionId: sid,
+          agentPath: [],
+          receivedAt: 1_795_910_010_002,
+          source: { streamId: `import:${ref}`, seq: 6, index: 0 },
+        },
+        { kind: 'tool_call_ended', callId: 'split-tool-1', result: 'ok', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_003, source: { streamId: `import:${ref}`, seq: 7, index: 0 } },
+        { kind: 'text_delta', text: 'Done 2', sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_004, source: { streamId: `import:${ref}`, seq: 8, index: 0 } },
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: sid, agentPath: [], receivedAt: 1_795_910_010_005, source: { streamId: `import:${ref}`, seq: 9, index: 0 } },
+      ].filter((e) => e.source.seq > after)
+      return {
+        title: 'Multi-page split import',
+        cwd: '/home/dev/anywhere-proj',
+        events: turn2,
+        nextSourceSeq: 9,
+        hasMore: false,
+        truncated: false,
+      }
+    }
+    if (ref === 'wedged-agy-1') {
+      // Simulate EOF with 0 extra events (e.g. old broken import stopped at seq 2)
+      return {
+        title: 'Agent指令功能与UI反馈',
+        events: [],
+        nextSourceSeq: Math.max(0, after),
+        hasMore: false,
+        truncated: false,
+      }
+    }
+    return prevImport(params)
+  })
+
+  dev.handlers.set('node.session.discover', () => ({
+    sessions: [
+      {
+        agentId: 'codex',
+        engine: 'codex',
+        engineRef: 'unassigned-recon-1',
+        title: 'Recovered unassigned session',
+        cwd: '/home/dev/anywhere-proj',
+        lastAt: 1_795_910_099_000,
+        canImportHistory: true,
+      },
+    ],
+  }))
+
+  try {
+    // 1. Mid-turn page 2 failure: Turn 1 committed, Turn 2 NOT half-committed -> session MUST stay idle!
+    const failedImp = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: 'atomic-split-ref' },
+    })
+    assert.notEqual(failedImp.status, 201)
+    const partialRow = (await env.core.db.query<{ id: string; state: string; turn_active: boolean; last_seq: number }>(
+      `SELECT id, state, turn_active, last_seq FROM sessions WHERE device_id=$1 AND engine_ref='atomic-split-ref'`,
+      [devId],
+    )).rows[0]
+    assert.ok(partialRow, 'session row exists after page 1')
+    assert.equal(partialRow!.state, 'idle', 'transient page 2 failure must NEVER leave session wedged in running state')
+    assert.equal(partialRow!.turn_active, false)
+    assert.equal(partialRow!.last_seq, 4, 'only Turn 1 (4 events) should be committed before page 2 succeeded')
+
+    // 2. Retry import -> completes Turn 2, repairs defaultCwd -> /home/dev/anywhere-proj, and auto-links project!
+    const retryImp = await env.http('POST', '/api/v1/sessions/import', {
+      body: { deviceId: devId, agentId: 'codex', engineRef: 'atomic-split-ref' },
+    })
+    assert.equal(retryImp.status, 200, JSON.stringify(retryImp.body))
+    assert.equal(retryImp.body.alreadyImported, true)
+    assert.equal(retryImp.body.session.state, 'idle')
+    assert.equal(retryImp.body.session.cwd, '/home/dev/anywhere-proj')
+    assert.equal(retryImp.body.session.projectId, projId, 'late cwd must override defaultCwd and auto-match project')
+
+    // 3. Seed an ALREADY-WEDGED imported session in Postgres (like e73f4d58 from before this fix):
+    //    state = 'running', turn_active = true, open tool_call_started touching /home/dev/anywhere-proj/src/chat.css,
+    //    stale defaultCwd (/tmp/w), project_id = NULL!
+    const wedgedSid = 'dev:codex:wedged-agy-1'
+    await dev.upsertSession(wedgedSid, {
+      agentId: 'codex',
+      title: 'Agent指令功能与UI反馈',
+      cwd: '/tmp/w',
+      engineRef: 'wedged-agy-1',
+      startedBy: 'device',
+      writes: false,
+    })
+    const historicalTs = 1_795_900_000_000
+    await env.core.store.append(devId, wedgedSid, [
+      { kind: 'user_message', input: '同时做，把线上的也更新了', evidence: 'conversation', sessionId: wedgedSid, agentPath: [], receivedAt: historicalTs, source: { streamId: 'import:wedged-agy-1', seq: 0, index: 0 } },
+      { kind: 'turn_started', sessionId: wedgedSid, agentPath: [], receivedAt: historicalTs + 100, source: { streamId: 'import:wedged-agy-1', seq: 1, index: 0 } },
+      {
+        kind: 'tool_call_started',
+        callId: 'stuck-83',
+        tool: 'edit_file',
+        toolKind: 'edit',
+        input: JSON.stringify({ Path: '/home/dev/anywhere-proj/src/chat.css', Target: 'a', Replacement: 'b' }),
+        sessionId: wedgedSid,
+        agentPath: [],
+        receivedAt: historicalTs + 5_000,
+        source: { streamId: 'import:wedged-agy-1', seq: 2, index: 0 },
+      },
+    ] as never)
+    const wedgedBefore = await env.core.store.getRow(wedgedSid)
+    assert.equal(wedgedBefore?.state, 'running', 'precondition: seeded session is wedged running')
+    assert.equal(wedgedBefore?.project_id, null, 'precondition: seeded session has no project')
+
+    // Opening the wedged session via GET /snapshot MUST self-heal it immediately!
+    const healedSnap = await env.http('GET', `/api/v1/sessions/${encodeURIComponent(wedgedSid)}/snapshot`)
+    assert.equal(healedSnap.status, 200, JSON.stringify(healedSnap.body))
+    assert.equal(healedSnap.body.session.state, 'idle', 'wedged imported session must self-heal to idle on open')
+    assert.equal(healedSnap.body.session.projectId, projId, 'wedged imported session must auto-match project from touched file path')
+    assert.equal(healedSnap.body.session.cwd, '/home/dev/anywhere-proj')
+    const healedEvents = healedSnap.body.events as Array<{ kind: string; callId?: string; result?: string; receivedAt: number }>
+    const healedToolEnd = healedEvents.find((e) => e.kind === 'tool_call_ended' && e.callId === 'stuck-83')
+    const healedTurnEnd = healedEvents.find((e) => e.kind === 'turn_ended')
+    assert.ok(healedToolEnd, 'stuck tool_call_started must receive synthetic tool_call_ended')
+    assert.equal(healedToolEnd!.result, 'ok')
+    assert.ok(healedTurnEnd, 'stuck turn_started must receive synthetic turn_ended')
+    assert.equal(healedTurnEnd!.receivedAt, historicalTs + 5_000, 'synthetic turn_ended must use historical last event timestamp, not Date.now()')
+
+    // 4. Startup/reconnect reconciliation moves already-imported unassigned external sessions under matching project
+    const unassignedSid = 'dev:codex:unassigned-recon-1'
+    await dev.upsertSession(unassignedSid, {
+      agentId: 'codex',
+      title: 'Recovered unassigned session',
+      engineRef: 'unassigned-recon-1',
+      startedBy: 'device',
+      writes: false,
+    })
+    assert.equal((await env.core.store.getRow(unassignedSid))?.project_id, null)
+    await env.core.hub.reconcileExternalSessionsOnConnect(devId)
+    const afterRecon = await env.core.store.getRow(unassignedSid)
+    assert.equal(afterRecon?.cwd, '/home/dev/anywhere-proj')
+    assert.equal(afterRecon?.project_id, projId, 'reconnect reconciliation must move unassigned external sessions into matching project')
+  } finally {
+    dev.handlers.set('node.session.import_history', prevImport)
+    dev.handlers.set('node.session.open', prevOpen)
+    dev.handlers.set('node.session.discover', prevDiscover)
+  }
+})

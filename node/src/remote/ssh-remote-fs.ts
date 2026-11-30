@@ -531,12 +531,20 @@ def scan_antigravity_store(app_dir, store_id, label):
                         try:
                             arr = json.loads(wuris)
                             if isinstance(arr, list):
+                                root_fb = None
                                 for u in arr:
+                                    cand = None
                                     if isinstance(u, str) and u.startswith('file://'):
-                                        cwd = unquote(urlparse(u).path)
-                                        break
+                                        cand = unquote(urlparse(u).path)
                                     elif isinstance(u, str) and u.startswith('/'):
-                                        cwd = u; break
+                                        cand = u
+                                    if cand:
+                                        if cand != '/':
+                                            cwd = cand.rstrip('/') or '/'
+                                            break
+                                        root_fb = root_fb or cand
+                                if not cwd and root_fb:
+                                    cwd = root_fb
                         except Exception: pass
                     seen.add(cid)
                     emit({
@@ -710,7 +718,7 @@ export function createRemoteDiscoveryBridge(
   enabledAgentIds: readonly string[],
 ): RemoteDiscoveryBridge {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
-  const fileIndex = new Map<string, { kind: RemoteImportKind; file: string }>()
+  const fileIndex = new Map<string, { kind: RemoteImportKind; file: string; cwd?: string; title?: string }>()
 
   const buildPosixFallbackScript = (agents: readonly string[]): string => {
     const parts: string[] = []
@@ -772,7 +780,12 @@ export function createRemoteDiscoveryBridge(
             const file = typeof raw['file'] === 'string' ? raw['file'] : ''
             const importKind = typeof raw['importKind'] === 'string' ? raw['importKind'] as RemoteImportKind | '' : ''
             if (file.startsWith('/') && importKind) {
-              fileIndex.set(`${agentId}:${engineRef}`, { kind: importKind, file })
+              fileIndex.set(`${agentId}:${engineRef}`, {
+                kind: importKind,
+                file,
+                ...(typeof raw['cwd'] === 'string' && raw['cwd'] ? { cwd: raw['cwd'] } : {}),
+                ...(typeof raw['title'] === 'string' && raw['title'].trim() ? { title: raw['title'].trim().slice(0, 200) } : {}),
+              })
             }
             add({
               agentId,
@@ -922,11 +935,17 @@ export function createRemoteDiscoveryBridge(
           maxEvents: params.maxEvents,
           maxBytes: params.maxBytes,
         }
-        if (entry.kind === 'claude') return importClaudeTranscript(localFile, opts)
-        if (entry.kind === 'codex') return importCodexRollout(localFile, opts)
-        if (entry.kind === 'antigravity') return importAntigravityTranscript(localFile, opts)
-        if (entry.kind === 'gemini') return importGeminiTranscript(localFile, opts)
-        return importSimpleRoleJsonlTranscript(localFile, opts)
+        let batch: ImportedHistoryBatch
+        if (entry.kind === 'claude') batch = importClaudeTranscript(localFile, opts)
+        else if (entry.kind === 'codex') batch = importCodexRollout(localFile, opts)
+        else if (entry.kind === 'antigravity') batch = importAntigravityTranscript(localFile, opts)
+        else if (entry.kind === 'gemini') batch = importGeminiTranscript(localFile, opts)
+        else batch = importSimpleRoleJsonlTranscript(localFile, opts)
+        return {
+          ...batch,
+          ...(!batch.cwd && entry.cwd ? { cwd: entry.cwd } : {}),
+          ...((!batch.title || batch.title === '(untitled)') && entry.title ? { title: entry.title } : {}),
+        }
       } finally {
         try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }

@@ -81,10 +81,10 @@ const CandidateEvidenceItem = z.object({
 
 const CandidateInputItem = z.object({
   kind: z.enum(['todo', 'doc_patch', 'task']),
-  title: z.string().min(1).max(500),
+  title: z.string().min(1).max(500).describe('Short scannable title (<=25 chars recommended for todo/task); put detailed requirements into line.notes / line.acceptance or goal / doneWhen'),
   confidence: z.number().min(0).max(1).optional().describe('0..1, defaults to 0.8'),
   evidence: z.array(CandidateEvidenceItem).min(1).max(20),
-  why: z.string().max(2_000).optional(),
+  why: z.string().max(2_000).optional().describe('Brief internal extraction rationale for candidate review only (never written into user-facing todo detail docs)'),
   target: z.object({
     path: z.string().min(1).max(400).describe('Vault relative path without .md, e.g. inbox/tasks or projects/foo'),
     section: z.string().max(200).optional().describe('Markdown heading, e.g. ## 待办 or ## 记录'),
@@ -95,20 +95,23 @@ const CandidateInputItem = z.object({
   line: z.union([
     z.string().min(1).max(500),
     z.object({
-      text: z.string().min(1).max(500),
+      text: z.string().min(1).max(500).describe('Short scannable todo title shown in the todo list (<=25 chars recommended). NEVER pack long formatting rules, emails, naming specs, or multi-clause requirements here.'),
+      notes: z.string().max(10_000).optional().describe('Detailed requirements, submission specs, contact/email, and context written into the companion todo detail doc for the user and executing agents. NEVER write internal analysis/triage process narration.'),
+      acceptance: z.array(z.string().min(1).max(1_000)).max(30).optional().describe('Checkable deliverable/formatting requirement bullets written into the companion todo detail doc for the user and executing agents'),
+      links: z.array(z.string().min(1).max(400)).max(20).optional().describe('Related Vault doc paths (without .md) or URLs linked in the companion detail doc'),
       due: z.string().max(40).optional(),
       prio: z.enum(['high', 'medium', 'low']).optional(),
       project: z.string().max(200).optional(),
       source: z.string().max(300).optional(),
     }).passthrough(),
-  ]).optional().describe('required when kind="todo"'),
+  ]).optional().describe('required when kind="todo"; keep line.text as a concise title and put requirements in line.notes / line.acceptance'),
   patch: z.object({
     op: z.enum(['append', 'replace_text', 'set_field']),
     text: z.string().min(1).max(20_000),
     find: z.string().min(1).max(4_000).optional(),
   }).passthrough().optional().describe('required when kind="doc_patch"'),
-  goal: z.string().min(1).max(20_000).optional().describe('required when kind="task"'),
-  doneWhen: z.array(z.string().min(1).max(2_000)).min(1).max(50).optional().describe('required when kind="task"'),
+  goal: z.string().min(1).max(20_000).optional().describe('required when kind="task"; clear actionable goal, requirements, and context for the user & executing agents (no internal analysis narration)'),
+  doneWhen: z.array(z.string().min(1).max(2_000)).min(1).max(50).optional().describe('required when kind="task"; concrete checkable deliverable/completion criteria for the user & executing agents'),
   sideEffectsHint: z.array(z.object({ kind: SideEffectKind, detail: z.string().max(1_000).default('') })).max(10).optional(),
 }).passthrough()
 
@@ -225,6 +228,8 @@ export class ToolRouter {
     this.d = d; this.hub = d.hub; this.now = d.now ?? Date.now
     const t = (name: string, description: string, tier: 'none' | 'read' | 'act', schema: z.ZodType, run: (c: Ctx, a: any) => Promise<Record<string, unknown>>, maxBytes?: number): (typeof this.defs)[number] => ({ name, description, schema, tier, ...(maxBytes !== undefined ? { maxBytes } : {}), run })
     const DRILLDOWN_CAP = LIMITS.chief.drilldownResultBytes
+    // Use bounded array instead of z.tuple(): draft-7 emits tuple `items: [...]` arrays which DeepSeek/Anthropic/OpenAI reject with HTTP 400.
+    const TurnRange = z.array(z.number().int().min(0)).min(2).max(2)
     this.defs = [
       t('sources_list', 'Read source health and counts only. No message bodies, credentials, or authority to act on incoming content.', 'read', z.object({}).strict(), async () => ({ sources: (await new SourcesService(d.hub.db).list()).map(s => ({ id:s.id, kind:s.kind, state:s.state, events_24h:s.events24h, event_count:s.eventCount, last_received_at:s.lastReceivedAt, last_heartbeat_at:s.lastHeartbeatAt })) })),
       t('agent_list', 'List agents on all paired devices (or the scoped project device for a Project Bot) with state, device receipt, fork capability and ask modes. Each online agent also lists `models`: the models and reasoning efforts its device really offers.', 'read',
@@ -244,7 +249,7 @@ export class ToolRouter {
         z.object({
           session: Id,
           turn: z.number().int().min(0).optional().describe('read one specific turn with exact char_offset/char_limit paging'),
-          turns: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional().describe('inclusive [fromTurn, toTurn] range'),
+          turns: TurnRange.optional().describe('inclusive [fromTurn, toTurn] range'),
           tail: z.number().int().min(1).max(50).optional().describe('read the last N turns (default 2 when turn/turns/call_id omitted)'),
           call_id: z.string().min(1).max(200).optional().describe('inspect full input/output/diff of a single tool call'),
           field: z.enum(['reply', 'query', 'reasoning', 'narration']).optional().describe('when reading one turn with char_offset, which field to paginate (default reply)'),
@@ -282,7 +287,7 @@ export class ToolRouter {
           timeout_s: z.number().int().min(1).max(600).default(90), max_reply_chars: z.number().int().min(1).max(20_000).default(2_000), allow_tools: z.boolean().default(false),
           fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'), request_id: RequestId.optional() }), (c, a) => this.agentAsk(c, a)),
       t('agent_transcript', 'Legacy bounded view of a session from the digest ledger. Prefer progressive disclosure: agent_digest -> session_outline -> session_read / session_grep.', 'read',
-        z.object({ session: Id, tail: z.number().int().min(1).max(50).optional(), turns: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional(), around: z.number().int().min(0).optional(),
+        z.object({ session: Id, tail: z.number().int().min(1).max(50).optional(), turns: TurnRange.optional(), around: z.number().int().min(0).optional(),
           grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(24_000).default(12_000) }), (c, a) => this.agentTranscript(c, a), DRILLDOWN_CAP),
       t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
@@ -615,14 +620,14 @@ export class ToolRouter {
           budget: z.object({ tokens: z.number().int().min(0).optional(), minutes: z.number().int().min(0).optional() }).optional(),
           risk: ProposalRisk.optional(),
         }), (c, a) => this.proposalCreate(c, a)),
-      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
+      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Keep `text` as a short scannable title (<=25 chars) and put all concrete requirements into `notes` / `done_when` written for the user & executing agents (never internal analysis narration; `reason` is audit-only and is not written to the detail doc). Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
         z.object({
           candidate: Id,
-          reason: z.string().max(2_000).default(''),
+          reason: z.string().max(2_000).default('').describe('Internal audit/triage rationale only; never written into the user-facing todo detail doc'),
           project: z.string().max(200).optional(),
-          text: z.string().min(1).max(500).optional().describe('Concise one-line todo title after checking Vault docs'),
-          notes: z.string().max(10_000).optional().describe('Detailed background, source context, and execution notes written into the companion detail Markdown doc'),
-          done_when: z.array(z.string().min(1).max(1_000)).max(30).optional().describe('Acceptance criteria bullets written into the companion detail Markdown doc'),
+          text: z.string().min(1).max(500).optional().describe('Short scannable todo title shown in the todo list (<=25 chars recommended); NEVER cram detailed formatting rules, emails, or multi-clause requirements here'),
+          notes: z.string().max(10_000).optional().describe('Actionable requirements, submission specs, and background written into the companion detail Markdown doc for the user and executing agents (NEVER write internal Vault-check or triage narration)'),
+          done_when: z.array(z.string().min(1).max(1_000)).max(30).optional().describe('Concrete checkable requirement/acceptance bullets written into the companion detail Markdown doc'),
           links: z.array(z.string().min(1).max(400)).max(20).optional().describe('Related Vault doc paths (without .md) linked from the todo and detail doc'),
           path: z.string().min(1).max(400).optional().describe('Target todo doc path without .md, e.g. inbox/tasks or projects/foo'),
           due: z.string().max(40).optional().describe('Optional due date YYYY-MM-DD'),
@@ -858,13 +863,13 @@ export class ToolRouter {
           blockers: z.array(z.string().max(500)).max(20).optional(),
           next_steps: z.array(z.string().max(500)).max(20).optional(),
         }), (c, a) => this.projectStatusUpdateCall(c, a)),
-      t('project_todo_add', 'Strictly append-only todo creation for a project (never edits or deletes existing items; undoable changeset; 20/day/project cap). Accepts project id or slug; optional for Project Bots. Bound projects append to doc_path ## 待办 (+ optional detail doc); unbound projects append to inbox/tasks with @project(<slug>) (+ optional create-only detail doc under inbox/tasks/<slug>).', 'act',
+      t('project_todo_add', 'Strictly append-only todo creation for a project (never edits or deletes existing items; undoable changeset; 20/day/project cap). Accepts project id or slug; optional for Project Bots. Bound projects append to doc_path ## 待办 (+ optional detail doc); unbound projects append to inbox/tasks with @project(<slug>) (+ optional create-only detail doc under inbox/tasks/<slug>). Keep `text` as a short scannable title and put detailed requirements into `notes` / `acceptance` for the user & executing agents.', 'act',
         z.object({
-          text: z.string().trim().min(1).max(500),
+          text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended); put detailed specs into notes/acceptance'),
           due: z.string().max(40).optional(),
           prio: z.enum(['high', 'medium', 'low']).optional(),
-          notes: z.string().max(10_000).optional(),
-          acceptance: z.array(z.string().trim().min(1).max(1_000)).max(30).optional(),
+          notes: z.string().max(10_000).optional().describe('Actionable requirements & context written into the companion detail doc for the user and executing agents (no internal process narration)'),
+          acceptance: z.array(z.string().trim().min(1).max(1_000)).max(30).optional().describe('Checkable deliverable/acceptance bullets written into the companion detail doc'),
           links: z.array(z.string().trim().min(1).max(400)).max(20).optional(),
           create_detail: z.boolean().optional(),
           project: Id.optional(),
@@ -1879,7 +1884,7 @@ export class ToolRouter {
   }
 
   private async sessionReadCall(c: Ctx, a: {
-    session: string; turn?: number; turns?: [number, number]; tail?: number; call_id?: string
+    session: string; turn?: number; turns?: number[]; tail?: number; call_id?: string
     field?: 'reply' | 'query' | 'reasoning' | 'narration'; char_offset: number; char_limit: number
     include_tools: boolean; include_reasoning: boolean; include_subagents: boolean
   }): Promise<Record<string, unknown>> {
@@ -1893,7 +1898,7 @@ export class ToolRouter {
     this.noPrivate(s, 'session_read')
     return sessionRead(this.hub.db, s, {
       turn: a.turn,
-      turns: a.turns,
+      turns: a.turns && a.turns.length >= 2 ? [a.turns[0]!, a.turns[1]!] : undefined,
       tail: a.tail,
       callId: a.call_id,
       field: a.field,
@@ -1975,7 +1980,7 @@ export class ToolRouter {
     })
   }
 
-  private async agentTranscript(c: Ctx, a: { session: string; tail?: number; turns?: [number, number]; around?: number; grep?: string; include_tools: boolean; max_chars: number }): Promise<Record<string, unknown>> {
+  private async agentTranscript(c: Ctx, a: { session: string; tail?: number; turns?: number[]; around?: number; grep?: string; include_tools: boolean; max_chars: number }): Promise<Record<string, unknown>> {
     const scope = await this.requireProjectScope(c.principal)
     const s = await this.session(a.session)
     if (scope && (s.project_id !== scope.projectId || s.worker === true)) {

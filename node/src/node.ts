@@ -38,6 +38,9 @@ import {
   importGeminiTranscript,
   importOpenCodeStoreTranscript,
   importSimpleRoleJsonlTranscript,
+  isRootLikeCwd,
+  lookupAntigravitySessionMeta,
+  normalizeImportedCwd,
   sanitizeImportedBatch,
   scanNativeAcpStores,
 } from './discovery/transcript-import.ts'
@@ -588,38 +591,52 @@ export class DeviceNode {
   async discoverExternalSessions(p: ParamsOf<'node.session.discover'>): Promise<ResultOf<'node.session.discover'>> {
     const d = this.o.discovery
     const byKey = new Map<string, ResultOf<'node.session.discover'>['sessions'][number]>()
+    const defaultCwd = normalizeImportedCwd(this.o.locations.workspace.path)
     const addItem = (item: ResultOf<'node.session.discover'>['sessions'][number]): void => {
-      if (p.agentId && item.agentId !== p.agentId) return
-      if (p.cwd && item.cwd !== p.cwd) return
-      const key = `${item.agentId}\u0000${item.engineRef}`
+      const normItemCwd = normalizeImportedCwd(item.cwd)
+      const normalizedItem = { ...item, ...(normItemCwd ? { cwd: normItemCwd } : {}) }
+      if (!normItemCwd) delete (normalizedItem as { cwd?: string }).cwd
+      if (p.agentId && normalizedItem.agentId !== p.agentId) return
+      if (p.cwd && normalizedItem.cwd !== normalizeImportedCwd(p.cwd)) return
+      const key = `${normalizedItem.agentId}\u0000${normalizedItem.engineRef}`
       const prev = byKey.get(key)
-      const linked = this.lineage.sessionFor(item.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === item.engineRef && r.meta.state !== 'archived')?.meta.id
+      const linked = this.lineage.sessionFor(normalizedItem.engineRef) ?? [...this.recs.values()].find((r) => r.meta.engineRef === normalizedItem.engineRef && r.meta.state !== 'archived')?.meta.id
       if (!prev) {
-        byKey.set(key, { ...item, ...(linked ? { importedSessionId: linked } : {}) })
+        byKey.set(key, { ...normalizedItem, ...(linked ? { importedSessionId: linked } : {}) })
         return
       }
       const prevUntitled = !prev.title || prev.title === '(untitled)' || prev.title === prev.engineRef.slice(0, 60)
-      const itemUntitled = !item.title || item.title === '(untitled)' || item.title === item.engineRef.slice(0, 60)
-      const pickNewer = (item.lastAt ?? 0) > (prev.lastAt ?? 0)
-      const mergedTitle = !itemUntitled && (prevUntitled || pickNewer) ? item.title : prev.title
-      const mergedCwd = item.cwd ?? prev.cwd
-      const mergedModel = item.model ?? prev.model
-      const mergedLastAt = Math.max(prev.lastAt ?? 0, item.lastAt ?? 0) || undefined
-      const mergedCreatedAt = prev.createdAt !== undefined && item.createdAt !== undefined
-        ? Math.min(prev.createdAt, item.createdAt)
-        : (prev.createdAt ?? item.createdAt)
-      // Preserve specific on-disk store labels (e.g. "Antigravity Desktop") over generic "acp-rpc"
-      const keepPrevSource = prev.sourceStore && prev.sourceStore !== 'acp-rpc' && item.sourceStore === 'acp-rpc'
+      const itemUntitled = !normalizedItem.title || normalizedItem.title === '(untitled)' || normalizedItem.title === normalizedItem.engineRef.slice(0, 60)
+      const pickNewer = (normalizedItem.lastAt ?? 0) > (prev.lastAt ?? 0)
+      const mergedTitle = !itemUntitled && (prevUntitled || pickNewer) ? normalizedItem.title : prev.title
+      // Preserve specific on-disk store labels & authoritative cwds (e.g. "Antigravity Desktop" workspace_uris)
+      // over generic "acp-rpc" listings that often return default/root cwds.
+      const keepPrevSource = Boolean(prev.sourceStore && prev.sourceStore !== 'acp-rpc' && normalizedItem.sourceStore === 'acp-rpc')
+      const prevCwd = normalizeImportedCwd(prev.cwd)
+      const itemCwd = normalizeImportedCwd(normalizedItem.cwd)
+      let mergedCwd: string | undefined
+      if (keepPrevSource && prevCwd && !isRootLikeCwd(prevCwd)) {
+        mergedCwd = prevCwd
+      } else if (itemCwd && !isRootLikeCwd(itemCwd) && !(itemCwd === defaultCwd && prevCwd && !isRootLikeCwd(prevCwd) && prevCwd !== defaultCwd)) {
+        mergedCwd = itemCwd
+      } else {
+        mergedCwd = prevCwd ?? itemCwd
+      }
+      const mergedModel = normalizedItem.model ?? prev.model
+      const mergedLastAt = Math.max(prev.lastAt ?? 0, normalizedItem.lastAt ?? 0) || undefined
+      const mergedCreatedAt = prev.createdAt !== undefined && normalizedItem.createdAt !== undefined
+        ? Math.min(prev.createdAt, normalizedItem.createdAt)
+        : (prev.createdAt ?? normalizedItem.createdAt)
       byKey.set(key, {
         ...prev,
-        ...item,
+        ...normalizedItem,
         title: mergedTitle,
         ...(mergedCwd ? { cwd: mergedCwd } : {}),
         ...(mergedModel ? { model: mergedModel } : {}),
         ...(mergedCreatedAt !== undefined ? { createdAt: mergedCreatedAt } : {}),
         ...(mergedLastAt !== undefined ? { lastAt: mergedLastAt } : {}),
         ...(keepPrevSource ? { sourceStore: prev.sourceStore, ...(prev.sourceLabel ? { sourceLabel: prev.sourceLabel } : {}) } : {}),
-        canImportHistory: Boolean(prev.canImportHistory || item.canImportHistory),
+        canImportHistory: Boolean(prev.canImportHistory || normalizedItem.canImportHistory),
         ...(linked ? { importedSessionId: linked } : {}),
       })
     }
@@ -811,9 +828,31 @@ export class DeviceNode {
 
   /** Load full conversation history for an external session into deterministic, idempotent `SessionEventDraft`s. */
   async importSessionHistory(p: ParamsOf<'node.session.import_history'>): Promise<ResultOf<'node.session.import_history'>> {
-    const finish = (batch: ImportedHistoryBatch): ResultOf<'node.session.import_history'> =>
-      sanitizeImportedBatch(batch) as unknown as ResultOf<'node.session.import_history'>
     const agent = this.agent(p.agentId)
+    const finish = (batch: ImportedHistoryBatch): ResultOf<'node.session.import_history'> => {
+      const home = this.o.discovery?.homeDir ?? this.o.homeDir
+      const cached = this.discoveredMetaCache.get(`dev:${agent.id}:${p.engineRef}`)
+      const agyMeta = agent.id === 'antigravity' && home && !this.o.remoteDiscovery
+        ? lookupAntigravitySessionMeta(home, p.engineRef, p.sourceStore)
+        : undefined
+      const defaultCwd = normalizeImportedCwd(this.o.locations.workspace.path)
+      const rawBatchCwd = normalizeImportedCwd(batch.cwd)
+      const authCwd = [agyMeta?.cwd, cached?.cwd]
+        .map(normalizeImportedCwd)
+        .find((c) => c !== undefined && !isRootLikeCwd(c))
+      const bestCwd = (!rawBatchCwd || isRootLikeCwd(rawBatchCwd) || (rawBatchCwd === defaultCwd && authCwd && authCwd !== defaultCwd))
+        ? (authCwd ?? rawBatchCwd)
+        : rawBatchCwd
+      const rawTitle = batch.title?.trim()
+      const bestTitle = (!rawTitle || rawTitle === '(untitled)')
+        ? (agyMeta?.title ?? (cached?.title && cached.title !== '(untitled)' ? cached.title : undefined))
+        : rawTitle
+      return sanitizeImportedBatch({
+        ...batch,
+        ...(bestCwd ? { cwd: bestCwd } : {}),
+        ...(bestTitle ? { title: bestTitle } : {}),
+      }) as unknown as ResultOf<'node.session.import_history'>
+    }
     this.lineage.record(p.sessionId, p.engineRef)
     this.discoveryBaseline.markImported(agent.id, p.engineRef)
 
@@ -899,12 +938,14 @@ export class DeviceNode {
       return importSimpleRoleJsonlTranscript(hit.file, importOpts)
     }
 
-    // If importing a session explicitly from `antigravity-cli` while `agy acp` targets Desktop `antigravity`,
-    // read its on-disk transcript directly first so Desktop's `session/load` isn't queried for a CLI-only id.
-    if (agent.id === 'antigravity' && p.sourceStore === 'antigravity-cli') {
-      const cliBatch = importNativeFallback()
-      if (cliBatch && cliBatch.events.length > 0) {
-        return finish(cliBatch)
+    // For Antigravity (both Desktop and CLI stores), prefer reading the on-disk transcript directly first:
+    // it preserves exact historical timestamps, extracts authoritative `cwd`/`title` from `conversation_summaries.db`,
+    // avoids 60s `agy acp` `session/load` timeouts and huge whole-file diff bloat, and falls back to ACP `session/load`
+    // cleanly when no local transcript JSONL exists (e.g. DB-only conversations).
+    if (agent.id === 'antigravity') {
+      const localBatch = importNativeFallback()
+      if (localBatch && (localBatch.events.length > 0 || (p.afterSourceSeq ?? -1) >= 0)) {
+        return finish(localBatch)
       }
     }
 
@@ -1229,14 +1270,24 @@ export class DeviceNode {
       }
 
       // Also sync incremental external turns for already-imported/adopted idle external sessions when their store file advances.
+      const defaultSyncCwd = normalizeImportedCwd(this.o.locations.workspace.path)
       for (const m of allDiscovered) {
         if (!m.engineRef || m.lastAt === undefined) continue
         const rec = activeRecByRef.get(`${m.agentId}\u0000${m.engineRef}`)
         if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state !== 'idle' || rec.session?.state() === 'running') continue
         const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
-        if (m.lastAt > prevTs + 1_000) {
+        const betterCwd = m.cwd && !isRootLikeCwd(m.cwd)
+          && (!rec.meta.cwd || isRootLikeCwd(rec.meta.cwd) || normalizeImportedCwd(rec.meta.cwd) === defaultSyncCwd)
+          ? m.cwd
+          : undefined
+        if (m.lastAt > prevTs + 1_000 || betterCwd) {
           queueForSync(
-            { ...rec.meta, lastAt: m.lastAt, ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}) },
+            {
+              ...rec.meta,
+              ...(betterCwd ? { cwd: betterCwd } : {}),
+              lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt),
+              ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
+            },
             { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt },
           )
         }

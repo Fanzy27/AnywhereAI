@@ -201,7 +201,7 @@ export class DeviceLink {
             saved.startedBy === 'device'
             && saved.engineRef
             && saved.state !== 'archived'
-            && (p.complete === false || !prev || prev.last_seq === 0 || (s.lastAt !== undefined && s.lastAt > prev.last_at))
+            && (p.complete === false || !prev || prev.last_seq === 0 || hub.isWedgedExternalImportRow(prev) || (s.lastAt !== undefined && s.lastAt > prev.last_at))
           ) {
             autoImportIds.push(saved.id)
           }
@@ -257,6 +257,7 @@ export class DeviceLink {
     this.heartbeat = setInterval(() => this.beat(), this.hub.cfg.AA_HEARTBEAT_MS)
     this.heartbeat.unref()
     const cursors = await this.hub.store.cursorsFor(who.deviceId)
+    void this.hub.reconcileExternalSessionsOnConnect(who.deviceId)
     this.log.info({ deviceId: who.deviceId, node: p.client.name, sessions: cursors.length }, 'device hello')
     return {
       selectedVersion: selected, serverVersion: this.hub.serverVersion, features: negotiateFeatures(Object.values(FEATURES), p.features), deviceId: who.deviceId,

@@ -47,6 +47,7 @@ import {
 } from './acp-dialects.ts'
 import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/supervisor.ts'
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
+import { finalizeImportedEvents, normalizeImportedCwd, sanitizeImportedEvent } from '../discovery/transcript-import.ts'
 import type {
   AgentAdapter,
   OpenOptions,
@@ -279,6 +280,7 @@ interface HistoryCapture {
   streamId: string
   seq: number
   title?: string
+  lastAt?: number
   events: SessionEventDraft[]
   hasOpenTurn: boolean
   pendingUserChunks: string[]
@@ -290,8 +292,22 @@ interface CachedHistoryCapture {
   events: SessionEventDraft[]
 }
 
-const HISTORY_CACHE_TTL_MS = 60_000
-const MAX_PROTOCOL_LONG_TEXT = 900_000
+const HISTORY_CACHE_TTL_MS = 300_000
+const MAX_PROTOCOL_LONG_TEXT = 180_000
+const MAX_ACP_DIFF_SIDE = 48_000
+const MAX_ACP_DIFF_TOTAL = 160_000
+const MAX_ACP_DIFF_FILES = 200
+const ACP_TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'canceled', 'done', 'succeeded'])
+
+function isTerminalAcpToolStatus(status: unknown): boolean {
+  return typeof status === 'string' && ACP_TERMINAL_TOOL_STATUSES.has(status.toLowerCase())
+}
+
+function acpToolResultOf(status: unknown): 'ok' | 'failed' {
+  const s = typeof status === 'string' ? status.toLowerCase() : ''
+  if (s === 'failed' || s === 'error' || s === 'cancelled' || s === 'canceled') return 'failed'
+  return 'ok'
+}
 
 function clampId(raw: unknown, fallback: string): string {
   const s = typeof raw === 'string' ? raw.trim() : raw !== undefined && raw !== null ? String(raw).trim() : ''
@@ -325,20 +341,25 @@ function sanitizeAcpToolStart(u: Record<string, unknown>, fallbackCallId: string
   return { callId, raw, input, tool, toolKind: canon.toolKind, title, locations: safeLocations, server, toolName }
 }
 
+function clampDiffSide(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  return utf8ByteLength(text) <= maxBytes ? text : boundText(text, maxBytes, { mode: 'head-tail' }).text
+}
+
 function buildAcpToolEnded(
   callId: string,
   u: Record<string, unknown>,
   dialectNorm: { text?: string; exitCode?: number },
   raw: unknown,
 ): Record<string, unknown> {
-  const diffs: DiffFile[] = []
+  const rawDiffs: DiffFile[] = []
   let contentText = ''
   if (Array.isArray(u['content'])) {
     const parts: string[] = []
     for (const part of u['content']) {
       if (!isRec(part)) continue
       if (part['type'] === 'diff' && typeof part['path'] === 'string' && typeof part['newText'] === 'string') {
-        diffs.push({
+        rawDiffs.push({
           path: part['path'].slice(0, 4_096),
           oldText: typeof part['oldText'] === 'string' ? part['oldText'] : null,
           newText: part['newText'],
@@ -351,18 +372,28 @@ function buildAcpToolEnded(
     contentText = parts.join('\n')
   }
   const merged = contentText || dialectNorm.text || ''
-  if (diffs.length === 0 && raw !== undefined && raw !== null) {
+  if (rawDiffs.length === 0 && raw !== undefined && raw !== null) {
     const derived = deriveDiffs(String(u['title'] ?? u['kind'] ?? 'edit').slice(0, 200), raw)
-    for (const d of derived) diffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
+    for (const d of derived) rawDiffs.push({ path: d.path.slice(0, 4_096), oldText: d.oldText, newText: d.newText })
   }
   const bounded = merged ? boundText(merged, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : undefined
-  const safeDiffs = diffs.length > 0 ? diffs.slice(0, 200) : undefined
+  let remainingDiffBytes = MAX_ACP_DIFF_TOTAL
+  const safeDiffs: DiffFile[] = []
+  for (const d of rawDiffs.slice(0, MAX_ACP_DIFF_FILES)) {
+    const oldBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, Math.floor(remainingDiffBytes / 2)))
+    const oldText = d.oldText === null ? null : clampDiffSide(d.oldText, oldBudget)
+    if (oldText !== null) remainingDiffBytes -= utf8ByteLength(oldText)
+    const newBudget = Math.min(MAX_ACP_DIFF_SIDE, Math.max(0, remainingDiffBytes))
+    const newText = clampDiffSide(d.newText, newBudget)
+    remainingDiffBytes -= utf8ByteLength(newText)
+    safeDiffs.push({ path: d.path, oldText, newText })
+  }
   return {
     kind: 'tool_call_ended',
     callId,
-    result: u['status'] === 'failed' ? 'failed' : 'ok',
+    result: acpToolResultOf(u['status']),
     ...(bounded !== undefined ? { content: [{ type: 'text', text: bounded }] } : {}),
-    ...(safeDiffs ? { diff: safeDiffs } : {}),
+    ...(safeDiffs.length > 0 ? { diff: safeDiffs } : {}),
     ...(dialectNorm.exitCode !== undefined ? { exitCode: dialectNorm.exitCode } : {}),
   }
 }
@@ -1387,18 +1418,20 @@ class AcpHost {
     return next
   }
 
-  flushPendingUserChunks(cap: HistoryCapture): void {
+  flushPendingUserChunks(cap: HistoryCapture, at?: number): void {
     if (cap.pendingUserChunks.length === 0) return
     const merged = cap.pendingUserChunks.join('').trim()
     cap.pendingUserChunks.length = 0
     if (!merged) return
+    const ts = at ?? cap.lastAt ?? Date.now()
+    cap.lastAt = Math.max(cap.lastAt ?? 0, ts)
     if (cap.hasOpenTurn) {
       cap.events.push({
         kind: 'turn_ended',
         outcome: { kind: 'completed' },
         sessionId: cap.sessionId,
         agentPath: [],
-        receivedAt: Date.now(),
+        receivedAt: ts,
         source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
       } as unknown as SessionEventDraft)
       cap.hasOpenTurn = false
@@ -1409,32 +1442,35 @@ class AcpHost {
       evidence: 'conversation',
       sessionId: cap.sessionId,
       agentPath: [],
-      receivedAt: Date.now(),
+      receivedAt: ts,
       source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
     } as unknown as SessionEventDraft)
     cap.events.push({
       kind: 'turn_started',
       sessionId: cap.sessionId,
       agentPath: [],
-      receivedAt: Date.now(),
+      receivedAt: ts,
       source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
     } as unknown as SessionEventDraft)
     cap.hasOpenTurn = true
   }
 
   private captureHistoryUpdate(cap: HistoryCapture, u: Record<string, unknown>): void {
+    const rawTs = parseEpochMs(u['timestamp'] ?? u['createdAt'] ?? u['created_at'])
+    const evAt = rawTs ?? cap.lastAt ?? Date.now()
+    if (rawTs !== undefined) cap.lastAt = Math.max(cap.lastAt ?? 0, rawTs)
     const push = (body: Record<string, unknown>): void => {
       cap.events.push({
         ...body,
         sessionId: cap.sessionId,
         agentPath: [],
-        receivedAt: Date.now(),
+        receivedAt: evAt,
         source: { streamId: cap.streamId, seq: cap.seq++, index: 0 },
       } as unknown as SessionEventDraft)
     }
     const kind = u['sessionUpdate']
     if (kind !== 'user_message_chunk') {
-      this.flushPendingUserChunks(cap)
+      this.flushPendingUserChunks(cap, evAt)
     }
     switch (kind) {
       case 'user_message_chunk': {
@@ -1481,14 +1517,14 @@ class AcpHost {
         })
         // Some ACP servers (e.g. Antigravity `agy` session/load) deliver completed tool calls directly in `tool_call`
         // without a follow-up `tool_call_update`: emit the paired `tool_call_ended` so imported tools aren't stuck running.
-        if (u['status'] === 'completed' || u['status'] === 'failed') {
+        if (isTerminalAcpToolStatus(u['status'])) {
           const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
           push(buildAcpToolEnded(tc.callId, u, dialectNorm, tc.raw))
         }
         break
       }
       case 'tool_call_update': {
-        if (u['status'] !== 'completed' && u['status'] !== 'failed') return
+        if (!isTerminalAcpToolStatus(u['status'])) return
         const id = clampId(u['toolCallId'], `tc-${cap.seq}`)
         const dialectNorm = this.opts.dialect?.normalizeToolOutput?.(u) ?? {}
         push(buildAcpToolEnded(id, u, dialectNorm, u['rawInput']))
@@ -1967,7 +2003,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
             if (!isRec(raw)) continue
             const id = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : typeof raw['id'] === 'string' ? raw['id'] : undefined
             if (!id) continue
-            const itemCwd = typeof raw['cwd'] === 'string' ? raw['cwd'] : undefined
+            const itemCwd = normalizeImportedCwd(raw['cwd'])
             const title = typeof raw['title'] === 'string' && raw['title'].trim() ? raw['title'].trim().slice(0, 500) : '(untitled)'
             const lastAt = parseEpochMs(raw['updatedAt'] ?? raw['lastAt'] ?? raw['updated_at'])
             const createdAt = parseEpochMs(raw['createdAt'] ?? raw['created_at'])
@@ -1999,13 +2035,13 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       const paginate = (events: SessionEventDraft[], title?: string): ImportedHistoryBatch => {
         const after = opts.afterSourceSeq ?? -1
         const maxEvents = opts.maxEvents ?? 300
-        const maxBytes = opts.maxBytes ?? 550_000
+        const maxBytes = Math.min(opts.maxBytes ?? 550_000, 700_000)
         const filtered = events.filter((e) => (e.source?.seq ?? 0) > after)
         const page: SessionEventDraft[] = []
         let bytes = 0
         let truncated = false
         for (const ev of filtered) {
-          const boundEv = ev.sessionId === opts.sessionId ? ev : { ...ev, sessionId: opts.sessionId }
+          const boundEv = sanitizeImportedEvent(ev.sessionId === opts.sessionId ? ev : { ...ev, sessionId: opts.sessionId })
           const sz = utf8ByteLength(JSON.stringify(boundEv)) + 2
           if (page.length >= maxEvents || (page.length > 0 && bytes + sz > maxBytes)) {
             truncated = true
@@ -2015,9 +2051,10 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           bytes += sz
         }
         const nextSourceSeq = page.length > 0 ? (page[page.length - 1]!.source?.seq ?? after) : Math.max(0, after)
+        const normCwd = normalizeImportedCwd(opts.cwd)
         return {
           ...(title ? { title } : {}),
-          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(normCwd ? { cwd: normCwd } : {}),
           events: page,
           nextSourceSeq,
           hasMore: truncated,
@@ -2063,16 +2100,11 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           host.scheduleIdleReclaim()
         }
         host.flushPendingUserChunks(capture)
-        if (capture.hasOpenTurn) {
-          capture.events.push({
-            kind: 'turn_ended',
-            outcome: { kind: 'completed' },
-            sessionId: capture.sessionId,
-            agentPath: [],
-            receivedAt: Date.now(),
-            source: { streamId: capture.streamId, seq: capture.seq++, index: 0 },
-          } as unknown as SessionEventDraft)
-        }
+        const finalized = finalizeImportedEvents(capture.events, {
+          sessionId: capture.sessionId,
+          streamId: capture.streamId,
+          fallbackAt: capture.lastAt,
+        })
         if (host.historyCache.size >= 10) {
           const oldest = host.historyCache.keys().next().value
           if (oldest !== undefined) host.historyCache.delete(oldest)
@@ -2080,9 +2112,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
         host.historyCache.set(engineRef, {
           at: Date.now(),
           ...(capture.title ? { title: capture.title } : {}),
-          events: capture.events,
+          events: finalized,
         })
-        return paginate(capture.events, capture.title)
+        return paginate(finalized, capture.title)
       })
     },
     async askSide(opts: SideAskOptions): Promise<SideAskResult> {

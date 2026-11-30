@@ -91,16 +91,45 @@ function normalizeDraftInput(raw: unknown, sourceId: string): unknown {
     })
   }
   if (out['kind'] === 'todo') {
-    for (const k of ['goal', 'doneWhen', 'done_when', 'sideEffectsHint', 'side_effects_hint', 'patch', 'urgency', 'project']) delete out[k]
+    const hoistedNotes = out['notes'] ?? out['detail'] ?? out['details'] ?? out['description']
+    const hoistedAccept = out['acceptance'] ?? out['done_when'] ?? out['doneWhen'] ?? out['accept']
+    const hoistedLinks = out['links']
+    const hoistedDue = out['due']
+    const hoistedPrio = out['prio']
+    const hoistedProject = out['project']
+    const hoistedSource = out['source']
+    const hoistedDetailDoc = out['detailDoc']
+    for (const k of [
+      'goal', 'doneWhen', 'done_when', 'accept', 'sideEffectsHint', 'side_effects_hint', 'patch', 'urgency', 'project',
+      'notes', 'detail', 'details', 'description', 'acceptance', 'links', 'due', 'prio', 'source', 'detailDoc',
+    ]) delete out[k]
     if (typeof out['line'] === 'string') out['line'] = { text: out['line'] }
     else if (out['line'] === undefined && typeof out['text'] === 'string') {
       out['line'] = { text: out['text'] }
       delete out['text']
-    } else if (typeof out['line'] === 'object' && out['line'] !== null && !Array.isArray(out['line'])) {
+    }
+    if (typeof out['line'] === 'object' && out['line'] !== null && !Array.isArray(out['line'])) {
       const l = out['line'] as Record<string, unknown>
       const cleanLine: Record<string, unknown> = {}
       for (const k of ['text', 'due', 'prio', 'project', 'source', 'detailDoc', 'notes', 'acceptance', 'links']) {
         if (l[k] !== undefined) cleanLine[k] = l[k]
+      }
+      if (cleanLine['due'] === undefined && typeof hoistedDue === 'string' && hoistedDue.trim() !== '') cleanLine['due'] = hoistedDue.trim()
+      if (cleanLine['prio'] === undefined && typeof hoistedPrio === 'string') cleanLine['prio'] = hoistedPrio
+      if (cleanLine['project'] === undefined && typeof hoistedProject === 'string' && hoistedProject.trim() !== '') cleanLine['project'] = hoistedProject.trim()
+      if (cleanLine['source'] === undefined && typeof hoistedSource === 'string' && hoistedSource.trim() !== '') cleanLine['source'] = hoistedSource.trim()
+      if (cleanLine['detailDoc'] === undefined && typeof hoistedDetailDoc === 'string' && hoistedDetailDoc.trim() !== '') cleanLine['detailDoc'] = hoistedDetailDoc.trim()
+      if (cleanLine['links'] === undefined && Array.isArray(hoistedLinks)) cleanLine['links'] = hoistedLinks
+      if (cleanLine['notes'] === undefined) {
+        const aliasNotes = l['detail'] ?? l['details'] ?? l['description'] ?? hoistedNotes
+        if (typeof aliasNotes === 'string' && aliasNotes.trim() !== '') cleanLine['notes'] = aliasNotes.trim()
+      }
+      if (cleanLine['acceptance'] === undefined) {
+        const aliasAccept = l['done_when'] ?? l['doneWhen'] ?? l['accept'] ?? hoistedAccept
+        if (typeof aliasAccept === 'string' && aliasAccept.trim() !== '') cleanLine['acceptance'] = [aliasAccept.trim()]
+        else if (Array.isArray(aliasAccept)) cleanLine['acceptance'] = aliasAccept
+      } else if (typeof cleanLine['acceptance'] === 'string' && cleanLine['acceptance'].trim() !== '') {
+        cleanLine['acceptance'] = [cleanLine['acceptance'].trim()]
       }
       out['line'] = cleanLine
     }
@@ -363,9 +392,10 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     currentRev = current.revision
     before = current.body
     const quotes = row.evidence.map((e) => e.quote?.trim()).filter((q): q is string => Boolean(q))
+    // Keep internal extraction/triage rationale (`d.data.why`) OUT of the user/agent-facing todo detail doc.
+    // The detail doc only holds actionable `line.notes` (plus verbatim source quotes for traceability).
     const noteParts = [
       d.data.line.notes?.trim() ?? '',
-      d.data.why?.trim() && d.data.why.trim() !== d.data.line.notes?.trim() ? d.data.why.trim() : '',
       quotes.length ? `原始消息摘录：\n${quotes.map((q) => `> ${q.replace(/\n/g, '\n> ')}`).join('\n')}` : '',
     ].filter(Boolean)
     const mergedNotes = noteParts.join('\n\n').trim() || undefined
@@ -374,6 +404,7 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
     if (hasDetail && !detailDoc) {
       detailDoc = todoDetailPath(path, d.data.line.text, row.id)
     }
+    let detailWritten = false
     if (detailDoc && forbiddenTarget(detailDoc) === undefined) {
       const existingDetail = await getDoc(deps.db, detailDoc)
       if (existingDetail && existingDetail.agent_access !== undefined && existingDetail.agent_access !== 'open') {
@@ -392,8 +423,19 @@ export async function applyCandidate(deps: ApplyDeps, row: CandidateRow, opts?: 
         existingBody: existingDetail?.body,
       })
       extraWrites.push({ path: detailDoc, body: detailBody, base_revision: existingDetail?.revision ?? 0 })
+      detailWritten = true
     }
-    const res = appendTodoLine(current.body, d.data.target.section, { ...d.data.line, ...(detailDoc ? { detailDoc } : {}), ...(mergedNotes ? { notes: mergedNotes } : {}) }, path)
+    const lineInput = detailWritten
+      ? {
+          text: d.data.line.text,
+          ...(d.data.line.due !== undefined ? { due: d.data.line.due } : {}),
+          ...(d.data.line.prio !== undefined ? { prio: d.data.line.prio } : {}),
+          ...(d.data.line.project !== undefined ? { project: d.data.line.project } : {}),
+          ...(d.data.line.source !== undefined ? { source: d.data.line.source } : {}),
+          ...(detailDoc ? { detailDoc } : {}),
+        }
+      : { ...d.data.line, ...(detailDoc ? { detailDoc } : {}), ...(mergedNotes ? { notes: mergedNotes } : {}) }
+    const res = appendTodoLine(current.body, d.data.target.section, lineInput, path)
     if (!res.ok) return { ok: false, code: res.issue.code, message: res.issue.message, hint: res.issue.hint }
     body = res.body
   } else {

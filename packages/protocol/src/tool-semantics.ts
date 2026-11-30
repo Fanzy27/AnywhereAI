@@ -137,7 +137,7 @@ const NAME: Array<[RegExp, ToolCategory]> = [
   [/^(?:websearch|web_search|webSearch|search_web)$/i, 'web_search'],
   [/^(?:todowrite|todo_write|update_plan|todo_list|todolist|task_update|taskcreate|taskupdate|tasklist|write_todos)$/i, 'todo'],
   [/^(?:exitplanmode|exit_plan_mode|enterplanmode|enter_plan_mode|proposed_plan)$/i, 'plan'],
-  [/^(?:task|agent|subagent\.spawn|subagent_spawn|subagent_wait|subagent_prompt|spawn|spawn_agent|spawnAgent|collab\.\w+|delegate|delegate_task|agent_ask|agent_dispatch)$/i, 'subagent'],
+  [/^(?:task|agent|subagent\.spawn|subagent_spawn|subagent_wait|subagent_prompt|invoke_subagent|spawn|spawn_agent|spawnAgent|collab\.\w+|delegate|delegate_task|agent_ask|agent_dispatch)$/i, 'subagent'],
   [/^(?:askuserquestion|ask_user_question|request_user_input|user_input|user_questions)$/i, 'question'],
 ]
 
@@ -166,10 +166,10 @@ export function toolPaths(args: Record<string, unknown> | undefined, locations?:
   const push = (v: unknown): void => { const s = str(v); if (s !== undefined && !out.includes(s)) out.push(s) }
   for (const l of locations ?? []) push(l.path)
   if (args) {
-    for (const k of ['file_path', 'path', 'filePath', 'filepath', 'file', 'target_file', 'target_path', 'notebook_path', 'filename', 'fileName']) push(args[k])
-    for (const k of ['paths', 'files']) { const v = args[k]; if (Array.isArray(v)) for (const x of v) push(isObj(x) ? (x.path ?? x.file_path ?? x.file) : x) }
-    const edits = args.edits ?? args.changes ?? args.replacementChunks
-    if (Array.isArray(edits)) for (const e of edits) if (isObj(e)) push(e.path ?? e.file_path ?? e.file)
+    for (const k of ['file_path', 'path', 'filePath', 'filepath', 'file', 'target_file', 'target_path', 'notebook_path', 'filename', 'fileName', 'Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'File']) push(args[k])
+    for (const k of ['paths', 'files', 'Paths', 'Files']) { const v = args[k]; if (Array.isArray(v)) for (const x of v) push(isObj(x) ? (x.path ?? x.file_path ?? x.file ?? x.Path ?? x.TargetFile) : x) }
+    const edits = args.edits ?? args.changes ?? args.replacementChunks ?? args.ReplacementChunks
+    if (Array.isArray(edits)) for (const e of edits) if (isObj(e)) push(e.path ?? e.file_path ?? e.file ?? e.Path ?? e.TargetFile)
     // Extract file paths from Codex `*** Begin Patch` or standard unified diff headers
     const rawPatch = str(args.patch) ?? str(args.diff) ?? str(args.input)
     if (rawPatch !== undefined && (rawPatch.includes('*** Update File:') || rawPatch.includes('*** Add File:') || rawPatch.includes('+++ '))) {
@@ -201,7 +201,7 @@ export function classifyTool(name: string, input?: unknown, opts: ClassifyOption
 
   switch (category) {
     case 'shell': {
-      const raw = first(args, 'command', 'cmd', 'script') ?? (typeof input === 'string' && !input.trim().startsWith('{') ? input.trim() : undefined)
+      const raw = first(args, 'command', 'cmd', 'script', 'CommandLine', 'Command') ?? (typeof input === 'string' && !input.trim().startsWith('{') ? input.trim() : undefined)
       if (raw === undefined) return base
       const command = unwrapShell(raw)
       const intent = commandIntent(command)
@@ -209,23 +209,23 @@ export function classifyTool(name: string, input?: unknown, opts: ClassifyOption
       return { ...base, command, target: command, intent, label: intent === 'git' ? gitLabel(command) : INTENT_LABEL[intent], readOnly }
     }
     case 'read': case 'write': case 'edit': case 'notebook': case 'list': {
-      const target = paths[0] ?? first(args, 'dir', 'directory', 'folder')
+      const target = paths[0] ?? first(args, 'dir', 'directory', 'folder', 'DirectoryPath', 'SearchDirectory', 'SearchPath')
       return target !== undefined ? { ...base, target } : base
     }
     case 'search': case 'glob': {
-      const target = first(args, 'pattern', 'query', 'regex', 'glob', 'q')
+      const target = first(args, 'pattern', 'query', 'regex', 'glob', 'q', 'Query', 'Pattern', 'PatternForSearch')
       return target !== undefined ? { ...base, target } : base
     }
     case 'web_fetch': {
-      const target = first(args, 'url', 'uri')
+      const target = first(args, 'url', 'uri', 'Url', 'URL', 'Uri')
       return target !== undefined ? { ...base, target } : base
     }
     case 'web_search': {
-      const target = first(args, 'query', 'q', 'search_query')
+      const target = first(args, 'query', 'q', 'search_query', 'Query')
       return target !== undefined ? { ...base, target } : base
     }
     case 'subagent': {
-      const target = first(args, 'description', 'prompt', 'task', 'message', 'subagent_type')
+      const target = first(args, 'description', 'prompt', 'task', 'message', 'subagent_type', 'Role', 'Prompt', 'Description', 'Task')
       return target !== undefined ? { ...base, target: target.slice(0, 200) } : base
     }
     case 'mcp':
@@ -322,17 +322,17 @@ export function deriveDiffs(name: string, input: unknown): DerivedDiff[] {
   const out: DerivedDiff[] = []
   const pair = (o: Record<string, unknown>, p: string): void => {
     if (!p) return
-    const oldText = typeof o.old_string === 'string' ? o.old_string : typeof o.old_str === 'string' ? o.old_str : typeof o.oldText === 'string' ? o.oldText : typeof o.targetContent === 'string' ? o.targetContent : typeof o.search === 'string' ? o.search : undefined
-    const newText = typeof o.new_string === 'string' ? o.new_string : typeof o.new_str === 'string' ? o.new_str : typeof o.newText === 'string' ? o.newText : typeof o.replacementContent === 'string' ? o.replacementContent : typeof o.replace === 'string' ? o.replace : undefined
+    const oldText = typeof o.old_string === 'string' ? o.old_string : typeof o.old_str === 'string' ? o.old_str : typeof o.oldText === 'string' ? o.oldText : typeof o.targetContent === 'string' ? o.targetContent : typeof o.TargetContent === 'string' ? o.TargetContent : typeof o.Target === 'string' ? o.Target : typeof o.search === 'string' ? o.search : undefined
+    const newText = typeof o.new_string === 'string' ? o.new_string : typeof o.new_str === 'string' ? o.new_str : typeof o.newText === 'string' ? o.newText : typeof o.replacementContent === 'string' ? o.replacementContent : typeof o.ReplacementContent === 'string' ? o.ReplacementContent : typeof o.Replacement === 'string' ? o.Replacement : typeof o.replace === 'string' ? o.replace : undefined
     if (newText !== undefined) out.push({ path: p, oldText: oldText === undefined ? null : clip(oldText), newText: clip(newText) })
   }
-  const editList = args.edits ?? args.replacementChunks
+  const editList = args.edits ?? args.replacementChunks ?? args.ReplacementChunks
   if (Array.isArray(editList)) {
-    for (const e of editList) if (isObj(e)) pair(e, str(e.path) ?? str(e.file_path) ?? path)
+    for (const e of editList) if (isObj(e)) pair(e, str(e.path) ?? str(e.file_path) ?? str(e.Path) ?? str(e.TargetFile) ?? path)
   } else if (Array.isArray(args.changes)) {
     for (const c of args.changes) {
       if (!isObj(c)) continue
-      const cp = str(c.path) ?? str(c.file_path) ?? path
+      const cp = str(c.path) ?? str(c.file_path) ?? str(c.Path) ?? path
       if (typeof c.diff === 'string') out.push(...parsePatchToDiffs(c.diff, cp))
       else pair(c, cp)
     }
@@ -344,7 +344,7 @@ export function deriveDiffs(name: string, input: unknown): DerivedDiff[] {
     if (rawPatch) out.push(...parsePatchToDiffs(rawPatch, path || undefined))
   }
   if (out.length === 0 && sem.category === 'write' && path) {
-    const content = typeof args.content === 'string' ? args.content : typeof args.file_text === 'string' ? args.file_text : typeof args.text === 'string' ? args.text : typeof args.codeContent === 'string' ? args.codeContent : undefined
+    const content = typeof args.content === 'string' ? args.content : typeof args.Content === 'string' ? args.Content : typeof args.file_text === 'string' ? args.file_text : typeof args.text === 'string' ? args.text : typeof args.codeContent === 'string' ? args.codeContent : typeof args.CodeContent === 'string' ? args.CodeContent : undefined
     if (content !== undefined) out.push({ path, oldText: null, newText: clip(content) })
   }
   return out

@@ -4,7 +4,7 @@
  *  flight) is recorded as `unknown` and is NEVER re-sent automatically (dev-standards §4.7) - the caller must verify and use a new clientMessageId.
  */
 import { randomUUID, createHash } from 'node:crypto'
-import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl } from '@anywhereai/protocol'
+import { ProtocolError, QUEUE_LIMIT, LeaseTakenDetailsSchema, utf8ByteLength, LIMITS, isSuperAgentEligibleForMcp, toolArgs, toolPaths, type SessionMeta, type SessionQueueState, type DeliverParams, type DeliverResult, type NodeHello, type SessionEventDraft, type MethodName, type ParamsOf, type ResultOf, type Presence, type AgentCatalog, type AgentDecl, type ToolDecl } from '@anywhereai/protocol'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -20,6 +20,55 @@ import { resolveMonitorBot, MONITOR_BOT_NAME } from '../extract/worker.ts'
 import { resolveReporterBot, REPORTER_BOT_NAME } from '../reports/runner.ts'
 import { KeyedQueue } from '../util/sync.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
+
+const IMPORT_MAX_PAGES = 400
+const IMPORT_RPC_TIMEOUT_MS = 90_000
+
+const isAbsFilePath = (p: string): boolean =>
+  (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) && !p.includes('\0')
+
+function isRootPathStr(p: string | null | undefined): boolean {
+  if (!p) return true
+  const s = p.trim()
+  return s === '' || s === '/' || /^[A-Za-z]:[\\/]?$/.test(s)
+}
+
+function extractEventFilePaths(
+  events: ReadonlyArray<{ kind?: unknown; locations?: unknown; diff?: unknown; input?: unknown; payload?: unknown }>,
+  limit = 200,
+): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (raw: unknown): void => {
+    if (typeof raw !== 'string') return
+    const s = raw.trim()
+    if (!isAbsFilePath(s) || isRootPathStr(s) || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  for (const ev of events) {
+    if (out.length >= limit) break
+    const body = (ev.payload && typeof ev.payload === 'object' ? ev.payload : ev) as Record<string, unknown>
+    if (ev.kind === 'tool_call_started') {
+      if (Array.isArray(body['locations'])) {
+        for (const l of body['locations']) {
+          if (l && typeof l === 'object') add((l as Record<string, unknown>)['path'])
+        }
+      }
+      const args = toolArgs(body['input'])
+      if (args) {
+        for (const p of toolPaths(args)) add(p)
+      }
+    } else if (ev.kind === 'tool_call_ended') {
+      if (Array.isArray(body['diff'])) {
+        for (const d of body['diff']) {
+          if (d && typeof d === 'object') add((d as Record<string, unknown>)['path'])
+        }
+      }
+    }
+  }
+  return out.slice(0, limit)
+}
 
 /**
  * Agent kinds with exactly ONE permanent conversation: the built-in chief (`super`) and user-created Bots
@@ -877,7 +926,7 @@ export class Hub {
     agentId: string,
     cwds: Array<string | null | undefined>,
   ): Promise<{ project: { id: string; name: string; root_path: string }; matchedCwd: string } | undefined> {
-    const cleanCwds = [...new Set(cwds.map((c) => c?.trim()).filter((c): c is string => Boolean(c)))]
+    const cleanCwds = [...new Set(cwds.map((c) => c?.trim()).filter((c): c is string => Boolean(c) && !isRootPathStr(c)))]
     if (cleanCwds.length === 0) return undefined
     if (!(await this.isProjectAssignableAgent(deviceId, agentId))) return undefined
     const projects = (await this.db.query<{ id: string; name: string; root_path: string }>(
@@ -890,6 +939,466 @@ export class Hub {
       if (hit) return { project: hit, matchedCwd: cwd }
     }
     return undefined
+  }
+
+  /**
+   * Fallback project matching when an imported session's `cwd` is absent, generic (`defaultCwd`), or a parent
+   * folder of the project: counts which non-archived project owns a clear majority (`>= 60%`, unambiguous winner)
+   * of the absolute file paths touched by the session's tool calls.
+   */
+  private async matchProjectFromPaths(
+    deviceId: string,
+    agentId: string,
+    paths: readonly string[],
+  ): Promise<{ project: { id: string; name: string; root_path: string }; matchedCwd: string } | undefined> {
+    if (paths.length === 0) return undefined
+    if (!(await this.isProjectAssignableAgent(deviceId, agentId))) return undefined
+    const projects = (await this.db.query<{ id: string; name: string; root_path: string }>(
+      `SELECT id, name, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id`,
+      [deviceId],
+    )).rows
+    if (projects.length === 0) return undefined
+    const counts = new Map<string, { project: { id: string; name: string; root_path: string }; count: number }>()
+    let totalMatched = 0
+    for (const p of paths) {
+      const hit = pickDeepestProject(projects, p)
+      if (!hit) continue
+      totalMatched++
+      const cur = counts.get(hit.id)
+      if (cur) cur.count++
+      else counts.set(hit.id, { project: hit, count: 1 })
+    }
+    if (totalMatched === 0) return undefined
+    const ranked = [...counts.values()].sort((a, b) => b.count - a.count)
+    const top = ranked[0]!
+    const second = ranked[1]
+    if (second && second.count === top.count) return undefined
+    if (top.count / totalMatched < 0.6) return undefined
+    return { project: top.project, matchedCwd: top.project.root_path }
+  }
+
+  private async extractStoredEventFilePaths(sessionId: string): Promise<string[]> {
+    const rows = (await this.db.query<{ kind: string; payload: unknown }>(
+      `SELECT kind, payload
+         FROM session_events
+        WHERE session_id=$1 AND kind IN ('tool_call_started', 'tool_call_ended')
+        ORDER BY seq DESC
+        LIMIT 200`,
+      [sessionId],
+    )).rows
+    return extractEventFilePaths(rows, 200)
+  }
+
+  private async deviceDefaultCwd(deviceId: string): Promise<string | undefined> {
+    const dev = await this.auth.getDevice(deviceId)
+    const hello = dev?.node_hello as NodeHello | undefined
+    const raw = hello?.workspaceDefaults?.cwd ?? hello?.paths?.workspace?.path
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+  }
+
+  /**
+   * True when an external (`started_by = 'device'`) session is wedged in `state = 'running'` whose latest
+   * committed event came from its `import:<engineRef>` stream (e.g. an earlier multi-page import failed mid-turn).
+   */
+  isWedgedExternalImportRow(
+    row: Pick<SessionRow, 'started_by' | 'engine_ref' | 'state' | 'last_source'> | undefined,
+  ): boolean {
+    if (!row || row.started_by !== 'device' || !row.engine_ref || row.state !== 'running') return false
+    const streamId = row.last_source && typeof row.last_source === 'object' ? row.last_source.streamId : undefined
+    return streamId === `import:${row.engine_ref}`
+  }
+
+  private async hasOnlyImportEvents(sessionId: string, engineRef: string): Promise<boolean> {
+    const nonImport = await this.db.query<{ n: number }>(
+      `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
+      [sessionId, `import:${engineRef}`],
+    ).then((r) => r.rows.length > 0).catch(() => true)
+    return !nonImport
+  }
+
+  private async appendImportChunks(
+    deviceId: string,
+    sessionId: string,
+    drafts: SessionEventDraft[],
+  ): Promise<{ accepted: number; duplicates: number }> {
+    let accepted = 0
+    let duplicates = 0
+    const step = Math.min(LIMITS.maxBatchEvents, 300)
+    for (let offset = 0; offset < drafts.length; offset += step) {
+      const slice = drafts.slice(offset, offset + step)
+      if (slice.length === 0) continue
+      const res = await this.store.append(deviceId, sessionId, slice)
+      accepted += res.accepted
+      duplicates += res.duplicates
+    }
+    return { accepted, duplicates }
+  }
+
+  /**
+   * Inspect Postgres for any open root `tool_call_started` or active turn on a purely-imported external session.
+   * Returns open tool calls, whether the last root turn is unclosed, the max `source_seq` on `importStream`,
+   * and the latest historical `received_at` so synthetic closing events carry real timestamps and non-colliding
+   * `source: { streamId, seq: maxSourceSeq, index: 1..k }`.
+   */
+  private async inspectOpenImportState(
+    sessionId: string,
+    importStream: string,
+    fallbackAt: number,
+  ): Promise<{
+    openCalls: Array<{ callId: string; startedAt: number }>
+    openTurn: boolean
+    maxSourceSeq: number
+    lastReceivedAt: number
+  }> {
+    const rows = (await this.db.query<{
+      kind: string
+      agent_path: unknown
+      call_id: string | null
+      source_seq: string | number | null
+      received_at: string | number
+    }>(
+      `SELECT kind, agent_path, payload->>'callId' AS call_id, source_seq, received_at
+         FROM session_events
+        WHERE session_id=$1
+        ORDER BY seq ASC`,
+      [sessionId],
+    )).rows
+    const openCallMap = new Map<string, number>()
+    let openTurn = false
+    let maxSourceSeq = -1
+    let lastEventAt = 0
+    for (const r of rows) {
+      const at = Number(r.received_at)
+      if (Number.isFinite(at) && at > 0) lastEventAt = Math.max(lastEventAt, at)
+      if (r.source_seq !== null && r.source_seq !== undefined) {
+        const sq = Number(r.source_seq)
+        if (Number.isFinite(sq) && sq > maxSourceSeq) maxSourceSeq = sq
+      }
+      const isRoot = !Array.isArray(r.agent_path) || r.agent_path.length === 0
+      if (!isRoot) continue
+      if (r.kind === 'turn_started') {
+        openTurn = true
+      } else if (r.kind === 'turn_ended') {
+        openCallMap.clear()
+        openTurn = false
+      } else if (r.kind === 'tool_call_started' && r.call_id) {
+        openCallMap.set(r.call_id, Number.isFinite(at) && at > 0 ? at : (lastEventAt || fallbackAt))
+      } else if (r.kind === 'tool_call_ended' && r.call_id) {
+        openCallMap.delete(r.call_id)
+      }
+    }
+    return {
+      openCalls: [...openCallMap.entries()].map(([callId, startedAt]) => ({ callId, startedAt })),
+      openTurn,
+      maxSourceSeq,
+      lastReceivedAt: lastEventAt > 0 ? lastEventAt : fallbackAt,
+    }
+  }
+
+  /**
+   * Close any dangling root `tool_call_started` or `turn_started` remaining in an EOF tail buffer before appending
+   * to `SessionStore`. Protects against older device nodes, remote relays, or 400-page truncation ceilings.
+   */
+  private closeTailImportBuffer(
+    sessionId: string,
+    importStream: string,
+    events: SessionEventDraft[],
+    fallbackAt: number,
+  ): SessionEventDraft[] {
+    if (events.length === 0) return events
+    const openCallMap = new Map<string, number>()
+    let openTurn = false
+    let lastEventAt = 0
+    let lastSourceSeq = 0
+    for (const ev of events) {
+      if (typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0) {
+        lastEventAt = Math.max(lastEventAt, ev.receivedAt)
+      }
+      if (ev.source?.seq !== undefined && ev.source.seq > lastSourceSeq) {
+        lastSourceSeq = ev.source.seq
+      }
+      const isRoot = !Array.isArray(ev.agentPath) || ev.agentPath.length === 0
+      if (!isRoot) continue
+      if (ev.kind === 'turn_started') {
+        openTurn = true
+      } else if (ev.kind === 'turn_ended') {
+        openCallMap.clear()
+        openTurn = false
+      } else if (ev.kind === 'tool_call_started') {
+        const cid = (ev as { callId?: unknown }).callId
+        if (typeof cid === 'string' && cid) openCallMap.set(cid, ev.receivedAt ?? (lastEventAt || fallbackAt))
+      } else if (ev.kind === 'tool_call_ended') {
+        const cid = (ev as { callId?: unknown }).callId
+        if (typeof cid === 'string' && cid) openCallMap.delete(cid)
+      }
+    }
+    if (openCallMap.size === 0 && !openTurn) return events
+    const lastAt = lastEventAt > 0 ? lastEventAt : fallbackAt
+    const out = events.slice()
+    let syntheticIdx = 1
+    for (const [callId, startedAt] of openCallMap) {
+      out.push({
+        kind: 'tool_call_ended',
+        callId,
+        result: 'ok',
+        sessionId,
+        agentPath: [],
+        receivedAt: Math.max(lastAt, startedAt),
+        source: { streamId: importStream, seq: lastSourceSeq, index: syntheticIdx++ },
+      } as unknown as SessionEventDraft)
+    }
+    if (openTurn) {
+      out.push({
+        kind: 'turn_ended',
+        outcome: { kind: 'completed' },
+        sessionId,
+        agentPath: [],
+        receivedAt: lastAt,
+        source: { streamId: importStream, seq: lastSourceSeq, index: syntheticIdx++ },
+      } as unknown as SessionEventDraft)
+    }
+    return out
+  }
+
+  /**
+   * Self-heal an already-wedged imported external session in Postgres whose last committed events came solely
+   * from `import:<engineRef>` and left `turn_active = true` / `state = 'running'`. Uses `source.index >= 1` on
+   * `maxSourceSeq` so it never collides with future real `index: 0` events or shifts `afterSourceSeq`.
+   */
+  private async healOpenImportTurnIfNeeded(
+    deviceId: string,
+    sessionId: string,
+    importStream: string,
+  ): Promise<number> {
+    const row = await this.store.getRow(sessionId)
+    if (!row || row.started_by !== 'device' || !row.engine_ref || row.state === 'archived') return 0
+    if (!row.turn_active && row.state !== 'running') return 0
+    if (!(await this.hasOnlyImportEvents(sessionId, row.engine_ref))) return 0
+    const state = await this.inspectOpenImportState(sessionId, importStream, row.last_at)
+    if (!state.openTurn && state.openCalls.length === 0 && !row.turn_active) return 0
+    const baseSeq = Math.max(0, state.maxSourceSeq)
+    const closing: SessionEventDraft[] = []
+    let idx = 1
+    for (const oc of state.openCalls) {
+      closing.push({
+        kind: 'tool_call_ended',
+        callId: oc.callId,
+        result: 'ok',
+        sessionId,
+        agentPath: [],
+        receivedAt: Math.max(state.lastReceivedAt, oc.startedAt),
+        source: { streamId: importStream, seq: baseSeq, index: idx++ },
+      } as unknown as SessionEventDraft)
+    }
+    if (state.openTurn || row.turn_active) {
+      closing.push({
+        kind: 'turn_ended',
+        outcome: { kind: 'completed' },
+        sessionId,
+        agentPath: [],
+        receivedAt: state.lastReceivedAt,
+        source: { streamId: importStream, seq: baseSeq, index: idx++ },
+      } as unknown as SessionEventDraft)
+    }
+    if (closing.length === 0) return 0
+    const appended = await this.appendImportChunks(deviceId, sessionId, closing)
+    return appended.accepted
+  }
+
+  /**
+   * Apply authoritative imported metadata (`cwd`, `title`) and auto-match the session to a Project on `deviceId`.
+   * Checks fresh imported cwds BEFORE any stale `defaultCwd` stored by `openSession`, and falls back to matching
+   * touched file paths from imported tool calls when `cwd` is missing, generic, or a parent directory.
+   */
+  private async applyImportedMetaAndProject(opts: {
+    deviceId: string
+    sessionId: string
+    agentId: string
+    latestCwd?: string | undefined
+    inputCwd?: string | undefined
+    latestTitle?: string | undefined
+    touchedPaths?: readonly string[] | undefined
+  }): Promise<SessionMeta | undefined> {
+    const row = await this.store.getRow(opts.sessionId)
+    if (!row || row.state === 'archived') return undefined
+    const defaultCwd = await this.deviceDefaultCwd(opts.deviceId)
+    const curCwdIsGeneric = !row.cwd || isRootPathStr(row.cwd) || (defaultCwd !== undefined && row.cwd === defaultCwd)
+    const freshCwds = [opts.latestCwd, opts.inputCwd]
+      .map((c) => c?.trim())
+      .filter((c): c is string => Boolean(c) && !isRootPathStr(c))
+    const bestNonDefaultFreshCwd = freshCwds.find((c) => c !== defaultCwd) ?? freshCwds[0]
+    const needsTitle = Boolean(
+      opts.latestTitle
+      && opts.latestTitle.trim()
+      && opts.latestTitle.trim() !== '(untitled)'
+      && (row.title_source === 'default' || row.title_source === 'auto'),
+    )
+    const canAutoProject = (row.project_id ?? null) === null
+      && (row.project_pin ?? 'auto') === 'auto'
+      && row.no_project !== true
+
+    let matched: { project: { id: string; name: string; root_path: string }; matchedCwd: string } | undefined
+    let matchedViaPaths = false
+    if (canAutoProject) {
+      // Try fresh authoritative cwds BEFORE stale DB cwd so a defaultCwd never shadows a real workspace dir.
+      matched = await this.matchProjectOnDevice(opts.deviceId, opts.agentId, [...freshCwds, row.cwd])
+      if (!matched) {
+        const paths = opts.touchedPaths && opts.touchedPaths.length > 0
+          ? opts.touchedPaths
+          : await this.extractStoredEventFilePaths(opts.sessionId)
+        if (paths.length > 0) {
+          matched = await this.matchProjectFromPaths(opts.deviceId, opts.agentId, paths)
+          if (matched) matchedViaPaths = true
+        }
+      }
+    }
+
+    let nextCwd: string | undefined
+    let projectOverride: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' } | undefined
+    if (matched) {
+      const currentMatches = row.cwd ? Boolean(pickDeepestProject([matched.project], row.cwd)) : false
+      if (!currentMatches) {
+        if (!matchedViaPaths || curCwdIsGeneric) {
+          nextCwd = matched.matchedCwd
+        } else {
+          // Keep the session's genuine parent cwd while pinning it to the matched sub-project.
+          projectOverride = { projectId: matched.project.id, pin: 'manual' }
+        }
+      }
+    } else if (curCwdIsGeneric && bestNonDefaultFreshCwd && bestNonDefaultFreshCwd !== row.cwd) {
+      nextCwd = bestNonDefaultFreshCwd
+    }
+
+    const willChangeCwd = Boolean(nextCwd && nextCwd !== row.cwd)
+    const willMatchProject = Boolean(matched)
+    if (!willChangeCwd && !needsTitle && !willMatchProject) {
+      return this.store.getMeta(opts.sessionId)
+    }
+
+    const curMeta = (await this.store.getMeta(opts.sessionId))!
+    return this.store.upsertSession(
+      opts.deviceId,
+      {
+        ...curMeta,
+        ...(willChangeCwd && nextCwd ? { cwd: nextCwd } : {}),
+        ...(needsTitle && opts.latestTitle ? { title: opts.latestTitle.trim().slice(0, 500), titleSource: 'engine' as const } : {}),
+      },
+      undefined,
+      undefined,
+      projectOverride,
+    )
+  }
+
+  /**
+   * Background self-heal pass executed on device connect (`core.hello`):
+   * 1. Resumes & un-wedges any imported external sessions stuck in `state = 'running'` from earlier interrupted imports.
+   * 2. Links already-imported unassigned external sessions (`project_id IS NULL, project_pin = 'auto'`) to matching
+   *    active projects on the device using their stored `cwd`, on-disk `node.session.discover` cwds, or touched file paths.
+   */
+  async reconcileExternalSessionsOnConnect(deviceId: string): Promise<void> {
+    if (this.shuttingDown || !this.isOnline(deviceId)) return
+    try {
+      // Pass A: un-wedge imported sessions left running mid-turn
+      const wedged = (await this.db.query<{ id: string }>(
+        `SELECT id
+           FROM sessions
+          WHERE device_id=$1
+            AND started_by='device'
+            AND engine_ref IS NOT NULL
+            AND state='running'
+            AND last_source->>'streamId' = ('import:' || engine_ref)
+          ORDER BY last_at DESC
+          LIMIT 50`,
+        [deviceId],
+      )).rows
+      for (const w of wedged) {
+        this.enqueueExternalAutoImport(w.id, deviceId)
+      }
+
+      // Pass B: auto-match unassigned external sessions when the device has active projects
+      const projects = (await this.db.query<{ id: string; name: string; root_path: string }>(
+        `SELECT id, name, root_path FROM projects WHERE device_id=$1 AND status <> 'archived' ORDER BY id`,
+        [deviceId],
+      )).rows
+      if (projects.length === 0) return
+
+      const unassigned = (await this.db.query<SessionRow>(
+        `SELECT id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id,
+                queued_count, privacy, kind, parent_session_id, no_project, permission_mode, worker, turn_count, turn_active,
+                last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at,
+                last_turn_reason, last_preview, plan_mode, mode_id, available_modes, commands, project_id, project_pin
+           FROM sessions
+          WHERE device_id=$1
+            AND started_by='device'
+            AND kind='normal'
+            AND worker=false
+            AND state <> 'archived'
+            AND project_id IS NULL
+            AND project_pin='auto'
+            AND no_project=false
+          ORDER BY last_at DESC
+          LIMIT 200`,
+        [deviceId],
+      )).rows
+      if (unassigned.length === 0) return
+
+      const touchedProjects = new Set<string>()
+      const stillUnmatched: SessionRow[] = []
+
+      for (const row of unassigned) {
+        if (row.cwd && pickDeepestProject(projects, row.cwd)) {
+          const updated = await this.applyImportedMetaAndProject({
+            deviceId,
+            sessionId: row.id,
+            agentId: row.agent_id,
+            latestCwd: row.cwd,
+          }).catch(() => undefined)
+          if (updated?.projectId) {
+            touchedProjects.add(updated.projectId)
+            this.fanout.publish(updated.id, { type: 'meta', session: updated })
+            continue
+          }
+        }
+        stillUnmatched.push(row)
+      }
+
+      if (stillUnmatched.length > 0 && !this.shuttingDown && this.isOnline(deviceId)) {
+        const discoveredByRef = new Map<string, { cwd?: string; title?: string }>()
+        const disc = await this.callDevice(deviceId, 'node.session.discover', { limit: 200 }, 20_000).catch(() => undefined)
+        for (const item of disc?.sessions ?? []) {
+          if (item.cwd || item.title) {
+            discoveredByRef.set(`${item.agentId}\u0000${item.engineRef}`, {
+              ...(item.cwd ? { cwd: item.cwd } : {}),
+              ...(item.title ? { title: item.title } : {}),
+            })
+          }
+        }
+        for (const row of stillUnmatched) {
+          if (this.shuttingDown) break
+          const found = row.engine_ref ? discoveredByRef.get(`${row.agent_id}\u0000${row.engine_ref}`) : undefined
+          const updated = await this.applyImportedMetaAndProject({
+            deviceId,
+            sessionId: row.id,
+            agentId: row.agent_id,
+            ...(found?.cwd ? { latestCwd: found.cwd } : {}),
+            ...(found?.title ? { latestTitle: found.title } : {}),
+          }).catch(() => undefined)
+          if (updated?.projectId) {
+            touchedProjects.add(updated.projectId)
+            this.fanout.publish(updated.id, { type: 'meta', session: updated })
+          }
+        }
+      }
+
+      if (touchedProjects.size > 0) {
+        const at = Date.now()
+        for (const projectId of touchedProjects) {
+          this.fanout.publishGlobal({ type: 'project_updated', projectId, at })
+        }
+      }
+    } catch (err) {
+      this.log.warn({ deviceId, err: err instanceof Error ? err.message : String(err) }, 'external session reconnect reconciliation failed')
+    }
   }
 
   async discoverExternalSessions(
@@ -973,6 +1482,7 @@ export class Hub {
     }
 
     const sessionId = newId('ses')
+    const importStream = `import:${input.engineRef}`
     // Pull page 1 FIRST so we obtain authoritative cwd/title/model AND let Codex Desktop mirror copy the thread
     // into the CLI's active CODEX_HOME before `openSession` calls `thread/resume`.
     const firstPage = await this.callDevice(
@@ -987,13 +1497,16 @@ export class Hub {
         maxEvents: 300,
         maxBytes: 550_000,
       },
-      45_000,
+      IMPORT_RPC_TIMEOUT_MS,
     )
 
     const permissionMode = input.permissionMode ?? 'write'
-    const effectiveCwd = firstPage.cwd?.trim() || input.cwd?.trim() || undefined
-    const preMatch = await this.matchProjectOnDevice(input.deviceId, input.agentId, [effectiveCwd, input.cwd])
-    const openCwd = preMatch?.matchedCwd ?? effectiveCwd
+    const firstPageCwd = firstPage.cwd?.trim() || undefined
+    const inputCwd = input.cwd?.trim() || undefined
+    const firstPagePaths = extractEventFilePaths(firstPage.events as SessionEventDraft[], 200)
+    const preMatch = (await this.matchProjectOnDevice(input.deviceId, input.agentId, [firstPageCwd, inputCwd]))
+      ?? (await this.matchProjectFromPaths(input.deviceId, input.agentId, firstPagePaths))
+    const openCwd = preMatch?.matchedCwd ?? firstPageCwd ?? inputCwd
     const opened = await this.openSession({
       deviceId: input.deviceId,
       agentId: input.agentId,
@@ -1013,18 +1526,44 @@ export class Hub {
     let duplicates = 0
     let truncated = firstPage.truncated
     let page = firstPage
-    let lateCwd: string | undefined
+    let latestCwd: string | undefined = firstPageCwd
+    let latestTitle: string | undefined = firstPage.title?.trim() || undefined
+    const collectedPaths = new Set<string>(firstPagePaths)
+    // Turn-boundary-atomic buffer: never commit an unclosed mid-turn slice while more pages are pending,
+    // so a transient page failure or slow RPC can never wedge the imported session in `state = 'running'`.
+    let pending: SessionEventDraft[] = []
+    let reachedEof = false
 
-    for (let i = 0; i < 100; i++) {
-      if (page.cwd?.trim() && !lateCwd) lateCwd = page.cwd.trim()
+    for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
+      if (page.cwd?.trim() && !isRootPathStr(page.cwd)) latestCwd = page.cwd.trim()
+      if (page.title?.trim() && page.title.trim() !== '(untitled)') latestTitle = page.title.trim()
       if (page.events.length > 0) {
-        const appended = await this.store.append(input.deviceId, opened.session.id, page.events as SessionEventDraft[])
-        importedEvents += appended.accepted
-        duplicates += appended.duplicates
+        const drafts = page.events as SessionEventDraft[]
+        if (collectedPaths.size < 200) {
+          for (const p of extractEventFilePaths(drafts, 200 - collectedPaths.size)) collectedPaths.add(p)
+        }
+        pending.push(...drafts)
       }
       if (!page.hasMore) {
         truncated = firstPage.truncated && !firstPage.hasMore
+        reachedEof = true
         break
+      }
+      // Flush only completed turns (up through the latest root `turn_ended`).
+      let lastTurnEnd = -1
+      for (let j = pending.length - 1; j >= 0; j--) {
+        const ev = pending[j]!
+        if (ev.kind === 'turn_ended' && (!Array.isArray(ev.agentPath) || ev.agentPath.length === 0)) {
+          lastTurnEnd = j
+          break
+        }
+      }
+      if (lastTurnEnd >= 0) {
+        const toFlush = pending.slice(0, lastTurnEnd + 1)
+        pending = pending.slice(lastTurnEnd + 1)
+        const appended = await this.appendImportChunks(input.deviceId, opened.session.id, toFlush)
+        importedEvents += appended.accepted
+        duplicates += appended.duplicates
       }
       truncated = true
       page = await this.callDevice(
@@ -1040,15 +1579,30 @@ export class Hub {
           maxEvents: 300,
           maxBytes: 550_000,
         },
-        45_000,
+        IMPORT_RPC_TIMEOUT_MS,
       )
     }
 
-    // If page 1 lacked cwd (or project wasn't matched yet) and a later page revealed a cwd, persist & auto-match it.
-    let currentMeta = (await this.store.getMeta(opened.session.id)) ?? opened.session
-    if (!currentMeta.projectId && !currentMeta.noProject && (currentMeta.projectPin ?? 'auto') === 'auto' && lateCwd && !currentMeta.cwd) {
-      currentMeta = await this.store.upsertSession(input.deviceId, { ...currentMeta, cwd: lateCwd })
+    if (pending.length > 0) {
+      const finalBatch = this.closeTailImportBuffer(opened.session.id, importStream, pending, Date.now())
+      const appended = await this.appendImportChunks(input.deviceId, opened.session.id, finalBatch)
+      importedEvents += appended.accepted
+      duplicates += appended.duplicates
     }
+    if (!reachedEof || importedEvents > 0) {
+      importedEvents += await this.healOpenImportTurnIfNeeded(input.deviceId, opened.session.id, importStream)
+    }
+
+    // Repair cwd (e.g. if openSession fell back to defaultCwd) and auto-match project from cwd or touched paths.
+    const currentMeta = (await this.applyImportedMetaAndProject({
+      deviceId: input.deviceId,
+      sessionId: opened.session.id,
+      agentId: input.agentId,
+      latestCwd,
+      inputCwd,
+      latestTitle,
+      touchedPaths: [...collectedPaths],
+    })) ?? (await this.store.getMeta(opened.session.id)) ?? opened.session
 
     // Extract complete per-turn digests, rolling summary, topics, and FTS index for Super Agent / Project Board before returning.
     const digest = this.digest?.extractImportedSession
@@ -1098,13 +1652,11 @@ export class Hub {
       try {
         if (this.shuttingDown || !this.isOnline(deviceId)) return
         const row = await this.store.getRow(sessionId)
-        if (!row || row.state !== 'idle' || !row.engine_ref || row.device_id !== deviceId) return
+        if (!row || !row.engine_ref || row.device_id !== deviceId) return
+        const wedged = this.isWedgedExternalImportRow(row)
+        if (row.state !== 'idle' && !wedged) return
         if (row.last_seq > 0) {
-          const nonImport = await this.db.query<{ n: number }>(
-            `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
-            [sessionId, `import:${row.engine_ref}`],
-          ).then((r) => r.rows.length > 0).catch(() => true)
-          if (nonImport) return
+          if (!(await this.hasOnlyImportEvents(sessionId, row.engine_ref))) return
         }
         let task = this.externalCatchupInFlight.get(sessionId)
         if (!task) {
@@ -1142,26 +1694,28 @@ export class Hub {
       opts.prefetch
       || meta.startedBy !== 'device'
       || !meta.engineRef
-      || meta.state !== 'idle'
       || !meta.deviceId
       || !this.isOnline(meta.deviceId)
     ) {
       return snap
     }
+    let wedged = false
+    if (meta.state !== 'idle') {
+      if (meta.state !== 'running') return snap
+      const row = await this.store.getRow(sessionId)
+      if (!this.isWedgedExternalImportRow(row)) return snap
+      wedged = true
+    }
     const now = Date.now()
     const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
     const isEmpty = snap.events.length === 0
-    const cooldownMs = isEmpty ? 3_000 : 30_000
-    if (now - lastTry < cooldownMs) return snap
+    const cooldownMs = wedged ? 0 : isEmpty ? 3_000 : 30_000
+    if (cooldownMs > 0 && now - lastTry < cooldownMs) return snap
 
     if (!isEmpty) {
       // Only auto-catch-up non-empty sessions when every stored event came from `import:<engineRef>`
       // (avoids duplicating live turns emitted under a separate `source_stream`).
-      const nonImport = await this.db.query<{ n: number }>(
-        `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
-        [sessionId, `import:${meta.engineRef}`],
-      ).then((r) => r.rows.length > 0).catch(() => true)
-      if (nonImport) return snap
+      if (!(await this.hasOnlyImportEvents(sessionId, meta.engineRef))) return snap
     }
 
     let task = this.externalCatchupInFlight.get(sessionId)
@@ -1208,6 +1762,10 @@ export class Hub {
 
     const prevProjectId = s.project_id ?? null
     const importStream = `import:${s.engine_ref}`
+    const wasWedged = this.isWedgedExternalImportRow(s)
+    const wedgedPreState = wasWedged
+      ? await this.inspectOpenImportState(sessionId, importStream, s.last_at)
+      : undefined
     const maxRow = (await this.db.query<{ max_seq: string | number | null }>(
       `SELECT MAX(source_seq) AS max_seq FROM session_events WHERE session_id=$1 AND source_stream=$2`,
       [sessionId, importStream],
@@ -1218,8 +1776,10 @@ export class Hub {
     let truncated = false
     let latestTitle: string | undefined
     let latestCwd: string | undefined
+    const collectedPaths = new Set<string>()
+    let pending: SessionEventDraft[] = []
 
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
       const page = await this.callDevice(
         s.device_id,
         'node.session.import_history',
@@ -1227,55 +1787,94 @@ export class Hub {
           agentId: s.agent_id,
           engineRef: s.engine_ref,
           sessionId,
-          ...(s.cwd || opts.cwd ? { cwd: s.cwd ?? opts.cwd } : {}),
+          ...(opts.cwd || s.cwd ? { cwd: opts.cwd ?? s.cwd ?? undefined } : {}),
           ...(opts.sourceStore ? { sourceStore: opts.sourceStore } : {}),
           ...(afterSourceSeq !== undefined ? { afterSourceSeq } : {}),
           maxEvents: 300,
           maxBytes: 550_000,
         },
-        45_000,
+        IMPORT_RPC_TIMEOUT_MS,
       )
-      if (page.title) latestTitle = page.title
-      if (page.cwd?.trim()) latestCwd = page.cwd.trim()
+      if (page.title?.trim() && page.title.trim() !== '(untitled)') latestTitle = page.title.trim()
+      if (page.cwd?.trim() && !isRootPathStr(page.cwd)) latestCwd = page.cwd.trim()
       if (page.events.length > 0) {
-        const appended = await this.store.append(s.device_id, sessionId, page.events as SessionEventDraft[])
-        importedEvents += appended.accepted
-        duplicates += appended.duplicates
+        const drafts = page.events as SessionEventDraft[]
+        if (collectedPaths.size < 200) {
+          for (const p of extractEventFilePaths(drafts, 200 - collectedPaths.size)) collectedPaths.add(p)
+        }
+        pending.push(...drafts)
       }
       if (!page.hasMore) {
         truncated = page.truncated
         break
       }
+      // Flush only up through the latest completed root `turn_ended` while more pages remain.
+      let lastTurnEnd = -1
+      for (let j = pending.length - 1; j >= 0; j--) {
+        const ev = pending[j]!
+        if (ev.kind === 'turn_ended' && (!Array.isArray(ev.agentPath) || ev.agentPath.length === 0)) {
+          lastTurnEnd = j
+          break
+        }
+      }
+      if (lastTurnEnd >= 0) {
+        const toFlush = pending.slice(0, lastTurnEnd + 1)
+        pending = pending.slice(lastTurnEnd + 1)
+        const appended = await this.appendImportChunks(s.device_id, sessionId, toFlush)
+        importedEvents += appended.accepted
+        duplicates += appended.duplicates
+      }
       truncated = true
       afterSourceSeq = page.nextSourceSeq
     }
 
-    const candidateCwd = s.cwd ?? latestCwd ?? opts.cwd?.trim()
-    const needsCwd = Boolean(!s.cwd && candidateCwd)
-    const needsTitle = Boolean(latestTitle && (s.title_source === 'default' || s.title_source === 'auto'))
-    const canAutoProject = prevProjectId === null && (s.project_pin ?? 'auto') === 'auto' && s.no_project !== true && Boolean(candidateCwd || opts.cwd?.trim())
-    if (needsTitle || needsCwd || canAutoProject) {
-      const matched = canAutoProject ? await this.matchProjectOnDevice(s.device_id, s.agent_id, [candidateCwd, opts.cwd]) : undefined
-      let projectOverride: { projectId: string | null; pin: 'auto' | 'manual' | 'detached' } | undefined
-      if (matched) {
-        const directMatch = candidateCwd ? pickDeepestProject([matched.project], candidateCwd) : undefined
-        if (!directMatch) {
-          projectOverride = { projectId: matched.project.id, pin: 'manual' }
+    // If this session was previously wedged mid-turn (e.g. from an earlier interrupted import or importer switch),
+    // close any previously-open DB tool calls that aren't closed by the incoming batch BEFORE appending the rest.
+    if (wedgedPreState && wedgedPreState.openCalls.length > 0 && pending.length > 0) {
+      const closedInPending = new Set<string>()
+      for (const ev of pending) {
+        if (ev.kind === 'tool_call_ended') {
+          const cid = (ev as { callId?: unknown }).callId
+          if (typeof cid === 'string' && cid) closedInPending.add(cid)
         }
       }
-      const curMeta = (await this.store.getMeta(sessionId))!
-      await this.store.upsertSession(
-        s.device_id,
-        {
-          ...curMeta,
-          ...(needsCwd && candidateCwd ? { cwd: candidateCwd } : {}),
-          ...(needsTitle && latestTitle ? { title: latestTitle.slice(0, 500), titleSource: 'engine' as const } : {}),
-        },
-        undefined,
-        undefined,
-        projectOverride,
-      )
+      const unclosedPre = wedgedPreState.openCalls.filter((c) => !closedInPending.has(c.callId))
+      if (unclosedPre.length > 0) {
+        const baseSeq = Math.max(0, wedgedPreState.maxSourceSeq)
+        const repairDrafts: SessionEventDraft[] = unclosedPre.map((c, idx) => ({
+          kind: 'tool_call_ended',
+          callId: c.callId,
+          result: 'ok',
+          sessionId,
+          agentPath: [],
+          receivedAt: Math.max(wedgedPreState.lastReceivedAt, c.startedAt),
+          source: { streamId: importStream, seq: baseSeq, index: idx + 1 },
+        } as unknown as SessionEventDraft))
+        const repaired = await this.appendImportChunks(s.device_id, sessionId, repairDrafts)
+        importedEvents += repaired.accepted
+        duplicates += repaired.duplicates
+      }
     }
+
+    if (pending.length > 0) {
+      const finalBatch = this.closeTailImportBuffer(sessionId, importStream, pending, s.last_at)
+      const appended = await this.appendImportChunks(s.device_id, sessionId, finalBatch)
+      importedEvents += appended.accepted
+      duplicates += appended.duplicates
+    }
+
+    // Guarantee a purely-imported external session can never stay wedged in `state = 'running'` at EOF.
+    importedEvents += await this.healOpenImportTurnIfNeeded(s.device_id, sessionId, importStream)
+
+    await this.applyImportedMetaAndProject({
+      deviceId: s.device_id,
+      sessionId,
+      agentId: s.agent_id,
+      latestCwd,
+      inputCwd: opts.cwd,
+      latestTitle,
+      touchedPaths: [...collectedPaths],
+    })
 
     // Ensure Super Agent digest entries, rolling_summary, topics, and head.project_id are up to date after sync.
     const digest = this.digest?.extractImportedSession

@@ -26,7 +26,7 @@ import { createAcpAdapter } from '../src/adapters/acp.ts'
 import type { AgentAdapter, AdapterSession } from '../src/adapters/types.ts'
 import { DeviceNode } from '../src/node.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
-import { parseResult } from '@anywhereai/protocol'
+import { LIMITS, parseResult, utf8ByteLength } from '@anywhereai/protocol'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
 async function initFakeCodexStateDb(codexHome: string) {
@@ -694,6 +694,279 @@ test('DiscoveryBaselineStore handles remote clock skew and manual import promoti
     assert.equal(tick2.toSync.length, 1)
     assert.equal(tick2.toSync[0]!.engineRef, 'r1')
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('importAntigravityTranscript extracts cwd from conversation_summaries.db (skipping file:///), supports PascalCase tool args, bounds huge diffs, and closes dangling tools/turns', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'aa-agy-cwd-bounds-'))
+  try {
+    const storeDir = join(home, '.gemini', 'antigravity')
+    const convId = '22222222-2222-4222-8222-222222222222'
+    const logsDir = join(storeDir, 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logsDir, { recursive: true })
+
+    const { DatabaseSync } = (await import('node:sqlite')) as {
+      DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...a: unknown[]): unknown }; close(): void }
+    }
+    const db = new DatabaseSync(join(storeDir, 'conversation_summaries.db'))
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER
+      );
+    `)
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, '', 0)`).run(
+      convId,
+      'Refactor chat CSS',
+      'Refactor chat CSS',
+      12,
+      '2026-11-30 07:47:31+00:00',
+      JSON.stringify(['file:///', 'file:///Users/dev/my-app']),
+    )
+    db.close()
+
+    const hugeFileBody = '/* css line */\n'.repeat(30_000) // ~450 KB
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl')
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          created_at: '2026-11-29T17:28:32Z',
+          content: '<USER_REQUEST>Update chat stylesheet</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-29T17:28:40Z',
+          model: 'gemini-4-neon',
+          tool_calls: [
+            {
+              id: 'agy-edit-1',
+              name: 'edit_file',
+              args: {
+                Path: '/Users/dev/my-app/src/chat.css',
+                Target: '.old { color: red; }',
+                Replacement: '.new { color: green; }',
+              },
+            },
+            {
+              id: 'agy-dangling-turn1',
+              name: 'run_command',
+              args: { CommandLine: 'npm test' },
+            },
+          ],
+        }),
+        // Only one GENERIC result returns before next user turn — agy-dangling-turn1 stays open!
+        JSON.stringify({
+          source: 'MODEL',
+          type: 'GENERIC',
+          created_at: '2026-11-29T17:28:45Z',
+          content: 'Made 1 replacement in /Users/dev/my-app/src/chat.css',
+        }),
+        JSON.stringify({
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          created_at: '2026-11-29T17:30:00Z',
+          content: '<USER_REQUEST>Write generated bundle</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-29T17:30:10Z',
+          tool_calls: [
+            {
+              id: 'agy-write-huge',
+              name: 'write_file',
+              args: {
+                Path: '/Users/dev/my-app/dist/bundle.css',
+                Content: hugeFileBody,
+              },
+            },
+          ],
+        }),
+        // EOF without GENERIC response or explicit turn_ended!
+      ].join('\n'),
+    )
+
+    const batch = importAntigravityTranscript(transcriptFile, { sessionId: 'ses_agy_test', engineRef: convId })
+    assert.equal(batch.cwd, '/Users/dev/my-app', 'must extract concrete workspace cwd and skip file:///')
+    assert.equal(batch.title, 'Refactor chat CSS')
+    assert.equal(batch.hasMore, false)
+
+    const wireCheck = parseResult('node.session.import_history', batch)
+    assert.equal(wireCheck.ok, true, JSON.stringify(wireCheck))
+
+    const starts = batch.events.filter((e) => e.kind === 'tool_call_started')
+    const ends = batch.events.filter((e) => e.kind === 'tool_call_ended')
+    assert.equal(starts.length, 3)
+    assert.equal(ends.length, 3, 'every dangling tool_call_started must get a paired tool_call_ended')
+
+    const editStart = starts.find((e) => (e as { callId: string }).callId === 'agy-edit-1') as { locations?: Array<{ path: string }> }
+    assert.deepEqual(editStart.locations, [{ path: '/Users/dev/my-app/src/chat.css' }])
+    const editEnd = ends.find((e) => (e as { callId: string }).callId === 'agy-edit-1') as { diff?: Array<{ path: string; oldText: string | null; newText: string }> }
+    assert.equal(editEnd.diff?.[0]?.path, '/Users/dev/my-app/src/chat.css')
+    assert.equal(editEnd.diff?.[0]?.oldText, '.old { color: red; }')
+    assert.equal(editEnd.diff?.[0]?.newText, '.new { color: green; }')
+
+    const hugeEnd = ends.find((e) => (e as { callId: string }).callId === 'agy-write-huge')!
+    assert.ok(utf8ByteLength(JSON.stringify(hugeEnd)) < 350_000, 'huge write_file diff must stay well below 1 MiB WebSocket frame limit')
+
+    const turnStarts = batch.events.filter((e) => e.kind === 'turn_started')
+    const turnEnds = batch.events.filter((e) => e.kind === 'turn_ended')
+    assert.equal(turnStarts.length, 2)
+    assert.equal(turnEnds.length, 2, 'all turns including EOF open turn must be closed')
+    assert.equal(turnEnds[1]!.receivedAt, Date.parse('2026-11-29T17:30:10Z'), 'EOF closing turn_ended must keep historical timestamp')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('discoverExternalSessions keeps authoritative on-disk cwd over generic acp-rpc cwd, and ACP loadHistory bounds >1 MiB diffs and closes unclosed tools', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aa-acp-cwd-diff-'))
+  const home = join(dir, 'home')
+  const stateDir = join(dir, 'state')
+  const workDir = join(dir, 'work')
+  const storeDir = join(home, '.gemini', 'antigravity')
+  const convId = '33333333-3333-4333-8333-333333333333'
+  mkdirSync(join(storeDir, 'conversations'), { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(storeDir, 'conversations', `${convId}.db`), '')
+
+  const { DatabaseSync } = (await import('node:sqlite')) as {
+    DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...a: unknown[]): unknown }; close(): void }
+  }
+  const db = new DatabaseSync(join(storeDir, 'conversation_summaries.db'))
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT,
+      preview TEXT,
+      step_count INTEGER,
+      last_modified_time TEXT,
+      workspace_uris TEXT,
+      parent_conversation_id TEXT,
+      nesting_depth INTEGER
+    );
+  `)
+  db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, '', 0)`).run(
+    convId,
+    'Antigravity DB-only Chat',
+    'Antigravity DB-only Chat',
+    5,
+    '2026-11-30 07:00:00+00:00',
+    JSON.stringify(['file:///Users/dev/project-alpha']),
+  )
+  db.close()
+
+  const script = join(dir, 'fake-acp-huge.mjs')
+  writeFileSync(script, `
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+rl.on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {}, close: {} } } } })
+    return
+  }
+  if (msg.method === 'session/list') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { sessions: [{ sessionId: ${JSON.stringify(convId)}, title: 'Antigravity DB-only Chat', cwd: '/' }] } })
+    return
+  }
+  if (msg.method === 'session/load') {
+    const sid = msg.params.sessionId
+    const notify = (update) => write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update } })
+    notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Apply huge refactor' } })
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'huge-diff-call',
+      title: 'edit_file',
+      kind: 'edit',
+      status: 'completed',
+      content: [{ type: 'diff', path: '/Users/dev/project-alpha/big.ts', oldText: 'a\\n'.repeat(400000), newText: 'b\\n'.repeat(400000) }],
+    })
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cancelled-call',
+      title: 'run_command',
+      kind: 'execute',
+      status: 'cancelled',
+      rawInput: { command: 'sleep 99' },
+    })
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'never-finished-call',
+      title: 'write_file',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { path: '/Users/dev/project-alpha/out.ts' },
+    })
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+    return
+  }
+  write({ jsonrpc: '2.0', id: msg.id, result: {} })
+})
+`)
+
+  const adapter = createAcpAdapter({ command: process.execPath, args: [script] }, { dialectId: 'antigravity', directSpawn: true })
+  const hub = await FakeHub.start()
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir: home,
+    locations: {
+      home: { path: home, source: 'default' },
+      vault: { path: join(home, 'vault'), source: 'default' },
+      workspace: { path: workDir, source: 'default' },
+      shellData: { path: join(home, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    device: { name: 'agy-box', platform: 'macos', os: { name: 'darwin' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter }],
+    discovery: { homeDir: home, autoSync: false },
+    discoveryIntervalMs: 0,
+  })
+
+  try {
+    const disc = await node.discoverExternalSessions({ limit: 50 })
+    const item = disc.sessions.find((s) => s.engineRef === convId)
+    assert.ok(item, 'session must be discovered')
+    assert.equal(item!.cwd, '/Users/dev/project-alpha', 'generic acp-rpc "/" cwd must never overwrite on-disk workspace_uris cwd')
+    assert.equal(item!.sourceStore, 'antigravity-desktop')
+
+    const batch = await node.importSessionHistory({
+      agentId: 'antigravity',
+      engineRef: convId,
+      sessionId: 'ses_acp_huge',
+      maxEvents: 300,
+      maxBytes: 550_000,
+    })
+    assert.equal(batch.cwd, '/Users/dev/project-alpha', 'importSessionHistory must enrich ACP loadHistory batch with authoritative on-disk cwd')
+    assert.ok(utf8ByteLength(JSON.stringify(batch)) < LIMITS.maxFrameBytes, 'serialized batch with 1.6 MiB source diff must stay well below maxFrameBytes')
+    const wireCheck = parseResult('node.session.import_history', batch)
+    assert.equal(wireCheck.ok, true, JSON.stringify(wireCheck))
+
+    const starts = batch.events.filter((e) => e.kind === 'tool_call_started')
+    const ends = batch.events.filter((e) => e.kind === 'tool_call_ended')
+    assert.equal(starts.length, 3)
+    assert.equal(ends.length, 3, 'completed, cancelled, and never-finished in_progress tool calls must all be closed')
+    const cancelledEnd = ends.find((e) => (e as { callId: string }).callId === 'cancelled-call') as { result?: string }
+    assert.equal(cancelledEnd.result, 'failed')
+    assert.equal(batch.events[batch.events.length - 1]!.kind, 'turn_ended')
+  } finally {
+    await node.stop()
+    await hub.close()
+    await adapter.dispose()
     rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -84,14 +84,19 @@ export function useLiveSessions(): LiveList<Session> {
   const hub = useHub()
   useEffect(() => {
     if (!hub) return
+    const stream = clientStream()
     let due: number | null = null
-    const off = clientStream().subscribe((frame) => {
-      const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+    const schedule = () => {
       if (due !== null) return
       due = window.setTimeout(() => { due = null; void l.refresh({ coalesceMs: 1_500 }) }, 300)
+    }
+    const offFrames = stream.subscribe((frame) => {
+      const m = frame.msg
+      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      schedule()
     })
-    return () => { off(); if (due !== null) window.clearTimeout(due) }
+    const offProjects = stream.subscribeProjects(schedule)
+    return () => { offFrames(); offProjects(); if (due !== null) window.clearTimeout(due) }
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapSession), [l.data]) }
 }
