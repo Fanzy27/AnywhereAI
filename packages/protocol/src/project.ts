@@ -17,10 +17,12 @@ export type ProjectPin = z.infer<typeof ProjectPinSchema>
 export const ProjectDocModeSchema = z.enum(['existing', 'create_template', 'none'])
 export type ProjectDocMode = z.infer<typeof ProjectDocModeSchema>
 
-/** Exact 14 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
+/** Exact 16 MCP tool names granted to a Managed Project's Project Bot (hard-bound to projectId & deviceId). */
 export const PROJECT_BOT_TOOLS = [
   'project_board',
   'project_sessions',
+  'device_tools',
+  'device_call',
   'agent_list',
   'agent_digest',
   'session_outline',
@@ -68,6 +70,7 @@ export const ProjectSchema = looseObject({
   botSessionId: Id.nullable(),
   defaultAgentId: Id.nullable(),
   defaultPermission: ProjectPermissionSchema,
+  defaultModeId: z.string().max(120).nullable().optional(),
   defaultModel: z.string().max(200).nullable(),
   defaultEffort: z.string().max(100).nullable(),
   routingHint: z.string().max(2_000),
@@ -84,6 +87,7 @@ export const ProjectViewSchema = ProjectSchema.extend({
   deviceName: z.string().max(200).optional(),
   deviceOnline: z.boolean().optional(),
   hasBot: z.boolean(),
+  configDocPath: z.string().max(400).nullable().optional(),
   stats: ProjectStatsSchema.optional(),
 })
 export type ProjectView = z.infer<typeof ProjectViewSchema>
@@ -97,7 +101,8 @@ export const CreateProjectInputSchema = looseObject({
   docPath: z.string().trim().min(1).max(400).nullable().optional(),
   docMode: ProjectDocModeSchema.optional(),
   defaultAgentId: Id.nullable().optional(),
-  defaultPermission: ProjectPermissionSchema.default('write'),
+  defaultPermission: ProjectPermissionSchema.default('full'),
+  defaultModeId: z.string().trim().min(1).max(120).nullable().optional(),
   defaultModel: z.string().max(200).nullable().optional(),
   defaultEffort: z.string().max(100).nullable().optional(),
   routingHint: z.string().max(2_000).optional(),
@@ -121,6 +126,7 @@ export const PatchProjectInputSchema = looseObject({
   docPath: z.string().trim().min(1).max(400).nullable().optional(),
   defaultAgentId: Id.nullable().optional(),
   defaultPermission: ProjectPermissionSchema.optional(),
+  defaultModeId: z.string().trim().min(1).max(120).nullable().optional(),
   defaultModel: z.string().max(200).nullable().optional(),
   defaultEffort: z.string().max(100).nullable().optional(),
   routingHint: z.string().max(2_000).optional(),
@@ -137,6 +143,8 @@ export const ProjectBotActionSchema = looseObject({
   botName: z.string().trim().min(1).max(120).optional(),
   botColor: z.string().max(40).optional(),
   defaultAgentId: Id.nullable().optional(),
+  defaultPermission: ProjectPermissionSchema.optional(),
+  defaultModeId: z.string().trim().min(1).max(120).nullable().optional(),
   defaultModel: z.string().max(200).nullable().optional(),
   defaultEffort: z.string().max(100).nullable().optional(),
   autonomyMode: ProjectAutonomyModeSchema.optional(),

@@ -52,7 +52,12 @@ function createBrowserHost({ WebContentsView, session, getWindow, isAppUrl }) {
     if (watchedWindows.has(w)) return
     watchedWindows.add(w)
     w.once('closed', closeAll)
-    w.webContents.on('did-start-navigation', (_event, _url, _inPlace, mainFrame) => { if (mainFrame) closeAll() })
+    w.webContents.on('did-start-navigation', (details, _url, inPlace, mainFrame) => {
+      const isMain = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : mainFrame
+      const isSameDoc = typeof details?.isInPlace === 'boolean' ? details.isInPlace : inPlace
+      // Keep-alive SPA hash navigations (`#/chat/...`, `#/inbox`) are in-place; only full document reloads close views.
+      if (isMain && !isSameDoc) closeAll()
+    })
     w.webContents.on('render-process-gone', closeAll)
   }
   const browserPartition = () => {

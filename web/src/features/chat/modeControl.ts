@@ -32,16 +32,22 @@ export function resolveComposerModeState(input: {
     activeModeId = 'plan'
   } else if (input.modeId && list.some((m) => m.id === input.modeId)) {
     activeModeId = input.modeId
-  } else if (list.some((m) => m.id === 'workspace-write')) {
-    activeModeId = 'workspace-write'
-  } else if (list.some((m) => m.id === 'acceptEdits')) {
-    activeModeId = 'acceptEdits'
-  } else if (list.some((m) => m.id === 'accept-edits')) {
-    activeModeId = 'accept-edits'
-  } else if (list.some((m) => m.id === 'default')) {
-    activeModeId = 'default'
   } else {
-    activeModeId = list[0]!.id
+    const fullPref = ['turbo', 'bypassPermissions', 'danger-full-access', 'yolo', 'fullAccess', 'full_access', 'bypass', 'auto-high', 'session']
+    const fullHit = fullPref.find((id) => list.some((m) => m.id === id))
+    if (fullHit) {
+      activeModeId = fullHit
+    } else if (list.some((m) => m.id === 'workspace-write')) {
+      activeModeId = 'workspace-write'
+    } else if (list.some((m) => m.id === 'acceptEdits')) {
+      activeModeId = 'acceptEdits'
+    } else if (list.some((m) => m.id === 'accept-edits')) {
+      activeModeId = 'accept-edits'
+    } else if (list.some((m) => m.id === 'default')) {
+      activeModeId = 'default'
+    } else {
+      activeModeId = list[0]!.id
+    }
   }
 
   return {
@@ -56,6 +62,7 @@ export function modeToneOf(modeId: string | undefined): ModeTone {
   switch (modeId) {
     case 'plan':
       return 'plan'
+    case 'turbo':
     case 'danger-full-access':
     case 'bypassPermissions':
     case 'bypass':
@@ -102,6 +109,8 @@ export function modeLabelKeyOf(mode: AgentModeDecl): string | undefined {
     case 'auto-edit':
     case 'workspace_session':
       return 'cx.mode.acceptEdits'
+    case 'turbo':
+      return 'cx.mode.turbo'
     case 'bypassPermissions':
     case 'bypass':
       return 'cx.mode.bypassPermissions'
@@ -150,6 +159,8 @@ export function modeDescKeyOf(mode: AgentModeDecl): string | undefined {
     case 'auto-edit':
     case 'workspace_session':
       return 'cx.mode.acceptEdits.desc'
+    case 'turbo':
+      return 'cx.mode.turbo.desc'
     case 'bypassPermissions':
     case 'bypass':
       return 'cx.mode.bypassPermissions.desc'
@@ -219,6 +230,7 @@ export function derivePermissionTierFromModeId(
     case 'read-only':
     case 'readonly':
       return 'read'
+    case 'turbo':
     case 'danger-full-access':
     case 'bypassPermissions':
     case 'bypass':

@@ -54,16 +54,86 @@ const SUBAGENT_STUBS = {
   ses_unsup: { supported: false, subagents: [] },
 }
 const subagentCalls = { list: [], post: [] }
-// Device file bodies for the owner-open / agent-present paths (GET /sessions/:id/files).
+// Build a minimal valid 1-page PDF (exact xref offsets) so pdfjs-dist parses and renders a real canvas in Chromium.
+function makeMinimalPdf(text) {
+  const safe = text.replace(/[()\\]/g, '')
+  const stream = `BT /F1 18 Tf 40 160 Td (${safe}) Tj ET`
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 220] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+    `4 0 obj\n<< /Length ${Buffer.byteLength(stream, 'ascii')} >>\nstream\n${stream}\nendstream\nendobj\n`,
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+  ]
+  const parts = ['%PDF-1.4\n']
+  const offsets = [0]
+  let pos = Buffer.byteLength(parts[0], 'ascii')
+  for (const obj of objs) {
+    offsets.push(pos)
+    parts.push(obj)
+    pos += Buffer.byteLength(obj, 'ascii')
+  }
+  const xrefPos = pos
+  parts.push(`xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`)
+  for (let i = 1; i <= objs.length; i++) {
+    parts.push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`)
+  }
+  parts.push(`trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`)
+  return Buffer.from(parts.join(''), 'ascii')
+}
+
+const SAMPLE_PDF = makeMinimalPdf('Orca PDF Preview Works')
+const SAMPLE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
+const SAMPLE_CSV = 'model,score,status\nQwen-7B,81.7,done\nOrca-RL,92.4,verified\n'
+const SAMPLE_IPYNB = JSON.stringify({
+  nbformat: 4,
+  nbformat_minor: 5,
+  metadata: { language_info: { name: 'python' } },
+  cells: [
+    { cell_type: 'markdown', id: 'c1', metadata: {}, source: ['# Evaluation Notebook\n', 'Summary metrics.'] },
+    {
+      cell_type: 'code',
+      id: 'c2',
+      execution_count: 1,
+      metadata: {},
+      source: ['print("nb-output-42")'],
+      outputs: [{ output_type: 'stream', name: 'stdout', text: ['nb-output-42\n'] }],
+    },
+  ],
+})
+
+// Device file bodies for the owner-open / agent-present / rich-preview paths.
 const FILE_BODIES = {
   'src/demo.ts': '// device read: src/demo.ts\nconst demo = 1\nconsole.log(demo)',
   'out/report.md': '# Weekly report\n\nfrom the device',
   'src/closed.ts': '// device read: closed\nclosed content',
   '/repo/src/app.ts': 'export const app = 1',
+  '/repo/experiments/memory/README.md': '# Memory Module\n\nOpened via file:// citation!',
+  '/repo/project_handoff.md': '# Project Handoff\n\nOpened via relative citation!',
+  '/repo/src/textworld_env_cache.py': 'def step():\n    raise NotImplementedError("todo")\n',
+  '/repo/icml2026/metrics.csv': SAMPLE_CSV,
+  '/repo/icml2026/eval.ipynb': SAMPLE_IPYNB,
+}
+const BINARY_FILES = {
+  '/repo/icml2026/main.pdf': { buf: SAMPLE_PDF, mimeType: 'application/pdf' },
+  '/repo/icml2026/figure1.png': { buf: SAMPLE_PNG, mimeType: 'image/png' },
 }
 const DIR_ENTRIES = {
-  '/repo': [{ name: 'src', kind: 'dir' }, { name: 'notes.md', kind: 'file' }],
-  '/repo/src': [{ name: 'app.ts', kind: 'file' }],
+  '/repo': [
+    { name: 'src', kind: 'dir' },
+    { name: 'icml2026', kind: 'dir' },
+    { name: 'notes.md', kind: 'file' },
+  ],
+  '/repo/src': [{ name: 'app.ts', kind: 'file' }, { name: 'textworld_env_cache.py', kind: 'file' }],
+  '/repo/icml2026': [
+    { name: 'main.pdf', kind: 'file' },
+    { name: 'figure1.png', kind: 'file' },
+    { name: 'metrics.csv', kind: 'file' },
+    { name: 'eval.ipynb', kind: 'file' },
+  ],
 }
 
 let pg, core, server, browser, dev
@@ -74,7 +144,7 @@ try {
   const log = createRootLogger({ level: 'silent' })
   core = await bootCore(loadConfig({ AA_ADMIN_TOKEN: token, AA_DATA_DIR: join(root, 'data'), AA_PORT: '0' }), log, new Db(pg.url, log), { tokenizer: false })
   const corePort = core.app.server.address().port
-  const mime = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.map': 'application/json' }
+  const mime = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.html': 'text/html', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.map': 'application/json' }
   server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost')
     if (url.pathname.startsWith('/api/') || url.pathname === '/healthz') {
@@ -90,9 +160,41 @@ try {
   const paired = await core.auth.pair({ protocolVersions: ['1.0'], pairingCode: code.pairingCode, device: { id: 'qa-insp', name: 'Inspector QA', platform: 'linux', os: { name: 'linux' }, app: { name: 'qa', version: '0' } }, client: { kind: 'node', version: '0' } }, '127.0.0.1')
   dev = new TestDevice({ wsUrl: `ws://127.0.0.1:${corePort}/api/v1/link` }, paired.deviceToken, 'qa-insp')
   dev.agents = [{ id: 'chief', kind: 'super', name: 'QA Chief', state: 'ready', engine: { runtime: 'dsh', model: 'test-model' }, capabilities: { fork: 'none', ask: ['digest'], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: false } }]
+  // Register real device-side file RPC handlers so /files/stat, /files/raw, /files/chunk, /files/list run end-to-end via Hub!
+  const fileBufferFor = (p) => {
+    if (BINARY_FILES[p]) return BINARY_FILES[p]
+    if (FILE_BODIES[p] !== undefined) return { buf: Buffer.from(FILE_BODIES[p], 'utf8'), mimeType: p.endsWith('.md') ? 'text/markdown; charset=utf-8' : p.endsWith('.csv') ? 'text/csv; charset=utf-8' : p.endsWith('.ipynb') ? 'application/x-ipynb+json; charset=utf-8' : 'text/plain; charset=utf-8' }
+    return undefined
+  }
+  dev.handlers.set('node.file.list', ({ path: dir }) => ({ path: dir, entries: DIR_ENTRIES[dir] ?? [], truncated: false }))
+  dev.handlers.set('node.file.read', ({ path: file }) => {
+    const text = FILE_BODIES[file]
+    if (text === undefined) throw Object.assign(new Error('missing'), { code: 'E_NOT_FOUND' })
+    return { path: file, text, bytes: Buffer.byteLength(text, 'utf8'), truncated: false }
+  })
+  dev.handlers.set('node.file.stat', ({ path: file }) => {
+    if (DIR_ENTRIES[file]) return { path: file, kind: 'dir', size: 0, mtimeMs: 1_700_000_000_000 }
+    const entry = fileBufferFor(file)
+    if (!entry) throw Object.assign(new Error('missing'), { code: 'E_NOT_FOUND' })
+    return { path: file, kind: 'file', size: entry.buf.length, mtimeMs: 1_700_000_000_000, mimeType: entry.mimeType }
+  })
+  dev.handlers.set('node.file.read_chunk', ({ path: file, offset, length }) => {
+    const entry = fileBufferFor(file)
+    if (!entry) throw Object.assign(new Error('missing'), { code: 'E_NOT_FOUND' })
+    const slice = entry.buf.subarray(offset, Math.min(entry.buf.length, offset + length))
+    return {
+      path: file,
+      offset,
+      bytesRead: slice.length,
+      size: entry.buf.length,
+      mtimeMs: 1_700_000_000_000,
+      eof: offset + slice.length >= entry.buf.length,
+      contentBase64: slice.toString('base64'),
+    }
+  })
   await dev.connect()
   await dev.upsertSession('ses_insp', { agentId: 'chief', title: 'Inspector QA', startedBy: 'you' })
-  await dev.upsertSession('ses_unsup', { agentId: 'chief', title: 'Other engine', startedBy: 'you' })
+  await dev.upsertSession('ses_unsup', { agentId: 'chief', title: 'Other engine', startedBy: 'you', cwd: '/repo' })
   let seq = 0
   const append = (sessionId, bodies) => dev.append(sessionId, bodies.map((b) => ({
     sessionId, agentPath: [], receivedAt: Date.now(), source: { streamId: 'insp-qa', seq: ++seq }, ...b,
@@ -164,18 +266,7 @@ try {
     return route.continue()
   })
 
-  await page.route((url) => url.pathname.includes('/files'), async (route) => {
-    const req = route.request()
-    const url = new URL(req.url())
-    if (url.pathname.endsWith('/files/list')) {
-      const dir = url.searchParams.get('path') ?? ''
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path: dir, entries: DIR_ENTRIES[dir] ?? [], truncated: false }) })
-    }
-    const file = url.searchParams.get('path') ?? ''
-    const text = FILE_BODIES[file]
-    if (text === undefined) return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'E_NOT_FOUND', message: 'missing' } }) })
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path: file, text, bytes: text.length, truncated: false }) })
-  })
+  // File routes now go straight through the REAL Hub + TestDevice WS (stat, raw streaming, chunk, read, list).
 
   const panel = page.locator('[data-testid="inspector"]')
   const toggle = page.getByRole('button', { name: 'Inspector', exact: true })
@@ -389,6 +480,86 @@ try {
     await waitFor(async () => (await panelText()).includes('Reopened delivery'), 'the new delivery is visible')
   })
 
+  await check('Orca multi-format previews render real PDF (pdf.js canvas), PNG image, CSV table, and Jupyter Notebook', async () => {
+    await panel.waitFor()
+    await actTab('Explorer').click()
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    const explorer = panel.locator('[data-testid="inspector-explorer"]:visible')
+    await explorer.waitFor({ timeout: 8000 })
+    const filterInput = explorer.locator('[data-explorer-query-input="files"]')
+    await filterInput.fill('/repo/icml2026')
+    await filterInput.press('Enter')
+    const tree = explorer.locator('[data-testid="inspector-file-tree"]')
+    await waitFor(async () => (await tree.innerText()).includes('main.pdf'), 'icml2026 directory loaded')
+
+    // 1. Real PDF preview via pdf.js
+    await tree.getByRole('treeitem', { name: 'main.pdf', exact: true }).click()
+    const pdfView = panel.locator('[data-preview="pdf"]')
+    await pdfView.waitFor({ timeout: 15000 })
+    await waitFor(async () => (await pdfView.locator('canvas').count()) >= 1, 'pdf.js rendered a canvas page')
+    await waitFor(async () => (await pdfView.innerText()).includes('1 / 1'), 'pdf page counter 1 / 1')
+    assert.equal(await panel.locator('[data-preview="binary"]').count(), 0, 'PDF must NOT fall back to binary notice')
+
+    // 2. Real PNG image preview via blob URL
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await tree.getByRole('treeitem', { name: 'figure1.png', exact: true }).click()
+    const imgView = panel.locator('[data-preview="image"]')
+    await imgView.waitFor({ timeout: 10000 })
+    await waitFor(async () => (await imgView.innerText()).includes('1 × 1'), 'PNG loaded with natural dimensions 1 × 1')
+    const imgSrc = await imgView.locator('img').getAttribute('src')
+    assert.ok(imgSrc?.startsWith('blob:'), 'PNG uses authenticated blob: URL')
+
+    // 3. CSV table preview + Source toggle
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await tree.getByRole('treeitem', { name: 'metrics.csv', exact: true }).click()
+    const csvView = panel.locator('[data-preview="csv"]')
+    await csvView.waitFor({ timeout: 10000 })
+    await waitFor(async () => (await csvView.innerText()).includes('Orca-RL'), 'CSV table displays cells')
+    await panel.getByRole('button', { name: 'View source', exact: true }).click()
+    await panel.locator('[data-preview="code"]').waitFor({ timeout: 5000 })
+
+    // 4. Jupyter Notebook (.ipynb) preview
+    await panel.getByRole('button', { name: 'Back to Explorer', exact: true }).click()
+    await tree.getByRole('treeitem', { name: 'eval.ipynb', exact: true }).click()
+    const nbView = panel.locator('[data-preview="ipynb"]')
+    await nbView.waitFor({ timeout: 10000 })
+    await waitFor(async () => (await nbView.innerText()).includes('nb-output-42'), 'Jupyter notebook displays cell outputs')
+  })
+
+  await check('clicking file://, relative, and inline-code file citations in chat auto-opens the closed right sidebar', async () => {
+    // Close the sidebar first to prove clicking a chat citation auto-opens it!
+    await toggle.click()
+    await waitFor(async () => (await panel.count()) === 0, 'sidebar closed before citation click')
+    await append('ses_unsup', [
+      { kind: 'tool_call_started', callId: 'read_tw', tool: 'Read', toolKind: 'read', input: JSON.stringify({ file_path: '/repo/src/textworld_env_cache.py' }) },
+      { kind: 'tool_call_ended', callId: 'read_tw', result: 'ok', content: [{ type: 'text', text: 'read ok' }] },
+      { kind: 'turn_started', turn: 2 },
+      {
+        kind: 'text_delta',
+        text: 'Gap 3: see [experiments/memory/README.md](file:///repo/experiments/memory/README.md), [project_handoff.md](project_handoff.md), and `textworld_env_cache.py`.',
+        messageId: 'cite-1',
+      },
+      { kind: 'text_end', id: 'cite-1' },
+      { kind: 'turn_ended', turn: 2, outcome: { kind: 'completed' } },
+    ])
+    const fileUriBtn = page.locator('.chat-scroll button', { hasText: 'experiments/memory/README.md' }).first()
+    await fileUriBtn.waitFor({ timeout: 10000 })
+    // Must be rendered as a semantic file button, NOT a raw `<a href="file://...">` URL link!
+    assert.equal(await page.locator('.chat-scroll a[href^="file:"]').count(), 0, 'file:// links are normalized to semantic file buttons')
+    await fileUriBtn.click()
+    await panel.waitFor({ timeout: 10000 })
+    await waitFor(async () => (await panel.getAttribute('data-tab')) === 'files', 'citation click opens Files tab')
+    await waitFor(async () => (await panelText()).includes('Opened via file:// citation!'), 'file:// citation loaded in sidebar')
+
+    // Relative link resolves against session cwd (`/repo`)
+    await page.locator('.chat-scroll button', { hasText: 'project_handoff.md' }).first().click()
+    await waitFor(async () => (await panelText()).includes('Opened via relative citation!'), 'relative citation resolved via cwd')
+
+    // Inline-code bare filename resolves against session tool paths (`/repo/src/textworld_env_cache.py`)
+    await page.locator('.chat-scroll code button', { hasText: 'textworld_env_cache.py' }).first().click()
+    await waitFor(async () => (await panelText()).includes('NotImplementedError'), 'inline-code file mention resolved via tool path')
+  })
+
   await check('below 1100px the panel and its toggle are not rendered', async () => {
     await page.setViewportSize({ width: 900, height: 800 })
     await waitFor(async () => (await panel.count()) === 0, 'panel hidden on a narrow viewport')
@@ -396,6 +567,155 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('aa.inspector.v1') !== null), true, 'state is kept, not erased')
     await page.setViewportSize({ width: 1280, height: 900 })
     await panel.waitFor({ timeout: 10000 })
+  })
+
+  await check('desktop multi-tab browser opens chat URLs (Markdown, CJK bare, inline-code, user msg), supports tab add/switch/close, target=_blank, and session switch', async () => {
+    // Append messages with URLs to both ses_unsup and ses_insp before launching the desktop-bridge context.
+    await append('ses_unsup', [
+      { kind: 'user_message', input: '请帮我看看 https://docs.example.org/guide，谢谢', evidence: 'conversation' },
+      { kind: 'turn_started', turn: 3 },
+      {
+        kind: 'text_delta',
+        text: 'Check [Orca Repo](https://github.com/stablyai/orca), 文档地址：https://example.com/spec。以及 `https://api.example.com/v1` 。',
+        messageId: 'url-msg-1',
+      },
+      { kind: 'text_end', id: 'url-msg-1' },
+      { kind: 'turn_ended', turn: 3, outcome: { kind: 'completed' } },
+    ])
+    await append('ses_insp', [
+      { kind: 'turn_started', turn: 2 },
+      {
+        kind: 'text_delta',
+        text: 'Session two link: [Example Two](https://second.example.com/home)',
+        messageId: 'url-msg-2',
+      },
+      { kind: 'text_end', id: 'url-msg-2' },
+      { kind: 'turn_ended', turn: 2, outcome: { kind: 'completed' } },
+    ])
+
+    // First verify pure Web mode (without window.aaBrowser): chat HTTP links stay native target=_blank and do NOT steal sidebar.
+    await waitFor(async () => (await page.locator('.chat-scroll a[href="https://example.com/spec"]').count()) === 1, 'CJK bare URL stripped trailing 。 into clean href')
+    const webAnchor = page.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first()
+    assert.equal(await webAnchor.getAttribute('target'), '_blank', 'pure web mode preserves target=_blank')
+
+    // Now test Desktop Electron mode with a realistic window.aaBrowser bridge stub.
+    const dCtx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'en-US' })
+    try {
+      await dCtx.addInitScript(({ token }) => {
+        localStorage.setItem('aa.hub', JSON.stringify({ url: location.origin, token }))
+        localStorage.setItem('aa.settings.v1', JSON.stringify({ onboardingDone: true, packApplied: true, lang: 'en' }))
+        const tabs = new Map()
+        const listeners = new Set()
+        const calls = { open: [], navigate: [], layout: [], close: [] }
+        const emit = (ev) => { for (const fn of [...listeners]) fn(ev) }
+        const makeState = (t) => ({ id: t.id, url: t.url, title: t.title, loading: false, canBack: false, canForward: false, error: null })
+        window.__browserLog = calls
+        window.__browserEmit = emit
+        window.aaBrowser = {
+          async open({ id, url = '' }) {
+            const norm = url ? new URL(url.includes('://') ? url : `https://${url}`).href : ''
+            const title = norm ? `Title ${new URL(norm).hostname}` : ''
+            const tab = { id, url: norm, title }
+            tabs.set(id, tab)
+            calls.open.push({ id, url: norm })
+            return { ok: true, value: makeState(tab) }
+          },
+          async navigate({ id, url }) {
+            const norm = new URL(url.includes('://') ? url : `https://${url}`).href
+            const tab = tabs.get(id) ?? { id, url: norm, title: '' }
+            tab.url = norm
+            tab.title = `Title ${new URL(norm).hostname}`
+            tabs.set(id, tab)
+            calls.navigate.push({ id, url: norm })
+            return { ok: true, value: makeState(tab) }
+          },
+          async action({ id }) {
+            const tab = tabs.get(id)
+            return tab ? { ok: true, value: makeState(tab) } : { ok: false, error: { code: 'E_BROWSER_CLOSED' } }
+          },
+          async layout({ id, visible, bounds }) {
+            calls.layout.push({ id, visible, bounds })
+            return { ok: true, value: undefined }
+          },
+          async state({ id }) {
+            const tab = tabs.get(id)
+            return tab ? { ok: true, value: makeState(tab) } : { ok: false, error: { code: 'E_BROWSER_CLOSED' } }
+          },
+          async close({ id }) {
+            tabs.delete(id)
+            calls.close.push({ id })
+            return { ok: true, value: undefined }
+          },
+          onEvent(cb) {
+            listeners.add(cb)
+            return () => { listeners.delete(cb) }
+          },
+        }
+      }, { token })
+
+      const dPage = await dCtx.newPage()
+      dPage.on('pageerror', (e) => { errors.push('desktop: ' + e.message); console.log('PAGEERROR(desktop)', e.message) })
+      await dPage.goto(base + '/#/chat/ses_unsup')
+      const dPanel = dPage.locator('[data-testid="inspector"]')
+      const dTabItems = dPanel.locator('[data-testid="browser-tab-item"]')
+      await dPage.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first().waitFor({ timeout: 15000 })
+      assert.equal(await dPanel.count(), 0, 'desktop sidebar starts closed before clicking URL')
+
+      // 1. Clicking Markdown link auto-opens sidebar on Browser and creates Tab 1.
+      await dPage.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first().click()
+      await dPanel.waitFor({ timeout: 10000 })
+      await waitFor(async () => (await dPanel.getAttribute('data-tab')) === 'browser', 'URL click opens Browser tab')
+      await waitFor(async () => (await dTabItems.count()) === 1, 'first URL creates 1 tab (reusing blank slot)')
+      await waitFor(async () => (await dTabItems.nth(0).innerText()).includes('Title github.com'), 'Tab 1 receives page title')
+
+      // 2. Clicking CJK-adjacent bare URL opens Tab 2 cleanly WITHOUT closing Tab 1.
+      await dPage.locator('.chat-scroll a[href="https://example.com/spec"]').first().click()
+      await waitFor(async () => (await dTabItems.count()) === 2, 'second URL opens Tab 2')
+      await waitFor(async () => (await dTabItems.nth(1).getAttribute('aria-selected')) === 'true', 'Tab 2 is active')
+      assert.equal(await dPage.evaluate(() => window.__browserLog.close.length), 0, 'opening Tab 2 does NOT close Tab 1')
+
+      // 3. Clicking inline-code URL opens Tab 3.
+      await dPage.locator('.chat-scroll code a[href="https://api.example.com/v1"]').first().click()
+      await waitFor(async () => (await dTabItems.count()) === 3, 'inline-code URL opens Tab 3')
+
+      // 4. Clicking URL inside User message bubble opens Tab 4.
+      await dPage.locator('.chat-scroll .cx-user-link[href="https://docs.example.org/guide"]').first().click()
+      await waitFor(async () => (await dTabItems.count()) === 4, 'user message URL opens Tab 4')
+
+      // 5. Re-clicking Tab 1's URL focuses existing Tab 1 without duplicating.
+      await dPage.locator('.chat-scroll a[href="https://github.com/stablyai/orca"]').first().click()
+      await waitFor(async () => (await dTabItems.nth(0).getAttribute('aria-selected')) === 'true', 'duplicate URL focuses existing Tab 1')
+      assert.equal(await dTabItems.count(), 4, 'still 4 tabs after re-clicking existing URL')
+
+      // 6. Guest target=_blank event (`kind: 'open'`) spawns Tab 5 instead of overwriting Tab 1.
+      const tab1Id = await dTabItems.nth(0).getAttribute('data-browser-tab-id')
+      await dPage.evaluate((id) => window.__browserEmit({ id, kind: 'open', url: 'https://popup.example.com/page' }), tab1Id)
+      await waitFor(async () => (await dTabItems.count()) === 5, 'guest window-open creates Tab 5')
+      await waitFor(async () => (await dTabItems.nth(4).innerText()).includes('Title popup.example.com'), 'Tab 5 loads popup URL')
+
+      // 7. Clicking `+` opens Tab 6 (blank New tab) and focuses address bar.
+      await dPanel.locator('[data-testid="browser-new-tab"]').click()
+      await waitFor(async () => (await dTabItems.count()) === 6, '+ button creates Tab 6')
+      await waitFor(async () => (await dTabItems.nth(5).innerText()).includes('New tab'), 'Tab 6 shows New tab label')
+
+      // 8. Switching to Tab 2 then closing Tab 2 closes ONLY Tab 2 in host bridge.
+      const tab2Id = await dTabItems.nth(1).getAttribute('data-browser-tab-id')
+      await dTabItems.nth(1).click()
+      await waitFor(async () => (await dTabItems.nth(1).getAttribute('aria-selected')) === 'true', 'clicked Tab 2 becomes active')
+      await dPanel.locator(`[data-browser-tab-id="${tab2Id}"] [data-testid="browser-tab-close"]`).click()
+      await waitFor(async () => (await dTabItems.count()) === 5, 'closing Tab 2 leaves 5 tabs')
+      await waitFor(async () => (await dPage.evaluate((id) => window.__browserLog.close.some((c) => c.id === id), tab2Id)), 'bridge.close called for Tab 2')
+
+      // 9. Switching session cleanly closes old session views and allows clicking a URL in the new session.
+      await dPage.goto(base + '/#/chat/ses_insp')
+      const ses2Link = dPage.locator('.chat-scroll a[href="https://second.example.com/home"]').first()
+      await ses2Link.waitFor({ timeout: 15000 })
+      await ses2Link.click()
+      await waitFor(async () => (await dPanel.getAttribute('data-tab')) === 'browser', 'session 2 URL opens Browser tab')
+      await waitFor(async () => (await dTabItems.count()) === 1 && (await dTabItems.nth(0).innerText()).includes('Title second.example.com'), 'session 2 opens fresh Tab 1 for second.example.com')
+    } finally {
+      await dCtx.close()
+    }
   })
 
   await check('no page errors during the whole inspector flow', async () => {

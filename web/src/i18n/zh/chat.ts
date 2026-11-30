@@ -671,6 +671,8 @@ export default {
   "cx.mode.plan.desc": "只读探索与规划，不直接修改文件",
   "cx.mode.bypassPermissions": "跳过权限检查",
   "cx.mode.bypassPermissions.desc": "跳过所有权限提示直接执行，请谨慎开启",
+  "cx.mode.turbo": "Turbo（完全访问）",
+  "cx.mode.turbo.desc": "无限制运行所有命令与修改，无需逐条审批",
   "cx.mode.readOnly": "只读模式",
   "cx.mode.readOnly.desc": "只读沙箱，禁止修改文件和破坏性命令",
   "cx.mode.workspaceWrite": "工作区可写",

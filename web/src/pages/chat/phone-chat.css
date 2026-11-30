@@ -265,6 +265,7 @@
    breaks 14px above / 8px below. Before this, a user bubble and the next agent turn touched (4px) while time breaks,
    step rows, write receipts and the action row each added 30–60px of empty space. */
 .app-phone .ph-push .chat-msgs > * + * { margin-top: 12px; }
+.app-phone .ph-push .chat-msgs.is-virtual > .cx-vrow { padding-bottom: 12px; }
 .app-phone .ph-push .chat-msgs > .chat-time-break { margin: 14px 0 8px !important; }
 .app-phone .ph-push .chat-msgs > .chat-time-break + * { margin-top: 0 !important; }
 .app-phone .ph-push .chat-msgs > .chat-time-break:first-child { margin-top: 0 !important; }

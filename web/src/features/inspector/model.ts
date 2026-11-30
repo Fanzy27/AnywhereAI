@@ -44,11 +44,12 @@ export interface SubagentListResult {
   subagents: SubagentEntry[]
 }
 
-/** What a tool row hands the panel when its file path is clicked (content is optional: the panel re-reads the events). */
+/** What a tool row or chat link hands the panel when a file path is clicked (content is optional: the panel fetches live bytes). */
 export interface FileOpenRequest {
   path: string
   text?: string
   eof?: boolean
+  line?: number
 }
 
 /** A file the agent read/opened: `{path,text,eof}` is the component API a future live device read can fill too. */

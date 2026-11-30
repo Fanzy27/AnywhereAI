@@ -284,12 +284,12 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(monListBots.status, 403)
       assert.equal(monListBots.body.error.code, 'E_FORBIDDEN')
 
-      // MCP tools/list for Project Bot strictly equals the 14 PROJECT_BOT_TOOLS
+      // MCP tools/list for Project Bot strictly equals the 16 PROJECT_BOT_TOOLS
       const listed = await mcpList(env, botToken)
       assert.deepEqual([...listed].sort(), [...PROJECT_BOT_TOOLS].sort())
 
       // Calling non-whitelisted tools as Project Bot returns E_FORBIDDEN
-      for (const forbiddenTool of ['task_create', 'device_call', 'chief_board', 'project_dispatch', 'browser_open', 'session_archive', 'sources_list', 'todo_launch']) {
+      for (const forbiddenTool of ['task_create', 'device_list', 'chief_board', 'project_dispatch', 'browser_open', 'session_archive', 'sources_list', 'todo_launch']) {
         const out = await mcpCall(env, botToken, forbiddenTool, {})
         assert.equal(out.ok, false, forbiddenTool)
         assert.equal(out.code, 'E_FORBIDDEN', `${forbiddenTool} expected E_FORBIDDEN, got ${JSON.stringify(out)}`)
@@ -1827,6 +1827,192 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.ok(escNotifs.length >= 1, 'NR-9 project_escalation ack must create a user notification')
 
       dev1.close()
+    } finally {
+      await env.close()
+    }
+  })
+
+  test('Project Bot device_tools & device_call allow full read/write on bound & host devices, block 3rd devices, backfill policies, and commit pre-open metadata', async () => {
+    const env = await makeEnv()
+    try {
+      const pHost = await env.pairDevice('fs-host-dev')
+      const devHost = new TestDevice(env, pHost.token, 'fs-host-dev')
+      devHost.agents = [superDecl('chief', 'Anywhere')]
+      devHost.tools = [
+        { name: 'fs.read', tier: 'read', scope: 'workspace', schema: {} },
+        { name: 'fs.list', tier: 'read', scope: 'workspace', schema: {} },
+        { name: 'fs.write', tier: 'act', scope: 'workspace', schema: {} },
+      ]
+      wireDeviceHandlers(devHost, { nextBotId: () => 'bot_fs_1' })
+
+      const pProj = await env.pairDevice('fs-proj-ssh-dev')
+      const devProj = new TestDevice(env, pProj.token, 'fs-proj-ssh-dev')
+      devProj.agents = [cliDecl('claude')]
+      devProj.tools = [
+        { name: 'fs.read', tier: 'read', scope: 'workspace', schema: {} },
+        { name: 'fs.list', tier: 'read', scope: 'workspace', schema: {} },
+        { name: 'fs.write', tier: 'act', scope: 'workspace', schema: {} },
+      ]
+      wireDeviceHandlers(devProj)
+
+      const pOther = await env.pairDevice('fs-other-dev')
+      const devOther = new TestDevice(env, pOther.token, 'fs-other-dev')
+      devOther.agents = [cliDecl('codex')]
+      devOther.tools = [{ name: 'fs.list', tier: 'read', scope: 'workspace', schema: {} }]
+      wireDeviceHandlers(devOther)
+
+      let botCreateParams: any = null
+      let preOpenSnapshot: { botAgentId: string | null; docPath: string | null; policyCount: number } | null = null
+      const origCreate = devHost.handlers.get('node.bot.create')!
+      devHost.handlers.set('node.bot.create', (p: any) => {
+        botCreateParams = p
+        return origCreate(p)
+      })
+      const origOpen = devHost.handlers.get('node.session.open')!
+      devHost.handlers.set('node.session.open', async (p: any) => {
+        if (p.agentId === 'bot_fs_1') {
+          const row = (await env.db.query<{ bot_agent_id: string | null; doc_path: string | null }>(
+            `SELECT bot_agent_id, doc_path FROM projects WHERE slug = 'fs-demo'`,
+          )).rows[0]
+          const pols = (await env.db.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM agent_tool_policies WHERE agent_id = 'bot_fs_1' AND allowed = true`,
+          )).rows[0]
+          preOpenSnapshot = {
+            botAgentId: row?.bot_agent_id ?? null,
+            docPath: row?.doc_path ?? null,
+            policyCount: pols?.n ?? 0,
+          }
+        }
+        return origOpen(p)
+      })
+
+      const projToolCalls: any[] = []
+      devProj.handlers.set('node.tool.call', (p: any) => {
+        projToolCalls.push(p)
+        if (p.tool === 'fs.list') return { result: { path: p.args.path, entries: [{ name: 'README.md', kind: 'file' }], truncated: false } }
+        if (p.tool === 'fs.read') return { result: { path: p.args.path, text: '# FS Demo\n', bytes: 10, truncated: false } }
+        if (p.tool === 'fs.write') return { result: { path: p.args.path, bytes: String(p.args.content ?? '').length } }
+        return { result: null }
+      })
+      const hostToolCalls: any[] = []
+      devHost.handlers.set('node.tool.call', (p: any) => {
+        hostToolCalls.push(p)
+        return { result: { path: p.args.path, text: 'from host\n', bytes: 10, truncated: false } }
+      })
+
+      await devHost.connect()
+      await devProj.connect()
+      await devOther.connect()
+
+      // 1) Creating project with enableBot passes projectMeta to node.bot.create and commits DB + policies BEFORE node.session.open
+      const c1 = await env.http('POST', '/api/v1/projects', {
+        body: {
+          deviceId: pProj.deviceId,
+          rootPath: '/work/fs-demo',
+          name: 'FS Demo',
+          slug: 'fs-demo',
+          enableBot: true,
+          docMode: 'create_template',
+          defaultAgentId: 'claude',
+        },
+      })
+      assert.equal(c1.status, 201, JSON.stringify(c1.body))
+      const prj = c1.body.project
+      assert.ok(botCreateParams?.projectMeta, 'node.bot.create must receive projectMeta')
+      assert.equal(botCreateParams.projectMeta.projectId, prj.id)
+      assert.equal(botCreateParams.projectMeta.rootPath, '/work/fs-demo')
+      assert.equal(botCreateParams.projectMeta.docPath, 'projects/fs-demo')
+      assert.equal(botCreateParams.projectMeta.defaultAgentId, 'claude')
+      assert.deepEqual(preOpenSnapshot, {
+        botAgentId: 'bot_fs_1',
+        docPath: 'projects/fs-demo',
+        policyCount: PROJECT_BOT_TOOLS.length,
+      })
+
+      const chiefToken = await pairChiefToken(env)
+      const prov = await env.http('POST', '/api/v1/chief/project-bot', {
+        token: chiefToken,
+        body: { agentId: prj.botAgentId, projectId: prj.id },
+      })
+      assert.equal(prov.status, 200)
+      const botToken = prov.body.token as string
+
+      // 2) device_tools omits device -> defaults to bound project device
+      const dt = await mcpCall(env, botToken, 'device_tools', {})
+      assert.equal(dt.ok, true, JSON.stringify(dt))
+      assert.equal(dt.device.id, pProj.deviceId)
+      assert.deepEqual(dt.tools.map((t: any) => t.name).sort(), ['fs.list', 'fs.read', 'fs.write'])
+
+      // 3) device_call omits device -> full read & write anywhere on bound project device (including outside root_path)
+      const listRes = await mcpCall(env, botToken, 'device_call', { tool: 'fs.list', args: { path: '/etc' } })
+      assert.equal(listRes.ok, true, JSON.stringify(listRes))
+      assert.equal(listRes.device.id, pProj.deviceId)
+      const readRes = await mcpCall(env, botToken, 'device_call', { tool: 'fs.read', args: { path: '/work/other/notes.txt' } })
+      assert.equal(readRes.ok, true, JSON.stringify(readRes))
+      assert.equal(readRes.result.text, '# FS Demo\n')
+      const writeRes = await mcpCall(env, botToken, 'device_call', { tool: 'fs.write', args: { path: '/tmp/out.txt', content: 'hello' } })
+      assert.equal(writeRes.ok, true, JSON.stringify(writeRes))
+      assert.equal(writeRes.result.bytes, 5)
+      assert.equal(projToolCalls.length, 3)
+
+      // 4) Project Bot can also call device_tools / device_call on its host device (botDeviceId)
+      const hostRead = await mcpCall(env, botToken, 'device_call', { device: pHost.deviceId, tool: 'fs.read', args: { path: '/var/log/app.log' } })
+      assert.equal(hostRead.ok, true, JSON.stringify(hostRead))
+      assert.equal(hostRead.device.id, pHost.deviceId)
+      assert.equal(hostToolCalls.length, 1)
+
+      // 5) Unrelated 3rd device is still blocked with E_FORBIDDEN
+      const thirdTools = await mcpCall(env, botToken, 'device_tools', { device: pOther.deviceId })
+      assert.equal(thirdTools.ok, false)
+      assert.equal(thirdTools.code, 'E_FORBIDDEN')
+      const thirdCall = await mcpCall(env, botToken, 'device_call', { device: pOther.deviceId, tool: 'fs.list', args: { path: '/tmp' } })
+      assert.equal(thirdCall.ok, false)
+      assert.equal(thirdCall.code, 'E_FORBIDDEN')
+
+      // Chief still requires explicit device argument
+      const chiefNoDev = await mcpCall(env, chiefToken, 'device_tools', {})
+      assert.equal(chiefNoDev.ok, false)
+      assert.equal(chiefNoDev.code, 'E_VALIDATION')
+
+      // 6) Device tier enforcement (same as Chief): read blocks fs.write, none blocks all
+      await env.db.query(
+        `INSERT INTO device_agent_tier(device_id, tier, updated_at) VALUES ($1, 'read', $2)
+         ON CONFLICT (device_id) DO UPDATE SET tier='read', updated_at=$2`,
+        [pProj.deviceId, Date.now()],
+      )
+      assert.equal((await mcpCall(env, botToken, 'device_call', { tool: 'fs.read', args: { path: '/work/fs-demo/README.md' } })).ok, true)
+      const writeBlocked = await mcpCall(env, botToken, 'device_call', { tool: 'fs.write', args: { path: '/work/fs-demo/a.txt', content: 'x' } })
+      assert.equal(writeBlocked.ok, false)
+      assert.equal(writeBlocked.code, 'E_FORBIDDEN')
+      await env.db.query(`UPDATE device_agent_tier SET tier='none' WHERE device_id=$1`, [pProj.deviceId])
+      assert.equal((await mcpCall(env, botToken, 'device_tools', {})).code, 'E_FORBIDDEN')
+      await env.db.query(`UPDATE device_agent_tier SET tier='act' WHERE device_id=$1`, [pProj.deviceId])
+
+      // 7) backfillProjectBotToolPolicies removes retired project_fs_* rows and inserts missing device_tools/device_call without overwriting allowed=false
+      await env.db.query(`INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1, 'project_fs_list', true, $2)`, [prj.botAgentId, Date.now()])
+      await env.db.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1 AND tool = 'device_tools'`, [prj.botAgentId])
+      await env.db.query(`UPDATE agent_tool_policies SET allowed = false WHERE agent_id = $1 AND tool = 'device_call'`, [prj.botAgentId])
+      const backfilled = await env.core.projects.backfillProjectBotToolPolicies()
+      assert.equal(backfilled, 1)
+      const polCheck = (await env.db.query<{ tool: string; allowed: boolean }>(
+        `SELECT tool, allowed FROM agent_tool_policies WHERE agent_id = $1 AND tool IN ('device_tools', 'device_call', 'project_fs_list') ORDER BY tool`,
+        [prj.botAgentId],
+      )).rows
+      assert.deepEqual(polCheck, [
+        { tool: 'device_call', allowed: false },
+        { tool: 'device_tools', allowed: true },
+      ])
+
+      // 8) Offline bound device maps cleanly to E_DEVICE_OFFLINE
+      devProj.close()
+      await waitFor(() => !env.core.hub.isOnline(pProj.deviceId))
+      await env.db.query(`UPDATE agent_tool_policies SET allowed = true WHERE agent_id = $1 AND tool = 'device_call'`, [prj.botAgentId])
+      const offlineRes = await mcpCall(env, botToken, 'device_call', { tool: 'fs.list', args: { path: '/work/fs-demo' } })
+      assert.equal(offlineRes.ok, false)
+      assert.equal(offlineRes.code, 'E_DEVICE_OFFLINE')
+
+      devHost.close()
+      devOther.close()
     } finally {
       await env.close()
     }

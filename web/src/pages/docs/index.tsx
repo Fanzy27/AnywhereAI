@@ -1415,6 +1415,10 @@ export default function Page({ param, go }: PageProps) {
             project={projectModal.project}
             initialEnableBot={projectModal.initialEnableBot}
             onClose={() => setProjectModal({ open: false })}
+            onOpenDoc={(path) => {
+              setProjectModal({ open: false })
+              go('docs', path)
+            }}
             onUpdated={async () => { await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]) }}
             onArchived={async () => { await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()]) }}
           />

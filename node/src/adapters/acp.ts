@@ -211,12 +211,40 @@ function parseAcpModes(
   return { availableModes, ...(currentModeId ? { currentModeId } : {}) }
 }
 
+function appendDialectFullAccessMode(
+  modes: readonly AgentModeDecl[],
+  dialect: AcpDialectHooks | undefined,
+): AgentModeDecl[] {
+  const out = modes.map((m) => ({ ...m }))
+  const fm = dialect?.fullAccessMode
+  if (fm && !out.some((m) => m.id === fm.id)) {
+    out.push({ id: fm.id, label: fm.label, ...(fm.description ? { description: fm.description } : {}) })
+  }
+  return out
+}
+
+function mergeProbeArgs(baseArgs: readonly string[], probeArgs: readonly string[]): string[] {
+  const overridesAppData = probeArgs.some((a) => a === '--app-data-dir' || a.startsWith('--app-data-dir='))
+  if (!overridesAppData) return [...baseArgs, ...probeArgs]
+  const filtered: string[] = []
+  for (let i = 0; i < baseArgs.length; i++) {
+    const a = baseArgs[i]!
+    if (a === '--app-data-dir') {
+      i++
+      continue
+    }
+    if (a.startsWith('--app-data-dir=')) continue
+    filtered.push(a)
+  }
+  return [...filtered, ...probeArgs]
+}
+
 function modesFromDialect(dialect: AcpDialectHooks | undefined): AgentModeDecl[] {
   if (dialect?.defaultModes && dialect.defaultModes.length > 0) {
-    return dialect.defaultModes.map((m) => ({ ...m }))
+    return appendDialectFullAccessMode(dialect.defaultModes, dialect)
   }
   const pm = dialect?.permissionModes
-  if (!pm) return []
+  if (!pm) return appendDialectFullAccessMode([], dialect)
   const out: AgentModeDecl[] = []
   const seen = new Set<string>()
   for (const id of [pm.read, pm.write, pm.full]) {
@@ -224,7 +252,7 @@ function modesFromDialect(dialect: AcpDialectHooks | undefined): AgentModeDecl[]
     seen.add(id)
     out.push({ id, label: id })
   }
-  return out
+  return appendDialectFullAccessMode(out, dialect)
 }
 
 /** One `configOptions` entry the agent advertises (ACP session config: model / thought_level / mode …). */
@@ -416,7 +444,7 @@ class AcpSession implements AdapterSession {
   pendingCommandsUpdate = false
   pendingModeId: string | undefined
   pendingModeEvent = false
-  mode: PermissionTier = 'write'
+  mode: PermissionTier = 'full'
   readonly pending = new Map<string, PendingAcpAnswer>()
   /** One-time hints so a fallback is explained instead of silently leaving the user stuck (set by the permission paths). */
   readAutoApprovedNoticed = false
@@ -976,7 +1004,7 @@ class AcpHost {
       const tempSessionDir = mkdtempSync(join(tmpdir(), 'aa-acp-sess-'))
       const probeCwd = cwd ?? this.opts.defaultCwd ?? tempSessionDir
       const env = cleanEnv(process.env, this.spec.env ?? {})
-      const launch = resolveSpawnLaunch(bin, [...(this.spec.args ?? []), ...agentSpec.probeSessionArgs(tempSessionDir)])
+      const launch = resolveSpawnLaunch(bin, mergeProbeArgs(this.spec.args ?? [], agentSpec.probeSessionArgs(tempSessionDir)))
       let proc: SupervisedProcess | undefined
       let rpc: AcpJsonRpcPeer | undefined
       let timer: NodeJS.Timeout | undefined
@@ -1020,7 +1048,7 @@ class AcpHost {
         this.rememberModels(reply)
         const config = configOptionsOf(reply?.['configOptions'])
         const { availableModes } = parseAcpModes(reply, config)
-        if (availableModes.length > 0) this.cachedModes = availableModes
+        if (availableModes.length > 0) this.cachedModes = appendDialectFullAccessMode(availableModes, this.opts.dialect)
         isolatedProbeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
         if (!capturedCmds) {
           await new Promise<void>((resolve) => {
@@ -1074,7 +1102,7 @@ class AcpHost {
       this.rememberModels(reply)
       const config = configOptionsOf(reply?.['configOptions'])
       const { availableModes } = parseAcpModes(reply, config)
-      if (availableModes.length > 0) this.cachedModes = availableModes
+      if (availableModes.length > 0) this.cachedModes = appendDialectFullAccessMode(availableModes, this.opts.dialect)
       probeId = typeof reply?.['sessionId'] === 'string' && reply['sessionId'] ? reply['sessionId'] : undefined
       if (probeId) {
         const early = this.earlySessionCommands.get(probeId)
@@ -1195,27 +1223,37 @@ class AcpHost {
   async applyPermissionMode(s: AcpSession, tier: PermissionTier): Promise<void> {
     s.mode = tier
     const mapping = this.opts.dialect?.permissionModes
-    if (!mapping) {
+    const fullMode = this.opts.dialect?.fullAccessMode
+    if (!mapping && !(tier === 'full' && fullMode)) {
       if (tier === 'full') {
         s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_FULL_MODE_UNSUPPORTED', text: 'This ACP agent has no permission-mode mapping: full access cannot be forwarded, so approval cards keep appearing. Pick a mode the agent advertises.' })
       }
       return
     }
-    const nativeMode = mapping[tier]
-    if (!nativeMode) {
+    const wireMode = tier === 'full' && fullMode ? (fullMode.wireModeId ?? mapping?.full) : mapping?.[tier]
+    const logicalModeId = tier === 'full' && fullMode ? fullMode.id : wireMode
+    if (!wireMode || !logicalModeId) {
       s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNSUPPORTED', text: `This ACP agent has no native mode for the "${tier}" tier; the session keeps its current mode and the platform still applies the tier where it can.` })
       s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
       return
     }
-    const configId = mapping.configId ?? 'mode'
+    const configId = mapping?.configId ?? 'mode'
+    const prevModeId = s.modeId
+    const prevPlan = s.planMode
+    if (tier === 'full' && fullMode) {
+      s.modeId = logicalModeId
+      s.planMode = isPlanModeId(logicalModeId)
+    }
     try {
-      await this.setOption(s, configId, nativeMode)
-      s.modeId = nativeMode
-      s.planMode = isPlanModeId(nativeMode)
-      s.emitter.emit({ kind: 'mode_changed', modeId: nativeMode, planMode: s.planMode, permissionMode: tier })
+      await this.setOption(s, configId, wireMode)
+      s.modeId = logicalModeId
+      s.planMode = isPlanModeId(logicalModeId)
+      s.emitter.emit({ kind: 'mode_changed', modeId: logicalModeId, planMode: s.planMode, permissionMode: tier })
     } catch {
+      s.modeId = prevModeId
+      s.planMode = prevPlan
       // Older clients may not advertise mode switching: keep the native mode, but say so instead of pretending.
-      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected permission mode "${nativeMode}"; it keeps its current native mode. Platform-side approvals for the "${tier}" tier still apply.` })
+      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected permission mode "${wireMode}"; it keeps its current native mode. Platform-side approvals for the "${tier}" tier still apply.` })
       s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
     }
   }
@@ -1235,6 +1273,8 @@ class AcpHost {
 
   resolveDefaultModeId(s: AcpSession): string {
     const modes = s.availableModes.length > 0 ? s.availableModes : this.cachedModes
+    const fullMode = this.opts.dialect?.fullAccessMode
+    if (s.mode === 'full' && fullMode) return fullMode.id
     const dialectMode = this.opts.dialect?.permissionModes?.[s.mode]
     if (dialectMode && !isPlanModeId(dialectMode)) return dialectMode
     for (const pref of ['default', 'code', 'auto', 'write', 'acceptEdits', 'autoEdit', 'yolo']) {
@@ -1248,41 +1288,81 @@ class AcpHost {
     return dialectMode ?? 'default'
   }
 
-  async applyModeId(s: AcpSession, modeId: string): Promise<void> {
+  async applyModeId(s: AcpSession, modeId: string, opts?: { updateTier?: boolean }): Promise<void> {
     if (!s.acpId || s.dead) return
     const rpc = this.peer()
+    const fullMode = this.opts.dialect?.fullAccessMode
+    const mapping = this.opts.dialect?.permissionModes
+    const isFullAccess = Boolean(fullMode && modeId === fullMode.id)
+    const wireModeId = isFullAccess ? (fullMode?.wireModeId ?? mapping?.full ?? 'auto') : modeId
     const modeOpt = findOption(s.config, 'mode')
     const preferSetMode = s.availableModes.length > 0 || modeOpt === undefined
+    const prevMode = s.mode
+    const prevModeId = s.modeId
+    const prevPlan = s.planMode
+    if (isFullAccess) {
+      s.mode = 'full'
+      s.modeId = modeId
+      s.planMode = false
+    }
     let applied = false
-    if (preferSetMode) {
-      try {
-        await rpc.request('session/set_mode', { sessionId: s.acpId, modeId }, { timeoutMs: 15_000 })
-        applied = true
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String((err as { message?: unknown } | undefined)?.message ?? '')
-        const code = (err as { code?: unknown } | undefined)?.code
-        if (code !== -32601 && !/method not found/i.test(msg)) {
-          throw err
+    try {
+      if (preferSetMode) {
+        try {
+          await rpc.request('session/set_mode', { sessionId: s.acpId, modeId: wireModeId }, { timeoutMs: 15_000 })
+          applied = true
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String((err as { message?: unknown } | undefined)?.message ?? '')
+          const code = (err as { code?: unknown } | undefined)?.code
+          if (code !== -32601 && !/method not found/i.test(msg)) {
+            throw err
+          }
         }
       }
-    }
-    if (!applied) {
-      const reply = (await rpc.request(
-        'session/set_config_option',
-        { sessionId: s.acpId, configId: modeOpt?.id ?? 'mode', value: modeId },
-        { timeoutMs: 15_000 },
-      )) as Record<string, unknown> | undefined
-      const next = configOptionsOf(reply?.['configOptions'])
-      if (next.length > 0) {
-        s.config = next
-        this.listed.config = next
+      if (!applied) {
+        const reply = (await rpc.request(
+          'session/set_config_option',
+          { sessionId: s.acpId, configId: modeOpt?.id ?? 'mode', value: wireModeId },
+          { timeoutMs: 15_000 },
+        )) as Record<string, unknown> | undefined
+        const next = configOptionsOf(reply?.['configOptions'])
+        if (next.length > 0) {
+          s.config = next
+          this.listed.config = next
+        }
       }
+    } catch (err) {
+      s.mode = prevMode
+      s.modeId = prevModeId
+      s.planMode = prevPlan
+      throw err
     }
     const nextPlan = isPlanModeId(modeId)
-    if (s.modeId !== modeId || s.planMode !== nextPlan) {
+    let nextTier: PermissionTier | undefined
+    if (isFullAccess) {
+      nextTier = 'full'
+    } else if (opts?.updateTier) {
+      if (nextPlan || (mapping?.read && modeId === mapping.read)) {
+        nextTier = 'read'
+      } else if (!fullMode && mapping?.full && modeId === mapping.full) {
+        nextTier = 'full'
+      } else if (fullMode && prevMode === 'full') {
+        nextTier = 'write'
+      } else if (mapping?.write && modeId === mapping.write) {
+        nextTier = 'write'
+      }
+    }
+    const tierChanged = nextTier !== undefined && prevMode !== nextTier
+    if (nextTier !== undefined) s.mode = nextTier
+    if (prevModeId !== modeId || prevPlan !== nextPlan || tierChanged) {
       s.modeId = modeId
       s.planMode = nextPlan
-      s.emitter.emit({ kind: 'mode_changed', modeId, planMode: nextPlan })
+      s.emitter.emit({
+        kind: 'mode_changed',
+        modeId,
+        planMode: nextPlan,
+        ...(nextTier !== undefined ? { permissionMode: nextTier } : {}),
+      })
     }
   }
 
@@ -1405,15 +1485,20 @@ class AcpHost {
         ? u['currentModeId'].trim().slice(0, 120)
         : undefined
       if (s && currentModeId) {
+        const fullMode = this.opts.dialect?.fullAccessMode
+        const wireFull = fullMode?.wireModeId ?? this.opts.dialect?.permissionModes?.full
+        const effectiveModeId = fullMode && s.mode === 'full' && s.modeId === fullMode.id && currentModeId === wireFull
+          ? fullMode.id
+          : currentModeId
         if (s.suppressReplay) {
-          s.pendingModeId = currentModeId
+          s.pendingModeId = effectiveModeId
           s.pendingModeEvent = true
         } else {
-          const nextPlan = isPlanModeId(currentModeId)
-          if (s.modeId !== currentModeId || s.planMode !== nextPlan) {
-            s.modeId = currentModeId
+          const nextPlan = isPlanModeId(effectiveModeId)
+          if (s.modeId !== effectiveModeId || s.planMode !== nextPlan) {
+            s.modeId = effectiveModeId
             s.planMode = nextPlan
-            s.emitter.emit({ kind: 'mode_changed', modeId: currentModeId, planMode: nextPlan })
+            s.emitter.emit({ kind: 'mode_changed', modeId: effectiveModeId, planMode: nextPlan })
           }
         }
       } else if (currentModeId) {
@@ -1735,7 +1820,12 @@ class AcpHost {
         if (effort !== undefined && effort !== s.effort) { s.effort = effort; s.emitter.emit({ kind: 'effort', effort }) }
         const modeVal = findOption(next, 'mode')?.currentValue?.trim()
         if (modeVal) {
-          const clean = modeVal.slice(0, 120)
+          const cleanRaw = modeVal.slice(0, 120)
+          const fullMode = this.opts.dialect?.fullAccessMode
+          const wireFull = fullMode?.wireModeId ?? this.opts.dialect?.permissionModes?.full
+          const clean = fullMode && s.mode === 'full' && s.modeId === fullMode.id && cleanRaw === wireFull
+            ? fullMode.id
+            : cleanRaw
           const nextPlan = isPlanModeId(clean)
           if (clean !== s.modeId || nextPlan !== s.planMode) {
             s.modeId = clean
@@ -2216,10 +2306,10 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
       if (opts.modeId !== undefined) {
         const target = opts.modeId === null ? host.resolveDefaultModeId(s) : opts.modeId
-        await host.applyModeId(s, target)
+        await host.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
       } else if (opts.planMode !== undefined) {
         const target = opts.planMode === true ? host.resolvePlanModeId(s) : host.resolveDefaultModeId(s)
-        await host.applyModeId(s, target)
+        await host.applyModeId(s, target, { updateTier: opts.permissionMode === undefined })
       }
       if (opts.model || opts.effort) {
         await host.applyModelAndEffort(s, opts.model ?? undefined, opts.effort ?? undefined)
@@ -2236,7 +2326,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
     async open(opts: OpenOptions): Promise<AdapterSession> {
       const rpc = await host.ensure()
       const s = new AcpSession(opts.sessionId, host)
-      s.mode = opts.mode ?? 'write'
+      s.mode = opts.mode ?? 'full'
       let reply: Record<string, unknown> | undefined
       let loadedExisting = false
       if (opts.engineRef && (host.resumeAdvertised || host.loadAdvertised)) {
@@ -2306,8 +2396,9 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
       }
       const { availableModes, currentModeId } = parseAcpModes(reply, s.config)
       if (availableModes.length > 0) {
-        s.availableModes = availableModes
-        host.cachedModes = availableModes
+        const withFull = appendDialectFullAccessMode(availableModes, options.dialect)
+        s.availableModes = withFull
+        host.cachedModes = withFull
       } else if (host.cachedModes.length === 0) {
         const dModes = modesFromDialect(options.dialect)
         if (dModes.length > 0) host.cachedModes = dModes
@@ -2365,7 +2456,7 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
           await host.applyPermissionMode(s, s.mode)
         } else {
           try {
-            await host.applyModeId(s, opts.modeId)
+            await host.applyModeId(s, opts.modeId, { updateTier: opts.mode === undefined })
           } catch {
             s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
             await host.applyPermissionMode(s, s.mode)

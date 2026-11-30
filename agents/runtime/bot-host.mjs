@@ -121,26 +121,44 @@ export async function resolveOpenBot({ api, p = {}, chief, role = 'chief', needs
 }
 
 const inFlightBotMounts = new WeakMap()
+const mountedBotForks = new WeakMap()
 
 /**
  * Mount the platform MCP server on one Bot's agent scope (idempotent: an agent that already publishes
- * `mcp__anywhere__*` is left alone, and concurrent calls for the same agent serialize cleanly).
- * The Chief and every Bot share this mount path, so a Bot created at runtime has the same tools as the built-in one.
+ * `mcp__anywhere__*` with the same `fingerprint` is left alone, and concurrent calls for the same agent
+ * serialize cleanly). When `fingerprint` changes (e.g. a Project Bot's project defaults or routingHint
+ * changed), the previous MCP fork is disposed and re-mounted so `tools/list` refreshes live.
  */
-export async function ensureBotTools({ sessionController, mcpClient, bot, config, requiredTool = ANYWHERE_MCP_TOOL }) {
+export async function ensureBotTools({ sessionController, mcpClient, bot, config, requiredTool = ANYWHERE_MCP_TOOL, fingerprint }) {
   const sessionId = typeof bot?.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : bot?.id
   if (typeof sessionId !== 'string' || sessionId === '') throw new Error('E_BOT_NO_SESSION')
   const resolved = await sessionController.resolveAgent(sessionId)
   const agent = resolved?.agent
   if (agent === undefined || agent === null) throw new Error('E_BOT_AGENT_UNAVAILABLE')
   const toolNames = () => agent.ctx.get('tools').definitions(agent).map(tool => tool.name)
-  if (!toolNames().includes(requiredTool)) {
+  const needsMount = () => {
+    if (!toolNames().includes(requiredTool)) return true
+    if (fingerprint !== undefined) {
+      const held = mountedBotForks.get(agent)
+      if (held && held.fingerprint !== fingerprint) return true
+    }
+    return false
+  }
+  if (needsMount()) {
     let pending = inFlightBotMounts.get(agent)
     if (pending === undefined) {
       pending = Promise.resolve()
         .then(async () => {
-          if (!toolNames().includes(requiredTool)) {
-            await agent.ctx.plugin(mcpClient, config).await()
+          const prev = mountedBotForks.get(agent)
+          const fpChanged = fingerprint !== undefined && prev !== undefined && prev.fingerprint !== fingerprint
+          if (fpChanged && typeof prev?.fork?.dispose === 'function') {
+            await Promise.resolve(prev.fork.dispose()).catch(() => undefined)
+            mountedBotForks.delete(agent)
+          }
+          if (!toolNames().includes(requiredTool) || fpChanged) {
+            const fork = agent.ctx.plugin(mcpClient, config)
+            await fork.await()
+            mountedBotForks.set(agent, { fork, fingerprint })
           }
         })
         .finally(() => {
@@ -181,11 +199,15 @@ function parseDshBotError(reason) {
  * its agent scope, then the host state is refreshed so every device sees the new Bot. Returns the
  * identity the device node needs to declare its `server-bot` agent.
  */
-export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, projectBotInstructions, projectWorkDir, workDir }) {
+export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provider, defaultModel, platformInstructions, projectBotInstructions, buildProjectBotInstructions, projectWorkDir, workDir }) {
   return async function createBot(input = {}) {
-    const isProjBot = input.role === PROJECT_BOT_BRIEF || input.role === PROJECT_BOT_ROLE
-    const effectiveInstructions = isProjBot && typeof projectBotInstructions === 'string' && projectBotInstructions !== ''
-      ? projectBotInstructions
+    const isProjBot = input.role === PROJECT_BOT_BRIEF || input.role === PROJECT_BOT_ROLE || Boolean(input.projectMeta?.projectId)
+    const projectMeta = input.projectMeta && typeof input.projectMeta === 'object' ? input.projectMeta : undefined
+    const computedProjectInstructions = isProjBot && typeof buildProjectBotInstructions === 'function'
+      ? buildProjectBotInstructions(projectMeta)
+      : projectBotInstructions
+    const effectiveInstructions = isProjBot && typeof computedProjectInstructions === 'string' && computedProjectInstructions !== ''
+      ? computedProjectInstructions
       : platformInstructions
     const effectiveWorkDir = isProjBot && typeof projectWorkDir === 'string' && projectWorkDir !== ''
       ? projectWorkDir
@@ -217,7 +239,7 @@ export function makeCreateBot({ api, ensureBotTools: mountTools, refresh, provid
       }
       throw error
     }
-    await mountTools(bot)
+    await mountTools(bot, projectMeta)
     void refresh()
     return { botId: bot.id, agentId: bot.id, name: bot.name, model: bareModel(provider, bot.model), effort: bot.effort, sessionId: bot.sessionId ?? bot.id }
   }

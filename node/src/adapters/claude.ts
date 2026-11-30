@@ -239,7 +239,7 @@ class ClaudeSession implements AdapterSession {
   private readonly subagentCatalog = new Map<string, { taskId: string; name?: string; parentId: string; depth: number; status: 'running' | 'done' | 'failed' | 'stopped' }>()
   private readonly taskToChildId = new Map<string, string>()
   private idleWaiters: Array<() => void> = []
-  private mode: PermissionTier = 'write'
+  private mode: PermissionTier = 'full'
   private planMode = false
   private modeId = 'acceptEdits'
   private lastNonPlanModeId = 'acceptEdits'
@@ -317,7 +317,7 @@ class ClaudeSession implements AdapterSession {
   }
 
   private async doStart(opts: OpenOptions): Promise<void> {
-    this.mode = opts.mode ?? 'write'
+    this.mode = opts.mode ?? 'full'
     this.cwd = opts.cwd
     this.effort = opts.effort
     this.planMode = opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read'
@@ -342,7 +342,10 @@ class ClaudeSession implements AdapterSession {
       this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[opts.mode]
       args.push('--permission-mode', MODE_FLAG[opts.mode])
     } else {
-      this.modeId = 'acceptEdits'
+      if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[this.mode]} (the "${this.mode}" tier) instead.` })
+      this.modeId = MODE_FLAG[this.mode]
+      this.lastNonPlanModeId = MODE_FLAG[this.mode]
+      args.push('--permission-mode', MODE_FLAG[this.mode])
     }
     if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)
     if (opts.effort !== undefined) args.push('--effort', opts.effort)

@@ -1208,3 +1208,132 @@ test('hub live external session import: preserves running state while inProgress
     dev.handlers.set('node.session.import_history', prevImport)
   }
 })
+
+test('hub external auto-sync survives commands_updated/mode_changed probes, runtime restarts, and recovers from premature turn_ended into Turn 2', async () => {
+  const prevImport = dev.handlers.get('node.session.import_history')!
+
+  const ref = 'scroll-jump-repro-1'
+  const sid = `dev:antigravity:${ref}`
+  const t0 = Date.now() - 20_000
+  let stage: 'turn1_premature_close' | 'turn1_continued_plus_turn2' = 'turn1_premature_close'
+
+  dev.handlers.set('node.session.import_history', (params: Record<string, unknown>) => {
+    const engineRef = typeof params['engineRef'] === 'string' ? params['engineRef'] : undefined
+    if (engineRef !== ref) return prevImport(params)
+    const sessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : sid
+    const after = typeof params['afterSourceSeq'] === 'number' ? params['afterSourceSeq'] : -1
+    const all: Array<Record<string, unknown> & { source: { streamId: string; seq: number; index: number } }> = [
+      { kind: 'user_message', input: 'Fix scroll jump', evidence: 'conversation', sessionId, agentPath: [], receivedAt: t0, source: { streamId: `import:${ref}`, seq: 0, index: 0 } },
+      { kind: 'turn_started', sessionId, agentPath: [], receivedAt: t0 + 10, source: { streamId: `import:${ref}`, seq: 1, index: 0 } },
+      { kind: 'text_delta', text: 'Waiting on background probe...', sessionId, agentPath: [], receivedAt: t0 + 100, source: { streamId: `import:${ref}`, seq: 2, index: 0 } },
+    ]
+    if (stage === 'turn1_premature_close') {
+      // Simulate an already-committed premature synthetic turn_ended from earlier bug
+      all.push(
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId, agentPath: [], receivedAt: t0 + 100, source: { streamId: `import:${ref}`, seq: 2, index: 1 } },
+      )
+    } else {
+      // Turn 1 actually continued (no turn_started between seq 2 and seq 3!), finished at seq 4, then Turn 2 started at seq 5!
+      all.push(
+        { kind: 'tool_call_started', callId: 'agy-3', tool: 'edit_file', toolKind: 'edit', sessionId, agentPath: [], receivedAt: t0 + 500, source: { streamId: `import:${ref}`, seq: 3, index: 0 } },
+        { kind: 'tool_call_ended', callId: 'agy-3', result: 'ok', sessionId, agentPath: [], receivedAt: t0 + 600, source: { streamId: `import:${ref}`, seq: 4, index: 0 } },
+        { kind: 'text_delta', text: 'Turn 1 audit complete.', sessionId, agentPath: [], receivedAt: t0 + 700, source: { streamId: `import:${ref}`, seq: 5, index: 0 } },
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId, agentPath: [], receivedAt: t0 + 700, source: { streamId: `import:${ref}`, seq: 5, index: 1 } },
+        { kind: 'user_message', input: '推进修复吧', evidence: 'conversation', sessionId, agentPath: [], receivedAt: t0 + 2_000, source: { streamId: `import:${ref}`, seq: 6, index: 0 } },
+        { kind: 'turn_started', sessionId, agentPath: [], receivedAt: t0 + 2_010, source: { streamId: `import:${ref}`, seq: 7, index: 0 } },
+        { kind: 'tool_call_started', callId: 'agy-8', tool: 'run_command', toolKind: 'run', sessionId, agentPath: [], receivedAt: t0 + 2_100, source: { streamId: `import:${ref}`, seq: 8, index: 0 } },
+      )
+    }
+    const filtered = all.filter((e) => e.source.seq > after || (after >= 0 && e.source.seq === after && e.source.index > 0))
+    const inProgress = stage === 'turn1_continued_plus_turn2'
+    return {
+      title: 'Session Loading Scroll Jump Fix',
+      cwd: '/tmp/scroll-proj',
+      events: filtered,
+      nextSourceSeq: filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after),
+      hasMore: false,
+      truncated: false,
+      inProgress,
+      externalState: inProgress ? 'running' : 'idle',
+    }
+  })
+
+  try {
+    // 1. Initial sync imports Turn 1 up to the premature turn_ended (`state: idle`)
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'antigravity',
+      complete: false,
+      sessions: [{
+        id: sid,
+        agentId: 'antigravity',
+        deviceId: devId,
+        title: 'Session Loading Scroll Jump Fix',
+        titleSource: 'engine',
+        cwd: '/tmp/scroll-proj',
+        engineRef: ref,
+        state: 'idle',
+        startedBy: 'device',
+        writes: false,
+        createdAt: t0,
+        lastAt: t0 + 100,
+      }],
+    })
+    let deadline = Date.now() + 5_000
+    while (Date.now() < deadline && ((await env.core.store.getRow(sid))?.last_seq ?? 0) < 4) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal((await env.core.store.getRow(sid))?.state, 'idle')
+
+    // 2. User opens the session in Web UI -> `node.session.commands` / ACP probe appends `mode_changed`,
+    //    `commands_updated`, and `usage` under random non-import streamIds (overwriting `last_source`!)
+    await env.core.store.append(devId, sid, [
+      { kind: 'mode_changed', modeId: 'default', sessionId: sid, agentPath: [], receivedAt: t0 + 200, source: { streamId: '8477b102', seq: 0, index: 0 } },
+      { kind: 'commands_updated', commands: [], sessionId: sid, agentPath: [], receivedAt: t0 + 210, source: { streamId: 'eaebba97', seq: 0, index: 0 } },
+      { kind: 'usage', usage: { tokens: { input: 10, output: 20 } }, sessionId: sid, agentPath: [], receivedAt: t0 + 220, source: { streamId: 'eaebba97', seq: 1, index: 0 } },
+    ] as never)
+
+    // 3. External app finishes Turn 1 AND starts Turn 2 -> `core.sessions.sync` MUST NOT be blocked by metadata probes,
+    //    MUST synthesize a reopen `turn_started` before mid-turn continuation `seq 3`, AND import Turn 2 as `running`!
+    stage = 'turn1_continued_plus_turn2'
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'antigravity',
+      complete: false,
+      sessions: [{
+        id: sid,
+        agentId: 'antigravity',
+        deviceId: devId,
+        title: 'Session Loading Scroll Jump Fix',
+        titleSource: 'engine',
+        cwd: '/tmp/scroll-proj',
+        engineRef: ref,
+        state: 'running',
+        startedBy: 'device',
+        writes: false,
+        createdAt: t0,
+        lastAt: t0 + 2_100,
+      }],
+    })
+    deadline = Date.now() + 5_000
+    while (Date.now() < deadline && ((await env.core.store.getRow(sid))?.state !== 'running')) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    const rowAfterTurn2 = await env.core.store.getRow(sid)
+    assert.equal(rowAfterTurn2?.state, 'running', 'Turn 2 must auto-sync and show running despite prior commands_updated/mode_changed probes')
+    assert.equal(rowAfterTurn2?.turn_active, true)
+    const snap = await env.core.store.snapshot(sid)
+    const users = snap.events.filter((e) => e.kind === 'user_message') as Array<{ input: string }>
+    assert.deepEqual(users.map((u) => u.input), ['Fix scroll jump', '推进修复吧'])
+    // Verify synthetic reopen `turn_started` bracketed the continued Turn 1 events before Turn 1's real `turn_ended`!
+    const turnStarts = snap.events.filter((e) => e.kind === 'turn_started')
+    const turnEnds = snap.events.filter((e) => e.kind === 'turn_ended')
+    assert.equal(turnStarts.length, 3, 'initial Turn 1 + synthetic reopen for continued Turn 1 + Turn 2')
+    assert.equal(turnEnds.length, 2, 'premature Turn 1 end + real Turn 1 end; Turn 2 remains open')
+
+    // 4. App/runtime restart MUST NOT falsely abort this live external-app session!
+    const aborted = await env.core.hub.finalizeInterruptedSessions(devId, 'runtime_restarted')
+    assert.equal(aborted, 0, 'runtime_restarted must not abort purely-external imported sessions')
+    assert.equal((await env.core.store.getRow(sid))?.state, 'running')
+  } finally {
+    dev.handlers.set('node.session.import_history', prevImport)
+  }
+})

@@ -17,7 +17,12 @@ import {
 import { LeaseAcquireParamsSchema, LeaseAcquireResultSchema, LeaseReleaseParamsSchema, LeaseReleaseResultSchema } from './lease.ts'
 import { DigestPullParamsSchema, DigestPullResultSchema, DigestPushParamsSchema } from './digest.ts'
 import { SubagentListParamsSchema, SubagentListResultSchema, SubagentPromptParamsSchema, SubagentPromptResultSchema } from './subagent.ts'
-import { FileListParamsSchema, FileListResultSchema, FileReadParamsSchema, FileReadResultSchema } from './files.ts'
+import {
+  FileListParamsSchema, FileListResultSchema,
+  FileReadParamsSchema, FileReadResultSchema,
+  FileStatParamsSchema, FileStatResultSchema,
+  FileReadChunkParamsSchema, FileReadChunkResultSchema,
+} from './files.ts'
 import { TerminalOpenParamsSchema, TerminalInfoSchema, TerminalInputParamsSchema, TerminalResizeParamsSchema, TerminalReadParamsSchema, TerminalReadResultSchema, TerminalCloseParamsSchema, TerminalOkSchema, TerminalCloseResultSchema } from './terminal.ts'
 import { NodeSourceProbeParamsSchema, NodeSourceProbeResultSchema, NodeSourceSyncParamsSchema, NodeSourceSyncResultSchema, NodeSourceWatchParamsSchema, NodeSourceWatchResultSchema, CoreSourcePushParamsSchema, CoreSourcePushResultSchema } from './sources.ts'
 import { NodeMcpTestParamsSchema, NodeMcpTestResultSchema, NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema } from './mcp.ts'
@@ -213,6 +218,26 @@ export const WorkspaceCreateParamsSchema = looseObject({ name: z.string().min(1)
  * the Bot across restarts); the hub only names it and opens its one permanent conversation. A Bot is an ordinary
  * `AgentDecl` with `kind:'server-bot'` (`super` = the built-in chief), so every per-agent route keeps working unchanged.
  */
+/** Optional project metadata passed during `node.bot.create` so a Project Bot has its exact contract before kickoff. */
+export const BotCreateProjectMetaSchema = looseObject({
+  projectId: Id,
+  name: z.string().min(1).max(200),
+  slug: z.string().min(1).max(160).optional(),
+  deviceId: Id.optional(),
+  deviceName: z.string().max(200).optional(),
+  rootPath: z.string().max(4_096).optional(),
+  docPath: z.string().max(400).nullable().optional(),
+  configDocPath: z.string().max(400).nullable().optional(),
+  autonomyMode: z.string().max(60).optional(),
+  routingHint: z.string().max(2_000).optional(),
+  defaultAgentId: Id.nullable().optional(),
+  defaultPermission: z.enum(['read', 'write', 'full']).optional(),
+  defaultModeId: z.string().max(120).nullable().optional(),
+  defaultModel: z.string().max(200).nullable().optional(),
+  defaultEffort: z.string().max(100).nullable().optional(),
+})
+export type BotCreateProjectMeta = z.infer<typeof BotCreateProjectMetaSchema>
+
 export const BotCreateParamsSchema = looseObject({
   name: z.string().min(1).max(80),
   /** One-line role/duty written into the Bot's role. */
@@ -222,6 +247,8 @@ export const BotCreateParamsSchema = looseObject({
   model: z.string().max(200).optional(),
   effort: z.string().max(100).optional(),
   color: z.string().max(40).optional(),
+  /** Project binding metadata for Managed Project Bots (`role: '项目管家'`). */
+  projectMeta: BotCreateProjectMetaSchema.optional(),
 })
 /** The declaration as it appears in the device's next `node.hello` (the device, not the hub, mints the id). */
 export const BotCreateResultSchema = looseObject({ agent: AgentDeclSchema })
@@ -315,6 +342,8 @@ export const METHODS = {
   /** Read-only child-session catalog of one platform session; `supported:false` = engine has no subagent API. */
   /** Read-only file access for the inspector panel (device scopes apply). */
   'node.file.read': m('hub_to_device', FileReadParamsSchema, FileReadResultSchema, 'device', false),
+  'node.file.stat': m('hub_to_device', FileStatParamsSchema, FileStatResultSchema, 'device', false),
+  'node.file.read_chunk': m('hub_to_device', FileReadChunkParamsSchema, FileReadChunkResultSchema, 'device', false),
   'node.file.list': m('hub_to_device', FileListParamsSchema, FileListResultSchema, 'device', false),
   'node.terminal.open': m('hub_to_device', TerminalOpenParamsSchema, TerminalInfoSchema, 'device', true),
   'node.terminal.input': m('hub_to_device', TerminalInputParamsSchema, TerminalOkSchema, 'device', true),

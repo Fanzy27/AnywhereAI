@@ -671,6 +671,8 @@ export default {
   "cx.mode.plan.desc": "Read-only exploration and planning before making changes",
   "cx.mode.bypassPermissions": "Bypass permissions",
   "cx.mode.bypassPermissions.desc": "Skip all permission prompts (use with caution)",
+  "cx.mode.turbo": "Turbo (Full access)",
+  "cx.mode.turbo.desc": "Run all commands without restrictions or approval prompts",
   "cx.mode.readOnly": "Read-only",
   "cx.mode.readOnly.desc": "Read-only sandbox; file edits and destructive commands are blocked",
   "cx.mode.workspaceWrite": "Workspace write",

@@ -18,7 +18,7 @@ import { entryStatus } from './model'
 import { ChangesTab } from './ChangesTab'
 import { FilesTab } from './FilesTab'
 import { SubagentsTab } from './SubagentsTab'
-import { BrowserTab } from './BrowserTab'
+import { BrowserWorkspace } from './BrowserWorkspace'
 import { TerminalTab } from './TerminalTab'
 import type { InspectorStore, InspectorTab } from './useInspector'
 import './workbench.css'
@@ -55,40 +55,30 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
   const panelRef = useRef<HTMLElement>(null)
   useWindowBarPanel(panelRef)
   const [expanded, setExpanded] = useState(false)
-  const [terminalMounted, setTerminalMounted] = useState(false)
-  const [browserMounted, setBrowserMounted] = useState(false)
-  const [browserUrl, setBrowserUrl] = useState<string>('')
-  const [browserInstance, setBrowserInstance] = useState<number>(1)
-  const lastUrlId = useRef(store.pendingUrl?.id ?? 0)
+  const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null)
+  const [browserMountedFor, setBrowserMountedFor] = useState<string | null>(null)
+  const [browserNewTabReq, setBrowserNewTabReq] = useState(0)
+  const [browserTabCount, setBrowserTabCount] = useState(0)
 
-  // Mount persistent terminal / browser views lazily on first visit and keep them alive across tab switches.
-  useEffect(() => {
-    if (store.visible && store.tab === 'terminal') setTerminalMounted(true)
-    if (store.visible && store.tab === 'browser') setBrowserMounted(true)
-  }, [store.visible, store.tab])
+  const terminalMounted = terminalMountedFor === sessionId || (store.visible && store.tab === 'terminal')
+  const browserMounted = browserMountedFor === sessionId || (store.visible && store.tab === 'browser') || Boolean(store.pendingUrl)
 
-  // Deep-link URL from chat opens/navigates the Browser activity view.
+  // Remember mounted heavy views for the current session so switching tabs keeps PTY / browser tabs alive.
   useEffect(() => {
-    if (store.pendingUrl && store.pendingUrl.id > lastUrlId.current) {
-      lastUrlId.current = store.pendingUrl.id
-      setBrowserUrl(store.pendingUrl.url)
-      setBrowserInstance((n) => n + 1)
-      setBrowserMounted(true)
-    }
-  }, [store.pendingUrl])
+    if (terminalMounted && terminalMountedFor !== sessionId) setTerminalMountedFor(sessionId)
+    if (browserMounted && browserMountedFor !== sessionId) setBrowserMountedFor(sessionId)
+  }, [sessionId, terminalMounted, terminalMountedFor, browserMounted, browserMountedFor])
 
-  // Reset per-session mounted heavy views when switching to a different conversation.
+  // Reset per-session browser badge count when switching conversations.
   useEffect(() => {
-    setTerminalMounted(false)
-    setBrowserMounted(false)
-    setBrowserUrl('')
+    setBrowserTabCount(0)
   }, [sessionId])
 
   const selectActivity = useCallback((id: InspectorTab) => {
     store.setTab(id)
-    if (id === 'terminal') setTerminalMounted(true)
-    if (id === 'browser') setBrowserMounted(true)
-  }, [store])
+    if (id === 'terminal') setTerminalMountedFor(sessionId)
+    if (id === 'browser') setBrowserMountedFor(sessionId)
+  }, [store, sessionId])
 
   useEffect(() => {
     if (!activePage || !store.visible) return
@@ -105,7 +95,11 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
           })
         } else if (event.key.toLowerCase() === 't') {
           event.preventDefault()
-          selectActivity('browser')
+          if (store.tab === 'browser' && browserMounted) {
+            setBrowserNewTabReq((n) => n + 1)
+          } else {
+            selectActivity('browser')
+          }
         }
       }
       if (event.ctrlKey && event.key === '`') {
@@ -115,7 +109,7 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [activePage, store, selectActivity])
+  }, [activePage, store, selectActivity, browserMounted])
 
   const runningSubagents = useMemo(
     () => store.subagents.filter((entry) => entryStatus(entry) === 'running').length,
@@ -131,6 +125,7 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
       }
     }
     if (id === 'files' && store.presented.length > 0) return { count: store.presented.length }
+    if (id === 'browser' && browserTabCount > 0) return { count: browserTabCount }
     return {}
   }
 
@@ -235,7 +230,7 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
           hidden={store.tab !== 'subagents'}
         >
           {store.tab === 'subagents' && (
-            <SubagentsTab store={store} sessionId={sessionId} events={events} go={go} />
+            <SubagentsTab store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
           )}
         </div>
 
@@ -266,15 +261,13 @@ export function Inspector({ store, sessionId, sessionEngineRef, agentId, deviceI
             className="orca-sidebar-pane"
             hidden={store.tab !== 'browser'}
           >
-            <BrowserTab
-              key={`${sessionId}:${browserInstance}`}
-              id={`browser-${sessionId}-${browserInstance}`}
+            <BrowserWorkspace
+              key={sessionId}
+              sessionId={sessionId}
               active={store.visible && store.tab === 'browser'}
-              initialUrl={browserUrl}
-              onOpenRequested={(url) => {
-                setBrowserUrl(url)
-                setBrowserInstance((n) => n + 1)
-              }}
+              pendingUrl={store.pendingUrl}
+              newTabReq={browserNewTabReq}
+              onTabCountChange={setBrowserTabCount}
             />
           </div>
         )}

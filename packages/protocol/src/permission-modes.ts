@@ -19,6 +19,9 @@ export type SessionPermissionTier = 'read' | 'write' | 'full'
 
 export const SESSION_PERMISSION_TIERS: readonly SessionPermissionTier[] = ['read', 'write', 'full']
 
+/** Platform-wide default permission tier for new sessions, projects, and agent dispatches. */
+export const DEFAULT_SESSION_PERMISSION_TIER: SessionPermissionTier = 'full'
+
 export function isSessionPermissionTier(value: unknown): value is SessionPermissionTier {
   return value === 'read' || value === 'write' || value === 'full'
 }
@@ -85,16 +88,17 @@ const DSH_CATALOG: EnginePermissionCatalog = {
 const ANTIGRAVITY_CATALOG: EnginePermissionCatalog = {
   engine: 'antigravity',
   displayName: 'Antigravity',
-  // Verified against agy 1.5.19: `accept-edits` still asks for every shell command (even `ls`); `auto` asks
-  // nothing for safe commands. A write session therefore runs in `auto`, not `accept-edits`.
-  tierMode: { read: 'default', write: 'auto', full: 'auto' },
+  // Verified against agy 1.5.19/1.5.20: `accept-edits` asks for every shell command; `auto` asks nothing for safe
+  // commands; `turbo` maps to full access (`--dangerously-skip-permissions` + wire `auto` + platform auto-approve).
+  tierMode: { read: 'default', write: 'auto', full: 'turbo' },
   fullMode: 'client-auto-approve',
-  note: 'agy launches with --dangerously-skip-permissions when the session starts in full; a mid-session switch to full is enforced by the platform auto-approving session/request_permission. Question-style interaction_* requests always reach the user.',
+  note: 'Antigravity exposes `default`, `accept-edits`, `auto`, and `plan` over ACP; `turbo` represents full access (launches with --dangerously-skip-permissions + ACP `auto` + platform auto-approving session/request_permission). Question-style interaction_* requests always reach the user.',
   modes: [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
-    { id: 'accept-edits', label: 'Accept Edits', description: 'Approve file edits; every command still asks' },
-    { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions' },
+    { id: 'accept-edits', label: 'Accept Edits', description: 'Approve file edits; every command still asks', tier: 'write' },
+    { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions', tier: 'write' },
     { id: 'plan', label: 'Plan', description: 'Plan carefully before executing', tier: 'read' },
+    { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions', tier: 'full' },
   ],
 }
 
@@ -168,7 +172,37 @@ export function fullModeMechanism(engine: string | undefined): FullModeMechanism
   return permissionCatalogFor(engine)?.fullMode ?? 'client-auto-approve'
 }
 
-/** One-line explanation of a tier on a specific engine, e.g. `full → auto (client auto-approve)`. */
+/** Known native full-access mode ids across supported engines (ordered by specificity). */
+export const FULL_ACCESS_MODE_IDS: readonly string[] = [
+  'turbo',
+  'bypassPermissions',
+  'danger-full-access',
+  'yolo',
+  'fullAccess',
+  'full_access',
+  'bypass',
+  'auto-high',
+  'session',
+]
+
+/** Pick the preferred full-access native mode id from an advertised mode list (and optional engine catalog). */
+export function preferredFullModeId(
+  modes: readonly { id: string }[] | undefined,
+  engine?: string | undefined,
+): string | undefined {
+  const fromCatalog = nativeModeForTier(engine, 'full')
+  if (modes && modes.length > 0) {
+    if (fromCatalog && modes.some((m) => m.id === fromCatalog)) return fromCatalog
+    for (const id of FULL_ACCESS_MODE_IDS) {
+      if (modes.some((m) => m.id === id)) return id
+    }
+    if (engine === 'kimi' && modes.some((m) => m.id === 'auto')) return 'auto'
+    if (engine === 'goose' && modes.some((m) => m.id === 'auto')) return 'auto'
+  }
+  return fromCatalog
+}
+
+/** One-line explanation of a tier on a specific engine, e.g. `full → turbo (client auto-approve)`. */
 export function describeTierMode(engine: string | undefined, tier: SessionPermissionTier): { tier: SessionPermissionTier; nativeMode: string | undefined; fullMode: FullModeMechanism } {
   return { tier, nativeMode: nativeModeForTier(engine, tier), fullMode: fullModeMechanism(engine) }
 }

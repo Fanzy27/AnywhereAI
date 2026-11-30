@@ -35,12 +35,16 @@ UserMessageBubble, DisclosureRow, StateDot, TerminalBlock, ReadBlock, DiffBlock 
 JsonTree. DSH Button and StateDot are also used by the approval/question docks.
 Installed from npm; the pinned package source is not modified.
 
-Orca right sidebar & chat presentation (Orca, MIT, Copyright (c) 2026 Lovecast Inc.):
-ADAPTED into web/src/features/inspector/{Inspector,FilesTab,SubagentsTab,ChangesTab,fileIcons,workbench.css}
-and web/src/features/orca-chat/*. Sources referenced: right-sidebar/{RightSidebar,activity-bar,file-explorer,
-source-control,ai-vault/session-list/AiVaultSessionSubagents} and native-chat/{transcript,subagents}.
-All platform state, device file/terminal/browser APIs, and subagent contracts are independently implemented in
-AnywhereAI.
+Orca right sidebar, multi-format file viewers & chat presentation (Orca, MIT, Copyright (c) 2026 Lovecast Inc.):
+ADAPTED into web/src/features/inspector/{Inspector,FilesTab,SubagentsTab,ChangesTab,fileIcons,workbench.css},
+web/src/features/inspector/viewers/*, web/src/features/chat/fileLinks.ts, web/src/features/orca-chat/*,
+packages/protocol/src/files.ts (`node.file.stat` / `node.file.read_chunk` chunked binary preview contract), and
+node/src/file-access.ts. Sources referenced: right-sidebar/{RightSidebar,activity-bar,file-explorer,
+source-control,ai-vault/session-list/AiVaultSessionSubagents}, components/editor/{pdf,document-images,document-media,
+csv,notebook,diagrams}, shared/file-preview/*, shared/file-links/*, runtime/files/reads/runtime-paged-file-read.ts,
+and native-chat/{transcript,subagents,links}.
+All platform state, device/SSH file/terminal/browser APIs, and subagent contracts are independently implemented in
+AnywhereAI. PDF rendering uses Mozilla pdfjs-dist (Apache-2.0); diagram rendering uses mermaid (MIT) as npm dependencies.
 
 Interactive workspace terminals use Microsoft node-pty 1.1.0 (MIT), xterm.js @xterm/xterm 5.5.0 (MIT), and
 @xterm/addon-fit 0.10.0 (MIT). Package license files are retained in installed dependencies and the desktop runtime.

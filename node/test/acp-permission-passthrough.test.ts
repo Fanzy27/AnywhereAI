@@ -150,12 +150,32 @@ test('read tier: read-kind lookups are approved automatically, commands still as
 test('unknown native mode id: falls back to the tier mode with a visible notice instead of opening in an unknown state', async () => {
   const { dir, adapter } = setup()
   try {
-    const s = await adapter.open({ sessionId: 'ses_u', cwd: dir, mode: 'write', modeId: 'turbo' })
+    const s = await adapter.open({ sessionId: 'ses_u', cwd: dir, mode: 'write', modeId: 'bogus-mode' })
     const { reply, events } = await runTurn(s, 'list files')
     assert.match(reply, /^mode=auto /)
     const notice = events.find((e) => e.kind === 'notice' && (e as { code?: string }).code === 'E_ACP_MODE_UNKNOWN')
     // the open-time notice is buffered by the emitter and delivered to the first subscriber
     assert.ok(notice, 'expected E_ACP_MODE_UNKNOWN notice')
+  } finally { await adapter.dispose?.(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('antigravity turbo mode: maps to wire auto + full tier, stays turbo across current_mode_update, and hot-switching to default restores cards', async () => {
+  const { dir, adapter } = setup()
+  try {
+    const s = await adapter.open({ sessionId: 'ses_turbo', cwd: dir, mode: 'write', modeId: 'turbo' })
+    const sMeta = s as unknown as { modeId?: string }
+    assert.equal(sMeta.modeId, 'turbo')
+    const { reply, cards } = await runTurn(s, 'list files')
+    assert.match(reply, /^mode=auto /)
+    assert.equal(cards.length, 0)
+    assert.equal(sMeta.modeId, 'turbo', 'wire current_mode_update(auto) must not clobber logical modeId turbo')
+
+    // Hot-switching from turbo -> default drops tier from full -> read so commands ask again
+    const cfg = (await adapter.configure!({ sessionId: 'ses_turbo', modeId: 'default' })) as { modeId?: string }
+    assert.equal(cfg.modeId, 'default')
+    const turn2 = await runTurn(s, 'list files')
+    assert.match(turn2.reply, /^mode=default /)
+    assert.deepEqual(turn2.cards.map((c) => c.callId), ['call_ls', 'call_cat'])
   } finally { await adapter.dispose?.(); rmSync(dir, { recursive: true, force: true }) }
 })
 

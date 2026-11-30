@@ -337,7 +337,7 @@ export function mapProjectView(raw: unknown): ProjectView | null {
   const statusRaw = str(raw.status)
   const status: ProjectStatus = statusRaw && (PROJECT_STATUSES as readonly string[]).includes(statusRaw) ? (statusRaw as ProjectStatus) : 'active'
   const permRaw = str(raw.defaultPermission)
-  const defaultPermission: ProjectPermission = permRaw && (PROJECT_PERMS as readonly string[]).includes(permRaw) ? (permRaw as ProjectPermission) : 'write'
+  const defaultPermission: ProjectPermission = permRaw && (PROJECT_PERMS as readonly string[]).includes(permRaw) ? (permRaw as ProjectPermission) : 'full'
   const autoRaw = str(raw.autonomyMode)
   const autonomyMode: ProjectAutonomyMode = autoRaw && (PROJECT_AUTONOMY as readonly string[]).includes(autoRaw) ? (autoRaw as ProjectAutonomyMode) : 'auto_low_risk'
   const botAgentId = str(raw.botAgentId) ?? null
@@ -351,11 +351,13 @@ export function mapProjectView(raw: unknown): ProjectView | null {
     deviceId,
     rootPath,
     docPath: str(raw.docPath) ?? null,
+    configDocPath: str(raw.configDocPath) ?? null,
     botAgentId,
     botDeviceId: str(raw.botDeviceId) ?? null,
     botSessionId: str(raw.botSessionId) ?? null,
     defaultAgentId: str(raw.defaultAgentId) ?? null,
     defaultPermission,
+    defaultModeId: str(raw.defaultModeId) ?? null,
     defaultModel: str(raw.defaultModel) ?? null,
     defaultEffort: str(raw.defaultEffort) ?? null,
     routingHint: typeof raw.routingHint === 'string' ? raw.routingHint : '',

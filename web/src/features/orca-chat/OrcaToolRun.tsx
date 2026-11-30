@@ -92,9 +92,9 @@ function useToolLabels() {
   }), [t])
 }
 
-export function UnknownRow({ name }: { name: string }) {
+export function UnknownRow({ name, anchorKey, groupIndex }: { name: string; anchorKey?: string; groupIndex?: number }) {
   const t = useT()
-  return <div className="chat-line faint cx-unknown" role="status"><AlertCircle size={14} aria-hidden />{t('cx.unknown', { name })}</div>
+  return <div className="chat-line faint cx-unknown" role="status" data-orca-key={anchorKey} data-orca-gidx={groupIndex}><AlertCircle size={14} aria-hidden />{t('cx.unknown', { name })}</div>
 }
 
 export function toolTitle(n: ToolNode, t: ReturnType<typeof useT>): string {
@@ -422,7 +422,7 @@ export const ToolRow = memo(function ToolRow({
           {todoList.length > 0 && <span className="cx-step-title orca-count-pill clamp-1">{todoList.filter((e) => e.status === 'done').length}/{todoList.length}</span>}
           {sem.category === 'subagent' && sem.target && <span className="cx-step-title clamp-1">{sem.target}</span>}
           {command && <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{command}</span>}
-          {webUrl && onOpenUrl ? (
+          {webUrl ? (onOpenUrl ? (
             <button
               type="button"
               className="cx-step-title orca-code-pill clamp-1 cx-mono orca-url-link"
@@ -431,7 +431,18 @@ export const ToolRow = memo(function ToolRow({
             >
               {webUrl}
             </button>
-          ) : path && (openFile
+          ) : (
+            <a
+              href={webUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="cx-step-title orca-code-pill clamp-1 cx-mono orca-url-link"
+              title={webUrl}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {webUrl}
+            </a>
+          )) : path && (openFile
             ? <button type="button" className="cx-step-title orca-code-pill clamp-1 cx-mono cx-path-link" title={path} onClick={openFile}>{path}</button>
             : <span className="cx-step-title orca-code-pill clamp-1 cx-mono">{path}</span>)}
           {!path && clickablePath && openFile && (

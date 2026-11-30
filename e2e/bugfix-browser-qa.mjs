@@ -651,7 +651,7 @@ try {
     await page.locator('.chat-list').waitFor({ timeout: 5000 })
   })
 
-  await check('session rows put the state mark on the left and keep the time fixed on the right', async () => {
+  await check('session rows put the state mark on the left and cover the time with right-aligned hover actions', async () => {
     await page.goto(base + '/#/chat')
     await page.locator('.chat-list').waitFor({ timeout: 10000 })
     const runRow = page.locator('.chat-session-item[data-session="ses_running"]')
@@ -665,6 +665,7 @@ try {
     const idleRow = page.locator('.chat-session-item[data-session="ses_qa"]')
     assert.equal(await idleRow.locator('.chat-session-state').getAttribute('data-status'), 'idle', 'idle row shows the grey dot')
     assert.equal(await idleRow.locator('.chat-session-state .chat-state-idle').count(), 1, 'grey idle dot present')
+    assert.equal(await page.locator('.chat-session-perm').count(), 0, 'session rows do not render inline permission badges')
     const t = idleRow.locator('.chat-session-time')
     await t.waitFor({ timeout: 5000 })
     assert.ok((await t.innerText()).trim().length > 0, 'time text present')
@@ -674,16 +675,20 @@ try {
     assert.ok(stateBox && rowBox && stateBox.x < rowBox.x + 14, 'state mark sits at the far left of the row')
     const titleBox = await idleRow.locator('.chat-session-title').boundingBox()
     assert.ok(titleBox && timeBox && Math.abs((titleBox.y + titleBox.height / 2) - (timeBox.y + timeBox.height / 2)) <= 2, 'time and title share one vertical center')
-    // hover only reveals the three actions over the title tail; the time must not move or hide
+    // hover reveals the three actions at the far right, covering the time without shifting row layout
     await idleRow.hover()
-    await page.waitForTimeout(150)
-    assert.equal(await idleRow.locator('.chat-session-actions button').count(), 3)
-    const actionsStyle = await idleRow.locator('.chat-session-actions').evaluate((el) => { const s = getComputedStyle(el); return { image: s.backgroundImage, color: s.backgroundColor } })
+    await page.waitForTimeout(180)
+    const actions = idleRow.locator('.chat-session-actions')
+    assert.equal(await actions.locator('button').count(), 3)
+    const actionsBox = await actions.boundingBox()
+    assert.ok(actionsBox && rowBox && actionsBox.x + actionsBox.width >= rowBox.x + rowBox.width - 10, 'actions sit at the far right of the row')
+    assert.ok(actionsBox && timeBox && actionsBox.x <= timeBox.x && actionsBox.x + actionsBox.width >= timeBox.x + timeBox.width - 2, 'actions cover the time slot')
+    const actionsStyle = await actions.evaluate((el) => { const s = getComputedStyle(el); return { image: s.backgroundImage, color: s.backgroundColor } })
     assert.ok(actionsStyle.image.includes('linear-gradient'), 'actions fade in with a gradient: ' + actionsStyle.image.slice(0, 80))
     assert.ok(actionsStyle.color === 'rgba(0, 0, 0, 0)' || actionsStyle.color === 'transparent', 'no solid panel behind the buttons: ' + actionsStyle.color)
-    assert.equal(await t.evaluate((el) => getComputedStyle(el).opacity), '1', 'the time stays visible while hovering')
+    assert.equal(await t.evaluate((el) => getComputedStyle(el).opacity), '0', 'the time fades out under hover actions')
     const timeDuringHover = await t.boundingBox()
-    assert.ok(timeDuringHover && timeBox && Math.abs(timeDuringHover.x - timeBox.x) < 1, 'hovering does not move the time')
+    assert.ok(timeDuringHover && timeBox && Math.abs(timeDuringHover.x - timeBox.x) < 1, 'hovering does not shift layout')
   })
 
   await check('row actions only on hover; both panes drag and remember their width', async () => {

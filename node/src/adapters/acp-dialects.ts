@@ -73,6 +73,8 @@ export interface AcpDialectHooks {
   isQuestionPermission?(params: Record<string, unknown>): boolean
   /** Map AnywhereAI permission tiers (`read` / `write` / `full`) to the agent's native ACP mode ids. */
   permissionModes?: AcpPermissionModes
+  /** Platform-managed full-access mode appended to advertised modes when full access uses a wire mode + platform auto-approval (e.g. Antigravity `turbo`). */
+  fullAccessMode?: AgentModeDecl & { wireModeId?: string }
   /** Native modes reported statically before a session opens (prevents duplicate Plan buttons on cold draft screens). */
   defaultModes?: readonly AgentModeDecl[]
   /** Slash command names filtered out of `available_commands_update` (e.g. `logout` on shared host accounts, `/clear` breaking history). */
@@ -545,15 +547,17 @@ const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
   clientCapabilities: {
     elicitation: { form: {} },
   },
-  // Verified against agy 1.5.19 over real ACP: `accept-edits` still asks for EVERY shell command (even `ls`),
-  // `auto` asks for none of the safe ones. A write session must therefore run in `auto`; full adds the launch flag
-  // and platform-side auto-approval (see ANTIGRAVITY_CATALOG.fullMode = client-auto-approve).
+  // Verified against agy 1.5.19/1.5.20 over real ACP: `accept-edits` still asks for EVERY shell command (even `ls`),
+  // `auto` asks for none of the safe ones; full/Turbo combines wire mode `auto` with platform-side auto-approval
+  // (`autoApproveInFullMode: true`, never auto-approving user questions).
   permissionModes: { read: 'default', write: 'auto', full: 'auto', fullAtLaunch: true },
+  fullAccessMode: { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions.', wireModeId: 'auto' },
   defaultModes: [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
     { id: 'accept-edits', label: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
     { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions.' },
     { id: 'plan', label: 'Plan', description: 'Plan carefully before executing a task.' },
+    { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions.' },
   ],
   withheldCommands: ['logout'],
   normalizeToolOutput(update) {

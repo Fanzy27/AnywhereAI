@@ -92,7 +92,7 @@ test('read-only sessions do not touch leases; omitted cwd uses advertised worksp
   const defaults = await open({})
   assert.equal(defaults.status, 201, JSON.stringify(defaults.body))
   assert.equal(defaults.body.session.cwd, '/tmp/w')
-  assert.equal(defaults.body.session.permissionMode, 'write')
+  assert.equal(defaults.body.session.permissionMode, 'full')
   assert.equal(defaults.body.session.writes, true)
   assert.deepEqual(calls,['acquire','open'])
 })

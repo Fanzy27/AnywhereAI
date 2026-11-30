@@ -43,6 +43,8 @@ export class MarkdownVault {
   private db:Db;private log:Log;private store:SessionStore;private tokenize:((s:string)=>string)|undefined
   /** P2-2: notified after a native/observer write is accepted (path + revision), never for DB→disk mirroring. */
   onCommitted:((path:string,revision:number)=>void)|undefined
+  /** Awaited after native/observer/disk-scan writes commit, before returning observation results. */
+  onAfterObserve:((paths:string[])=>Promise<void>|void)|undefined
   constructor(db:Db,root:string,log:Log,store:SessionStore,tokenize?: (s:string)=>string) {this.root=resolve(root);this.db=db;this.log=log;this.store=store;this.tokenize=tokenize}
   async start():Promise<void>{
     if(this.root===dirname(this.root))throw new Error('AA_VAULT must not be a filesystem root')
@@ -150,7 +152,11 @@ export class MarkdownVault {
         await this.syncFromDbOnce(batch)
       }
     }
-    for(const r of results)if(r.ok)for(const rr of r.revisions)this.onCommitted?.(rr.path,rr.revision)
+    const committedPaths:string[]=[]
+    for(const r of results)if(r.ok)for(const rr of r.revisions){this.onCommitted?.(rr.path,rr.revision);committedPaths.push(rr.path)}
+    if(committedPaths.length>0&&this.onAfterObserve){
+      try{await this.onAfterObserve(committedPaths)}catch(e){this.log.warn({err:e instanceof Error?e.message:String(e)},'vault onAfterObserve hook failed')}
+    }
     return{accepted:results.filter(r=>r.ok).length,results}
     })
   }
@@ -161,14 +167,18 @@ export class MarkdownVault {
     if(diskDirs.size>0){const known=new Set(await listFolders(this.db));const fileParents=new Set<string>();for(const p of files.keys()){const parts=p.split('/');for(let i=1;i<parts.length;i++)fileParents.add(parts.slice(0,i).join('/'))}
       for(const d of diskDirs){if(!known.has(d)&&!fileParents.has(d))await createFolder(this.db,d).catch(()=>{})}
     }
+    const scannedCommitted:string[]=[]
     for(const [path,body]of files){const a=this.accepted.get(path);if(a?.hash===hash(body))continue;const claim=this.claims.get(path);const sessionId=claim?.bodyHash===hash(body)?claim.sessionId:'vault-files';const current=await getDoc(this.db,path)
       // A repeated rejected body stays visible and is retried after guide receipt
       // or file modification; the accepted baseline never advances on failure.
       const result=await commit({session:'vault-files',sessionId,source:'agent',lang:current?.lang??'zh',writes:[{path,body,base_revision:a?.revision??0}]},{db:this.db,log:this.log,tokenize:this.tokenize})
-      if(result.ok){const d=await getDoc(this.db,path);if(d)this.accepted.set(path,{revision:d.revision,hash:hash(body),session:d.session});this.issues.delete(path);this.onCommitted?.(path,result.revisions[0]?.revision??d?.revision??0)}else this.issues.set(path,{path,code:result.code,issues:result.issues})
+      if(result.ok){const d=await getDoc(this.db,path);if(d)this.accepted.set(path,{revision:d.revision,hash:hash(body),session:d.session});this.issues.delete(path);this.onCommitted?.(path,result.revisions[0]?.revision??d?.revision??0);scannedCommitted.push(path)}else this.issues.set(path,{path,code:result.code,issues:result.issues})
     }
     for(const path of this.accepted.keys())if(!files.has(path)){this.issues.set(path,{path,code:'E_AGENT_DELETE',message:'local deletion preserved; delete through an authenticated client'})}
     await this.persist()
+    if(scannedCommitted.length>0&&this.onAfterObserve){
+      try{await this.onAfterObserve(scannedCommitted)}catch(e){this.log.warn({err:e instanceof Error?e.message:String(e)},'vault scan onAfterObserve hook failed')}
+    }
   }finally{
     this.inScan=false
     while((this.pendingSyncAll||this.pendingSyncPaths.size>0)&&!this.closing){

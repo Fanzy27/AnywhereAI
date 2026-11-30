@@ -530,14 +530,16 @@ export class Hub {
   private async openSessionOnce(input: OpenSessionInput & { deviceId: string; agentId: string }): Promise<{ session: SessionMeta }> {
     let lockedProject: {
       id: string; device_id: string; root_path: string
-      default_permission: 'read' | 'write' | 'full'; default_model: string | null; default_effort: string | null
+      default_agent_id: string | null; default_permission: 'read' | 'write' | 'full'; default_mode_id: string | null
+      default_model: string | null; default_effort: string | null
     } | undefined
     if (input.projectId !== undefined) {
       const proj = (await this.db.query<{
         id: string; status: string; device_id: string; root_path: string
-        default_permission: 'read' | 'write' | 'full'; default_model: string | null; default_effort: string | null
+        default_agent_id: string | null; default_permission: 'read' | 'write' | 'full'; default_mode_id: string | null
+        default_model: string | null; default_effort: string | null
       }>(
-        `SELECT id, status, device_id, root_path, default_permission, default_model, default_effort FROM projects WHERE id=$1`,
+        `SELECT id, status, device_id, root_path, default_agent_id, default_permission, default_mode_id, default_model, default_effort FROM projects WHERE id=$1`,
         [input.projectId],
       )).rows[0]
       if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId: input.projectId })
@@ -612,19 +614,36 @@ export class Hub {
     const botEngineRef = decl.kind === 'server-bot' ? (input.engineRef ?? input.agentId) : undefined
     if (botEngineRef !== undefined) input = { ...input, engineRef: botEngineRef }
     const defaultCwd=hello?.workspaceDefaults?.cwd??hello?.paths?.workspace?.path
-    const permissionMode = input.permissionMode ?? (
+    const effectiveCwd = input.noProject ? defaultCwd : input.cwd ?? defaultCwd
+    const explicitPermission = input.permissionMode !== undefined || input.writes !== undefined
+    let permissionMode = input.permissionMode ?? (
       input.writes === undefined
-        ? (lockedProject?.default_permission ?? decl.defaultPermission ?? hello?.workspaceDefaults?.permissionMode ?? 'write')
+        ? (lockedProject?.default_permission ?? decl.defaultPermission ?? hello?.workspaceDefaults?.permissionMode ?? 'full')
         : input.writes ? 'write' : 'read'
     )
-    const model = input.model ?? (input.mode === 'new' ? lockedProject?.default_model ?? undefined : undefined)
-    const effort = input.effort ?? (input.mode === 'new' ? lockedProject?.default_effort ?? undefined : undefined)
+    if (!explicitPermission && !effectiveCwd && permissionMode !== 'read') {
+      permissionMode = 'read'
+    }
+    const matchesProjectDefaultAgent = Boolean(
+      lockedProject && (!lockedProject.default_agent_id || input.agentId === lockedProject.default_agent_id),
+    )
+    const model = input.model ?? (input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_model ?? undefined : undefined)
+    const effort = input.effort ?? (input.mode === 'new' && matchesProjectDefaultAgent ? lockedProject?.default_effort ?? undefined : undefined)
+    const modeId =
+      input.modeId ??
+      (input.mode === 'new' &&
+      matchesProjectDefaultAgent &&
+      lockedProject?.default_mode_id &&
+      permissionMode === lockedProject.default_permission
+        ? lockedProject.default_mode_id
+        : undefined)
     input = {
       ...input,
-      cwd: input.noProject ? defaultCwd : input.cwd ?? defaultCwd,
+      cwd: effectiveCwd,
       permissionMode,
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
+      ...(modeId !== undefined ? { modeId, ...(modeId === 'plan' && input.planMode === undefined ? { planMode: true } : {}) } : {}),
     }
     const writes = permissionMode!=='read'
     if (writes && !input.cwd) throw new ProtocolError('E_VALIDATION', 'a write session needs a cwd')
@@ -791,7 +810,8 @@ export class Hub {
     const deviceId = await this.resolveOnlineAgentDevice(agentId, deviceIdHint)
     const key = `${deviceId}\u0000${agentId}`
     const cached = this.catalogs.get(key)
-    if (cached && now - cached.at < 60_000) return cached.value
+    const ttl = cached && cached.value.models.length === 0 ? 3_000 : 60_000
+    if (cached && now - cached.at < ttl) return cached.value
     // A cold catalogue probe may have to start the engine (codex app-server, a wrapper that opens a tunnel): 30 s, and the
     // RPC itself uses the same budget so the default 4 s node timeout cannot turn a slow start into "no models".
     const value = await this.callDevice(deviceId, 'node.agent.catalog', { agentId }, 30_000)
@@ -997,20 +1017,38 @@ export class Hub {
   }
 
   /**
-   * True when an external (`started_by = 'device'`) session is wedged in `state = 'running'` whose latest
-   * committed event came from its `import:<engineRef>` stream (e.g. an earlier multi-page import failed mid-turn).
+   * True when an external (`started_by = 'device'`) session is still running/waiting in Hub and its last
+   * committed event came from `import:<engineRef>` (fast synchronous hint; pair with `hasOnlyImportEvents`
+   * when metadata events like `commands_updated` / `mode_changed` may have updated `last_source`).
    */
   isWedgedExternalImportRow(
     row: Pick<SessionRow, 'started_by' | 'engine_ref' | 'state' | 'last_source'> | undefined,
   ): boolean {
-    if (!row || row.started_by !== 'device' || !row.engine_ref || row.state !== 'running') return false
+    if (!row || row.started_by !== 'device' || !row.engine_ref) return false
+    if (row.state !== 'running' && row.state !== 'waiting_user') return false
     const streamId = row.last_source && typeof row.last_source === 'object' ? row.last_source.streamId : undefined
     return streamId === `import:${row.engine_ref}`
   }
 
+  /**
+   * True when every conversation-bearing event in `session_events` came from `import:<engineRef>`.
+   * Ignores pure session-probe / metadata / lifecycle events (`commands_updated`, `mode_changed`, `usage`,
+   * `notice`, Hub-originated `turn_ended`, etc.) so opening an external session in the UI (which probes
+   * slash commands) never permanently disables incremental external transcript syncing!
+   */
   private async hasOnlyImportEvents(sessionId: string, engineRef: string): Promise<boolean> {
     const nonImport = await this.db.query<{ n: number }>(
-      `SELECT 1 AS n FROM session_events WHERE session_id=$1 AND (source_stream IS NULL OR source_stream <> $2) LIMIT 1`,
+      `SELECT 1 AS n
+         FROM session_events
+        WHERE session_id=$1
+          AND (source_stream IS NULL OR source_stream <> $2)
+          AND kind IN (
+            'user_message', 'turn_started', 'turn_active',
+            'text_delta', 'text_end', 'reasoning',
+            'tool_call_started', 'tool_call_ended',
+            'message', 'app_request'
+          )
+        LIMIT 1`,
       [sessionId, `import:${engineRef}`],
     ).then((r) => r.rows.length > 0).catch(() => true)
     return !nonImport
@@ -1048,16 +1086,19 @@ export class Hub {
     openCalls: Array<{ callId: string; startedAt: number }>
     openTurn: boolean
     maxSourceSeq: number
+    maxSourceIndexAtMaxSeq: number
     lastReceivedAt: number
   }> {
     const rows = (await this.db.query<{
       kind: string
       agent_path: unknown
       call_id: string | null
+      source_stream: string | null
       source_seq: string | number | null
+      source_index: string | number | null
       received_at: string | number
     }>(
-      `SELECT kind, agent_path, payload->>'callId' AS call_id, source_seq, received_at
+      `SELECT kind, agent_path, payload->>'callId' AS call_id, source_stream, source_seq, source_index, received_at
          FROM session_events
         WHERE session_id=$1
         ORDER BY seq ASC`,
@@ -1066,13 +1107,22 @@ export class Hub {
     const openCallMap = new Map<string, number>()
     let openTurn = false
     let maxSourceSeq = -1
+    let maxSourceIndexAtMaxSeq = 0
     let lastEventAt = 0
     for (const r of rows) {
       const at = Number(r.received_at)
       if (Number.isFinite(at) && at > 0) lastEventAt = Math.max(lastEventAt, at)
-      if (r.source_seq !== null && r.source_seq !== undefined) {
+      if (r.source_stream === importStream && r.source_seq !== null && r.source_seq !== undefined) {
         const sq = Number(r.source_seq)
-        if (Number.isFinite(sq) && sq > maxSourceSeq) maxSourceSeq = sq
+        const si = r.source_index !== null && r.source_index !== undefined ? Number(r.source_index) : 0
+        if (Number.isFinite(sq)) {
+          if (sq > maxSourceSeq) {
+            maxSourceSeq = sq
+            maxSourceIndexAtMaxSeq = Number.isFinite(si) ? si : 0
+          } else if (sq === maxSourceSeq && Number.isFinite(si) && si > maxSourceIndexAtMaxSeq) {
+            maxSourceIndexAtMaxSeq = si
+          }
+        }
       }
       const isRoot = !Array.isArray(r.agent_path) || r.agent_path.length === 0
       if (!isRoot) continue
@@ -1091,6 +1141,7 @@ export class Hub {
       openCalls: [...openCallMap.entries()].map(([callId, startedAt]) => ({ callId, startedAt })),
       openTurn,
       maxSourceSeq,
+      maxSourceIndexAtMaxSeq,
       lastReceivedAt: lastEventAt > 0 ? lastEventAt : fallbackAt,
     }
   }
@@ -1110,12 +1161,18 @@ export class Hub {
     let openTurn = false
     let lastEventAt = 0
     let lastSourceSeq = 0
+    let maxIdxAtLastSeq = 0
     for (const ev of events) {
       if (typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0) {
         lastEventAt = Math.max(lastEventAt, ev.receivedAt)
       }
-      if (ev.source?.seq !== undefined && ev.source.seq > lastSourceSeq) {
-        lastSourceSeq = ev.source.seq
+      if (ev.source?.seq !== undefined) {
+        if (ev.source.seq > lastSourceSeq) {
+          lastSourceSeq = ev.source.seq
+          maxIdxAtLastSeq = ev.source.index ?? 0
+        } else if (ev.source.seq === lastSourceSeq) {
+          maxIdxAtLastSeq = Math.max(maxIdxAtLastSeq, ev.source.index ?? 0)
+        }
       }
       const isRoot = !Array.isArray(ev.agentPath) || ev.agentPath.length === 0
       if (!isRoot) continue
@@ -1135,7 +1192,7 @@ export class Hub {
     if (openCallMap.size === 0 && !openTurn) return events
     const lastAt = lastEventAt > 0 ? lastEventAt : fallbackAt
     const out = events.slice()
-    let syntheticIdx = 1
+    let syntheticIdx = maxIdxAtLastSeq + 1
     for (const [callId, startedAt] of openCallMap) {
       out.push({
         kind: 'tool_call_ended',
@@ -1161,9 +1218,9 @@ export class Hub {
   }
 
   /**
-   * Self-heal an already-wedged imported external session in Postgres whose last committed events came solely
-   * from `import:<engineRef>` and left `turn_active = true` / `state = 'running'`. Uses `source.index >= 1` on
-   * `maxSourceSeq` so it never collides with future real `index: 0` events or shifts `afterSourceSeq`.
+   * Self-heal an already-wedged imported external session in Postgres whose conversation events came solely
+   * from `import:<engineRef>` and left `turn_active = true` / `state = 'running'`. Uses `source.index` strictly
+   * above `maxSourceIndexAtMaxSeq` on `maxSourceSeq` so it never collides with existing or future events.
    */
   private async healOpenImportTurnIfNeeded(
     deviceId: string,
@@ -1178,7 +1235,7 @@ export class Hub {
     if (!state.openTurn && state.openCalls.length === 0 && !row.turn_active) return 0
     const baseSeq = Math.max(0, state.maxSourceSeq)
     const closing: SessionEventDraft[] = []
-    let idx = 1
+    let idx = Math.max(1, state.maxSourceIndexAtMaxSeq + 1)
     for (const oc of state.openCalls) {
       closing.push({
         kind: 'tool_call_ended',
@@ -1298,15 +1355,15 @@ export class Hub {
   async reconcileExternalSessionsOnConnect(deviceId: string): Promise<void> {
     if (this.shuttingDown || !this.isOnline(deviceId)) return
     try {
-      // Pass A: un-wedge imported sessions left running mid-turn
+      // Pass A: resume & reconcile any external imported sessions left running/waiting
+      // (including ones whose `last_source` was updated by `commands_updated`/`mode_changed` probes).
       const wedged = (await this.db.query<{ id: string }>(
         `SELECT id
            FROM sessions
           WHERE device_id=$1
             AND started_by='device'
             AND engine_ref IS NOT NULL
-            AND state='running'
-            AND last_source->>'streamId' = ('import:' || engine_ref)
+            AND state IN ('running', 'waiting_user')
           ORDER BY last_at DESC
           LIMIT 50`,
         [deviceId],
@@ -1500,7 +1557,7 @@ export class Hub {
       IMPORT_RPC_TIMEOUT_MS,
     )
 
-    const permissionMode = input.permissionMode ?? 'write'
+    const permissionMode = input.permissionMode ?? 'full'
     const firstPageCwd = firstPage.cwd?.trim() || undefined
     const inputCwd = input.cwd?.trim() || undefined
     const firstPagePaths = extractEventFilePaths(firstPage.events as SessionEventDraft[], 200)
@@ -1658,12 +1715,11 @@ export class Hub {
       try {
         if (this.shuttingDown || !this.isOnline(deviceId)) return
         const row = await this.store.getRow(sessionId)
-        if (!row || !row.engine_ref || row.device_id !== deviceId) return
-        const wedged = this.isWedgedExternalImportRow(row)
-        if (row.state !== 'idle' && !wedged) return
+        if (!row || row.started_by !== 'device' || !row.engine_ref || row.device_id !== deviceId || row.state === 'archived') return
         if (row.last_seq > 0) {
           if (!(await this.hasOnlyImportEvents(sessionId, row.engine_ref))) return
         }
+        if (row.state !== 'idle' && row.state !== 'running' && row.state !== 'waiting_user') return
         let task = this.externalCatchupInFlight.get(sessionId)
         if (!task) {
           this.externalCatchupAt.set(sessionId, Date.now())
@@ -1705,22 +1761,19 @@ export class Hub {
     ) {
       return snap
     }
-    let wedged = false
-    if (meta.state !== 'idle') {
-      if (meta.state !== 'running') return snap
-      const row = await this.store.getRow(sessionId)
-      if (!this.isWedgedExternalImportRow(row)) return snap
-      wedged = true
+    if (meta.state !== 'idle' && meta.state !== 'running' && meta.state !== 'waiting_user') {
+      return snap
     }
+    const isActiveExternal = meta.state === 'running' || meta.state === 'waiting_user'
     const now = Date.now()
     const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
     const isEmpty = snap.events.length === 0
-    const cooldownMs = wedged ? 2_500 : isEmpty ? 3_000 : 30_000
+    const cooldownMs = isActiveExternal ? 2_500 : isEmpty ? 3_000 : 30_000
     if (cooldownMs > 0 && now - lastTry < cooldownMs) return snap
 
     if (!isEmpty) {
-      // Only auto-catch-up non-empty sessions when every stored event came from `import:<engineRef>`
-      // (avoids duplicating live turns emitted under a separate `source_stream`).
+      // Only auto-catch-up non-empty sessions when every conversation event came from `import:<engineRef>`
+      // (avoids duplicating live turns emitted under a separate `source_stream`, while ignoring metadata probes).
       if (!(await this.hasOnlyImportEvents(sessionId, meta.engineRef))) return snap
     }
 
@@ -1768,15 +1821,17 @@ export class Hub {
 
     const prevProjectId = s.project_id ?? null
     const importStream = `import:${s.engine_ref}`
-    const wasWedged = this.isWedgedExternalImportRow(s)
-    const wedgedPreState = wasWedged
+    const isPureImport = s.last_seq === 0 || (await this.hasOnlyImportEvents(sessionId, s.engine_ref))
+    const wasOpenImport = isPureImport && s.started_by === 'device' && (s.state === 'running' || s.state === 'waiting_user' || s.turn_active)
+    const wedgedPreState = wasOpenImport
       ? await this.inspectOpenImportState(sessionId, importStream, s.last_at)
       : undefined
     const maxRow = (await this.db.query<{ max_seq: string | number | null }>(
       `SELECT MAX(source_seq) AS max_seq FROM session_events WHERE session_id=$1 AND source_stream=$2`,
       [sessionId, importStream],
     )).rows[0]
-    let afterSourceSeq = maxRow?.max_seq !== null && maxRow?.max_seq !== undefined ? Number(maxRow.max_seq) : undefined
+    const initialMaxSourceSeq = maxRow?.max_seq !== null && maxRow?.max_seq !== undefined ? Number(maxRow.max_seq) : undefined
+    let afterSourceSeq = initialMaxSourceSeq
     let importedEvents = 0
     let duplicates = 0
     let truncated = false
@@ -1786,6 +1841,56 @@ export class Hub {
     let pending: SessionEventDraft[] = []
     let reachedEof = false
     let inProgress = false
+    let checkedLeadingReopen = false
+    let dbTurnActive = s.turn_active === true
+
+    const MID_TURN_KINDS = new Set([
+      'reasoning', 'text_delta', 'text_end',
+      'tool_call_started', 'tool_call_input', 'tool_call_input_delta', 'tool_call_progress',
+    ])
+    const maybePrependReopenTurn = async (batch: SessionEventDraft[]): Promise<SessionEventDraft[]> => {
+      if (checkedLeadingReopen || batch.length === 0) return batch
+      let firstMidEv: SessionEventDraft | undefined
+      for (const ev of batch) {
+        if (Array.isArray(ev.agentPath) && ev.agentPath.length > 0) continue
+        if (ev.kind === 'user_message' || ev.kind === 'turn_started' || ev.kind === 'turn_active') {
+          checkedLeadingReopen = true
+          return batch
+        }
+        if (MID_TURN_KINDS.has(ev.kind)) {
+          firstMidEv = ev
+          break
+        }
+      }
+      if (!firstMidEv) return batch
+      checkedLeadingReopen = true
+      if (dbTurnActive || initialMaxSourceSeq === undefined) return batch
+      // Postgres closed the previous turn prematurely (e.g. during a tool wait or app restart), and the
+      // external transcript continued the same turn without a new `user_message`. Re-open the root turn
+      // with a non-colliding `(importStream, initialMaxSourceSeq, maxIndex + 1)` marker so state derives
+      // `running` accurately and UI TurnHeaders stay intact!
+      const idxRow = (await this.db.query<{ max_idx: string | number | null }>(
+        `SELECT MAX(source_index) AS max_idx FROM session_events WHERE session_id=$1 AND source_stream=$2 AND source_seq=$3`,
+        [sessionId, importStream, initialMaxSourceSeq],
+      )).rows[0]
+      let maxBatchIdx = 0
+      for (const ev of batch) {
+        if (ev.source?.streamId === importStream && ev.source.seq === initialMaxSourceSeq) {
+          maxBatchIdx = Math.max(maxBatchIdx, ev.source.index ?? 0)
+        }
+      }
+      const dbMaxIdx = idxRow?.max_idx !== null && idxRow?.max_idx !== undefined ? Number(idxRow.max_idx) : 0
+      const nextIdx = Math.max(1, dbMaxIdx + 1, maxBatchIdx + 1)
+      dbTurnActive = true
+      const reopenEv = {
+        kind: 'turn_started',
+        sessionId,
+        agentPath: [],
+        receivedAt: firstMidEv.receivedAt,
+        source: { streamId: importStream, seq: initialMaxSourceSeq, index: nextIdx },
+      } as unknown as SessionEventDraft
+      return [reopenEv, ...batch]
+    }
 
     for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
       const page = await this.callDevice(
@@ -1828,7 +1933,7 @@ export class Hub {
         }
       }
       if (lastTurnEnd >= 0) {
-        const toFlush = pending.slice(0, lastTurnEnd + 1)
+        const toFlush = await maybePrependReopenTurn(pending.slice(0, lastTurnEnd + 1))
         pending = pending.slice(lastTurnEnd + 1)
         const appended = await this.appendImportChunks(s.device_id, sessionId, toFlush)
         importedEvents += appended.accepted
@@ -1853,6 +1958,7 @@ export class Hub {
       const unclosedPre = wedgedPreState.openCalls.filter((c) => !closedInPending.has(c.callId))
       if (unclosedPre.length > 0) {
         const baseSeq = Math.max(0, wedgedPreState.maxSourceSeq)
+        const startIdx = Math.max(1, wedgedPreState.maxSourceIndexAtMaxSeq + 1)
         const repairDrafts: SessionEventDraft[] = unclosedPre.map((c, idx) => ({
           kind: 'tool_call_ended',
           callId: c.callId,
@@ -1860,7 +1966,7 @@ export class Hub {
           sessionId,
           agentPath: [],
           receivedAt: Math.max(wedgedPreState.lastReceivedAt, c.startedAt),
-          source: { streamId: importStream, seq: baseSeq, index: idx + 1 },
+          source: { streamId: importStream, seq: baseSeq, index: startIdx + idx },
         } as unknown as SessionEventDraft))
         const repaired = await this.appendImportChunks(s.device_id, sessionId, repairDrafts)
         importedEvents += repaired.accepted
@@ -1869,9 +1975,10 @@ export class Hub {
     }
 
     if (pending.length > 0) {
+      const prepared = await maybePrependReopenTurn(pending)
       const finalBatch = keepOpen
-        ? pending
-        : this.closeTailImportBuffer(sessionId, importStream, pending, s.last_at)
+        ? prepared
+        : this.closeTailImportBuffer(sessionId, importStream, prepared, s.last_at)
       const appended = await this.appendImportChunks(s.device_id, sessionId, finalBatch)
       importedEvents += appended.accepted
       duplicates += appended.duplicates
@@ -2001,10 +2108,15 @@ export class Hub {
    * owner can send the next message. Hub-originated events are appended with `deviceId: null` (no device ownership).
    */
   async finalizeInterruptedSessions(deviceId: string, reason: 'runtime_restarted' | 'device_offline' = 'runtime_restarted'): Promise<number> {
-    const rows = (await this.db.query<{ id: string; pending_requests: string[] }>(
-      `SELECT id, pending_requests FROM sessions WHERE device_id=$1 AND state IN ('running','waiting_user')`, [deviceId])).rows
+    const rows = (await this.db.query<{ id: string; started_by: string; engine_ref: string | null; pending_requests: string[] }>(
+      `SELECT id, started_by, engine_ref, pending_requests FROM sessions WHERE device_id=$1 AND state IN ('running','waiting_user')`, [deviceId])).rows
     let finalized = 0
     for (const row of rows) {
+      // Purely-external imported sessions (e.g. running inside Antigravity Desktop / Claude Code / Codex Desktop)
+      // survive an AnywhereAI runtime restart and are reconciled immediately by `reconcileExternalSessionsOnConnect`.
+      if (reason === 'runtime_restarted' && row.started_by === 'device' && row.engine_ref) {
+        if (await this.hasOnlyImportEvents(row.id, row.engine_ref)) continue
+      }
       const now = Date.now()
       const drafts: SessionEventDraft[] = [
         { sessionId: row.id, agentPath: [], kind: 'turn_ended', outcome: { kind: 'aborted' }, receivedAt: now },
@@ -2030,6 +2142,22 @@ export class Hub {
     if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
     if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
     return this.callDevice(deviceId, 'node.file.read', { path, ...(maxBytes !== undefined ? { maxBytes } : {}) }, 15_000)
+  }
+  /** Stat one file or directory on the session's device (size, mtime, kind, MIME). Read-only. */
+  async statFile(sessionId: string, path: string): Promise<ResultOf<'node.file.stat'>> {
+    const s = await this.store.require(sessionId)
+    const deviceId = s.device_id
+    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    return this.callDevice(deviceId, 'node.file.stat', { path }, 15_000)
+  }
+  /** Read one binary range `[offset, offset+length)` from the session's device as base64. Read-only. */
+  async readFileChunk(sessionId: string, path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>> {
+    const s = await this.store.require(sessionId)
+    const deviceId = s.device_id
+    if (!deviceId) throw new ProtocolError('E_DEVICE_OFFLINE', 'session has no device')
+    if (!this.isOnline(deviceId)) throw new ProtocolError('E_DEVICE_OFFLINE', 'device is not connected', { deviceId })
+    return this.callDevice(deviceId, 'node.file.read_chunk', { path, offset, length }, 20_000)
   }
   /** List one directory for the inspector's file picker. */
   async listFiles(sessionId: string, path: string): Promise<ResultOf<'node.file.list'>> {
@@ -2120,13 +2248,19 @@ export class Hub {
    * open its one permanent conversation. Read-only on purpose: a Bot has no CLI cwd/write lease, it works through the
    * platform's own tools (`writes:false, permissionMode:'read'` never triggers `node.lease.acquire`).
    */
-  async createBot(params: ParamsOf<'node.bot.create'>): Promise<{ agent: AgentDecl; session: SessionMeta }> {
+  async createBot(
+    params: ParamsOf<'node.bot.create'>,
+    opts?: { onBeforeOpen?: (created: { agent: AgentDecl; deviceId: string }) => Promise<void> },
+  ): Promise<{ agent: AgentDecl; session: SessionMeta }> {
     const trimmed = params.name.trim()
     if (trimmed === MONITOR_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved monitor bot name')
     if (trimmed === REPORTER_BOT_NAME) throw new ProtocolError('E_CONFLICT', 'reserved reporter bot name')
     const deviceId = await this.botHostDevice()
     const created = await this.callDevice(deviceId, 'node.bot.create', params)
     await this.rememberBotAgent(deviceId, created.agent)
+    if (opts?.onBeforeOpen) {
+      await opts.onBeforeOpen({ agent: created.agent, deviceId })
+    }
     // `engineRef` = the Bot id: the runtime binds this platform session to that exact Bot (never creates another one).
     const { session } = await this.openSession({ deviceId, agentId: created.agent.id, engineRef: created.agent.id, mode: 'new', title: params.name, startedBy: 'you', writes: false, permissionMode: 'read' })
     return { agent: created.agent, session }

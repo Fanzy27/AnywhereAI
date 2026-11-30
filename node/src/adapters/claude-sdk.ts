@@ -302,7 +302,7 @@ export class ClaudeSdkSession implements AdapterSession {
   private supervised: SupervisedProcess | undefined
   private ownershipHandle: OwnershipHandle | undefined
   private engineId: string | undefined
-  private mode: PermissionTier = 'write'
+  private mode: PermissionTier = 'full'
   private planMode = false
   private modeId = 'acceptEdits'
   private lastNonPlanModeId: ClaudePermissionMode = 'acceptEdits'
@@ -340,7 +340,7 @@ export class ClaudeSdkSession implements AdapterSession {
   onEvent(cb: (draft: SessionEventDraft) => void): () => void { return this.emitter.onEvent(cb) }
 
   async start(opts: OpenOptions): Promise<void> {
-    this.mode = opts.mode ?? 'write'
+    this.mode = opts.mode ?? 'full'
     this.cwd = opts.cwd
     this.effort = opts.effort
     this.planMode = opts.planMode === true || opts.modeId === 'plan' || this.mode === 'read'

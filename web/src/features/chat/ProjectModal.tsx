@@ -6,7 +6,7 @@
  *  - Edit mode: preserves 1:1 (deviceId, rootPath), allows updating metadata/Bot/doc binding, and Archive Project with ConfirmDialog.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ChevronDown, ChevronRight, Folder, FolderOpen, Plug, Shield } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, Plug, RefreshCw, Shield } from 'lucide-react'
 import type {
   Agent,
   ProjectAutonomyMode,
@@ -14,11 +14,19 @@ import type {
   ProjectPermission,
   ProjectView,
 } from '../../data/types'
+import type { AgentModeDecl } from '../../lib/api/protocol'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
+import { useAgentCommands } from '../../lib/api/commands'
+import {
+  nativeModeForTier,
+  permissionCatalogFor,
+  preferredFullModeId,
+  tierForNativeMode,
+} from '../../../../packages/protocol/src/permission-modes.ts'
 import {
   basenameOfPath,
   isPathWithinRoot,
@@ -53,6 +61,7 @@ import {
 } from '../../ui'
 import { collectProjectBotIds, isDeviceExecutionAgent } from './botUi'
 import { DirectoryBrowser } from './DirectoryBrowser'
+import { derivePermissionTierFromModeId, resolveModeDesc, resolveModeLabel } from './modeControl'
 import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import './chat-ext.css'
 
@@ -66,6 +75,7 @@ export interface ProjectModalProps {
   initialRootPath?: string
   initialEnableBot?: boolean
   onClose: () => void
+  onOpenDoc?: (path: string) => void
   onCreated?: (project: ProjectView) => void | Promise<void>
   onUpdated?: (project: ProjectView) => void | Promise<void>
   onArchived?: (projectId: string) => void | Promise<void>
@@ -79,6 +89,7 @@ export function ProjectModal({
   initialRootPath,
   initialEnableBot,
   onClose,
+  onOpenDoc,
   onCreated,
   onUpdated,
   onArchived,
@@ -126,7 +137,8 @@ export function ProjectModal({
 
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [autonomyMode, setAutonomyMode] = useState<ProjectAutonomyMode>('auto_low_risk')
-  const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('write')
+  const [defaultPermission, setDefaultPermission] = useState<ProjectPermission>('full')
+  const [defaultModeId, setDefaultModeId] = useState('')
   const [defaultModel, setDefaultModel] = useState('')
   const [defaultEffort, setDefaultEffort] = useState('')
   const [routingHint, setRoutingHint] = useState('')
@@ -144,15 +156,17 @@ export function ProjectModal({
   // Vault `projects/*` docs available locally
   const vaultProjectDocs = useMemo(() => {
     const set = new Set<string>()
+    const isSelectableMainDoc = (norm: string) =>
+      norm.startsWith('projects/') && norm !== 'projects/AGENTS' && !norm.endsWith('/config')
     for (const key of Object.keys(documentBodies)) {
       const norm = normalizeProjectDocPath(key)
-      if (norm.startsWith('projects/') && norm !== 'projects/AGENTS') set.add(norm)
+      if (isSelectableMainDoc(norm)) set.add(norm)
     }
     const walk = (nodes: typeof docs) => {
       for (const n of nodes) {
         if (n.type !== 'folder' && !n.virtual) {
           const norm = normalizeProjectDocPath(n.path)
-          if (norm.startsWith('projects/') && norm !== 'projects/AGENTS') set.add(norm)
+          if (isSelectableMainDoc(norm)) set.add(norm)
         }
         if (n.children) {
           walk(n.children)
@@ -205,6 +219,7 @@ export function ProjectModal({
       setAvatarTouched(Boolean(existingBot))
       setAutonomyMode(project.autonomyMode)
       setDefaultPermission(project.defaultPermission)
+      setDefaultModeId(project.defaultModeId ?? '')
       setDefaultModel(project.defaultModel ?? '')
       setDefaultEffort(project.defaultEffort ?? '')
       setRoutingHint(project.routingHint ?? '')
@@ -229,7 +244,8 @@ export function ProjectModal({
     setAvatar(suggestBotAvatar(derivedName, '', takenAvatars))
     setAvatarTouched(false)
     setAutonomyMode('auto_low_risk')
-    setDefaultPermission('write')
+    setDefaultPermission('full')
+    setDefaultModeId('')
     setDefaultModel('')
     setDefaultEffort('')
     setRoutingHint('')
@@ -332,8 +348,53 @@ export function ProjectModal({
     open && devOnline && selectedExecAgent?.deviceId ? selectedExecAgent.id : undefined,
     selectedExecAgent?.deviceId ?? undefined,
   )
+  const cmdState = useAgentCommands(
+    open && devOnline && selectedExecAgent?.deviceId ? selectedExecAgent.id : undefined,
+    selectedExecAgent?.deviceId ?? undefined,
+    rootPath.trim() && !rootPath.trim().startsWith('~') ? rootPath.trim() : undefined,
+  )
   const models = catalog.data?.models ?? []
   const efforts = useMemo(() => effortsOf(catalog.data, defaultModel || undefined), [catalog.data, defaultModel])
+  const selectedEngine = useMemo(() => permissionEngineOf(selectedExecAgent), [selectedExecAgent])
+  const nativeModes = useMemo<AgentModeDecl[]>(() => {
+    const live = cmdState.data?.modes
+    if (live && live.length > 0) return live
+    const staticCat = permissionCatalogFor(selectedEngine)
+    if (staticCat && staticCat.modes.length > 0) {
+      return staticCat.modes.map((m) => ({
+        id: m.id,
+        label: m.label,
+        ...(m.description ? { description: m.description } : {}),
+      }))
+    }
+    return []
+  }, [cmdState.data?.modes, selectedEngine])
+
+  const effectiveDefaultModeId = useMemo(() => {
+    if (nativeModes.length === 0) return ''
+    if (defaultModeId && nativeModes.some((m) => m.id === defaultModeId)) return defaultModeId
+    if (defaultPermission === 'full') {
+      const fullId = preferredFullModeId(nativeModes, selectedEngine)
+      if (fullId) return fullId
+    }
+    const mapped = nativeModeForTier(selectedEngine, defaultPermission)
+    if (mapped && nativeModes.some((m) => m.id === mapped)) return mapped
+    return nativeModes[0]?.id ?? ''
+  }, [nativeModes, defaultModeId, defaultPermission, selectedEngine])
+
+  const handleSelectDefaultAgent = (nextAgentId: string) => {
+    if (nextAgentId === defaultAgentId) return
+    setDefaultAgentId(nextAgentId)
+    setDefaultModel('')
+    setDefaultEffort('')
+    setDefaultModeId('')
+  }
+
+  const handleSelectNativeMode = (nextModeId: string) => {
+    setDefaultModeId(nextModeId)
+    const tier = tierForNativeMode(selectedEngine, nextModeId) ?? derivePermissionTierFromModeId(nextModeId, defaultPermission)
+    setDefaultPermission(tier)
+  }
 
   // Auto-detect matching sessions on `deviceId` inside `rootPath`
   const matchedSessionsCount = useMemo(() => {
@@ -385,6 +446,7 @@ export function ProjectModal({
           enableBot,
           collectExisting: true,
           defaultPermission,
+          ...(effectiveDefaultModeId ? { defaultModeId: effectiveDefaultModeId } : {}),
           autonomyMode,
           ...(wireDefaultAgentId ? { defaultAgentId: wireDefaultAgentId } : {}),
           ...(defaultModel ? { defaultModel } : {}),
@@ -415,9 +477,7 @@ export function ProjectModal({
             }
           }
         }
-        if (enableBot && docMode === 'create_template') {
-          void docSync.hydrate().catch(() => undefined)
-        }
+        void docSync.hydrate().catch(() => undefined)
         await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
         toast(t('projects.modal.createdToast', { name: res.project.name }), { tone: 'ok' })
         await Promise.resolve(onCreated?.(res.project)).catch(() => undefined)
@@ -431,6 +491,7 @@ export function ProjectModal({
         description: description.trim(),
         defaultAgentId: wireDefaultAgentId,
         defaultPermission,
+        defaultModeId: effectiveDefaultModeId || null,
         defaultModel: defaultModel || null,
         defaultEffort: defaultEffort || null,
         routingHint: routingHint.trim(),
@@ -449,6 +510,8 @@ export function ProjectModal({
           botName: (botName.trim() || `${cleanName} ${t('projects.modal.keeperSuffix')}`).slice(0, 120),
           botColor: toneHex(avatar.tone),
           defaultAgentId: wireDefaultAgentId,
+          defaultPermission,
+          defaultModeId: effectiveDefaultModeId || null,
           defaultModel: defaultModel || null,
           defaultEffort: defaultEffort || null,
           autonomyMode,
@@ -476,6 +539,7 @@ export function ProjectModal({
       } else if (project.hasBot) {
         updated = await projectsApi.configureBot(project.id, { enabled: false })
       }
+      void docSync.hydrate().catch(() => undefined)
       await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
       toast(t('projects.modal.updatedToast', { name: updated.name }), { tone: 'ok' })
       await Promise.resolve(onUpdated?.(updated)).catch(() => undefined)
@@ -504,6 +568,7 @@ export function ProjectModal({
     setError('')
     try {
       await projectsApi.archive(project.id)
+      void docSync.hydrate().catch(() => undefined)
       await Promise.all([projects.refresh(), sessions.refresh(), agents.refresh()]).catch(() => undefined)
       toast(t('projects.modal.archivedToast', { name: project.name }))
       await Promise.resolve(onArchived?.(project.id)).catch(() => undefined)
@@ -699,7 +764,7 @@ export function ProjectModal({
                       options={deviceAgents.length === 0
                         ? [{ value: '', label: t('projects.modal.noDeviceAgents') }]
                         : deviceAgents.map((a) => ({ value: a.id, label: a.name }))}
-                      onChange={setDefaultAgentId}
+                      onChange={handleSelectDefaultAgent}
                     />
                   </div>
                 </div>
@@ -893,32 +958,74 @@ export function ProjectModal({
                 <div className="prj-modal-grid-2">
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
-                    <SelectField
-                      id="prj-perm"
-                      value={defaultPermission}
-                      disabled={busy}
-                      ariaLabel={t('projects.modal.defaultPerm')}
-                      sheetTitle={t('projects.modal.defaultPerm')}
-                      options={(['write', 'read', 'full'] as const).map((perm) => ({ value: perm, label: permissionLabel(permissionView({ engine: permissionEngineOf(selectedExecAgent), tier: perm }), t) }))}
-                      onChange={(v) => setDefaultPermission(v as ProjectPermission)}
-                    />
+                    {nativeModes.length > 0 ? (
+                      <SelectField
+                        id="prj-perm"
+                        value={effectiveDefaultModeId}
+                        disabled={busy}
+                        ariaLabel={t('projects.modal.defaultPerm')}
+                        sheetTitle={t('projects.modal.defaultPerm')}
+                        options={nativeModes.map((m) => ({
+                          value: m.id,
+                          label: resolveModeLabel(m, t),
+                          meta: m.id,
+                          hint: resolveModeDesc(m, t),
+                        }))}
+                        onChange={handleSelectNativeMode}
+                      />
+                    ) : (
+                      <SelectField
+                        id="prj-perm"
+                        value={defaultPermission}
+                        disabled={busy}
+                        ariaLabel={t('projects.modal.defaultPerm')}
+                        sheetTitle={t('projects.modal.defaultPerm')}
+                        options={(['full', 'write', 'read'] as const).map((perm) => ({
+                          value: perm,
+                          label: permissionLabel(permissionView({ engine: selectedEngine, tier: perm }), t),
+                        }))}
+                        onChange={(v) => { setDefaultPermission(v as ProjectPermission); setDefaultModeId('') }}
+                      />
+                    )}
                     {defaultPermission === 'full' && <p className="prj-adv-sub" role="note">{t('cx.perm.full.hint')}</p>}
                   </div>
-                  {models.length > 0 && (
+                  {selectedExecAgent && (
                     <div className="prj-modal-field">
                       <label className="field-label" htmlFor="prj-model">{t('chat.bot.model')}</label>
-                      <SelectField
-                        id="prj-model"
-                        value={defaultModel}
-                        disabled={busy}
-                        ariaLabel={t('chat.bot.model')}
-                        sheetTitle={t('chat.bot.model')}
-                        options={[
-                          { value: '', label: t('chat.bot.inherit') },
-                          ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
-                        ]}
-                        onChange={(v) => { setDefaultModel(v); setDefaultEffort('') }}
-                      />
+                      {models.length > 0 ? (
+                        <SelectField
+                          id="prj-model"
+                          value={defaultModel}
+                          disabled={busy}
+                          ariaLabel={t('chat.bot.model')}
+                          sheetTitle={t('chat.bot.model')}
+                          options={[
+                            { value: '', label: t('chat.bot.inherit') },
+                            ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+                          ]}
+                          onChange={(v) => { setDefaultModel(v); setDefaultEffort('') }}
+                        />
+                      ) : catalog.loading ? (
+                        <div className="prj-adv-sub">{t('projects.modal.catalogLoading')}</div>
+                      ) : (
+                        <div className="row gap-2">
+                          <span className="prj-adv-sub grow">
+                            {!devOnline ? t('projects.phone.deviceOffline') : t('projects.modal.catalogEmpty')}
+                          </span>
+                          {devOnline && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy}
+                              onClick={() => void catalog.refresh()}
+                            >
+                              <RefreshCw size={12} aria-hidden />
+                              <span>{t('common.retry')}</span>
+                            </Button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -953,7 +1060,28 @@ export function ProjectModal({
                     value={routingHint}
                     onChange={(e) => setRoutingHint(e.target.value)}
                   />
+                  <p className="prj-adv-sub">{t('projects.modal.routingHintPriority')}</p>
                 </div>
+
+                {mode === 'edit' && project && (
+                  <div className="prj-doc-detail">
+                    <FileText size={13} aria-hidden />
+                    <span className="prj-mono grow">
+                      {(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}.md
+                    </span>
+                    {onOpenDoc && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => onOpenDoc(project.configDocPath || `${project.docPath || `projects/${project.slug}`}/config`)}
+                      >
+                        {t('projects.modal.openConfigDoc')}
+                      </Button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

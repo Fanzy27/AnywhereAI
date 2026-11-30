@@ -74,6 +74,25 @@ export const DOC_TYPE_SPECS: readonly DocTypeSpec[] = [
     },
   },
   {
+    type: 'project-config',
+    role: 'subdoc',
+    pathPattern: 'projects/<slug>/config',
+    frontmatter: {
+      required: ['type', 'created'],
+      recommended: ['project_id', 'project', 'name', 'status', 'device_id', 'root_path', 'default_agent', 'default_model', 'default_effort', 'default_permission', 'default_mode', 'autonomy_mode'],
+    },
+    requiredSections: req('project-config'),
+    optionalSections: [
+      { zh: '路由指引', en: 'Routing hint' },
+      { zh: '项目说明', en: 'Description' },
+    ],
+    purpose: { zh: '托管项目执行配置与路由指引（与项目设置及项目管家默认参数双向同步）', en: 'Managed project execution settings & routing hints (two-way synced with project config & Project Bot tool defaults)' },
+    cognitiveRule: {
+      zh: '修改此文档或让项目管家修改即可即时生效；「## 路由指引」拥有最高优先级，优先于默认 Agent / 模型 / 思考档位 / 权限',
+      en: 'Edit this file directly or ask the Project Bot to update it; `## Routing hint` has highest priority over default agent/model/effort/permission',
+    },
+  },
+  {
     type: 'daily',
     role: 'temporal',
     pathPattern: 'journal/YYYY/MM/YYYY-MM-DD',

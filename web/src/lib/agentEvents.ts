@@ -208,6 +208,7 @@ class FlatFolder {
   private readonly index = new Map<string, number>()
   private readonly textNodes = new Map<string, number>()
   private readonly thoughtNodes = new Map<string, number>()
+  private readonly nativeAssistants = new Map<string, number>()
   private readonly activeAssistants = new Set<number>()
   private readonly activeThoughts = new Set<number>()
   private readonly activeTools = new Set<number>()
@@ -284,23 +285,38 @@ class FlatFolder {
     }
   }
 
-  private assistantIdxFor(nativeId: string, turnNo: number, at: number): number {
+  private stableSuffix(ev: { seq?: number; at: number }): string {
+    return ev.seq !== undefined ? `s${ev.seq}` : `a${ev.at}_${this.nodes.length}`
+  }
+
+  private assistantIdxFor(nativeId: string, turnNo: number, at: number, seq?: number): number {
     const key = `${turnNo}\u0000${nativeId}`
     const hit = this.textNodes.get(key)
     if (hit !== undefined) return hit
-    const free = this.getIdx('assistant', nativeId) === undefined
-    const idx = this.put({ k: 'assistant', id: free ? nativeId : `${nativeId}#t${turnNo}#${this.nodes.length}`, text: '', streaming: true, at, turn: turnNo })
+    // When durable `seq` is present, ALWAYS qualify with `#s${seq}` so repeated native IDs across turns
+    // (e.g. DSH restart resetting its turn counter to `1:attempt-...`) never swap IDs on history prepend.
+    const id = seq !== undefined
+      ? `${nativeId}#s${seq}`
+      : this.getIdx('assistant', nativeId) === undefined
+        ? nativeId
+        : `${nativeId}#a${at}#${this.nodes.length}`
+    const idx = this.put({ k: 'assistant', id, text: '', streaming: true, at, turn: turnNo })
     this.textNodes.set(key, idx)
+    this.nativeAssistants.set(nativeId, idx)
     this.activeAssistants.add(idx)
     return idx
   }
 
-  private thoughtIdxFor(nativeId: string, turnNo: number, at: number): number {
+  private thoughtIdxFor(nativeId: string, turnNo: number, at: number, seq?: number): number {
     const key = `${turnNo}\u0000${nativeId}`
     const hit = this.thoughtNodes.get(key)
     if (hit !== undefined) return hit
-    const free = this.getIdx('thought', nativeId) === undefined
-    const idx = this.put({ k: 'thought', id: free ? nativeId : `${nativeId}#t${turnNo}#${this.nodes.length}`, text: '', streaming: true, at, turn: turnNo })
+    const id = seq !== undefined
+      ? `${nativeId}#s${seq}`
+      : this.getIdx('thought', nativeId) === undefined
+        ? nativeId
+        : `${nativeId}#a${at}#${this.nodes.length}`
+    const idx = this.put({ k: 'thought', id, text: '', streaming: true, at, turn: turnNo })
     this.thoughtNodes.set(key, idx)
     this.activeThoughts.add(idx)
     return idx
@@ -321,7 +337,7 @@ class FlatFolder {
         const fromChief = ev.from === 'chief' || ev.origin?.source === 'chief'
         const fromProjectBot = ev.from === 'project_bot' || ev.origin?.source === 'project_bot'
         if (ev.origin?.kind === 'automation' && !fromChief && !fromProjectBot) {
-          this.put({ k: 'hub', id: ev.id, text: ev.text, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turn })
+          this.put({ k: 'hub', id: ev.id, text: ev.text, ...(ev.origin.source ? { source: ev.origin.source } : {}), at: ev.at, turn: this.turnOpen ? this.turn : 0 })
         } else {
           this.put({ k: 'user', id: ev.id, text: ev.text, from: fromChief ? 'chief' : fromProjectBot ? 'project_bot' : 'you', attachments: ev.attachments, at: ev.at })
         }
@@ -387,15 +403,15 @@ class FlatFolder {
             }
           }
         }
-        if (ev.reason === 'cancelled') this.put({ k: 'notice', id: `n_${this.nodes.length}`, tone: 'stopped', at: ev.at })
-        if (ev.reason === 'error') this.put({ k: 'notice', id: `n_${this.nodes.length}`, tone: 'error', text: ev.error, at: ev.at })
-        if (ev.reason === 'overflow') this.put({ k: 'notice', id: `n_${this.nodes.length}`, tone: 'overflow', at: ev.at })
+        if (ev.reason === 'cancelled') this.put({ k: 'notice', id: `n_stopped_${this.stableSuffix(ev)}`, tone: 'stopped', at: ev.at })
+        if (ev.reason === 'error') this.put({ k: 'notice', id: `n_error_${this.stableSuffix(ev)}`, tone: 'error', text: ev.error, at: ev.at })
+        if (ev.reason === 'overflow') this.put({ k: 'notice', id: `n_overflow_${this.stableSuffix(ev)}`, tone: 'overflow', at: ev.at })
         break
       }
       case 'text.delta': {
         this.endThoughts(ev.at)
         const tNo = this.activeTurnForContent(ev.at)
-        const idx = this.assistantIdxFor(ev.id, tNo, ev.at)
+        const idx = this.assistantIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
         break
@@ -414,7 +430,7 @@ class FlatFolder {
       }
       case 'thought.delta': {
         const tNo = this.activeTurnForContent(ev.at)
-        const idx = this.thoughtIdxFor(ev.id, tNo, ev.at)
+        const idx = this.thoughtIdxFor(ev.id, tNo, ev.at, ev.seq)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'thought' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
         break
@@ -520,25 +536,25 @@ class FlatFolder {
         }
         break
       case 'compaction':
-        this.put({ k: 'compaction', id: `c_${this.nodes.length}`, status: ev.status, at: ev.at })
+        this.put({ k: 'compaction', id: `c_${ev.status}_${this.stableSuffix(ev)}`, status: ev.status, at: ev.at })
         break
       case 'notice':
         if (ev.code !== undefined && QUIET_RUNTIME_NOTICE_CODES.has(ev.code)) break
-        this.put({ k: 'notice', id: `notice_${ev.seq ?? this.nodes.length}`, tone: ev.tone, ...(ev.code ? { code: ev.code } : {}), text: ev.text ?? ev.code, at: ev.at })
+        this.put({ k: 'notice', id: `notice_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, tone: ev.tone, ...(ev.code ? { code: ev.code } : {}), text: ev.text ?? ev.code, at: ev.at })
         break
       case 'retry':
-        this.put({ k: 'retry', id: `retry_${ev.seq ?? this.nodes.length}`, attempt: ev.attempt, maxAttempts: ev.maxAttempts, delayMs: ev.delayMs, reason: ev.reason, at: ev.at })
+        this.put({ k: 'retry', id: `retry_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, attempt: ev.attempt, maxAttempts: ev.maxAttempts, delayMs: ev.delayMs, reason: ev.reason, at: ev.at })
         break
       case 'info':
         if (ev.model || ev.effort || ev.serviceTier || ev.goal) {
-          this.put({ k: 'info', id: `info_${ev.seq ?? this.nodes.length}`, model: ev.model, effort: ev.effort, serviceTier: ev.serviceTier, ...(ev.goal !== undefined ? { goal: ev.goal } : {}), at: ev.at })
+          this.put({ k: 'info', id: `info_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`, model: ev.model, effort: ev.effort, serviceTier: ev.serviceTier, ...(ev.goal !== undefined ? { goal: ev.goal } : {}), at: ev.at })
         }
         break
       case 'input.state':
-        this.put({ k: 'input', id: `input_${ev.inputId ?? ev.requestId ?? this.nodes.length}_${this.nodes.length}`, state: ev.state, ...(ev.reason ? { reason: ev.reason } : {}), at: ev.at })
+        this.put({ k: 'input', id: `input_${ev.inputId ?? ev.requestId ?? 'x'}_${this.stableSuffix(ev)}`, state: ev.state, ...(ev.reason ? { reason: ev.reason } : {}), at: ev.at })
         break
       case 'session.state':
-        this.put({ k: 'session', id: `session_${ev.state}_${this.nodes.length}`, state: ev.state, at: ev.at })
+        this.put({ k: 'session', id: `session_${ev.state}_${this.stableSuffix(ev)}`, state: ev.state, at: ev.at })
         if (ev.state === 'archived') { this.explicit = 'idle'; this.closeStreams(ev.at, false) }
         break
       case 'agent.link':
@@ -552,7 +568,7 @@ class FlatFolder {
         if (!ev.ok || ev.error || ev.output) {
           this.put({
             k: 'command',
-            id: `cmd_${ev.seq ?? this.nodes.length}`,
+            id: `cmd_${ev.seq ?? `a${ev.at}_${this.nodes.length}`}`,
             command: ev.command,
             ...(ev.args ? { args: ev.args } : {}),
             ok: ev.ok,
@@ -566,7 +582,7 @@ class FlatFolder {
         this.explicit = ev.state
         break
       case 'result': {
-        const idx = this.getIdx('assistant', ev.messageId)
+        const idx = this.getIdx('assistant', ev.messageId) ?? this.nativeAssistants.get(ev.messageId)
         if (idx !== undefined) {
           const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
           this.nodes[idx] = { ...cur, result: ev.on }
@@ -575,7 +591,7 @@ class FlatFolder {
       }
       default: {
         const raw = ev as unknown as { t: string; name?: string; at?: number; seq?: number }
-        this.put({ k: 'unknown', id: `unknown_${raw.seq ?? this.nodes.length}`, name: raw.name ?? raw.t, data: raw, at: raw.at ?? this.lastAt })
+        this.put({ k: 'unknown', id: `unknown_${raw.seq ?? `a${raw.at ?? this.lastAt}_${this.nodes.length}`}`, name: raw.name ?? raw.t, data: raw, at: raw.at ?? this.lastAt })
         break
       }
     }

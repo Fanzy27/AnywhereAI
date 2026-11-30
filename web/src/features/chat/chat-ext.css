@@ -15,6 +15,8 @@
 .page.chat .chat-msgs { gap: 20px; }
 .page.chat .chat-msg-you { gap: 6px; }
 .cx-user-bubble { max-width: min(calc(var(--dsh-chat-content-width) * .702), 82%); white-space: pre-wrap; overflow-wrap: anywhere; }
+.cx-user-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.cx-user-link:hover { opacity: .82; }
 .page.chat .chat-box { border: 0; border-radius: var(--dsw-radius-xl); background: var(--dsw-specific-input-major); box-shadow: var(--dsw-elevation-panel); }
 .page.chat .chat-box:focus-within { box-shadow: var(--dsw-elevation-panel); }
 .page.chat .chat-input { font-size: var(--dsh-content-font-size); color: var(--dsw-alias-label-primary); }
@@ -28,7 +30,7 @@
 .cx-step-title { margin-left: 8px; }
 /* Chat additions. Tokens only; reuses chat.css classes (.chat-line, .chat-box, .chat-msg). */
 .cx-scroll-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.cx-scroll-wrap > .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.cx-scroll-wrap > .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; }
 .cx-jump { position: absolute; left: 50%; bottom: var(--s3); transform: translateX(-50%); display: inline-flex; align-items: center; gap: var(--s1); padding: var(--s1) var(--s3); border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: var(--fs-sm); box-shadow: var(--shadow-1, 0 2px 8px rgb(0 0 0 / 0.12)); cursor: pointer; }
 .cx-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; }
 .cx-group, .cx-step { display: flex; flex-direction: column; gap: 2px; }
@@ -570,6 +572,15 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .page.chat .chat-msgs > .chat-time-break:first-child { margin-top: 0; }
 .page.chat .chat-msgs > .chat-time-break + *,
 .page.chat .cx-vrow > .chat-time-break + * { margin-top: 0; }
+/* Virtualized flow rows own their inter-row spacing via internal bottom padding so ResizeObserver/measureElement
+   captures 100% of every row's height with zero unmeasured external margins and zero height shift when index 0 moves. */
+.chat-msgs.is-virtual { gap: 0; }
+.chat-msgs.is-virtual > .cx-vspacer,
+.chat-msgs.is-virtual > .cx-vrow { margin-top: 0 !important; }
+.page.chat .chat-msgs.is-virtual > .cx-vrow { padding-bottom: 4px; }
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .chat-msg-you) { padding-bottom: 16px; }
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .cx-response-seat) { padding-bottom: 16px; }
+.page.chat .chat-msgs.is-virtual > .cx-vrow:has(> .cx-bot-turn) { padding-bottom: 12px; }
 .cx-turn-header {
   box-sizing: border-box; display: flex; align-items: center; width: 100%;
   min-width: 0; height: calc(33px + var(--dsh-content-font-delta, 0px));
@@ -618,9 +629,30 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .cx-model-note { font-size: var(--fs-xs); color: var(--text-2); max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cx-args-live { opacity: .85; border-left: 2px solid var(--line); }
 .cx-unknown { margin: 2px 0; }
-/* Chunked history: reaching the top auto-loads an older block; the top row is the in-flight spinner. */
-.cx-history { display:flex; justify-content:center; padding: 6px 0 10px; }
-.cx-history-loading { display:inline-flex; align-items:center; gap:6px; font-size: var(--dsh-content-font-size-secondary,13px); color: var(--dsw-alias-label-tertiary); }
+/* Chunked history: floating top pill outside `.chat-msgs` so showing/hiding it never shifts scrollHeight or anchors. */
+.cx-history {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+}
+.cx-history-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--line, var(--border)));
+  background: var(--dsw-alias-bg-base, var(--surface));
+  box-shadow: var(--shadow-1, 0 2px 8px rgb(0 0 0 / 0.1));
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  color: var(--dsw-alias-label-secondary, var(--text-muted, inherit));
+  white-space: nowrap;
+}
 .cx-spin { animation: cx-spin 900ms linear infinite; }
 @keyframes cx-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .cx-spin { animation-duration: 2s; } }
@@ -849,8 +881,7 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .cx-turn-header[data-pending-working] { pointer-events: none; cursor: default; }
 /* Session rows: DSH-style hover actions (pin / archive / more) + inline rename + a small per-row menu */
 .chat-session-item { position: relative; }
-/* The state mark lives at the left of the row; the time keeps the right slot permanently, so the hover actions
-   slide in over the title tail instead of replacing it. */
+/* The state mark lives at the left of the row; the time sits on the right and is covered by the hover actions. */
 .chat-session-state {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 14px; height: 14px; color: var(--dsw-alias-label-tertiary, var(--text-3));
@@ -862,16 +893,10 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .chat-session-item .chat-session-time {
   flex: none; align-self: center; padding-top: 0; font-size: 11px; font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary, var(--text-3)); pointer-events: none;
-}
-/* Native permission mode badge: only shown for no-approval sessions so it stays a warning, not noise. */
-.chat-session-item .chat-session-perm {
-  flex: none; align-self: center; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 4px; margin-right: 4px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  color: var(--danger, #b8322b); background: color-mix(in srgb, var(--danger, #b8322b) 10%, transparent);
+  transition: opacity .12s ease;
 }
 .chat-session-actions {
-  position: absolute; right: 30px; top: 50%; transform: translateY(-50%); z-index: 2;
+  position: absolute; right: 2px; top: 50%; transform: translateY(-50%); z-index: 2;
   display: flex; align-items: center; gap: 1px;
   opacity: 0; pointer-events: none; transition: opacity .12s ease;
   /* Only the buttons take the pointer: the gradient strip stays click-through so the row itself keeps opening. */
@@ -880,9 +905,22 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   background: linear-gradient(90deg, transparent 0, var(--acts-bg) 20px, var(--acts-bg) 100%);
   padding: 2px 2px 2px 20px; border-radius: 6px;
 }
-@media (hover: none) and (pointer: coarse) { .chat-session-actions { --acts-bg: var(--bg); } }
+@media (hover: none) and (pointer: coarse) {
+  .chat-session-actions { --acts-bg: var(--bg); }
+  .page.chat:not(.chat-phone) .chat-session-item .chat-session-time { opacity: 0; }
+}
+.chat-session-item:hover > .chat-session-row:not(.is-sel),
+.chat-session-item:has(.chat-session-act:focus-visible) > .chat-session-row:not(.is-sel),
+.chat-session-item:has(.chat-session-menu) > .chat-session-row:not(.is-sel) {
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  color: var(--text);
+}
 .chat-session-item:hover .chat-session-actions,
-.chat-session-item:has(.chat-session-act:focus-visible) .chat-session-actions { opacity: 1; }
+.chat-session-item:has(.chat-session-act:focus-visible) .chat-session-actions,
+.chat-session-item:has(.chat-session-menu) .chat-session-actions { opacity: 1; }
+.chat-session-item:hover .chat-session-time,
+.chat-session-item:has(.chat-session-act:focus-visible) .chat-session-time,
+.chat-session-item:has(.chat-session-menu) .chat-session-time { opacity: 0; }
 .chat-session-act {
   pointer-events: auto;
   display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0;
@@ -907,11 +945,12 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
 .chat-session-menu button:hover:not(:disabled) { background: var(--surface-2); }
 .chat-session-menu button:disabled { opacity: .45; cursor: default; }
 
-/* Session row: state mark at the left, time fixed at the right; hover only reveals the actions over the title tail. */
+/* Session row: state mark at the left, time at the right; hover reveals the actions at the far right over the time. */
 .chat-session-item .chat-session-row { padding-right: 6px; }
 .chat-session-row.is-sel + .chat-session-actions { background: linear-gradient(90deg, transparent 0, var(--surface-3) 20px, var(--surface-3) 100%); }
 .chat-session-act { width: 21px; height: 21px; }
 .chat-session-act:hover { background: var(--surface-3); }
+.chat-session-row.is-sel + .chat-session-actions .chat-session-act:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
 
 /* Resizable panes: the session list and the right inspector both drag (persisted in aa.chat-layout.v1). */
 .page.chat .chat-list { width: var(--chat-list-w, 224px); }
@@ -981,6 +1020,7 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 @media (max-width: 719px) {
   .page.chat.chat-phone .chat-session-actions,
   .page.chat.chat-phone .chat-session-menu { display: none !important; }
+  .page.chat.chat-phone .chat-session-item .chat-session-time { opacity: 1; }
 }
 
 /* Phone composer: compact (the desktop/DSH sizing made the input box feel huge on a phone). */
@@ -1144,9 +1184,8 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   .page.chat .chat-msg-you { padding-left: 14px; }
 }
 
-/* Older history auto-loads at the top; the viewport stays anchored while the spinner/prepend rows change. */
+/* Older history auto-loads at the top; `.cx-scroll-wrap > .chat-scroll` disables browser overflow-anchor globally. */
 .page.chat .chat-scroll { overflow-anchor: none; }
-.page.chat .cx-history { display: flex; justify-content: center; padding: 4px 0 8px; }
 
 /* Bot message metadata/actions sit quietly beneath frameless prose and appear only on hover. */
 @media (min-width: 720px) {

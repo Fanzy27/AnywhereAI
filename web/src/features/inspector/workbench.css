@@ -1263,3 +1263,501 @@
   color: var(--text); font-size: 12px; text-align: center; cursor: pointer;
 }
 .prj-insp-edit-btn:hover { background: var(--surface-3); }
+
+/* ---------------- Orca Multi-Format File Viewers ---------------- */
+.orca-fe-preview-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.orca-icon-btn.is-active {
+  background: var(--surface-3);
+  color: var(--text);
+}
+.orca-fe-size-pill {
+  flex: none;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+/* Shared viewer footer toolbar */
+.orca-viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-height: 32px;
+  flex: none;
+  padding: 0 8px;
+  border-top: 1px solid var(--line-soft, var(--line));
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--text-3);
+}
+.orca-viewer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.orca-viewer-spacer { flex: 1; }
+.orca-viewer-stat {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  padding: 0 3px;
+  white-space: nowrap;
+}
+.orca-viewer-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  word-break: break-all;
+  max-width: 90%;
+  text-align: center;
+}
+.orca-viewer-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.orca-viewer-empty p { margin: 0; }
+.orca-viewer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.orca-viewer-btn:hover { background: var(--surface-3); }
+
+/* PDF Viewer (Orca pdf.js) */
+.orca-pdf-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.orca-pdf-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--surface-2, var(--bg)) 72%, var(--line));
+}
+:root[data-theme="dark"] .orca-pdf-stage {
+  background: #161618;
+}
+.orca-pdf-scroller {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  outline: none;
+  padding: 8px 0;
+}
+.orca-pdf-scroller .pdfViewer .page {
+  margin: 0 auto 10px auto;
+  border: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+.orca-pdf-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: center;
+}
+.orca-pdf-overlay p { margin: 0; }
+.orca-pdf-find {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: min(280px, calc(100% - 16px));
+  padding: 3px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+}
+.orca-pdf-find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.orca-pdf-find-count {
+  flex: none;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  padding: 0 4px;
+}
+
+/* Image & SVG & Mermaid Viewer */
+.orca-img-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.orca-img-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: var(--surface-2, var(--bg));
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--line) 32%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--line) 32%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--line) 32%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--line) 32%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.orca-img-el {
+  display: block;
+  cursor: zoom-in;
+  border-radius: 4px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.08);
+}
+.orca-img-el.is-fit {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+/* Audio & Video Media Viewer */
+.orca-media-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.orca-media-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--surface-2, var(--bg));
+}
+.orca-video-el {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+  background: #000;
+}
+.orca-audio-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(360px, 100%);
+  padding: 20px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+}
+.orca-audio-name {
+  font-size: 12.5px;
+  color: var(--text);
+  word-break: break-all;
+  text-align: center;
+}
+.orca-audio-el { width: 100%; }
+
+/* CSV / TSV Table Viewer */
+.orca-csv-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.orca-csv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  flex: none;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  background: var(--surface);
+}
+.orca-csv-search {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-2, var(--bg));
+  color: var(--text-3);
+}
+.orca-csv-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+}
+.orca-csv-delim {
+  height: 25px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+}
+.orca-csv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.orca-csv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.orca-csv-table th,
+.orca-csv-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  border-right: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  color: var(--text);
+}
+.orca-csv-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-2, var(--surface));
+  color: var(--text-2);
+  font-weight: 500;
+}
+.orca-csv-rn {
+  width: 34px;
+  min-width: 34px;
+  text-align: right !important;
+  color: var(--text-3) !important;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  user-select: none;
+}
+.orca-csv-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Jupyter Notebook Viewer */
+.orca-nb-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 20px;
+}
+.orca-nb-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+}
+.orca-nb-cells {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.orca-nb-cell {
+  border-radius: 8px;
+  border: 1px solid var(--line-soft, var(--line));
+  background: var(--surface);
+  overflow: hidden;
+}
+.orca-nb-cell.is-markdown {
+  border-color: transparent;
+  background: transparent;
+}
+.orca-nb-cell-head {
+  display: flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  background: var(--surface-2, var(--surface));
+}
+.orca-nb-exec {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.orca-nb-md { padding: 4px 2px; }
+.orca-nb-outputs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-soft, var(--line));
+  background: color-mix(in srgb, var(--surface-2, var(--bg)) 60%, var(--surface));
+}
+.orca-nb-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+.orca-nb-pre.is-error {
+  color: var(--danger, #dc2626);
+}
+.orca-nb-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  background: #fff;
+}
+.orca-nb-html {
+  width: 100%;
+  min-height: 120px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fff;
+}
+
+/* HTML Sandboxed Preview */
+.orca-html-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.orca-html-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: #fff;
+}
+
+/* JSON Tree Viewer */
+.orca-json-shell {
+  padding: 10px 12px 18px;
+}
+
+/* Non-previewable Binary Fallback Card */
+.orca-binary-shell {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+.orca-binary-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 300px;
+  padding: 22px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  text-align: center;
+}
+.orca-binary-icon { color: var(--text-2); }
+.orca-binary-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  word-break: break-all;
+}
+.orca-binary-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-3);
+}
+.orca-binary-note {
+  margin: 4px 0 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+/* Target line highlight when opened from chat citation `file:line` */
+.orca-line-target {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-radius: 3px;
+}
+
+/* Responsive file preview modal for narrow windows (< 1100px) / mobile */
+.orca-modal-preview {
+  display: flex;
+  flex-direction: column;
+  height: min(74vh, 680px);
+  min-height: 360px;
+  margin: -6px -4px 0;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft, var(--line));
+  overflow: hidden;
+  background: var(--surface);
+}

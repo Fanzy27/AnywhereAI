@@ -21,6 +21,7 @@ import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract, projectBotContract, roleInstructions } from './platform-prompt.mjs'
 import { sendPromptWithAttachments } from './host-attachments.mjs'
 import { createHostMcpSyncController } from './mcp-sync.mjs'
+import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
   applyDshMode,
   executeDshCommand,
@@ -81,9 +82,11 @@ if (role === 'agent') {
     providerPlugin,
   ]),{mode:0o600})
   bootStage='run-profile'
+  const ripgrepStatus=ensureRipgrepSupport({anchorPath:ANCHOR})
   const app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
   runningApp=app
   const {ctx}=app
+  attachRipgrepSubprocessFallback(ctx,ripgrepStatus)
   // The platform contract is a fresh system-prompt section for every Chief/Bot session, so it cannot drift with the
   // editable DS-Bot instructions stored per Bot.
   ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'chief')}), 'anywhere: platform contract')
@@ -128,13 +131,19 @@ if (role === 'agent') {
   const reporterContractText=platformContract(vault,'reporter')
   const isReporterBot=bot=>bot!==undefined&&((reporterAgentId!==undefined&&reporterAgentId!==''&&(bot.id===reporterAgentId||bot.sessionId===reporterAgentId))||(bot.name===REPORTER_BOT_NAME&&bot.role===DEFAULT_BOT_ROLE))
 
-  // Managed Project Bots (项目管家): isolated to Vault non-sealed reads, bound `docPath` subtree writes (or no
-  // native writes when `docPath === null`), and 14 project-scoped MCP tools. Never fall back to Chief's mcpConfig.
+  // Managed Project Bots (项目管家): full native host fs read/write (`danger-full-access`) + 16 project/device MCP
+  // tools (including `device_tools`/`device_call` for project & host devices) whose defaults track live project config. Never fall back to Chief's mcpConfig.
   const projectBotsByAgentId=new Map()
   const projectMcpConfigs=new Map()
-  const PROJECT_BOT_REGISTRY_TTL_MS=10_000
+  const PROJECT_BOT_REGISTRY_TTL_MS=2_000
   let projectBotsSyncedAt=0
   let projectBotsSyncPromise=null
+  const projectConfigFingerprint=meta=>meta?JSON.stringify([
+    meta.projectId??'',meta.name??'',meta.status??'',meta.deviceId??'',meta.rootPath??'',
+    meta.docPath??null,meta.configDocPath??null,meta.defaultAgentId??null,meta.defaultAgentName??null,
+    meta.defaultPermission??'full',meta.defaultModeId??null,meta.defaultModel??null,meta.defaultEffort??null,
+    meta.routingHint??'',meta.autonomyMode??'auto_low_risk',meta.updatedAt??0,
+  ]):undefined
   const projectBotInstructions=roleInstructions('project-bot',vault)
   const syncProjectBotsRegistry=async(force=false)=>{
     if(!force&&projectBotsSyncedAt>0&&Date.now()-projectBotsSyncedAt<PROJECT_BOT_REGISTRY_TTL_MS)return
@@ -175,7 +184,7 @@ if (role === 'agent') {
     projectBotsByAgentId,
   })
 
-  const pinBotTools=async bot=>{
+  const pinBotTools=async(bot,hintMeta)=>{
     const monitor=isMonitorBot(bot)
     if(monitor){
       // Lock the monitor bot to native read-only + monitor contract BEFORE MCP mount so it can never run writable
@@ -210,9 +219,10 @@ if (role === 'agent') {
       enforceReporterPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,contractText:reporterContractText})
       return mounted
     }
-    if(isProjectBot(bot,projectBotsByAgentId)){
+    if(isProjectBot(bot,projectBotsByAgentId)||Boolean(hintMeta?.projectId)){
       if(typeof bot?.id==='string'&&bot.id!=='')await syncProjectBotsRegistry(!projectBotsByAgentId.has(bot.id))
-      const meta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
+      const registryMeta=typeof bot?.id==='string'?projectBotsByAgentId.get(bot.id):undefined
+      const meta=registryMeta??(hintMeta&&typeof hintMeta==='object'&&typeof hintMeta.projectId==='string'&&hintMeta.projectId!==''?{...hintMeta,botAgentId:bot?.id,botName:bot?.name}:undefined)
       const contractText=projectBotContract(vault,meta??{name:bot?.name,docPath:null})
       const isUserMcpTool=typeof bot?.id==='string'&&bot.id!==''?(name=>mcpSync.hasMountedTool(bot.id,name)):undefined
       const sid=typeof bot?.sessionId==='string'&&bot.sessionId!==''?bot.sessionId:bot?.id
@@ -220,20 +230,20 @@ if (role === 'agent') {
       if(typeof sid==='string'&&sid!==''){
         const resolved=await ctx.get('sessionController').resolveAgent(sid).catch(()=>undefined)
         resolvedAgent=resolved?.agent
-        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,contractText,isUserMcpTool})
+        if(resolvedAgent)enforceProjectBotPolicy({agent:resolvedAgent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta?.docPath??null,configDocPath:meta?.configDocPath??null,contractText,isUserMcpTool})
       }
-      if(!meta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
+      if(!registryMeta?.projectId||typeof bot?.id!=='string'||bot.id==='')return {agent:resolvedAgent,toolNames:[]}
       let projectCfg=projectMcpConfigs.get(bot.id)
-      if(!projectCfg||projectCfg.projectId!==meta.projectId){
-        const fetched=await provisionProjectBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id,projectId:meta.projectId})
+      if(!projectCfg||projectCfg.projectId!==registryMeta.projectId){
+        const fetched=await provisionProjectBotToken({hubUrl:process.env.ANYWHERE_HUB_URL,chiefToken:process.env.ANYWHERE_AGENT_TOKEN,agentId:bot.id,projectId:registryMeta.projectId})
         if(fetched){
-          projectCfg={projectId:meta.projectId,mcpConfig:{...mcpConfig,headers:{authorization:'Bearer '+fetched}}}
+          projectCfg={projectId:registryMeta.projectId,mcpConfig:{...mcpConfig,headers:{authorization:'Bearer '+fetched}}}
           projectMcpConfigs.set(bot.id,projectCfg)
         }
       }
       if(!projectCfg)return {agent:resolvedAgent,toolNames:[]}
-      const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL})
-      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:meta.docPath??null,contractText,isUserMcpTool})
+      const mounted=await mountBotTools({sessionController:ctx.get('sessionController'),mcpClient,bot,config:projectCfg.mcpConfig,requiredTool:ANYWHERE_MCP_TOOL,fingerprint:projectConfigFingerprint(registryMeta)})
+      enforceProjectBotPolicy({agent:mounted.agent,rootTools:ctx.get('tools'),setSandboxMode,vault,docPath:registryMeta.docPath??null,configDocPath:registryMeta.configDocPath??null,contractText,isUserMcpTool})
       await mcpSync.syncBot(bot,mounted.agent).catch(()=>emit({type:'status',code:'E_DSH_MCP_SYNC'}))
       return mounted
     }
@@ -318,7 +328,7 @@ if (role === 'agent') {
   const update=()=>{refreshing=refreshing.then(refresh).catch(()=>emit({type:'status',code:'E_DSH_STATE_SYNC'}));return refreshing}
   // DS-Bot persists the new Bot; the host mounts the platform tools on its agent scope and answers with
   // the identity the device node declares as a `server-bot` agent.
-  const createBot=makeCreateBot({api,ensureBotTools:pinBotTools,refresh:update,provider,defaultModel:model,platformInstructions:instructions,projectBotInstructions,projectWorkDir:vault,workDir:process.cwd()})
+  const createBot=makeCreateBot({api,ensureBotTools:pinBotTools,refresh:update,provider,defaultModel:model,platformInstructions:instructions,projectBotInstructions,buildProjectBotInstructions:meta=>roleInstructions('project-bot',vault,meta),projectWorkDir:vault,workDir:process.cwd()})
   const feedAbort=new AbortController()
   const feed=async()=>{
     while(!feedAbort.signal.aborted){
@@ -338,6 +348,9 @@ if (role === 'agent') {
     if(message?.type==='vault-observation-result'&&typeof message.requestId==='string'){
       const p=pendingObserve.get(message.requestId)
       if(p){clearTimeout(p.timer);pendingObserve.delete(message.requestId);p.resolve(message)}
+      // A native Vault edit (e.g. Project Bot updating projects/<slug>/config.md) may have updated project config:
+      // invalidate the registry cache and refresh Project Bot prompts & MCP tool defaults immediately.
+      if(message.ok!==false&&Number(message.accepted??0)>0){projectBotsSyncedAt=0;void update()}
       return
     }
     if(message?.type==='shutdown'){stopping=true;feedAbort.abort();await mcpSync.close().catch(()=>undefined);await app.shutdown.shutdown(0);if(process.connected)process.disconnect();return}
@@ -554,6 +567,7 @@ if (role === 'agent') {
             projBot=isProjectBot(heldBinding,projectBotsByAgentId)
           }
           if(projBot){
+            await syncProjectBotsRegistry(true).catch(()=>undefined)
             const meta=projectBotsByAgentId.get(heldBinding.botId)
             await pinBotTools({id:heldBinding.botId,sessionId,name:meta?.botName??heldBinding.botName,role:heldBinding.botRole,brief:heldBinding.botBrief??'项目管家',instructions:heldBinding.isProjectBotHint?'职责：项目管家':undefined}).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
           }

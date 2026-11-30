@@ -15,7 +15,7 @@ import type { UserAttachment } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { errText } from '../live/errors'
-import { useAgentCatalog } from '../../lib/api/catalog'
+import { useAgentCatalog, wireCatalogAgentId } from '../../lib/api/catalog'
 import { useAgentCommands } from '../../lib/api/commands'
 import { Composer } from './Composer'
 import { WorkspaceControl } from './WorkspaceControl'
@@ -63,11 +63,15 @@ export function DraftSession({
   const catalog = useAgentCatalog(deviceOnline && agent.deviceId ? agent.id : undefined, agent.deviceId ?? undefined)
   const [draft, setDraft] = useState<Draft>({ text: initialText ?? '', attachments: initialAttachments ?? [] })
   const [cwd, setCwd] = useState<string | undefined>(initialCwd ?? lockedProject?.rootPath)
-  const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialPermissionMode ?? lockedProject?.defaultPermission ?? agent.defaultPermission ?? 'write')
-  const [model, setModel] = useState<string | undefined>(initialModel ?? lockedProject?.defaultModel ?? undefined)
-  const [effort, setEffort] = useState<string | undefined>(initialEffort ?? lockedProject?.defaultEffort ?? undefined)
-  const [planMode, setPlanMode] = useState(initialPlanMode !== undefined ? initialPlanMode : initialModeId === 'plan')
-  const [modeId, setModeId] = useState<string | undefined>(initialModeId)
+  const [mode, setMode] = useState<'read' | 'write' | 'full'>(initialPermissionMode ?? lockedProject?.defaultPermission ?? agent.defaultPermission ?? 'full')
+  const matchesProjectDefaultAgent = Boolean(
+    lockedProject && (!lockedProject.defaultAgentId || wireCatalogAgentId(agent.id) === lockedProject.defaultAgentId),
+  )
+  const [model, setModel] = useState<string | undefined>(initialModel ?? (matchesProjectDefaultAgent ? lockedProject?.defaultModel ?? undefined : undefined))
+  const [effort, setEffort] = useState<string | undefined>(initialEffort ?? (matchesProjectDefaultAgent ? lockedProject?.defaultEffort ?? undefined : undefined))
+  const initialResolvedModeId = initialModeId ?? (matchesProjectDefaultAgent ? lockedProject?.defaultModeId ?? undefined : undefined)
+  const [planMode, setPlanMode] = useState(initialPlanMode !== undefined ? initialPlanMode : initialResolvedModeId === 'plan')
+  const [modeId, setModeId] = useState<string | undefined>(initialResolvedModeId)
   const cmdState = useAgentCommands(
     deviceOnline && agent.deviceId ? agent.id : undefined,
     agent.deviceId ?? undefined,

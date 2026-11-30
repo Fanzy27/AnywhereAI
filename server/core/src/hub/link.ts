@@ -206,6 +206,7 @@ export class DeviceLink {
               || !prev
               || prev.last_seq === 0
               || prev.state === 'running'
+              || prev.state === 'waiting_user'
               || s.state === 'running'
               || s.state === 'waiting_user'
               || hub.isWedgedExternalImportRow(prev)

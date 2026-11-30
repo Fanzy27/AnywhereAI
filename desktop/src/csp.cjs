@@ -1,7 +1,7 @@
 "use strict";
 
 const UI_CSP =
-  "default-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: http: ws:";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; frame-src 'self' blob: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: http: ws:";
 
 function resolveDevOrigin({ dev = false, devUrl, devOrigin } = {}) {
   if (dev !== true) return undefined;

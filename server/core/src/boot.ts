@@ -166,6 +166,12 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   })
   const projects = new ProjectsService({ db, hub, cfg, log, tokenize })
   hub.projects = projects
+  await projects.start()
+  if (vault) {
+    vault.onAfterObserve = async (paths) => {
+      await projects.syncFromConfigDocs(paths)
+    }
+  }
   app = await buildServer({ hub, log, cfg, tokenize, docNow: opts.docNow, chief, monitor, tasks: chief.tasks, embedder, projects })
   proactive.start()
   monitor.start()
@@ -176,6 +182,6 @@ export async function bootCore(cfg: Config, log: Log, db: Db, opts: { listen?: b
   let stopped = false
   return {
     db, auth, store, hub, chief, monitor, reports, sources, calendarSync, analytics, mcp, mcpOAuth, mcpProbe, mcpRelay, mcpSync, projects, app, maint, setupTokenPrinted, ...(vault?{vault}:{}), memoryAtlas, docEmbedder,
-    async stop() { if (stopped) return; stopped = true; offMcpOnline(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
+    async stop() { if (stopped) return; stopped = true; offMcpOnline(); projects.stop(); mcpSync.beginClose(); await mcpRelay.close(); await calendarSync.stop(); await sources.stop(); hub.proactive?.stop(); monitor.stop(); maint.stop(); docEmbedder.stop(); await docEmbedder.flush(); await memoryAtlas.stop(); await vault?.stop(); await chief.stop(); await hub.shutdown(); await app.close(); await mcpSync.close(); await analytics.stop(); await db.close() },
   }
 }

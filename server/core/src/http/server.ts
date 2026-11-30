@@ -6,12 +6,14 @@
  *  - SSE streams accept a one-shot short-lived ticket (`POST /stream-ticket`) because browsers' EventSource cannot set headers.
  *  - client IP = req.ip, which only honours X-Forwarded-For when AA_TRUST_PROXY=true.
  */
+import { Readable } from 'node:stream'
 import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import fastifyWebsocket from '@fastify/websocket'
 import { z } from 'zod'
 import { terminalRoutes } from './terminals.ts'
 import {
   ProtocolError, httpStatusOf, issuesOf, parseCursor, Cursor, Id, Seq, LIMITS, ATTACHMENT_LIMITS, DeliverWhenSchema, PairParamsSchema, TokenScopeSchema, DEFAULT_TOKEN_SCOPE, LongText, InputAttachmentSchema, InputOriginSchema, BotCreateParamsSchema, TaskStateSchema, SessionPrivacySchema,
+  FILE_CHUNK_DEFAULT_BYTES, FILE_CHUNK_MAX_BYTES, FILE_RAW_MAX_BYTES, fileMimeTypeForPath,
   type ErrorObject, type JsonValue, type StreamMsg,
 } from '@anywhereai/protocol'
 import type { Hub } from '../hub/hub.ts'
@@ -626,6 +628,142 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     const { id } = parse(IdParam, req.params)
     const q = parse(z.object({ path: z.string().min(1).max(4_000), maxBytes: z.coerce.number().int().min(1).max(1_048_576).optional() }), req.query)
     return hub.readFile(id, q.path, q.maxBytes)
+  })
+  /** Stat one file or directory on the session's device (size, mtime, kind, MIME). */
+  app.get('/api/v1/sessions/:id/files/stat', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({ path: z.string().min(1).max(4_000) }), req.query)
+    return hub.statFile(id, q.path)
+  })
+  /** Read one binary range `[offset, offset+length)` from the session's device as base64 (Orca chunked preview). */
+  app.get('/api/v1/sessions/:id/files/chunk', async (req) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({
+      path: z.string().min(1).max(4_000),
+      offset: z.coerce.number().int().min(0).default(0),
+      length: z.coerce.number().int().min(1).max(FILE_CHUNK_MAX_BYTES).default(FILE_CHUNK_DEFAULT_BYTES),
+    }), req.query)
+    return hub.readFileChunk(id, q.path, q.offset, q.length)
+  })
+  /** Stream raw file bytes with HTTP Range (206 Partial Content) support for PDF/image/audio/video/download previews. */
+  app.get('/api/v1/sessions/:id/files/raw', async (req, reply) => {
+    await clientAuth(req)
+    const { id } = parse(IdParam, req.params)
+    const q = parse(z.object({
+      path: z.string().min(1).max(4_000),
+      download: z.enum(['0', '1', 'true', 'false']).optional(),
+    }), req.query)
+    const stat = await hub.statFile(id, q.path)
+    if (stat.kind !== 'file') {
+      throw new ProtocolError('E_VALIDATION', 'path is not a regular file', { path: stat.path })
+    }
+    const totalSize = stat.size
+    const mimeType = stat.mimeType || fileMimeTypeForPath(stat.path)
+    const fileName = stat.path.split(/[\\/]/).filter(Boolean).pop() || 'file'
+    const asciiName = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file'
+    const disposition = (q.download === '1' || q.download === 'true') ? 'attachment' : 'inline'
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
+
+    let start = 0
+    let end = totalSize > 0 ? totalSize - 1 : -1
+    let partial = false
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader)
+      if (!m || totalSize === 0) {
+        return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+      }
+      const rawStart = m[1] ?? ''
+      const rawEnd = m[2] ?? ''
+      if (rawStart === '' && rawEnd === '') {
+        return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+      }
+      if (rawStart === '') {
+        const suffix = Number.parseInt(rawEnd, 10)
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+        }
+        start = Math.max(0, totalSize - suffix)
+        end = totalSize - 1
+      } else {
+        start = Number.parseInt(rawStart, 10)
+        end = rawEnd === '' ? totalSize - 1 : Math.min(totalSize - 1, Number.parseInt(rawEnd, 10))
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= totalSize || end < start) {
+          return reply.status(416).header('content-range', `bytes */${String(totalSize)}`).send()
+        }
+      }
+      partial = true
+    }
+
+    const spanLength = end >= start ? (end - start + 1) : 0
+    if (spanLength > FILE_RAW_MAX_BYTES) {
+      throw new ProtocolError('E_PAYLOAD_TOO_LARGE', 'requested file slice exceeds preview size limit', { size: totalSize, spanLength, maxBytes: FILE_RAW_MAX_BYTES })
+    }
+
+    if (spanLength === 0) {
+      return reply
+        .status(partial ? 206 : 200)
+        .header('content-type', mimeType)
+        .header('accept-ranges', 'bytes')
+        .header('content-length', '0')
+        .header('content-disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`)
+        .header('etag', `"f-${String(totalSize)}-${String(stat.mtimeMs)}"`)
+        .header('cache-control', 'private, no-store')
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .send(Buffer.alloc(0))
+    }
+
+    // Size raw chunks to fit comfortably inside the configured WS `AA_MAX_FRAME_BYTES` (accounting for base64 + JSON framing).
+    const maxRawForFrame = Math.max(4_096, Math.floor(((hub.cfg.AA_MAX_FRAME_BYTES - 4_096) * 3) / 4))
+    const chunkCap = Math.min(FILE_CHUNK_DEFAULT_BYTES, maxRawForFrame)
+
+    // Pull the first chunk eagerly BEFORE setting binary headers so device/permission errors become clean JSON HTTP errors.
+    const firstLen = Math.min(chunkCap, spanLength)
+    const firstChunk = await hub.readFileChunk(id, stat.path, start, firstLen)
+    const firstBuf = Buffer.from(firstChunk.contentBase64, 'base64')
+    const firstSlice = firstBuf.length > spanLength ? firstBuf.subarray(0, spanLength) : firstBuf
+    const singleReply = firstSlice.length >= spanLength || firstChunk.eof
+    const responseLen = singleReply ? firstSlice.length : spanLength
+
+    void reply
+      .status(partial ? 206 : 200)
+      .header('content-type', mimeType)
+      .header('accept-ranges', 'bytes')
+      .header('content-length', String(responseLen))
+      .header('content-disposition', `${disposition}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`)
+      .header('etag', `"f-${String(totalSize)}-${String(stat.mtimeMs)}"`)
+      .header('cache-control', 'private, no-store')
+      .header('x-content-type-options', 'nosniff')
+      .header('content-security-policy', "default-src 'none'; sandbox")
+    if (partial) {
+      void reply.header('content-range', `bytes ${String(start)}-${String(end)}/${String(totalSize)}`)
+    }
+    if (singleReply) {
+      return reply.send(firstSlice)
+    }
+
+    const stream = Readable.from((async function* () {
+      yield firstSlice
+      let cursor = start + firstSlice.length
+      let remaining = spanLength - firstSlice.length
+      while (remaining > 0) {
+        const len = Math.min(chunkCap, remaining)
+        const chunk = await hub.readFileChunk(id, stat.path, cursor, len)
+        if (chunk.size !== totalSize || chunk.mtimeMs !== stat.mtimeMs) {
+          throw new ProtocolError('E_CONFLICT', 'file changed while reading', { path: stat.path })
+        }
+        const buf = Buffer.from(chunk.contentBase64, 'base64')
+        const piece = buf.length > remaining ? buf.subarray(0, remaining) : buf
+        if (piece.length === 0) break
+        yield piece
+        cursor += piece.length
+        remaining -= piece.length
+        if (chunk.eof) break
+      }
+    })())
+    return reply.send(stream)
   })
   /** List one directory so the owner can open a file in the panel. */
   app.get('/api/v1/sessions/:id/files/list', async (req) => {

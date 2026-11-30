@@ -119,7 +119,7 @@ export function ImportSessionModal({
         ...(row.cwd ? { cwd: row.cwd } : {}),
         ...(row.title ? { title: row.title } : {}),
         ...(row.sourceStore ? { sourceStore: row.sourceStore } : {}),
-        permissionMode: 'write',
+        permissionMode: 'full',
       })
       const projName = res.project?.name ?? row.matchedProjectName
       toast(

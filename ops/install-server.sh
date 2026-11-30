@@ -215,6 +215,23 @@ if [ -n "$CHIEF_BUNDLE" ]; then
   CHIEF_DIR="$ROOT/chief/releases/$STAMP"
   run install -d -m 0755 "$ROOT/chief/releases" "$CHIEF_DIR"
   if [ -d "$CHIEF_BUNDLE" ]; then run cp -a "$CHIEF_BUNDLE"/. "$CHIEF_DIR"/; else T=$(mktemp); fetch "$CHIEF_BUNDLE" "$T"; run tar -xzf "$T" -C "$CHIEF_DIR"; rm -f "$T"; fi
+  # Ensure Linux @vscode/ripgrep binary is present (chief bundles prepared on macOS only carry darwin-arm64).
+  if [ "$DRY_RUN" = 0 ] && [ -f "$CHIEF_DIR/node_modules/@vscode/ripgrep/package.json" ]; then
+    RG_PKG_DIR="$CHIEF_DIR/node_modules/@vscode/ripgrep-linux-$ARCH"
+    if [ ! -x "$RG_PKG_DIR/bin/rg" ]; then
+      RG_VER=$("$NODE_BIN" -e 'try{console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).version||"")}catch{}' "$CHIEF_DIR/node_modules/@vscode/ripgrep/package.json" 2>/dev/null || true)
+      if [ -n "$RG_VER" ]; then
+        RG_TMP=$(mktemp -d)
+        RG_TGZ=$(cd "$RG_TMP" && PATH="$(dirname "$NODE_BIN"):$PATH" npm pack "@vscode/ripgrep-linux-$ARCH@$RG_VER" --silent 2>/dev/null | tail -n 1 || true)
+        if [ -n "$RG_TGZ" ] && [ -f "$RG_TMP/$RG_TGZ" ]; then
+          mkdir -p "$RG_PKG_DIR"
+          tar -xzf "$RG_TMP/$RG_TGZ" -C "$RG_PKG_DIR" --strip-components=1 2>/dev/null || true
+          chmod 0755 "$RG_PKG_DIR/bin/rg" 2>/dev/null || true
+        fi
+        rm -rf "$RG_TMP"
+      fi
+    fi
+  fi
   run ln -sfn "$CHIEF_DIR" "$ROOT/chief/current"
   [ "$DRY_RUN" = 1 ] || chown -R "$SERVICE_USER:$SERVICE_USER" "$ROOT/chief" 2>/dev/null || true
   say "chief runtime installed; set $STATE_DIR/chief.env (AA_HUB_URL/AA_HOME/model) and enable anywhereai-chief"

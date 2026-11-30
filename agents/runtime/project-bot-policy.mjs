@@ -1,15 +1,15 @@
-// Restricted runtime enforcement for Managed Project Bots (项目管家).
-// A Project Bot acts as a lightweight Router + project-doc collaborator for a single bound project:
-//   - It may read the local Markdown Vault via native read/search tools (excluding `vault/sealed/**` and anything outside Vault).
-//   - It may ONLY write inside its bound project document subtree (`vault/<doc_path>.md` and `vault/<doc_path>/**`).
-//     When `docPath` is null/empty (deliberately unbound), ALL native write tools are denied and the Bot is directed
-//     to `mcp__anywhere__project_todo_add` or asking the user to bind a document.
-//   - It may interact with the user via `ask_user` / `ask_user_question` and call its 14 project-scoped `mcp__anywhere__*` tools.
-//   - Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools are banned across 3 layers:
-//     1) `tools.restrict({ allow })`: exposes ONLY `PROJECT_BOT_NATIVE_TOOLS` from global declarations;
-//     2) `setSandboxMode(session, 'workspace-write')`: confines DSH sandbox writes to Vault (never project `root_path`);
-//     3) `tools/pre-execute`: hard-denies unapproved tools, validates native read targets inside Vault (not `sealed/`),
-//        and validates native write targets strictly inside the bound `docPath` subtree with symlink-safe `canonicalPath`.
+// Runtime policy for Managed Project Bots (项目管家).
+// A Project Bot acts as a lightweight Router + project collaborator with full native filesystem read/write access on the
+// host machine and standard device filesystem access (`device_tools` / `device_call`) on its bound project device (and
+// host device), matching Chief's filesystem reach:
+//   - Native filesystem tools (`read`/`glob`/`grep`/`ls`/`write`/`edit`/`apply_patch`, etc.) run with `danger-full-access`
+//     and no host path whitelist (Vault Markdown edits are still validated/synced by `vault-observer.mjs`, same as Chief).
+//   - Device filesystem tools (`fs.list` / `fs.read` / `fs.write`, etc.) are accessed through `mcp__anywhere__device_tools`
+//     and `mcp__anywhere__device_call` on the bound project device (or host device), at any absolute path.
+//   - It may interact with the user via `ask_user` / `ask_user_question`, call its 16 granted `mcp__anywhere__*` tools,
+//     and call explicitly bound third-party user MCP tools.
+//   - Shell/exec/browser/subagent/create_bot/message_bot/run_code and unapproved `mcp__*` tools remain denied via
+//     `tools.restrict({ allow })`, `llm/stream` filtering, and `tools/pre-execute`.
 // Keep `PROJECT_BOT_MCP_TOOLS` in sync with `PROJECT_BOT_TOOLS` (`packages/protocol/src/project.ts`).
 import { lstatSync, readlinkSync } from 'node:fs'
 import { dirname, join, parse, sep } from 'node:path'
@@ -19,6 +19,8 @@ export const PROJECT_BOT_MCP_TOOL = 'mcp__anywhere__project_board'
 export const PROJECT_BOT_MCP_TOOLS = new Set([
   'mcp__anywhere__project_board',
   'mcp__anywhere__project_sessions',
+  'mcp__anywhere__device_tools',
+  'mcp__anywhere__device_call',
   'mcp__anywhere__agent_list',
   'mcp__anywhere__agent_digest',
   'mcp__anywhere__session_outline',
@@ -70,16 +72,16 @@ export const PROJECT_BOT_NATIVE_TOOLS = new Set([
 const SEARCH_LIST_TOOLS = new Set(['glob', 'grep', 'ls', 'list', 'find', 'search'])
 
 export const PROJECT_BOT_DENY_REASON =
-  '项目管家仅允许使用原生文档读写工具（限 Vault 文档库与本项目关联文档子树）、ask_user、已授权的 14 个项目 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
+  '项目管家仅允许使用原生文件读写工具、ask_user、已授权的 16 个项目/设备 MCP 工具及显式绑定的外部 MCP 工具，禁止执行终端命令、操控浏览器、启动子 Agent 或调用其他 Bot。'
 
 export const PROJECT_BOT_READ_ONLY_VAULT_REASON =
   '项目管家只能读取文档库（Vault）内非 sealed 目录的文档，禁止读取 sealed/ 或 Vault 之外的任意路径。'
 
 export const PROJECT_BOT_UNBOUND_WRITE_REASON =
-  '当前项目未绑定项目文档，项目管家禁止直接写入 Vault 文件；请使用 mcp__anywhere__project_todo_add 向 inbox/tasks 追加带 @project 标记的待办，或请用户在项目设置中绑定文档。'
+  '当前项目未绑定项目文档，项目管家仅允许编辑本项目配置文档（<config_doc_path>.md）；记录待办请使用 mcp__anywhere__project_todo_add 向 inbox/tasks 追加带 @project 标记的待办，或请用户在项目设置中绑定文档。'
 
 export const PROJECT_BOT_DOC_SUBTREE_REASON =
-  '项目管家只能修改本项目关联的文档及其同名子目录（<doc_path>.md 与 <doc_path>/**），禁止写入日记、memory.md、inbox/tasks、system/** 或其他项目文档。'
+  '项目管家只能修改本项目关联的文档及其同名子目录（<doc_path>.md 与 <doc_path>/**）以及本项目配置文档，禁止写入日记、memory.md、inbox/tasks、system/** 或其他项目文档。'
 
 /**
  * Matches third-party MCP tool names (`mcp__<slug>__<tool>`) while strictly excluding reserved platform
@@ -288,6 +290,24 @@ export function isPathInsideProjectDocSubtree(candidate, vaultRoot, docPath, bas
     const subtreePrefix = expectedSubtreeDir.endsWith(sep) ? expectedSubtreeDir : expectedSubtreeDir + sep
     const normSubtreePrefix = normalizeCaseForCompare(subtreePrefix)
     return normCandidate === normMainDoc || normCandidate.startsWith(normSubtreePrefix)
+  } catch {
+    return false
+  }
+}
+
+/** Return true iff `candidate` resolves strictly to `<vault>/<configDocPath>.md`. */
+export function isPathMatchingProjectConfigDoc(candidate, vaultRoot, configDocPath, baseDir) {
+  if (typeof vaultRoot !== 'string' || vaultRoot.trim() === '' || vaultRoot.includes('\0')) return false
+  if (typeof candidate !== 'string' || candidate.trim() === '' || candidate.includes('\0')) return false
+  const cleanCfg = normalizeProjectDocPath(configDocPath)
+  if (cleanCfg === null) return false
+  try {
+    const realVault = canonicalPath(vaultRoot)
+    const effectiveBase = typeof baseDir === 'string' && baseDir.trim() !== '' ? baseDir : realVault
+    const realCandidate = canonicalPath(candidate, effectiveBase)
+    if (!isPathInsideVaultAndNotSealed(realCandidate, realVault, realVault)) return false
+    const expectedConfigDoc = join(realVault, ...cleanCfg.split('/')) + '.md'
+    return normalizeCaseForCompare(realCandidate) === normalizeCaseForCompare(expectedConfigDoc)
   } catch {
     return false
   }
@@ -1122,22 +1142,26 @@ export function validateProjectBotReadCall(toolName, rawArgs, vaultRoot, baseDir
   return targets.length > 0 ? { ok: true, targets } : { ok: true, targets: [effectiveBase] }
 }
 
-/** Validate a native write/edit/apply_patch call against the Project Bot's bound `docPath` subtree. */
-export function validateProjectBotWriteCall(toolName, rawArgs, vaultRoot, docPath, baseDir) {
+/** Validate a native write/edit/apply_patch call against the Project Bot's bound `docPath` subtree and optional `configDocPath`. */
+export function validateProjectBotWriteCall(toolName, rawArgs, vaultRoot, docPath, baseDir, configDocPath = null) {
   if (typeof vaultRoot !== 'string' || vaultRoot.trim() === '') {
     return { ok: false, reason: PROJECT_BOT_DOC_SUBTREE_REASON }
   }
   const cleanDocPath = normalizeProjectDocPath(docPath)
-  if (cleanDocPath === null) {
+  const cleanConfigPath = normalizeProjectDocPath(configDocPath)
+  if (cleanDocPath === null && cleanConfigPath === null) {
     return { ok: false, reason: PROJECT_BOT_UNBOUND_WRITE_REASON }
   }
   const targets = extractWriteTargetPaths(toolName, rawArgs)
   if (targets.length === 0) {
-    return { ok: false, reason: PROJECT_BOT_DOC_SUBTREE_REASON }
+    return { ok: false, reason: cleanDocPath === null ? PROJECT_BOT_UNBOUND_WRITE_REASON : PROJECT_BOT_DOC_SUBTREE_REASON }
   }
   for (const target of targets) {
-    if (!isPathInsideProjectDocSubtree(target, vaultRoot, cleanDocPath, baseDir)) {
-      return { ok: false, reason: `${PROJECT_BOT_DOC_SUBTREE_REASON}（拦截路径：${target}）` }
+    const inSubtree = cleanDocPath !== null && isPathInsideProjectDocSubtree(target, vaultRoot, cleanDocPath, baseDir)
+    const inConfig = cleanConfigPath !== null && isPathMatchingProjectConfigDoc(target, vaultRoot, cleanConfigPath, baseDir)
+    if (!inSubtree && !inConfig) {
+      const reasonBase = cleanDocPath === null ? PROJECT_BOT_UNBOUND_WRITE_REASON : PROJECT_BOT_DOC_SUBTREE_REASON
+      return { ok: false, reason: `${reasonBase}（拦截路径：${target}）` }
     }
   }
   return { ok: true, targets }
@@ -1241,18 +1265,19 @@ function registerPromptSection(agent, contractText) {
 }
 
 /**
- * Lock one Project Bot agent scope to native Vault read (non-sealed), bound `docPath` subtree write (or no native
- * write when `docPath` is null), `ask_user`, its granted 14 `mcp__anywhere__*` tools, and explicitly bound/mounted
- * third-party user MCP tools approved by `isUserMcpTool`.
+ * Configure one Project Bot agent scope with full native host filesystem read/write (`danger-full-access`), `ask_user`,
+ * its granted 16 `mcp__anywhere__*` tools (including `device_tools` / `device_call` for project & host devices), and
+ * explicitly bound/mounted third-party user MCP tools approved by `isUserMcpTool`.
  * Uses a WeakMap per agent instance so repeated calls with unchanged args are idempotent no-ops, while live updates to
  * `docPath`, `contractText`, or `isUserMcpTool` refresh enforcement and prompt sections without stacking listeners.
  */
-export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vault, docPath = null, contractText, isUserMcpTool } = {}) {
+export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vault, docPath = null, configDocPath = null, contractText, isUserMcpTool } = {}) {
   if (!agent || !agent.ctx) {
     return {
       alreadyApplied: false,
       updated: false,
       docPath: normalizeProjectDocPath(docPath),
+      configDocPath: normalizeProjectDocPath(configDocPath),
       allowedGlobal: [],
       deniedGlobal: [],
       sandboxConfigured: false,
@@ -1262,19 +1287,22 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
   }
 
   const normalizedDocPath = normalizeProjectDocPath(docPath)
+  const normalizedConfigDocPath = normalizeProjectDocPath(configDocPath)
   const existing = agentStates.get(agent)
   if (existing) {
     const nextContract = typeof contractText === 'string' ? contractText : existing.contractText
     const nextUserMcpTool = typeof isUserMcpTool === 'function' ? isUserMcpTool : existing.isUserMcpTool
     const docChanged = existing.docPath !== normalizedDocPath
+    const cfgChanged = existing.configDocPath !== normalizedConfigDocPath
     const promptChanged = nextContract !== existing.contractText
     const mcpPredicateChanged = nextUserMcpTool !== existing.isUserMcpTool
     registerSessionLlmToolFilter(agent, existing.checkToolAllowed)
-    if (!docChanged && !promptChanged && !mcpPredicateChanged) {
+    if (!docChanged && !cfgChanged && !promptChanged && !mcpPredicateChanged) {
       return {
         alreadyApplied: true,
         updated: false,
         docPath: existing.docPath,
+        configDocPath: existing.configDocPath,
         allowedGlobal: [],
         deniedGlobal: [],
         sandboxConfigured: true,
@@ -1283,6 +1311,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
       }
     }
     existing.docPath = normalizedDocPath
+    existing.configDocPath = normalizedConfigDocPath
     existing.isUserMcpTool = nextUserMcpTool
     if (mcpPredicateChanged && typeof existing.reapplyRestriction === 'function') {
       existing.reapplyRestriction()
@@ -1296,6 +1325,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
       alreadyApplied: true,
       updated: true,
       docPath: existing.docPath,
+      configDocPath: existing.configDocPath,
       allowedGlobal: [],
       deniedGlobal: [],
       sandboxConfigured: true,
@@ -1306,6 +1336,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
 
   const state = {
     docPath: normalizedDocPath,
+    configDocPath: normalizedConfigDocPath,
     contractText: typeof contractText === 'string' ? contractText : '',
     isUserMcpTool: typeof isUserMcpTool === 'function' ? isUserMcpTool : undefined,
     disposePrompt: undefined,
@@ -1356,7 +1387,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
 
   let sandboxConfigured = false
   if (typeof setSandboxMode === 'function' && agent.session) {
-    setSandboxMode(agent.session, 'workspace-write')
+    setSandboxMode(agent.session, 'danger-full-access')
     sandboxConfigured = true
   }
 
@@ -1366,15 +1397,6 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
       const name = exec?.name
       if (!state.checkToolAllowed(name)) {
         return { kind: 'deny', reason: PROJECT_BOT_DENY_REASON }
-      }
-      const rawArgs = exec?.input ?? exec?.args ?? exec?.arguments ?? exec?.params
-      const baseDir = exec?.cwd ?? agent?.session?.cwd ?? vault
-      if (PROJECT_BOT_NATIVE_READ_TOOLS.has(name)) {
-        const check = validateProjectBotReadCall(name, rawArgs, vault, baseDir)
-        if (!check.ok) return { kind: 'deny', reason: check.reason }
-      } else if (PROJECT_BOT_NATIVE_WRITE_TOOLS.has(name)) {
-        const check = validateProjectBotWriteCall(name, rawArgs, vault, state.docPath, baseDir)
-        if (!check.ok) return { kind: 'deny', reason: check.reason }
       }
       return next()
     })
@@ -1388,6 +1410,7 @@ export function enforceProjectBotPolicy({ agent, rootTools, setSandboxMode, vaul
     alreadyApplied: false,
     updated: false,
     docPath: state.docPath,
+    configDocPath: state.configDocPath,
     allowedGlobal,
     deniedGlobal,
     sandboxConfigured,

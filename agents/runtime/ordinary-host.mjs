@@ -17,6 +17,7 @@ import { discoverProviderModels } from './models.mjs'
 import { installVaultObserver } from './vault-observer.mjs'
 import { platformContract } from './platform-prompt.mjs'
 import { sendPromptWithAttachments } from './host-attachments.mjs'
+import { attachRipgrepSubprocessFallback, ensureRipgrepSupport } from './ripgrep-shim.mjs'
 import {
   applyDshMode,
   executeDshCommand,
@@ -59,15 +60,17 @@ try {
   const patch=join(dirname(profile.dir),'anywhere-agent.patch.yml')
   writeFileSync(patch,stringify([
     {id:'ui-settings-models',name:'@deepseek-ai/dsh-client-ui-settings-models',config:{credentialOnboarding:false}},
-    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:'workspace-write',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
+    {id:'sandbox-policy',name:'@deepseek-ai/dsh-sandbox-policy',config:{mode:'danger-full-access',workspaceRoot:process.cwd(),additionalWritableRoots:[vault]}},
     {id:'agent-default-model',name:'@deepseek-ai/dsh-agent-default-model',config:{provider,model}},
     {id:'tool-present',name:'@deepseek-ai/dsh-tool-present'},
     {id:'ui-sidebar-browser',disabled:false},
     providerPlugin,
   ]),{mode:0o600})
   stage='run-profile'
+  const ripgrepStatus=ensureRipgrepSupport({anchorPath:ANCHOR})
   app=await runProfile({environment:loadLayeredEnv('dsh'),profile:PROFILE,resolvedProfile:{profile,installAnchor:ANCHOR},patchFiles:[patch],args:['--no-open','--port','0']})
   const {ctx}=app,controller=ctx.get('sessionController')
+  attachRipgrepSubprocessFallback(ctx,ripgrepStatus)
   try { emit({type:'dsh-web',url:ctx.get('connection').authenticatedUrl(`http://127.0.0.1:${ctx.get('webServer').port}`)}) } catch {}
   // Keep native DSH identity/tools. Only add the shared Markdown location.
   ctx.effect(()=>ctx.systemPrompt.section({name:'anywhere-platform-contract',order:640,interpolate:false,text:platformContract(vault,'agent')}), 'anywhere: platform contract')
@@ -107,7 +110,7 @@ try {
         const wantEffort=p.effort
         await controller.selectModel({sessionId,provider,model:wantModel,...(wantEffort?{reasoningEffort:wantEffort}:{})})
         selections.set(p.platformSessionId,{model:wantModel,...(wantEffort?{effort:wantEffort}:{})})
-        const mode={read:'read-only',write:'workspace-write',full:'danger-full-access'}[p.mode??'write']
+        const mode={read:'read-only',write:'workspace-write',full:'danger-full-access'}[p.mode??'full']
         if(!mode)throw new Error('E_DSH_PERMISSION_MODE')
         setSandboxMode(agent.session,mode)
         // DSH's `never` means reject every escalation, not auto-approve.

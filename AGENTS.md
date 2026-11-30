@@ -10,8 +10,8 @@
 
 ## 1. 状态行（每次提交前更新）
 
-- **最后更新**：2026-11-30
-- **阶段**：跨端体验与调度稳定性迭代：迁移 `0052_session_last_read.sql` 跨端已读同步、ACP 权限透传目录、Chief `turn_done` 延迟防打断、UI 交互与移动端重构、Android 3.4 同步。
+- **最后更新**：2026-12-01
+- **阶段**：项目配置 Markdown 双向同步（`type: project-config`）、项目管家路由指引最高优先级与 MCP 工具默认参数联动、Antigravity `turbo` 全权模式与 `ProjectModal` 原生选择器修复、Inspector 浏览器工作区与多格式文件预览、全平台默认权限切换为 `full`、Android 3.5 同步。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -35,8 +35,8 @@
 ### 3.1 后端
 | 项 | 状态 | 说明 / 验证 |
 |---|---|---|
-| 协议包 | ✅ | 237 测试（含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、队列 edit/steer `queue-control.test.ts`、附件/预览 `attachments-preview.test.ts`、批量分诊 `extraction-batch.test.ts`、`confirmation_decided` 与 `pack_*`/`todo_launch` 工具及错误码） |
-| 文档共享包 | ✅ | 114 测试（含子项目层级/待办继承/空目录合并、`@anywhereai/docs/presets` 4 套预设包 + `weekly_digest` 组件、`@anywhereai/docs/obsidian` 迁移转换、`@anywhereai/docs/ics` RFC 5545 解析/RRULE 展开/序列化与 `W_SHARD_PATH` 分片警告通道） |
+| 协议包 | ✅ | 241 测试（含 MCP 契约 `mcp.test.ts`、斜杠命令与模式 `commands.test.ts`、项目机制 `project.test.ts`、`defaultModeId`/`configDocPath`、Antigravity `turbo` 模式及平台默认权限 `DEFAULT_SESSION_PERMISSION_TIER = 'full'`） |
+| 文档共享包 | ✅ | 118 测试（新增 `projectConfig.ts` 与 `type: project-config` 双向解析/渲染/校验 `E_PROJ_CFG_VALUE`、`project-config.test.mjs`；含子项目层级/待办继承、`presets`、`obsidian`、`ics` 与 `W_SHARD_PATH`） |
 | 中枢：设备/配对/令牌/scope | ✅ | 令牌哈希、单次配对码、吊销踢 socket、read/write/full、`0042` `agent_device_tiers` 每 Agent × 设备权限覆盖与 `session_action_confirmations` |
 | 中枢：会话与时间线 | ✅ | seq 由中枢分配、`asOfSeq` 快照、`after` 补发、慢消费者补发、`0041_session_last_preview` 隐私屏蔽预览 + `OpenBody.privacy` 建聊直设、`0045_sse_replay` Postgres 持久化 SSE 断线重连续传（`reset`/`gap`）；压测 2 万事件约 5 万/秒（内嵌库，关 fsync） |
 | 中枢：文档写入管线 `commit()` | ✅ | 五层校验、`W_SHARD_PATH` 非阻断警告、变更集、撤销、指南已读、审批令牌、`doc_written` 进时间线、中文分词（nodejieba，无分词库时诚实回退 `mode: 'substring'`）、Obsidian 25 MiB 原子预览/导入/撤销、`0043` `pgvector` RRF 混合检索与 `backfill-docs.ts`、`_private/`→`sealed/` `agent_access='none'` 隔离、`vault.ts` `inScan` 并发同步修正、`GET /api/v1/search/global`（跨实体只读检索与隐私/隔离护栏）、`POST /api/v1/candidates/batch-decide`（低风险批量分诊与 `base_revision` 串联）、`GET/POST /api/v1/digest/weekly(/export)`（真实 Postgres 周报与静默信源提醒） |
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-30 | （本次） | 迁移 `0052_session_last_read.sql` 支持跨端未读红点同步；新增统一权限模式目录与 ACP 权限透传、Chief `turn_done` 轮次防打断延迟、外部会话实时增量同步与断隙自愈、AllTodos/Pickers 与移动端 UI 增强，以及 Android 3.4（versionCode 25）打包同步。 |
+| 2026-12-01 | （本次） | 迁移 `0053_project_default_mode_and_full_perm.sql`：全平台默认权限档位升级为完全访问（`full`），Antigravity 新增 `turbo` 全权模式并修复 `ProjectModal` 原生模型/思考档位/权限选择器；新增 `type: project-config` 项目配置 Markdown 文档（`config.md`）与 Postgres/UI/项目管家双向同步；强化项目管家与 Chief 提示词及 MCP schema 热刷新；新增 Inspector 多标签浏览器工作区、文件/URL 链接跳转与 PDF/Mermaid 查看器、Node/Chief 文件访问与 ripgrep Linux 兼容回退，以及 Android 3.5（versionCode 26）打包同步。 |
+| 2026-11-30 | c0ebfd6 | 迁移 `0052_session_last_read.sql` 支持跨端未读红点同步；新增统一权限模式目录与 ACP 权限透传、Chief `turn_done` 轮次防打断延迟、外部会话实时增量同步与断隙自愈、AllTodos/Pickers 与移动端 UI 增强，以及 Android 3.4（versionCode 25）打包同步。 |
 | 2026-11-30 | 09a65ea | 外部会话轮次原子导入与项目归因修复、ACP 工具路径与子代理语义映射、Monitor 候选与待办详情拆分布局（notes/acceptance）、Hub/Chief/SSH 远程文件系统增强及 Android 3.3（versionCode 24）打包同步。 |
 | 2026-11-30 | 894e04a | 合入近期更新并完成开源前清理：统一原生模式/权限与斜杠命令面板、L1 Digest AI 摘要/向量混合检索迁移 `0051`、MCP 应用与监控抽屉/Projects/SSH Relay/桌面端引导更新、Android 3.2（versionCode 23）构建配置同步，以及去除敏感信息与内部运行报告。 |
 | 2026-11-30 | — | 开源前清理：去除服务器地址、个人路径/主机名与雇主相关内容；内部开发日志、带日期的交付报告与 e2e 运行报告移出公开仓库。 |

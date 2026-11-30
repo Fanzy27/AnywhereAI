@@ -14,6 +14,7 @@ import { Bot, Check, ChevronDown, ChevronLeft, ChevronRight, Lock, RefreshCw } f
 import type { PageProps } from '../../App'
 import type { AgentEvent } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
+import { browserAvailable } from '../../lib/browserNative'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
@@ -52,16 +53,17 @@ function laneSummary(events: AgentEvent[], agentId: string): { msgCount: number;
   return { msgCount, preview: clean.length > 88 ? `${clean.slice(0, 88)}…` : clean }
 }
 
-export function SubagentsTab({ store, sessionId, events, go }: {
+export function SubagentsTab({ store, sessionId, cwd, events, go }: {
   store: InspectorStore
   sessionId: string
+  cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
 }) {
   const t = useT()
   const selected = store.selectedId ? store.subagents.find((entry) => entry.id === store.selectedId) : undefined
   if (selected) {
-    return <SubagentDetail entry={selected} store={store} sessionId={sessionId} events={events} go={go} />
+    return <SubagentDetail entry={selected} store={store} sessionId={sessionId} cwd={cwd} events={events} go={go} />
   }
 
   const runningCount = store.subagents.filter((entry) => entryStatus(entry) === 'running').length
@@ -169,10 +171,11 @@ export function SubagentsTab({ store, sessionId, events, go }: {
   )
 }
 
-function SubagentDetail({ entry, store, sessionId, events, go }: {
+function SubagentDetail({ entry, store, sessionId, cwd, events, go }: {
   entry: SubagentEntry
   store: InspectorStore
   sessionId: string
+  cwd?: string
   events: AgentEvent[]
   go: PageProps['go']
 }) {
@@ -291,11 +294,12 @@ function SubagentDetail({ entry, store, sessionId, events, go }: {
           canResult={false}
           onResult={noop}
           go={go}
+          cwd={cwd}
           onOpenFile={store.openFile}
           onOpenSubagent={store.openSubagent}
           onOpenDiff={store.openDiff}
           onOpenTerminal={store.openTerminal}
-          onOpenUrl={store.openUrl}
+          onOpenUrl={browserAvailable() ? store.openUrl : undefined}
           empty={<div className="orca-pane-empty">{t('insp.sub.detail.empty')}</div>}
           loading={null}
         />

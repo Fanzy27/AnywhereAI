@@ -169,7 +169,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       assert.equal(prj.name, 'anywhere')
       assert.equal(prj.rootPath, '/work/anywhere')
       assert.equal(prj.autonomyMode, 'auto_low_risk')
-      assert.equal(prj.defaultPermission, 'write')
+      assert.equal(prj.defaultPermission, 'full')
       assert.equal(prj.hasBot, false)
 
       await waitFor(() => sse2.msgs.some((m) => m.type === 'project_created' && m.projectId === prj.id))
@@ -501,7 +501,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       assert.equal(botMeta?.projectId, null)
       assert.equal(botMeta?.projectPin, 'detached')
 
-      // Verify all 14 PROJECT_BOT_TOOLS rows exist in agent_tool_policies
+      // Verify all 16 PROJECT_BOT_TOOLS rows exist in agent_tool_policies
       const polRows = (await env.db.query<{ tool: string }>(
         `SELECT tool FROM agent_tool_policies WHERE agent_id=$1 AND allowed=true ORDER BY tool`,
         [bot1Id],

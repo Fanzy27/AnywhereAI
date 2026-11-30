@@ -13,7 +13,7 @@ import {
 } from '@anywhereai/protocol'
 import {
   parseTodos, applyTodoPatch, appendTodo, validateTodos, TODO_SECTION, isRealDate, todoDetailOwnerDir, todoDetailPath, serializeTodoDetailDoc,
-  PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm,
+  PACK_IDS, packById, packList, diffAgainstPack, resetPlan, needsConfirm, projectConfigDocPath,
   type PackId, type ResetScope, type TodoItem,
 } from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
@@ -129,11 +129,14 @@ interface ProjectScope {
   deviceName: string
   rootPath: string
   docPath: string | null
+  configDocPath: string
   botAgentId: string
   botDeviceId: string | null
   botSessionId: string | null
   defaultAgentId: string | null
+  defaultAgentName: string | null
   defaultPermission: 'read' | 'write' | 'full'
+  defaultModeId: string | null
   defaultModel: string | null
   defaultEffort: string | null
   routingHint: string
@@ -223,8 +226,8 @@ const ModelPick = {
  * does not advertise falls back to the tier's native mode with a notice in the session timeline.
  */
 const PermissionPick = {
-  permission: z.enum(['read', 'write', 'full']).optional().describe('platform permission tier for a NEW session: read | write | full (full = no approval prompts). Overrides `writes`.'),
-  mode_id: z.string().min(1).max(120).optional().describe("exact native permission mode for a NEW session (e.g. claude 'bypassPermissions', antigravity 'auto'); unknown ids fall back to the tier default"),
+  permission: z.enum(['read', 'write', 'full']).optional().describe('platform permission tier for a NEW session: read | write | full (platform global default: full = no approval prompts; inherits project default when inside a project). Overrides `writes`.'),
+  mode_id: z.string().min(1).max(120).optional().describe("exact native permission mode for a NEW session (e.g. antigravity 'turbo', claude 'bypassPermissions', codex 'danger-full-access'); omit to inherit project/platform default"),
 }
 type PermissionPickArgs = { permission?: 'read' | 'write' | 'full' | undefined; mode_id?: string | undefined; writes?: boolean | undefined }
 /** Resolve the tier a dispatch asks for: explicit `permission` wins; `writes` stays as the legacy shorthand. */
@@ -301,7 +304,7 @@ export class ToolRouter {
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
       t('agent_send', 'Dispatch actual execution work into an agent session (async; posts a real turn into the live session timeline). NEVER use agent_send for side-channel questions, progress checks, or read-only inquiries on a working agent — use agent_digest/session_outline/session_read first, or agent_ask for non-interrupting side-channel questions. For a busy session, use when="after_turn" or "when_idle" for non-urgent follow-ups (only use when="interrupt" when explicitly aborting/redirecting). For Managed Projects, Chief MUST route via project_dispatch; direct CLI agent_send is blocked unless the user explicitly named the executor and bypass_project_bot_reason is provided. Idempotent by request_id. Never pre-empts a write lease.', 'act',
         z.object({ ...Opt, ...ModelPick, session: z.string().min(1).max(200).optional().describe("session id, or 'new'. model/effort apply only when this call opens a new session"), message: z.string().min(1).max(20_000), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(),
-          writes: z.boolean().default(false), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now').describe('Delivery timing: use after_turn or when_idle for non-urgent follow-up to a running session; interrupt forcibly aborts the current turn'), reply_to: z.enum(['chief', 'bot', 'user']).optional(),
+          writes: z.boolean().optional(), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now').describe('Delivery timing: use after_turn or when_idle for non-urgent follow-up to a running session; interrupt forcibly aborts the current turn'), reply_to: z.enum(['chief', 'bot', 'user']).optional(),
           from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), ...BypassProjectBotPick, request_id: RequestId }), (c, a) => this.agentSend(c, a)),
       t('agent_ask', "Read-only side-channel question (旁路提问) about an existing or running session WITHOUT interrupting, queuing into, or disturbing the working agent. Never posts into the live session timeline and never takes a write lease. Always prefer agent_ask over agent_send whenever you only need an answer, explanation, or status check from an active session (and check agent_digest/session_outline/session_read first for recorded history). mode: auto|fork|snapshot|digest ('digest' returns retrieved entries with no model call). Worker sessions are refused.", 'read',
         z.object({ ...Opt, session: Id.optional(), question: z.string().min(1).max(20_000), mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
@@ -312,8 +315,8 @@ export class ToolRouter {
           grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(24_000).default(12_000) }), (c, a) => this.agentTranscript(c, a), DRILLDOWN_CAP),
       t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
-      t('session_open', 'Open a new or resumed session on a device (writes=true takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
-        z.object({ ...ModelPick, agent: Id, device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().default(false), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
+      t('session_open', 'Open a new or resumed session on a device (write/full takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
+        z.object({ ...ModelPick, agent: Id.optional(), device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().optional(), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
           mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), ...BypassProjectBotPick, request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
       t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
         z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
@@ -349,11 +352,10 @@ export class ToolRouter {
         z.object({ cookies: z.array(z.object({ name: z.string().min(1).max(200), value: z.string().max(20_000), domain: z.string().min(1).max(300), path: z.string().max(500).optional(), expires: z.number().optional(), httpOnly: z.boolean().optional(), secure: z.boolean().optional(), sameSite: z.enum(['Strict', 'Lax', 'None']).optional() })).min(1).max(500) }), (_c, a) => this.d.browser.importCookies(a['cookies'] as never)),
       t('device_list', 'Devices with their online state, durable presence and the tools each one declared (name/tier). Presence is data, never a message.', 'read',
         z.object({ ...Opt }), (c, a) => this.deviceList(c, a)),
-      t('device_tools', 'The tools one device declared in node.hello, with the permission the Chief needs to call each one.', 'read',
-        z.object({ device: Id.optional(), deviceId: Id.optional() }).refine((v) => v.device !== undefined || v.deviceId !== undefined, { message: 'device (or deviceId) is required' }), (c, a) => this.deviceTools(c, a)),
-      t('device_call', "Call a tool the device declared (e.g. fs.list / fs.read). The device's declared tier is enforced; undeclared tools are refused. Side effects are audited.", 'act',
-        z.object({ device: Id.optional(), deviceId: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() })
-          .refine((v) => v.device !== undefined || v.deviceId !== undefined, { message: 'device (or deviceId) is required' }), (c, a) => this.deviceCall(c, a)),
+      t('device_tools', 'The tools one device declared in node.hello (e.g. fs.list / fs.read / fs.write), with the permission tier needed to call each one. For Project Bots, omit device to inspect the bound project device (host device is also allowed).', 'read',
+        z.object({ device: Id.optional(), deviceId: Id.optional() }), (c, a) => this.deviceTools(c, a)),
+      t('device_call', "Call a tool the device declared (e.g. fs.list / fs.read / fs.write at any absolute path on the device). The device's declared tier is enforced; undeclared tools are refused. Side effects are audited. For Project Bots, omit device to target the bound project device (host device is also allowed).", 'act',
+        z.object({ device: Id.optional(), deviceId: Id.optional(), tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional(), request_id: RequestId.optional() }), (c, a) => this.deviceCall(c, a)),
 
       // ── information-source monitoring (监控员 bot + Anywhere assessment) ───────────────────────────────────
       // Both Super Agent and Monitor Bot read the local Vault with native read/glob/grep tools (Monitor Bot is strictly
@@ -630,6 +632,7 @@ export class ToolRouter {
             device: Id.optional(),
             cwd: z.string().max(4_096).optional(),
             permission: z.enum(['read', 'write', 'full']).optional(),
+            mode_id: z.string().min(1).max(120).optional(),
             title: z.string().max(500).optional(),
             project: Id.optional(),
             project_id: Id.optional(),
@@ -883,7 +886,7 @@ export class ToolRouter {
           agent: Id.optional(),
           device: Id.optional(),
           cwd: z.string().min(1).max(4096).optional(),
-          writes: z.boolean().default(true),
+          writes: z.boolean().optional(),
           ...PermissionPick,
           mode: z.enum(['new', 'resume', 'attach']).optional(),
           session: Id.optional(),
@@ -952,26 +955,138 @@ export class ToolRouter {
     return this.defs.map((x) => ({ name: x.name, description: x.description, tier: x.tier, inputSchema: z.toJSONSchema(x.schema, { target: 'draft-7', io: 'input' }) as Record<string, unknown> }))
   }
 
+  private customizeToolForScope(info: ToolInfo, scope: ProjectScope | undefined): ToolInfo {
+    const schema = structuredClone(info.inputSchema)
+    const props = (schema['properties'] && typeof schema['properties'] === 'object')
+      ? (schema['properties'] as Record<string, Record<string, unknown>>)
+      : undefined
+
+    const setPropDefault = (
+      targetProps: Record<string, Record<string, unknown>> | undefined,
+      key: string,
+      value: unknown,
+      note?: string,
+    ): void => {
+      const p = targetProps?.[key]
+      if (!p) return
+      p['default'] = value
+      if (note) {
+        const cur = typeof p['description'] === 'string' ? p['description'] : ''
+        p['description'] = cur ? `${cur} ${note}` : note
+      }
+    }
+
+    if (!scope) {
+      if (info.name === 'agent_send' || info.name === 'session_open' || info.name === 'todo_launch') {
+        setPropDefault(props, 'permission', 'full', '(platform default: full)')
+      }
+      if (info.name === 'session_open') {
+        const req = Array.isArray(schema['required']) ? [...(schema['required'] as string[])] : []
+        if (!req.includes('agent')) req.push('agent')
+        schema['required'] = req
+      }
+      return { ...info, inputSchema: schema }
+    }
+
+    const agentDisp = scope.defaultAgentId
+      ? (scope.defaultAgentName ? `${scope.defaultAgentId} (${scope.defaultAgentName})` : scope.defaultAgentId)
+      : null
+    const routing = scope.routingHint.trim()
+    const defaultParts = [
+      `device=${scope.deviceId}`,
+      `cwd=${scope.rootPath}`,
+      ...(agentDisp ? [`agent=${agentDisp}`] : []),
+      `permission=${scope.defaultPermission}`,
+      ...(scope.defaultModeId ? [`mode_id=${scope.defaultModeId}`] : []),
+      ...(scope.defaultModel ? [`model=${scope.defaultModel}`] : []),
+      ...(scope.defaultEffort ? [`effort=${scope.defaultEffort}`] : []),
+    ]
+    const scopeNote = [
+      routing ? `[HIGHEST PRIORITY routing_hint: ${routing.slice(0, 400)}]` : '',
+      `[Project "${scope.name}" defaults: ${defaultParts.join(', ')} — omit optional fields to inherit unless overridden by routing_hint or explicit user instruction]`,
+    ].filter(Boolean).join(' ')
+
+    if (info.name === 'agent_send' || info.name === 'session_open') {
+      if (scope.defaultAgentId) {
+        setPropDefault(props, 'agent', scope.defaultAgentId, `(project default: ${agentDisp}; omit to inherit)`)
+      } else if (info.name === 'session_open') {
+        const req = Array.isArray(schema['required']) ? [...(schema['required'] as string[])] : []
+        if (!req.includes('agent')) req.push('agent')
+        schema['required'] = req
+      }
+      setPropDefault(props, 'device', scope.deviceId, `(locked to project device: ${scope.deviceId})`)
+      setPropDefault(props, 'cwd', scope.rootPath, `(project default: ${scope.rootPath})`)
+      setPropDefault(props, 'permission', scope.defaultPermission, `(project default: ${scope.defaultPermission})`)
+      if (scope.defaultModeId) {
+        setPropDefault(props, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId})`)
+      }
+      if (scope.defaultModel) {
+        setPropDefault(props, 'model', scope.defaultModel, `(project default: ${scope.defaultModel})`)
+      }
+      if (scope.defaultEffort) {
+        setPropDefault(props, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort})`)
+      }
+      return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
+    }
+
+    if (info.name === 'proposal_create') {
+      const targetProp = props?.['target']
+      const targetProps = (targetProp?.['properties'] && typeof targetProp['properties'] === 'object')
+        ? (targetProp['properties'] as Record<string, Record<string, unknown>>)
+        : undefined
+      if (scope.defaultAgentId) setPropDefault(targetProps, 'agent', scope.defaultAgentId, `(project default: ${agentDisp})`)
+      setPropDefault(targetProps, 'device', scope.deviceId, `(locked to project device: ${scope.deviceId})`)
+      setPropDefault(targetProps, 'cwd', scope.rootPath, `(project default: ${scope.rootPath})`)
+      setPropDefault(targetProps, 'permission', scope.defaultPermission, `(project default: ${scope.defaultPermission})`)
+      if (scope.defaultModeId) setPropDefault(targetProps, 'mode_id', scope.defaultModeId, `(project default: ${scope.defaultModeId})`)
+      if (scope.defaultModel) setPropDefault(targetProps, 'model', scope.defaultModel, `(project default: ${scope.defaultModel})`)
+      if (scope.defaultEffort) setPropDefault(targetProps, 'effort', scope.defaultEffort, `(project default: ${scope.defaultEffort})`)
+      return { ...info, description: `${info.description} ${scopeNote}`, inputSchema: schema }
+    }
+
+    if (info.name === 'project_board' || info.name === 'project_sessions' || info.name === 'project_status_update' || info.name === 'project_todo_add') {
+      setPropDefault(props, 'project', scope.projectId, `(locked to ${scope.projectId})`)
+      return { ...info, inputSchema: schema }
+    }
+
+    if (info.name === 'device_tools' || info.name === 'device_call') {
+      const extraHost = scope.botDeviceId && scope.botDeviceId !== scope.deviceId
+        ? `; host device ${scope.botDeviceId} is also allowed`
+        : ''
+      setPropDefault(props, 'device', scope.deviceId, `(project default: ${scope.deviceId}${extraHost}; omit to target project device)`)
+      return {
+        ...info,
+        description: `${info.description} [Project "${scope.name}" bound device: ${scope.deviceId}, root_path: ${scope.rootPath}]`,
+        inputSchema: schema,
+      }
+    }
+
+    return { ...info, inputSchema: schema }
+  }
+
   /** Tools visible to this caller: the built-in Super Agent (no agentId) sees the platform tool set; a bound Bot
    * (such as the monitor bot) only sees its explicit `agent_tool_policies` rows (fail closed). Document access for
    * both agents uses native local Vault file tools (read-only for the monitor bot). */
   async listFor(principal: Principal): Promise<ToolInfo[]> {
-    if (principal.kind !== 'token' || principal.agent !== true || principal.agentId === undefined) return this.list()
-    let isProjectBot = false
+    if (principal.kind !== 'token' || principal.agent !== true || principal.agentId === undefined) {
+      return this.list().map((info) => this.customizeToolForScope(info, undefined))
+    }
+    let scope: ProjectScope | undefined
     if (principal.projectId !== undefined) {
       try {
-        await this.requireProjectScope(principal)
-        isProjectBot = true
+        scope = await this.requireProjectScope(principal)
       } catch {
         return []
       }
     }
     const rows = (await this.hub.db.query<{ tool: string; allowed: boolean }>(`SELECT tool, allowed FROM agent_tool_policies WHERE agent_id=$1`, [principal.agentId])).rows
     if (rows.length === 0) return []
-    return this.list().filter((t) => {
-      if (isProjectBot && !PROJECT_BOT_TOOL_SET.has(t.name)) return false
-      return rows.some((r) => (r.tool === '*' || r.tool === t.name) && r.allowed === true)
-    })
+    return this.list()
+      .filter((t) => {
+        if (scope && !PROJECT_BOT_TOOL_SET.has(t.name)) return false
+        return rows.some((r) => (r.tool === '*' || r.tool === t.name) && r.allowed === true)
+      })
+      .map((info) => this.customizeToolForScope(info, scope))
   }
 
   private async toolAllowed(principal: Principal, name: string): Promise<boolean> {
@@ -1086,16 +1201,19 @@ export class ToolRouter {
         bot_session_id: string | null
         default_agent_id: string | null
         default_permission: 'read' | 'write' | 'full'
+        default_mode_id: string | null
         default_model: string | null
         default_effort: string | null
         routing_hint: string
         autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
         status_summary: string
         status_meta: Record<string, unknown>
+        device_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
       }>(
         `SELECT p.id, p.name, p.slug, p.status, p.device_id, d.name AS device_name, p.root_path, p.doc_path,
                 p.bot_agent_id, p.bot_device_id, p.bot_session_id, p.default_agent_id, p.default_permission,
-                p.default_model, p.default_effort, p.routing_hint, p.autonomy_mode, p.status_summary, p.status_meta
+                p.default_mode_id, p.default_model, p.default_effort, p.routing_hint, p.autonomy_mode,
+                p.status_summary, p.status_meta, d.node_hello AS device_node_hello
            FROM projects p
            LEFT JOIN devices d ON d.id = p.device_id
           WHERE p.id = $1`,
@@ -1108,6 +1226,9 @@ export class ToolRouter {
         agentId: principal.agentId,
       })
     }
+    const defaultAgentName = row.default_agent_id
+      ? (row.device_node_hello?.agents?.find((a) => a.id === row.default_agent_id)?.name ?? null)
+      : null
     return {
       projectId: row.id,
       name: row.name,
@@ -1117,11 +1238,14 @@ export class ToolRouter {
       deviceName: row.device_name ?? row.device_id,
       rootPath: row.root_path,
       docPath: row.doc_path,
+      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
       botAgentId: row.bot_agent_id,
       botDeviceId: row.bot_device_id,
       botSessionId: row.bot_session_id,
       defaultAgentId: row.default_agent_id,
+      defaultAgentName,
       defaultPermission: row.default_permission,
+      defaultModeId: row.default_mode_id ?? null,
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
       routingHint: row.routing_hint,
@@ -2257,9 +2381,31 @@ export class ToolRouter {
     return { devices: out }
   }
 
+  private resolveDeviceTarget(scope: ProjectScope | undefined, a: { device?: string; deviceId?: string }): string {
+    const requested = (a.device ?? a.deviceId)?.trim()
+    if (scope) {
+      const target = requested || scope.deviceId
+      const allowed = target === scope.deviceId || (scope.botDeviceId !== null && target === scope.botDeviceId)
+      if (!allowed) {
+        throw new ProtocolError('E_FORBIDDEN', 'project bot can only access its bound project device or host device', {
+          projectId: scope.projectId,
+          deviceId: target,
+          boundDeviceId: scope.deviceId,
+          ...(scope.botDeviceId ? { hostDeviceId: scope.botDeviceId } : {}),
+        })
+      }
+      return target
+    }
+    if (!requested) {
+      throw new ProtocolError('E_VALIDATION', 'device (or deviceId) is required')
+    }
+    return requested
+  }
+
   private async deviceTools(c: Ctx, a: { device?: string; deviceId?: string }): Promise<Record<string, unknown>> {
-    void c
-    const dev = await this.deviceOf((a.device ?? a.deviceId) as string)
+    const scope = await this.requireProjectScope(c.principal)
+    const targetDevId = this.resolveDeviceTarget(scope, a)
+    const dev = await this.deviceOf(targetDevId)
     if (!dev) throw new ProtocolError('E_NOT_FOUND', 'device not found')
     await this.needTier(dev.id, 'read', 'listing device tools')
     return {
@@ -2270,7 +2416,9 @@ export class ToolRouter {
 
   private async deviceCall(c: Ctx, a: { device?: string; deviceId?: string; tool: string; args?: Record<string, unknown>; request_id?: string }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
-      const dev = await this.deviceOf((a.device ?? a.deviceId) as string)
+      const scope = await this.requireProjectScope(c.principal)
+      const targetDevId = this.resolveDeviceTarget(scope, a)
+      const dev = await this.deviceOf(targetDevId)
       if (!dev) throw new ProtocolError('E_NOT_FOUND', 'device not found')
       const decl = (dev.node_hello?.tools ?? []).find((t) => t.name === a.tool)
       if (!decl) throw new ProtocolError('E_TOOL_NOT_DECLARED', `the device did not declare the tool "${a.tool}"`, { deviceId: dev.id, tool: a.tool })
@@ -2287,8 +2435,9 @@ export class ToolRouter {
   }
 
   // ── agent_send ────────────────────────────────────────────────────────────────────────────────────────────
-  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when: DeliverWhen; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
-    // `permission` is the explicit tier; keep `writes` consistent with it so lease/tier checks below stay correct.
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when: DeliverWhen; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
+    // `permission` is the explicit tier; when neither `permission` nor `writes` is passed, new sessions inherit project / global ('full') defaults.
+    const explicitTier = requestedTier(a)
     if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
@@ -2392,17 +2541,29 @@ export class ToolRouter {
         if (scope) await this.assertTaskInProjectScope(task, scope)
       }
       // 3) session selection when none was named: task hit -> same cwd idle -> new
+      const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || agentId === scope.defaultAgentId))
+      const desiredTierForNew = explicitTier ?? scope?.defaultPermission
+      const desiredModeIdForNew =
+        a.mode_id ??
+        (matchesScopeDefaultAgent &&
+        scope?.defaultModeId &&
+        (desiredTierForNew === undefined || desiredTierForNew === scope.defaultPermission)
+          ? scope.defaultModeId
+          : undefined)
       if (!sess && a.session !== 'new' && dev) {
         const projClause = scope ? ' AND project_id=$4' : ''
         const byTask = a.task ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE task_id=$1 AND device_id=$2 AND agent_id=$3${projClause} AND state <> 'archived' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [a.task, dev.id, agentId, scope.projectId] : [a.task, dev.id, agentId])).rows[0] : undefined
-        const byCwd = !byTask && targetCwd && !a.writes ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3${projClause} AND state='idle' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [targetCwd, dev.id, agentId, scope.projectId] : [targetCwd, dev.id, agentId])).rows[0] : undefined
+        const byCwd = !byTask && targetCwd && a.writes !== true ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3${projClause} AND state='idle' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [targetCwd, dev.id, agentId, scope.projectId] : [targetCwd, dev.id, agentId])).rows[0] : undefined
         const hit = byTask ?? byCwd
         if (hit) {
           const reused = await this.session(hit.id)
-          // An explicit tier/mode must not be silently dropped by reusing a session that runs with a different one.
+          // An explicit tier/mode (or project default tier when reusing by cwd) must not silently downgrade a session.
           const reusedTier = reused.permission_mode ?? (reused.writes ? 'write' : 'read')
-          if (a.permission === undefined && a.mode_id === undefined) sess = reused
-          else if ((a.permission === undefined || reusedTier === a.permission) && (a.mode_id === undefined || reused.mode_id === a.mode_id)) sess = reused
+          const tierFilter = explicitTier ?? (byTask ? undefined : scope?.defaultPermission)
+          const modeFilter = a.mode_id ?? (byTask ? undefined : desiredModeIdForNew)
+          if ((tierFilter === undefined || reusedTier === tierFilter) && (modeFilter === undefined || reused.mode_id === modeFilter)) {
+            sess = reused
+          }
         }
       }
       // 4) worker sessions belong to the monitor worker service: never post into a window conversation
@@ -2442,14 +2603,18 @@ export class ToolRouter {
         if (sess) throw new ProtocolError('E_VALIDATION', 'model / effort can only be set when a new session is opened (session="new"); this call targets an existing session')
         if (!deviceId) throw new ProtocolError('E_NO_AGENT', 'no device for this agent')
         pick = await resolveModelEffort(this.hub, deviceId, agentId, a.model, a.effort)
+      } else if (!sess && matchesScopeDefaultAgent && scope) {
+        if (scope.defaultModel) pick.model = scope.defaultModel
+        if (scope.defaultEffort) pick.effort = scope.defaultEffort
       }
+      const effectiveNewWrites = desiredTierForNew !== undefined ? desiredTierForNew !== 'read' : (a.writes ?? true)
       const receiptProjectId = scope?.projectId ?? sess?.project_id ?? managedProj?.id ?? null
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: a.task, fromSession }
       const intent = await this.d.ledger.intent(lc, a.message, {
         when: a.when,
         reply_to: replyTo,
         new_session: !sess,
-        writes: a.writes,
+        writes: sess ? sess.writes : effectiveNewWrites,
         ...(receiptProjectId ? { project_id: receiptProjectId } : {}),
         dispatch_depth: dispatchDepth,
         ...(managedProj && bypassReason ? {
@@ -2470,9 +2635,10 @@ export class ToolRouter {
             mode: 'new',
             ...(targetCwd ? { cwd: targetCwd } : {}),
             ...(a.title ? { title: a.title } : {}),
-            writes: a.writes,
-            ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
-            ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
+            ...(desiredTierForNew !== undefined
+              ? { permissionMode: desiredTierForNew, writes: desiredTierForNew !== 'read' }
+              : (a.writes !== undefined ? { writes: a.writes } : {})),
+            ...(desiredModeIdForNew !== undefined ? { modeId: desiredModeIdForNew, ...(desiredModeIdForNew === 'plan' ? { planMode: true } : {}) } : {}),
             ...(a.task ? { taskId: a.task } : {}),
             ...(scope ? { projectId: scope.projectId } : {}),
             ...pick,
@@ -2706,11 +2872,13 @@ export class ToolRouter {
     })
   }
 
-  private async sessionOpen(c: Ctx, a: { agent: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; bypass_project_bot_reason?: string; request_id?: string }): Promise<Record<string, unknown>> {
-    const tier = requestedTier(a)
-    if (tier !== undefined) a = { ...a, writes: tier !== 'read' }
+  private async sessionOpen(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes?: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; bypass_project_bot_reason?: string; request_id?: string }): Promise<Record<string, unknown>> {
+    const explicitTier = requestedTier(a)
+    if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
+      const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
+      if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent is required')
       if (scope && a.device && a.device !== scope.deviceId) {
         throw new ProtocolError('E_FORBIDDEN', 'project bot cannot open sessions on another device', {
           projectId: scope.projectId,
@@ -2718,10 +2886,10 @@ export class ToolRouter {
           boundDeviceId: scope.deviceId,
         })
       }
-      const { dev, decl } = await this.resolveAgent(a.agent, scope ? scope.deviceId : a.device)
+      const { dev, decl } = await this.resolveAgent(targetAgent, scope ? scope.deviceId : a.device)
       let targetCwd = a.cwd
       if (scope) {
-        await this.assertNotBotTarget(a.agent, decl)
+        await this.assertNotBotTarget(targetAgent, decl)
         targetCwd = a.cwd ? normalizeProjectPath(a.cwd) : scope.rootPath
         if (!isPathWithinRoot(targetCwd, scope.rootPath)) {
           throw new ProtocolError('E_FORBIDDEN', 'cwd must be within project root_path', {
@@ -2737,9 +2905,9 @@ export class ToolRouter {
           })
         }
       }
-      await this.needEffectiveTier(scope, dev.id, 'act', 'opening a session', a.agent)
+      await this.needEffectiveTier(scope, dev.id, 'act', 'opening a session', targetAgent)
       const managedProj = !scope
-        ? await this.findManagedProjectForDirectDispatch({ deviceId: dev.id, cwd: targetCwd, agentId: a.agent, decl })
+        ? await this.findManagedProjectForDirectDispatch({ deviceId: dev.id, cwd: targetCwd, agentId: targetAgent, decl })
         : undefined
       const bypassReason = managedProj
         ? this.assertManagedProjectDirectExemption('session_open', managedProj, a.bypass_project_bot_reason)
@@ -2754,10 +2922,27 @@ export class ToolRouter {
       }
       if (a.engine_ref) await this.engineFree(dev.id, a.engine_ref)
       if ((a.model !== undefined || a.effort !== undefined) && a.mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only to mode="new"')
-      const pick = await resolveModelEffort(this.hub, dev.id, a.agent, a.model, a.effort)
-      const lc: LedgerCtx = { actor: c.actor, tool: 'session_open', agentId: a.agent, deviceId: dev.id, requestId: a.request_id, taskId: a.task }
+      const matchesScopeDefaultAgent = Boolean(scope && (!scope.defaultAgentId || targetAgent === scope.defaultAgentId))
+      const resolvedPermission = explicitTier ?? scope?.defaultPermission
+      const resolvedModeId =
+        a.mode_id ??
+        (a.mode === 'new' &&
+        matchesScopeDefaultAgent &&
+        scope?.defaultModeId &&
+        (resolvedPermission === undefined || resolvedPermission === scope.defaultPermission)
+          ? scope.defaultModeId
+          : undefined)
+      let pick: { model?: string; effort?: string } = {}
+      if (a.model !== undefined || a.effort !== undefined) {
+        pick = await resolveModelEffort(this.hub, dev.id, targetAgent, a.model, a.effort)
+      } else if (a.mode === 'new' && matchesScopeDefaultAgent && scope) {
+        if (scope.defaultModel) pick.model = scope.defaultModel
+        if (scope.defaultEffort) pick.effort = scope.defaultEffort
+      }
+      const effectiveWrites = resolvedPermission !== undefined ? resolvedPermission !== 'read' : (a.writes ?? true)
+      const lc: LedgerCtx = { actor: c.actor, tool: 'session_open', agentId: targetAgent, deviceId: dev.id, requestId: a.request_id, taskId: a.task }
       const intent = await this.d.ledger.intent(lc, `open ${a.mode} ${targetCwd ?? ''}`, {
-        writes: a.writes,
+        writes: effectiveWrites,
         ...(scope ? { project_id: scope.projectId } : (managedProj ? { project_id: managedProj.id } : {})),
         ...(managedProj && bypassReason ? {
           managed_project_bypass: {
@@ -2771,14 +2956,15 @@ export class ToolRouter {
       try {
         const r = await this.hub.openSession({
           deviceId: dev.id,
-          agentId: a.agent,
+          agentId: targetAgent,
           mode: a.mode,
           ...pick,
           ...(targetCwd ? { cwd: targetCwd } : {}),
           ...(a.title ? { title: a.title } : {}),
-          writes: a.writes,
-          ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
-          ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
+          ...(resolvedPermission !== undefined
+            ? { permissionMode: resolvedPermission, writes: resolvedPermission !== 'read' }
+            : (a.writes !== undefined ? { writes: a.writes } : {})),
+          ...(resolvedModeId !== undefined ? { modeId: resolvedModeId, ...(resolvedModeId === 'plan' ? { planMode: true } : {}) } : {}),
           ...(a.task ? { taskId: a.task } : {}),
           ...(scope ? { projectId: scope.projectId } : {}),
           ...(a.engine_ref ? { engineRef: a.engine_ref } : {}),
@@ -2794,7 +2980,7 @@ export class ToolRouter {
               tool: 'session_open',
               reason: bypassReason,
               sessionId: r.session.id,
-              agentId: a.agent,
+              agentId: targetAgent,
               deviceId: dev.id,
               requestId: a.request_id,
               taskId: a.task,
@@ -3028,7 +3214,7 @@ export class ToolRouter {
     agent?: string
     device?: string
     cwd?: string
-    writes: boolean
+    writes?: boolean
     permission?: 'read' | 'write' | 'full'
     mode_id?: string
     mode?: 'new' | 'resume' | 'attach'
@@ -3065,8 +3251,13 @@ export class ToolRouter {
         bot_session_id: string | null
         autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
         default_agent_id: string | null
+        default_permission: 'read' | 'write' | 'full'
+        default_mode_id: string | null
+        default_model: string | null
+        default_effort: string | null
       }>(
-        `SELECT id, name, slug, device_id, root_path, doc_path, bot_agent_id, bot_session_id, autonomy_mode, default_agent_id
+        `SELECT id, name, slug, device_id, root_path, doc_path, bot_agent_id, bot_session_id, autonomy_mode, default_agent_id,
+                default_permission, default_mode_id, default_model, default_effort
            FROM projects
           WHERE status <> 'archived'`,
       )).rows
@@ -3205,10 +3396,14 @@ export class ToolRouter {
         ? this.assertManagedProjectDirectExemption('todo_launch', managedProj, a.bypass_project_bot_reason)
         : undefined
 
+      const matchesProjDefaultAgent = Boolean(proj && (!proj.default_agent_id || agentId === proj.default_agent_id))
       let pick: { model?: string; effort?: string } = {}
       if (a.model !== undefined || a.effort !== undefined) {
         if (mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only when opening a new session')
         pick = await resolveModelEffort(this.hub, dev.id, agentId, a.model, a.effort)
+      } else if (mode === 'new' && matchesProjDefaultAgent && proj) {
+        if (proj.default_model) pick.model = proj.default_model
+        if (proj.default_effort) pick.effort = proj.default_effort
       }
 
       const task = await this.d.tasks.create(c.actor, {
@@ -3222,8 +3417,19 @@ export class ToolRouter {
 
       if (mode !== 'attach') {
         const cwd = lockedCwd
-        const writes = a.permission !== undefined ? a.permission !== 'read' : (a.writes ?? todo.launch?.writes ?? true)
-        if (a.permission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
+        const explicitTier = requestedTier(a)
+        const resolvedPermission: 'read' | 'write' | 'full' =
+          explicitTier ?? (todo.launch?.writes === false ? 'read' : (proj?.default_permission ?? 'full'))
+        const resolvedModeId =
+          a.mode_id ??
+          (mode === 'new' &&
+          matchesProjDefaultAgent &&
+          proj?.default_mode_id &&
+          resolvedPermission === proj.default_permission
+            ? proj.default_mode_id
+            : undefined)
+        const writes = resolvedPermission !== 'read'
+        if (resolvedPermission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
         const opened = await this.hub.openSession({
           deviceId: dev.id,
           agentId,
@@ -3232,8 +3438,8 @@ export class ToolRouter {
           ...(proj ? { projectId: proj.id } : {}),
           title: `☑ ${todo.text}`.slice(0, 40),
           writes,
-          ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
-          ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
+          permissionMode: resolvedPermission,
+          ...(resolvedModeId !== undefined ? { modeId: resolvedModeId, ...(resolvedModeId === 'plan' ? { planMode: true } : {}) } : {}),
           taskId: task.id,
           ...(resumeEngineRef ? { engineRef: resumeEngineRef } : {}),
           ...pick,
@@ -3378,6 +3584,20 @@ export class ToolRouter {
           const { decl } = await this.resolveAgent(agentId, scope.deviceId)
           await this.assertNotBotTarget(agentId, decl)
         }
+        const matchesDefault = !scope.defaultAgentId || agentId === scope.defaultAgentId
+        const resolvedPermission = (targetRaw?.['permission'] as 'read' | 'write' | 'full' | undefined) ?? scope.defaultPermission
+        const resolvedModeId =
+          targetRaw?.['mode_id'] !== undefined
+            ? String(targetRaw['mode_id'])
+            : (matchesDefault && scope.defaultModeId && resolvedPermission === scope.defaultPermission ? scope.defaultModeId : undefined)
+        const resolvedModel =
+          targetRaw?.['model'] !== undefined
+            ? String(targetRaw['model'])
+            : (matchesDefault && scope.defaultModel ? scope.defaultModel : undefined)
+        const resolvedEffort =
+          targetRaw?.['effort'] !== undefined
+            ? String(targetRaw['effort'])
+            : (matchesDefault && scope.defaultEffort ? scope.defaultEffort : undefined)
         target = ProposalTarget.parse({
           mode: 'new',
           projectId: scope.projectId,
@@ -3385,13 +3605,14 @@ export class ToolRouter {
           deviceId: scope.deviceId,
           cwd: rawCwd,
           ...(agentId ? { agentId } : {}),
-          permission: (targetRaw?.['permission'] as 'read' | 'write' | 'full' | undefined) ?? scope.defaultPermission,
+          permission: resolvedPermission,
+          ...(resolvedModeId !== undefined ? { modeId: resolvedModeId } : {}),
           ...(targetRaw?.['title'] !== undefined ? { title: String(targetRaw['title']) } : {}),
-          ...(targetRaw?.['model'] !== undefined ? { model: String(targetRaw['model']) } : {}),
-          ...(targetRaw?.['effort'] !== undefined ? { effort: String(targetRaw['effort']) } : {}),
+          ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+          ...(resolvedEffort !== undefined ? { effort: resolvedEffort } : {}),
         })
       }
-      if (target.model !== undefined || target.effort !== undefined) {
+      if (targetRaw?.['model'] !== undefined || targetRaw?.['effort'] !== undefined) {
         if (target.mode !== 'new' || target.agentId === undefined || target.deviceId === undefined) {
           throw new ProtocolError('E_VALIDATION', 'model / effort need target.mode="new" with agent and device')
         }
@@ -3484,7 +3705,8 @@ export class ToolRouter {
         ...(targetRaw?.['agent'] !== undefined ? { agentId: targetRaw['agent'] } : {}),
         ...(targetRaw?.['device'] !== undefined ? { deviceId: targetRaw['device'] } : {}),
         ...(targetRaw?.['cwd'] !== undefined ? { cwd: targetRaw['cwd'] } : {}),
-        ...(targetRaw?.['permission'] !== undefined ? { permission: targetRaw['permission'] } : {}),
+        ...(targetRaw?.['permission'] !== undefined ? { permission: targetRaw['permission'] } : (rawMode === 'new' && explicitProj === undefined ? { permission: 'full' as const } : {})),
+        ...(targetRaw?.['mode_id'] !== undefined ? { modeId: targetRaw['mode_id'] } : {}),
         ...(targetRaw?.['title'] !== undefined ? { title: targetRaw['title'] } : {}),
         ...(targetRaw?.['model'] !== undefined ? { model: targetRaw['model'] } : {}),
         ...(targetRaw?.['effort'] !== undefined ? { effort: targetRaw['effort'] } : {}),

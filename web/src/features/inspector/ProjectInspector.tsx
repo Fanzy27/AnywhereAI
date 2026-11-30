@@ -300,6 +300,16 @@ export function ProjectInspector({
                 <span>{t('projects.inspector.defaultExecLabel')}</span>
                 <strong>{defaultAgentName} @ {deviceName}</strong>
               </div>
+              <div className="prj-insp-kv">
+                <span>{t('projects.modal.defaultPerm')}</span>
+                <strong>{liveProject.defaultModeId ? `${liveProject.defaultPermission} · ${liveProject.defaultModeId}` : liveProject.defaultPermission}</strong>
+              </div>
+              {(liveProject.defaultModel || liveProject.defaultEffort) && (
+                <div className="prj-insp-kv">
+                  <span>{t('chat.bot.model')}</span>
+                  <strong>{[liveProject.defaultModel, liveProject.defaultEffort].filter(Boolean).join(' · ')}</strong>
+                </div>
+              )}
               {board.data?.effectiveTier && (
                 <div className="prj-insp-kv">
                   <span>{t('projects.inspector.effectiveTierLabel')}</span>
@@ -315,6 +325,13 @@ export function ProjectInspector({
                 onClick={() => onOpenSettings(liveProject)}
               >
                 {t('projects.inspector.editSettings')}
+              </button>
+              <button
+                type="button"
+                className="prj-insp-edit-btn"
+                onClick={() => go('docs', liveProject.configDocPath || `${liveProject.docPath || `projects/${liveProject.slug}`}/config`)}
+              >
+                {t('projects.modal.openConfigDoc')}
               </button>
             </div>
           </div>

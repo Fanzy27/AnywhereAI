@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -559,6 +559,152 @@ test('SshRelayManager deduplicates repeated adds of the same SSH host, merges ag
     assert.deepEqual(revoked, ['dev_dup_orphan', c1.deviceId])
   } finally {
     await hub.close()
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('createRemoteFsBridge statFile and readFileChunk stream binary PDFs over SSH and block ~/.ssh', async () => {
+  const env = createFakeSshEnv()
+  try {
+    const transport = new SshTransport({
+      id: 'ssh-bin-test',
+      displayName: 'lab-ssh',
+      host: 'lab-ssh',
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+    const fsBridge = createRemoteFsBridge(transport, env.remoteHome)
+
+    // Create a multi-chunk binary PDF on the fake remote host
+    const pdfPath = join(env.remoteWork, 'main.pdf')
+    const raw = Buffer.alloc(1200)
+    Buffer.from('%PDF-1.7\n').copy(raw, 0)
+    for (let i = 9; i < raw.length; i++) raw[i] = (i * 97 + 13) & 0xff
+    writeFileSync(pdfPath, raw)
+
+    const st = await fsBridge.statFile!('~/repo/main.pdf')
+    assert.equal(st.kind, 'file')
+    assert.equal(st.path, pdfPath)
+    assert.equal(st.size, raw.length)
+    assert.equal(st.mimeType, 'application/pdf')
+
+    const c1 = await fsBridge.readFileChunk!(pdfPath, 0, 500)
+    assert.equal(c1.bytesRead, 500)
+    assert.equal(c1.eof, false)
+    const c2 = await fsBridge.readFileChunk!(pdfPath, 500, 500)
+    assert.equal(c2.bytesRead, 500)
+    assert.equal(c2.eof, false)
+    const c3 = await fsBridge.readFileChunk!(pdfPath, 1000, 500)
+    assert.equal(c3.bytesRead, 200)
+    assert.equal(c3.eof, true)
+
+    const stitched = Buffer.concat([
+      Buffer.from(c1.contentBase64, 'base64'),
+      Buffer.from(c2.contentBase64, 'base64'),
+      Buffer.from(c3.contentBase64, 'base64'),
+    ])
+    assert.equal(Buffer.compare(stitched, raw), 0)
+
+    // Forbidden ~/.ssh must be rejected before running remote commands
+    await assert.rejects(
+      fsBridge.statFile!(join(env.remoteHome, '.ssh', 'id_ed25519')),
+      (e: any) => e.code === 'E_FORBIDDEN',
+    )
+    await assert.rejects(
+      fsBridge.readFileChunk!(join(env.remoteHome, '.ssh', 'id_ed25519'), 0, 64),
+      (e: any) => e.code === 'E_FORBIDDEN',
+    )
+    // Missing file maps cleanly to E_NOT_FOUND
+    await assert.rejects(
+      fsBridge.statFile!(join(env.remoteWork, 'missing.pdf')),
+      (e: any) => e.code === 'E_NOT_FOUND',
+    )
+  } finally {
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SSH remote fs.list / fs.read / fs.write / browse handle empty & dotfile-only dirs under zsh and tolerate shell banners', async () => {
+  const env = createFakeSshEnv()
+  try {
+    const emptyDir = join(env.remoteHome, 'empty-proj')
+    const dotOnlyDir = join(env.remoteHome, 'dot-only-proj')
+    const otherDir = join(env.remoteHome, 'other-data')
+    mkdirSync(emptyDir, { recursive: true })
+    mkdirSync(dotOnlyDir, { recursive: true })
+    mkdirSync(otherDir, { recursive: true })
+    writeFileSync(join(dotOnlyDir, '.gitignore'), 'node_modules\n', 'utf8')
+    writeFileSync(join(otherDir, 'note.txt'), 'arbitrary path ok\n', 'utf8')
+    symlinkSync(join(env.remoteHome, '.ssh', 'id_ed25519'), join(env.remoteWork, 'ssh-link'))
+
+    // Fake SSH shim running remote commands through /bin/zsh (when present) and printing a noisy login banner before stdout
+    const shellBin = existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh'
+    const zshBannerSsh = join(env.base, 'fake-zsh-banner-ssh.mjs')
+    writeFileSync(
+      zshBannerSsh,
+      `#!/usr/bin/env node
+import { spawn } from 'node:child_process'
+const args = process.argv.slice(2)
+const cmd = args[args.length - 1]
+// Simulate a remote login rc printing a banner before execShell runs the payload
+process.stdout.write('Welcome to remote host!\\n')
+const child = spawn(${JSON.stringify(shellBin)}, ['-c', cmd], {
+  stdio: 'inherit',
+  env: { ...process.env, HOME: ${JSON.stringify(env.remoteHome)} }
+})
+child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)))
+`,
+      'utf8',
+    )
+    chmodSync(zshBannerSsh, 0o755)
+
+    const transport = new SshTransport({
+      id: 'ssh-zsh-test',
+      displayName: 'zsh-remote',
+      host: 'zsh-remote',
+      sshBinary: zshBannerSsh,
+      disableControlMaster: true,
+    })
+    const fsBridge = createRemoteFsBridge(transport, env.remoteHome)
+    const tools = new Map(buildRemoteDeviceTools(transport, env.remoteHome).map((t) => [t.decl.name, t]))
+
+    // 1) Empty directory must return [] instead of crashing with zsh NOMATCH
+    const emptyList = (await tools.get('fs.list')!.run({ path: emptyDir })) as { entries: any[]; truncated: boolean }
+    assert.deepEqual(emptyList.entries, [])
+    assert.equal(emptyList.truncated, false)
+
+    const emptyBrowse = await fsBridge.browse(emptyDir, true)
+    assert.deepEqual(emptyBrowse.entries, [])
+
+    // 2) Dotfile-only directory must return ['.gitignore'] cleanly under zsh
+    const dotList = (await tools.get('fs.list')!.run({ path: dotOnlyDir })) as { entries: Array<{ name: string; kind: string }> }
+    assert.equal(dotList.entries.length, 1)
+    assert.equal(dotList.entries[0]!.name, '.gitignore')
+    assert.equal(dotList.entries[0]!.kind, 'file')
+
+    const dotBrowse = await fsBridge.browse(dotOnlyDir, true)
+    assert.deepEqual(dotBrowse.entries, []) // browse only returns subdirectories
+
+    // 3) fs.read & fs.write work on any absolute path despite noisy login banner
+    const readOther = (await tools.get('fs.read')!.run({ path: join(otherDir, 'note.txt') })) as { text: string; bytes: number }
+    assert.equal(readOther.text, 'arbitrary path ok\n')
+    assert.equal(readOther.bytes, Buffer.byteLength('arbitrary path ok\n'))
+
+    await tools.get('fs.write')!.run({ path: join(otherDir, 'written-via-zsh.txt'), content: 'written ok\n' })
+    assert.equal(readFileSync(join(otherDir, 'written-via-zsh.txt'), 'utf8'), 'written ok\n')
+
+    // 4) Symlink resolving into ~/.ssh stays forbidden
+    await assert.rejects(
+      () => tools.get('fs.read')!.run({ path: join(env.remoteWork, 'ssh-link') }),
+      (e: any) => e.code === 'E_FORBIDDEN',
+    )
+
+    // 5) Missing directory maps cleanly to E_NOT_FOUND
+    await assert.rejects(
+      () => tools.get('fs.list')!.run({ path: join(env.remoteWork, 'does-not-exist') }),
+      (e: any) => e.code === 'E_NOT_FOUND',
+    )
+  } finally {
     rmSync(env.base, { recursive: true, force: true })
   }
 })

@@ -47,6 +47,8 @@ test("setup.cjs static gateway serves CSP with blob: in img-src, http: ws: in co
   fs.writeFileSync(path.join(webDir, "manifest.webmanifest"), "{}");
   fs.writeFileSync(path.join(webDir, "assets", "font.woff2"), "wOF2");
   fs.writeFileSync(path.join(webDir, "assets", "photo.webp"), "RIFF");
+  fs.writeFileSync(path.join(webDir, "assets", "pdf.worker.mjs"), "export default {}");
+  fs.writeFileSync(path.join(webDir, "assets", "openjpeg.wasm"), "\x00asm");
 
   const rt = createSetupRuntime({
     app: makeFakeApp(path.join(tmpDir, "shell")),
@@ -73,6 +75,9 @@ test("setup.cjs static gateway serves CSP with blob: in img-src, http: ws: in co
   assert.ok(!scriptPolicy.includes("'unsafe-inline'"), `Unexpected 'unsafe-inline' in script/default policy: ${csp}`);
   assert.match(dirs["img-src"] || "", /\bblob:/i);
   assert.match(dirs["img-src"] || "", /\bdata:/i);
+  assert.match(dirs["media-src"] || "", /\bblob:/i);
+  assert.match(dirs["worker-src"] || "", /\bblob:/i);
+  assert.match(dirs["frame-src"] || "", /\bblob:/i);
   assert.ok((dirs["font-src"] || "").includes("'self'"));
   assert.match(dirs["font-src"] || "", /\bdata:/i);
   assert.match(dirs["connect-src"] || "", /\bhttps:/i);
@@ -91,6 +96,14 @@ test("setup.cjs static gateway serves CSP with blob: in img-src, http: ws: in co
   const webpRes = await fetch(`${gwUrl}/assets/photo.webp`);
   assert.equal(webpRes.status, 200);
   assert.equal(webpRes.headers.get("content-type"), "image/webp");
+
+  const mjsRes = await fetch(`${gwUrl}/assets/pdf.worker.mjs`);
+  assert.equal(mjsRes.status, 200);
+  assert.equal(mjsRes.headers.get("content-type"), "text/javascript");
+
+  const wasmRes = await fetch(`${gwUrl}/assets/openjpeg.wasm`);
+  assert.equal(wasmRes.status, 200);
+  assert.equal(wasmRes.headers.get("content-type"), "application/wasm");
 });
 
 test("createSetupRuntime --dev origin guard allows same-origin and configured dev origin while rejecting evil and non-dev origins", async (t) => {

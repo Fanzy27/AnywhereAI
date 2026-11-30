@@ -20,6 +20,7 @@ import type { InputAttachment } from '../../../../packages/protocol/src/deliver.
 import { storePatchMeta } from '../../features/live/sessionStore'
 
 export const COMMANDS_TTL_MS = 60_000
+export const EMPTY_COMMANDS_TTL_MS = 3_000
 
 const VALID_SOURCES: ReadonlySet<string> = new Set(['native', 'skill', 'custom', 'platform'])
 const VALID_SCOPES: ReadonlySet<string> = new Set(['builtin', 'user', 'project', 'plugin'])
@@ -171,11 +172,12 @@ export async function fetchAgentCommands(
   const normCwd = cleanCwd && !cleanCwd.startsWith('~') ? cleanCwd : ''
   const key = `commands:${hk}:${deviceId ?? ''}:${wireId}:${normCwd}`
   const hit = cache.get(key)
-  if (!force && hit && Date.now() - hit.at < COMMANDS_TTL_MS) return hit.data
+  const hitEmpty = hit && hit.data.commands.length === 0 && (!hit.data.modes || hit.data.modes.length === 0)
+  if (!force && hit && Date.now() - hit.at < (hitEmpty ? EMPTY_COMMANDS_TTL_MS : COMMANDS_TTL_MS)) return hit.data
   const running = inflight.get(key)
   if (running) return running
   const p = (async () => {
-    const r = await hubClient.get<unknown>(agentCommandsPath(wireId, deviceId, normCwd || undefined))
+    const r = await hubClient.get<unknown>(agentCommandsPath(wireId, deviceId, normCwd || undefined), { timeoutMs: 30_000 })
     const parsed = parseAgentCommands(r, wireId)
     if (!parsed) throw new ApiError('E_VALIDATION', 'agent commands response failed validation')
     cache.set(key, { at: Date.now(), data: parsed })

@@ -260,7 +260,7 @@ rl.on('line', (line) => {
     assert.deepEqual(cat.models[0]?.efforts, ['low', 'high', 'xhigh'])
     assert.ok(cmds.commands.some((c) => c.name === 'goal'))
     assert.ok(!cmds.commands.some((c) => c.name === 'logout'), 'logout must be withheld')
-    assert.deepEqual(cmds.modes?.map((m) => m.id), ['default', 'accept-edits', 'auto', 'plan'])
+    assert.deepEqual(cmds.modes?.map((m) => m.id), ['default', 'accept-edits', 'auto', 'plan', 'turbo'])
     assert.equal(discardedId, '00000000-0000-4000-8000-000000000001')
 
     // Opening with grouped model + effort translates to wire model ID `gemini-4-neon-xhigh`

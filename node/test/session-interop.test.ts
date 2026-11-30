@@ -1210,10 +1210,123 @@ test('DeviceNode.syncDiscovered tracks live running external sessions and pushes
 
     // 5. Subsequent idle tick: quiet (0 synced)
     assert.equal(await node.syncDiscovered(), 0)
+
+    // 6. Simulate Hub calling import_history (which records lineage for `dev:antigravity:<convId>`)
+    const imp1 = await node.importSessionHistory({
+      agentId: 'antigravity',
+      engineRef: convId,
+      sessionId: `dev:antigravity:${convId}`,
+      maxEvents: 300,
+      maxBytes: 550_000,
+    })
+    assert.equal(imp1.inProgress, false)
+
+    // 7. Turn 2 arrives in Antigravity Desktop (even while DB lags with stale IDLE status!):
+    //    `lineage.isKnown` must NOT block `dev:` Turn 2 re-sync, and lagging DB must not mask active Turn 2!
+    const t2 = t0 + 10_000
+    writeFileSync(tf, [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(t0).toISOString(), content: '<USER_REQUEST>Live task</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0).toISOString(), content: 'Turn 1 done.' }),
+      JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(t2).toISOString(), content: '<USER_REQUEST>Turn 2 follow-up</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t2 + 500).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] }),
+    ].join('\n') + '\n')
+    assert.equal(await node.syncDiscovered(), 1, 'Turn 2 after lineage recording must still re-sync')
+    assert.equal((hub.synced[3] as { sessions: Array<{ state: string }> }).sessions[0]!.state, 'running', 'Turn 2 must report running even while SQLite DB lags behind transcript_full.jsonl')
   } finally {
     db.close()
     await node.stop()
     await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity background-task wait: not_fully_idle=1 stays running, tool_call_progress -> SYSTEM_MESSAGE tool_call_ended preserves (seq, index) invariance', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'aa-agy-bgtask-'))
+  const agyStore = join(dir, '.gemini', 'antigravity')
+  const convId = 'bgtask-wait-conv-1'
+  const logsDir = join(agyStore, 'brain', convId, '.system_generated', 'logs')
+  mkdirSync(logsDir, { recursive: true })
+  const dbPath = join(agyStore, 'conversation_summaries.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT,
+    workspace_uris TEXT,
+    step_count INTEGER,
+    status TEXT,
+    not_fully_idle INTEGER,
+    killed INTEGER,
+    last_modified_time TEXT
+  )`)
+
+  try {
+    const now = Date.now()
+    const tf = join(logsDir, 'transcript_full.jsonl')
+    const taskId = `${convId}/task-2`
+
+    // Phase 1: Agent launches background `run_command`, emits status text `"Waiting for task-2..."`,
+    // and Antigravity sets `status = 'CASCADE_RUN_STATUS_IDLE'` with `not_fully_idle = 1`!
+    const linesWait = [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(now - 20_000).toISOString(), content: '<USER_REQUEST>Fix scroll jump</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(now - 18_000).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node probe.mjs' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: new Date(now - 15_000).toISOString(), content: `Tool is running as a background task with task id: ${taskId}\nLog output: running...` }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(now - 10_000).toISOString(), content: 'Waiting for `probe.mjs` to finish.' }),
+    ]
+    writeFileSync(tf, linesWait.join('\n') + '\n')
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(convId, 'Session Loading Scroll Jump Fix', JSON.stringify(['file:///tmp/proj']), 4, 'CASCADE_RUN_STATUS_IDLE', 1, 0, new Date(now - 10_000).toISOString())
+
+    // Scanner MUST see `running` (NOT `idle`!) when `status = CASCADE_RUN_STATUS_IDLE` + `not_fully_idle = 1`
+    const scanned1 = scanNativeAcpStores(dir)
+    assert.equal(scanned1[0]?.externalState, 'running')
+
+    // Importer MUST keep turn open, emit `tool_call_progress` (NOT `tool_call_ended`), and emit ZERO premature `turn_ended`!
+    const b1 = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, now })
+    assert.equal(b1.inProgress, true)
+    assert.equal(b1.externalState, 'running')
+    assert.equal(b1.events.some((e) => e.kind === 'turn_ended'), false, 'must NOT emit premature turn_ended while waiting for background task')
+    assert.equal(b1.events.some((e) => e.kind === 'tool_call_ended'), false, 'background task tool must stay open while running')
+    assert.equal(b1.events.some((e) => e.kind === 'tool_call_progress'), true, 'background task must emit tool_call_progress')
+    const waitLastSeq = b1.nextSourceSeq // seq of the "Waiting for..." text_delta
+
+    // Phase 2: Even if DB temporarily shows `not_fully_idle = 0` while `task-2` is still uncompleted in transcript,
+    // importer STILL keeps `inProgress: true`!
+    db.prepare(`UPDATE conversation_summaries SET not_fully_idle=0 WHERE conversation_id=?`).run(convId)
+    const b1Lag = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, now })
+    assert.equal(b1Lag.inProgress, true)
+    assert.equal(b1Lag.externalState, 'running')
+
+    // Phase 3: `SYSTEM_MESSAGE` arrives completing `task-2`, followed by agent's final reply and DB `IDLE`/`not_fully_idle=0`!
+    const linesDone = [
+      ...linesWait,
+      JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: new Date(now - 5_000).toISOString(), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T15:00:00Z sender=${taskId} content=Task id "${taskId}" finished with result:\nCommand exited with code 0.\nAll green\n</SYSTEM_MESSAGE>` }),
+      JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(now - 2_000).toISOString(), content: 'Fixed and verified!' }),
+    ]
+    writeFileSync(tf, linesDone.join('\n') + '\n')
+    db.prepare(`UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0, step_count=6, last_modified_time=? WHERE conversation_id=?`)
+      .run(new Date(now - 2_000).toISOString(), convId)
+
+    // Incremental fetch from `afterSourceSeq = waitLastSeq`:
+    // - `(waitLastSeq, index: 1)` delivers `tool_call_ended` for the background task (ZERO seq shift!)
+    // - `(waitLastSeq + 1, index: 0)` delivers final `text_delta`
+    // - `(waitLastSeq + 1, index: 1)` delivers `turn_ended`!
+    const b2 = importAntigravityTranscript(tf, { sessionId: `dev:antigravity:${convId}`, engineRef: convId, afterSourceSeq: waitLastSeq, now })
+    assert.equal(b2.inProgress, false)
+    assert.equal(b2.externalState, 'idle')
+    assert.deepEqual(
+      b2.events.map((e) => [e.kind, e.source?.seq, e.source?.index]),
+      [
+        ['tool_call_ended', waitLastSeq, 1],
+        ['text_delta', waitLastSeq + 1, 0],
+        ['turn_ended', waitLastSeq + 1, 1],
+      ],
+    )
+    const endedTool = b2.events[0] as unknown as { result?: string; callId?: string }
+    assert.equal(endedTool.result, 'ok')
+    assert.equal(endedTool.callId, (b1.events.find((e) => e.kind === 'tool_call_started') as unknown as { callId: string }).callId)
+  } finally {
+    db.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

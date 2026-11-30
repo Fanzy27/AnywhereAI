@@ -19,6 +19,8 @@ export interface OrcaDisclosureRowProps {
   keepContentWhenOpen?: boolean
   collapsedContent?: ReactNode
   className?: string
+  anchorKey?: string
+  groupIndex?: number
   children?: ReactNode
 }
 
@@ -32,6 +34,8 @@ export const OrcaDisclosureRow = memo(function OrcaDisclosureRow({
   keepContentWhenOpen = false,
   collapsedContent,
   className,
+  anchorKey,
+  groupIndex,
   children,
 }: OrcaDisclosureRowProps) {
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -43,7 +47,12 @@ export const OrcaDisclosureRow = memo(function OrcaDisclosureRow({
   }
 
   return (
-    <div className={cx('orca-row', className)} data-open={open || undefined}>
+    <div
+      className={cx('orca-row', className)}
+      data-open={open || undefined}
+      data-orca-key={anchorKey}
+      data-orca-gidx={groupIndex}
+    >
       <div
         className={cx('orca-row-head', expandable && 'is-expandable', running && 'is-running')}
         data-disclosure-header=""

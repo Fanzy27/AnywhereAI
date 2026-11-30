@@ -29,6 +29,7 @@ export interface AgentCatalog {
 }
 
 export const CATALOG_TTL_MS = 60_000
+export const EMPTY_CATALOG_TTL_MS = 3_000
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
@@ -118,11 +119,12 @@ const asErr = (e: unknown): ApiError => (isApiError(e) ? e : new ApiError('E_NET
 
 async function fetchCatalog(key: string, wireId: string, deviceId: string | null, force: boolean): Promise<AgentCatalog> {
   const hit = cache.get(key)
-  if (!force && hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.data
+  const ttl = hit && hit.data.models.length === 0 ? EMPTY_CATALOG_TTL_MS : CATALOG_TTL_MS
+  if (!force && hit && Date.now() - hit.at < ttl) return hit.data
   const running = inflight.get(key)
   if (running) return running
   const p = (async () => {
-    const r = await hubClient.get<unknown>(catalogPath(wireId, deviceId))
+    const r = await hubClient.get<unknown>(catalogPath(wireId, deviceId), { timeoutMs: 30_000 })
     const c = parseCatalog(r, wireId)
     if (!c) throw new ApiError('E_VALIDATION', 'catalog response failed validation')
     cache.set(key, { at: Date.now(), data: c })
@@ -156,12 +158,13 @@ export function useAgentCatalog(agentId: string | undefined, deviceId?: string |
   const devRef = useRef(dev); devRef.current = dev
 
   useEffect(() => {
-    const hit = key ? cache.get(key)?.data : undefined
+    const entry = key ? cache.get(key) : undefined
+    const hit = entry?.data
+    const ttl = hit && hit.models.length === 0 ? EMPTY_CATALOG_TTL_MS : CATALOG_TTL_MS
+    const fresh = entry !== undefined && Date.now() - entry.at < ttl
     setData(hit); setError(null)
-    setLoading(!!key && !hit)
-    if (!key) return
-    const fresh = cache.get(key) !== undefined && Date.now() - cache.get(key)!.at < CATALOG_TTL_MS
-    if (fresh) return
+    setLoading(!!key && (!hit || !fresh))
+    if (!key || fresh) return
     let dead = false
     void fetchCatalog(key, wire, dev, false)
       .then((c) => { if (!dead) { setData(c); setError(null) } })

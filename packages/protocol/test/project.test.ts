@@ -17,11 +17,13 @@ import {
 } from '../src/index.ts'
 
 describe('@anywhereai/protocol project mechanism schemas', () => {
-  test('PROJECT_BOT_TOOLS has the exact 14 tool names and mcp__anywhere__ counterparts', () => {
-    assert.equal(PROJECT_BOT_TOOLS.length, 14)
+  test('PROJECT_BOT_TOOLS has the exact 16 tool names and mcp__anywhere__ counterparts', () => {
+    assert.equal(PROJECT_BOT_TOOLS.length, 16)
     assert.deepEqual([...PROJECT_BOT_TOOLS], [
       'project_board',
       'project_sessions',
+      'device_tools',
+      'device_call',
       'agent_list',
       'agent_digest',
       'session_outline',
@@ -35,20 +37,35 @@ describe('@anywhereai/protocol project mechanism schemas', () => {
       'project_todo_add',
       'project_escalate',
     ])
-    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 14)
+    assert.equal(PROJECT_BOT_MCP_TOOLS.length, 16)
     assert.equal(PROJECT_BOT_MCP_TOOLS[0], 'mcp__anywhere__project_board')
-    assert.equal(PROJECT_BOT_MCP_TOOLS[13], 'mcp__anywhere__project_escalate')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[2], 'mcp__anywhere__device_tools')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[3], 'mcp__anywhere__device_call')
+    assert.equal(PROJECT_BOT_MCP_TOOLS[15], 'mcp__anywhere__project_escalate')
   })
 
-  test('CreateProjectInputSchema defaults autonomyMode=auto_low_risk and defaultPermission=write', () => {
+  test('CreateProjectInputSchema defaults autonomyMode=auto_low_risk and defaultPermission=full', () => {
     const parsed = CreateProjectInputSchema.parse({
       deviceId: 'dev_1',
       rootPath: '/Users/dev/repo',
     })
     assert.equal(parsed.autonomyMode, 'auto_low_risk')
-    assert.equal(parsed.defaultPermission, 'write')
+    assert.equal(parsed.defaultPermission, 'full')
     assert.equal(parsed.enableBot, false)
     assert.equal(parsed.collectExisting, true)
+  })
+
+  test('CreateProjectInputSchema & PatchProjectInputSchema accept defaultModeId', () => {
+    const created = CreateProjectInputSchema.parse({
+      deviceId: 'dev_1',
+      rootPath: '/Users/dev/repo',
+      defaultModeId: 'turbo',
+    })
+    assert.equal(created.defaultModeId, 'turbo')
+    const patched = PatchProjectInputSchema.parse({ defaultModeId: 'auto' })
+    assert.equal(patched.defaultModeId, 'auto')
+    const cleared = PatchProjectInputSchema.parse({ defaultModeId: null })
+    assert.equal(cleared.defaultModeId, null)
   })
 
   test('PatchProjectInputSchema and ProjectBotActionSchema validate 3-state doc modes', () => {

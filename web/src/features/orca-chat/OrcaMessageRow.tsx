@@ -7,11 +7,12 @@ import { Activity, Pencil, Reply } from 'lucide-react'
 import { Check, ChevronDown, Copy, FileText, GitFork } from '../../ui/icons'
 import { copyText } from '../../lib/clipboard'
 import { fetchAttachmentBlobUrl } from '../../lib/api/attachments'
-import { StateDot, UserMessageBubble } from '@deepseek-ai/dsh-client-ui-primitives'
+import { StateDot, UserMessageBubble, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import type { TNode, Transcript as FoldedTranscript, UserAttachment } from '../../lib/agentEvents'
+import type { FileOpenRequest } from '../inspector/model'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import { chatBreakTime, fullDate } from '../../lib/format'
@@ -21,6 +22,8 @@ import { ProposalCard } from '../ProposalCard'
 import { docSync } from '../live/docSync'
 import { hubSessionId, parseHubEvent } from '../chat/hubEvent'
 import { docPathFromHref, hubEventLabelKey, workerSessionFromHref } from '../chat/wikilinks'
+import { parseFileHrefFallback, resolveChatFilePath } from '../chat/fileLinks'
+import { splitTextUrls } from '../chat/urlLinks'
 import { openWorkerDrawer } from '../../lib/api/reports'
 import { useSmoothText } from '../chat/useSmoothText'
 import { useElapsedSeconds } from '../chat/OptimisticSend'
@@ -144,7 +147,34 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   )
 }
 
-export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string }) {
+function PlainTextWithLinks({ text, onOpenUrl }: { text: string; onOpenUrl?: (url: string) => void }) {
+  const segments = useMemo(() => splitTextUrls(text), [text])
+  if (segments.length === 1 && segments[0]!.kind === 'text') return <>{text}</>
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.kind === 'text' ? seg.value : (
+          <a
+            key={i}
+            className="cx-user-link"
+            href={seg.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={onOpenUrl ? (e) => {
+              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+              e.preventDefault()
+              onOpenUrl(seg.href)
+            } : undefined}
+          >
+            {seg.label}
+          </a>
+        ),
+      )}
+    </>
+  )
+}
+
+export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey, onOpenUrl }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string; onOpenUrl?: (url: string) => void }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
@@ -156,7 +186,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey }: { n: 
           <BrandIcon brand="anywhere" size={14} />
           <b>{isBotProject ? t('projects.receipt.anywhereDispatch') : t('chat.from.chief')}</b>
         </div>
-        <div className="chat-text">{n.text}</div>
+        <div className="chat-text"><PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /></div>
       </div>
     )
   }
@@ -172,7 +202,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey }: { n: 
           <BotAvatar agent={botAgent} size={14} />
           <b>{t('projects.receipt.botDispatch', { name: botName })}</b>
         </div>
-        <div className="chat-text">{n.text}</div>
+        <div className="chat-text"><PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} /></div>
       </div>
     )
   }
@@ -186,30 +216,34 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey }: { n: 
             ))}
           </div>
         ) : null}
-        {n.text}
+        <PlainTextWithLinks text={n.text} onOpenUrl={onOpenUrl} />
       </UserMessageBubble>
       <Overlay open={preview !== null} onClose={() => setPreview(null)} title={preview?.name ?? ''}>
         {preview && <img src={preview.url} alt={preview.name} className="cx-att-lightbox" />}
       </Overlay>
     </div>
   )
-}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex && a.anchorKey === b.anchorKey)
+}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex && a.anchorKey === b.anchorKey && a.onOpenUrl === b.onOpenUrl)
 
 export const HubRow = memo(function HubRow({
   n,
   sessions,
   go,
+  anchorKey,
+  groupIndex,
 }: {
   n: Extract<TNode, { k: 'hub' }>
   sessions?: Session[]
   go: PageProps['go']
+  anchorKey?: string
+  groupIndex?: number
 }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   const parsed = useMemo(() => parseHubEvent(n.text), [n.text])
   if (parsed === undefined) {
     return (
-      <OrcaDisclosureRow className="cx-step cx-hub" icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>} title={t('cx.hub.automation')} open={open} expandable onToggle={() => setOpen((v) => !v)}>
+      <OrcaDisclosureRow className="cx-step cx-hub" anchorKey={anchorKey} groupIndex={groupIndex} icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>} title={t('cx.hub.automation')} open={open} expandable onToggle={() => setOpen((v) => !v)}>
         {open && <div className="cx-step-body cx-hub-body"><pre className="cx-hub-raw">{n.text}</pre></div>}
       </OrcaDisclosureRow>
     )
@@ -227,6 +261,8 @@ export const HubRow = memo(function HubRow({
   return (
     <OrcaDisclosureRow
       className="cx-step cx-hub"
+      anchorKey={anchorKey}
+      groupIndex={groupIndex}
       icon={<span className="orca-icon-pill is-hub" aria-hidden><Activity size={13} aria-hidden /></span>}
       title={title}
       open={open}
@@ -257,7 +293,7 @@ export const HubRow = memo(function HubRow({
       )}
     </OrcaDisclosureRow>
   )
-}, (a, b) => a.n === b.n && a.sessions === b.sessions && a.go === b.go)
+}, (a, b) => a.n === b.n && a.sessions === b.sessions && a.go === b.go && a.anchorKey === b.anchorKey && a.groupIndex === b.groupIndex)
 
 function StepsCard({ steps }: { steps: { label: string; state: 'done' | 'running' | 'pending' }[] }) {
   const t = useT()
@@ -359,6 +395,10 @@ export const AssistantMsg = memo(function AssistantMsg({
   chiefSession,
   onForkMessage,
   onReply,
+  onOpenFile,
+  cwd,
+  knownPaths,
+  fileMentions,
   go,
   tail = true,
   turnMeta,
@@ -369,6 +409,10 @@ export const AssistantMsg = memo(function AssistantMsg({
   onResult: (id: string, text: string, on: boolean) => void
   onForkMessage?: (at: number) => void
   onReply?: (m: { id: string; text: string }) => void
+  onOpenFile?: (target: FileOpenRequest) => void
+  cwd?: string
+  knownPaths?: readonly string[]
+  fileMentions?: MarkdownFileMentions
   go: PageProps['go']
   tail?: boolean
   turnMeta?: FoldedTranscript['turns'][number]
@@ -388,13 +432,23 @@ export const AssistantMsg = memo(function AssistantMsg({
       return
     }
     const docPath = docPathFromHref(href)
-    if (docPath !== undefined) { e.preventDefault(); go('docs', docPath) }
-  }, [go])
+    if (docPath !== undefined) { e.preventDefault(); go('docs', docPath); return }
+    // Fallback for any `file://` or local path `<a>` anchor that bypassed `MarkdownFileLink`.
+    if (onOpenFile) {
+      const fileRef = parseFileHrefFallback(href)
+      if (fileRef !== undefined) {
+        e.preventDefault()
+        const resolved = resolveChatFilePath(fileRef.path, { cwd, knownPaths })
+        const line = fileRef.line ?? resolved.line
+        onOpenFile({ path: resolved.path, ...(line !== undefined ? { line } : {}) })
+      }
+    }
+  }, [go, onOpenFile, cwd, knownPaths])
 
   return (
     <div className={cx('chat-msg chat-msg-agent cx-msg', chiefSession && 'chat-msg-bot')}>
       <div className={cx('chat-text cx-assistant-body', chiefSession && 'cx-bot-bubble')} onClick={onBodyClick}>
-        {display ? <Rich text={display} streaming={n.streaming} /> : <span className="faint">{t('chat.thinking')}</span>}
+        {display ? <Rich text={display} streaming={n.streaming} fileMentions={fileMentions} /> : <span className="faint">{t('chat.thinking')}</span>}
         {n.streaming && n.text && <span className="chat-caret" aria-hidden />}
         {n.stopped && <span className="chat-stopped"> {t('chat.stoppedMark')}</span>}
       </div>
@@ -444,6 +498,9 @@ export const AssistantMsg = memo(function AssistantMsg({
   && a.onResult === b.onResult
   && a.onForkMessage === b.onForkMessage
   && a.onReply === b.onReply
+  && a.onOpenFile === b.onOpenFile
+  && a.cwd === b.cwd
+  && a.fileMentions === b.fileMentions
   && a.go === b.go
   && a.tail === b.tail
   && a.turnMeta?.endedAt === b.turnMeta?.endedAt

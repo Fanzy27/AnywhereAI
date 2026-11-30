@@ -41,7 +41,7 @@ import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projec
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
 import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
-import { permissionEngineOf, permissionLabel, permissionTitle, permissionView } from '../../features/chat/permissionLabel'
+import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { ImportSessionModal } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
@@ -74,6 +74,9 @@ import { prefetchSession, ensureSnapshot, resolveEffectiveModeId, storeGet, stor
 import { errText } from '../../features/live/errors'
 import { Inspector } from '../../features/inspector/Inspector'
 import { ProjectInspector } from '../../features/inspector/ProjectInspector'
+import { baseName, type FileOpenRequest } from '../../features/inspector/model'
+import { RichFilePreview } from '../../features/inspector/viewers/RichFilePreview'
+import { browserAvailable } from '../../lib/browserNative'
 import { PhoneChatList, PhoneConvBar, PhoneProjectDetail, PhonePush } from './PhoneChat'
 import { useInspector } from '../../features/inspector/useInspector'
 
@@ -571,7 +574,7 @@ export default function Page({ param, go }: PageProps) {
     if (liveOn) { createLiveSession({ agentId: a.id, ...(cwd ? { cwd } : {}), noProject, ...(permissionMode ? { permissionMode } : {}), ...(title ? { title } : {}) }, a); return }
     const previous = Math.max(NOW.getTime(), ...sessions.map((session) => new Date(session.lastAt).getTime()).filter(Number.isFinite))
     const prior = sessions.filter(s=>s.agentId===a.id).sort((a,b)=>b.lastAt.localeCompare(a.lastAt))[0]
-    const mode = permissionMode ?? prior?.permissionMode ?? a.defaultPermission ?? 'write'
+    const mode = permissionMode ?? prior?.permissionMode ?? a.defaultPermission ?? 'full'
     const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd ?? prior?.cwd, state: 'idle', startedBy: 'you', writes: writes ?? mode !== 'read', permissionMode:mode, lastAt: localIso(new Date(previous + 1000)) }
     setCreated((c) => [...c, s]); setShowNavigation(false); goChatSession(s.id)
   }
@@ -842,6 +845,10 @@ export default function Page({ param, go }: PageProps) {
       mode={projectModal.mode}
       project={projectModal.project}
       onClose={() => setProjectModal((cur) => ({ ...cur, open: false }))}
+      onOpenDoc={(path) => {
+        setProjectModal((cur) => ({ ...cur, open: false }))
+        go('docs', path)
+      }}
       onCreated={async (p) => {
         await Promise.all([liveProjects.refresh(), liveSessions.refresh(), liveAgents.refresh()])
         if (phone) go('chat', projectParamOf(p.id))
@@ -1441,7 +1448,7 @@ export function SessionList({
         <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
           title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
           data-permission={permView?.tier} data-native-mode={permView?.nativeMode}>
-          {/* Left: the state mark (grey dot idle · spinner running · light-blue dot unread · red exclamation on failure). Right: the time, always. */}
+          {/* Left: the state mark (grey dot idle · spinner running · light-blue dot unread · red exclamation on failure). Right: the time (covered by hover actions). */}
           <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
             {statusKind === 'running'
               ? <Loader2 size={13} className="cx-spin" aria-label={t('chat.s.running')} />
@@ -1453,7 +1460,6 @@ export function SessionList({
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
           <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
-          {permView?.tier === 'full' && <span className="chat-session-perm is-full" title={permissionTitle(permView, t)} aria-label={permText}>{permView.nativeMode ?? t('cx.perm.full')}</span>}
           <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
         </button>
       )}
@@ -2086,6 +2092,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const [replyTo, setReplyTo] = useState<{ id: string; text: string } | null>(null)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameText, setRenameText] = useState('')
+  const [modalFileOpen, setModalFileOpen] = useState(false)
   const liveOn = useLiveMode()
   const ls = useLiveSession(liveOn ? sid : undefined, { pendingOpen })
   const events = liveOn ? ls.events : runs.data.events[sid]
@@ -2472,6 +2479,17 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
   const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
+  const effectiveCwd = effectiveMeta?.cwd ?? session.cwd
+  const hasFileSidebar = inspector.wide && !phone && !botProject
+  const hasBrowserSidebar = hasFileSidebar && browserAvailable()
+  useEffect(() => { setModalFileOpen(false) }, [sid, hasFileSidebar])
+  const handleOpenChatFile = useCallback((req: FileOpenRequest) => {
+    inspector.openFile(req)
+    if (!hasFileSidebar) setModalFileOpen(true)
+  }, [inspector.openFile, hasFileSidebar])
+  const modalActiveFile = modalFileOpen && inspector.activePath
+    ? inspector.files.find((f) => f.path === inspector.activePath)
+    : undefined
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
     <>
@@ -2503,11 +2521,12 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
       <TodoStrip todos={todos} onOpenTodo={() => go('today')} />
       <Transcript nodes={viewNodes} turns={displayTurns} sessions={sessions} running={running} pendingSend={pendingForTranscript} pendingTurn={matchedTurn} chiefSession={isBotAgent} canResult={todos.length > 0} onResult={onResult} onForkMessage={onForkMessage} onReplyMessage={setReplyTo} go={go}
         projectEnv={projectTranscriptEnv}
-        onOpenFile={inspector.openFile}
+        cwd={effectiveCwd}
+        onOpenFile={handleOpenChatFile}
         onOpenSubagent={inspector.openSubagent}
         onOpenDiff={inspector.openDiff}
         onOpenTerminal={inspector.openTerminal}
-        onOpenUrl={inspector.openUrl}
+        onOpenUrl={hasBrowserSidebar ? inspector.openUrl : undefined}
         hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
@@ -2548,6 +2567,32 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
             <Button variant="primary" type="submit" disabled={!renameText.trim()}>{t('chat.rename.save')}</Button>
           </div>
         </form>
+      </Overlay>
+      <Overlay
+        open={modalActiveFile !== undefined}
+        onClose={() => setModalFileOpen(false)}
+        title={modalActiveFile ? baseName(modalActiveFile.path) : ''}
+      >
+        {modalActiveFile && (
+          <div className="orca-modal-preview">
+            <RichFilePreview
+              path={modalActiveFile.path}
+              text={modalActiveFile.text}
+              eof={modalActiveFile.eof}
+              viewerKind={modalActiveFile.viewerKind}
+              mimeType={modalActiveFile.mimeType}
+              byteSize={modalActiveFile.byteSize}
+              blobUrl={modalActiveFile.blobUrl}
+              pdfBytes={modalActiveFile.pdfBytes}
+              pdfRange={modalActiveFile.pdfRange}
+              tooLarge={modalActiveFile.tooLarge}
+              truncated={modalActiveFile.truncated}
+              line={modalActiveFile.line}
+              onDownload={() => { void inspector.downloadFile(modalActiveFile.path) }}
+              onOpenLinkedFile={handleOpenChatFile}
+            />
+          </div>
+        )}
       </Overlay>
     </section>
     {inspector.visible && onResizeInspector && <div className="chat-resizer" role="separator" aria-orientation="vertical" aria-label={t('chat.resize.inspector')} onPointerDown={onResizeInspector} />}

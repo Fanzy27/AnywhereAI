@@ -2,8 +2,7 @@
 
 > 唯一事实源：`packages/protocol/src/permission-modes.ts`（`ENGINE_PERMISSION_CATALOGS`）。
 > 设备适配器、派活工具和 Web 显示都读这一张表；改映射只改那个文件，本文档随之更新。
-> 对应待办：Vault `projects/anywhereai` →「ACP 接入未透传免审批权限」。本文与该待办使用同一套说法：
-> **「免审批」= 平台档位 `full`**，不再另起「turbo 模式」等名称。
+> 平台全局默认权限档位为 **`full`（完全访问权限 / 免审批）**（`DEFAULT_SESSION_PERMISSION_TIER = 'full'`），覆盖新建会话、新建项目、Super Agent / Project Bot / Todo / Proposal 派活与设备节点默认配置（服务端受限 Bot 与 `agent_ask` 旁路只读边界保持不变）。
 
 ## 1. 平台三档
 
@@ -11,7 +10,7 @@
 |---|---|---|---|
 | `read` | 只读 | 只读探索 / 计划，不改文件 | 不取 |
 | `write` | 工作区可写 | 工作区内可改；越界或高风险操作仍要审批 | 取 |
-| `full` | 完全访问（免审批） | 命令与文件修改不再逐条弹审批卡；**提问类请求仍等用户回答** | 取 |
+| `full` | 完全访问（免审批，**全局默认**） | 命令与文件修改不再逐条弹审批卡；**提问类请求仍等用户回答** | 取 |
 
 档位只描述「平台期望」。会话里**实际**生效的是下表的原生模式，界面优先显示原生模式名（设备实时上报的值），档位名作为解释。
 
@@ -21,8 +20,8 @@
 |---|---|---|---|---|---|
 | Claude Code | `plan` | `acceptEdits` | `bypassPermissions` | CLI 原生 | 另有 `default`（全部询问）；CLI 还接受 `dontAsk`、`auto`。启动参数始终带 `--allow-dangerously-skip-permissions`，所以会话中途可切到 `bypassPermissions` |
 | Codex | `read-only` | `workspace-write` | `danger-full-access` | CLI 原生 | 沙箱 + 审批策略成对下发：前两档 `approvalPolicy=on-request`，`full` 为 `never` |
-| DSH / Super Agent | `read-only` | `workspace-write` | `danger-full-access` | CLI 原生 | 通过运行时 `setSandboxMode` 生效 |
-| Antigravity (`agy acp`) | `default` | **`auto`** | `auto` + `--dangerously-skip-permissions` | 启动参数 + 平台自动批准 | 原生模式：`default` / `accept-edits` / `auto` / `plan`。见 §3 |
+| DSH / Super Agent | `read-only` | `workspace-write` | `danger-full-access` | CLI 原生 | 通过运行时 `setSandboxMode` 生效（全局默认 `danger-full-access`） |
+| Antigravity (`agy acp`) | `default` | **`auto`** | **`turbo`**（wire `auto` + `--dangerously-skip-permissions` + 平台自动批准） | 启动参数 + 平台自动批准 | 模式列表：`default` / `accept-edits` / `auto` / `plan` / `turbo`。`turbo` 为完全访问模式（Run all commands without restrictions），底层向 `agy` 下发 `auto` 并由平台自动批准权限请求（提问类 `interaction_*` 仍发给用户）。见 §3 |
 | Gemini CLI | `plan` | `autoEdit` | `yolo` | CLI 原生 | `yolo` 需要启动参数 |
 | 其他 ACP Agent | 各 dialect 的 `permissionModes` | 同左 | 同左 | 平台自动批准 | 见 `node/src/adapters/acp-dialects.ts` |
 
@@ -71,7 +70,7 @@
 
 | 位置 | 显示 |
 |---|---|
-| 会话列表 | 悬停提示「档位 · 原生模式」；`full` 会话额外显示红色原生模式小标签 |
+| 会话列表 | 悬停提示「档位 · 原生模式」（列表行内不额外显示 `full` 小标签） |
 | 会话详情（输入框模式按钮） | 模式名 + 原生 id；菜单底部可切换「显示 CLI 原生模式名」（本机记住） |
 | 无原生模式列表的 Agent | 输入框显示「档位 · 原生模式」 |
 | 收件箱审批卡 | 详情行附「档位 · 原生模式」，说明这张卡为什么会出现 |

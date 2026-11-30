@@ -1,32 +1,44 @@
 /**
- * Orca-style memoized Markdown renderer with block-split streaming stability (`remend` on trailing active block only)
- * and AnywhereAI `[[Wikilink]]` document reference linking.
+ * Orca-style memoized Markdown renderer with block-split streaming stability (`remend` on trailing active block only),
+ * AnywhereAI `[[Wikilink]]` document linking, and Orca `file://` / local file-citation link normalization.
  */
 import { memo, useMemo } from 'react'
-import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MarkdownText, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useT } from '../../lib/i18n'
 import { linkifyDocRefs } from '../chat/wikilinks'
+import { normalizeMarkdownFileLinks } from '../chat/fileLinks'
+import { normalizeMarkdownBareUrls } from '../chat/urlLinks'
 import { splitStableMarkdownBlocks } from '../chat/engine/markdownBlocks'
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   text,
   streaming,
   labels,
+  fileMentions,
 }: {
   text: string
   streaming: boolean
   labels: { code: { copyLabel: string; copiedLabel: string }; footnotes: string }
+  fileMentions?: MarkdownFileMentions
 }) {
-  return <MarkdownText text={text} streaming={streaming} labels={labels} />
+  return <MarkdownText text={text} streaming={streaming} labels={labels} fileMentions={fileMentions} />
 })
 
-export const Rich = memo(function Rich({ text, streaming = false }: { text: string; streaming?: boolean }) {
+export const Rich = memo(function Rich({
+  text,
+  streaming = false,
+  fileMentions,
+}: {
+  text: string
+  streaming?: boolean
+  fileMentions?: MarkdownFileMentions
+}) {
   const t = useT()
   const copy = t('cx.copy')
   const copied = t('cx.copied')
   const footnotes = t('cx.footnotes')
   const labels = useMemo(() => ({ code: { copyLabel: copy, copiedLabel: copied }, footnotes }), [copy, copied, footnotes])
-  const rendered = useMemo(() => linkifyDocRefs(text), [text])
+  const rendered = useMemo(() => normalizeMarkdownBareUrls(normalizeMarkdownFileLinks(linkifyDocRefs(text))), [text])
 
   // Orca block-split pipeline: completed prefix blocks stay memoized (0 reparses per token delta),
   // while only the trailing active block runs through `remend()` so unclosed code fences/links never flicker.
@@ -38,12 +50,18 @@ export const Rich = memo(function Rich({ text, streaming = false }: { text: stri
     return (
       <div className="cx-md-blocks">
         {segments.map((seg) => (
-          <MemoMarkdownBlock key={seg.key} text={seg.content} streaming={!seg.settled} labels={labels} />
+          <MemoMarkdownBlock
+            key={seg.key}
+            text={seg.content}
+            streaming={!seg.settled}
+            labels={labels}
+            fileMentions={seg.settled ? fileMentions : undefined}
+          />
         ))}
       </div>
     )
   }
-  return <MarkdownText text={rendered} streaming={streaming} labels={labels} />
+  return <MarkdownText text={rendered} streaming={streaming} labels={labels} fileMentions={streaming ? undefined : fileMentions} />
 })
 
 /* ---------- line diff (LCS, bounded for UI responsiveness) ---------- */

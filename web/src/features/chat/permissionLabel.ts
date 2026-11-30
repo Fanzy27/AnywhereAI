@@ -30,17 +30,18 @@ export type PermissionView = {
  * Engine id for the permission table: the device-reported `runtime` (`claude`, `codex`, `dsh`, `antigravity`, …)
  * wins; otherwise infer from the agent name. ACP agents without a published table resolve to `acp`.
  */
-export function permissionEngineOf(agent: { runtime?: string | undefined; name?: string | undefined; kind?: string | undefined } | undefined): string | undefined {
+export function permissionEngineOf(agent: { id?: string | undefined; runtime?: string | undefined; name?: string | undefined; kind?: string | undefined } | undefined): string | undefined {
   if (!agent) return undefined
   const rt = agent.runtime?.trim().toLowerCase()
-  if (rt) return rt === 'claude-code' ? 'claude' : rt
+  if (rt && rt !== 'acp') return rt === 'claude-code' ? 'claude' : rt
+  const idTail = (agent.id ?? '').split(':').pop()?.trim().toLowerCase() ?? ''
   const name = (agent.name ?? '').toLowerCase()
-  if (name.includes('claude')) return 'claude'
-  if (name.includes('codex')) return 'codex'
-  if (name.includes('antigravity') || /\bagy\b/.test(name)) return 'antigravity'
-  if (name.includes('gemini')) return 'gemini'
-  if (name.includes('dsh') || agent.kind === 'super' || agent.kind === 'server-bot') return 'dsh'
-  return agent.kind === 'cli' ? 'acp' : undefined
+  if (idTail === 'antigravity' || name.includes('antigravity') || /\bagy\b/.test(name) || name.includes('反重力')) return 'antigravity'
+  if (idTail === 'gemini' || name.includes('gemini')) return 'gemini'
+  if (idTail === 'claude' || idTail === 'claude-code' || name.includes('claude')) return 'claude'
+  if (idTail === 'codex' || name.includes('codex')) return 'codex'
+  if (idTail === 'dsh' || name.includes('dsh') || agent.kind === 'super' || agent.kind === 'server-bot') return 'dsh'
+  return rt || (agent.kind === 'cli' ? 'acp' : undefined)
 }
 
 export function permissionView(input: { engine: string | undefined; tier: SessionPermissionTier | undefined; modeId?: string | undefined; planMode?: boolean | undefined }): PermissionView {

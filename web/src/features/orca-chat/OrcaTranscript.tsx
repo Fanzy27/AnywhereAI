@@ -26,22 +26,24 @@ import {
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { AlertCircle, CircleHelp, Loader2, ShieldQuestion } from 'lucide-react'
 import { Check, X } from '../../ui/icons'
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MarkdownDelegateProvider, StateDot, type MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { useStore } from '../../lib/store'
 import { useT } from '../../lib/i18n'
 import {
   finalAnswerIds,
   isProcessNode,
+  toolDiffs,
   type TNode,
   type Transcript as FoldedTranscript,
 } from '../../lib/agentEvents'
-import type { FileOpenRequest } from '../inspector/model'
+import { commandFilePath, toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import type { Session } from '../../data/types'
 import type { PageProps } from '../../App'
 import { cx } from '../../ui'
 import { answerLabel } from '../chat/questionPresentation'
 import { friendlyNoticeKey } from '../chat/wikilinks'
+import { createChatFileMentions, resolveChatFilePath } from '../chat/fileLinks'
 import { OptimisticBubble, PendingWorkHeader, type PendingSend } from '../chat/OptimisticSend'
 import {
   createProgrammaticScrollMarks,
@@ -130,19 +132,24 @@ function groupTimeRange(group: readonly Block[], turns: FoldedTranscript['turns'
 }
 
 function turnOfBlock(b: Block): number | undefined {
-  if (b.k === 'node' && b.n.k === 'user') return undefined
+  if (b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub')) return undefined
   const list = b.k === 'proc' ? b.nodes : [b.n]
   const n = list.find((x) => 'turn' in x && typeof x.turn === 'number')
   return n !== undefined && 'turn' in n ? n.turn : undefined
 }
 
-interface ScrollAnchor {
-  el: Element | null
+interface AnchorItem {
+  el: Element
   key: string | null
   y: number
+  groupIndex: number | null
+  textSig: string
+}
+
+interface ScrollAnchor {
+  items: AnchorItem[]
   scrollTop: number
   scrollHeight: number
-  groupIndex: number | null
 }
 
 /** Transient or non-message rows that must NEVER be chosen as a scroll anchor (time dividers unmount on prepend!). */
@@ -159,12 +166,34 @@ function escapeAttrValue(value: string): string {
   return value.replace(/["\\]/g, '\\$&')
 }
 
-/** O(log N) binary search over direct rendered children to locate the first visible message/turn child intersecting the top of the scrollport. */
-function findTopVisibleChild(sc: HTMLDivElement, inner: HTMLDivElement): ScrollAnchor | null {
+function anchorTextSig(el: Element): string {
+  return (el.textContent ?? '').trim().slice(0, 64)
+}
+
+function sameAnchorContent(el: Element, prevSig: string): boolean {
+  if (!prevSig) return true
+  const cur = anchorTextSig(el)
+  if (!cur) return true
+  return cur === prevSig || cur.startsWith(prevSig) || prevSig.startsWith(cur)
+}
+
+function findDirectAnchorByKey(inn: HTMLDivElement, key: string): Element | null {
+  const esc = escapeAttrValue(key)
+  return inn.querySelector(`:scope > [data-orca-key="${esc}"]`) ?? inn.querySelector(`[data-orca-key="${esc}"]`)
+}
+
+/**
+ * O(log N) binary search over direct rendered children to capture up to 6 visible message/turn rows intersecting
+ * the scrollport from top to bottom. Capturing multiple anchors guarantees exact sub-pixel preservation even if
+ * the topmost boundary row merges or changes key on history prepend.
+ */
+function findVisibleAnchors(sc: HTMLDivElement, inner: HTMLDivElement): ScrollAnchor | null {
   const kids = inner.children
   const n = kids.length
   if (n === 0) return null
-  const scTop = sc.getBoundingClientRect().top
+  const scRect = sc.getBoundingClientRect()
+  const scTop = scRect.top
+  const scBottom = scRect.bottom
   let lo = 0
   let hi = n - 1
   let hit = -1
@@ -188,16 +217,28 @@ function findTopVisibleChild(sc: HTMLDivElement, inner: HTMLDivElement): ScrollA
     if (r.bottom > scTop + 1) { hit = mid; hi = mid - 1 } else { lo = mid + 1 }
   }
   if (hit < 0) return null
-  const el = kids[hit]!
-  const gAttr = el.getAttribute('data-orca-gidx')
-  const groupIndex = gAttr !== null && gAttr !== '' && Number.isFinite(Number(gAttr)) ? Number(gAttr) : null
+  const items: AnchorItem[] = []
+  for (let i = hit; i < n && items.length < 6; i++) {
+    const el = kids[i]!
+    if (isTransientAnchor(el)) continue
+    const r = el.getBoundingClientRect()
+    if (r.height <= 0) continue
+    if (items.length > 0 && r.top > scBottom + 200) break
+    const gAttr = el.getAttribute('data-orca-gidx')
+    const groupIndex = gAttr !== null && gAttr !== '' && Number.isFinite(Number(gAttr)) ? Number(gAttr) : null
+    items.push({
+      el,
+      key: el.getAttribute('data-orca-key'),
+      y: r.top - scTop,
+      groupIndex,
+      textSig: anchorTextSig(el),
+    })
+  }
+  if (items.length === 0) return null
   return {
-    el,
-    key: el.getAttribute('data-orca-key'),
-    y: el.getBoundingClientRect().top - scTop,
+    items,
     scrollTop: sc.scrollTop,
     scrollHeight: sc.scrollHeight,
-    groupIndex,
   }
 }
 
@@ -218,6 +259,9 @@ interface RenderBlockProps {
   onReplyMessage?: (m: { id: string; text: string }) => void
   onToggleTurn: (turn: number) => void
   onOpenFile?: (target: FileOpenRequest) => void
+  cwd?: string
+  knownPaths?: readonly string[]
+  fileMentions?: MarkdownFileMentions
   onOpenSubagent?: (id: string) => void
   onOpenDiff?: (path?: string) => void
   onOpenTerminal?: () => void
@@ -228,7 +272,7 @@ interface RenderBlockProps {
 
 const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   const t = useT()
-  const { b, headerTurn, turnMeta, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
+  const { b, headerTurn, turnMeta, foldable, collapsed, tailId, chiefSession, running, canResult, onResult, onForkMessage, onReplyMessage, onToggleTurn, onOpenFile, cwd, knownPaths, fileMentions, onOpenSubagent, onOpenDiff, onOpenTerminal, onOpenUrl, sessions, go } = p
 
   const header = headerTurn !== undefined && turnMeta !== undefined ? (
     <TurnHeader turn={headerTurn} meta={turnMeta} foldable={foldable} open={!collapsed} onToggle={() => onToggleTurn(headerTurn)} />
@@ -236,7 +280,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
 
   if (b.k === 'proc') {
     return (
-      <div className="cx-process-seat" data-orca-key={b.key}>
+      <div className="cx-process-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
         {header}
         {!collapsed && (
           <ProcessGroup
@@ -258,18 +302,18 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     case 'doc': return null
     case 'hub':
       return header ? (
-        <div className="cx-process-seat" data-orca-key={b.key}>
+        <div className="cx-process-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
           <HubRow n={n} sessions={sessions} go={go} />
         </div>
       ) : (
-        <HubRow n={n} sessions={sessions} go={go} />
+        <HubRow n={n} sessions={sessions} go={go} anchorKey={b.key} groupIndex={p.groupIndex} />
       )
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} />
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} onOpenUrl={onOpenUrl} />
     case 'assistant': {
       const isTail = tailId === n.id
       return (
-        <div className="cx-response-seat" data-orca-key={b.key}>
+        <div className="cx-response-seat" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           {header}
           {(!collapsed || isTail) && (
             <AssistantMsg
@@ -281,6 +325,10 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
               onResult={onResult}
               onForkMessage={onForkMessage}
               onReply={onReplyMessage}
+              onOpenFile={onOpenFile}
+              cwd={cwd}
+              knownPaths={knownPaths}
+              fileMentions={fileMentions}
               go={go}
             />
           )}
@@ -289,13 +337,13 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
     }
     case 'approval':
       if (n.state !== 'pending') {
-        return <div className="cx-step"><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div>{n.reply && <p className="cx-approval-reply"><span className="faint">{t('cx.approval.yourReply')}</span>{n.reply}</p>}</div>
+        return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line"><Check size={14} aria-hidden /><span className="cx-mono clamp-1">{n.action}</span><span className="faint">{t(`cx.approval.${n.state}`)}</span></div>{n.reply && <p className="cx-approval-reply"><span className="faint">{t('cx.approval.yourReply')}</span>{n.reply}</p>}</div>
       }
-      return <div className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
+      return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint" data-decision-pending={n.id}><ShieldQuestion size={14} aria-hidden />{n.requestKind === 'unknown' ? t('cx.decision.inline.unknown') : t('cx.decision.inline.approval')}</div></div>
     case 'question':
       if (n.answers) {
         return (
-          <div className="cx-question-record">
+          <div className="cx-question-record" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
             <OrcaDisclosureRow icon={<span className="orca-icon-pill is-edit" aria-hidden><StateDot state="done" /></span>} title={t('cx.question.completed')} open expandable={false} onToggle={() => {}}>
               {n.questions.map((q) => (
                 <div className="cx-question-reply" key={q.id}>
@@ -307,21 +355,21 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
           </div>
         )
       }
-      if (n.expired) return <div className="cx-step"><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
-      return <div className="cx-step"><div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
+      if (n.expired) return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint"><X size={14} aria-hidden />{t('cx.question.expired')}</div></div>
+      return <div className="cx-step" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><div className="chat-line faint" data-decision-pending={n.id}><CircleHelp size={14} aria-hidden />{t('cx.decision.inline.question')}</div></div>
     case 'compaction':
-      return <div className="cx-divider"><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
+      return <div className="cx-divider" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><span>{n.status === 'started' ? t('cx.compact.running') : n.status === 'done' ? t('cx.compact.done') : t('cx.compact.failed')}</span></div>
     case 'retry':
-      return <div className="cx-notice" role="status"><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` · ${n.reason}` : ''}</div>
+      return <div className="cx-notice" role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{t('cx.retry', { n: n.attempt })}{n.maxAttempts ? ` / ${n.maxAttempts}` : ''}{n.reason ? ` · ${n.reason}` : ''}</div>
     case 'info':
-      return <div className="chat-line faint cx-runtime-info">{n.goal ? t('cx.goal', { goal: goalText(n.goal) }) : [n.model, n.effort, n.serviceTier].filter(Boolean).join(' · ')}</div>
+      return <div className="chat-line faint cx-runtime-info" data-orca-key={b.key} data-orca-gidx={p.groupIndex}>{n.goal ? t('cx.goal', { goal: goalText(n.goal) }) : [n.model, n.effort, n.serviceTier].filter(Boolean).join(' · ')}</div>
     case 'input':
-      return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status"><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
+      return <div className={cx('cx-notice', (n.state === 'dropped' || n.state === 'withdrawn') && 'is-error')} role="status" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{t(`cx.input.${n.state}`)}{n.reason ? ` · ${n.reason}` : ''}</div>
     case 'session':
-      return <div className="cx-divider"><span>{t(`cx.session.${n.state}`)}</span></div>
+      return <div className="cx-divider" data-orca-key={b.key} data-orca-gidx={p.groupIndex}><span>{t(`cx.session.${n.state}`)}</span></div>
     case 'command':
       return (
-        <div className={cx('cx-cmd-result', !n.ok && 'is-error')} role={n.ok ? 'status' : 'alert'}>
+        <div className={cx('cx-cmd-result', !n.ok && 'is-error')} role={n.ok ? 'status' : 'alert'} data-orca-key={b.key} data-orca-gidx={p.groupIndex}>
           <code>/{n.command}{n.args ? ` ${n.args}` : ''}</code>
           {(n.error || n.output) && <span>{n.error ?? n.output}</span>}
         </div>
@@ -332,13 +380,13 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
         : n.tone === 'overflow' ? t('cx.notice.overflow')
           : friendly ? t(friendly)
             : n.text || (n.tone === 'warn' ? t('cx.notice.warn') : n.tone === 'info' ? t('cx.notice.info') : t('cx.notice.error'))
-      return <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')}><AlertCircle size={14} aria-hidden />{label}</div>
+      return <div className={cx('cx-notice', n.tone === 'error' && !friendly && 'is-error')} data-orca-key={b.key} data-orca-gidx={p.groupIndex}><AlertCircle size={14} aria-hidden />{label}</div>
     }
     case 'unknown':
-      return <UnknownRow name={n.name} />
+      return <UnknownRow name={n.name} anchorKey={b.key} groupIndex={p.groupIndex} />
     default: {
       const raw = n as unknown as { name?: string }
-      return <UnknownRow name={raw.name ?? 'event'} />
+      return <UnknownRow name={raw.name ?? 'event'} anchorKey={b.key} groupIndex={p.groupIndex} />
     }
   }
 }, (a, b) =>
@@ -358,6 +406,8 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
   && a.onReplyMessage === b.onReplyMessage
   && a.onToggleTurn === b.onToggleTurn
   && a.onOpenFile === b.onOpenFile
+  && a.cwd === b.cwd
+  && a.fileMentions === b.fileMentions
   && a.onOpenSubagent === b.onOpenSubagent
   && a.onOpenDiff === b.onOpenDiff
   && a.onOpenTerminal === b.onOpenTerminal
@@ -380,8 +430,10 @@ export interface OrcaTranscriptProps {
   go: PageProps['go']
   empty: ReactNode
   loading: ReactNode
-  /** Click-path hook: a file path inside a tool row opens the inspector's Files tab. */
+  /** Click-path hook: a file path inside a tool row or chat citation opens the inspector's Files tab. */
   onOpenFile?: (target: FileOpenRequest) => void
+  /** Session working directory used to resolve relative file citations in chat messages. */
+  cwd?: string
   /** Deep-link from a subagent card/tool row into that subagent's lane in the right Orca workbench. */
   onOpenSubagent?: (id: string) => void
   /** Deep-link from a diff badge or rollup into the right Orca workbench Changes tab. */
@@ -421,6 +473,7 @@ export function OrcaTranscript({
   loadingHistory = false,
   onLoadOlder,
   onOpenFile,
+  cwd,
   onOpenSubagent,
   onOpenDiff,
   onOpenTerminal,
@@ -443,7 +496,9 @@ export function OrcaTranscript({
   const prevCount = useRef(nodes.length)
   const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
   const prevLastId = useRef<string | undefined>(nodes[nodes.length - 1]?.id)
-  const prevFirstGroupKey = useRef<string | null>(null)
+  const prevHeadKeys = useRef<string[]>([])
+  const prevGroupCount = useRef(0)
+  const prevLastGroupKey = useRef<string | null>(null)
   const prevLoadingHistory = useRef(loadingHistory)
   const lastOlderLoad = useRef(0)
   /** Re-arm guard so a single top hit cannot chain-load multiple older blocks without leaving the top or gesturing up again. */
@@ -525,7 +580,7 @@ export function OrcaTranscript({
     for (const b of blocks) {
       const list = b.k === 'proc' ? b.nodes : [b.n]
       for (const node of list) {
-        if (!('turn' in node) || seen.has(node.turn)) continue
+        if (node.k === 'hub' || !('turn' in node) || seen.has(node.turn)) continue
         const meta = turns[node.turn]
         const isPendingActive = showPendingHeader && pendingTurn !== undefined && node.turn === pendingTurn
         if (meta === undefined || (!meta.endedAt && !running && !isPendingActive)) continue
@@ -542,7 +597,7 @@ export function OrcaTranscript({
     if (!chiefSession) return blocks.map((b) => [b])
     const out: Block[][] = []
     for (const b of blocks) {
-      const isUser = b.k === 'node' && b.n.k === 'user'
+      const isStandalone = b.k === 'node' && (b.n.k === 'user' || b.n.k === 'hub' || b.n.k === 'compaction' || b.n.k === 'session')
       const turn = turnOfBlock(b)
       const last = out[out.length - 1]
       const lastTurn = last !== undefined ? turnOfBlock(last[0]!) : undefined
@@ -559,7 +614,7 @@ export function OrcaTranscript({
         const curAt = blockTimeRange(b)?.start
         if (prevAt !== undefined && curAt !== undefined && isTimeBreak(prevAt, curAt)) splitTurnless = true
       }
-      if (!isUser && !splitTurnless && last !== undefined && lastTurn !== undefined && (turn === undefined || lastTurn === turn)) {
+      if (!isStandalone && !splitTurnless && last !== undefined && lastTurn !== undefined && (turn === undefined || lastTurn === turn)) {
         last.push(b)
       } else {
         out.push([b])
@@ -653,10 +708,18 @@ export function OrcaTranscript({
     const sc = scroller.current
     const inn = inner.current
     if (!sc || !inn || stick.current) { view.current = null; return }
-    view.current = findTopVisibleChild(sc, inn)
+    view.current = findVisibleAnchors(sc, inn)
+  }, [])
+
+  const cancelSnapBack = useCallback(() => {
+    if (snapBackFrame.current) {
+      cancelAnimationFrame(snapBackFrame.current)
+      snapBackFrame.current = 0
+    }
   }, [])
 
   const toBottom = useCallback((smooth = false) => {
+    cancelSnapBack()
     const el = scroller.current
     if (!el) return
     const target = Math.max(0, el.scrollHeight - el.clientHeight)
@@ -671,7 +734,7 @@ export function OrcaTranscript({
     topLoadArmed.current = true
     setAway(false)
     setFresh(0)
-  }, [progMarks])
+  }, [cancelSnapBack, progMarks])
 
   const loadOlderNow = useCallback(() => {
     lastOlderLoad.current = Date.now()
@@ -681,6 +744,7 @@ export function OrcaTranscript({
   }, [onLoadOlder, remember])
 
   const onWheel = useCallback((e: ReactWheelEvent<HTMLDivElement>) => {
+    cancelSnapBack()
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'wheel', deltaY: e.deltaY, zoom: e.ctrlKey }, geometryOf(el))) {
@@ -689,8 +753,12 @@ export function OrcaTranscript({
     }
     if (e.deltaY < 0 && !loadingHistory && Date.now() - lastOlderLoad.current > 600) {
       topLoadArmed.current = true
+      if (el.scrollHeight <= el.clientHeight + 4 && hasMoreHistory && onLoadOlder !== undefined) {
+        stick.current = false
+        loadOlderNow()
+      }
     }
-  }, [loadingHistory])
+  }, [cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
 
   const onTouchStart = useCallback(() => {
     touchActive.current = true
@@ -710,6 +778,7 @@ export function OrcaTranscript({
   }, [])
 
   const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    cancelSnapBack()
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'key', key: e.key, shift: e.shiftKey }, geometryOf(el))) {
@@ -718,8 +787,12 @@ export function OrcaTranscript({
     }
     if ((e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') && !loadingHistory && Date.now() - lastOlderLoad.current > 600) {
       topLoadArmed.current = true
+      if (el.scrollHeight <= el.clientHeight + 4 && hasMoreHistory && onLoadOlder !== undefined) {
+        stick.current = false
+        loadOlderNow()
+      }
     }
-  }, [loadingHistory])
+  }, [cancelSnapBack, hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder])
 
   const railItemsRef = useRef(railItems); railItemsRef.current = railItems
 
@@ -747,7 +820,7 @@ export function OrcaTranscript({
     const showJump = shouldShowJumpToLatest(stick.current, geo)
     setAway(showJump)
     if (stick.current) setFresh(0)
-    if (el.scrollTop > 48) topLoadArmed.current = true
+    if (!loadingHistory && el.scrollTop > 48) topLoadArmed.current = true
     remember()
 
     // Wake right-edge rail briefly on reader scroll (desktop >= 2 turns)
@@ -755,7 +828,7 @@ export function OrcaTranscript({
       setRailAwake(true)
       if (railTimer.current !== null) window.clearTimeout(railTimer.current)
       railTimer.current = window.setTimeout(() => { railTimer.current = null; setRailAwake(false) }, 1400)
-      const anchorEl = view.current?.el
+      const anchorEl = view.current?.items[0]?.el
       const gIdxAttr = anchorEl?.getAttribute('data-orca-gidx')
       if (gIdxAttr !== null && gIdxAttr !== undefined) {
         const gIdx = Number(gIdxAttr)
@@ -776,10 +849,11 @@ export function OrcaTranscript({
 
   useEffect(() => () => {
     if (railTimer.current !== null) window.clearTimeout(railTimer.current)
-    if (snapBackFrame.current) cancelAnimationFrame(snapBackFrame.current)
-  }, [])
+    cancelSnapBack()
+  }, [cancelSnapBack])
 
   const onSelectRail = useCallback((item: RailTurnItem) => {
+    cancelSnapBack()
     const sc = scroller.current
     if (!sc) return
     stick.current = false
@@ -790,7 +864,7 @@ export function OrcaTranscript({
     }
     const target = sc.querySelector(`[data-orca-gidx="${item.groupIndex}"]`)
     if (target) target.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-  }, [useVirtual, virtualizer])
+  }, [cancelSnapBack, useVirtual, virtualizer])
 
   // Land at tail ONCE per mounted conversation
   const landed = useRef(false)
@@ -798,81 +872,143 @@ export function OrcaTranscript({
     if (!landed.current && !loading && nodes.length > 0) { landed.current = true; toBottom() }
   }, [loading, nodes.length, toBottom])
 
-  // Anchor compensation ONLY on layout-changing commits (history prepend / loading spinner / nodes change) when detached.
-  // Uses a 3-tier strategy so prepends NEVER leave the reader stranded at `scrollTop = 0`:
-  //   1) exact remembered DOM node delta (when still mounted and visible),
-  //   2) re-located DOM node via stable `data-orca-key` (when re-folded into a fresh DOM node),
-  //   3) virtualizer offset / `scrollHeight` delta fallback (when mid-turn key merges or virtual overscan unmounted the node).
+  // Anchor compensation ONLY on layout-changing commits when detached.
+  // Uses a multi-anchor 3-tier strategy so prepends NEVER leave the reader stranded at `scrollTop = 0`:
+  //   1) exact remembered DOM node delta across up to 6 visible anchors (guarded against React key-reuse swaps),
+  //   2) re-located DOM node via stable `data-orca-key`,
+  //   3) `scrollHeight` delta / virtualizer index fallback (triggered on ANY prepend signal, even if index 0's key merged).
   useLayoutEffect(() => {
     const sc = scroller.current
     const inn = inner.current
-    const curFirstKey = renderGroups[0]?.[0]?.key ?? null
-    const oldFirstKey = prevFirstGroupKey.current
+    const curHeadKeys = renderGroups.slice(0, 6).map((g) => g[0]?.key ?? '')
+    const curLastKey = renderGroups.length > 0 ? (renderGroups[renderGroups.length - 1]![0]?.key ?? null) : null
+    const oldHeadKeys = prevHeadKeys.current
+    const oldCount = prevGroupCount.current
+    const oldLastKey = prevLastGroupKey.current
+
     let prependedCount = 0
-    if (oldFirstKey !== null && curFirstKey !== null && curFirstKey !== oldFirstKey) {
-      const idx = renderGroups.findIndex((g) => g[0]?.key === oldFirstKey)
-      if (idx > 0) prependedCount = idx
+    if (oldHeadKeys.length > 0 && renderGroups.length > 0) {
+      for (let k = 0; k < oldHeadKeys.length; k++) {
+        const oldKey = oldHeadKeys[k]
+        if (!oldKey) continue
+        const idx = renderGroups.findIndex((g) => g.some((b) => b.key === oldKey))
+        if (idx > k) {
+          prependedCount = idx - k
+          break
+        }
+        if (idx === k) break
+      }
     }
     const loadJustFinished = prevLoadingHistory.current && !loadingHistory
-    prevFirstGroupKey.current = curFirstKey
+    const tailPreservedGrowth = oldCount > 0 && renderGroups.length > oldCount && oldLastKey !== null && curLastKey === oldLastKey
+    const didPrepend = prependedCount > 0 || tailPreservedGrowth || (loadJustFinished && renderGroups.length > oldCount)
+
+    prevHeadKeys.current = curHeadKeys
+    prevGroupCount.current = renderGroups.length
+    prevLastGroupKey.current = curLastKey
     prevLoadingHistory.current = loadingHistory
 
-    if (prependedCount > 0 || loadJustFinished) {
+    if (didPrepend || loadJustFinished) {
       lastOlderLoad.current = Date.now()
     }
 
     const v = view.current
     if (!sc || !inn || !v || stick.current) return
 
+    const scTop = sc.getBoundingClientRect().top
+    const heightGrowth = sc.scrollHeight - v.scrollHeight
+    let matchedAnchor = false
     let nextTop: number | null = null
-    if (v.el && sc.contains(v.el) && v.el.getBoundingClientRect().height > 0) {
-      const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
-      if (Math.abs(delta) > 0.5) nextTop = Math.max(0, sc.scrollTop + delta)
-    } else if (v.key) {
-      const matched = inn.querySelector(`[data-orca-key="${escapeAttrValue(v.key)}"]`)
-      if (matched && matched.getBoundingClientRect().height > 0) {
-        const delta = (matched.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
-        if (Math.abs(delta) > 0.5) nextTop = Math.max(0, sc.scrollTop + delta)
-      }
-    }
+    let usedVirtualFallback = false
 
-    if (nextTop === null && prependedCount > 0) {
-      if (useVirtual) {
-        const targetIdx = (v.groupIndex ?? 0) + prependedCount
+    if (useVirtual) {
+      // In virtualized mode, `@tanstack/react-virtual` (`anchorTo: 'end'`) owns BOTH the initial prepend shift in
+      // `_willUpdate()` AND async overscan `ResizeObserver` / `measureElement` size adjustments. Writing `sc.scrollTop`
+      // on top of an already-anchored virtualizer causes double adjustment when overscan rows finish measuring!
+      // Only intervene if the virtualizer missed the anchor completely (e.g., index-0 key merged and left us at <= 32).
+      if (didPrepend && sc.scrollTop <= 32) {
+        const firstIndexed = v.items.find((x) => x.groupIndex !== null)
+        const shift = prependedCount > 0 ? prependedCount : Math.max(1, renderGroups.length - oldCount)
+        const targetIdx = Math.min(renderGroups.length - 1, (firstIndexed?.groupIndex ?? 0) + shift)
         const offsetInfo = virtualizer.getOffsetForIndex(targetIdx, 'start')
-        const estimated = offsetInfo ? offsetInfo[0] : (prependedCount * 96)
-        nextTop = Math.max(0, estimated - v.y)
-      } else {
-        const heightDelta = sc.scrollHeight - v.scrollHeight
-        if (heightDelta > 0.5) nextTop = Math.max(0, v.scrollTop + heightDelta)
+        const estimated = offsetInfo ? offsetInfo[0] : (shift * 96)
+        nextTop = Math.max(0, estimated - (firstIndexed?.y ?? 0))
+        usedVirtualFallback = true
+      } else if (Math.abs(sc.scrollTop - v.scrollTop) > 0.5) {
+        progMarks.mark(sc.scrollTop)
+      }
+    } else {
+      for (const item of v.items) {
+        let el: Element | null = null
+        if (sc.contains(item.el) && item.el.getBoundingClientRect().height > 0) {
+          const d = (item.el.getBoundingClientRect().top - scTop) - item.y
+          // Guard against React reusing an index-0 DOM node in place when an older duplicate key takes over index 0.
+          const looksReused = heightGrowth > 40 && Math.abs(d) < 1 && !sameAnchorContent(item.el, item.textSig)
+          if (!looksReused) el = item.el
+        }
+        if (!el && item.key) {
+          const candidate = findDirectAnchorByKey(inn, item.key)
+          if (candidate && candidate.getBoundingClientRect().height > 0) {
+            const d = (candidate.getBoundingClientRect().top - scTop) - item.y
+            const looksReused = heightGrowth > 40 && Math.abs(d) < 1 && !sameAnchorContent(candidate, item.textSig)
+            if (!looksReused) el = candidate
+          }
+        }
+        if (el) {
+          matchedAnchor = true
+          const delta = (el.getBoundingClientRect().top - scTop) - item.y
+          if (Math.abs(delta) > 0.5) nextTop = Math.max(0, sc.scrollTop + delta)
+          break
+        }
+      }
+
+      if (!matchedAnchor && didPrepend && heightGrowth > 0.5) {
+        nextTop = Math.max(0, v.scrollTop + heightGrowth)
       }
     }
 
     if (nextTop !== null && Math.abs(nextTop - sc.scrollTop) > 0.5) {
       progMarks.mark(nextTop)
       sc.scrollTop = nextTop
-      if (useVirtual) virtualizer.scrollToOffset(nextTop, { align: 'start', behavior: 'auto' })
-      // Mobile WebKit/WKWebView momentum can overwrite a synchronous `scrollTop` write back to `0` on the
-      // next compositor frame right after a top-edge fling; restore once if it snapped back to <= 32.
-      if (prependedCount > 0 && nextTop > 32) {
-        const restoredTop = nextTop
-        if (snapBackFrame.current) cancelAnimationFrame(snapBackFrame.current)
-        snapBackFrame.current = requestAnimationFrame(() => {
-          snapBackFrame.current = 0
-          const el = scroller.current
-          if (!el || stick.current || touchActive.current) return
-          if (el.scrollTop <= 32 && restoredTop - el.scrollTop > 24) {
-            progMarks.mark(restoredTop)
-            el.scrollTop = restoredTop
-            if (useVirtual) virtualizer.scrollToOffset(restoredTop, { align: 'start', behavior: 'auto' })
-            remember()
-          }
-        })
+      if (useVirtual && usedVirtualFallback) {
+        virtualizer.scrollToOffset(nextTop, { align: 'start', behavior: 'auto' })
       }
     }
-    if (sc.scrollTop > 48) topLoadArmed.current = true
+
+    const finalTop = sc.scrollTop
+    // Mobile WebKit/WKWebView & Android WebView momentum can overwrite a synchronous `scrollTop` write back to `0`
+    // across several compositor frames after a top-edge fling; monitor up to 12 frames (~200ms) and restore if snapped.
+    if (didPrepend && finalTop > 32) {
+      cancelSnapBack()
+      const restoredTop = finalTop
+      let framesLeft = 12
+      let stableFrames = 0
+      const watchSnapBack = () => {
+        snapBackFrame.current = 0
+        const el = scroller.current
+        if (!el || stick.current || framesLeft <= 0) return
+        framesLeft--
+        if (!touchActive.current) {
+          if (el.scrollTop <= 32 && restoredTop - el.scrollTop > 24) {
+            stableFrames = 0
+            progMarks.mark(restoredTop)
+            el.scrollTop = restoredTop
+            remember()
+          } else if (el.scrollTop > restoredTop + 8) {
+            return
+          } else if (Math.abs(el.scrollTop - restoredTop) <= 4) {
+            stableFrames++
+            if (stableFrames >= 3) return
+          }
+        }
+        if (framesLeft > 0) snapBackFrame.current = requestAnimationFrame(watchSnapBack)
+      }
+      snapBackFrame.current = requestAnimationFrame(watchSnapBack)
+    }
+
+    if (!loadingHistory && sc.scrollTop > 48) topLoadArmed.current = true
     remember()
-  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, progMarks, remember, useVirtual, virtualizer])
+  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, cancelSnapBack, progMarks, remember, useVirtual, virtualizer])
 
   // Content height growth (streaming tokens, image load, above-viewport child disclosure toggle)
   useEffect(() => {
@@ -890,23 +1026,31 @@ export function OrcaTranscript({
             }
           })
         }
-      } else {
-        // Detached reader: if a child disclosure row ABOVE the viewport expanded/collapsed, restore anchor synchronously!
+      } else if (!useVirtual) {
+        // Detached non-virtual reader: if a child disclosure row / image ABOVE the viewport resized, restore anchor
+        // synchronously and refresh `view.current`. (In virtualized mode, `@tanstack/react-virtual`'s per-row
+        // ResizeObserver owns above-viewport size adjustments so we must not double-adjust here.)
         const sc = scroller.current
         const v = view.current
-        if (sc && v && v.el && sc.contains(v.el) && v.el.getBoundingClientRect().height > 0) {
-          const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
-          if (Math.abs(delta) > 0.5) {
-            const nextTop = sc.scrollTop + delta
-            progMarks.mark(nextTop)
-            sc.scrollTop = nextTop
+        if (!sc || !v) return
+        const scTop = sc.getBoundingClientRect().top
+        for (const item of v.items) {
+          if (sc.contains(item.el) && item.el.getBoundingClientRect().height > 0) {
+            const delta = (item.el.getBoundingClientRect().top - scTop) - item.y
+            if (Math.abs(delta) > 0.5) {
+              const nextTop = Math.max(0, sc.scrollTop + delta)
+              progMarks.mark(nextTop)
+              sc.scrollTop = nextTop
+              remember()
+            }
+            break
           }
         }
       }
     })
     ro.observe(el)
     return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame) }
-  }, [showMessages, progMarks])
+  }, [showMessages, progMarks, remember, useVirtual])
 
   // Viewport shrink (phone keyboard opening, the composer growing a line): move the messages up with it, like a
   // messenger — the bottom edge of what you were reading stays just above the composer. At the end: stay at the end.
@@ -933,6 +1077,7 @@ export function OrcaTranscript({
     const last = nodes[nodes.length - 1]
     const lastId = last?.id
     const prepended = firstId !== prevFirstId.current
+      || (nodes.length > prevCount.current && prevLastId.current !== undefined && lastId === prevLastId.current)
     const newTailUser = last?.k === 'user' && last.from === 'you' && lastId !== prevLastId.current
     if (!prepended && nodes.length > prevCount.current && !stick.current) {
       setFresh((f) => f + nodes.length - prevCount.current)
@@ -953,6 +1098,59 @@ export function OrcaTranscript({
     walk(nodes)
     return m
   }, [nodes])
+
+  // Collect every file path touched in tool calls / diffs so relative or bare citations in chat resolve accurately.
+  const knownPaths = useMemo(() => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const add = (p: string | undefined) => {
+      const clean = p?.trim()
+      if (!clean || seen.has(clean)) return
+      seen.add(clean)
+      out.push(clean)
+    }
+    const walk = (list: readonly TNode[]) => {
+      for (const x of list) {
+        if (x.k === 'agent') { walk(x.nodes); continue }
+        if (x.k !== 'tool') continue
+        for (const p of toolFilePaths(x.input, x.locations)) add(p)
+        add(commandFilePath(x.input))
+        for (const d of toolDiffs(x)) add(d.path)
+      }
+    }
+    walk(nodes)
+    return out
+  }, [nodes])
+
+  const openFileRef = useRef(onOpenFile); openFileRef.current = onOpenFile
+  const openUrlRef = useRef(onOpenUrl); openUrlRef.current = onOpenUrl
+  const cwdRef = useRef(cwd); cwdRef.current = cwd
+  const knownPathsRef = useRef(knownPaths); knownPathsRef.current = knownPaths
+
+  const handleMarkdownOpenFile = useMemo(() => {
+    if (!onOpenFile) return undefined
+    return (rawPath: string, options?: { line?: number }) => {
+      const resolved = resolveChatFilePath(rawPath, { cwd: cwdRef.current, knownPaths: knownPathsRef.current })
+      const line = options?.line ?? resolved.line
+      openFileRef.current?.({ path: resolved.path, ...(line !== undefined ? { line } : {}) })
+    }
+  }, [Boolean(onOpenFile)]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleMarkdownExternalLink = useMemo(() => {
+    if (!onOpenUrl) return undefined
+    return (url: string) => {
+      openUrlRef.current?.(url)
+    }
+  }, [Boolean(onOpenUrl)]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const fileMentions = useMemo(() => {
+    if (!onOpenFile) return undefined
+    return createChatFileMentions({
+      cwd,
+      knownPaths,
+      onOpenFile: (req) => openFileRef.current?.(req),
+    })
+  }, [Boolean(onOpenFile), cwd, knownPaths.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const renderGroupContent = (group: Block[], gi: number) =>
     group.map((b) => {
@@ -980,6 +1178,9 @@ export function OrcaTranscript({
           onReplyMessage={onReplyMessage}
           onToggleTurn={toggleTurn}
           onOpenFile={onOpenFile}
+          cwd={cwd}
+          knownPaths={knownPaths}
+          fileMentions={fileMentions}
           onOpenSubagent={onOpenSubagent}
           onOpenDiff={onOpenDiff}
           onOpenTerminal={onOpenTerminal}
@@ -1003,16 +1204,6 @@ export function OrcaTranscript({
 
   const renderMessageItems = (): ReactNode[] => {
     const items: ReactNode[] = []
-    if (loadingHistory) {
-      items.push(
-        <div key="__history" className="cx-history" role="status">
-          <span className="cx-history-loading">
-            <Loader2 size={14} className="cx-spin" aria-hidden />
-            {t('cx.history.loading')}
-          </span>
-        </div>,
-      )
-    }
     let placedPendingHeader = false
     if (useVirtual) {
       if (topSpacerPx > 0) items.push(<div key="__vtop" className="cx-vspacer" style={{ height: topSpacerPx }} aria-hidden />)
@@ -1073,36 +1264,46 @@ export function OrcaTranscript({
   }
 
   return (
-    <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
-      <SubagentNames.Provider value={subagentNames}>
-        <div className="cx-scroll-wrap">
-          <div
-            className="chat-scroll"
-            ref={scroller}
-            onScroll={onScroll}
-            onWheel={onWheel}
-            onTouchStart={onTouchStart}
-            onTouchEnd={onTouchEnd}
-            onTouchCancel={onTouchEnd}
-            onKeyDown={onKeyDown}
-            role="log"
-            aria-live="off"
-            aria-busy={running}
-            aria-label={t('chat.log')}
-            tabIndex={-1}
-          >
-            {!showMessages ? (
-              loading || empty
-            ) : (
-              <div className="chat-msgs" ref={inner} data-lang={lang}>
-                {renderMessageItems()}
+    <MarkdownDelegateProvider openFile={handleMarkdownOpenFile} openExternalLink={handleMarkdownExternalLink}>
+      <ProjectTranscriptContext.Provider value={projectEnv ?? null}>
+        <SubagentNames.Provider value={subagentNames}>
+          <div className="cx-scroll-wrap">
+            {loadingHistory && (
+              <div className="cx-history" role="status">
+                <span className="cx-history-loading">
+                  <Loader2 size={14} className="cx-spin" aria-hidden />
+                  {t('cx.history.loading')}
+                </span>
               </div>
             )}
+            <div
+              className="chat-scroll"
+              ref={scroller}
+              onScroll={onScroll}
+              onWheel={onWheel}
+              onTouchStart={onTouchStart}
+              onTouchEnd={onTouchEnd}
+              onTouchCancel={onTouchEnd}
+              onKeyDown={onKeyDown}
+              role="log"
+              aria-live="off"
+              aria-busy={running}
+              aria-label={t('chat.log')}
+              tabIndex={-1}
+            >
+              {!showMessages ? (
+                loading || empty
+              ) : (
+                <div className={cx('chat-msgs', useVirtual && 'is-virtual')} ref={inner} data-lang={lang}>
+                  {renderMessageItems()}
+                </div>
+              )}
+            </div>
+            <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
+            <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
           </div>
-          <OrcaMessageRail items={railItems} activeId={activeRailId} awake={railAwake} onSelect={onSelectRail} />
-          <OrcaJumpToLatest visible={away} unreadCount={fresh} onJump={() => toBottom(true)} />
-        </div>
-      </SubagentNames.Provider>
-    </ProjectTranscriptContext.Provider>
+        </SubagentNames.Provider>
+      </ProjectTranscriptContext.Provider>
+    </MarkdownDelegateProvider>
   )
 }

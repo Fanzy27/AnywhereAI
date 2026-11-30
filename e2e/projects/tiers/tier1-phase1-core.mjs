@@ -1105,7 +1105,7 @@ export function registerTests(registry) {
     id: 't1-f07-01',
     tier: 1,
     feature: 7,
-    name: 'POST /api/v1/chief/project-bot issues aat_ token & exact 14 PROJECT_BOT_TOOLS',
+    name: 'POST /api/v1/chief/project-bot issues aat_ token & exact 16 PROJECT_BOT_TOOLS',
     tags: ['phase1', 'm1', 'f07'],
     async run({ makeEnv, assert }) {
       const env = await makeEnv({ devices: 1 })
@@ -1384,7 +1384,7 @@ export function registerTests(registry) {
     id: 't1-f09-01',
     tier: 1,
     feature: 9,
-    name: 'Project Bot MCP tools/list exposes exact 14 PROJECT_BOT_TOOLS and hides Chief-only tools',
+    name: 'Project Bot MCP tools/list exposes exact 16 PROJECT_BOT_TOOLS and hides Chief-only tools',
     tags: ['phase1', 'm3', 'f09', 'mcp'],
     async run({ makeEnv, assert }) {
       const env = await makeEnv({ devices: 1 })

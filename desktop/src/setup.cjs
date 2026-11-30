@@ -262,6 +262,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
           {
             ".html": "text/html",
             ".js": "text/javascript",
+            ".mjs": "text/javascript",
             ".css": "text/css",
             ".svg": "image/svg+xml",
             ".png": "image/png",
@@ -271,6 +272,7 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
             ".woff": "font/woff",
             ".woff2": "font/woff2",
             ".ttf": "font/ttf",
+            ".wasm": "application/wasm",
             ".json": "application/json",
             ".webmanifest": "application/manifest+json",
           }[path.extname(dest).toLowerCase()] ?? "application/octet-stream";

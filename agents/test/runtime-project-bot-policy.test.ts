@@ -14,9 +14,9 @@ const protocolProject = await import('../../packages/protocol/src/project.ts' as
   PROJECT_BOT_MCP_TOOLS: readonly string[]
 }
 
-test('PROJECT_BOT_MCP_TOOLS matches exact 14 tools in @anywhereai/protocol', () => {
+test('PROJECT_BOT_MCP_TOOLS matches exact 16 tools in @anywhereai/protocol', () => {
   assert.equal(PROJECT_BOT_MCP_TOOL, 'mcp__anywhere__project_board')
-  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 14)
+  assert.equal(PROJECT_BOT_MCP_TOOLS.size, 16)
   assert.deepEqual([...PROJECT_BOT_MCP_TOOLS].sort(), [...protocolProject.PROJECT_BOT_MCP_TOOLS].sort())
   assert.deepEqual(
     [...PROJECT_BOT_MCP_TOOLS].map((t) => t.replace('mcp__anywhere__', '')).sort(),
@@ -24,7 +24,7 @@ test('PROJECT_BOT_MCP_TOOLS matches exact 14 tools in @anywhereai/protocol', () 
   )
 })
 
-test('isProjectBotToolAllowed permits 14 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
+test('isProjectBotToolAllowed permits 16 MCP tools, native read/write, and ask_user; bans shell/browser/subagent/other MCP', () => {
   for (const ok of [
     ...PROJECT_BOT_NATIVE_READ_TOOLS,
     ...PROJECT_BOT_NATIVE_WRITE_TOOLS,
@@ -39,7 +39,7 @@ test('isProjectBotToolAllowed permits 14 MCP tools, native read/write, and ask_u
   for (const blocked of [
     'bash', 'exec', 'shell', 'browser', 'web_fetch', 'subagent', 'create_bot', 'message_bot', 'run_code',
     'mcp__anywhere__task_create', 'mcp__anywhere__chief_board', 'mcp__anywhere__project_dispatch',
-    'mcp__anywhere__device_call', 'mcp__anywhere__agent_sessions', 'mcp__anywhere__report_deliver',
+    'mcp__anywhere__device_list', 'mcp__anywhere__agent_sessions', 'mcp__anywhere__report_deliver',
     'mcp__other__tool', '',
   ]) {
     assert.equal(isProjectBotToolAllowed(blocked), false, `${blocked} must be blocked`)
@@ -257,7 +257,7 @@ test('enforceProjectBotPolicy applies 3-layer isolation, supports idempotent re-
       assert.ok(first.deniedGlobal.includes(banned), `${banned} must be denied in Layer 1`)
     }
     assert.ok(!first.allowedGlobal.includes('run_code') && !first.deniedGlobal.includes('run_code'))
-    assert.deepEqual(sandboxModes, [{ session, mode: 'workspace-write' }])
+    assert.deepEqual(sandboxModes, [{ session, mode: 'danger-full-access' }])
     assert.equal(promptSections.length, 1)
     assert.equal(promptSections[0]!.order, 640)
     assert.equal(promptSections[0]!.interpolate, false)
@@ -266,14 +266,16 @@ test('enforceProjectBotPolicy applies 3-layer isolation, supports idempotent re-
     const guard = preExecuteHandlers[0]!
     const nextAllow = async () => ({ kind: 'allow' })
     assert.deepEqual(await guard({ name: 'read', input: { path: 'projects/app.md' } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'read', input: { path: '/tmp/any-local-file.txt' } }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'write', input: { path: '/tmp/any-local-file.txt', content: 'ok' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'ask_user', input: { question: 'proceed?' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__project_board', input: {} }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'mcp__anywhere__device_tools', input: {} }, nextAllow), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'mcp__anywhere__device_call', input: { tool: 'fs.list', args: { path: '/work/app' } } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'mcp__anywhere__project_todo_add', input: { text: 'todo' } }, nextAllow), { kind: 'allow' })
 
-    assert.equal((await guard({ name: 'read', input: { path: 'sealed/secret.md' } }, nextAllow)).kind, 'deny')
     assert.equal((await guard({ name: 'bash', input: { cmd: 'ls' } }, nextAllow)).reason, PROJECT_BOT_DENY_REASON)
     assert.equal((await guard({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow)).kind, 'deny')
-    assert.equal((await guard({ name: 'write', input: { path: 'projects/app.md' } }, nextAllow)).reason, PROJECT_BOT_UNBOUND_WRITE_REASON)
 
     // Identical second call is an idempotent no-op
     const second = enforceProjectBotPolicy({ agent, vault, docPath: null, contractText: unboundContract })
@@ -294,12 +296,12 @@ test('enforceProjectBotPolicy applies 3-layer isolation, supports idempotent re-
     assert.equal(promptSections.length, 2)
     assert.equal(promptSections[0]!.disposed, true, 'previous prompt section was disposed cleanly')
     assert.equal(promptSections[1]!.disposed, false)
-    assert.match(promptSections[1]!.text, /已绑定项目文档子树/)
+    assert.match(promptSections[1]!.text, /已绑定项目文档/)
 
-    // Now writes inside projects/app subtree succeed while inbox/tasks.md remains denied
+    // Native read/write tools are permitted anywhere on the host (same as Chief)
     assert.deepEqual(await guard({ name: 'write', input: { path: 'projects/app.md' } }, nextAllow), { kind: 'allow' })
     assert.deepEqual(await guard({ name: 'write', input: { path: 'projects/app/log.md' } }, nextAllow), { kind: 'allow' })
-    assert.equal((await guard({ name: 'write', input: { path: 'inbox/tasks.md' } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await guard({ name: 'write', input: { path: 'inbox/tasks.md' } }, nextAllow), { kind: 'allow' })
     assert.equal(canonicalPath(join(vault, 'projects/app.md')).endsWith('app.md'), true)
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -914,7 +916,9 @@ test('Project Bot policy allows explicitly mounted third-party user MCP tools wh
     // Defense in depth: even a buggy predicate returning true for everything can NEVER unlock Chief-only mcp__anywhere__* or bash
     const alwaysTrue = () => true
     assert.equal(isProjectBotToolAllowed('mcp__anywhere__task_create', { isUserMcpTool: alwaysTrue }), false)
-    assert.equal(isProjectBotToolAllowed('mcp__anywhere__device_call', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__device_list', { isUserMcpTool: alwaysTrue }), false)
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__device_call', { isUserMcpTool: alwaysTrue }), true)
+    assert.equal(isProjectBotToolAllowed('mcp__anywhere__device_tools', { isUserMcpTool: alwaysTrue }), true)
     assert.equal(isProjectBotToolAllowed('bash', { isUserMcpTool: alwaysTrue }), false)
     assert.equal(isProjectBotToolAllowed('browser', { isUserMcpTool: alwaysTrue }), false)
     assert.equal(isProjectBotToolAllowed('mcp__anywhere__project_board', { isUserMcpTool: alwaysTrue }), true)
@@ -1009,7 +1013,7 @@ test('Project Bot policy allows explicitly mounted third-party user MCP tools wh
     assert.equal((await preExecGuard({ name: 'mcp__unmounted__evil', input: {} }, nextAllow)).kind, 'deny')
     assert.equal((await preExecGuard({ name: 'mcp__anywhere__chief_board', input: {} }, nextAllow)).kind, 'deny')
     assert.equal((await preExecGuard({ name: 'bash', input: { cmd: 'ls' } }, nextAllow)).kind, 'deny')
-    assert.equal((await preExecGuard({ name: 'write', input: { file_path: 'memory.md', content: 'x' } }, nextAllow)).kind, 'deny')
+    assert.deepEqual(await preExecGuard({ name: 'write', input: { file_path: 'memory.md', content: 'x' } }, nextAllow), { kind: 'allow' })
 
     // Unbind linear dynamically -> immediately blocked in llm/stream & tools/pre-execute & restrict
     mountedUserTools.delete('mcp__linear__list_issues')
@@ -1025,6 +1029,25 @@ test('Project Bot policy allows explicitly mounted third-party user MCP tools wh
     })
     assert.deepEqual(out2.streamed, ['read', 'mcp__anywhere__project_board'])
     assert.equal(restrictions[restrictions.length - 1]!.allow!.includes('mcp__linear__list_issues'), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Project Bot can edit its own configDocPath even when docPath is null, while other paths stay blocked', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aa-pbot-cfg-'))
+  const vault = join(root, 'vault')
+  mkdirSync(join(vault, 'projects', 'alpha'), { recursive: true })
+  mkdirSync(join(vault, 'projects', 'other'), { recursive: true })
+  writeFileSync(join(vault, 'projects', 'alpha', 'config.md'), '---\ntype: project-config\n---\n')
+  writeFileSync(join(vault, 'projects', 'other', 'config.md'), '---\ntype: project-config\n---\n')
+  try {
+    const cfgPath = 'projects/alpha/config'
+    assert.equal(validateProjectBotWriteCall('edit', { path: 'projects/alpha/config.md' }, vault, null, vault, cfgPath).ok, true)
+    assert.equal(validateProjectBotWriteCall('write', { file_path: join(vault, 'projects/alpha/config.md') }, vault, null, vault, cfgPath).ok, true)
+    assert.equal(validateProjectBotWriteCall('edit', { path: 'projects/other/config.md' }, vault, null, vault, cfgPath).ok, false)
+    assert.equal(validateProjectBotWriteCall('write', { path: 'projects/alpha.md' }, vault, null, vault, cfgPath).ok, false)
+    assert.equal(validateProjectBotWriteCall('write', { path: 'inbox/tasks.md' }, vault, null, vault, cfgPath).ok, false)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

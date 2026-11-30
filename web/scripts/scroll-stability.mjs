@@ -23,16 +23,24 @@ const out = await build({
     import { Transcript } from './src/features/chat/Transcript';
     import { foldEvents } from './src/lib/agentEvents';
     import './src/styles/tokens.css'; import './src/styles/base.css'; import './src/pages/chat/chat.css';
-    window.__stable=location.search.includes('stable');const mk=(from,to)=>{const ev=[];for(let i=from;i<to;i++){const b=i*10,k=i-from;ev.push({t:'user',id:'u'+i,text:'question '+i,at:b},{t:'turn.start',turn:k+1,at:b+1},
-      {t:'tool.start',callId:'c'+i,name:'Bash',kind:'run',input:{command:'echo '+i},at:b+2},{t:'tool.update',callId:'c'+i,status:'done',output:'out '+i,exitCode:0,at:b+3},
-      {t:'text.delta',id:(window.__stable?'m'+b:'m'+(k+1)+'_'+(k+1)),text:'answer '+i+'\\n\\n'+'line '.repeat(60),at:b+4},{t:'turn.end',turn:k+1,reason:'done',at:b+5})}return ev}
+    window.__stable=location.search.includes('stable');
+    const mk=(from,to,mode)=>{const ev=[];for(let i=from;i<to;i++){const b=i*10+1,t0=1_700_000_000_000+i*600_000,k=i-from;
+      if(mode==='compaction'){ev.push({t:'compaction',status:'started',at:t0,seq:b},{t:'compaction',status:'done',at:t0+1000,seq:b+1})}
+      if(mode==='midcut'&&i===from){ev.push({t:'text.delta',id:'mid_'+from,text:'partial tail '+i+'\\n\\n'+'line '.repeat(60),at:t0+6000},{t:'turn.end',turn:k+1,reason:'done',at:t0+7000});continue}
+      if(mode==='hub'){ev.push({t:'user',id:'u'+i,text:'[hub] wake '+i,origin:{kind:'automation',source:'hub'},at:t0+2000,seq:b+2})}
+      else if(mode!=='repeat'){ev.push({t:'user',id:'u'+i,text:'question '+i,at:t0+2000,seq:b+2})}
+      ev.push({t:'turn.start',turn:k+1,at:t0+3000,seq:b+3},
+        {t:'tool.start',callId:'c'+i,name:'Bash',kind:'run',input:{command:'echo '+i},at:t0+4000,seq:b+4},
+        {t:'tool.update',callId:'c'+i,status:'done',output:'out '+i,exitCode:0,at:t0+5000,seq:b+5},
+        {t:'text.delta',id:(mode==='repeat'?'1:attempt-1':(window.__stable?'m'+b:'m'+(k+1)+'_'+(k+1))),text:'answer '+i+'\\n\\n'+'line '.repeat(60),at:t0+6000,seq:b+6},
+        {t:'turn.end',turn:k+1,reason:'done',at:t0+7000,seq:b+7})}return ev}
     window.__loadOlderCalls=0;
     function App(){
-      const [state,set]=useState({from:20,to:40,tail:'',loadingHistory:false,loading:false});window.setS=set;
-      const ev=[...mk(state.from,state.to)];if(state.tail)ev.push({t:'user',id:'ux',text:'live',at:9000},{t:'turn.start',turn:99,at:9001},{t:'text.delta',id:'live',text:state.tail,at:9002});
+      const [state,set]=useState({k:0,from:20,to:40,tail:'',loadingHistory:false,loading:false,mode:'normal'});window.setS=set;
+      const ev=[...mk(state.from,state.to,state.mode)];if(state.tail)ev.push({t:'user',id:'ux',text:'live',at:1_700_999_000_000},{t:'turn.start',turn:99,at:1_700_999_001_000},{t:'text.delta',id:'live',text:state.tail,at:1_700_999_002_000});
       const tr=foldEvents(ev);
       const onLoadOlder=React.useCallback(()=>{window.__loadOlderCalls++;set(s=>({...s,loadingHistory:true}))},[]);
-      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={location.search.includes('bot')} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={onLoadOlder} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
+      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript key={state.k} nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={location.search.includes('bot')} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={onLoadOlder} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
     createRoot(document.getElementById('root')).render(<App/>);
   `}, bundle:true, format:'esm', platform:'browser', write:false, outfile:'ui.js', logLevel:'silent', define:{'import.meta.env':'{}'}, jsx:'automatic', loader:{'.woff2':'dataurl','.woff':'dataurl','.ttf':'dataurl','.svg':'dataurl','.png':'dataurl'},
   plugins:[{ name:'ctx',setup(b){
@@ -50,15 +58,18 @@ try{
   const page=await browser.newPage({viewport:{width:900,height:700}})
   page.on('pageerror',e=>console.log('pageerror',e.message))
   await page.goto(`http://127.0.0.1:${server.address().port}/?${process.env.AA_UNSTABLE?'x':'stable'}${process.env.AA_VARIANT==='bot'?'&bot':''}`);await page.waitForSelector('.chat-scroll')
-  const probe=()=>page.evaluate(()=>{const s=document.querySelector('.chat-scroll');const rows=[...s.querySelectorAll('.chat-msg-you')];const vis=rows.find(r=>r.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);return {top:s.scrollTop,h:s.scrollHeight,anchorText:vis?.textContent,anchorY:vis?Math.round(vis.getBoundingClientRect().top-s.getBoundingClientRect().top):null}})
+  const probe=(sel='.chat-msg-you')=>page.evaluate((sel)=>{const s=document.querySelector('.chat-scroll');const rows=[...s.querySelectorAll(sel)];const vis=rows.find(r=>r.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);return {top:s.scrollTop,h:s.scrollHeight,anchorText:vis?.textContent?.trim()?.slice(0,48),anchorY:vis?Math.round(vis.getBoundingClientRect().top-s.getBoundingClientRect().top):null}},sel)
   const scrollTo=(y)=>page.evaluate((y)=>{const s=document.querySelector('.chat-scroll');s.scrollTop=y;s.dispatchEvent(new Event('scroll'))},y)
   await page.waitForTimeout(300)
   await check('reaching the top auto-loads older history, anchors the reader in place (no jump to top), and does not chain-trigger',async()=>{
-    await page.evaluate(()=>window.setS(s=>({...s,from:20,to:40,loadingHistory:false}))); await page.waitForTimeout(200)
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,to:40,loadingHistory:false,mode:'normal'}))); await page.waitForTimeout(200)
     await page.evaluate(()=>{window.__loadOlderCalls=0})
     await scrollTo(0); await page.waitForTimeout(150)
     const before=await probe()
     assert.ok(await page.locator('.cx-history-loading').isVisible(),'spinner is visible while the older chunk is in flight')
+    const spinInView=await page.evaluate(()=>{const sc=document.querySelector('.chat-scroll').getBoundingClientRect();const sp=document.querySelector('.cx-history-loading').getBoundingClientRect();return sp.top>=sc.top && sp.bottom<=sc.bottom})
+    assert.ok(spinInView,'loading spinner pill must stay visibly inside the viewport instead of being pushed above scrollTop')
+    assert.equal(before.top,0,'showing overlay loading spinner must not push scrollTop down')
     const callsDuring=await page.evaluate(()=>window.__loadOlderCalls)
     assert.equal(callsDuring,1,'top hit must trigger exactly one load')
     await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(750)
@@ -69,17 +80,70 @@ try{
     assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`anchor moved ${before.anchorY} -> ${after.anchorY}`)
     assert.equal(await page.evaluate(()=>window.__loadOlderCalls),1,'must NOT chain-trigger a second older load automatically')
   })
-  await check('virtualized (>160 groups): reaching top and prepending keeps anchor in place without jumping to 0 or chain-loading',async()=>{
-    await page.evaluate(()=>window.setS(s=>({...s,from:40,to:230,loadingHistory:false}))); await page.waitForTimeout(300)
+  await check('virtualized (>160 groups): two consecutive top prepends keep exact anchor position without drift or chain-loading',async()=>{
+    // Remount with 190 turns (>160 groups) at tail so Flow-Spacer virtualization genuinely engages (.cx-vrow rendered).
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:60,to:250,loadingHistory:false,mode:'normal'}))); await page.waitForTimeout(350)
+    const vCount=await page.evaluate(()=>document.querySelectorAll('.cx-vrow').length)
+    assert.ok(vCount>0,'virtualized test must genuinely engage .cx-vrow flow virtualization')
+    for(const nextFrom of [40,20]){
+      await page.evaluate(()=>{window.__loadOlderCalls=0})
+      await scrollTo(0); await page.waitForTimeout(200)
+      const before=await probe()
+      await page.evaluate((f)=>window.setS(s=>({...s,from:f,loadingHistory:false})),nextFrom); await page.waitForTimeout(800)
+      const after=await probe()
+      assert.equal(after.anchorText,before.anchorText,`virtualized prepend (from=${nextFrom}) jumped! was "${before.anchorText}", now "${after.anchorText}" (scrollTop=${after.top})`)
+      assert.ok(after.top>100,`virtualized prepend must not leave scrollTop at top, got ${after.top}`)
+      assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`virtualized anchor drifted: ${before.anchorY} -> ${after.anchorY}`)
+      assert.equal(await page.evaluate(()=>window.__loadOlderCalls),1,'virtualized prepend must NOT chain-trigger additional older loads')
+    }
+    // Remount back to non-virtual 20..40 for remaining checks
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:40,loadingHistory:false,mode:'normal'}))); await page.waitForTimeout(250)
+  })
+  await check('repeated messageId across turns (DSH restart): top prepend stays anchored instead of reusing DOM at scrollTop=0',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:30,loadingHistory:false,mode:'repeat'}))); await page.waitForTimeout(250)
     await page.evaluate(()=>{window.__loadOlderCalls=0})
-    await scrollTo(0); await page.waitForTimeout(200)
-    const before=await probe()
-    await page.evaluate(()=>window.setS(s=>({...s,from:20,loadingHistory:false}))); await page.waitForTimeout(750)
-    const after=await probe()
-    assert.ok(after.top>100,`virtualized prepend must not leave scrollTop at top, got ${after.top} (anchor=${after.anchorText}, before=${before.anchorText})`)
-    assert.equal(await page.evaluate(()=>window.__loadOlderCalls),1,'virtualized prepend must NOT chain-trigger additional older loads')
-    // Reset back to 20..40 for remaining checks
-    await page.evaluate(()=>window.setS(s=>({...s,from:20,to:40,loadingHistory:false}))); await page.waitForTimeout(200)
+    await scrollTo(0); await page.waitForTimeout(150)
+    const before=await probe('.cx-response-seat, .cx-bot-turn')
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(700)
+    const after=await probe('.cx-response-seat, .cx-bot-turn')
+    assert.equal(after.anchorText,before.anchorText,`repeated messageId jumped to top! was "${before.anchorText}", now "${after.anchorText}" (scrollTop=${after.top})`)
+    assert.ok(after.top>100,`scrollTop must shift past prepended repeated-id turns, got ${after.top}`)
+    assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`anchor moved ${before.anchorY} -> ${after.anchorY}`)
+  })
+  await check('automation hub rows at top (Chief/Bot wake messages): top prepend stays anchored without swallowing into prior turn',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:30,loadingHistory:false,mode:'hub'}))); await page.waitForTimeout(250)
+    await page.evaluate(()=>{window.__loadOlderCalls=0})
+    await scrollTo(0); await page.waitForTimeout(150)
+    const beforeHub=await page.evaluate(()=>{const s=document.querySelector('.chat-scroll');const h=s.querySelector('.cx-hub');const r=h?.getBoundingClientRect();return {key:h?.getAttribute('data-orca-key'),y:r?Math.round(r.top-s.getBoundingClientRect().top):null,top:s.scrollTop}})
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(700)
+    const afterHub=await page.evaluate((key)=>{const s=document.querySelector('.chat-scroll');const h=s.querySelector(`[data-orca-key="${key}"]`);const r=h?.getBoundingClientRect();return {found:!!h,y:r?Math.round(r.top-s.getBoundingClientRect().top):null,top:s.scrollTop}},beforeHub.key)
+    assert.ok(beforeHub.key,'hub row must carry a stable data-orca-key')
+    assert.ok(afterHub.found,`hub row ${beforeHub.key} disappeared after prepend`)
+    assert.ok(afterHub.top>100,`scrollTop must shift past prepended hub turns, got ${afterHub.top}`)
+    assert.ok(Math.abs(afterHub.y-beforeHub.y)<=4,`hub anchor moved ${beforeHub.y} -> ${afterHub.y}`)
+  })
+  await check('compaction divider at top of viewport: top prepend stays anchored cleanly',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:30,loadingHistory:false,mode:'compaction'}))); await page.waitForTimeout(250)
+    await page.evaluate(()=>{window.__loadOlderCalls=0})
+    await scrollTo(0); await page.waitForTimeout(150)
+    const before=await probe('.chat-msg-you')
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(700)
+    const after=await probe('.chat-msg-you')
+    assert.equal(after.anchorText,before.anchorText,`compaction-top prepend jumped! was "${before.anchorText}", now "${after.anchorText}" (scrollTop=${after.top})`)
+    assert.ok(after.top>100,`scrollTop must shift past prepended compaction turns, got ${after.top}`)
+    assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`anchor moved ${before.anchorY} -> ${after.anchorY}`)
+  })
+  await check('mid-cut top message key change: multi-anchor + scrollHeight fallback keeps viewport anchored',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:30,loadingHistory:false,mode:'midcut'}))); await page.waitForTimeout(250)
+    await page.evaluate(()=>{window.__loadOlderCalls=0})
+    await scrollTo(0); await page.waitForTimeout(150)
+    const before=await probe('.chat-msg-you')
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(700)
+    const after=await probe('.chat-msg-you')
+    assert.equal(after.anchorText,before.anchorText,`midcut prepend jumped! was "${before.anchorText}", now "${after.anchorText}" (scrollTop=${after.top})`)
+    assert.ok(after.top>100,`scrollTop must shift past prepended turns, got ${after.top}`)
+    assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`anchor moved ${before.anchorY} -> ${after.anchorY}`)
+    await page.evaluate(()=>window.setS(s=>({...s,k:s.k+1,from:20,to:40,loadingHistory:false,mode:'normal'}))); await page.waitForTimeout(250)
   })
   await check('reader mid-history: streaming tail growth does not move the viewport',async()=>{
     await scrollTo(1500);await page.waitForTimeout(100);const a=await probe()

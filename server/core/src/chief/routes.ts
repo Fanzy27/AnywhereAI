@@ -6,6 +6,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { ProtocolError, issuesOf, Id, ChiefEventKindSchema, PermissionTierSchema, PROJECT_BOT_TOOLS, type ChiefEventKind, type JsonValue } from '@anywhereai/protocol'
+import { projectConfigDocPath } from '@anywhereai/docs'
 import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { requireScope } from '../auth/service.ts'
@@ -450,12 +451,20 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
         routing_hint: string
         autonomy_mode: string
         default_agent_id: string | null
+        default_permission: 'read' | 'write' | 'full'
+        default_mode_id: string | null
+        default_model: string | null
+        default_effort: string | null
+        updated_at: number
+        device_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
         bot_session_title: string | null
         bot_node_hello: { agents?: Array<{ id: string; name?: string }> } | null
       }>(
         `SELECT p.id, p.name, p.slug, p.status, p.device_id, d.name AS device_name,
                 p.root_path, p.doc_path, p.bot_agent_id, p.bot_device_id, p.bot_session_id,
-                p.routing_hint, p.autonomy_mode, p.default_agent_id,
+                p.routing_hint, p.autonomy_mode, p.default_agent_id, p.default_permission,
+                p.default_mode_id, p.default_model, p.default_effort, p.updated_at,
+                d.node_hello AS device_node_hello,
                 bs.title AS bot_session_title, bd.node_hello AS bot_node_hello
            FROM projects p
            LEFT JOIN devices d ON d.id = p.device_id
@@ -470,6 +479,9 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
       projectBots: rows.map((r) => {
         const declName = r.bot_node_hello?.agents?.find((a) => a.id === r.bot_agent_id)?.name
         const botName = (r.bot_session_title && r.bot_session_title.trim() !== '' ? r.bot_session_title : undefined) ?? declName ?? `${r.name} 管家`
+        const defaultAgentName = r.default_agent_id
+          ? (r.device_node_hello?.agents?.find((a) => a.id === r.default_agent_id)?.name ?? null)
+          : null
         return {
           projectId: r.id,
           name: r.name,
@@ -479,12 +491,19 @@ export async function registerChiefRoutes(app: FastifyInstance, d: ChiefRouteDep
           deviceName: r.device_name ?? r.device_id,
           rootPath: r.root_path,
           docPath: r.doc_path,
+          configDocPath: projectConfigDocPath(r.doc_path, r.slug),
           botAgentId: r.bot_agent_id,
           botName,
           botSessionId: r.bot_session_id,
           routingHint: r.routing_hint,
           autonomyMode: r.autonomy_mode,
           defaultAgentId: r.default_agent_id,
+          defaultAgentName,
+          defaultPermission: r.default_permission,
+          defaultModeId: r.default_mode_id ?? null,
+          defaultModel: r.default_model ?? null,
+          defaultEffort: r.default_effort ?? null,
+          updatedAt: Number(r.updated_at),
         }
       }),
     }

@@ -17,6 +17,11 @@ import {
   type ProjectView,
   type SessionMeta,
 } from '@anywhereai/protocol'
+import {
+  parseProjectConfigDoc,
+  projectConfigDocPath,
+  renderProjectConfigDoc,
+} from '@anywhereai/docs'
 import type { Db } from '../db/pool.ts'
 import type { Log } from '../util/logger.ts'
 import type { Config } from '../config.ts'
@@ -24,8 +29,9 @@ import type { Hub } from '../hub/hub.ts'
 import type { Principal } from '../auth/service.ts'
 import { newId } from '../util/ids.ts'
 import { KeyedQueue } from '../util/sync.ts'
-import { commit, SYSTEM_SESSION } from '../docs/commit.ts'
+import { commit, onDocCommitted, SYSTEM_SESSION } from '../docs/commit.ts'
 import { createFolder } from '../docs/folders.ts'
+import { getDoc } from '../docs/query.ts'
 import { timelineSink } from '../docs/timeline.ts'
 import { isSafeDocPath } from '../docs/types.ts'
 import type { Tokenizer } from '../docs/tokenize.ts'
@@ -47,6 +53,7 @@ interface ProjectDbRow {
   bot_session_id: string | null
   default_agent_id: string | null
   default_permission: 'read' | 'write' | 'full'
+  default_mode_id: string | null
   default_model: string | null
   default_effort: string | null
   routing_hint: string
@@ -136,6 +143,8 @@ export class ProjectsService {
   private readonly tokenize: Tokenizer | undefined
   private readonly now: () => number
   private readonly lanes = new KeyedQueue()
+  private readonly syncingConfigPaths = new Set<string>()
+  private offDocCommitted: (() => void) | undefined
 
   constructor(deps: ProjectsServiceDeps) {
     this.db = deps.db
@@ -144,6 +153,244 @@ export class ProjectsService {
     this.log = deps.log
     this.tokenize = deps.tokenize
     this.now = deps.now ?? Date.now
+  }
+
+  async start(): Promise<void> {
+    if (!this.offDocCommitted) {
+      this.offDocCommitted = onDocCommitted(this.db, (paths) => {
+        for (const p of paths) {
+          if (!p.endsWith('/config') || this.syncingConfigPaths.has(p)) continue
+          void this.syncFromConfigDoc(p).catch((err) => {
+            this.log.warn({ path: p, err: (err as Error).message }, 'failed to sync project from config markdown')
+          })
+        }
+      })
+    }
+    await this.backfillConfigDocs()
+    await this.backfillProjectBotToolPolicies()
+  }
+
+  stop(): void {
+    this.offDocCommitted?.()
+    this.offDocCommitted = undefined
+  }
+
+  /**
+   * Ensure every active Managed Project Bot has rows in `agent_tool_policies` for all current `PROJECT_BOT_TOOLS`
+   * (and remove retired `project_fs_*` policy rows if present).
+   * Uses `ON CONFLICT DO NOTHING` so explicit per-bot `allowed = false` overrides are preserved.
+   */
+  async backfillProjectBotToolPolicies(): Promise<number> {
+    await this.db.query(
+      `DELETE FROM agent_tool_policies
+        WHERE tool IN ('project_fs_list', 'project_fs_read')`,
+    )
+    const res = await this.db.query<{ agent_id: string; tool: string }>(
+      `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at)
+       SELECT p.bot_agent_id, t.tool, true, $1
+         FROM projects p
+        CROSS JOIN unnest($2::text[]) AS t(tool)
+        WHERE p.bot_agent_id IS NOT NULL
+          AND p.status <> 'archived'
+       ON CONFLICT (agent_id, tool) DO NOTHING
+       RETURNING agent_id, tool`,
+      [this.now(), [...PROJECT_BOT_TOOLS]],
+    )
+    return res.rows.length
+  }
+
+  async backfillConfigDocs(): Promise<number> {
+    const rows = (
+      await this.db.query<ProjectDbRow>(
+        `SELECT p.*, d.name AS device_name
+           FROM projects p
+           LEFT JOIN devices d ON d.id = p.device_id
+          WHERE p.status <> 'archived'
+          ORDER BY p.created_at ASC`,
+      )
+    ).rows
+    let created = 0
+    for (const row of rows) {
+      const cfgPath = projectConfigDocPath(row.doc_path, row.slug)
+      const existing = await getDoc(this.db, cfgPath)
+      if (existing) continue
+      try {
+        await this.syncConfigDocFromProject(row)
+        created++
+      } catch (err) {
+        this.log.warn({ projectId: row.id, cfgPath, err: (err as Error).message }, 'project config doc backfill failed')
+      }
+    }
+    return created
+  }
+
+  async syncFromConfigDocs(paths: readonly string[]): Promise<number> {
+    let synced = 0
+    for (const p of paths) {
+      if (!p.endsWith('/config') || this.syncingConfigPaths.has(p)) continue
+      try {
+        const res = await this.syncFromConfigDoc(p)
+        if (res.synced) synced++
+      } catch (err) {
+        this.log.warn({ path: p, err: (err as Error).message }, 'failed to sync project from observed config markdown')
+      }
+    }
+    return synced
+  }
+
+  async syncConfigDocFromProject(row: ProjectDbRow, previousConfigPath?: string): Promise<string> {
+    const cfgPath = projectConfigDocPath(row.doc_path, row.slug)
+    const slashIdx = cfgPath.lastIndexOf('/')
+    if (slashIdx > 0) {
+      await createFolder(this.db, cfgPath.slice(0, slashIdx), this.now)
+    }
+    const createdAt = new Date(Number(row.created_at) || this.now()).toISOString().slice(0, 10)
+    const updatedAt = new Date(Number(row.updated_at) || this.now()).toISOString().slice(0, 10)
+    const status = row.status === 'paused' ? 'paused' : 'active'
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const existing = await getDoc(this.db, cfgPath)
+      const seedDoc =
+        existing ?? (previousConfigPath && previousConfigPath !== cfgPath ? await getDoc(this.db, previousConfigPath) : null)
+      const nextBody = renderProjectConfigDoc(
+        {
+          projectId: row.id,
+          slug: row.slug,
+          name: row.name,
+          status,
+          description: row.description || null,
+          deviceId: row.device_id,
+          rootPath: row.root_path,
+          defaultAgentId: row.default_agent_id,
+          defaultModel: row.default_model,
+          defaultEffort: row.default_effort,
+          defaultPermission: row.default_permission,
+          defaultModeId: row.default_mode_id,
+          autonomyMode: row.autonomy_mode,
+          routingHint: row.routing_hint || null,
+          docPath: row.doc_path,
+          createdAt,
+          updatedAt,
+        },
+        seedDoc?.body,
+      )
+      if (existing && existing.body === nextBody) return cfgPath
+
+      this.syncingConfigPaths.add(cfgPath)
+      try {
+        const res = await commit(
+          {
+            session: SYSTEM_SESSION,
+            lang: 'zh',
+            source: 'human',
+            description: `Sync project config for ${row.name}`,
+            writes: [{ path: cfgPath, body: nextBody, base_revision: existing?.revision ?? 0 }],
+            deletes: [],
+            docScope: [],
+          },
+          { db: this.db, log: this.log, emit: timelineSink(this.hub.store), tokenize: this.tokenize, now: this.now },
+        )
+        if (res.ok) return cfgPath
+        if (res.code === 'E_CONFLICT' && attempt === 0) continue
+        this.log.warn({ projectId: row.id, cfgPath, code: res.code, issues: res.issues }, 'project config doc sync failed')
+        return cfgPath
+      } finally {
+        this.syncingConfigPaths.delete(cfgPath)
+      }
+    }
+    return cfgPath
+  }
+
+  async syncFromConfigDoc(path: string): Promise<{ synced: boolean; projectId?: string; fields?: string[] }> {
+    if (!path.endsWith('/config') || this.syncingConfigPaths.has(path)) return { synced: false }
+    const doc = await getDoc(this.db, path)
+    if (!doc) return { synced: false }
+    const parsed = parseProjectConfigDoc(doc.body)
+    if (!parsed) return { synced: false }
+
+    let matched: ProjectDbRow | undefined
+    if (parsed.projectId) {
+      const candidate = await this.getRow(parsed.projectId)
+      if (candidate && candidate.status !== 'archived' && projectConfigDocPath(candidate.doc_path, candidate.slug) === path) {
+        matched = candidate
+      }
+    }
+    if (!matched) {
+      const activeRows = (
+        await this.db.query<ProjectDbRow>(
+          `SELECT p.*, d.name AS device_name
+             FROM projects p
+             LEFT JOIN devices d ON d.id = p.device_id
+            WHERE p.status <> 'archived'`,
+        )
+      ).rows
+      matched = activeRows.find((r) => projectConfigDocPath(r.doc_path, r.slug) === path)
+    }
+    if (!matched) return { synced: false }
+
+    const projectId = matched.id
+    return this.lanes.run(projectId, async () => {
+      const cur = await this.getRow(projectId)
+      if (!cur || cur.status === 'archived') return { synced: false }
+      const latestDoc = await getDoc(this.db, path)
+      if (!latestDoc) return { synced: false }
+      const latest = parseProjectConfigDoc(latestDoc.body)
+      if (!latest) return { synced: false }
+
+      const patch: PatchProjectInput = {}
+      if (latest.name && latest.name !== cur.name) patch.name = latest.name
+      if (latest.status && latest.status !== cur.status) patch.status = latest.status
+      if (latest.rootPath) {
+        try {
+          const nextRoot = normalizeProjectPath(latest.rootPath)
+          if (nextRoot !== cur.root_path) patch.rootPath = nextRoot
+        } catch (err) {
+          this.log.warn({ projectId, path, rootPath: latest.rootPath, err: (err as Error).message }, 'ignoring invalid root_path in project config doc')
+        }
+      }
+      if (latest.defaultAgentId !== undefined && latest.defaultAgentId !== cur.default_agent_id) {
+        if (latest.defaultAgentId === null) {
+          patch.defaultAgentId = null
+        } else {
+          try {
+            await this.validateDefaultAgentOnDevice(cur.device_id, latest.defaultAgentId)
+            patch.defaultAgentId = latest.defaultAgentId
+          } catch (err) {
+            this.log.warn(
+              { projectId, path, defaultAgentId: latest.defaultAgentId, err: (err as Error).message },
+              'ignoring invalid default_agent in project config doc',
+            )
+          }
+        }
+      }
+      if (latest.defaultModel !== undefined && latest.defaultModel !== cur.default_model) {
+        patch.defaultModel = latest.defaultModel
+      }
+      if (latest.defaultEffort !== undefined && latest.defaultEffort !== cur.default_effort) {
+        patch.defaultEffort = latest.defaultEffort
+      }
+      if (latest.defaultPermission !== undefined && latest.defaultPermission !== cur.default_permission) {
+        patch.defaultPermission = latest.defaultPermission
+      }
+      if (latest.defaultModeId !== undefined && latest.defaultModeId !== cur.default_mode_id) {
+        patch.defaultModeId = latest.defaultModeId
+      }
+      if (latest.autonomyMode !== undefined && latest.autonomyMode !== cur.autonomy_mode) {
+        patch.autonomyMode = latest.autonomyMode
+      }
+      if (latest.hasRoutingSection && (latest.routingHint ?? '') !== cur.routing_hint) {
+        patch.routingHint = latest.routingHint ?? ''
+      }
+      if (latest.hasDescriptionSection && (latest.description ?? '') !== cur.description) {
+        patch.description = latest.description ?? ''
+      }
+
+      const fields = Object.keys(patch)
+      if (fields.length === 0) return { synced: false, projectId }
+
+      await this.updateInternal(projectId, patch, { kind: 'admin' }, { skipConfigDocSync: true })
+      return { synced: true, projectId, fields }
+    })
   }
 
   runInLane<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
@@ -160,11 +407,13 @@ export class ProjectsService {
       deviceId: row.device_id,
       rootPath: row.root_path,
       docPath: row.doc_path,
+      configDocPath: projectConfigDocPath(row.doc_path, row.slug),
       botAgentId: row.bot_agent_id,
       botDeviceId: row.bot_device_id,
       botSessionId: row.bot_session_id,
       defaultAgentId: row.default_agent_id,
       defaultPermission: row.default_permission,
+      defaultModeId: row.default_mode_id ?? null,
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
       routingHint: row.routing_hint,
@@ -364,9 +613,9 @@ export class ProjectsService {
       await this.db.query(
         `INSERT INTO projects (
            id, name, slug, description, status, device_id, root_path, doc_path,
-           default_agent_id, default_permission, default_model, default_effort,
+           default_agent_id, default_permission, default_mode_id, default_model, default_effort,
            routing_hint, autonomy_mode, status_summary, status_meta, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,'','{}'::jsonb,$14,$14)`,
+         ) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'','{}'::jsonb,$15,$15)`,
         [
           id,
           name,
@@ -376,7 +625,8 @@ export class ProjectsService {
           rootPath,
           initialDocPath,
           input.defaultAgentId ?? null,
-          input.defaultPermission ?? 'write',
+          input.defaultPermission ?? 'full',
+          input.defaultModeId ?? null,
           input.defaultModel ?? null,
           input.defaultEffort ?? null,
           input.routingHint ?? '',
@@ -414,13 +664,15 @@ export class ProjectsService {
               ...(input.botName !== undefined ? { botName: input.botName } : {}),
               ...(input.botColor !== undefined ? { botColor: input.botColor } : {}),
               ...(input.defaultAgentId !== undefined ? { defaultAgentId: input.defaultAgentId } : {}),
+              ...(input.defaultPermission !== undefined ? { defaultPermission: input.defaultPermission } : {}),
+              ...(input.defaultModeId !== undefined ? { defaultModeId: input.defaultModeId } : {}),
               ...(input.defaultModel !== undefined ? { defaultModel: input.defaultModel } : {}),
               ...(input.defaultEffort !== undefined ? { defaultEffort: input.defaultEffort } : {}),
               ...(input.autonomyMode !== undefined ? { autonomyMode: input.autonomyMode } : {}),
               ...(input.routingHint !== undefined ? { routingHint: input.routingHint } : {}),
             },
             principal,
-            { emitEvent: false },
+            { emitEvent: false, syncConfigDoc: false },
           )
         }
 
@@ -441,6 +693,9 @@ export class ProjectsService {
     })
 
     const row = await this.requireRow(id)
+    await this.syncConfigDocFromProject(row).catch((err) => {
+      this.log.warn({ projectId: id, err: (err as Error).message }, 'project config doc sync on create failed')
+    })
     const stats = (await this.statsForProjects([id])).get(id)
     this.hub.fanout.publishGlobal({ type: 'project_created', projectId: id, at: this.now() })
     await this.hub.auth.audit(principal, 'project.create', 'project', id, {
@@ -494,8 +749,14 @@ export class ProjectsService {
     return this.lanes.run(id, () => this.updateInternal(id, patch, principal))
   }
 
-  private async updateInternal(id: string, patch: PatchProjectInput, principal: Principal): Promise<{ project: ProjectView }> {
+  private async updateInternal(
+    id: string,
+    patch: PatchProjectInput,
+    principal: Principal,
+    opts: { skipConfigDocSync?: boolean | undefined } = {},
+  ): Promise<{ project: ProjectView }> {
     const cur = await this.requireRow(id)
+    const oldConfigPath = projectConfigDocPath(cur.doc_path, cur.slug)
     if (patch.status === 'archived' && cur.status !== 'archived') {
       return this.archiveInternal(id, principal)
     }
@@ -530,6 +791,7 @@ export class ProjectsService {
     if (nextDocPath !== undefined) put('doc_path', nextDocPath)
     if (patch.defaultAgentId !== undefined) put('default_agent_id', patch.defaultAgentId)
     if (patch.defaultPermission !== undefined) put('default_permission', patch.defaultPermission)
+    if (patch.defaultModeId !== undefined) put('default_mode_id', patch.defaultModeId)
     if (patch.defaultModel !== undefined) put('default_model', patch.defaultModel)
     if (patch.defaultEffort !== undefined) put('default_effort', patch.defaultEffort)
     if (patch.routingHint !== undefined) put('routing_hint', patch.routingHint)
@@ -561,6 +823,11 @@ export class ProjectsService {
       await this.hub.auth.audit(principal, 'project.root_path', 'project', id, { from: cur.root_path, to: normalizeProjectPath(patch.rootPath!) })
     }
     const row = await this.requireRow(id)
+    if (!opts.skipConfigDocSync && row.status !== 'archived') {
+      await this.syncConfigDocFromProject(row, oldConfigPath).catch((err) => {
+        this.log.warn({ projectId: id, err: (err as Error).message }, 'project config doc sync on update failed')
+      })
+    }
     const stats = (await this.statsForProjects([id])).get(id)
     if (patch.statusSummary !== undefined || patch.statusMeta !== undefined) {
       this.hub.fanout.publishGlobal({
@@ -650,9 +917,10 @@ export class ProjectsService {
     id: string,
     body: ProjectBotAction,
     principal: Principal,
-    opts: { emitEvent?: boolean | undefined } = {},
+    opts: { emitEvent?: boolean | undefined; syncConfigDoc?: boolean | undefined } = {},
   ): Promise<{ project: ProjectView }> {
     const cur = await this.requireRow(id)
+    const oldConfigPath = projectConfigDocPath(cur.doc_path, cur.slug)
     if (cur.status === 'archived') {
       throw new ProtocolError('E_CONFLICT', 'archived project cannot configure bot', { reason: 'project_archived', projectId: id })
     }
@@ -751,24 +1019,79 @@ export class ProjectsService {
     let botDeviceId = cur.bot_device_id
     let botSessionId = cur.bot_session_id
     let createdNewBot = false
-
-    if (!botAgentId) {
-      const botName = body.botName ?? `${cur.name} 管家`
-      // `defaultModel` and `defaultEffort` belong to the project's execution CLI agent (e.g. Codex / Claude Code on `cur.device_id`),
-      // not the Super Agent host's DS-Bot provider; let the Project Bot inherit the Bot host's default model instead of passing a
-      // foreign provider model/effort id that DS-Bot will refuse.
-      const created = await this.hub.createBot({
-        name: botName.slice(0, 80),
-        role: '项目管家',
-        ...(body.botColor ? { color: body.botColor } : {}),
-      })
-      createdNewBot = true
-      botAgentId = created.agent.id
-      botDeviceId = created.session.deviceId ?? null
-      botSessionId = created.session.id
-    }
+    let committedPreOpen = false
+    const effectiveAutonomyMode = body.autonomyMode ?? cur.autonomy_mode
+    const effectiveRoutingHint = body.routingHint ?? cur.routing_hint
+    const effectiveDefaultAgentId = body.defaultAgentId !== undefined ? body.defaultAgentId : cur.default_agent_id
+    const effectiveDefaultPermission = body.defaultPermission ?? cur.default_permission
+    const effectiveDefaultModeId = body.defaultModeId !== undefined ? body.defaultModeId : cur.default_mode_id
+    const effectiveDefaultModel = body.defaultModel !== undefined ? body.defaultModel : cur.default_model
+    const effectiveDefaultEffort = body.defaultEffort !== undefined ? body.defaultEffort : cur.default_effort
 
     try {
+      if (!botAgentId) {
+        const botName = body.botName ?? `${cur.name} 管家`
+        // `defaultModel` and `defaultEffort` belong to the project's execution CLI agent (e.g. Codex / Claude Code on `cur.device_id`),
+        // not the Super Agent host's DS-Bot provider; let the Project Bot inherit the Bot host's default model instead of passing a
+        // foreign provider model/effort id that DS-Bot will refuse.
+        const created = await this.hub.createBot(
+          {
+            name: botName.slice(0, 80),
+            role: '项目管家',
+            ...(body.botColor ? { color: body.botColor } : {}),
+            projectMeta: {
+              projectId: id,
+              name: cur.name,
+              slug: cur.slug,
+              deviceId: cur.device_id,
+              ...(cur.device_name ? { deviceName: cur.device_name } : {}),
+              rootPath: cur.root_path,
+              docPath: resolvedDocPath,
+              configDocPath: projectConfigDocPath(resolvedDocPath, cur.slug),
+              autonomyMode: effectiveAutonomyMode,
+              ...(effectiveRoutingHint ? { routingHint: effectiveRoutingHint } : {}),
+              defaultAgentId: effectiveDefaultAgentId,
+              defaultPermission: effectiveDefaultPermission,
+              defaultModeId: effectiveDefaultModeId,
+              defaultModel: effectiveDefaultModel,
+              defaultEffort: effectiveDefaultEffort,
+            },
+          },
+          {
+            onBeforeOpen: async ({ agent, deviceId }) => {
+              createdNewBot = true
+              botAgentId = agent.id
+              botDeviceId = deviceId
+              await this.db.tx(async (c) => {
+                await c.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [botAgentId])
+                for (const tool of PROJECT_BOT_TOOLS) {
+                  await c.query(
+                    `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
+                    [botAgentId, tool, now],
+                  )
+                }
+              })
+              await this.hub.auth.issueProjectBotToken(principal, {
+                agentId: botAgentId,
+                projectId: id,
+                ...(botDeviceId ? { deviceId: botDeviceId } : {}),
+              })
+              // Persist bot binding & doc_path BEFORE `hub.openSession()` runs so the Bot host's `open` -> `pinBotTools`
+              // immediately finds the project in `/api/v1/chief/project-bots` and mounts scoped MCP tools prior to kickoff.
+              await this.db.query(
+                `UPDATE projects SET bot_agent_id = $2, bot_device_id = $3, doc_path = $4, updated_at = $5 WHERE id = $1`,
+                [id, botAgentId, botDeviceId, resolvedDocPath, now],
+              )
+              committedPreOpen = true
+            },
+          },
+        )
+        createdNewBot = true
+        botAgentId = created.agent.id
+        botDeviceId = created.session.deviceId ?? botDeviceId
+        botSessionId = created.session.id
+      }
+
       if (createdNewBot && botAgentId && botSessionId) {
         // Ensure the Project Bot's permanent conversation is never attributed as a project child session.
         await this.db.query(
@@ -777,20 +1100,22 @@ export class ProjectsService {
         )
         await this.db.query(`UPDATE session_digest_head SET project_id = NULL WHERE session_id = $1`, [botSessionId])
 
-        await this.db.tx(async (c) => {
-          await c.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [botAgentId])
-          for (const tool of PROJECT_BOT_TOOLS) {
-            await c.query(
-              `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
-              [botAgentId, tool, now],
-            )
-          }
-        })
-        await this.hub.auth.issueProjectBotToken(principal, {
-          agentId: botAgentId,
-          projectId: id,
-          ...(botDeviceId ? { deviceId: botDeviceId } : {}),
-        })
+        if (!committedPreOpen) {
+          await this.db.tx(async (c) => {
+            await c.query(`DELETE FROM agent_tool_policies WHERE agent_id = $1`, [botAgentId])
+            for (const tool of PROJECT_BOT_TOOLS) {
+              await c.query(
+                `INSERT INTO agent_tool_policies(agent_id, tool, allowed, updated_at) VALUES ($1,$2,true,$3)`,
+                [botAgentId, tool, now],
+              )
+            }
+          })
+          await this.hub.auth.issueProjectBotToken(principal, {
+            agentId: botAgentId,
+            projectId: id,
+            ...(botDeviceId ? { deviceId: botDeviceId } : {}),
+          })
+        }
       } else if (body.botName && botSessionId) {
         await this.hub.store.patchTitle(botSessionId, body.botName.slice(0, 80)).catch(() => undefined)
       }
@@ -808,6 +1133,8 @@ export class ProjectsService {
         sets.push(`${col} = $${String(vals.length)}`)
       }
       if (body.defaultAgentId !== undefined) putOpt('default_agent_id', body.defaultAgentId)
+      if (body.defaultPermission !== undefined) putOpt('default_permission', body.defaultPermission)
+      if (body.defaultModeId !== undefined) putOpt('default_mode_id', body.defaultModeId)
       if (body.defaultModel !== undefined) putOpt('default_model', body.defaultModel)
       if (body.defaultEffort !== undefined) putOpt('default_effort', body.defaultEffort)
       if (body.autonomyMode !== undefined) putOpt('autonomy_mode', body.autonomyMode)
@@ -822,11 +1149,22 @@ export class ProjectsService {
           bot_device_id: botDeviceId,
           bot_session_id: botSessionId,
         }).catch(() => undefined)
+        if (committedPreOpen) {
+          await this.db.query(
+            `UPDATE projects SET bot_agent_id = NULL, bot_device_id = NULL, bot_session_id = NULL, doc_path = $2, updated_at = $3 WHERE id = $1`,
+            [id, cur.doc_path, this.now()],
+          ).catch(() => undefined)
+        }
       }
       throw err
     }
 
     const row = await this.requireRow(id)
+    if (opts.syncConfigDoc !== false && row.status !== 'archived') {
+      await this.syncConfigDocFromProject(row, oldConfigPath).catch((err) => {
+        this.log.warn({ projectId: id, err: (err as Error).message }, 'project config doc sync on configureBot failed')
+      })
+    }
     const stats = (await this.statsForProjects([id])).get(id)
     if (opts.emitEvent !== false) {
       this.hub.fanout.publishGlobal({ type: 'project_updated', projectId: id, at: now })

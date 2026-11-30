@@ -761,6 +761,16 @@
 /* ==========================================================================
  * 8. Right-Edge OrcaMessageRail Turn Navigator (Desktop >= 2 turns)
  * ========================================================================== */
+/* Hide the native transcript scrollbar so it does not duplicate the right-edge turn rail. */
+.cx-scroll-wrap > .chat-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.cx-scroll-wrap > .chat-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
 .orca-rail {
   position: absolute;
   top: 50%;

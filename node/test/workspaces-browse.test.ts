@@ -68,7 +68,7 @@ test('node.workspace.list reports the device account home next to the defaults',
     const list = await d.call('node.workspace.list', {})
     assert.equal(list.home, d.homeDir)
     assert.equal(list.defaultCwd, d.workspace)
-    assert.equal(list.permissionMode, 'write')
+    assert.equal(list.permissionMode, 'full')
     assert.deepEqual(list.recentProjects, [])
   } finally { await d.cleanup() }
 })

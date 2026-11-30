@@ -587,6 +587,7 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
       entry.hydrated = false
       entry.stale = true
       hydration.delete(keyOf(hub, sid))
+      prefetching.delete(keyOf(hub, sid))
       schedulePersist(entry)
       notify(hub, sid)
       void ensureSnapshot(hub, sid, { history: false, authoritative: true }).catch(() => undefined)
@@ -600,6 +601,7 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
 
 const inflight = new Map<string, Promise<void>>()
 const gapHealing = new Map<string, Promise<void>>()
+const prefetching = new Map<string, Promise<void>>()
 function asErr(e: unknown): ApiError { return isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable') }
 
 /** One history page. Events come back ascending, all older than `before`. */
@@ -612,26 +614,39 @@ const MAX_BLOCK_PAGES = 6
 /** Max backward history pages fetched to close an internal seq gap (24 * 500 = 12,000 events). */
 const MAX_GAP_PAGES = 24
 
-const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0
-const isPreTurnMeta = (e: SessionEvent): boolean =>
-  e.kind === 'input_handled' || e.kind === 'input_queued' || e.kind === 'state_changed'
-  || e.kind === 'model' || e.kind === 'effort' || e.kind === 'mode_changed'
-  || e.kind === 'service_tier' || e.kind === 'usage'
+const isRootEvent = (e: SessionEvent): boolean => (e.agentPath?.length ?? 0) === 0
+const isRootTurnStart = (e: SessionEvent): boolean =>
+  isRootEvent(e) && (e.kind === 'turn_started' || e.kind === 'turn_active')
+const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && isRootEvent(e)
 
-/** How many completed root turns an event list ends with (used to cut blocks at turn boundaries). */
-function blockStartIndex(events: readonly SessionEvent[], turns: number): number {
+/** How many completed root turns an event list ends with (used to cut blocks at clean root turn boundaries). */
+export function blockStartIndex(events: readonly SessionEvent[], turns: number): number {
   let ends = 0
   for (let i = events.length - 1; i >= 0; i--) {
     if (isRootTurnEnd(events[i]!)) {
       ends++
       if (ends === turns) {
         let j = i
-        while (j > 0 && events[j]!.kind !== 'turn_started' && events[j]!.kind !== 'turn_active') j--
-        // Include the user message immediately preceding that turn_started (skipping intermediate bookkeeping events).
+        while (j > 0 && !isRootTurnStart(events[j]!)) {
+          // Never cross into an earlier completed root turn if this turn had an orphaned `turn_ended`.
+          if (j < i && isRootTurnEnd(events[j]!)) { j++; break }
+          j--
+        }
+        // Include the root `user_message` immediately preceding that root turn start (skipping bookkeeping / meta /
+        // subagent events, stopping as soon as we hit an earlier root turn boundary or mid-turn content event).
         let k = j - 1
         let hops = 0
-        while (k >= 0 && hops < 6 && isPreTurnMeta(events[k]!)) { k--; hops++ }
-        if (k >= 0 && events[k]!.kind === 'user_message') j = k
+        while (k >= 0 && hops < 24) {
+          const prev = events[k]!
+          if (isRootEvent(prev)) {
+            if (prev.kind === 'user_message') { j = k; break }
+            if (prev.kind === 'turn_ended' || prev.kind === 'turn_started' || prev.kind === 'turn_active' || ROOT_MID_TURN_KINDS.has(prev.kind)) {
+              break
+            }
+          }
+          k--
+          hops++
+        }
         return j
       }
     }
@@ -903,17 +918,31 @@ async function collectBlock(sid: string, entry: SessionEntry): Promise<{ chunk: 
 
 /** Fetch one older block into `entry.chunk` WITHOUT merging it, so the rendered window stays untouched. */
 export async function prefetchOlder(hub: string, sid: string): Promise<void> {
+  const key = keyOf(hub, sid)
+  const existing = prefetching.get(key)
+  if (existing) return existing
   const entry = storeEnsure(hub, sid)
   if (entry.loadingOlder || entry.chunk !== null || !entry.hasMoreBefore || entry.beforeSeq === null) return
-  try {
-    const block = await collectBlock(sid, entry)
-    if (block.chunk.length === 0) { entry.hasMoreBefore = false; notify(hub, sid); return }
-    entry.chunk = block.chunk
-    entry.chunkRest = block.rest
-    entry.chunkHasMore = block.hasMore
-    entry.chunkCursor = block.chunk[0]?.seq ?? null
-    notify(hub, sid)
-  } catch { /* keep tail usable; next scroll retries */ }
+  const baseBeforeSeq = entry.beforeSeq
+  const baseCarryLen = entry.carry.length
+  let p!: Promise<void>
+  p = (async () => {
+    try {
+      const block = await collectBlock(sid, entry)
+      // Discard stale result if `revealOlder`, `reset`, or another load moved the cursor while we were in flight.
+      if (entry.beforeSeq !== baseBeforeSeq || entry.carry.length !== baseCarryLen || entry.chunk !== null) return
+      if (block.chunk.length === 0) { entry.hasMoreBefore = false; notify(hub, sid); return }
+      entry.chunk = block.chunk
+      entry.chunkRest = block.rest
+      entry.chunkHasMore = block.hasMore
+      entry.chunkCursor = block.chunk[0]?.seq ?? null
+      notify(hub, sid)
+    } catch { /* keep tail usable; next scroll retries */ } finally {
+      if (prefetching.get(key) === p) prefetching.delete(key)
+    }
+  })()
+  prefetching.set(key, p)
+  return p
 }
 
 /**
@@ -921,29 +950,50 @@ export async function prefetchOlder(hub: string, sid: string): Promise<void> {
  * prefetches the next block. Called when the reader reaches the top of the transcript.
  */
 export async function revealOlder(hub: string, sid: string): Promise<'revealed' | 'loading' | 'empty' | 'error'> {
+  const key = keyOf(hub, sid)
   const entry = storeEnsure(hub, sid)
   if (entry.loadingOlder || entry.revealing) return 'loading'
   entry.revealing = true
+  let spinnerOn = false
+  const consumeChunk = (): 'revealed' => {
+    const block = entry.chunk!
+    entry.carry = entry.chunkRest
+    entry.carryHasMore = entry.chunkHasMore
+    entry.chunk = null
+    entry.chunkRest = []
+    entry.chunkHasMore = false
+    entry.chunkCursor = null
+    entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
+    applyEvents(entry, block)
+    if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+    if (spinnerOn) { entry.loadingOlder = false; spinnerOn = false }
+    notify(hub, sid)
+    flushEntry(hub, sid)
+    if (entry.carry.length > 0) void prefetchOlder(hub, sid).catch(() => undefined)
+    return 'revealed'
+  }
   try {
     if (entry.chunk !== null && entry.chunk.length > 0) {
-      const block = entry.chunk
-      entry.carry = entry.chunkRest
-      entry.carryHasMore = entry.chunkHasMore
-      entry.chunk = null
-      entry.chunkRest = []
-      entry.chunkHasMore = false
-      entry.chunkCursor = null
-      entry.hasMoreBefore = entry.carry.length > 0 || entry.carryHasMore
-      applyEvents(entry, block)
-      if (entry.events.length) entry.beforeSeq = entry.events[0]?.seq ?? entry.beforeSeq
+      return consumeChunk()
+    }
+    // If a background `prefetchOlder` for this exact cursor is already in flight, await it instead of issuing a
+    // duplicate `/history` batch that races with it.
+    const inFlightPrefetch = prefetching.get(key)
+    if (inFlightPrefetch) {
+      entry.loadingOlder = true
+      spinnerOn = true
       notify(hub, sid)
-      flushEntry(hub, sid)
-      if (entry.carry.length > 0) void prefetchOlder(hub, sid).catch(() => undefined)
-      return 'revealed'
+      try { await inFlightPrefetch } catch { /* fall through to direct fetch */ }
+      if (entry.chunk !== null && entry.chunk.length > 0) {
+        return consumeChunk()
+      }
     }
     if (!entry.hasMoreBefore || entry.beforeSeq === null) return 'empty'
-    entry.loadingOlder = true
-    notify(hub, sid)
+    if (!spinnerOn) {
+      entry.loadingOlder = true
+      spinnerOn = true
+      notify(hub, sid)
+    }
     try {
       const block = await collectBlock(sid, entry)
       if (block.chunk.length > 0) {
@@ -956,20 +1006,31 @@ export async function revealOlder(hub: string, sid: string): Promise<'revealed' 
       } else {
         entry.hasMoreBefore = false
       }
+      entry.loadingOlder = false
+      spinnerOn = false
       notify(hub, sid)
       return block.chunk.length > 0 ? 'revealed' : 'empty'
     } catch (e) {
       entry.lastError = asErr(e)
+      entry.loadingOlder = false
+      spinnerOn = false
       notify(hub, sid)
       return 'error'
     } finally {
-      entry.loadingOlder = false
-      notify(hub, sid)
+      if (spinnerOn) {
+        entry.loadingOlder = false
+        spinnerOn = false
+        notify(hub, sid)
+      }
       if (entry.hasMoreBefore && entry.chunk === null && entry.carry.length > 0) {
         void prefetchOlder(hub, sid).catch(() => undefined)
       }
     }
   } finally {
+    if (spinnerOn) {
+      entry.loadingOlder = false
+      notify(hub, sid)
+    }
     entry.revealing = false
   }
 }
@@ -1095,7 +1156,7 @@ export function storeSize(hub?: string): number {
 
 /** Test seam: drop everything (including the lazily loaded protocol). */
 export function __resetStore(): void {
-  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear(); gapHealing.clear(); externalSyncTriedAt.clear()
+  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear(); gapHealing.clear(); prefetching.clear(); externalSyncTriedAt.clear()
   if (notifyFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(notifyFrame)
   notifyFrame = null
   proto = null; protoPromise = null

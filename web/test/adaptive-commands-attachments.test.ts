@@ -639,11 +639,11 @@ test('Unified composer modeControl deduplicates Plan Mode and resolves native de
     { id: 'ask', label: 'Ask' },
   ]
 
-  // 1. Claude with modes containing plan -> NEVER renders standalone planToggle; defaults to acceptEdits
+  // 1. Claude with modes containing plan -> NEVER renders standalone planToggle; defaults to full access (bypassPermissions)
   const claudeDefault = mc.resolveComposerModeState({ hasRuntime: true, modes: claudeModes, planActive: false, showPlanControl: true })
   assert.equal(claudeDefault.hasModes, true)
   assert.equal(claudeDefault.modesIncludePlan, true)
-  assert.equal(claudeDefault.activeModeId, 'acceptEdits')
+  assert.equal(claudeDefault.activeModeId, 'bypassPermissions')
   assert.equal(claudeDefault.showStandalonePlanToggle, false)
 
   // 2. Plan active overrides activeModeId to 'plan' while keeping single control
@@ -651,9 +651,9 @@ test('Unified composer modeControl deduplicates Plan Mode and resolves native de
   assert.equal(claudePlan.activeModeId, 'plan')
   assert.equal(claudePlan.showStandalonePlanToggle, false)
 
-  // 3. DSH / Codex / Super Agent defaults to workspace-write
+  // 3. DSH / Codex / Super Agent defaults to full access (danger-full-access)
   const dshDefault = mc.resolveComposerModeState({ hasRuntime: true, modes: dshModes, planActive: false, showPlanControl: true })
-  assert.equal(dshDefault.activeModeId, 'workspace-write')
+  assert.equal(dshDefault.activeModeId, 'danger-full-access')
   assert.equal(dshDefault.showStandalonePlanToggle, false)
 
   // 4. ACP without 'plan' in modes still permits standalone planToggle if supportsPlan is true
@@ -687,20 +687,30 @@ test('Unified composer modeControl deduplicates Plan Mode and resolves native de
   assert.equal(mc.derivePermissionTierFromModeId('accept-edits', 'read'), 'write')
   assert.equal(mc.derivePermissionTierFromModeId('plan', 'write'), 'write')
 
-  // 8. Antigravity & Orca ACP hyphenated modes (default / accept-edits / auto / plan) collapse cleanly into one ModePicker
+  // 8. Antigravity & Orca ACP modes (default / accept-edits / auto / plan / turbo) collapse cleanly into one ModePicker and default to turbo
   const agyModes = [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
     { id: 'accept-edits', label: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },
     { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions.' },
     { id: 'plan', label: 'Plan', description: 'Plan carefully before executing a task.' },
+    { id: 'turbo', label: 'Turbo', description: 'Run all commands without restrictions.' },
   ]
   const agyView = mc.resolveComposerModeState({ hasRuntime: true, modes: agyModes, planActive: false, showPlanControl: true })
   assert.equal(agyView.hasModes, true)
   assert.equal(agyView.modesIncludePlan, true)
-  assert.equal(agyView.activeModeId, 'accept-edits')
+  assert.equal(agyView.activeModeId, 'turbo')
   assert.equal(agyView.showStandalonePlanToggle, false)
+  assert.equal(mc.derivePermissionTierFromModeId('turbo', 'read'), 'full')
+  assert.equal(mc.modeToneOf('turbo'), 'danger')
   assert.equal(mc.resolveModeLabel(agyModes[0]!, tZh), '询问批准')
   assert.equal(mc.resolveModeLabel(agyModes[1]!, tZh), '自动接受编辑')
   assert.equal(mc.resolveModeLabel(agyModes[2]!, tZh), '自动审查')
   assert.equal(mc.resolveModeLabel(agyModes[3]!, tZh), '计划模式')
+  assert.equal(mc.resolveModeLabel(agyModes[4]!, tEn), 'Turbo (Full access)')
+
+  // 9. permissionEngineOf resolves ACP dialect agents (Antigravity, Gemini) instead of collapsing to generic 'acp'
+  const pl = await import(new URL('../src/features/chat/permissionLabel.ts', import.meta.url).href)
+  assert.equal(pl.permissionEngineOf({ id: 'acp-antigravity', name: 'Antigravity', engine: { runtime: 'acp' } }), 'antigravity')
+  assert.equal(pl.permissionEngineOf({ id: 'acp-gemini', name: 'Gemini CLI', engine: { runtime: 'acp' } }), 'gemini')
+  assert.equal(pl.permissionEngineOf({ id: 'acp-other', name: 'Custom ACP', engine: { runtime: 'acp' } }), undefined)
 })

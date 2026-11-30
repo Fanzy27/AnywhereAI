@@ -12,15 +12,16 @@
  * and owner clicks open files in preview.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Eye, EyeOff, FolderSearch, ListCollapse, ListFilter, Loader2, PackageCheck } from 'lucide-react'
+import { Code2, Download, Eye, EyeOff, FolderSearch, ListCollapse, ListFilter, Loader2, PackageCheck } from 'lucide-react'
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, RefreshCw, X } from '../../ui/icons'
-import { CodeBlock, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
-import { languageForPath } from '@deepseek-ai/dsh-util-code-language'
 import { useT } from '../../lib/i18n'
+import { browserAvailable } from '../../lib/browserNative'
 import { cx } from '../../ui'
 import { FileTypeIcon, FolderTypeIcon } from './fileIcons'
-import { baseName, isBinaryText, previewKind } from './model'
+import { baseName } from './model'
 import type { DirEntry, InspectorStore, OpenFile } from './useInspector'
+import { classifyFileKind, formatFileBytes, hasSourceToggle, isBinaryViewerKind } from './viewers/fileKind'
+import { RichFilePreview } from './viewers/RichFilePreview'
 
 const joinPath = (dir: string, name: string): string => {
   if (!dir || dir === '.') return name
@@ -42,50 +43,9 @@ const sortEntries = (entries: readonly DirEntry[]): DirEntry[] =>
     return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
   })
 
-/** One file body (syntax-highlighted code, Markdown, or binary notice). */
+/** One file body (multi-format Orca preview: PDF, images, audio/video, Markdown, CSV, IPYNB, Mermaid, HTML, JSON, code). */
 export function FilePreview({ path, text, eof }: { path: string; text: string; eof: boolean }) {
-  const t = useT()
-  const labels = useMemo(() => ({ code: { copyLabel: t('cx.copy'), copiedLabel: t('cx.copied') }, footnotes: t('cx.footnotes') }), [t])
-  const kind = previewKind(path)
-  const binary = isBinaryText(text)
-  if (!text) {
-    return <div className="orca-pane-empty">{eof ? t('insp.files.emptyContent') : t('insp.files.loading')}</div>
-  }
-  if (binary) {
-    return <div className="orca-fe-notice" data-preview="binary">{t('insp.files.binaryNote')}</div>
-  }
-  const MAX_PREVIEW = 200_000
-  const shown = text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) : text
-  const clipped = text.length > MAX_PREVIEW
-  if (kind === 'markdown' && !binary) {
-    return (
-      <div className="cx-file-md orca-fe-md" data-preview="markdown">
-        <MarkdownText text={shown} streaming={!eof} labels={labels} />
-        {clipped && <p className="orca-fe-notice">{t('insp.files.previewTruncated')}</p>}
-      </div>
-    )
-  }
-  return (
-    <div className="cx-file-code-wrap orca-fe-code-wrap" data-preview={kind}>
-      {(kind === 'text' || clipped) && (
-        <p className="orca-fe-notice">{clipped ? t('insp.files.previewTruncated') : t('insp.files.plainNote')}</p>
-      )}
-      <CodeBlock
-        code={shown}
-        lang={languageForPath(path)}
-        streaming={!eof}
-        lineNumbers
-        copyLabel={t('cx.copy')}
-        copiedLabel={t('cx.copied')}
-        className="cx-file-code"
-        toolbarLabels={{
-          codeLabel: t('insp.files.codeLabel'),
-          wrapLabel: t('insp.files.wrap'),
-          unwrapLabel: t('insp.files.unwrap'),
-        }}
-      />
-    </div>
-  )
+  return <RichFilePreview path={path} text={text} eof={eof} />
 }
 
 function FileCopyButton({ text }: { text: string }) {
@@ -130,6 +90,20 @@ interface TreeRow {
 /** Orca File Preview view (shown when a file is actively opened from chat, Delivered, or the Explorer tree). */
 function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: OpenFile }) {
   const t = useT()
+  const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
+  const classified = useMemo(() => classifyFileKind(file.path, file.mimeType), [file.path, file.mimeType])
+  const effectiveKind = file.viewerKind ?? classified.kind
+  const canToggleSource = hasSourceToggle(effectiveKind) && !file.tooLarge && file.text.length > 0
+  const isBinary = isBinaryViewerKind(effectiveKind)
+  const sizeText = file.byteSize !== undefined && file.byteSize > 0 ? formatFileBytes(file.byteSize) : ''
+
+  // Reset to Preview when switching files; jump straight to Source when a specific line is requested on dual-mode text.
+  useEffect(() => {
+    setViewMode(file.line !== undefined && canToggleSource ? 'source' : 'preview')
+  }, [file.path, file.line, canToggleSource])
+
+  const hasRenderablePayload = Boolean(file.text || file.blobUrl || file.pdfBytes || file.pdfRange || file.tooLarge || effectiveKind === 'binary')
+
   return (
     <div className="cx-file-view orca-fe-preview" data-path={file.path} data-source={file.source}>
       <div className="orca-fe-preview-bar">
@@ -174,12 +148,49 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
           })}
         </div>
 
-        <FileCopyButton text={file.text} />
+        <div className="orca-fe-preview-tools">
+          {canToggleSource && (
+            <button
+              type="button"
+              className={cx('orca-icon-btn', viewMode === 'source' && 'is-active')}
+              aria-label={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+              title={t(viewMode === 'source' ? 'wb.preview.showPreview' : 'wb.preview.showSource')}
+              aria-pressed={viewMode === 'source'}
+              onClick={() => setViewMode((m) => (m === 'preview' ? 'source' : 'preview'))}
+            >
+              {viewMode === 'source' ? <Eye size={13} aria-hidden /> : <Code2 size={13} aria-hidden />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="orca-icon-btn"
+            aria-label={t('wb.fe.refresh')}
+            title={t('wb.fe.refresh')}
+            disabled={file.loading}
+            onClick={() => store.reloadFile(file.path)}
+          >
+            <RefreshCw size={12} className={cx(file.loading && 'cx-spin')} aria-hidden />
+          </button>
+          {!isBinary && file.text && <FileCopyButton text={file.text} />}
+          <button
+            type="button"
+            className="orca-icon-btn"
+            aria-label={t('wb.preview.download')}
+            title={t('wb.preview.download')}
+            onClick={() => { void store.downloadFile(file.path) }}
+          >
+            <Download size={13} aria-hidden />
+          </button>
+        </div>
       </div>
 
       <div className="orca-fe-preview-meta">
         <div className="orca-fe-preview-path-row">
-          <span className="orca-fe-preview-path" title={file.path}>{file.path}</span>
+          <span className="orca-fe-preview-path" title={file.path}>
+            {file.path}
+            {file.line !== undefined ? `:${file.line}` : ''}
+          </span>
+          {sizeText && <span className="orca-fe-size-pill">{sizeText}</span>}
           <span className={cx('orca-fe-source-pill', file.source === 'agent' ? 'is-agent' : 'is-user')}>
             {sourceLabel(file, t)}
           </span>
@@ -187,15 +198,34 @@ function OrcaFilePreviewPane({ store, file }: { store: InspectorStore; file: Ope
         {file.description && file.source === 'agent' && (
           <p className="orca-fe-preview-desc">{file.description}</p>
         )}
-        {file.error && !file.text && (
+        {file.error && !hasRenderablePayload && (
           <p className="orca-fe-preview-err" role="alert">{t('insp.files.unreadable')}</p>
         )}
       </div>
 
       <div className="orca-fe-preview-body">
-        {file.loading && !file.text
+        {file.loading && !hasRenderablePayload
           ? <div className="orca-pane-empty"><Loader2 size={15} className="cx-spin" aria-hidden /><span>{t('insp.files.loading')}</span></div>
-          : <FilePreview path={file.path} text={file.text} eof={file.eof} />}
+          : (
+            <RichFilePreview
+              path={file.path}
+              text={file.text}
+              eof={file.eof}
+              viewerKind={effectiveKind}
+              mimeType={file.mimeType}
+              byteSize={file.byteSize}
+              blobUrl={file.blobUrl}
+              pdfBytes={file.pdfBytes}
+              pdfRange={file.pdfRange}
+              tooLarge={file.tooLarge}
+              truncated={file.truncated}
+              line={file.line}
+              viewMode={viewMode}
+              onDownload={() => { void store.downloadFile(file.path) }}
+              onOpenLinkedFile={store.openFile}
+              onOpenExternalUrl={browserAvailable() ? store.openUrl : undefined}
+            />
+          )}
       </div>
     </div>
   )
@@ -307,6 +337,14 @@ export function FilesTab({
     setViewMode('tree')
     void loadDir(cleaned, { setAsRoot: true })
   }, [loadDir])
+
+  const lastPendingDirId = useRef(store.pendingDir?.id ?? 0)
+  useEffect(() => {
+    if (store.pendingDir && store.pendingDir.id > lastPendingDirId.current) {
+      lastPendingDirId.current = store.pendingDir.id
+      jumpToRoot(store.pendingDir.path)
+    }
+  }, [store.pendingDir, jumpToRoot])
 
   const handleToggleDir = useCallback((dirPath: string) => {
     setExpandedDirs((prev) => {

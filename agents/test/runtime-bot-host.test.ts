@@ -574,5 +574,71 @@ test('makeCreateBot distinguishes duplicate-name E_CONFLICT from other DS-Bot bo
   })
 })
 
+test('ensureBotTools disposes and re-mounts Anywhere MCP fork when fingerprint changes', async () => {
+  let mounts = 0
+  let disposes = 0
+  const agent: any = {}
+  agent.ctx = {
+    get: () => ({ definitions: () => mounts > 0 ? [{ name: ANYWHERE_MCP_TOOL }] : [] }),
+    plugin: () => ({
+      await: async () => { mounts++ },
+      dispose: async () => { disposes++ },
+    }),
+  }
+  const sessionController = { async resolveAgent() { return { agent } } }
+  const mcpClient = { name: 'fake-mcp-client' }
+  const config = { transport: 'streamable-http', serverName: 'anywhere', url: 'http://hub/api/v1/mcp' }
+
+  await ensureBotTools({ sessionController, mcpClient, bot: { id: 'pbot-1' }, config, fingerprint: 'fp-1' })
+  assert.equal(mounts, 1)
+  assert.equal(disposes, 0)
+
+  // Same fingerprint -> reuses existing mounted fork
+  await ensureBotTools({ sessionController, mcpClient, bot: { id: 'pbot-1' }, config, fingerprint: 'fp-1' })
+  assert.equal(mounts, 1)
+  assert.equal(disposes, 0)
+
+  // Changed fingerprint (e.g. project default agent/model/routingHint updated) -> disposes old fork and remounts
+  await ensureBotTools({ sessionController, mcpClient, bot: { id: 'pbot-1' }, config, fingerprint: 'fp-2' })
+  assert.equal(disposes, 1)
+  assert.equal(mounts, 2)
+})
+
+test('makeCreateBot forwards projectMeta to buildProjectBotInstructions and ensureBotTools before kickoff', async () => {
+  const calls: Array<{ endpoint: string; payload: any }> = []
+  const mounted: Array<{ botId: string; meta: any }> = []
+  const api = async (endpoint: string, payload: any = {}) => {
+    calls.push({ endpoint, payload })
+    return { id: 'pbot-99', name: payload.name, role: payload.role, brief: payload.brief, sessionId: 'sess-pbot-99' }
+  }
+  const createBot = makeCreateBot({
+    api,
+    ensureBotTools: async (bot: any, meta: any) => { mounted.push({ botId: bot.id, meta }) },
+    refresh: () => {},
+    provider: 'deepseek-official',
+    defaultModel: 'deepseek-flash',
+    platformInstructions: '通用指令',
+    buildProjectBotInstructions: (meta: any) => `项目管家指令(${meta?.name ?? 'unknown'} -> ${meta?.docPath ?? 'none'})`,
+    workDir: '/tmp/vault',
+  })
+  const projectMeta = {
+    projectId: 'prj_demo',
+    name: 'Demo App',
+    slug: 'demo-app',
+    deviceId: 'dev_1',
+    rootPath: '/home/dev/demo-app',
+    docPath: 'projects/demo-app',
+    configDocPath: 'projects/demo-app/config',
+    autonomyMode: 'auto_low_risk',
+  }
+  await createBot({ name: 'Demo App 管家', role: '项目管家', projectMeta })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.payload.role, DEFAULT_BOT_ROLE)
+  assert.equal(calls[0]!.payload.brief, PROJECT_BOT_BRIEF)
+  assert.equal(calls[0]!.payload.instructions, '项目管家指令(Demo App -> projects/demo-app)\n\n职责：项目管家')
+  assert.deepEqual(mounted, [{ botId: 'pbot-99', meta: projectMeta }])
+})
+
+
 
 

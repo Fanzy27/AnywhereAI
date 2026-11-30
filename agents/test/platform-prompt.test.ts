@@ -140,6 +140,7 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
     '前端优先 Claude Code，后端排查优先 Codex',
     '目标 + 背景线索 + 验收标准 + 约束', '不超过 3 条',
     'project_status_update', 'project_escalate', 'proposal_create', 'project_todo_add',
+    'device_tools', 'device_call', 'fs.list', 'fs.read', 'fs.write',
     '## 近期日志', '## 下一步', '[[路径|文档标题]]',
     // Item 3A: progressive disclosure ladder
     '逐级展开三步梯', 'agent_digest(detail="head"|"entries")', 'session_outline', '(session, turn, char_offset)',
@@ -198,5 +199,53 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
     })
     assert.ok(text.includes('当前未绑定项目文档'), `docPath=${JSON.stringify(invalidDocPath)} must render unbound contract`)
     assert.ok(!text.includes('已绑定项目文档子树'), `docPath=${JSON.stringify(invalidDocPath)} must not render bound contract`)
+  }
+})
+
+test('routingHint highest priority, project default agent/model/effort/mode, configDocPath, and deep-thinking delegation rules', async () => {
+  const mod = await import('../runtime/platform-prompt.mjs')
+
+  const pbot = mod.projectBotContract('/srv/vault', {
+    projectId: 'prj_agy_1',
+    name: 'ResearchRepo',
+    slug: 'research-repo',
+    deviceId: 'dev_1',
+    deviceName: 'MacBook',
+    rootPath: '/work/research',
+    docPath: null,
+    configDocPath: 'projects/research-repo/config',
+    autonomyMode: 'auto_low_risk',
+    defaultAgentId: 'acp-antigravity',
+    defaultAgentName: 'Antigravity',
+    defaultModel: 'gemini-3-pro',
+    defaultEffort: 'high',
+    defaultPermission: 'full',
+    defaultModeId: 'turbo',
+    routingHint: '优先用 Antigravity；代码审查交给 Codex。',
+  })
+
+  for (const needle of [
+    '【最高优先级 · 路由指引（routingHint）】',
+    '优先用 Antigravity；代码审查交给 Codex。',
+    '【项目默认执行配置（已同步绑定为你的 MCP 工具默认参数）】',
+    'Antigravity (`acp-antigravity`)',
+    '`gemini-3-pro`',
+    '`high`',
+    'turbo',
+    '严禁凭习惯私自派给其他 Agent',
+    'projects/research-repo/config.md',
+    '严禁自己硬扛深度思考、复杂推理与深度调研',
+    '强模型并开启高思考档位',
+  ]) {
+    assert.ok(pbot.includes(needle), `projectBotContract missing: ${needle}`)
+  }
+  assert.ok(!pbot.includes('如 Claude Code / Codex'), 'projectBotContract must not bias toward Claude Code / Codex')
+
+  const chief = mod.platformContract('/srv/vault', 'chief')
+  for (const needle of [
+    '深度思考、复杂推理与深度调研严禁自己硬扛',
+    '强模型并开启高思考档位',
+  ]) {
+    assert.ok(chief.includes(needle), `chief contract missing: ${needle}`)
   }
 })

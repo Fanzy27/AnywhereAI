@@ -166,6 +166,7 @@ export const ProposalTarget = z
     deviceId: Id.optional(),
     cwd: z.string().max(4096).optional(),
     permission: z.enum(['read', 'write', 'full']).optional(),
+    modeId: z.string().max(120).optional(),
     title: z.string().max(500).optional(),
     /** new: model / reasoning effort from the device catalogue (`node.agent.catalog`); absent = the agent's default */
     model: z.string().max(200).optional(),

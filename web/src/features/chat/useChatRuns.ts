@@ -47,7 +47,7 @@ function load(): Persisted {
     return { ...empty(), ...v, events, drafts }
   } catch { return empty() }
 }
-export const defaultPrefs = (writes: boolean): SessionPrefs => ({ effort: 'medium', permission: writes ? 'write' : 'read', plan: false })
+export const defaultPrefs = (writes: boolean): SessionPrefs => ({ effort: 'medium', permission: writes ? 'full' : 'read', plan: false })
 
 export interface RunTarget { kind: 'cli' | 'plain'; name: string; plainReply: (prompt: string) => string; writes: boolean }
 

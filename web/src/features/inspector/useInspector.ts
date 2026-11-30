@@ -4,10 +4,13 @@
  * Semantics preserved across every agent engine:
  * - Files tab opens cleanly to the Orca File Explorer tree; reading a file during agent work NEVER auto-opens or
  *   pollutes open files. Only (a) files the AGENT explicitly presents (`present` / deliverables) and (b) files the
- *   OWNER opens (clicking a path in chat or picking a file in Explorer) open in preview.
+ *   OWNER opens (clicking a path/citation in chat or picking a file in Explorer) open in preview.
+ * - Multi-format Orca preview pipeline: stats files via `/files/stat`, streams PDFs/images/audio/video/large files
+ *   via `/files/raw` (with HTTP Range transport for large PDFs and authenticated blob URLs with full cleanup), and
+ *   gracefully falls back to legacy `/files` on older device nodes.
  * - Subagents: hub list with event-derived read-only fallback (debounced refresh) and continuable lane messaging.
- * - Deep-links from chat tool cards (`openFile`, `openDiff`, `openSubagent`, `openTerminal`, `openUrl`) route directly
- *   to the corresponding Orca sidebar panel.
+ * - Deep-links from chat tool cards & Markdown citations (`openFile`, `openDiff`, `openSubagent`, `openTerminal`,
+ *   `openUrl`) route directly to the corresponding Orca sidebar panel.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { hubClient, useHub } from '../../lib/api'
@@ -17,6 +20,14 @@ import {
   cleanReadOutput, deriveSessionChanges, deriveSubagents, fileTargets, mergeSubagents, presentedFiles,
   type FileOpenRequest, type PresentedFile, type SessionFileChange, type SubagentEntry, type SubagentListResult,
 } from './model'
+import {
+  classifyFileKind, isBinaryBytes, type ViewerKind,
+} from './viewers/fileKind'
+import {
+  MAX_PREVIEW_BINARY_BYTES, MAX_PREVIEW_TEXT_BYTES, PDF_RANGE_THRESHOLD_BYTES,
+  downloadSessionFile, fetchSessionFileBlobUrl, fetchSessionFileBytes, statSessionFile,
+} from './viewers/fileLoader'
+import type { PdfRangeSource } from './viewers/PdfViewer'
 
 export type InspectorTab = 'files' | 'changes' | 'subagents' | 'terminal' | 'browser'
 /** Why a file is open in preview: the owner opened it, or the agent presented it. */
@@ -31,11 +42,22 @@ export interface OpenFile {
   description?: string
   loading?: boolean
   error?: string
+  viewerKind?: ViewerKind
+  mimeType?: string
+  byteSize?: number
+  blobUrl?: string
+  pdfBytes?: Uint8Array
+  pdfRange?: PdfRangeSource
+  tooLarge?: boolean
+  truncated?: boolean
+  line?: number
 }
 
 export interface DirEntry {
   name: string
   kind: 'file' | 'dir' | 'symlink' | 'other'
+  size?: number
+  mtimeMs?: number
 }
 
 export type DirListResult =
@@ -52,6 +74,7 @@ export interface InspectorStore {
   selectedId: string | null
   activeDiffPath: string | null
   pendingUrl: { id: number; url: string } | null
+  pendingDir: { id: number; path: string } | null
   terminalReq: number
   files: OpenFile[]
   activePath: string | null
@@ -73,8 +96,11 @@ export interface InspectorStore {
   openDiff: (path?: string) => void
   openTerminal: () => void
   openUrl: (url: string) => void
+  openDirectory: (path: string) => void
   openFile: (target: FileOpenRequest) => void
   openPresented: (path: string) => void
+  reloadFile: (path: string) => void
+  downloadFile: (path: string) => Promise<boolean>
   setActiveFile: (path: string | null) => void
   closeFile: (path: string) => void
   listDirectory: (path: string) => Promise<DirListResult>
@@ -134,6 +160,12 @@ const normalizeEntry = (entry: SubagentEntry): SubagentEntry => ({
 
 interface FileReadResult { text: string; bytes: number; truncated: boolean }
 
+function revokeBlob(url: string | undefined): void {
+  if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try { URL.revokeObjectURL(url) } catch { /* ignore */ }
+  }
+}
+
 export function useInspector(options: { sessionId?: string; events: AgentEvent[]; enabled?: boolean; deviceOnline?: boolean; cwd?: string }): InspectorStore {
   const { sessionId, events } = options
   const enabled = options.enabled !== false
@@ -147,6 +179,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null)
   const [pendingUrl, setPendingUrl] = useState<{ id: number; url: string } | null>(null)
+  const [pendingDir, setPendingDir] = useState<{ id: number; path: string } | null>(null)
   const [terminalReq, setTerminalReq] = useState(0)
   const [files, setFiles] = useState<OpenFile[]>([])
   const [activePath, setActivePath] = useState<string | null>(null)
@@ -155,13 +188,34 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const requestSeq = useRef(0)
+  const urlSeq = useRef(0)
+  const dirSeq = useRef(0)
   const fileSeq = useRef(new Map<string, number>())
+  const fileAbort = useRef(new Map<string, AbortController>())
+  const ownedBlobs = useRef(new Map<string, string>())
+  const filesRef = useRef<OpenFile[]>([])
+  filesRef.current = files
   const fileGeneration = useRef(0)
   const hydratedFor = useRef<string | undefined>(undefined)
   const subSeeded = useRef<Set<string> | null>(null)
   const presentedSeeded = useRef<boolean>(false)
   const seenPresented = useRef<Set<string>>(new Set())
   const openedAt = useRef(Date.now())
+
+  const revokeAllBlobs = useCallback(() => {
+    for (const url of ownedBlobs.current.values()) revokeBlob(url)
+    ownedBlobs.current.clear()
+  }, [])
+
+  const abortAllFiles = useCallback(() => {
+    for (const ctl of fileAbort.current.values()) ctl.abort()
+    fileAbort.current.clear()
+  }, [])
+
+  useEffect(() => () => {
+    abortAllFiles()
+    revokeAllBlobs()
+  }, [abortAllFiles, revokeAllBlobs])
 
   useEffect(() => {
     try {
@@ -196,25 +250,28 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     }
   }, [enabled, deviceOnline, sessionId, hub])
 
-  // Session switch: reset per-conversation state.
+  // Session switch: reset per-conversation state and free object URLs.
   useEffect(() => {
     hydratedFor.current = undefined
     subSeeded.current = null
     presentedSeeded.current = false
     seenPresented.current = new Set()
     openedAt.current = Date.now()
+    abortAllFiles()
+    revokeAllBlobs()
     fileSeq.current = new Map()
     fileGeneration.current++
     requestSeq.current++
     setSelectedId(null)
     setActiveDiffPath(null)
     setPendingUrl(null)
+    setPendingDir(null)
     setFiles([])
     setActivePath(null)
     setApiEntries([])
     setSupported(null)
     setError(null)
-  }, [enabled, sessionId, hub])
+  }, [enabled, sessionId, hub, abortAllFiles, revokeAllBlobs])
 
   useEffect(() => {
     if (!enabled || !deviceOnline || !sessionId || !hub) return
@@ -242,44 +299,239 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     setTabState('subagents')
   }, [subagents, enabled])
 
-  const fetchFile = useCallback(async (path: string): Promise<FileReadResult | undefined> => {
+  const fetchLegacyFile = useCallback(async (path: string, signal?: AbortSignal): Promise<FileReadResult | undefined> => {
     if (!sessionId || !hub || !deviceOnline) return undefined
     try {
-      return await hubClient.get<FileReadResult>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/files`, { query: { path } })
+      return await hubClient.get<FileReadResult>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/files`, { query: { path }, signal })
     } catch {
       return undefined
     }
   }, [sessionId, hub, deviceOnline])
 
-  const showFile = useCallback((path: string, source: FileSource, fallback?: string, description?: string) => {
+  const openDirectory = useCallback((path: string) => {
+    setActivePath(null)
+    setPendingDir({ id: ++dirSeq.current, path })
+    setTabState('files')
+    setHidden(false)
+    setManual(false)
+  }, [])
+
+  const showFile = useCallback((path: string, source: FileSource, fallback?: string, description?: string, line?: number) => {
     const at = Date.now()
     const generation = fileGeneration.current
     const seq = (fileSeq.current.get(path) ?? 0) + 1
     fileSeq.current.set(path, seq)
+    fileAbort.current.get(path)?.abort()
+    const ctl = new AbortController()
+    fileAbort.current.set(path, ctl)
+
+    const initialClass = classifyFileKind(path)
     setFiles((current) => {
       const index = current.findIndex((file) => file.path === path)
-      const entry: OpenFile = { path, text: fallback ? cleanReadOutput(fallback) : '', eof: false, at, source, loading: true, ...(description ? { description } : {}) }
+      const prev = index >= 0 ? current[index] : undefined
+      const entry: OpenFile = {
+        path,
+        text: fallback ? cleanReadOutput(fallback) : (prev?.text ?? ''),
+        eof: false,
+        at,
+        source,
+        loading: true,
+        error: undefined,
+        viewerKind: prev?.viewerKind ?? initialClass.kind,
+        mimeType: prev?.mimeType ?? initialClass.mimeType,
+        byteSize: prev?.byteSize,
+        blobUrl: prev?.blobUrl,
+        pdfBytes: prev?.pdfBytes,
+        pdfRange: prev?.pdfRange,
+        tooLarge: false,
+        truncated: false,
+        ...(description ? { description } : prev?.description ? { description: prev.description } : {}),
+        ...(line !== undefined ? { line } : {}),
+      }
       if (index < 0) return [...current, entry]
       const next = [...current]
-      next[index] = { ...next[index]!, ...entry }
+      next[index] = entry
       return next
     })
     setActivePath(path)
     setTabState('files')
     setHidden(false)
     setManual(false)
+
+    const isStale = () => fileGeneration.current !== generation || fileSeq.current.get(path) !== seq || ctl.signal.aborted
+    const patchFile = (patch: Partial<OpenFile>) => {
+      if (isStale()) return
+      setFiles((current) => current.map((file) => (file.path === path ? { ...file, ...patch, at: Date.now() } : file)))
+    }
+    const replaceBlob = (nextUrl: string | undefined) => {
+      const prevUrl = ownedBlobs.current.get(path)
+      if (prevUrl && prevUrl !== nextUrl) revokeBlob(prevUrl)
+      if (nextUrl) ownedBlobs.current.set(path, nextUrl)
+      else ownedBlobs.current.delete(path)
+    }
+
     void (async () => {
-      const result = await fetchFile(path)
-      if (fileGeneration.current !== generation || fileSeq.current.get(path) !== seq) return
-      setFiles((current) => current.map((file) => {
-        if (file.path !== path) return file
-        if (result === undefined) {
-          return { ...file, loading: false, eof: true, ...(file.text ? { error: undefined } : { error: 'E_FILE_UNREADABLE' }) }
+      if (!sessionId || !hub || !deviceOnline) {
+        patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_DEVICE_OFFLINE' }) })
+        return
+      }
+      const statRes = await statSessionFile(sessionId, path, ctl.signal)
+      if (isStale()) return
+
+      if (statRes.supported) {
+        if ('error' in statRes) {
+          patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: statRes.error }) })
+          return
         }
-        return { ...file, text: result.text, eof: true, loading: false, error: undefined, at: Date.now() }
-      }))
+        const st = statRes.stat
+        // Clicking a directory citation opens that folder right in the Orca File Explorer tree.
+        if (st.kind === 'dir') {
+          replaceBlob(undefined)
+          setFiles((current) => current.filter((f) => f.path !== path))
+          openDirectory(st.path || path)
+          return
+        }
+        const classified = classifyFileKind(st.path || path, st.mimeType)
+        const mimeType = st.mimeType || classified.mimeType
+
+        // 1. PDF preview (direct bytes <= 2 MiB, HTTP Range transport > 2 MiB)
+        if (classified.kind === 'pdf') {
+          if (st.size > MAX_PREVIEW_BINARY_BYTES) {
+            replaceBlob(undefined)
+            patchFile({ viewerKind: 'pdf', mimeType, byteSize: st.size, tooLarge: true, loading: false, eof: true, error: undefined })
+            return
+          }
+          if (st.size > PDF_RANGE_THRESHOLD_BYTES) {
+            replaceBlob(undefined)
+            patchFile({
+              viewerKind: 'pdf',
+              mimeType,
+              byteSize: st.size,
+              pdfBytes: undefined,
+              pdfRange: { sessionId, path: st.path || path, size: st.size },
+              loading: false,
+              eof: true,
+              error: undefined,
+            })
+            return
+          }
+          try {
+            const raw = await fetchSessionFileBytes(sessionId, st.path || path, ctl.signal)
+            if (isStale()) return
+            replaceBlob(undefined)
+            patchFile({
+              viewerKind: 'pdf',
+              mimeType,
+              byteSize: raw.size,
+              pdfBytes: raw.bytes,
+              pdfRange: undefined,
+              loading: false,
+              eof: true,
+              error: undefined,
+            })
+          } catch (e) {
+            if (!isStale()) {
+              patchFile({ viewerKind: 'pdf', mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE' })
+            }
+          }
+          return
+        }
+
+        // 2. Raster images, audio, video (authenticated blob URL)
+        if (classified.kind === 'image' || classified.kind === 'audio' || classified.kind === 'video') {
+          if (st.size > MAX_PREVIEW_BINARY_BYTES) {
+            replaceBlob(undefined)
+            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, tooLarge: true, loading: false, eof: true, error: undefined })
+            return
+          }
+          try {
+            const fetched = await fetchSessionFileBlobUrl(sessionId, st.path || path, mimeType, ctl.signal)
+            if (isStale()) {
+              revokeBlob(fetched.blobUrl)
+              return
+            }
+            replaceBlob(fetched.blobUrl)
+            patchFile({
+              viewerKind: classified.kind,
+              mimeType: fetched.mimeType,
+              byteSize: fetched.size,
+              blobUrl: fetched.blobUrl,
+              loading: false,
+              eof: true,
+              error: undefined,
+            })
+          } catch (e) {
+            if (!isStale()) {
+              patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, loading: false, eof: true, error: isApiError(e) ? e.code : 'E_FILE_UNREADABLE' })
+            }
+          }
+          return
+        }
+
+        // 3. Known non-previewable binary (archives, weights, office docs) — metadata card + Download without wasting bandwidth
+        if (classified.kind === 'binary') {
+          replaceBlob(undefined)
+          patchFile({ viewerKind: 'binary', mimeType, byteSize: st.size, loading: false, eof: true, error: undefined })
+          return
+        }
+
+        // 4. Text / code / markdown / svg / csv / ipynb / mermaid / html / json
+        if (st.size > MAX_PREVIEW_TEXT_BYTES) {
+          const legacy = await fetchLegacyFile(st.path || path, ctl.signal)
+          if (isStale()) return
+          replaceBlob(undefined)
+          if (legacy) {
+            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, text: legacy.text, truncated: true, loading: false, eof: true, error: undefined })
+          } else {
+            patchFile({ viewerKind: classified.kind, mimeType, byteSize: st.size, tooLarge: true, loading: false, eof: true, error: undefined })
+          }
+          return
+        }
+        try {
+          const raw = await fetchSessionFileBytes(sessionId, st.path || path, ctl.signal)
+          if (isStale()) return
+          replaceBlob(undefined)
+          if (isBinaryBytes(raw.bytes)) {
+            patchFile({ viewerKind: 'binary', mimeType: raw.mimeType || mimeType, byteSize: raw.size, text: '', loading: false, eof: true, error: undefined })
+            return
+          }
+          const decoded = new TextDecoder('utf-8', { ignoreBOM: false }).decode(raw.bytes)
+          patchFile({
+            viewerKind: classified.kind,
+            mimeType,
+            byteSize: raw.size,
+            text: decoded,
+            truncated: false,
+            loading: false,
+            eof: true,
+            error: undefined,
+          })
+          return
+        } catch {
+          // Fall through to legacy text read if `/files/raw` failed unexpectedly.
+          if (isStale()) return
+        }
+      }
+
+      // Fallback for older device nodes or stubbed QA servers without `/files/stat` + `/files/raw`.
+      const result = await fetchLegacyFile(path, ctl.signal)
+      if (isStale()) return
+      if (result === undefined) {
+        patchFile({ loading: false, eof: true, ...(fallback ? { error: undefined } : { error: 'E_FILE_UNREADABLE' }) })
+        return
+      }
+      patchFile({
+        viewerKind: initialClass.kind,
+        mimeType: initialClass.mimeType,
+        byteSize: result.bytes,
+        text: result.text,
+        truncated: result.truncated,
+        eof: true,
+        loading: false,
+        error: undefined,
+      })
     })()
-  }, [fetchFile])
+  }, [sessionId, hub, deviceOnline, fetchLegacyFile, openDirectory])
 
   // Fresh agent `present` delivery opens the sidebar and previews the delivered file; history stays quiet.
   useEffect(() => {
@@ -335,7 +587,9 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
   }, [])
 
   const openUrl = useCallback((url: string) => {
-    setPendingUrl((prev) => ({ id: (prev?.id ?? 0) + 1, url }))
+    const trimmed = url.trim()
+    if (!trimmed) return
+    setPendingUrl({ id: ++urlSeq.current, url: trimmed })
     setTabState('browser')
     setHidden(false)
     setManual(false)
@@ -343,7 +597,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
 
   const openFile = useCallback((target: FileOpenRequest) => {
     const known = clickable.filter((candidate) => candidate.path === target.path).sort((a, b) => b.at - a.at)[0]
-    showFile(target.path, 'user', target.text || known?.text)
+    showFile(target.path, 'user', target.text || known?.text, undefined, target.line)
   }, [clickable, showFile])
 
   const openPresented = useCallback((path: string) => {
@@ -351,12 +605,34 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     showFile(path, 'agent', undefined, item?.description)
   }, [presented, showFile])
 
+  const reloadFile = useCallback((path: string) => {
+    const existing = filesRef.current.find((f) => f.path === path)
+    showFile(path, existing?.source ?? 'user', undefined, existing?.description, existing?.line)
+  }, [showFile])
+
+  const downloadFile = useCallback(async (path: string): Promise<boolean> => {
+    const existing = filesRef.current.find((f) => f.path === path)
+    return downloadSessionFile(
+      hub && deviceOnline ? sessionId : undefined,
+      path,
+      existing?.text || undefined,
+      existing?.mimeType || 'application/octet-stream',
+    )
+  }, [sessionId, hub, deviceOnline])
+
   const setActiveFile = useCallback((path: string | null) => {
     setActivePath(path)
     if (path !== null) setTabState('files')
   }, [])
 
   const closeFile = useCallback((path: string) => {
+    fileAbort.current.get(path)?.abort()
+    fileAbort.current.delete(path)
+    const blob = ownedBlobs.current.get(path)
+    if (blob) {
+      revokeBlob(blob)
+      ownedBlobs.current.delete(path)
+    }
     setFiles((current) => {
       const next = current.filter((file) => file.path !== path)
       setActivePath((active) => (active === path ? (next[next.length - 1]?.path ?? null) : active))
@@ -390,6 +666,7 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     selectedId,
     activeDiffPath,
     pendingUrl,
+    pendingDir,
     terminalReq,
     files,
     activePath,
@@ -408,8 +685,11 @@ export function useInspector(options: { sessionId?: string; events: AgentEvent[]
     openDiff,
     openTerminal,
     openUrl,
+    openDirectory,
     openFile,
     openPresented,
+    reloadFile,
+    downloadFile,
     setActiveFile,
     closeFile,
     listDirectory,

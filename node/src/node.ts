@@ -59,6 +59,7 @@ import { TerminalRegistry } from './terminal.ts'
 import { ProviderOwnershipJournal } from './runtime/ownership-journal.ts'
 import { LocalSourceManager } from './sources/manager.ts'
 import { probeStdioMcpServer } from './mcp.ts'
+import { readLocalFileChunk, resolveDeviceFilePath, statLocalFile } from './file-access.ts'
 
 export interface DiscoveryRoots {
   claude?: string
@@ -83,6 +84,8 @@ export interface RemoteFsBridge {
   validateCwd(candidate: string): Promise<string>
   browse(path: string | undefined, showHidden: boolean): Promise<ResultOf<'node.workspace.browse'>>
   create(name: string, parent: string | undefined): Promise<{ cwd: string }>
+  statFile?(path: string): Promise<ResultOf<'node.file.stat'>>
+  readFileChunk?(path: string, offset: number, length: number): Promise<ResultOf<'node.file.read_chunk'>>
 }
 
 export interface RemoteDiscoveryBridge {
@@ -110,7 +113,15 @@ export interface DeviceTool { decl: ToolDecl; run: (args: Record<string, unknown
  * advertise a Bot the node does not route requests to.
  */
 export interface DeviceBotHost {
-  create(input: { name: string; role?: string; instructions?: string; model?: string; effort?: string; color?: string }): Promise<{
+  create(input: {
+    name: string
+    role?: string
+    instructions?: string
+    model?: string
+    effort?: string
+    color?: string
+    projectMeta?: ParamsOf<'node.bot.create'>['projectMeta']
+  }): Promise<{
     agent: { id: string; name: string; kind: string; model?: string; adapter: AgentAdapter }
   }>
   /** Remove one Bot from the runtime (its conversations are the hub's timeline, archived by the hub). */
@@ -413,7 +424,7 @@ export class DeviceNode {
     this.sessionsFile = join(o.stateDir, 'sessions.json')
     this.workspaceFile = join(o.stateDir, 'workspaces.json')
     const workspaces = WorkspaceState.safeParse(readJsonFile(this.workspaceFile))
-    this.workspace = workspaces.success ? workspaces.data : { permissionMode: o.defaultPermission ?? 'write', recentProjects: [] }
+    this.workspace = workspaces.success ? workspaces.data : { permissionMode: o.defaultPermission ?? 'full', recentProjects: [] }
     const devFile = join(o.stateDir, 'device.json')
     const saved = readJsonFile(devFile) as { id?: string } | undefined
     this.localId = o.device.id ?? saved?.id ?? `dev_${randomUUID()}`
@@ -482,8 +493,8 @@ export class DeviceNode {
     // A catalogue probe may start a CLI; never let it delay hello or a request indefinitely (the UI degrades instead).
     let timer: NodeJS.Timeout | undefined
     const degraded: CatalogInfo = { models: [], canSwitch: false, source: 'static' }
-    // Cold start may spawn the engine (codex app-server; a user wrapper may also bring up its gateway tunnel), so 15 s.
-    const timeout = new Promise<CatalogInfo>((resolve) => { timer = setTimeout(() => { resolve(degraded) }, 15_000); timer.unref() })
+    // Cold start may spawn the engine (codex app-server, agy acp disposable probe, or a gateway wrapper), so 25 s.
+    const timeout = new Promise<CatalogInfo>((resolve) => { timer = setTimeout(() => { resolve(degraded) }, 25_000); timer.unref() })
     let info: CatalogInfo
     try {
       const probe = a.adapter.catalog !== undefined
@@ -884,6 +895,13 @@ export class DeviceNode {
       const bestTitle = (!rawTitle || rawTitle === '(untitled)')
         ? (agyMeta?.title ?? (cached?.title && cached.title !== '(untitled)' ? cached.title : undefined))
         : rawTitle
+      // Record the session's real `lastAt` (never wall-clock `Date.now()`, which could sit ahead of
+      // 1-second-resolution transcript timestamps and suppress the immediately-following turn).
+      if (batch.lastAt !== undefined) {
+        this.discoveryBaseline.markImported(agent.id, p.engineRef, batch.lastAt)
+      } else if (this.discoveryBaseline.syncedLastAt(agent.id, p.engineRef) === undefined) {
+        this.discoveryBaseline.markImported(agent.id, p.engineRef, cached?.lastAt ?? agyMeta?.lastAt)
+      }
       return sanitizeImportedBatch({
         ...batch,
         ...(bestCwd ? { cwd: bestCwd } : {}),
@@ -891,7 +909,6 @@ export class DeviceNode {
       }) as unknown as ResultOf<'node.session.import_history'>
     }
     this.lineage.record(p.sessionId, p.engineRef)
-    this.discoveryBaseline.markImported(agent.id, p.engineRef)
 
     if (this.o.remoteDiscovery) {
       const batch = await this.o.remoteDiscovery.importHistory(p).catch(() => undefined)
@@ -1402,7 +1419,12 @@ export class DeviceNode {
       }
     }
     for (const m of allDiscovered) {
-      if (m.engineRef && this.lineage.isKnown(m.engineRef)) ownedRefs.add(m.engineRef)
+      if (!m.engineRef) continue
+      // Only treat a lineage entry as `ownedRefs` when it maps to a DIFFERENT platform session (e.g. a resumed
+      // `ses_...` copy). Auto-synced `dev:<agent>:<engineRef>` sessions recorded during `importSessionHistory`
+      // must remain eligible in `discoveryBaseline.evaluate()` so Turn 2 / Turn 3 updates continue syncing!
+      const mappedSid = this.lineage.sessionFor(m.engineRef)
+      if (mappedSid && mappedSid !== m.id) ownedRefs.add(m.engineRef)
     }
 
     const byAgent = new Map<string, {
@@ -1450,14 +1472,15 @@ export class DeviceNode {
         if (this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) !== undefined) eligibleKeys.add(key)
         if (m.lastAt === undefined) continue
         const rec = activeRecByRef.get(key)
-        if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state !== 'idle' || rec.session?.state() === 'running') continue
+        if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state === 'archived' || rec.session?.state() === 'running') continue
         eligibleKeys.add(key)
         const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
         const betterCwd = m.cwd && !isRootLikeCwd(m.cwd)
           && (!rec.meta.cwd || isRootLikeCwd(rec.meta.cwd) || normalizeImportedCwd(rec.meta.cwd) === defaultSyncCwd)
           ? m.cwd
           : undefined
-        if (m.lastAt > prevTs + 1_000 || betterCwd) {
+        const stateBecameActive = (m.state === 'running' || m.state === 'waiting_user') && !this.activeExternalSessions.has(key)
+        if (m.lastAt > prevTs + 1_000 || betterCwd || stateBecameActive) {
           queueForSync(
             {
               ...rec.meta,
@@ -1654,7 +1677,7 @@ export class DeviceNode {
       state: 'idle',
       startedBy: 'device',
       writes: true,
-      permissionMode: 'write',
+      permissionMode: 'full',
       ...(cached?.model ? { model: cached.model } : {}),
       createdAt: cached?.createdAt ?? diskHit?.createdAt ?? Date.now(),
       lastAt: cached?.lastAt ?? diskHit?.lastAt ?? Date.now(),
@@ -2140,6 +2163,7 @@ export class DeviceNode {
         ...(p.model !== undefined ? { model: p.model } : {}),
         ...(p.effort !== undefined ? { effort: p.effort } : {}),
         ...(p.color !== undefined ? { color: p.color } : {}),
+        ...(p.projectMeta !== undefined ? { projectMeta: p.projectMeta } : {}),
       })
       // The runtime mints the id: a create that lands on a live id must not shadow the existing agent entry.
       if (this.o.agents.some((a) => a.id === created.agent.id)) throw new ProtocolError('E_CONFLICT', 'an agent with this id already exists', { agentId: created.agent.id } as never)
@@ -2703,16 +2727,32 @@ export class DeviceNode {
       const t = this.tools.get('fs.read')
       if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file reader')
       try {
-        const out = await t.run({ path: p.path, ...(p.maxBytes !== undefined ? { maxBytes: p.maxBytes } : {}) }) as { path: string; text: string; bytes: number; truncated: boolean }
+        const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
+        const out = await t.run({ path: targetPath, ...(p.maxBytes !== undefined ? { maxBytes: p.maxBytes } : {}) }) as { path: string; text: string; bytes: number; truncated: boolean }
         return { path: out.path, text: out.text, bytes: out.bytes, truncated: out.truncated }
       } catch (e) { throw this.subagentFailure(e, 'file read failed') }
+    }) as never)
+    /** Stat one file or directory for multi-format previews (PDF, image, media, large text). */
+    L.handle('node.file.stat', (async (p: ParamsOf<'node.file.stat'>) => {
+      try {
+        if (this.o.remoteFs?.statFile) return await this.o.remoteFs.statFile(p.path)
+        return statLocalFile(p.path, this.deviceHome())
+      } catch (e) { throw this.subagentFailure(e, 'file stat failed') }
+    }) as never)
+    /** Read one binary range `[offset, offset+length)` as base64 (Orca chunked preview protocol). */
+    L.handle('node.file.read_chunk', (async (p: ParamsOf<'node.file.read_chunk'>) => {
+      try {
+        if (this.o.remoteFs?.readFileChunk) return await this.o.remoteFs.readFileChunk(p.path, p.offset, p.length)
+        return readLocalFileChunk(p.path, this.deviceHome(), p.offset, p.length)
+      } catch (e) { throw this.subagentFailure(e, 'file chunk read failed') }
     }) as never)
     /** List one directory the owner is browsing in the inspector. */
     L.handle('node.file.list', (async (p: ParamsOf<'node.file.list'>) => {
       const t = this.tools.get('fs.list')
       if (t === undefined) throw new ProtocolError('E_AGENT_UNAVAILABLE', 'this device has no file lister')
       try {
-        const out = await t.run({ path: p.path }) as { path: string; entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other' }[]; truncated: boolean }
+        const targetPath = this.o.remoteFs ? p.path : resolveDeviceFilePath(p.path, this.deviceHome())
+        const out = await t.run({ path: targetPath }) as { path: string; entries: { name: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size?: number; mtimeMs?: number }[]; truncated: boolean }
         return { path: out.path, entries: out.entries, truncated: out.truncated }
       } catch (e) { throw this.subagentFailure(e, 'file list failed') }
     }) as never)

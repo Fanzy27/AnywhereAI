@@ -1757,20 +1757,19 @@ export function createCodexAdapter(spec: LaunchSpec, options: CodexAdapterOption
       host.trackThread(s)
       lastSessionCwd = opts.cwd
       const explicitProf = isCodexPermissionModeId(opts.modeId) ? CODEX_PERMISSION_PROFILES[opts.modeId] : undefined
+      const effectiveTier = opts.mode ?? 'full'
       const params = {
         cwd: opts.cwd,
         ...(opts.system ? { developerInstructions: opts.system } : {}),
         ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
         ...(explicitProf
           ? { sandbox: explicitProf.sandbox, approvalPolicy: explicitProf.approvalPolicy }
-          : opts.mode
-            ? { sandbox: SANDBOX[opts.mode], approvalPolicy: opts.mode === 'full' ? 'never' : 'on-request' }
-            : {}),
+          : { sandbox: SANDBOX[effectiveTier], approvalPolicy: effectiveTier === 'full' ? 'never' : 'on-request' }),
       }
       s.model = opts.model && opts.model !== 'default' ? opts.model : undefined
       s.effort = opts.effort
       s.cwd = opts.cwd
-      s.lastPermissionModeId = explicitProf ? explicitProf.sandbox : opts.mode ? SANDBOX[opts.mode] : 'workspace-write'
+      s.lastPermissionModeId = explicitProf ? explicitProf.sandbox : SANDBOX[effectiveTier]
       if (opts.planMode === true || opts.modeId === 'plan') {
         s.planMode = true
         s.modeId = 'plan'

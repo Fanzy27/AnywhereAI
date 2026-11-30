@@ -126,18 +126,29 @@ export async function createProposal(db: Db, input: CreateProposalInput, now = D
       cwd: target.cwd ?? proj.root_path,
     }
   } else if (target.mode === 'new' && target.projectId) {
-    const proj = (await db.query<{ id: string; status: string; device_id: string; root_path: string; default_agent_id: string | null; default_permission: 'read' | 'write' | 'full' }>(
-      `SELECT id, status, device_id, root_path, default_agent_id, default_permission FROM projects WHERE id=$1`,
+    const proj = (await db.query<{
+      id: string; status: string; device_id: string; root_path: string; default_agent_id: string | null
+      default_permission: 'read' | 'write' | 'full'; default_mode_id: string | null; default_model: string | null; default_effort: string | null
+    }>(
+      `SELECT id, status, device_id, root_path, default_agent_id, default_permission, default_mode_id, default_model, default_effort FROM projects WHERE id=$1`,
       [target.projectId],
     )).rows[0]
     if (proj && proj.status !== 'archived') {
+      const resolvedAgentId = target.agentId ?? proj.default_agent_id ?? undefined
+      const resolvedPermission = target.permission ?? proj.default_permission
+      const matchesDefaultAgent = !proj.default_agent_id || resolvedAgentId === proj.default_agent_id
       target = {
         ...target,
         projectId: proj.id,
         deviceId: target.deviceId ?? proj.device_id,
         cwd: target.cwd ?? proj.root_path,
-        ...(target.agentId === undefined && proj.default_agent_id ? { agentId: proj.default_agent_id } : {}),
-        permission: target.permission ?? proj.default_permission,
+        ...(resolvedAgentId !== undefined ? { agentId: resolvedAgentId } : {}),
+        permission: resolvedPermission,
+        ...(target.modeId === undefined && matchesDefaultAgent && proj.default_mode_id && resolvedPermission === proj.default_permission
+          ? { modeId: proj.default_mode_id }
+          : {}),
+        ...(target.model === undefined && matchesDefaultAgent && proj.default_model ? { model: proj.default_model } : {}),
+        ...(target.effort === undefined && matchesDefaultAgent && proj.default_effort ? { effort: proj.default_effort } : {}),
       }
     }
   }
@@ -197,8 +208,9 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
       const proj = (await deps.db.query<{
         id: string; name: string; status: string; device_id: string; root_path: string; bot_agent_id: string | null
         bot_device_id: string | null; bot_session_id: string | null; default_agent_id: string | null; default_permission: 'read' | 'write' | 'full'
+        default_mode_id: string | null; default_model: string | null; default_effort: string | null
       }>(
-        `SELECT id, name, status, device_id, root_path, bot_agent_id, bot_device_id, bot_session_id, default_agent_id, default_permission FROM projects WHERE id=$1`,
+        `SELECT id, name, status, device_id, root_path, bot_agent_id, bot_device_id, bot_session_id, default_agent_id, default_permission, default_mode_id, default_model, default_effort FROM projects WHERE id=$1`,
         [t.projectId],
       )).rows[0]
       if (!proj || proj.status === 'archived') {
@@ -218,6 +230,9 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
           const opened = await deps.hub.openSession({
             deviceId: proj.device_id, agentId: proj.default_agent_id, mode: 'new', startedBy: 'chief', taskId,
             projectId: proj.id, cwd: proj.root_path, permissionMode: proj.default_permission,
+            ...(proj.default_mode_id ? { modeId: proj.default_mode_id } : {}),
+            ...(proj.default_model ? { model: proj.default_model } : {}),
+            ...(proj.default_effort ? { effort: proj.default_effort } : {}),
           })
           const fallbackSid = opened.session.id
           await deps.tasks.bindSession(taskId, fallbackSid)
@@ -312,7 +327,8 @@ export async function dispatchProposal(deps: DispatchDeps, row: ProposalRow, now
         deviceId: t.deviceId, agentId: t.agentId, mode: 'new', startedBy: 'chief', taskId,
         ...(t.projectId !== undefined ? { projectId: t.projectId } : {}),
         ...(t.cwd !== undefined ? { cwd: t.cwd } : {}), ...(t.title !== undefined ? { title: t.title } : {}),
-        permissionMode: t.permission === 'read' ? 'read' : t.permission === 'full' ? 'full' : 'write',
+        permissionMode: t.permission ?? 'full',
+        ...(t.modeId !== undefined ? { modeId: t.modeId } : {}),
         ...(t.model !== undefined ? { model: t.model } : {}), ...(t.effort !== undefined ? { effort: t.effort } : {}),
       })
       sessionId = opened.session.id
