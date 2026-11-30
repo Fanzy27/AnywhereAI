@@ -127,6 +127,12 @@ export function wakeForEvent(ev: ChiefEvent): EnqueueInput | undefined {
   }
 }
 
+export type WakeSkipReason = 'proactivity_disabled' | 'kind_disabled' | 'daily_cap' | 'cooldown' | 'duplicate'
+export interface EnqueueResult {
+  id?: number | undefined
+  skippedReason?: WakeSkipReason | undefined
+}
+
 export class ChiefWakes {
   private readonly db: Db
   private readonly log: Log
@@ -135,53 +141,96 @@ export class ChiefWakes {
   constructor(db: Db, log: Log, now: () => number = Date.now, settings?: ProactivitySettings) { this.db = db; this.log = log; this.now = now; this.settings = settings }
 
   async enqueue(input: EnqueueInput): Promise<number | undefined> {
+    return (await this.enqueueWithResult(input)).id
+  }
+
+  async enqueueWithResult(input: EnqueueInput): Promise<EnqueueResult> {
     const now = this.now()
     let availableAt = input.availableAt ?? now
+    const priority = input.priority ?? 50
+    const isTargeted = typeof input.targetAgentId === 'string' && input.targetAgentId.length > 0
+    const isCoordination = isTargeted || input.kind === 'project_escalation' || input.kind === 'turn_done'
     if (this.settings) {
       const s = await this.settings.get()
-      if (!s.enabled) return undefined
-      if (this.settings.kindRule(s, input.kind).enabled === false) return undefined
-      if (await this.settings.wakesToday(s) >= s.maxWakesPerDay) { this.log.warn({ kind: input.kind }, 'wake skipped: daily cap'); return undefined }
+      if (!s.enabled && !isTargeted) {
+        this.log.info({ kind: input.kind }, 'wake skipped: proactivity disabled')
+        return { skippedReason: 'proactivity_disabled' }
+      }
+      if (!isTargeted && this.settings.kindRule(s, input.kind).enabled === false) {
+        this.log.info({ kind: input.kind }, 'wake skipped: kind disabled')
+        return { skippedReason: 'kind_disabled' }
+      }
+      const bypassCap = isCoordination || priority >= 80
+      if (!bypassCap && await this.settings.wakesToday(s) >= s.maxWakesPerDay) {
+        this.log.warn({ kind: input.kind, maxWakesPerDay: s.maxWakesPerDay }, 'wake skipped: daily cap')
+        return { skippedReason: 'daily_cap' }
+      }
       const cooldown = this.settings.kindRule(s, input.kind).cooldownSec ?? 0
-      if (cooldown > 0) {
+      if (cooldown > 0 && priority < 80) {
         const since = now - cooldown * 1_000
-        const entity = (['sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
+        const entity = (['projectId', 'sessionId', 'taskId', 'reminderId', 'ruleId'] as const)
           .map((k) => (typeof input.payload?.[k] === 'string' ? [k, input.payload[k] as string] as const : undefined))
           .find((pair) => pair !== undefined)
         const r = await this.db.query<{ n: string }>(
           `SELECT count(*)::text AS n FROM chief_wakes WHERE kind=$1 AND status <> 'dropped' AND created_at >= $2${entity ? ` AND payload->>'${entity[0]}'=$3` : ''}`,
           entity ? [input.kind, since, entity[1]] : [input.kind, since],
         )
-        if (Number(r.rows[0]?.n ?? 0) > 0) { this.log.info({ kind: input.kind }, 'wake skipped: cooldown'); return undefined }
+        if (Number(r.rows[0]?.n ?? 0) > 0) {
+          this.log.info({ kind: input.kind, entity: entity?.[0] }, 'wake skipped: cooldown')
+          return { skippedReason: 'cooldown' }
+        }
       }
       const bypassQuiet = (input.kind === 'custom_rule' && input.payload?.['quiet'] === true)
-        || (input.kind === 'turn_done' && (input.targetAgentId ?? null) !== null)
+        || (input.kind === 'turn_done' && isTargeted)
       if (!bypassQuiet) {
-        availableAt = this.settings.deferForQuiet(s, availableAt, input.priority ?? 50)
+        availableAt = this.settings.deferForQuiet(s, availableAt, priority)
       }
     }
     const r = await this.db.query<{ id: number }>(
       `INSERT INTO chief_wakes(kind,dedupe_key,text,priority,available_at,hidden,payload,target_agent_id,created_at,expires_at)
        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)
        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`,
-      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), input.priority ?? 50, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), input.targetAgentId ?? null, now, input.expiresAt ?? now + 86_400_000])
-    return r.rows[0]?.id
+      [input.kind, input.dedupeKey ?? null, input.text.slice(0, 24_000), priority, availableAt, input.hidden === true, JSON.stringify(input.payload ?? {}), input.targetAgentId ?? null, now, input.expiresAt ?? now + 86_400_000])
+    const id = r.rows[0]?.id
+    if (id === undefined) return { skippedReason: 'duplicate' }
+    return { id }
   }
 
   /** Atomically claim the next due pending wake, skipping stale items and deferring low-priority wakes during quiet hours or active user chat. */
   async claim(opts: { targetAgentId?: string | null | undefined; includeAnyTarget?: boolean | undefined } = {}): Promise<WakeRow | undefined> {
     const settings = this.settings ? await this.settings.get() : undefined
-    if (settings && this.settings) {
-      if (!settings.enabled) return undefined
-      if (settings.maxModelTurnsPerDay > 0 && await this.settings.modelTurnsToday(settings) >= settings.maxModelTurnsPerDay) return undefined
+    const chiefDisabled = settings !== undefined && !settings.enabled
+    const targetingBotOnly = typeof opts.targetAgentId === 'string' && opts.targetAgentId.length > 0
+    if (chiefDisabled && !targetingBotOnly && opts.includeAnyTarget !== true) {
+      return undefined
     }
+    const chiefTurnsOverCap = !targetingBotOnly && settings !== undefined && this.settings !== undefined
+      && settings.maxModelTurnsPerDay > 0
+      && await this.settings.modelTurnsToday(settings) >= settings.maxModelTurnsPerDay
     return this.db.tx(async (c) => {
       const now = this.now()
       // Detect if the user is actively conversing with the Chief right now so low-priority background wakes do not interrupt mid-flow.
-      const chiefActiveRow = (await c.query<{ state: string; last_at: number }>(
-        `SELECT state, last_at FROM sessions WHERE agent_id='chief' AND state IN ('running', 'idle', 'waiting_user') ORDER BY last_at DESC LIMIT 1`,
+      const chiefActiveRow = (await c.query<{ id: string; state: string; last_at: number }>(
+        `SELECT id, state, last_at FROM sessions WHERE agent_id='chief' AND state IN ('running', 'idle', 'waiting_user') ORDER BY last_at DESC LIMIT 1`,
       )).rows[0]
-      const chiefBusy = chiefActiveRow !== undefined && (chiefActiveRow.state === 'running' || (now - Number(chiefActiveRow.last_at)) < 90_000)
+      const chiefMidTurn = chiefActiveRow?.state === 'running'
+      let chiefBusy = chiefMidTurn
+      if (!chiefBusy && chiefActiveRow !== undefined) {
+        // Only treat an idle Chief session as "actively chatting" when a human user message (not a background receipt/notice)
+        // happened within the last 90s; fall back to `last_at` when a synthetic test session has no event rows.
+        const userEv = (await c.query<{ received_at: number }>(
+          `SELECT received_at FROM session_events
+            WHERE session_id=$1 AND kind='user_message' AND COALESCE(payload->'origin'->>'kind', 'user') <> 'automation'
+            ORDER BY seq DESC LIMIT 1`,
+          [chiefActiveRow.id],
+        )).rows[0]
+        if (userEv !== undefined) {
+          chiefBusy = (now - Number(userEv.received_at)) < 90_000
+        } else {
+          const anyEv = (await c.query<{ n: string }>(`SELECT 1::text AS n FROM session_events WHERE session_id=$1 LIMIT 1`, [chiefActiveRow.id])).rows[0]
+          chiefBusy = anyEv === undefined && (now - Number(chiefActiveRow.last_at)) < 90_000
+        }
+      }
 
       const args: unknown[] = [now]
       let targetFilter = 'AND target_agent_id IS NULL'
@@ -197,8 +246,9 @@ export class ChiefWakes {
           WHERE ((status='pending' AND available_at <= $1) OR (status='delivered' AND lease_until IS NOT NULL AND lease_until < $1))
             AND (expires_at IS NULL OR expires_at > $1)
             ${targetFilter}
-          ORDER BY priority DESC, id ASC LIMIT 8 FOR UPDATE SKIP LOCKED`, args)).rows
+          ORDER BY priority DESC, id ASC LIMIT 24 FOR UPDATE SKIP LOCKED`, args)).rows
 
+      let loggedCapSkip = false
       for (const row of candidates) {
         const id = Number(row['id'])
         const kind = String(row['kind'])
@@ -206,6 +256,18 @@ export class ChiefWakes {
         const payload = (row['payload'] ?? {}) as Record<string, unknown>
 
         const rowTarget = row['target_agent_id'] === null || row['target_agent_id'] === undefined ? null : String(row['target_agent_id'])
+        if (rowTarget === null) {
+          if (chiefDisabled) continue
+          // Daily model-turn cap throttles routine proactive nudges only; never starve urgent wakes,
+          // explicit Project Bot escalations, dispatch receipts, or Project Bot targeted wakes.
+          if (chiefTurnsOverCap && priority < 80 && kind !== 'project_escalation' && kind !== 'turn_done') {
+            if (!loggedCapSkip) {
+              this.log.warn({ kind, priority, maxModelTurnsPerDay: settings?.maxModelTurnsPerDay }, 'chief wake skipped: daily model turn cap reached')
+              loggedCapSkip = true
+            }
+            continue
+          }
+        }
         // Re-check quiet hours at delivery time (handles quiet-window changes or retries crossing into quiet hours).
         const bypassQuiet = (kind === 'custom_rule' && payload['quiet'] === true)
           || (kind === 'turn_done' && rowTarget !== null)
@@ -239,31 +301,60 @@ export class ChiefWakes {
             continue
           }
         }
-        if (kind === 'task_candidate' && typeof payload['candidateId'] === 'string') {
-          const cand = (await c.query<{ status: string }>(`SELECT status FROM candidates WHERE id=$1`, [payload['candidateId']])).rows[0]
-          if (!cand || cand.status !== 'pending') {
-            await c.query(`UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL WHERE id=$1`, [id])
-            continue
+        if (kind === 'task_candidate') {
+          const candIds = Array.isArray(payload['candidateIds'])
+            ? (payload['candidateIds'] as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0)
+            : typeof payload['candidateId'] === 'string' && payload['candidateId'].length > 0
+              ? [payload['candidateId']]
+              : []
+          if (candIds.length > 0) {
+            const pending = (await c.query<{ id: string }>(
+              `SELECT id FROM candidates WHERE id = ANY($1::text[]) AND status = 'pending' LIMIT 1`,
+              [candIds],
+            )).rows[0]
+            if (!pending) {
+              await c.query(`UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL WHERE id=$1`, [id])
+              continue
+            }
           }
         }
 
         // Defer low-priority proactive nudges while the user is actively chatting with Chief or Chief is mid-turn;
-        // urgent items (>= 80) still go through. Targeted Project Bot wakes are never blocked by Chief's conversation state.
-        // Routine `project_escalation` wakes defer during quiet hours (above) and while Chief is mid-turn, but deliver promptly once Chief is idle.
-        const chiefMidTurn = chiefActiveRow?.state === 'running'
-        if (rowTarget === null && priority < 80 && (kind === 'project_escalation' ? chiefMidTurn : chiefBusy)) {
-          const deferMs = chiefMidTurn ? 20_000 : 90_000
-          await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
-          continue
-        }
-        if (rowTarget !== null && priority < 80) {
-          const botRow = (await c.query<{ state: string }>(
-            `SELECT state FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
-            [rowTarget],
-          )).rows[0]
-          if (botRow?.state === 'running') {
+        // also defer `turn_done` dispatch receipts while Chief or a Project Bot is mid-turn so a background session-end
+        // event never splices into or interrupts an active user turn.
+        if (rowTarget === null) {
+          if (kind === 'turn_done' && chiefMidTurn) {
             await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
             continue
+          }
+          if (priority < 80 && (kind === 'project_escalation' ? chiefMidTurn : chiefBusy)) {
+            const deferMs = chiefMidTurn ? 20_000 : 90_000
+            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + deferMs, id])
+            continue
+          }
+        }
+        if (rowTarget !== null) {
+          const botRow = (await c.query<{ id: string; state: string }>(
+            `SELECT id, state FROM sessions WHERE agent_id=$1 AND kind='normal' AND worker=false AND state<>'archived' ORDER BY last_at DESC LIMIT 1`,
+            [rowTarget],
+          )).rows[0]
+          if (botRow?.state === 'running' && (priority < 85 || kind === 'turn_done')) {
+            await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 20_000, id])
+            continue
+          }
+          // Short grace window after a human user message to a Project Bot so a concurrent `turn_done` wake does not
+          // coalesce into the same DSH `next-turn` batch as the user's in-flight prompt.
+          if (botRow !== undefined && kind === 'turn_done') {
+            const recentHuman = (await c.query<{ received_at: number }>(
+              `SELECT received_at FROM session_events
+                WHERE session_id=$1 AND kind='user_message' AND COALESCE(payload->'origin'->>'kind', 'user') <> 'automation'
+                ORDER BY seq DESC LIMIT 1`,
+              [botRow.id],
+            )).rows[0]
+            if (recentHuman !== undefined && (now - Number(recentHuman.received_at)) < 10_000) {
+              await c.query(`UPDATE chief_wakes SET status='pending', available_at=$1, lease_until=NULL WHERE id=$2`, [now + 10_000, id])
+              continue
+            }
           }
         }
 

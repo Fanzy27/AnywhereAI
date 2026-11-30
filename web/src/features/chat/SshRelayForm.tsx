@@ -12,7 +12,25 @@ import {
   setupValue,
   type RemoteHostProbeResult,
   type SshHostEntry,
+  type SshRelayStatus,
 } from '../../lib/setup'
+
+function sameRelayHost(
+  relay: SshRelayStatus,
+  cand: { host: string; user?: string; port?: number; hostname?: string; home?: string },
+): boolean {
+  const rHost = relay.lastProbe?.hostname?.trim().toLowerCase()
+  const cHost = cand.hostname?.trim().toLowerCase()
+  const rHome = relay.lastProbe?.home?.trim()
+  const cHome = cand.home?.trim()
+  if (rHost && cHost && rHost === cHost && (!rHome || !cHome || rHome === cHome)) return true
+  if (relay.host.trim().toLowerCase() !== cand.host.trim().toLowerCase()) return false
+  if ((relay.port ?? 22) !== (cand.port ?? 22)) return false
+  const ru = relay.user?.trim()
+  const cu = cand.user?.trim()
+  if (ru && cu && ru !== cu) return false
+  return true
+}
 
 function sshHostSubtitle(h: SshHostEntry): string {
   const target = h.hostName && h.hostName !== h.alias ? h.hostName : ''
@@ -40,6 +58,7 @@ export function SshRelayForm({
   const t = useT()
   const { toast } = useStore()
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([])
+  const [existingRelays, setExistingRelays] = useState<SshRelayStatus[]>([])
   const [hostsOpen, setHostsOpen] = useState(false)
   const [hostQuery, setHostQuery] = useState('')
   const [host, setHost] = useState('')
@@ -59,6 +78,11 @@ export function SshRelayForm({
     setErr('')
     setProbe(null)
     setHostQuery('')
+    if (window.aaRemote?.list) {
+      void setupValue(window.aaRemote.list())
+        .then((list) => setExistingRelays(list))
+        .catch(() => setExistingRelays([]))
+    }
     if (window.aaSetup?.scanSshHosts) {
       void setupValue(window.aaSetup.scanSshHosts())
         .then((list) => {
@@ -71,6 +95,20 @@ export function SshRelayForm({
         })
     }
   }, [active])
+
+  const parsedPort = port.trim() ? Number(port.trim()) : undefined
+  const matchedRelay = useMemo(() => {
+    if (!host.trim()) return undefined
+    return existingRelays.find((r) =>
+      sameRelayHost(r, {
+        host: host.trim(),
+        ...(user.trim() ? { user: user.trim() } : {}),
+        ...(parsedPort && Number.isFinite(parsedPort) ? { port: parsedPort } : {}),
+        ...(probe?.ok && probe.hostname ? { hostname: probe.hostname } : {}),
+        ...(probe?.ok && probe.home ? { home: probe.home } : {}),
+      }),
+    )
+  }, [existingRelays, host, user, parsedPort, probe])
 
   const filteredHosts = useMemo(() => {
     const q = hostQuery.trim().toLowerCase()
@@ -130,16 +168,31 @@ export function SshRelayForm({
     setConnecting(true)
     setErr('')
     try {
+      const lastProbe = probe?.ok
+        ? {
+            at: Date.now(),
+            ...(probe.hostname ? { hostname: probe.hostname } : {}),
+            platform: probe.platform,
+            ...(probe.osName ? { osName: probe.osName } : {}),
+            ...(probe.arch ? { arch: probe.arch } : {}),
+            ...(probe.home ? { home: probe.home } : {}),
+            agents: probe.agents,
+          }
+        : undefined
+      const mergedAgents = matchedRelay
+        ? [...new Set([...matchedRelay.agents, ...selectedAgents])]
+        : selectedAgents
       const added = await setupValue(window.aaRemote.add({
         displayName: displayName.trim() || host.trim(),
         host: host.trim(),
         ...(user.trim() ? { user: user.trim() } : {}),
         ...(port.trim() ? { port: Number(port) } : {}),
         ...(identityFile.trim() ? { identityFile: identityFile.trim() } : {}),
-        agents: selectedAgents.length > 0 ? selectedAgents : ['claude', 'codex'],
+        agents: mergedAgents.length > 0 ? mergedAgents : ['claude', 'codex'],
         autoConnect,
+        ...(lastProbe ? { lastProbe } : {}),
       }))
-      if (probe?.ok) {
+      if (probe?.ok || matchedRelay) {
         await setupValue(window.aaRemote.connect({ id: added.id }))
         toast(t('settings.relay.connected', { name: added.displayName }), { tone: 'ok' })
       } else {
@@ -247,6 +300,9 @@ export function SshRelayForm({
                       {filteredHosts.map((h) => {
                         const activeItem = host === h.alias
                         const sub = sshHostSubtitle(h)
+                        const alreadyAdded = existingRelays.some((r) =>
+                          sameRelayHost(r, { host: h.alias, ...(h.user ? { user: h.user } : {}), ...(h.port ? { port: h.port } : {}) }),
+                        )
                         return (
                           <button
                             key={h.alias}
@@ -257,7 +313,10 @@ export function SshRelayForm({
                             onClick={() => pickHost(h)}
                           >
                             <span className="relay-ssh-item-copy">
-                              <span className="relay-ssh-item-alias">{h.alias}</span>
+                              <span className="relay-ssh-item-alias">
+                                {h.alias}
+                                {alreadyAdded && <span className="muted" style={{ marginLeft: 6, fontSize: 11 }}>({t('settings.relay.hostAlreadyAdded')})</span>}
+                              </span>
                               {sub && <span className="relay-ssh-item-sub">{sub}</span>}
                             </span>
                             {activeItem && <Check size={14} strokeWidth={2} className="relay-ssh-item-check" aria-hidden />}
@@ -307,6 +366,15 @@ export function SshRelayForm({
             </Button>
           </div>
 
+          {matchedRelay && (
+            <p className="settings-hint" role="status">
+              {t('settings.relay.existingHostBanner', {
+                name: matchedRelay.displayName,
+                agents: matchedRelay.agents.join(', ') || '—',
+              })}
+            </p>
+          )}
+
           {probe?.ok && (
             <div className="relay-probe-box">
               <div className="row between gap-2 wrap settings-hint">
@@ -318,16 +386,23 @@ export function SshRelayForm({
               ) : (
                 <div className="stack gap-1">
                   <span className="field-label">{t('settings.relay.detectedAgents', { n: installedProbed.length })}</span>
-                  {installedProbed.map((a) => (
-                    <label key={a.id} className="relay-probe-agent">
-                      <input
-                        type="checkbox"
-                        checked={selectedAgents.includes(a.id)}
-                        onChange={(e) => setSelectedAgents((cur) => e.target.checked ? [...cur, a.id] : cur.filter((x) => x !== a.id))}
-                      />
-                      <span>{a.name}{a.version ? ` · ${a.version}` : ''}</span>
-                    </label>
-                  ))}
+                  {installedProbed.map((a) => {
+                    const alreadyConnected = Boolean(matchedRelay?.agents.includes(a.id))
+                    return (
+                      <label key={a.id} className="relay-probe-agent">
+                        <input
+                          type="checkbox"
+                          checked={alreadyConnected || selectedAgents.includes(a.id)}
+                          disabled={alreadyConnected || connecting}
+                          onChange={(e) => setSelectedAgents((cur) => e.target.checked ? [...cur, a.id] : cur.filter((x) => x !== a.id))}
+                        />
+                        <span>
+                          {a.name}{a.version ? ` · ${a.version}` : ''}
+                          {alreadyConnected ? <span className="muted"> · {t('settings.relay.agentAlreadyConnected')}</span> : null}
+                        </span>
+                      </label>
+                    )
+                  })}
                 </div>
               )}
             </div>
@@ -347,7 +422,13 @@ export function SshRelayForm({
               </Button>
             )}
             <Button variant="primary" disabled={connecting || !host.trim()} onClick={() => void saveAndConnect()}>
-              {connecting ? t('settings.relay.connecting') : probe?.ok ? t('settings.relay.saveAndConnect') : t('settings.relay.saveOnly')}
+              {connecting
+                ? t('settings.relay.connecting')
+                : matchedRelay
+                  ? t('settings.relay.updateAndConnect')
+                  : probe?.ok
+                    ? t('settings.relay.saveAndConnect')
+                    : t('settings.relay.saveOnly')}
             </Button>
           </div>
         </>

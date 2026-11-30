@@ -9,7 +9,7 @@ import { usePendingNotifications } from '../lib/pendingNotify'
 import { useNotificationPush } from '../lib/notificationsPush'
 import { useReminderAlerts, useServerReminders } from '../lib/reminders'
 import { useT } from '../lib/i18n'
-import { Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
+import { AutoGrowTextarea, Badge, BrandIcon, Button, Kbd, Overlay, Toasts, cx } from '../ui'
 import { isFullscreen, nativePlatform, onNativeCapture, onNativeKeyboard, onNativeNavigate, scheduleReminders, setBadge } from '../lib/native'
 import { isWebPushSupported, syncExistingWebPushSubscription } from '../lib/webPush'
 import { NOW } from '../data/mock'
@@ -372,7 +372,7 @@ function CaptureSheet() {
   return (
     <Overlay open={captureOpen} onClose={() => setCaptureOpen(false)} title={t('capture.title')}>
       <div className="stack gap-3">
-        <textarea className="textarea" data-autofocus value={text} onChange={(e) => setText(e.target.value)} placeholder={t('capture.placeholder')} aria-label={t('capture.title')} rows={4}
+        <AutoGrowTextarea className="textarea" data-autofocus value={text} onChange={(e) => setText(e.target.value)} placeholder={t('capture.placeholder')} aria-label={t('capture.title')} minRows={4}
           onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit() }} />
         <div className="row gap-2 wrap" style={{ minHeight: 22 }} aria-live="polite">
           {hints.map((h) => <span key={h} className="pill pill-agent">{h}</span>)}

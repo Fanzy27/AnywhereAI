@@ -36,7 +36,7 @@ function demoWorkspaceListing(requested: string | undefined, known: string[]): W
     entries: [...names].sort().map((name) => ({ name, path: `${prefix}${name}` })),
   }
 }
-import { AgentTile, Button, Overlay, Segmented, cx } from '../../ui'
+import { AgentTile, AutoGrowTextarea, Button, Overlay, Segmented, cx } from '../../ui'
 import './todo-launch.css'
 
 /**
@@ -213,10 +213,10 @@ export function TodoLaunchPopover({ todo, open, onClose, onLaunched, startedBy =
               </button>
             )}
           </div>
-          <textarea
+          <AutoGrowTextarea
             id="tl-prompt"
             className="tl-prompt-input"
-            rows={4}
+            minRows={4}
             value={promptText}
             placeholder={t('todoLaunch.promptPlaceholder')}
             onChange={(e) => setCustomPrompt(e.target.value)}

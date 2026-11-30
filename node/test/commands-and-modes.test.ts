@@ -1796,3 +1796,95 @@ rl.on('line', (line) => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('DeviceNode: in-place configure({ modeId, planMode: false }) persists permissionMode emitted by adapter', async () => {
+  const root = tmp('aa-m2-node-mode-perm-')
+  const homeDir = join(root, 'home')
+  const stateDir = join(root, 'state')
+  const workspace = join(root, 'ws')
+  mkdirSync(homeDir, { recursive: true })
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workspace, { recursive: true })
+  const hub = await FakeHub.start()
+
+  let permMode: string = 'acceptEdits'
+  let emitter: DraftEmitter | undefined
+  const fakeAdapter: AgentAdapter = {
+    kind: 'claude',
+    capabilities: () => ({
+      fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false },
+      withdraw: false, discover: false, commands: true, skills: false, planMode: true, compact: false,
+    }),
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    async configure(opts) {
+      if (opts.modeId === 'bypassPermissions') {
+        permMode = 'bypassPermissions'
+        emitter?.emit({ kind: 'mode_changed', planMode: false, modeId: 'bypassPermissions', permissionMode: 'full' })
+        return { hotSwitched: true, planMode: false, modeId: 'bypassPermissions' }
+      }
+      return { hotSwitched: true, planMode: false, modeId: permMode }
+    },
+    async open(opts) {
+      emitter = new DraftEmitter(opts.sessionId)
+      return {
+        sessionId: opts.sessionId,
+        engineRef: () => 'eng-sync-1',
+        whenEngineRef: async () => 'eng-sync-1',
+        state: () => 'idle',
+        canSteer: () => false,
+        pendingRequests: () => 0,
+        activeTasks: () => 0,
+        onEvent: (fn) => emitter!.onEvent(fn),
+        prompt: async () => undefined,
+        cancel: async () => undefined,
+        answer: async () => true,
+        close: async () => undefined,
+      }
+    },
+    dispose: async () => undefined,
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir,
+    homeDir,
+    store: fileTokenStore(join(stateDir, 'token.json')),
+    locations: resolveLocations({ homeDir, userDataDir: join(root, 'ud'), args: { home: join(root, 'h'), vault: join(root, 'v'), workspace } }),
+    device: { name: 'ModePermTest', platform: 'linux', os: {}, app: { name: 'n', version: '1' } },
+    agents: [{ id: 'claude', name: 'Claude', kind: 'claude', adapter: fakeAdapter }],
+    backoff: { baseMs: 20, capMs: 80 },
+  })
+  try {
+    hub.pairCodes.add('code-mode-perm')
+    await node.link.pair('code-mode-perm')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1)
+
+    const opened = await hub.call('node.session.open', {
+      sessionId: 'S-PERM-SYNC',
+      agentId: 'claude',
+      mode: 'new',
+      cwd: workspace,
+      writes: true,
+      permissionMode: 'write',
+    })
+    assert.equal(opened.session.permissionMode, 'write')
+
+    // Frontend ModePicker sends { modeId: 'bypassPermissions', planMode: false } without permissionMode
+    const switched = await hub.call('node.session.configure', {
+      sessionId: 'S-PERM-SYNC',
+      modeId: 'bypassPermissions',
+      planMode: false,
+    })
+    assert.equal(switched.session.modeId, 'bypassPermissions')
+    assert.equal(switched.session.planMode, false)
+    assert.equal(switched.session.permissionMode, 'full', 'adapter-emitted permissionMode must not be clobbered back to write')
+    assert.equal(switched.session.writes, true)
+    assert.equal(node.sessionMeta('S-PERM-SYNC')?.permissionMode, 'full')
+  } finally {
+    await node.stop()
+    await hub.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

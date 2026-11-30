@@ -8,7 +8,7 @@ import { FileText, Plus, Search, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, IconButton, Segmented, cx } from '../../ui'
+import { Button, IconButton, Segmented, SelectField, cx } from '../../ui'
 import { typeIcon, typeLabel, type Flat } from './parts'
 import { buildBoardCards, DEFAULT_BOARD_FILTERS, filterBoardCards, groupBoardCards, type BoardCard, type BoardFilters, type BoardGroupBy } from './boardModel'
 
@@ -59,20 +59,44 @@ export function Board({ files, bodyOf, metaOf, onOpen, onNew }: {
         <Segmented value={prefs.groupBy} label={t('docs.board.groupBy')} onChange={(v) => setPrefs((p) => ({ ...p, groupBy: v as BoardGroupBy }))}
           options={[{ value: 'folder', label: t('docs.board.byFolder') }, { value: 'type', label: t('docs.board.byType') }, { value: 'status', label: t('docs.board.byStatus') }, { value: 'none', label: t('docs.board.byNone') }]} />
         <label className="docs-board-search"><Search size={14} aria-hidden /><input value={prefs.filters.q} onChange={(e) => setFilters({ q: e.target.value })} placeholder={t('docs.board.searchPh')} aria-label={t('docs.board.searchPh')} /></label>
-        <select className="select docs-board-select" aria-label={t('docs.board.filterType')} value={prefs.filters.type} onChange={(e) => setFilters({ type: e.target.value })}>
-          <option value="all">{t('docs.board.allTypes')}</option>
-          {types.map((type) => <option key={type} value={type}>{typeLabel(t, type)}</option>)}
-        </select>
-        <select className="select docs-board-select" aria-label={t('docs.board.filterOwner')} value={prefs.filters.owner} onChange={(e) => setFilters({ owner: e.target.value as BoardFilters['owner'] })}>
-          <option value="all">{t('docs.board.allOwners')}</option>
-          <option value="agent">{t('docs.board.agentOnly')}</option>
-          <option value="human">{t('docs.board.humanOnly')}</option>
-        </select>
-        <select className="select docs-board-select" aria-label={t('docs.board.filterTime')} value={String(prefs.filters.changedWithinMin)} onChange={(e) => setFilters({ changedWithinMin: Number(e.target.value) })}>
-          <option value="0">{t('docs.board.anyTime')}</option>
-          <option value="1440">{t('docs.board.last24h')}</option>
-          <option value="10080">{t('docs.board.last7d')}</option>
-        </select>
+        <SelectField
+          variant="compact"
+          className="docs-board-select"
+          ariaLabel={t('docs.board.filterType')}
+          sheetTitle={t('docs.board.filterType')}
+          value={prefs.filters.type}
+          options={[
+            { value: 'all', label: t('docs.board.allTypes') },
+            ...types.map((type) => ({ value: type, label: typeLabel(t, type) })),
+          ]}
+          onChange={(v) => setFilters({ type: v })}
+        />
+        <SelectField
+          variant="compact"
+          className="docs-board-select"
+          ariaLabel={t('docs.board.filterOwner')}
+          sheetTitle={t('docs.board.filterOwner')}
+          value={prefs.filters.owner}
+          options={[
+            { value: 'all', label: t('docs.board.allOwners') },
+            { value: 'agent', label: t('docs.board.agentOnly') },
+            { value: 'human', label: t('docs.board.humanOnly') },
+          ]}
+          onChange={(v) => setFilters({ owner: v as BoardFilters['owner'] })}
+        />
+        <SelectField
+          variant="compact"
+          className="docs-board-select"
+          ariaLabel={t('docs.board.filterTime')}
+          sheetTitle={t('docs.board.filterTime')}
+          value={String(prefs.filters.changedWithinMin)}
+          options={[
+            { value: '0', label: t('docs.board.anyTime') },
+            { value: '1440', label: t('docs.board.last24h') },
+            { value: '10080', label: t('docs.board.last7d') },
+          ]}
+          onChange={(v) => setFilters({ changedWithinMin: Number(v) })}
+        />
         <span className="faint docs-board-count">{t('docs.board.count', { n: filtered.length })}</span>
       </div>
       {filtered.length === 0

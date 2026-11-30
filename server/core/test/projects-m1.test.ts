@@ -203,6 +203,15 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       assert.equal(patchRes.body.project.statusSummary, 'Shipping M1')
       await waitFor(() => sse2.msgs.some((m) => m.type === 'project_status_updated' && m.projectId === prj.id))
 
+      // root_path is the CODE directory and can be repaired independently of doc_path (a project once bound to its
+      // document folder blocked every dispatched session from the real repo). The new value is normalised.
+      const rootRes = await env.http('PATCH', `/api/v1/projects/${prj.id}`, { body: { rootPath: '/work/anywhere-src/' } })
+      assert.equal(rootRes.status, 200, JSON.stringify(rootRes.body))
+      assert.equal(rootRes.body.project.rootPath, '/work/anywhere-src')
+      assert.equal(rootRes.body.project.docPath, prj.docPath ?? null, 'doc binding untouched by a root change')
+      const rootBack = await env.http('PATCH', `/api/v1/projects/${prj.id}`, { body: { rootPath: '/work/anywhere' } })
+      assert.equal(rootBack.body.project.rootPath, '/work/anywhere')
+
       // Archive frees (device_id, root_path) for re-creation
       const listStats = await env.http('GET', '/api/v1/projects?include_stats=true')
       assert.equal(listStats.status, 200)
@@ -572,7 +581,7 @@ describe('projects M1: migration, CRUD, attribution, execution lock, bot & board
       // Wakes isolation: Chief busy does not block targeted Project Bot wake, and Chief never steals Project Bot wakes
       await env.db.query(`INSERT INTO sessions(id, agent_id, device_id, title, state, started_by, writes, created_at, last_at) VALUES ('ses_chief_busy', 'chief', $1, 'Chief', 'running', 'you', false, $2, $2) ON CONFLICT DO NOTHING`, [hostPair.deviceId, Date.now()])
       await env.core.chief.wakes.enqueue({ kind: 'turn_done', text: 'For project bot', priority: 60, targetAgentId: bot1Id })
-      await env.core.chief.wakes.enqueue({ kind: 'turn_done', text: 'For chief', priority: 90, targetAgentId: null })
+      await env.core.chief.wakes.enqueue({ kind: 'project_escalation', text: 'For chief', priority: 90, targetAgentId: null })
 
       const chiefWakeRes = await env.http('GET', '/api/v1/chief/wakes/next')
       assert.equal(chiefWakeRes.status, 200)

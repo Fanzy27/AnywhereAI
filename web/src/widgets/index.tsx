@@ -29,7 +29,7 @@ import { buildProjectTree, countSubtreeProjects, isClosedProjectStatus, isPaused
 import { relTime, clock, dayLabel } from '../lib/format'
 import { ymd, NOW } from '../lib/clock'
 import type { TodoItem } from '../data/types'
-import { Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
+import { AutoGrowTextarea, Button, Check_, IconButton, Pill, Progress, SectionHeader, Skeleton, StatusLabel, cx } from '../ui'
 
 // ---- shared helpers --------------------------------------------------------
 
@@ -590,10 +590,10 @@ export function WidgetCapture({ go }: { go: PageProps['go'] }) {
   return (
     <WidgetShell id="capture" title={t('home.widget.capture')}>
       <div className="wb-capture-box">
-        <textarea
+        <AutoGrowTextarea
           ref={ref}
           className="wb-capture-input"
-          rows={1}
+          minRows={1}
           placeholder={t('home.capture.ph')}
           value={text}
           onChange={(e) => setText(e.target.value)}

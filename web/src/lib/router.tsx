@@ -3,6 +3,7 @@ import { useEffect, useState, useCallback } from 'react'
 export type PageId = 'today' | 'inbox' | 'chat' | 'calendar' | 'docs' | 'console' | 'sources' | 'settings'
 export const PAGES: PageId[] = ['today', 'inbox', 'chat', 'calendar', 'docs', 'sources', 'console', 'settings']
 export interface Route { page: PageId; param?: string }
+export interface GoOptions { replace?: boolean }
 
 const parse = (hash: string): Route => {
   const pathOnly = hash.replace(/^#/, '').split('?')[0] ?? ''
@@ -15,14 +16,23 @@ const href = (page: PageId, param?: string) => `#/${page}${param ? '/' + encodeU
 const same = (a: Route, b: Route) => a.page === b.page && a.param === b.param
 
 /** Tiny hash router: #/inbox/in_2, #/docs/projects/paper-a */
-export function useRoute(): [Route, (page: PageId, param?: string) => void] {
+export function useRoute(): [Route, (page: PageId, param?: string, opts?: GoOptions) => void] {
+  install()
   const [route, setRoute] = useState<Route>(() => parse(window.location.hash))
   useEffect(() => {
     const on = () => setRoute(parse(window.location.hash))
     window.addEventListener('hashchange', on)
     return () => window.removeEventListener('hashchange', on)
   }, [])
-  const go = useCallback((page: PageId, param?: string) => { window.location.hash = href(page, param) }, [])
+  const go = useCallback((page: PageId, param?: string, opts?: GoOptions) => {
+    const target = href(page, param)
+    if (opts?.replace) {
+      replacing = true
+      window.location.replace(target)
+      return
+    }
+    window.location.hash = target
+  }, [])
   return [route, go]
 }
 
@@ -36,6 +46,7 @@ export function useRoute(): [Route, (page: PageId, param?: string) => void] {
 const hstack: Route[] = []
 let hpos = -1
 let traversing = false
+let replacing = false
 let installed = false
 const listeners = new Set<() => void>()
 const emit = () => { for (const l of listeners) l() }
@@ -46,8 +57,13 @@ function seed(route: Route) {
 }
 function onHash() {
   const next = parse(window.location.hash)
-  if (hpos >= 0 && same(hstack[hpos], next)) { traversing = false; return }   // re-announce
-  if (traversing) {
+  if (hpos >= 0 && same(hstack[hpos], next)) { traversing = false; replacing = false; return }   // re-announce
+  if (replacing) {
+    replacing = false
+    traversing = false
+    if (hpos >= 0) hstack[hpos] = next
+    else { hstack.push(next); hpos = 0 }
+  } else if (traversing) {
     traversing = false
     // Move the pointer to whichever neighbouring entry matches; otherwise append (the app navigated before we saw it).
     if (hpos > 0 && same(hstack[hpos - 1], next)) hpos--
@@ -62,11 +78,16 @@ function onHash() {
   emit()
 }
 function install() {
-  if (installed) return
+  if (installed || typeof window === 'undefined') return
   installed = true
   seed(parse(window.location.hash))
   window.addEventListener('popstate', () => { traversing = true })
   window.addEventListener('hashchange', onHash)
+}
+
+/** Immediate prior route in the in-app history stack (used by phone back buttons to pop cleanly when matching). */
+export function previousRoute(): Route | undefined {
+  return hpos > 0 ? hstack[hpos - 1] : undefined
 }
 
 export interface HistoryNav { canBack: boolean; canForward: boolean; back: () => void; forward: () => void }

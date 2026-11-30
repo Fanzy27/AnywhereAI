@@ -224,6 +224,7 @@ export class ProjectsService {
            FROM session_action_confirmations c
            JOIN sessions s ON s.id = c.session_id
           WHERE s.project_id = ANY($1::text[])
+            AND s.state <> 'archived'
             AND c.status = 'pending'
           GROUP BY s.project_id`,
         [projectIds],
@@ -514,6 +515,14 @@ export class ProjectsService {
     }
     if (patch.name !== undefined) put('name', patch.name.trim())
     if (patch.description !== undefined) put('description', patch.description)
+    let rootPathChanged = false
+    if (patch.rootPath !== undefined) {
+      const nextRoot = normalizeProjectPath(patch.rootPath)
+      if (nextRoot !== cur.root_path) {
+        rootPathChanged = true
+        put('root_path', nextRoot)
+      }
+    }
     if (patch.status !== undefined) {
       put('status', patch.status)
       if (patch.status !== 'archived') put('archived_at', null)
@@ -546,6 +555,11 @@ export class ProjectsService {
       }
     }
 
+    if (rootPathChanged) {
+      // Auto-pinned sessions follow the new code directory; manual pins are left as the user set them.
+      if (cur.status !== 'archived') await this.collectSessionsInternal(id, undefined, undefined, { emitEvent: false })
+      await this.hub.auth.audit(principal, 'project.root_path', 'project', id, { from: cur.root_path, to: normalizeProjectPath(patch.rootPath!) })
+    }
     const row = await this.requireRow(id)
     const stats = (await this.statsForProjects([id])).get(id)
     if (patch.statusSummary !== undefined || patch.statusMeta !== undefined) {
@@ -1175,7 +1189,7 @@ export class ProjectsService {
         `SELECT c.id, c.session_id, c.action, c.reason, c.created_at, s.title, s.privacy
            FROM session_action_confirmations c
            JOIN sessions s ON s.id = c.session_id
-          WHERE s.project_id = $1 AND c.status = 'pending'
+          WHERE s.project_id = $1 AND s.state <> 'archived' AND c.status = 'pending'
           ORDER BY c.created_at DESC`,
         [id],
       )

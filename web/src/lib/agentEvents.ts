@@ -214,11 +214,37 @@ class FlatFolder {
   private readonly pendingApprovals = new Set<number>()
   private readonly pendingQuestions = new Set<number>()
   private turn = 0
+  private maxTurn = 0
+  private turnOpen = false
+  private orphanTurn: number | undefined
+  private orphanStartedAt: number | undefined
   private running = false
   private explicit: Transcript['state'] | undefined
   private usage: Transcript['usage']
   private lastAt = 0
   private cached: Transcript | null = EMPTY_TRANSCRIPT
+
+  private nextFreeTurn(): number {
+    this.maxTurn = Math.max(this.maxTurn, this.turn) + 1
+    return this.maxTurn
+  }
+
+  /**
+   * Ensure post-gap / mid-turn content arriving AFTER a previous turn already ended never attaches to that
+   * already-completed turn (which would hijack `finalAnswerIds` and overwrite its duration across hours).
+   */
+  private activeTurnForContent(at: number): number {
+    if (this.turnOpen) return this.turn
+    if (this.orphanTurn !== undefined) return this.orphanTurn
+    if (this.turns[this.turn]?.endedAt !== undefined) {
+      const next = this.nextFreeTurn()
+      this.turn = next
+      this.orphanTurn = next
+      this.orphanStartedAt = at
+      return next
+    }
+    return this.turn
+  }
 
   private put<T extends TNode>(n: T): number {
     const idx = this.nodes.length
@@ -287,9 +313,8 @@ class FlatFolder {
 
     switch (ev.t) {
       case 'doc.write': {
-        const writer = ev.session ?? ''
-        if (writer.startsWith('agent:') || writer === 'vault-files') break
-        this.put({ k: 'doc', id: `doc:${ev.seq ?? ev.changesetId + ':' + ev.path}`, path: ev.path, revision: ev.revision, changesetId: ev.changesetId, change: ev.change, at: ev.at })
+        // Document write events stay on the wire/timeline for live doc/calendar/digest sync,
+        // but are intentionally not rendered as inline chat receipt rows.
         break
       }
       case 'user': {
@@ -306,18 +331,42 @@ class FlatFolder {
         if (ev.role === 'user') {
           this.put({ k: 'user', id: ev.id, text: ev.text, from: ev.from ?? 'you', at: ev.at })
         } else {
-          this.put({ k: 'assistant', id: ev.id, text: ev.text, streaming: false, at: ev.at, agentId: ev.agentId, result: ev.result, card: ev.card, executedOn: ev.executedOn, turn: this.turn })
+          // A standalone hub/receipt `message` arriving after a completed turn must get its own turn slot so it
+          // never merges into and hides the previous user turn's real answer via `autoFoldBotTurn` + `finalAnswerIds`.
+          const msgTurn = !this.turnOpen && this.turns[this.turn]?.endedAt !== undefined
+            ? this.nextFreeTurn()
+            : this.turn
+          if (msgTurn > this.maxTurn) this.maxTurn = msgTurn
+          this.put({ k: 'assistant', id: ev.id, text: ev.text, streaming: false, at: ev.at, agentId: ev.agentId, result: ev.result, card: ev.card, executedOn: ev.executedOn, turn: msgTurn })
         }
         break
       case 'turn.start':
         this.turn = ev.turn
+        if (ev.turn > this.maxTurn) this.maxTurn = ev.turn
+        this.turnOpen = true
+        this.orphanTurn = undefined
+        this.orphanStartedAt = undefined
         this.running = true
         this.explicit = undefined
         this.turns[this.turn] = { startedAt: ev.at }
         this.turnsDirty = true
         break
       case 'turn.end': {
-        this.turns[this.turn] = { ...(this.turns[this.turn] ?? { startedAt: ev.at }), endedAt: ev.at, reason: ev.reason }
+        if (this.turnOpen) {
+          this.turns[this.turn] = { ...(this.turns[this.turn] ?? { startedAt: ev.at }), endedAt: ev.at, reason: ev.reason }
+        } else if (this.orphanTurn !== undefined) {
+          this.turns[this.orphanTurn] = { startedAt: this.orphanStartedAt ?? ev.at, endedAt: ev.at, reason: ev.reason }
+          this.turn = this.orphanTurn
+        } else {
+          // Orphaned `turn.end` with no matching `turn.start`: never overwrite an already-closed earlier turn!
+          const target = this.turns[ev.turn]?.endedAt === undefined ? ev.turn : this.nextFreeTurn()
+          if (target > this.maxTurn) this.maxTurn = target
+          this.turn = target
+          this.turns[target] = { startedAt: this.turns[target]?.startedAt ?? ev.at, endedAt: ev.at, reason: ev.reason }
+        }
+        this.turnOpen = false
+        this.orphanTurn = undefined
+        this.orphanStartedAt = undefined
         this.turnsDirty = true
         this.running = false
         this.explicit = undefined
@@ -345,7 +394,8 @@ class FlatFolder {
       }
       case 'text.delta': {
         this.endThoughts(ev.at)
-        const idx = this.assistantIdxFor(ev.id, this.turn, ev.at)
+        const tNo = this.activeTurnForContent(ev.at)
+        const idx = this.assistantIdxFor(ev.id, tNo, ev.at)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'assistant' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
         break
@@ -363,18 +413,20 @@ class FlatFolder {
         break
       }
       case 'thought.delta': {
-        const idx = this.thoughtIdxFor(ev.id, this.turn, ev.at)
+        const tNo = this.activeTurnForContent(ev.at)
+        const idx = this.thoughtIdxFor(ev.id, tNo, ev.at)
         const cur = this.nodes[idx] as Extract<TNode, { k: 'thought' }>
         this.nodes[idx] = { ...cur, text: cur.text + ev.text }
         break
       }
       case 'tool.start': {
         this.endThoughts(ev.at)
+        const tNo = this.activeTurnForContent(ev.at)
         const idx = this.put({
           k: 'tool', id: ev.callId, name: ev.name, kind: ev.kind, title: ev.title,
           ...(ev.server ? { server: ev.server } : {}),
           ...(ev.rawTool ? { rawTool: ev.rawTool } : {}),
-          input: ev.input, status: 'running', locations: ev.locations, at: ev.at, turn: this.turn,
+          input: ev.input, status: 'running', locations: ev.locations, at: ev.at, turn: tNo,
         })
         this.activeTools.add(idx)
         break
@@ -839,11 +891,131 @@ export function toolArgsView(input: unknown, partial = false): ToolArgsView {
 
 export const toolArgsOf = (n: ToolNode): ToolArgsView => toolArgsView(n.input, n.inputPartial)
 
-/** First non-empty string among `keys` in the parsed arguments (e.g. `command`/`cmd`). Falls back to unparsed raw text. */
+/**
+ * Best-effort top-level string field extractor for incomplete or truncated JSON objects
+ * (e.g. streamed `input_json_delta` chunks like `{"command":"node - <<'EOF'\n...`).
+ * Walks JSON string tokens properly so escaped quotes/newlines decode cleanly and keys nested
+ * inside other string values are never matched.
+ */
+export function extractPartialJsonStringField(raw: string, ...keys: string[]): string | undefined {
+  if (!raw || keys.length === 0) return undefined
+  const len = raw.length
+  let i = 0
+  const skipWs = (): void => { while (i < len && (raw[i] === ' ' || raw[i] === '\t' || raw[i] === '\n' || raw[i] === '\r')) i++ }
+  const readJsonString = (): { value: string; complete: boolean } | undefined => {
+    if (raw[i] !== '"') return undefined
+    i++
+    let out = ''
+    while (i < len) {
+      const ch = raw[i]!
+      if (ch === '"') { i++; return { value: out, complete: true } }
+      if (ch === '\\') {
+        i++
+        if (i >= len) return { value: out, complete: false }
+        const esc = raw[i++]!
+        if (esc === '"') out += '"'
+        else if (esc === '\\') out += '\\'
+        else if (esc === '/') out += '/'
+        else if (esc === 'b') out += '\b'
+        else if (esc === 'f') out += '\f'
+        else if (esc === 'n') out += '\n'
+        else if (esc === 'r') out += '\r'
+        else if (esc === 't') out += '\t'
+        else if (esc === 'u') {
+          if (i + 4 > len) return { value: out, complete: false }
+          const hex = raw.slice(i, i + 4)
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return { value: out, complete: false }
+          out += String.fromCharCode(parseInt(hex, 16))
+          i += 4
+        } else {
+          out += esc
+        }
+        continue
+      }
+      out += ch
+      i++
+    }
+    return { value: out, complete: false }
+  }
+  const skipContainer = (): boolean => {
+    const open = raw[i]
+    if (open !== '{' && open !== '[') return false
+    let depth = 0
+    while (i < len) {
+      const ch = raw[i]!
+      if (ch === '"') {
+        const s = readJsonString()
+        if (!s || !s.complete) return false
+        continue
+      }
+      if (ch === '{' || ch === '[') depth++
+      else if (ch === '}' || ch === ']') {
+        depth--
+        i++
+        if (depth === 0) return true
+        continue
+      }
+      i++
+    }
+    return false
+  }
+
+  skipWs()
+  if (i >= len || raw[i] !== '{') return undefined
+  i++
+  const wanted = new Set(keys)
+  const found = new Map<string, string>()
+
+  while (i < len) {
+    skipWs()
+    if (i < len && raw[i] === ',') { i++; skipWs() }
+    if (i >= len || raw[i] === '}') break
+    const keyTok = readJsonString()
+    if (!keyTok || !keyTok.complete) break
+    skipWs()
+    if (i >= len || raw[i] !== ':') break
+    i++
+    skipWs()
+    if (i >= len) break
+    const ch = raw[i]!
+    if (ch === '"') {
+      const valTok = readJsonString()
+      if (!valTok) break
+      if (wanted.has(keyTok.value) && valTok.value.trim()) {
+        found.set(keyTok.value, valTok.value)
+        if (keyTok.value === keys[0]) return valTok.value
+      }
+      if (!valTok.complete) break
+    } else if (ch === '{' || ch === '[') {
+      if (!skipContainer()) break
+    } else {
+      while (i < len && raw[i] !== ',' && raw[i] !== '}' && raw[i] !== ' ' && raw[i] !== '\t' && raw[i] !== '\n' && raw[i] !== '\r') i++
+    }
+  }
+  for (const k of keys) {
+    const val = found.get(k)
+    if (val) return val
+  }
+  return undefined
+}
+
+/** First non-empty string among `keys` in the parsed arguments (e.g. `command`/`cmd`). Falls back to unparsed raw text when not streaming. */
 export function toolField(n: ToolNode, ...keys: string[]): string | undefined {
   const v = toolArgsOf(n)
   if (v.args) for (const k of keys) { const x = v.args[k]; if (typeof x === 'string' && x.trim()) return x }
-  if (v.raw && !n.inputPartial) return v.raw
+  if (v.raw && !n.inputPartial) {
+    const extracted = extractPartialJsonStringField(v.raw, ...keys)
+    if (extracted) return extracted
+    return v.raw
+  }
+  return undefined
+}
+
+/** Extract a field from incomplete streamed JSON arguments (for live shell/path previews while `inputPartial` is true). */
+export function toolPartialField(n: ToolNode, ...keys: string[]): string | undefined {
+  const v = toolArgsOf(n)
+  if (v.args) for (const k of keys) { const x = v.args[k]; if (typeof x === 'string' && x.trim()) return x }
+  if (v.raw) return extractPartialJsonStringField(v.raw, ...keys)
   return undefined
 }
 

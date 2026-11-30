@@ -24,6 +24,8 @@ export class FakeHub {
   appendCalls = 0
   /** Drop the connection after storing the next append (the node never gets its ack). */
   dropAfterNextAppend = false
+  /** Fail the next `core.events.append` once with this protocol error code (for retry tests). */
+  failNextAppendWith: Parameters<typeof makeError>[0] | undefined
   /** Pretend to be an older hub that returns no resume cursors (node must re-send; dedupe is by source). */
   omitCursors = false
   /** Durable `node_rev` watermark this hub reports in `core.hello` (a restarted node must adopt it). */
@@ -84,6 +86,12 @@ export class FakeHub {
         case 'core.ping': reply({ serverTime: Date.now() }); return
         case 'core.events.append': {
           this.appendCalls++
+          if (this.failNextAppendWith !== undefined) {
+            const code = this.failNextAppendWith
+            this.failNextAppendWith = undefined
+            fail(code, 'injected transient error')
+            return
+          }
           const list = this.events.get(params.sessionId) ?? []
           let accepted = 0, dup = 0
           for (const e of params.events as SessionEventDraft[]) {

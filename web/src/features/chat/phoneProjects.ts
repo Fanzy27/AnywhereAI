@@ -1,5 +1,5 @@
 /**
- * Pure helpers for mobile (<720px) chat list, 3-way filter, project rows & push-nav Level 2 Project Detail (Feature 23).
+ * Pure helpers for mobile (<720px) chat list, 3-way filter, project rows, running-agent strip & push-nav Level 2 Project Detail (Feature 23).
  * Zero React dependencies — unit-tested directly by `web/test/projects-m5.test.ts`.
  */
 import type { Agent, Device, ProjectView, Session } from '../../data/types'
@@ -14,11 +14,26 @@ export interface PhoneProjectRow {
   sessions: Session[]
   childCount: number
   runningCount: number
+  /** True when the project's managed Keeper Bot session/agent is currently running. */
+  botRunning: boolean
+  /** True when the project's managed Keeper Bot session is waiting on the user. */
+  botWaiting: boolean
+  /** Total running sessions inside this project including the Keeper Bot session. */
+  activeRunningCount: number
   pendingApprovals: number
   latestSession?: Session
   latestTitle?: string
   botAgent?: Agent
   deviceShortName: string
+}
+
+export interface PhoneRunningItem {
+  sessionId: string
+  title: string
+  agent?: Agent
+  projectName?: string
+  deviceLabel?: string
+  isProjectBot: boolean
 }
 
 export interface PhoneChatListModel {
@@ -79,9 +94,60 @@ export function shortDeviceName(project: Pick<ProjectView, 'deviceName' | 'devic
   return raw.split(/\s+/)[0] || raw
 }
 
+/** Collect every currently running non-archived session (standalone, child, and Project Bot) ordered by recency. */
+export function collectPhoneRunningSessions(opts: {
+  sessions: readonly Session[]
+  projects: readonly ProjectView[]
+  agents: readonly Agent[]
+  devices?: readonly Pick<Device, 'id' | 'name'>[]
+  translateTitle: (rawTitle: string) => string
+}): PhoneRunningItem[] {
+  const { sessions, projects, agents, devices = [], translateTitle } = opts
+  const activeProjects = projects.filter((p) => p.status !== 'archived')
+  const projectById = new Map(activeProjects.map((p) => [p.id, p]))
+  const botProjectBySessionId = new Map<string, ProjectView>()
+  for (const p of activeProjects) {
+    if (p.botSessionId) botProjectBySessionId.set(p.botSessionId, p)
+  }
+
+  const running = sessions
+    .filter((s) => s.state === 'running')
+    .slice()
+    .sort((a, b) => b.lastAt.localeCompare(a.lastAt))
+
+  const seen = new Set<string>()
+  const out: PhoneRunningItem[] = []
+  for (const s of running) {
+    if (seen.has(s.id)) continue
+    seen.add(s.id)
+    const botProj = botProjectBySessionId.get(s.id)
+    const ownerProj = botProj ?? (s.projectId ? projectById.get(s.projectId) : undefined)
+    const agent = botProj
+      ? (findBotAgent(botProj, agents) ?? agents.find((a) => a.id === s.agentId))
+      : agents.find((a) => a.id === s.agentId)
+    const deviceLabel = agent ? agentDeviceLabel(agent, devices) : ''
+    const title = botProj
+      ? (agent?.name || botProj.name)
+      : isNonNormalPrivacy(s.privacy)
+        ? (agent?.name || translateTitle(''))
+        : translateTitle(s.title)
+    out.push({
+      sessionId: s.id,
+      title,
+      agent,
+      projectName: ownerProj?.name,
+      deviceLabel: deviceLabel || undefined,
+      isProjectBot: Boolean(botProj),
+    })
+  }
+  return out
+}
+
 export function computePhoneChatListModel(opts: {
   projects: readonly ProjectView[]
   sessions: readonly Session[]
+  /** Full un-filtered sessions (including project bot sessions) so Project Bot running/waiting states surface on project rows. */
+  allSessions?: readonly Session[]
   agents: readonly Agent[]
   devices?: readonly Pick<Device, 'id' | 'name'>[]
   filter: PhoneFilterMode
@@ -90,8 +156,11 @@ export function computePhoneChatListModel(opts: {
   projectBotIds?: ReadonlySet<string>
   translateTitle: (rawTitle: string) => string
 }): PhoneChatListModel {
-  const { projects, sessions, agents, devices = [], filter, query, previews, projectBotIds, translateTitle } = opts
+  const { projects, sessions, allSessions, agents, devices = [], filter, query, previews, projectBotIds, translateTitle } = opts
   const needle = query.trim().toLowerCase()
+  const lookupSessions = allSessions ?? sessions
+  const sessionById = new Map(lookupSessions.map((s) => [s.id, s]))
+
   const model = computeProjectSidebarModel({
     projects,
     sessions,
@@ -106,15 +175,24 @@ export function computePhoneChatListModel(opts: {
     const latestTitle = latestSession
       ? (isNonNormalPrivacy(latestSession.privacy) ? '' : translateTitle(latestSession.title))
       : undefined
+    const botAgent = findBotAgent(g.project, agents)
+    const botSession = g.project.botSessionId ? sessionById.get(g.project.botSessionId) : undefined
+    const botRunning = botSession?.state === 'running' || botAgent?.state === 'working'
+    const botWaiting = botSession?.state === 'waiting_user' || (botSession?.pendingCount ?? 0) > 0
+    const botPending = botSession?.pendingCount ? botSession.pendingCount : (botWaiting ? 1 : 0)
+    const activeRunningCount = g.runningCount + (botRunning ? 1 : 0)
     return {
       project: g.project,
       sessions: g.sessions,
       childCount: g.totalCount,
       runningCount: g.runningCount,
-      pendingApprovals: g.pendingApprovals,
+      botRunning,
+      botWaiting,
+      activeRunningCount,
+      pendingApprovals: g.pendingApprovals + botPending,
       latestSession,
       latestTitle,
-      botAgent: findBotAgent(g.project, agents),
+      botAgent,
       deviceShortName: shortDeviceName(g.project),
     }
   })

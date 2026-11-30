@@ -37,7 +37,7 @@ export interface SessionListFilter { deviceId?: string | undefined; agentId?: st
   includeWorker?: boolean | undefined }
 
 const SESSION_COLS = `id, agent_id, device_id, title, title_source, model, effort, cwd, engine_ref, state, started_by, writes, task_id, queued_count, privacy, kind, parent_session_id,
-  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_turn_reason, last_preview,
+  no_project, permission_mode, worker, turn_count, turn_active, last_seq, reset_seq, last_source, pending_requests, queue, queue_revision, created_at, last_at, last_read_at, last_turn_reason, last_preview,
   plan_mode, mode_id, available_modes, commands, project_id, project_pin`
 
 const collapsePreview = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 140).trimEnd()
@@ -170,11 +170,13 @@ export class SessionStore {
       if (!cur) {
         const src: TitleSource = incomingSource ?? (engineTitle !== undefined ? 'engine' : 'default')
         const title = incomingSource === 'user' ? m.title : engineTitle ?? m.title ?? ''
+        const createdAt = m.createdAt ?? t
         await c.query(
-          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, worker, plan_mode, mode_id, available_modes, commands)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17,$18,$19,$20::jsonb,$21::jsonb)`,
+          `INSERT INTO sessions(id, agent_id, device_id, title, title_source, cwd, engine_ref, state, started_by, writes, task_id, privacy, kind, parent_session_id, model, effort, created_at, last_at, last_read_at, worker, plan_mode, mode_id, available_modes, commands)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,$13,$14,$15,$16,$16,$17,$18,$19,$20,$21::jsonb,$22::jsonb)`,
           [m.id, m.agentId, deviceId, title, src, m.cwd ?? null, m.engineRef ?? null, m.state === 'archived' ? 'archived' : 'idle', m.startedBy, m.taskId ?? null,
-            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, m.createdAt ?? t, m.worker === true,
+            m.privacy ?? 'normal', m.kind ?? 'normal', m.parentSessionId ?? null, m.model ?? null, m.effort ?? null, createdAt,
+            m.startedBy === 'you' ? createdAt : 0, m.worker === true,
             typeof m.planMode === 'boolean' ? m.planMode : null, m.modeId || null,
             m.availableModes !== undefined ? JSON.stringify(m.availableModes) : null,
             m.commands !== undefined ? JSON.stringify(m.commands) : null])
@@ -258,6 +260,25 @@ export class SessionStore {
     }))
     this.emit('onMeta', meta)
     return meta
+  }
+
+  /** Advance the cross-device read watermark monotonically and fan out updated meta to all connected clients. */
+  async markRead(sessionId: string, readAt?: number): Promise<SessionMeta> {
+    const out = await this.lanes.run(sessionId, () => this.db.tx(async (c) => {
+      const cur = (await c.query<SessionRow>(`SELECT ${SESSION_COLS} FROM sessions WHERE id=$1 FOR UPDATE`, [sessionId])).rows[0]
+      if (!cur) throw new ProtocolError('E_SESSION_NOT_FOUND', 'session not found')
+      const ceiling = Math.max(this.now(), cur.last_at)
+      const requested = typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0
+        ? Math.min(Math.trunc(readAt), ceiling)
+        : ceiling
+      const prevReadAt = typeof cur.last_read_at === 'number' ? cur.last_read_at : 0
+      const nextReadAt = Math.max(prevReadAt, requested)
+      if (nextReadAt <= prevReadAt) return { changed: false, meta: rowToMeta(cur) }
+      await c.query(`UPDATE sessions SET last_read_at = GREATEST(last_read_at, $2) WHERE id=$1`, [sessionId, nextReadAt])
+      return { changed: true, meta: rowToMeta({ ...cur, last_read_at: nextReadAt }) }
+    }))
+    if (out.changed) this.emit('onMeta', out.meta)
+    return out.meta
   }
 
   /**

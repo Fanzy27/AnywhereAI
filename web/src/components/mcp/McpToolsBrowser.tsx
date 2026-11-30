@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { ChevronDown, RefreshCw, Search } from '../../ui/icons'
-import { Button, Pill, cx } from '../../ui'
+import { Button, Pill, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -97,18 +97,18 @@ export function McpToolsBrowser({ server }: { server: McpServerView }) {
       {server.transport === 'stdio' && onlineDevices.length > 1 && (
         <div className="mcp-field">
           <label className="field-label" htmlFor="mcp-test-device">{t('mcp.tools.deviceLabel')}</label>
-          <select
+          <SelectField
             id="mcp-test-device"
-            className="select"
             value={selectedDeviceId}
             disabled={testing}
-            onChange={(e) => setSelectedDeviceId(e.target.value)}
-          >
-            <option value="">{t('mcp.tools.deviceAuto')}</option>
-            {onlineDevices.map((d) => (
-              <option key={d.id} value={d.id}>{d.name}</option>
-            ))}
-          </select>
+            ariaLabel={t('mcp.tools.deviceLabel')}
+            sheetTitle={t('mcp.tools.deviceLabel')}
+            options={[
+              { value: '', label: t('mcp.tools.deviceAuto') },
+              ...onlineDevices.map((d) => ({ value: d.id, label: d.name })),
+            ]}
+            onChange={setSelectedDeviceId}
+          />
         </div>
       )}
 

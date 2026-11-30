@@ -22,7 +22,12 @@ function resolveTaskUrgency(candidate: Candidate, payload: { goal?: unknown; urg
 }
 
 /** Emit one `task_candidate` wake event (batched by the bridge, deduped by candidate id on the consumer side). */
-export function emitTaskCandidate(events: ChiefEvents | undefined, candidate: Candidate, sourceName?: string): void {
+export function emitTaskCandidate(
+  events: ChiefEvents | undefined,
+  candidate: Candidate,
+  sourceName?: string,
+  opts?: { dedupeKey?: string },
+): void {
   if (events === undefined) return
   const payload = (candidate.payload ?? {}) as { goal?: unknown; urgency?: unknown; project?: unknown }
   const goalText = typeof payload.goal === 'string' ? payload.goal.trim() : ''
@@ -36,7 +41,7 @@ export function emitTaskCandidate(events: ChiefEvents | undefined, candidate: Ca
     `监控员提交任务候选 ${candidate.id}「${candidate.title}」${src}${goal}。`,
     '请调用 candidates_pending 一次看完当前所有待处理候选与证据（若该候选已处理或列表为空，简短带过勿重复展开；必要时用 source_query 补看前后消息）；',
     '【决策前必须先查文档库与托管项目】用原生 read/glob/grep 查阅 memory.md 及相关项目、人物、知识、日记与待办文档，核实是否与用户相关、已有进度及是否重复；',
-    '若归属看板中的托管项目（Managed Projects），优先调用 project_dispatch(project, goal, done_when, context, candidate=候选id, request_id) 交给项目管家判断与路由（高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})），切勿绕过管家直改其项目文档或重复 agent_send；',
+    '若归属看板中的托管项目（Managed Projects），一律调用 project_dispatch(project, goal, context, candidate=候选id, request_id) 转发给项目管家判断、加待办与路由（只转发原始诉求与线索，切勿自行编造验收条件、代加托管项目待办、直改其项目文档或绕过管家调用 agent_send；高风险则 proposal_create(candidate=..., target={mode:"project_bot", project})）；',
     '非托管/个人事项再决定：加入待办（candidate_to_todo(text=≤25字简短标题, notes=具体要求, done_when=[...], apply=true)，不要把长要求塞进标题或把分析过程写进详情；或写待办文档后 candidate_resolve(outcome="todo")）、自己安全可逆地直接执行（完成后 candidate_resolve(outcome="done", doc_path?)）、高风险/需派其他 Agent 则 proposal_create、无关噪声/已处理则 candidate_resolve(outcome="dismissed") 并保持回复极简。',
   ].join('').slice(0, 1_000)
   events.emit({
@@ -50,6 +55,7 @@ export function emitTaskCandidate(events: ChiefEvents | undefined, candidate: Ca
       confidence: candidate.confidence,
       urgency,
       ...(project !== undefined ? { project } : {}),
+      ...(opts?.dedupeKey ? { handoffDedupeKey: opts.dedupeKey } : {}),
       text: `${candidate.title}${goalText ? ' ' + goalText : ''}`.slice(0, 500),
     },
   })
@@ -122,7 +128,7 @@ export async function maybeEmitPendingPatchHandoff(
   }> = []
 
   for (const c of opts.pendingPatches) {
-    if (c.status !== 'pending' || c.kind !== 'doc_patch') continue
+    if (c.status !== 'pending' || (c.kind !== 'doc_patch' && c.kind !== 'todo')) continue
     if (c.confidence < c.threshold) continue
     const target = c.payload['target'] as { path?: unknown } | undefined
     const patch = c.payload['patch'] as { op?: unknown } | undefined
@@ -131,10 +137,13 @@ export async function maybeEmitPendingPatchHandoff(
     const isInPlaceOp = op === 'replace_text' || op === 'set_field'
     const managed = matchManagedProject(targetPath)
     const ruleAuto = c.ruleLevel === 'auto_append' || c.ruleLevel === 'auto_all'
-    // In-place ops require the matched zone rule to allow auto; Managed Project targets also fire on
+    const autoApplyBlocked = ruleAuto && typeof c.blockedReason === 'string' && c.blockedReason !== '' && c.blockedReason !== 'policy_off' && c.blockedReason !== 'policy_approve'
+    // In-place ops / failed auto-applies require the matched zone rule to allow auto; Managed Project targets also fire on
     // `daily`-style sources (which have auto rules elsewhere while keeping `project` zone out of silent auto-apply),
     // but NEVER under `conservative` (zero auto rules) or `off`.
-    const allowed = (isInPlaceOp && ruleAuto) || (managed !== undefined && (ruleAuto || sourceAllowsAuto))
+    const allowed = (isInPlaceOp && ruleAuto)
+      || (managed !== undefined && (ruleAuto || sourceAllowsAuto))
+      || autoApplyBlocked
     if (!allowed) continue
     eligible.push({ cand: c, managed, isInPlaceOp, targetPath })
   }
@@ -144,8 +153,8 @@ export async function maybeEmitPendingPatchHandoff(
   const top = eligible[0]!
   const src = opts.sourceName ? `（来源：${opts.sourceName}）` : ''
   const hint = top.managed
-    ? `目标属于托管项目「${top.managed.name}」（${top.managed.id} / ${top.managed.slug}），请优先调用 project_dispatch(project="${top.managed.id}", ..., candidate="${top.cand.id}", request_id=...) 交给项目管家落地。`
-    : `该候选涉及原地修改（${top.targetPath ?? '文档'}），请查阅文档库上下文后用原生工具安全更新（待办完成用 state=review，勿改 - [x]），或经用户确认。`
+    ? `目标属于托管项目「${top.managed.name}」（${top.managed.id} / ${top.managed.slug}），请直接调用 project_dispatch(project="${top.managed.id}", goal=..., context=..., candidate="${top.cand.id}", request_id=...) 转发给项目管家落地（勿自行编造验收条件或绕过管家直改项目文档）。`
+    : `该候选涉及待审查变更（${top.targetPath ?? '文档'}），请查阅文档库上下文后用原生工具安全更新（待办完成用 state=review，勿改 - [x]），或经用户确认。`
   const summary = `监控员提交待处理文档变更候选 ${top.cand.id}「${top.cand.title}」${src}（未能自动应用，共 ${String(eligible.length)} 条）。请调用 candidates_pending 核对证据与上下文；${hint}`.slice(0, 1_000)
 
   events.emit({
@@ -153,6 +162,7 @@ export async function maybeEmitPendingPatchHandoff(
     summary,
     details: {
       candidateId: top.cand.id,
+      candidateIds: eligible.map((e) => e.cand.id),
       windowId: opts.windowId,
       sourceId: opts.sourceId,
       ...(opts.sourceName !== undefined ? { sourceName: opts.sourceName } : {}),

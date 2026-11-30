@@ -14,9 +14,10 @@ import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type * as ClaudeSdkModule from '@anthropic-ai/claude-agent-sdk'
-import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
+import { boundText, classifyFailure, classifyTool, DEFAULT_TOOL_OUTPUT_MAX_BYTES, isNativePermissionMode, tierForNativeMode, type AgentCapabilities, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
+import { clampChars } from '../link/sanitize.ts'
 import { ClaudeStreamProjection } from './claude-stream.ts'
 import { claudeQuestions, claudeQuestionInput } from './claude-questions.ts'
 import { CLAUDE_MODES, discoverClaudeFilesystemCommands, mergeClaudeCommands, type RawClaudeSdkCommand } from './claude-commands.ts'
@@ -193,6 +194,11 @@ async function claudeModels(spec: LaunchSpec): Promise<{ models: ModelInfo[]; li
 }
 
 const MODE_FLAG = { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' } as const
+/** Claude CLI permission modes beyond the catalog that the CLI still accepts (`dontAsk`, `auto`). */
+const EXTRA_CLAUDE_MODES = new Set(['dontAsk', 'auto'])
+const isClaudeMode = (id: string): boolean => isNativePermissionMode('claude', id) || EXTRA_CLAUDE_MODES.has(id)
+/** Platform tier implied by a native Claude mode (`bypassPermissions` -> full, `plan` -> read, …). */
+const tierOfClaudeMode = (id: string): PermissionTier | undefined => tierForNativeMode('claude', id)
 
 function totals(u: Record<string, number>): { input: number; output: number; cacheRead?: number; cacheWrite?: number } {
   const input = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
@@ -244,6 +250,17 @@ class ClaudeSession implements AdapterSession {
   private fsCommands: SlashCommandDecl[] = []
   private discoveredCommands: SlashCommandDecl[] = []
   private lastCommandsKey = ''
+  /** In-flight `set_permission_mode` requests: request id -> the mode to fall back to if the CLI refuses. */
+  private readonly pendingModeRequests = new Map<string, { target: string; previous: string }>()
+
+  /** Ask the CLI to switch permission mode; a refusal is reconciled in `onLine` (see control_response handling). */
+  private requestPermissionMode(target: string, previous: string): void {
+    if (this.dead) return
+    const requestId = `cfg-${randomUUID()}`
+    this.pendingModeRequests.set(requestId, { target, previous })
+    if (this.pendingModeRequests.size > 32) this.pendingModeRequests.delete(this.pendingModeRequests.keys().next().value!)
+    this.send({ type: 'control_request', request_id: requestId, request: { subtype: 'set_permission_mode', mode: target } })
+  }
 
   constructor(sessionId: string, spec: LaunchSpec, idleMs: number, ownership?: ProviderOwnershipJournal, remote?: RemoteSpawnTransport, claudeRoot?: string) {
     this.sessionId = sessionId
@@ -314,11 +331,13 @@ class ClaudeSession implements AdapterSession {
       this.modeId = 'plan'
       this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[this.mode]
       args.push('--permission-mode', 'plan')
-    } else if (opts.modeId) {
+    } else if (opts.modeId && isClaudeMode(opts.modeId)) {
       this.modeId = opts.modeId
       this.lastNonPlanModeId = opts.modeId
+      this.mode = tierOfClaudeMode(opts.modeId) ?? this.mode
       args.push('--permission-mode', opts.modeId)
     } else if (opts.mode !== undefined) {
+      if (opts.modeId) this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${opts.modeId}"; starting in ${MODE_FLAG[opts.mode]} (the "${opts.mode}" tier) instead.` })
       this.modeId = MODE_FLAG[opts.mode]
       this.lastNonPlanModeId = this.mode === 'read' ? 'default' : MODE_FLAG[opts.mode]
       args.push('--permission-mode', MODE_FLAG[opts.mode])
@@ -327,6 +346,9 @@ class ClaudeSession implements AdapterSession {
     }
     if (opts.model !== undefined && opts.model !== 'default') args.push('--model', opts.model)
     if (opts.effort !== undefined) args.push('--effort', opts.effort)
+    // Enable bypassPermissions as a selectable mode (does NOT activate it on its own) so live
+    // `set_permission_mode: 'bypassPermissions'` works even if the session started in `acceptEdits` or `plan`.
+    args.push('--allow-dangerously-skip-permissions')
     // Print mode has no one to ask: `stdio` sends a permission need to us as a control_request.
     args.push('--permission-prompt-tool', 'stdio')
 
@@ -374,7 +396,8 @@ class ClaudeSession implements AdapterSession {
       this.ownershipHandle?.remove()
       this.ownershipHandle = undefined
       const tail = stderr.trim().split('\n').slice(-3).join(' ')
-      this.emitter.emit({ kind: 'exited', code, ...(reason || tail ? { reason: [reason, tail].filter(Boolean).join(': ') } : {}) })
+      const combined = [reason, tail].filter(Boolean).join(': ')
+      this.emitter.emit({ kind: 'exited', code, ...(combined ? { reason: clampChars(combined, 2_000) } : {}) })
     }
     child.stdin?.on('error', () => { this.dead = true })
     child.on('exit', (code, sig) => { exited(code, sig ? `signal ${sig}` : undefined) })
@@ -403,6 +426,25 @@ class ClaudeSession implements AdapterSession {
       ev = p as Record<string, unknown>
     } catch { return }
     const path = this.pathOf(ev)
+    // A refused `set_permission_mode` (e.g. bypass_not_launched on an older CLI) must not leave the UI showing a mode
+    // the CLI is not running: roll the reported mode back to the last one the CLI confirmed and say why.
+    if (ev.type === 'control_response') {
+      const r = ev.response as { subtype?: unknown; request_id?: unknown; error?: unknown; error_code?: unknown } | undefined
+      const rid = typeof r?.request_id === 'string' ? r.request_id : ''
+      const pending = this.pendingModeRequests.get(rid)
+      if (pending !== undefined) {
+        this.pendingModeRequests.delete(rid)
+        if (r?.subtype === 'error') {
+          this.modeId = pending.previous
+          this.planMode = pending.previous === 'plan'
+          const tier = this.planMode ? undefined : tierOfClaudeMode(pending.previous)
+          if (tier !== undefined) this.mode = tier
+          this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_REJECTED', text: `Claude Code refused permission mode "${pending.target}": ${String(r.error ?? r.error_code ?? 'unknown error').slice(0, 300)}. Still running ${pending.previous}.` })
+          this.emitter.emit({ kind: 'mode_changed', planMode: this.planMode, modeId: pending.previous, ...(tier !== undefined ? { permissionMode: tier } : {}) })
+        }
+        return
+      }
+    }
     switch (ev.type) {
       case 'system':
         if (ev.subtype === 'init') {
@@ -427,7 +469,9 @@ class ClaudeSession implements AdapterSession {
             if (perm !== this.modeId || nextPlan !== this.planMode) {
               this.modeId = perm
               this.planMode = nextPlan
-              this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+              const tier = nextPlan ? undefined : tierOfClaudeMode(perm)
+              if (tier !== undefined) this.mode = tier
+              this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm, ...(tier !== undefined ? { permissionMode: tier } : {}) })
             }
           }
         } else if (ev.subtype === 'compact_boundary') this.emitter.emit({ kind: 'compaction_ended', outcome: 'completed' })
@@ -440,7 +484,9 @@ class ClaudeSession implements AdapterSession {
             if (perm !== this.modeId || nextPlan !== this.planMode) {
               this.modeId = perm
               this.planMode = nextPlan
-              this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+              const tier = nextPlan ? undefined : tierOfClaudeMode(perm)
+              if (tier !== undefined) this.mode = tier
+              this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm, ...(tier !== undefined ? { permissionMode: tier } : {}) })
             }
           }
         } else if (ev.subtype === 'local_command_output') {
@@ -454,7 +500,8 @@ class ClaudeSession implements AdapterSession {
           if (classified.suppressed) { this.excludedTaskIds.add(taskId); break }
           this.tasks.add(taskId)
           const toolUseId = typeof ev.tool_use_id === 'string' && ev.tool_use_id !== '' ? ev.tool_use_id : undefined
-          const description = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          const rawDescription = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          const description = rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined
           const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
           if (classified.isSubagent && childId !== undefined) {
             const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
@@ -472,7 +519,7 @@ class ClaudeSession implements AdapterSession {
             kind: 'task_started',
             taskId,
             taskType: classified.taskType,
-            ...(classified.nativeType !== undefined ? { nativeType: classified.nativeType } : {}),
+            ...(classified.nativeType !== undefined ? { nativeType: clampChars(classified.nativeType, 100) } : {}),
             ...(description !== undefined ? { description } : {}),
             ...(toolUseId !== undefined ? { toolCallId: toolUseId } : {}),
             ...(childId !== undefined ? { childSessionId: childId } : {}),
@@ -481,7 +528,8 @@ class ClaudeSession implements AdapterSession {
         } else if (ev.subtype === 'task_progress' && typeof ev.task_id === 'string') {
           const taskId = ev.task_id
           if (this.excludedTaskIds.has(taskId)) break
-          const description = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          const rawDescription = typeof ev.description === 'string' && ev.description.trim() !== '' ? ev.description.trim() : undefined
+          const description = rawDescription !== undefined ? clampChars(rawDescription, 2_000) : undefined
           this.emitter.emit({
             kind: 'task_updated',
             taskId,
@@ -538,11 +586,22 @@ class ClaudeSession implements AdapterSession {
         }
         break
       }
+      case 'control_cancel_request': {
+        const req = (ev.request ?? {}) as Record<string, unknown>
+        const requestId = typeof ev.request_id === 'string' && ev.request_id !== ''
+          ? ev.request_id
+          : typeof req.request_id === 'string' ? req.request_id : ''
+        if (requestId !== '' && this.pending.delete(requestId)) {
+          this.emitter.emit({ kind: 'app_request_cancelled', requestId }, path)
+        }
+        break
+      }
       case 'control_request': {
         const req = (ev.request ?? {}) as Record<string, unknown>
         const requestId = String(ev.request_id ?? '')
         if (req.subtype !== 'can_use_tool' || requestId === '') break
         const tool = String(req.tool_name ?? 'tool')
+        const callId = typeof req.tool_use_id === 'string' && req.tool_use_id !== '' ? req.tool_use_id.slice(0, 200) : undefined
         if (tool === 'AskUserQuestion') {
           let questions
           try { questions=claudeQuestions(req.input).questions } catch { this.emitter.emit({kind:'notice',tone:'error',code:'E_CLAUDE_QUESTION_SCHEMA'}); break }
@@ -550,7 +609,7 @@ class ClaudeSession implements AdapterSession {
             const updatedInput=allow?claudeQuestionInput(req.input,input?.answers):undefined
             this.send({type:'control_response',response:{subtype:'success',request_id:requestId,response:allow?{behavior:'allow',updatedInput}:{behavior:'deny',message:'The user cancelled the question.'}}})
           })
-          this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:questions[0]!.text,questions,...(typeof req.tool_use_id==='string'?{callId:req.tool_use_id}:{})},path)
+          this.emitter.emit({kind:'app_request',requestId,type:'claude/AskUserQuestion',requestKind:'question',action:clampChars(questions[0]!.text, 2_000),questions,...(callId !== undefined ? { callId } : {})},path)
           break
         }
         this.pending.set(requestId, (allow, _always, input) => {
@@ -562,8 +621,9 @@ class ClaudeSession implements AdapterSession {
         })
         this.emitter.emit({
           kind: 'app_request', requestId, type: 'can_use_tool', requestKind: 'approval',
-          action: `Run ${tool}`, detail: JSON.stringify(req.input ?? {}).slice(0, 4_000),
-          callId: typeof req.tool_use_id === 'string' ? req.tool_use_id : undefined,
+          action: clampChars(`Run ${tool}`, 2_000),
+          detail: clampChars(JSON.stringify(req.input ?? {}), 2_000),
+          ...(callId !== undefined ? { callId } : {}),
           // Claude's stream names exactly allow / deny; we do not invent "always" for it.
           options: [{ id: 'allow', kind: 'allow_once', name: 'Allow', nativeKind: 'allow' }, { id: 'deny', kind: 'deny', name: 'Deny', nativeKind: 'deny' }],
           optionsSource: 'synthesized',
@@ -575,7 +635,7 @@ class ClaudeSession implements AdapterSession {
         this.running = false
         for (const r of this.idleWaiters.splice(0)) r()
         const failed = ev.is_error === true || (ev.subtype !== undefined && ev.subtype !== 'success')
-        const errText = String(ev.result ?? 'the agent failed')
+        const errText = clampChars(String(ev.result ?? 'the agent failed'), 8_000)
         this.emitter.emit({ kind: 'turn_ended', outcome: failed ? { kind: 'failed', failure: classifyFailure(errText), reason: errText } : { kind: 'completed' } })
         this.scheduleIdle()
         this.content.reset()
@@ -635,23 +695,31 @@ class ClaudeSession implements AdapterSession {
   }
 
   async setPermissionTier(tier: PermissionTier): Promise<void> {
+    const prevMode = this.mode
     this.mode = tier
     if (tier !== 'read') this.lastNonPlanModeId = MODE_FLAG[tier]
-    if (this.planMode || this.dead) return
+    if (tier === 'read') {
+      await this.setPlanMode(true)
+      return
+    }
+    if (this.planMode && prevMode !== 'read') return
+    this.planMode = false
     const target = MODE_FLAG[tier]
+    const previous = this.modeId
     this.modeId = target
-    this.send({ type: 'control_request', request_id: `cfg-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode: target } })
+    this.requestPermissionMode(target, previous)
     this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
   }
 
   async setPlanMode(enabled: boolean): Promise<void> {
     this.planMode = enabled
     const target = enabled ? 'plan' : this.lastNonPlanModeId
+    const previousForPlan = this.modeId
     this.modeId = target
-    if (!this.dead) {
-      this.send({ type: 'control_request', request_id: `cfg-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode: target } })
-    }
-    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target })
+    const tier = enabled ? undefined : tierOfClaudeMode(target)
+    if (tier !== undefined) this.mode = tier
+    this.requestPermissionMode(target, previousForPlan)
+    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(tier !== undefined ? { permissionMode: tier } : {}) })
   }
 
   async setModeId(modeId: string | null): Promise<void> {
@@ -663,13 +731,19 @@ class ClaudeSession implements AdapterSession {
       await this.setPlanMode(false)
       return
     }
+    if (!isClaudeMode(modeId)) {
+      // An unknown id would be rejected by the CLI while the UI showed a mode that is not running: refuse with a notice.
+      this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
+      return
+    }
+    const previous = this.modeId
     this.planMode = false
     this.modeId = modeId
     this.lastNonPlanModeId = modeId
-    if (!this.dead) {
-      this.send({ type: 'control_request', request_id: `cfg-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode: modeId } })
-    }
-    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId })
+    const tier = tierOfClaudeMode(modeId)
+    if (tier !== undefined) this.mode = tier
+    this.requestPermissionMode(modeId, previous)
+    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, ...(tier !== undefined ? { permissionMode: tier } : {}) })
   }
 
   async setEffort(effort: string | null | undefined): Promise<void> {
@@ -935,8 +1009,8 @@ export function createClaudeAdapter(spec: LaunchSpec, options: ClaudeAdapterOpti
       const s = sessions.get(opts.sessionId)
       if (!s || s.state() === 'closed') return { hotSwitched: false }
       if (opts.permissionMode !== undefined) await s.setPermissionTier(opts.permissionMode)
-      if (opts.planMode !== undefined) await s.setPlanMode(opts.planMode === true)
-      else if (opts.modeId !== undefined) await s.setModeId(opts.modeId)
+      if (opts.modeId !== undefined) await s.setModeId(opts.modeId)
+      else if (opts.planMode !== undefined) await s.setPlanMode(opts.planMode === true)
       if (opts.model !== undefined) await s.setModel(opts.model)
       if (opts.effort !== undefined) await s.setEffort(opts.effort)
       return {

@@ -127,7 +127,7 @@ export interface SetupBridge {
 export interface RemoteBridge {
   list(): Promise<SetupResult<SshRelayStatus[]>>
   probe(input: { host: string; displayName?: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string }): Promise<SetupResult<RemoteHostProbeResult>>
-  add(input: { displayName?: string; host: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string; agents?: string[]; autoConnect?: boolean; lastProbe?: SshRelayStatus['lastProbe'] }): Promise<SetupResult<SshRelayStatus>>
+  add(input: { displayName?: string; host: string; user?: string; port?: number; identityFile?: string; sshConfigPath?: string; agents?: string[]; replaceAgents?: boolean; autoConnect?: boolean; lastProbe?: SshRelayStatus['lastProbe'] }): Promise<SetupResult<SshRelayStatus>>
   update(input: { id: string; patch: Partial<Pick<SshRelayStatus, 'displayName' | 'user' | 'port' | 'identityFile' | 'agents' | 'autoConnect'>> }): Promise<SetupResult<SshRelayStatus>>
   connect(input: { id: string }): Promise<SetupResult<SshRelayStatus>>
   disconnect(input: { id: string }): Promise<SetupResult<SshRelayStatus | undefined>>

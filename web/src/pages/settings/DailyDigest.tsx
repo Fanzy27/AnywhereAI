@@ -9,7 +9,7 @@ import { fetchRecentReports, openWorkerDrawer, type RecentReportItem } from '../
 import { useLang, useT } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
 import { useStore } from '../../lib/store'
-import { Button, Card, Pill, SectionHeader, Switch, cx } from '../../ui'
+import { Button, Card, Pill, SectionHeader, Switch, TimeField, cx } from '../../ui'
 import { DAILY_TIME_PRESETS } from './lookControls'
 import { Advanced } from './shared'
 
@@ -113,9 +113,13 @@ export function DailyDigestSettings({ go }: { go?: PageProps['go'] }) {
                         </button>
                       ))}
                     </div>
-                    <input className="input" type="time" value={s.localTime} disabled={saving || !s.enabled}
-                      aria-label={t('settings.daily.time')}
-                      onChange={(e) => e.target.value && void patch({ localTime: e.target.value, timezone: localTz() })} />
+                    <TimeField
+                      value={s.localTime}
+                      disabled={saving || !s.enabled}
+                      ariaLabel={t('settings.daily.time')}
+                      sheetTitle={t('settings.daily.time')}
+                      onChange={(v) => v && void patch({ localTime: v, timezone: localTz() })}
+                    />
                   </div>
                 </div>
               </div>

@@ -45,6 +45,7 @@
   line-height: 1.4;
   min-height: 36px;
 }
+.cmd-input:focus-visible { outline: none; }
 
 .cmd-input::placeholder {
   color: var(--text-3);

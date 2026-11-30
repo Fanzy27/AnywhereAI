@@ -557,9 +557,40 @@
   color: var(--text);
   border-color: var(--line);
 }
-.page.chat .cx-assistant-body table {
-  border-radius: 8px;
-  overflow: hidden;
+/* Markdown tables: keep horizontal scrolling on the wrapper (never `overflow: hidden` on <table> or on
+   `.md-table-wide` under touch/hybrid WebViews where `@media (hover: hover)` can falsely match). */
+.page.chat .cx-assistant-body div:has(> table),
+.page.chat .cx-assistant-body .md-table-wide {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto !important;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  margin: 10px 0;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-3) 34%, transparent) transparent;
+}
+.page.chat .cx-assistant-body div:has(> table) > table,
+.page.chat .cx-assistant-body .md-table-wide > table {
+  display: table;
+  width: max-content;
+  min-width: 100%;
+  max-width: none;
+  overflow: visible;
+  border-collapse: collapse;
+}
+.page.chat .cx-assistant-body > table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
 }
 .page.chat .cx-msg:not(.chat-msg-bot) .cx-actions .cx-act {
   border-radius: 7px;
@@ -964,13 +995,21 @@
   max-width: 100%;
 }
 .cx-assistant-body pre,
-.cx-assistant-body table,
+.cx-assistant-body .md-code-block pre,
+.cx-assistant-body .katex-display,
 .cx-step-body pre,
 .cx-step-body .cx-diff,
 .cx-step-body .cx-out {
   max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+}
+.cx-assistant-body > *,
+.cx-md-blocks > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .cx-assistant-body img {
   max-width: 100%;
@@ -978,6 +1017,20 @@
 }
 
 @media (max-width: 719px) {
+  .page.chat .chat-msg-agent .chat-text {
+    width: 100%;
+    min-width: 0;
+  }
+  .page.chat .cx-assistant-body div:has(> table),
+  .page.chat .cx-assistant-body .md-table-wide {
+    padding-bottom: 4px;
+  }
+  .page.chat .cx-assistant-body table th,
+  .page.chat .cx-assistant-body table td {
+    min-width: 72px;
+    max-width: 240px;
+    padding: 8px 11px;
+  }
   .page.chat .cx-group {
     padding: 5px 6px;
     border-radius: 12px;

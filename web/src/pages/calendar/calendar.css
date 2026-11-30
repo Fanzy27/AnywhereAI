@@ -8,7 +8,8 @@
 .calendar-nav { display: flex; align-items: center; gap: var(--s1); }
 .calendar-title { font-size: var(--fs-lg); flex: 1 1 auto; min-width: 0; }
 .calendar-tools { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
-.calendar-pend { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 var(--s2); border-radius: var(--r-control); font-size: var(--fs-sm); font-weight: 400; color: var(--text-2); cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
+.calendar-quick { display: contents; }
+.calendar-pend { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 var(--s2); border-radius: var(--r-pill); font-size: var(--fs-sm); font-weight: 400; color: var(--text-2); cursor: pointer; transition: background var(--t-micro), color var(--t-micro); }
 .calendar-pend:hover { background: var(--surface-3); color: var(--text); }
 .calendar-pend.is-on { background: var(--surface-3); color: var(--text); }
 .calendar-pend .dot { background: var(--warn); }
@@ -118,16 +119,21 @@ button.calendar-dayhead:hover { background: var(--surface-3); }
 .calendar-fab { position: fixed; right: var(--s4); bottom: calc(var(--tabbar-h) + var(--safe-bottom) + var(--s4)); z-index: 20; border-radius: var(--r-pill); box-shadow: var(--shadow-float); }
 @media (max-width: 719px) {
   .calendar-page { --cal-h: 60px; --cal-gutter: 40px; }
-  .calendar-head { display: grid; grid-template-columns: 1fr auto; gap: var(--s2) var(--s3); padding: var(--s2) var(--s4); }
+  .calendar-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 10px; padding: 10px 14px; }
   .calendar-tools { display: contents; }
-  .calendar-title { grid-area: 1 / 1; }
-  .calendar-pend { grid-area: 1 / 2; min-height: var(--tap); }
+  .calendar-title { grid-area: 1 / 1; font-size: 16.5px; }
+  .calendar-quick { grid-area: 1 / 2; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .calendar-pend { min-height: 36px; padding: 0 11px; border-radius: var(--r-pill); background: var(--surface-2); font-size: 12.5px; white-space: nowrap; }
   .calendar-nav { grid-area: 2 / 1; }
-  .calendar-head .seg { grid-area: 2 / 2; }
-  .calendar-head .seg button { min-height: var(--tap); }
+  .calendar-head .seg { grid-area: 2 / 2; background: var(--surface-2); border: 0; border-radius: var(--r-pill); padding: 3px; }
+  .calendar-head .seg button { min-height: 34px; padding: 0 13px; border-radius: var(--r-pill); }
+  .calendar-head .seg button[aria-pressed="true"], .calendar-head .seg button[aria-selected="true"] { background: var(--surface); box-shadow: var(--shadow-card); }
   .calendar-ev, .calendar-ad { min-height: var(--tap); }
   .calendar-link { min-height: var(--tap); }
   .calendar-actions .btn-primary { flex: 1 1 100%; }
+  .calendar-form-actions { flex-direction: row-reverse; flex-wrap: nowrap; align-items: center; padding-top: 4px; }
+  .calendar-form-actions .btn-primary { flex: 1 1 0; }
+  .calendar-form-actions .btn-ghost { flex: 0 0 auto; }
   .calendar-dayhead { padding: var(--s1) 0; }
 }
 
@@ -136,8 +142,8 @@ button.calendar-dayhead:hover { background: var(--surface-3); }
 
 /* ---------- external calendar sync & conflict cards ---------- */
 .calendar-sync-btn {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 var(--s2);
-  border-radius: var(--r-control); font-size: var(--fs-sm); font-weight: 400; color: var(--text-2);
+  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 11px;
+  border-radius: var(--r-pill); font-size: var(--fs-sm); font-weight: 400; color: var(--text-2);
   border: 1px solid var(--line); background: var(--surface); transition: background var(--t-micro), color var(--t-micro);
 }
 .calendar-sync-btn:hover { background: var(--surface-3); color: var(--text); }
@@ -150,7 +156,7 @@ button.calendar-dayhead:hover { background: var(--surface-3); }
 }
 @media (max-width: 1099px) { .calendar-sync-banner { padding: var(--s2) var(--s4); } }
 @media (max-width: 719px) {
-  .calendar-sync-btn { min-height: var(--tap); padding: 0 var(--s3); }
+  .calendar-sync-btn { min-height: 36px; padding: 0 11px; border: 0; border-radius: var(--r-pill); background: var(--surface-2); font-size: 12.5px; white-space: nowrap; }
 }
 
 .cal-sync-drawer { font-size: var(--fs-sm); }

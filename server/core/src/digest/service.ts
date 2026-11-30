@@ -106,7 +106,7 @@ export interface HeadView {
 export interface DigestItem { head: HeadView; entries: EntryView[]; /** private session: only the head is readable */ private: boolean }
 export interface DigestQuery {
   session?: string | undefined; agent?: string | undefined; device?: string | undefined; cwd?: string | undefined; task?: string | undefined; project?: string | undefined; excludeProjects?: string[] | undefined; excludeSessions?: string[] | undefined; q?: string | undefined
-  state?: string | undefined; since?: number | undefined; limit: number; detail: 'head' | 'entries' | 'full'; entriesPerSession?: number | undefined
+  state?: string | undefined; includeArchived?: boolean | undefined; since?: number | undefined; limit: number; detail: 'head' | 'entries' | 'full'; entriesPerSession?: number | undefined
 }
 export interface DigestResult { items: DigestItem[]; asOf: number; stale: string[]; mode?: 'fts' | 'substring' | 'hybrid' }
 
@@ -191,7 +191,7 @@ export class DigestService {
   attach(): () => void {
     return this.d.store.addListener({
       onEvents: (c) => this.onCommit(c),
-      onMeta: (m) => { if (m.kind !== 'ask-fork' && m.worker !== true) this.enqueue(m.id, async () => { await this.mirrorHead(m.id, m.privacy ?? 'normal') }) },
+      onMeta: (m) => { if (m.kind !== 'ask-fork' && m.worker !== true) this.enqueue(m.id, async () => { await this.mirrorHead(m.id, m.privacy ?? 'normal', m.state) }) },
     })
   }
 
@@ -296,14 +296,17 @@ export class DigestService {
 
     const head = (await this.d.db.query<{
       privacy: string
+      state: string
       title: string | null
       rolling_summary: string | null
       turn_count: number
     }>(
-      `SELECT privacy, title, rolling_summary, turn_count FROM session_digest_head WHERE session_id = $1`,
+      `SELECT h.privacy, s.state, h.title, h.rolling_summary, h.turn_count
+         FROM session_digest_head h JOIN sessions s ON s.id = h.session_id
+        WHERE h.session_id = $1`,
       [sessionId],
     )).rows[0]
-    if (!head || head.privacy !== 'normal') return
+    if (!head || head.privacy !== 'normal' || head.state === 'archived') return
 
     if (wantLlm) {
       try {
@@ -418,8 +421,15 @@ export class DigestService {
   }
 
   /** Head follows the session row; a session turning private/sensitive loses the text it already had in the digest. */
-  private async mirrorHead(sessionId: string, privacy: string): Promise<void> {
+  private async mirrorHead(sessionId: string, privacy: string, state?: string): Promise<void> {
     if (privacy !== 'normal') await this.stripText(sessionId)
+    if (state === 'archived') {
+      await this.d.db.query(
+        `UPDATE session_digest_head SET state='archived', live_query=NULL, live_since=NULL WHERE session_id=$1`,
+        [sessionId],
+      )
+      return
+    }
     await this.upsertHead(sessionId)
   }
   private async stripText(sessionId: string): Promise<void> {
@@ -455,13 +465,17 @@ export class DigestService {
          FROM sessions s WHERE h.session_id = $1 AND s.id = h.session_id`, [sessionId, since, q, resetSince])
   }
 
-  /** Heads for sessions that predate the digest feature (boot). */
+  /** Heads for sessions that predate the digest feature (boot). Excludes archived sessions. */
   async backfillHeads(): Promise<number> {
     const r = await this.d.db.query(
       `INSERT INTO session_digest_head (session_id, agent_id, device_id, engine_ref, cwd, title, started_by, task_id, project_id, privacy, state, turn_count)
-       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.project_id, s.privacy, s.state, s.turn_count FROM sessions s WHERE s.kind = 'normal' AND s.worker = false ON CONFLICT DO NOTHING`)
+       SELECT s.id, s.agent_id, s.device_id, s.engine_ref, s.cwd, s.title, s.started_by, s.task_id, s.project_id, s.privacy, s.state, s.turn_count
+         FROM sessions s
+        WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
+       ON CONFLICT DO NOTHING`)
     await this.d.db.query(
-      `UPDATE session_digest_head h SET project_id = s.project_id FROM sessions s WHERE h.session_id = s.id AND h.project_id IS DISTINCT FROM s.project_id`)
+      `UPDATE session_digest_head h SET project_id = s.project_id, state = s.state FROM sessions s
+        WHERE h.session_id = s.id AND (h.project_id IS DISTINCT FROM s.project_id OR h.state IS DISTINCT FROM s.state)`)
     return r.rowCount ?? 0
   }
 
@@ -544,7 +558,7 @@ export class DigestService {
     if (!inserted) { this.stats.duplicates++; return }
     this.stats.captured++
     this.emitEntry(s, entry)
-    if (s.privacy === 'normal') this.scheduleAiRefresh(sessionId)
+    if (s.privacy === 'normal' && s.state !== 'archived') this.scheduleAiRefresh(sessionId)
   }
 
   /**
@@ -957,7 +971,7 @@ export class DigestService {
       digestState: anyDegraded ? 'degraded' : 'fresh',
       clearLive: true,
     })
-    if (s.privacy === 'normal' && newEntries > 0) this.scheduleAiRefresh(sessionId)
+    if (s.privacy === 'normal' && s.state !== 'archived' && newEntries > 0) this.scheduleAiRefresh(sessionId)
 
     return {
       entries: totalTurnCount,
@@ -1001,7 +1015,7 @@ export class DigestService {
           ...(rolling !== undefined ? { rolling } : {}),
           ...(h?.topics !== undefined && s.privacy === 'normal' ? { topics: h.topics.map((t) => scrubText(t).text.slice(0, 100)).slice(0, 8) } : {}),
         })
-        if (n.inserted > 0 && s.privacy === 'normal') this.scheduleAiRefresh(sessionId)
+        if (n.inserted > 0 && s.privacy === 'normal' && s.state !== 'archived') this.scheduleAiRefresh(sessionId)
         return n.inserted
       })
     }
@@ -1062,7 +1076,7 @@ export class DigestService {
           ...(computed.rolling !== undefined ? { rolling: computed.rolling } : {}),
           ...(r.hasMore ? {} : { digestState: 'fresh' as const }),
         })
-        if (n.inserted > 0 && cur.privacy === 'normal' && !r.hasMore) this.scheduleAiRefresh(sessionId)
+        if (n.inserted > 0 && cur.privacy === 'normal' && cur.state !== 'archived' && !r.hasMore) this.scheduleAiRefresh(sessionId)
         return n.inserted
       })
       if (!r.hasMore || r.throughSeq <= since) break
@@ -1158,6 +1172,7 @@ export class DigestService {
     }
     if (q.cwd) add(`h.cwd LIKE ? ESCAPE '\\'`, likeEscape(q.cwd) + '%')
     if (q.state) add('s.state = ?', q.state)
+    else if (!q.session && q.includeArchived !== true) w.push(`s.state <> 'archived'`)
     return w.join(' AND ')
   }
   private static readonly HEAD_COLS = `h.session_id, h.agent_id, h.device_id, h.engine_ref, h.cwd, h.title, h.started_by, h.task_id, h.project_id, h.privacy, h.state, h.turn_count, h.brief_summary, h.rolling_summary, h.summary_model, h.topics,
@@ -1178,7 +1193,8 @@ export class DigestService {
       for (const r of hits.rows) { const l = entries.get(r.session_id); if (!l) { if (order.length >= limit) continue; order.push(r.session_id); entries.set(r.session_id, [r]) } else if (l.length < searchPer) l.push(r) }
       if (order.length === 0) return { items: [], asOf: this.now(), stale: [], mode }
       const args: unknown[] = []
-      const where = this.headSql({ ...q, session: undefined, agent: undefined, device: undefined, task: undefined, cwd: undefined, state: undefined }, args)
+      // `this.search(q, limit)` already applied `q.state` / archived filtering; hydrate exact matched session IDs.
+      const where = this.headSql({ ...q, session: undefined, agent: undefined, device: undefined, task: undefined, cwd: undefined, state: undefined, includeArchived: true }, args)
       args.push(order)
       const rows = (await this.d.db.query<HeadRow>(`SELECT ${DigestService.HEAD_COLS} FROM session_digest_head h JOIN sessions s ON s.id = h.session_id WHERE ${where} AND h.session_id = ANY($${String(args.length)}::text[])`, args)).rows
       const byId = new Map(rows.map((r) => [r.session_id, r]))

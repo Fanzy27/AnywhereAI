@@ -53,13 +53,14 @@ try {
       await d.locator('#td-accept').fill('表格含 3 个数据集\n每列写清单位')
       await d.locator('#td-link').fill('projects/paper-b'); await d.locator('#td-link').press('Enter')
       await d.getByRole('tab', { name: '高' }).click()
-      await d.locator('#td-due').fill('2026-12-03')
-      const agentValue = await d.locator('#td-agent option', { hasText: 'Fake Claude' }).first().getAttribute('value')
-      await d.locator('#td-agent').selectOption(agentValue)
+      await d.locator('#td-due').click()
+      await page.locator('.ui-cal-day[data-date="2026-12-03"]').click()
+      await d.locator('#td-agent').click()
+      await page.locator('.ui-sel-opt', { hasText: 'Fake Claude' }).first().click()
       if (label === 'phone') {
         const [sw, vw] = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth])
         if (sw > vw) throw new Error(`horizontal overflow ${sw} > ${vw}`)
-        const small = await d.locator('input, select, textarea').evaluateAll((els) => els.filter((e) => e.getBoundingClientRect().height < 44 && e.type !== 'hidden').map((e) => e.id))
+        const small = await d.locator('input, textarea, #td-due, #td-agent').evaluateAll((els) => els.filter((e) => e.getBoundingClientRect().height < 44 && e.type !== 'hidden').map((e) => e.id))
         if (small.length) throw new Error('inputs under 44pt: ' + small.join(','))
       }
       await d.getByRole('button', { name: '保存', exact: true }).click()

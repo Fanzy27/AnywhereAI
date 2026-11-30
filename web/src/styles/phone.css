@@ -139,29 +139,33 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
 .ph-more section { display: flex; flex-direction: column; }
 .ph-sub .settings-sub-lead { margin: -6px 4px 0; font-size: 15px; line-height: 1.45; }
 
-/* ---------- bottom sheets (Overlay portals to <body>, so scoped by width, not .app-phone) ---------- */
+/* ---------- bottom sheets (Overlay portals to <body>; airy borderless McpAddModal language) ---------- */
 @media (max-width: 719px) {
-  .scrim { background: rgba(20, 22, 26, .32); animation: ph-fade .22s ease both; }
+  .scrim { background: color-mix(in srgb, var(--text) 24%, transparent); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); animation: ph-fade .2s ease both; }
   .sheet {
-    background: var(--bg);
+    background: var(--surface);
     border-radius: 22px 22px 0 0;
     bottom: var(--ph-kb-offset, 0px);
     max-height: min(90dvh, calc(var(--ph-vvh, 90dvh) - var(--safe-top) - 10px));
     padding-bottom: var(--safe-bottom);
-    box-shadow: 0 -10px 40px rgba(20, 22, 26, .18);
-    animation: ph-sheet-up .36s var(--ph-ease) both;
+    box-shadow: 0 -10px 38px color-mix(in srgb, var(--text) 14%, transparent);
+    animation: ph-sheet-up .32s var(--ph-ease) both;
   }
   :root[data-theme="dark"] .scrim { background: rgba(0, 0, 0, .58); }
   :root[data-theme="dark"] .sheet { border-top: .5px solid var(--ph-hair); box-shadow: 0 -10px 40px rgba(0, 0, 0, .55); }
-  .sheet-grip { width: 36px; height: 5px; margin: 7px auto 2px; background: color-mix(in srgb, var(--text) 22%, transparent); }
-  .sheet-head { padding: 6px 12px 8px 20px; }
-  .sheet-head h3 { font-size: 17px; font-weight: 500; letter-spacing: -.01em; }
-  .sheet-head .icon-btn { width: var(--tap); height: var(--tap); border-radius: 50%; background: var(--ph-fill); color: var(--text-2); }
-  .sheet-body { flex: 1; min-height: 0; padding: 0 16px 16px; }
-  .sheet .btn { min-height: 44px; border-radius: 12px; font-size: 15px; }
-  .sheet .btn-secondary { background: var(--ph-field); border: 1px solid var(--ph-hair); }
+  .sheet-grip { width: 36px; height: 4px; margin: 8px auto 3px; background: color-mix(in srgb, var(--text) 16%, transparent); }
+  .sheet-head { padding: 6px 14px 10px 20px; }
+  .sheet-head h3 { font-size: 16.5px; font-weight: 500; letter-spacing: -.012em; color: var(--text); }
+  .sheet-head .icon-btn { position: relative; width: 32px; height: 32px; border-radius: 50%; background: var(--surface-2); color: var(--text-2); }
+  .sheet-head .icon-btn::before { content: ""; position: absolute; inset: -6px; }
+  .sheet-head .icon-btn:active { background: var(--surface-3); color: var(--text); }
+  .sheet-body { flex: 1; min-height: 0; padding: 2px 18px 18px; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+  .sheet .btn { min-height: 44px; border-radius: var(--r-pill); font-size: 15px; padding: 0 18px; }
+  .sheet .btn-sm { min-height: 36px; padding: 0 14px; font-size: 13.5px; }
+  .sheet .btn-secondary { background: var(--surface-2); border: 1px solid transparent; box-shadow: none; }
   .sheet .btn-secondary:active:not(:disabled) { background: var(--surface-3); }
-  .sheet .input, .sheet .textarea, .sheet .select, .sheet select { font-size: 16px; background: var(--ph-field); border: 1px solid var(--ph-sep); }
+  .sheet .input, .sheet .textarea, .sheet .select, .sheet select { font-size: 16px; background: var(--surface-2); border: 1px solid transparent; border-radius: 12px; }
+  .sheet .input:focus, .sheet .textarea:focus, .sheet .select:focus, .sheet select:focus { background: var(--surface); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3); }
   .sheet select {
     appearance: none;
     -webkit-appearance: none;
@@ -172,9 +176,9 @@ button.ph-row:active, a.ph-row:active, .ph-row.is-tappable:active { background: 
     background-size: 16px 16px;
   }
   .sheet .textarea { resize: none; }
-  .sheet .seg { background: var(--ph-fill); border-radius: 11px; padding: 3px; }
-  .sheet .seg button { min-height: 36px; border-radius: 8px; }
-  .sheet .seg button[aria-selected="true"], .sheet .seg button[aria-pressed="true"] { background: var(--ph-field); box-shadow: 0 1px 2px rgba(20, 22, 26, .10); }
+  .sheet .seg { background: var(--surface-2); border: 0; border-radius: var(--r-pill); padding: 3px; }
+  .sheet .seg button { min-height: 36px; border-radius: var(--r-pill); }
+  .sheet .seg button[aria-selected="true"], .sheet .seg button[aria-pressed="true"] { background: var(--surface); box-shadow: 0 1px 3px color-mix(in srgb, var(--text) 9%, transparent); }
 }
 @keyframes ph-fade { from { opacity: 0; } }
 @keyframes ph-sheet-up { from { transform: translate3d(0, 100%, 0); } }

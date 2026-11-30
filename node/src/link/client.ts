@@ -19,6 +19,7 @@ import {
 } from '@anywhereai/protocol'
 import { Outbox } from './outbox.ts'
 import { backoffDelay } from './backoff.ts'
+import { sanitizeSessionEventDraft } from './sanitize.ts'
 import type { TokenStore } from './token-store.ts'
 
 export type LinkState = 'idle' | 'connecting' | 'online' | 'backoff' | 'revoked' | 'stopped'
@@ -59,6 +60,8 @@ export class HubLink {
   private attempt = 0
   private reconnectTimer: NodeJS.Timeout | undefined
   private hbTimer: NodeJS.Timeout | undefined
+  private flushRetryTimer: NodeJS.Timeout | undefined
+  private flushAttempt = 0
   private nextId = 0
   private readonly pending = new Map<string, Pending>()
   private readonly handlers = new Map<string, Handler>()
@@ -121,7 +124,9 @@ export class HubLink {
   async stop(): Promise<void> {
     this.stopped = true
     this.setState('stopped')
-    clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer)
+    clearTimeout(this.reconnectTimer); clearInterval(this.hbTimer); clearTimeout(this.flushRetryTimer)
+    this.flushRetryTimer = undefined
+    this.flushAttempt = 0
     this.failPending(new ProtocolError('E_DEVICE_OFFLINE', 'link stopped'))
     const ws = this.ws
     this.ws = undefined
@@ -169,6 +174,9 @@ export class HubLink {
       return
     }
     this.attempt = 0
+    this.flushAttempt = 0
+    clearTimeout(this.flushRetryTimer)
+    this.flushRetryTimer = undefined
     this.setState('online')
     this.o.onHello?.(this.hello_)
     this.o.onCursors?.(this.hello_.cursors)
@@ -191,6 +199,8 @@ export class HubLink {
     if (ws !== this.ws) return
     this.ws = undefined
     clearInterval(this.hbTimer)
+    clearTimeout(this.flushRetryTimer)
+    this.flushRetryTimer = undefined
     this.failPending(new ProtocolError('E_OUTCOME_UNKNOWN', 'connection lost; outcome must be verified'))
     if (this.stopped || this.st === 'revoked') return
     this.scheduleReconnect()
@@ -213,11 +223,11 @@ export class HubLink {
   }
 
   // ── requests (device -> hub) ─────────────────────────────────────────────────────────────────────────────────────
-  private rawRequest(ws: WebSocket, method: MethodName, params: unknown, idempotencyKey?: string): Promise<unknown> {
+  private rawRequest(ws: WebSocket, method: MethodName, params: unknown, idempotencyKey?: string, timeoutMs?: number): Promise<unknown> {
     const id = `n${String(++this.nextId)}`
     return new Promise((resolve, reject) => {
       const sideEffects = METHODS[method].sideEffects
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new ProtocolError(sideEffects ? 'E_OUTCOME_UNKNOWN' : 'E_TIMEOUT', `${method} timed out`)) }, this.o.requestTimeoutMs ?? 30_000)
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new ProtocolError(sideEffects ? 'E_OUTCOME_UNKNOWN' : 'E_TIMEOUT', `${method} timed out`)) }, timeoutMs ?? this.o.requestTimeoutMs ?? 30_000)
       timer.unref()
       this.pending.set(id, { method, resolve, reject, timer, sideEffects })
       try {
@@ -230,7 +240,7 @@ export class HubLink {
   request(method: MethodName, params: unknown, opts: { timeoutMs?: number; idempotencyKey?: string } = {}): Promise<unknown> {
     const ws = this.ws
     if (ws === undefined || ws.readyState !== WebSocket.OPEN || this.st !== 'online') return Promise.reject(new ProtocolError('E_DEVICE_OFFLINE', 'not connected to the hub'))
-    return this.rawRequest(ws, method, params, opts.idempotencyKey)
+    return this.rawRequest(ws, method, params, opts.idempotencyKey, opts.timeoutMs)
   }
 
   private failPending(err: ProtocolError): void {
@@ -251,27 +261,65 @@ export class HubLink {
   // ── events ───────────────────────────────────────────────────────────────────────────────────────────────────────
   /** Queue an event for the hub. Durable on disk (when the outbox has a file) before this returns. */
   emit(draft: SessionEventDraft): void {
-    this.outbox.add(draft)
+    this.outbox.add(sanitizeSessionEventDraft(draft))
     void this.flush()
+  }
+
+  private scheduleFlushRetry(): void {
+    if (this.stopped || this.st !== 'online' || this.flushRetryTimer !== undefined || this.outbox.size() === 0) return
+    const delay = backoffDelay(this.flushAttempt++, {
+      baseMs: 250,
+      capMs: 10_000,
+      minMs: 100,
+      ...(this.o.random ? { random: this.o.random } : {}),
+    })
+    this.flushRetryTimer = setTimeout(() => {
+      this.flushRetryTimer = undefined
+      void this.flush()
+    }, delay)
+    this.flushRetryTimer.unref()
   }
 
   /** Re-run the outbox against the hub (also called after hello). */
   async flush(): Promise<void> {
     if (this.flushing || this.st !== 'online') return
     this.flushing = true
+    clearTimeout(this.flushRetryTimer)
+    this.flushRetryTimer = undefined
+    let batchMax: number = LIMITS.maxBatchEvents
     let batchBytes: number = OUTBOX_BATCH_MAX_BYTES
+    let retryNeeded = false
     try {
       for (;;) {
-        const batch = this.outbox.nextBatch(LIMITS.maxBatchEvents, batchBytes)
-        if (batch === undefined) break
+        const batch = this.outbox.nextBatch(batchMax, batchBytes)
+        if (batch === undefined) {
+          this.flushAttempt = 0
+          break
+        }
         try {
           await this.request('core.events.append', { sessionId: batch.sessionId, events: batch.drafts })
           this.outbox.ack(batch.drafts)
+          this.flushAttempt = 0
+          batchMax = LIMITS.maxBatchEvents
           batchBytes = OUTBOX_BATCH_MAX_BYTES
         } catch (e) {
           if (e instanceof ProtocolError && e.code === 'E_VALIDATION') {
-            this.log('error', 'hub rejected a batch; dropped', { sessionId: batch.sessionId, n: batch.drafts.length })
+            // Never drop valid sibling events (e.g. tool_call_input / app_request) when one draft in the batch is invalid:
+            // bisect down to the single offending draft so only that record is dropped and logged with full diagnostics.
+            if (batch.drafts.length > 1) {
+              batchMax = Math.max(1, Math.floor(batch.drafts.length / 2))
+              continue
+            }
+            const bad = batch.drafts[0]
+            this.log('error', 'hub rejected an outbox event; dropped', {
+              sessionId: batch.sessionId,
+              kind: bad?.kind,
+              source: bad?.source,
+              message: e.message,
+              ...(e.details !== undefined ? { details: e.details } : {}),
+            })
             this.outbox.ack(batch.drafts)
+            batchMax = LIMITS.maxBatchEvents
             batchBytes = OUTBOX_BATCH_MAX_BYTES
             continue
           }
@@ -281,6 +329,7 @@ export class HubLink {
           if (payloadTooLarge) {
             if (batch.drafts.length > 1) {
               batchBytes = Math.max(1, Math.floor(batchBytes / 2))
+              batchMax = Math.max(1, Math.floor(batch.drafts.length / 2))
               continue
             }
             this.log('error', 'oversized outbox event exceeds maxFrameBytes; dropped', {
@@ -288,13 +337,21 @@ export class HubLink {
               kind: batch.drafts[0]?.kind,
             })
             this.outbox.ack(batch.drafts)
+            batchMax = LIMITS.maxBatchEvents
             batchBytes = OUTBOX_BATCH_MAX_BYTES
             continue
           }
-          break // offline / timeout: stays in the outbox, hello after reconnect prunes by cursor, re-send is idempotent
+          // Transient error (e.g. E_TIMEOUT while link is still online): keep events in outbox and retry with backoff.
+          retryNeeded = true
+          break
         }
       }
-    } finally { this.flushing = false }
+    } finally {
+      this.flushing = false
+      if (retryNeeded && this.st === 'online' && this.outbox.size() > 0) {
+        this.scheduleFlushRetry()
+      }
+    }
   }
 
   // ── requests (hub -> device) ─────────────────────────────────────────────────────────────────────────────────────

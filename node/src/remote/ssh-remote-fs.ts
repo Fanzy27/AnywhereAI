@@ -16,9 +16,10 @@ import {
   importCodexRollout,
   importGeminiTranscript,
   importSimpleRoleJsonlTranscript,
+  resolveAntigravityDbState,
 } from '../discovery/transcript-import.ts'
 import type { DeviceTool, RemoteDiscoveryBridge, RemoteFsBridge, TerminalController } from '../node.ts'
-import type { ImportedHistoryBatch } from '../adapters/types.ts'
+import type { ExternalRunState, ImportedHistoryBatch } from '../adapters/types.ts'
 import { sanitizeSegment, type RemoteAttachmentStager } from '../attachments.ts'
 
 const MAX_READ_BYTES = 1_048_576
@@ -27,27 +28,20 @@ const MAX_LIST_ENTRIES = 2_000
 const WORKSPACE_BROWSE_LIMIT = 2_000
 const WORKSPACE_CRUMBS_LIMIT = 100
 
-function assertRemotePath(raw: unknown, field = 'path'): string {
+function assertRemotePath(raw: unknown, field = 'path', remoteHome?: string): string {
   if (typeof raw !== 'string' || raw === '' || raw.includes('\0') || /[\r\n]/.test(raw)) {
     throw new ProtocolError('E_VALIDATION', `${field} must be a non-empty POSIX path`, { field } as never)
   }
-  if (!raw.startsWith('/')) {
+  const expanded = remoteHome && (raw === '~' || raw.startsWith('~/'))
+    ? (raw === '~' ? remoteHome : posix.join(remoteHome, raw.slice(2)))
+    : raw
+  if (!expanded.startsWith('/')) {
     throw new ProtocolError('E_VALIDATION', `${field} must be an absolute path`, { field } as never)
   }
-  if (raw.split('/').includes('..')) {
+  if (raw.split('/').includes('..') || expanded.split('/').includes('..')) {
     throw new ProtocolError('E_VALIDATION', `${field} must not contain '..'`, { field } as never)
   }
-  return posix.normalize(raw)
-}
-
-function remoteDeniedDirs(remoteHome: string): string[] {
-  const h = posix.normalize(remoteHome)
-  return [
-    posix.join(h, '.ssh'),
-    posix.join(h, '.dsh'),
-    posix.join(h, '.claude'),
-    posix.join(h, '.codex'),
-  ]
+  return posix.normalize(expanded)
 }
 
 function isWithinPosix(target: string, root: string): boolean {
@@ -56,25 +50,12 @@ function isWithinPosix(target: string, root: string): boolean {
   return t === r || t.startsWith(r.endsWith('/') ? r : `${r}/`)
 }
 
-function assertWorkspaceAllowed(target: string, remoteHome: string): void {
-  const norm = posix.normalize(target)
-  if (norm === '/') {
-    throw new ProtocolError('E_FORBIDDEN', 'the filesystem root cannot be used as a workspace')
-  }
-  if (remoteDeniedDirs(remoteHome).some((d) => isWithinPosix(norm, d))) {
-    throw new ProtocolError('E_FORBIDDEN', 'this directory cannot be used as a workspace')
-  }
-}
-
-function posixCrumbs(target: string, remoteHome: string): Array<{ name: string; path: string }> {
-  const home = posix.normalize(remoteHome)
-  const insideHome = isWithinPosix(target, home)
+function posixCrumbs(target: string): Array<{ name: string; path: string }> {
   const crumbs: Array<{ name: string; path: string }> = []
   let at = posix.normalize(target)
   for (;;) {
     const name = posix.basename(at)
     crumbs.unshift({ name: name === '' ? at : name, path: at })
-    if (insideHome && at === home) break
     const up = posix.dirname(at)
     if (up === at) break
     at = up
@@ -83,8 +64,9 @@ function posixCrumbs(target: string, remoteHome: string): Array<{ name: string; 
 }
 
 function posixParent(target: string): string | undefined {
-  const up = posix.dirname(posix.normalize(target))
-  if (up === target || posix.dirname(up) === up) return undefined
+  const norm = posix.normalize(target)
+  const up = posix.dirname(norm)
+  if (up === norm) return undefined
   return up
 }
 
@@ -93,25 +75,24 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
   return {
     async validateCwd(candidate: string): Promise<string> {
-      const target = assertRemotePath(candidate, 'cwd')
-      assertWorkspaceAllowed(target, cleanHome)
+      const target = assertRemotePath(candidate, 'cwd', cleanHome)
       const res = await transport.execShell(`cd ${shellQuote(target)} 2>/dev/null && pwd -P`, { timeoutMs: 10_000 })
       const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {
         throw new ProtocolError('E_VALIDATION', 'remote working directory does not exist')
       }
-      assertWorkspaceAllowed(resolved, cleanHome)
-      return resolved
+      return posix.normalize(resolved)
     },
 
     async browse(path: string | undefined, showHidden: boolean): Promise<ResultOf<'node.workspace.browse'>> {
-      const requested = path ? assertRemotePath(path, 'path') : cleanHome
-      assertWorkspaceAllowed(requested, cleanHome)
+      const requested = path ? assertRemotePath(path, 'path', cleanHome) : cleanHome
       const qTarget = shellQuote(requested)
       const script = [
         `t=$(cd ${qTarget} 2>/dev/null && pwd -P) || { echo '__AA_ERR_NODIR__'; exit 2; }`,
         `printf 'REAL\\t%s\\n' "$t"`,
-        `for p in "$t"/* "$t"/.*; do`,
+        `prefix="$t"`,
+        `[ "$prefix" = "/" ] && prefix=""`,
+        `for p in "$prefix"/* "$prefix"/.*; do`,
         `  [ -e "$p" ] || continue`,
         `  n=$(basename "$p")`,
         `  [ "$n" = "." ] || [ "$n" = ".." ] && continue`,
@@ -123,7 +104,6 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         throw new ProtocolError('E_VALIDATION', 'remote directory does not exist or is not readable')
       }
       let realPath = requested
-      const denied = remoteDeniedDirs(cleanHome)
       const entries: Array<{ name: string; path: string; hidden?: true }> = []
       for (const line of res.stdout.split(/\r?\n/)) {
         const idx = line.indexOf('\t')
@@ -132,13 +112,11 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         const val = line.slice(idx + 1)
         if (tag === 'REAL' && val.startsWith('/')) {
           realPath = posix.normalize(val)
-          assertWorkspaceAllowed(realPath, cleanHome)
         } else if (tag === 'DIR' && val) {
           const hidden = val.startsWith('.')
           if (hidden && !showHidden) continue
           const full = posix.join(realPath, val)
           if (val.length > 500 || full.length > 4_096) continue
-          if (denied.some((d) => isWithinPosix(full, d))) continue
           entries.push({ name: val, path: full, ...(hidden ? { hidden: true as const } : {}) })
         }
       }
@@ -152,7 +130,7 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
         path: realPath,
         home: cleanHome,
         ...(parent !== undefined ? { parent } : {}),
-        crumbs: posixCrumbs(realPath, cleanHome),
+        crumbs: posixCrumbs(realPath),
         entries: entries.slice(0, WORKSPACE_BROWSE_LIMIT),
       }
     },
@@ -161,16 +139,14 @@ export function createRemoteFsBridge(transport: SshTransport, remoteHome: string
       if (!name || name === '.' || name === '..' || /[\/\\\0\r\n]/.test(name)) {
         throw new ProtocolError('E_VALIDATION', 'invalid project name')
       }
-      const base = parent ? assertRemotePath(parent, 'parent') : posix.join(cleanHome, 'projects')
-      assertWorkspaceAllowed(base, cleanHome)
+      const base = parent ? assertRemotePath(parent, 'parent', cleanHome) : posix.join(cleanHome, 'projects')
       const target = posix.join(base, name)
-      assertWorkspaceAllowed(target, cleanHome)
       const res = await transport.execShell(`mkdir -p ${shellQuote(target)} && cd ${shellQuote(target)} && pwd -P`, { timeoutMs: 10_000 })
       const resolved = res.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith('/'))
       if (res.code !== 0 || !resolved) {
         throw new ProtocolError('E_INTERNAL', res.stderr.trim() || 'failed to create remote directory')
       }
-      return { cwd: resolved }
+      return { cwd: posix.normalize(resolved) }
     },
   }
 }
@@ -314,15 +290,88 @@ export function createRemoteAttachmentStager(transport: SshTransport, remoteHome
 type RemoteImportKind = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'simple-jsonl'
 
 const REMOTE_DISCOVER_PY = String.raw`
-import glob, json, os, re, sqlite3, sys
+import glob, json, os, re, sqlite3, sys, time
 from urllib.parse import unquote, urlparse
 
 home = sys.argv[1]
 host = sys.argv[2]
 enabled = set(x for x in sys.argv[3].split(',') if x)
 limit_per = 120
+now_ms = int(time.time() * 1000)
 noise_claude = ('<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted')
 noise_codex = ('<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions')
+claude_terminal_stops = {'end_turn', 'max_tokens', 'stop_sequence', 'refusal'}
+
+def is_fresh(max_age_ms, mtime_ms, last_ms):
+    if mtime_ms is not None and now_ms - mtime_ms > max_age_ms: return False
+    if last_ms is not None and now_ms - last_ms > max_age_ms: return False
+    return mtime_ms is not None or last_ms is not None
+
+def resolve_agy_state(status, not_fully_idle, killed, db_last_ms, tf_mtime_ms):
+    if killed in (1, True, '1'): return 'idle'
+    st = str(status or '').strip().upper()
+    nfi = not_fully_idle in (1, True, '1')
+    if st in ('CASCADE_RUN_STATUS_IDLE', 'IDLE'): return 'idle'
+    fresh_ts = max(db_last_ms or 0, tf_mtime_ms or 0)
+    fresh = fresh_ts > 0 and (now_ms - fresh_ts) <= 15 * 60 * 1000
+    if 'WAITING' in st: return 'waiting_user' if fresh else 'idle'
+    if st == 'CASCADE_RUN_STATUS_RUNNING' or 'RUNNING' in st or nfi:
+        return 'running' if fresh else 'idle'
+    return None
+
+def classify_claude_assistant(msg):
+    stop = msg.get('stop_reason')
+    content = msg.get('content')
+    has_tool = False
+    has_renderable = False
+    if isinstance(content, str) and content.strip():
+        has_renderable = True
+    elif isinstance(content, list):
+        for b in content:
+            if not isinstance(b, dict): continue
+            bt = b.get('type')
+            if bt == 'tool_use': has_tool = True
+            elif bt == 'text' and isinstance(b.get('text'), str) and b['text'].strip(): has_renderable = True
+            elif bt in ('thinking', 'redacted_thinking'): has_renderable = True
+    if has_tool or stop == 'tool_use': return 'working'
+    if isinstance(stop, str) and stop in claude_terminal_stops:
+        return 'completed' if has_renderable else None
+    if stop is None and has_renderable and not has_tool:
+        return 'completed'
+    return None
+
+def probe_codex_lifecycle(path):
+    has_explicit = False
+    lifecycle = None
+    open_tools = 0
+    last = None
+    for line in read_jsonl_window(path):
+        try: rec = json.loads(line)
+        except Exception: continue
+        if not isinstance(rec, dict): continue
+        at = to_ms(rec.get('timestamp'))
+        if at: last = at if last is None else max(last, at)
+        t = rec.get('type')
+        pl = rec.get('payload') if isinstance(rec.get('payload'), dict) else None
+        if t == 'event_msg' and pl:
+            pt = pl.get('type')
+            if pt == 'task_started': has_explicit = True; lifecycle = 'working'
+            elif pt == 'task_complete': has_explicit = True; lifecycle = 'completed'; open_tools = 0
+            elif pt == 'turn_aborted': has_explicit = True; lifecycle = 'interrupted'; open_tools = 0
+            elif pt == 'user_message': open_tools = 0; lifecycle = 'working'
+            elif pt == 'agent_message' and not has_explicit and open_tools <= 0: lifecycle = 'completed'
+            elif pt == 'agent_reasoning': lifecycle = 'working'
+        elif t == 'response_item' and pl:
+            pt = pl.get('type')
+            if pt in ('function_call', 'custom_tool_call', 'local_shell_call'): open_tools += 1; lifecycle = 'working'
+            elif pt in ('function_call_output', 'custom_tool_call_output', 'local_shell_call_output'): open_tools = max(0, open_tools - 1); lifecycle = 'working'
+            elif pt == 'reasoning': lifecycle = 'working'
+            elif pt == 'message':
+                role = pl.get('role')
+                txt = text_of(pl.get('content')).strip()
+                if role == 'user' and txt and not any(txt.startswith(n) for n in noise_codex): open_tools = 0; lifecycle = 'working'
+                elif role == 'assistant' and txt and not has_explicit and open_tools <= 0: lifecycle = 'completed'
+    return lifecycle, has_explicit, last
 
 def clip(s, n=200):
     s = re.sub(r'\s+', ' ', str(s or '')).strip()
@@ -381,6 +430,7 @@ def scan_claude_like(agent_id, engine, root_dir, store_id, label):
         sid = os.path.splitext(os.path.basename(p))[0]
         cwd = title = first_user = None
         created = last = None
+        lifecycle = None
         for line in read_jsonl_window(p):
             try: rec = json.loads(line)
             except Exception: continue
@@ -396,15 +446,30 @@ def scan_claude_like(agent_id, engine, root_dir, store_id, label):
             elif t in ('custom-title', 'ai-title'):
                 ct = rec.get('customTitle') or rec.get('title') or rec.get('aiTitle')
                 if isinstance(ct, str) and ct.strip(): title = ct
-            elif t == 'user' and not first_user:
+            elif t == 'api-request':
+                lifecycle = 'working'
+            elif t == 'user':
                 msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
-                txt = text_of(msg.get('content')).strip()
-                if txt and not any(txt.startswith(n) for n in noise_claude):
-                    first_user = txt
+                content = msg.get('content')
+                has_tr = isinstance(content, list) and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in content)
+                txt = text_of(content).strip()
+                if txt.startswith('[Request interrupted'):
+                    lifecycle = 'interrupted'
+                elif has_tr:
+                    lifecycle = 'working'
+                elif txt and not any(txt.startswith(n) for n in noise_claude) and not txt.startswith('<bash-input>'):
+                    if not first_user: first_user = txt
+                    lifecycle = 'working'
+            elif t == 'assistant':
+                msg = rec.get('message') if isinstance(rec.get('message'), dict) else rec
+                cls = classify_claude_assistant(msg)
+                if cls: lifecycle = cls
+        ext_state = 'running' if (lifecycle == 'working' and is_fresh(5 * 60 * 1000, int(mtime * 1000), last)) else 'idle'
         emit({
             'agentId': agent_id, 'engine': engine, 'engineRef': sid,
             'title': clip(title or first_user or '(untitled)'),
             'cwd': cwd, 'createdAt': created, 'lastAt': last or int(mtime * 1000),
+            'externalState': ext_state,
             'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'claude',
         })
 
@@ -434,13 +499,27 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
                     if not sid or 'subAgent' in src or 'subagent' in src or src == 'internal': continue
                     rp = d.get('rollout_path') or ''
                     raw_t = d.get('name') or d.get('title') or d.get('first_user_message') or '(untitled)'
+                    file_ok = rp if (rp and os.path.isfile(rp)) else ''
+                    last_ms = to_ms(d.get('updated_at_ms')) or to_ms(d.get('updated_at'))
+                    ext_state = 'idle'
+                    if file_ok and file_ok.endswith('.jsonl'):
+                        try:
+                            fm = int(os.path.getmtime(file_ok) * 1000)
+                            if (now_ms - fm) <= 10 * 60 * 1000:
+                                lc, exp, t_last = probe_codex_lifecycle(file_ok)
+                                if t_last and (last_ms is None or t_last > last_ms): last_ms = t_last
+                                max_age = 10 * 60 * 1000 if exp else 5 * 60 * 1000
+                                if lc == 'working' and is_fresh(max_age, fm, t_last):
+                                    ext_state = 'running'
+                        except Exception: pass
                     by_id[sid] = {
                         'agentId': agent_id, 'engine': 'codex', 'engineRef': sid,
                         'title': clip(raw_t), 'cwd': d.get('cwd') or None, 'model': d.get('model') or None,
                         'createdAt': to_ms(d.get('created_at_ms')) or to_ms(d.get('created_at')),
-                        'lastAt': to_ms(d.get('updated_at_ms')) or to_ms(d.get('updated_at')),
+                        'lastAt': last_ms,
+                        'externalState': ext_state,
                         'sourceStore': store_id, 'sourceLabel': label,
-                        'file': rp if (rp and os.path.isfile(rp)) else '', 'importKind': 'codex',
+                        'file': file_ok, 'importKind': 'codex',
                     }
             con.close()
         except Exception: pass
@@ -486,10 +565,18 @@ def scan_codex_store(agent_id, root_dir, store_id, label):
                     elif t == 'event_msg' and pl and pl.get('type') == 'user_message' and not first_user:
                         txt = str(pl.get('message') or '').strip()
                         if txt and not any(txt.startswith(n) for n in noise_codex): first_user = txt
+            ext_state = 'idle'
+            if p.endswith('.jsonl') and (now_ms - int(mtime * 1000)) <= 10 * 60 * 1000:
+                lc, exp, t_last = probe_codex_lifecycle(p)
+                if t_last and (last is None or t_last > last): last = t_last
+                max_age = 10 * 60 * 1000 if exp else 5 * 60 * 1000
+                if lc == 'working' and is_fresh(max_age, int(mtime * 1000), t_last):
+                    ext_state = 'running'
             by_id[sid] = {
                 'agentId': agent_id, 'engine': 'codex', 'engineRef': sid,
                 'title': clip(title or first_user or sid[:40]), 'cwd': cwd,
                 'createdAt': created, 'lastAt': last or int(mtime * 1000),
+                'externalState': ext_state,
                 'sourceStore': store_id, 'sourceLabel': label, 'file': p, 'importKind': 'codex',
             }
     for rec in sorted(by_id.values(), key=lambda x: x.get('lastAt') or 0, reverse=True)[:limit_per]:
@@ -511,7 +598,7 @@ def scan_antigravity_store(app_dir, store_id, label):
             con = sqlite3.connect('file:' + dbp + '?mode=ro', uri=True, timeout=2.0)
             cols = {r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}
             if 'conversation_id' in cols:
-                sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth') if c in cols]
+                sel = [c for c in ('conversation_id', 'title', 'preview', 'step_count', 'last_modified_time', 'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'status', 'not_fully_idle', 'killed') if c in cols]
                 wh = []
                 if 'parent_conversation_id' in cols: wh.append("COALESCE(parent_conversation_id, '') = ''")
                 if 'nesting_depth' in cols: wh.append('COALESCE(nesting_depth, 0) = 0')
@@ -546,11 +633,19 @@ def scan_antigravity_store(app_dir, store_id, label):
                                 if not cwd and root_fb:
                                     cwd = root_fb
                         except Exception: pass
+                    db_last = to_ms(d.get('last_modified_time'))
+                    tf_mtime = None
+                    if tf:
+                        try: tf_mtime = int(os.path.getmtime(tf) * 1000)
+                        except Exception: pass
+                    ext_state = resolve_agy_state(d.get('status'), d.get('not_fully_idle'), d.get('killed'), db_last, tf_mtime)
+                    eff_last = max(db_last or 0, tf_mtime or 0) if ext_state in ('running', 'waiting_user') else (db_last or tf_mtime)
                     seen.add(cid)
                     emit({
                         'agentId': 'antigravity', 'engine': 'antigravity', 'engineRef': cid,
                         'title': clip(d.get('title') or d.get('preview') or '(untitled)'),
-                        'cwd': cwd, 'lastAt': to_ms(d.get('last_modified_time')),
+                        'cwd': cwd, 'lastAt': eff_last or None,
+                        **({'externalState': ext_state} if ext_state else {}),
                         'sourceStore': store_id, 'sourceLabel': label,
                         'file': tf, 'importKind': 'antigravity' if tf else '',
                     })
@@ -718,7 +813,7 @@ export function createRemoteDiscoveryBridge(
   enabledAgentIds: readonly string[],
 ): RemoteDiscoveryBridge {
   const cleanHome = assertRemotePath(remoteHome, 'remoteHome')
-  const fileIndex = new Map<string, { kind: RemoteImportKind; file: string; cwd?: string; title?: string }>()
+  const fileIndex = new Map<string, { kind: RemoteImportKind; file: string; cwd?: string; title?: string; externalState?: ExternalRunState }>()
 
   const buildPosixFallbackScript = (agents: readonly string[]): string => {
     const parts: string[] = []
@@ -779,12 +874,15 @@ export function createRemoteDiscoveryBridge(
             if (!agentId || !engineRef) continue
             const file = typeof raw['file'] === 'string' ? raw['file'] : ''
             const importKind = typeof raw['importKind'] === 'string' ? raw['importKind'] as RemoteImportKind | '' : ''
+            const rawExt = raw['externalState']
+            const externalState: ExternalRunState | undefined = rawExt === 'running' || rawExt === 'waiting_user' || rawExt === 'idle' ? rawExt : undefined
             if (file.startsWith('/') && importKind) {
               fileIndex.set(`${agentId}:${engineRef}`, {
                 kind: importKind,
                 file,
                 ...(typeof raw['cwd'] === 'string' && raw['cwd'] ? { cwd: raw['cwd'] } : {}),
                 ...(typeof raw['title'] === 'string' && raw['title'].trim() ? { title: raw['title'].trim().slice(0, 200) } : {}),
+                ...(externalState !== undefined ? { externalState } : {}),
               })
             }
             add({
@@ -796,6 +894,7 @@ export function createRemoteDiscoveryBridge(
               ...(typeof raw['model'] === 'string' && raw['model'] ? { model: raw['model'] } : {}),
               ...(typeof raw['createdAt'] === 'number' && Number.isFinite(raw['createdAt']) ? { createdAt: raw['createdAt'] } : {}),
               ...(typeof raw['lastAt'] === 'number' && Number.isFinite(raw['lastAt']) ? { lastAt: raw['lastAt'] } : {}),
+              ...(externalState !== undefined ? { externalState } : {}),
               ...(typeof raw['sourceStore'] === 'string' ? { sourceStore: raw['sourceStore'] } : {}),
               ...(typeof raw['sourceLabel'] === 'string' ? { sourceLabel: raw['sourceLabel'] } : {}),
               canImportHistory: true,
@@ -912,11 +1011,51 @@ export function createRemoteDiscoveryBridge(
         return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
       }
       const isZst = entry.file.toLowerCase().endsWith('.zst')
-      const fetchCmd = isZst
-        ? `base64 ${shellQuote(entry.file)} | tr -d '\\r\\n'`
-        : `cat ${shellQuote(entry.file)}`
+      const qFile = shellQuote(entry.file)
+      const agyMetaProbe = entry.kind === 'antigravity'
+        ? `if command -v python3 >/dev/null 2>&1; then python3 -c "import json,os,sqlite3,sys; p=sys.argv[1]; cid=sys.argv[2]; d=os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(p))))); db=os.path.join(d,'conversation_summaries.db');\nif os.path.isfile(db):\n con=sqlite3.connect('file:'+db+'?mode=ro',uri=True,timeout=2.0)\n cols={r[1] for r in con.execute('PRAGMA table_info(conversation_summaries)')}\n sel=[c for c in ('status','not_fully_idle','killed','last_modified_time') if c in cols]\n row=con.execute('SELECT '+','.join(sel)+' FROM conversation_summaries WHERE conversation_id=? LIMIT 1',(cid,)).fetchone() if sel else None\n con.close()\n if row: print('__AA_AGY__:'+json.dumps(dict(zip(sel,row))))" ${qFile} ${shellQuote(params.engineRef)} 2>/dev/null || true; fi; `
+        : ''
+      const fetchBody = isZst
+        ? `base64 ${qFile} | tr -d '\\r\\n'`
+        : `cat ${qFile}`
+      const fetchCmd = `printf '__AA_MTIME__:%s\\n' "$(stat -c '%Y' ${qFile} 2>/dev/null || stat -f '%m' ${qFile} 2>/dev/null || echo 0)"; ${agyMetaProbe}${fetchBody}`
       const res = await transport.execShell(fetchCmd, { timeoutMs: 30_000 })
       if (res.code !== 0 || !res.stdout) {
+        return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
+      }
+      let payloadText = res.stdout
+      let remoteFileMtimeMs: number | undefined
+      let remoteExternalState: ExternalRunState | undefined
+      for (;;) {
+        const nl = payloadText.indexOf('\n')
+        const head = nl >= 0 ? payloadText.slice(0, nl) : payloadText
+        if (head.startsWith('__AA_MTIME__:')) {
+          const sec = Number.parseInt(head.slice('__AA_MTIME__:'.length).trim(), 10)
+          if (Number.isFinite(sec) && sec > 0) remoteFileMtimeMs = sec * 1000
+          payloadText = nl >= 0 ? payloadText.slice(nl + 1) : ''
+          continue
+        }
+        if (head.startsWith('__AA_AGY__:')) {
+          try {
+            const meta = JSON.parse(head.slice('__AA_AGY__:'.length)) as Record<string, unknown>
+            const rawLmt = typeof meta['last_modified_time'] === 'string'
+              ? Date.parse(meta['last_modified_time'].replace(' ', 'T'))
+              : undefined
+            const dbLastAt = typeof rawLmt === 'number' && Number.isFinite(rawLmt) ? rawLmt : undefined
+            remoteExternalState = resolveAntigravityDbState({
+              status: typeof meta['status'] === 'string' ? meta['status'] : undefined,
+              notFullyIdle: meta['not_fully_idle'],
+              killed: meta['killed'],
+              dbLastAt,
+              transcriptAt: remoteFileMtimeMs,
+            })
+          } catch { /* ignore malformed probe */ }
+          payloadText = nl >= 0 ? payloadText.slice(nl + 1) : ''
+          continue
+        }
+        break
+      }
+      if (!payloadText) {
         return { events: [], nextSourceSeq: Math.max(0, params.afterSourceSeq ?? 0), hasMore: false, truncated: false }
       }
       const tmpDir = mkdtempSync(join(tmpdir(), 'aa-ssh-import-'))
@@ -924,9 +1063,9 @@ export function createRemoteDiscoveryBridge(
         const ext = isZst ? 'transcript.jsonl.zst' : entry.kind === 'gemini' ? 'session.json' : 'transcript.jsonl'
         const localFile = join(tmpDir, ext)
         if (isZst) {
-          writeFileSync(localFile, Buffer.from(res.stdout.trim(), 'base64'))
+          writeFileSync(localFile, Buffer.from(payloadText.trim(), 'base64'))
         } else {
-          writeFileSync(localFile, res.stdout, 'utf8')
+          writeFileSync(localFile, payloadText, 'utf8')
         }
         const opts = {
           sessionId: params.sessionId,
@@ -934,6 +1073,8 @@ export function createRemoteDiscoveryBridge(
           ...(params.afterSourceSeq !== undefined ? { afterSourceSeq: params.afterSourceSeq } : {}),
           maxEvents: params.maxEvents,
           maxBytes: params.maxBytes,
+          ...(remoteFileMtimeMs !== undefined ? { fileMtimeMs: remoteFileMtimeMs } : {}),
+          ...(remoteExternalState !== undefined ? { externalState: remoteExternalState } : {}),
         }
         let batch: ImportedHistoryBatch
         if (entry.kind === 'claude') batch = importClaudeTranscript(localFile, opts)

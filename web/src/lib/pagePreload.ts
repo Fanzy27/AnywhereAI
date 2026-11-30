@@ -10,9 +10,9 @@
 // only used during the brief window before that. The host component identity is stable per page, so React never
 // remounts a slot (state survives) — no lazy/real component identity switch either.
 import { createElement, useEffect, useState, type ComponentType } from 'react'
-import { PAGES, type PageId } from './router'
+import { PAGES, type GoOptions, type PageId } from './router'
 
-export interface PageProps { param?: string; go: (p: PageId, param?: string) => void }
+export interface PageProps { param?: string; go: (p: PageId, param?: string, opts?: GoOptions) => void }
 
 // Vite turns this into one dynamic chunk per page; `key` is the page id.
 const modules = import.meta.glob('../pages/*/index.tsx') as Record<string, () => Promise<{ default: ComponentType<PageProps> }>>

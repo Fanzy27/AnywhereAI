@@ -34,6 +34,7 @@ import {
 } from '@anywhereai/protocol'
 import { cleanEnv, findExecutable, probeVersion, resolveSpawnLaunch } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
+import { clampChars } from '../link/sanitize.ts'
 import { AcpJsonRpcPeer, type AcpRequestContext } from './acp-peer.ts'
 import {
   commandsForAcpSpec,
@@ -417,6 +418,9 @@ class AcpSession implements AdapterSession {
   pendingModeEvent = false
   mode: PermissionTier = 'write'
   readonly pending = new Map<string, PendingAcpAnswer>()
+  /** One-time hints so a fallback is explained instead of silently leaving the user stuck (set by the permission paths). */
+  readAutoApprovedNoticed = false
+  fullModeWarned = false
   readonly calls = new Set<string>()
   model: string | undefined
   effort: string | undefined
@@ -1191,16 +1195,28 @@ class AcpHost {
   async applyPermissionMode(s: AcpSession, tier: PermissionTier): Promise<void> {
     s.mode = tier
     const mapping = this.opts.dialect?.permissionModes
-    if (!mapping) return
+    if (!mapping) {
+      if (tier === 'full') {
+        s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_FULL_MODE_UNSUPPORTED', text: 'This ACP agent has no permission-mode mapping: full access cannot be forwarded, so approval cards keep appearing. Pick a mode the agent advertises.' })
+      }
+      return
+    }
     const nativeMode = mapping[tier]
-    if (!nativeMode) return
+    if (!nativeMode) {
+      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNSUPPORTED', text: `This ACP agent has no native mode for the "${tier}" tier; the session keeps its current mode and the platform still applies the tier where it can.` })
+      s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
+      return
+    }
     const configId = mapping.configId ?? 'mode'
     try {
       await this.setOption(s, configId, nativeMode)
       s.modeId = nativeMode
       s.planMode = isPlanModeId(nativeMode)
+      s.emitter.emit({ kind: 'mode_changed', modeId: nativeMode, planMode: s.planMode, permissionMode: tier })
     } catch {
-      // Best-effort: older versions may not advertise mode switching
+      // Older clients may not advertise mode switching: keep the native mode, but say so instead of pretending.
+      s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected permission mode "${nativeMode}"; it keeps its current native mode. Platform-side approvals for the "${tier}" tier still apply.` })
+      s.emitter.emit({ kind: 'mode_changed', permissionMode: tier })
     }
   }
 
@@ -1786,11 +1802,41 @@ class AcpHost {
       // Full permission mode auto-approves permission requests when allowed by the dialect,
       // but never auto-approves question-style interaction permissions (e.g. Antigravity `interaction_*`).
       const isQuestion = Boolean(p && this.opts.dialect?.isQuestionPermission?.(p))
-      if (!isQuestion && s.mode === 'full' && this.opts.dialect?.autoApproveInFullMode) {
-        const allowOpt = options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once')
-        if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
-      }
       const call = isRec(p?.['toolCall']) ? p!['toolCall'] : {}
+      // Read-only tool calls never need a human: ACP clients classify them with `kind: read|search|think`.
+      // This mirrors what the native "auto" modes do and keeps read/plan sessions from stalling on lookups.
+      const permissionKind = typeof call['kind'] === 'string' ? call['kind'] : ''
+      const isReadOnlyKind = permissionKind === 'read' || permissionKind === 'search' || permissionKind === 'think'
+      if (!isQuestion && isReadOnlyKind && this.opts.dialect?.autoApproveReadTools !== false) {
+        const allowOpt = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always')
+        if (allowOpt) {
+          if (!s.readAutoApprovedNoticed) {
+            s.readAutoApprovedNoticed = true
+            s.emitter.emit({
+              kind: 'notice',
+              tone: 'info',
+              code: 'E_ACP_READ_AUTO_APPROVED',
+              text: 'Read-only tool calls are approved automatically in every permission tier; edits and commands still follow the session tier.',
+            })
+          }
+          return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
+        }
+      }
+      if (!isQuestion && s.mode === 'full') {
+        if (this.opts.dialect?.autoApproveInFullMode) {
+          const allowOpt = options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once')
+          if (allowOpt) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allowOpt.id } })
+        } else if (!s.fullModeWarned) {
+          // Safe fallback: show the card, but say clearly why full mode did not suppress it.
+          s.fullModeWarned = true
+          s.emitter.emit({
+            kind: 'notice',
+            tone: 'warn',
+            code: 'E_ACP_FULL_MODE_UNSUPPORTED',
+            text: 'This ACP agent does not support auto-approval: the session is in full access, but each permission request still needs a click.',
+          })
+        }
+      }
       const requestId = `acp-${String(call['toolCallId'] ?? randomUUID().slice(0, 8))}-${String(s.pending.size)}`
       return new Promise((resolve) => {
         const onAbort = (): void => {
@@ -1812,8 +1858,8 @@ class AcpHost {
           requestId,
           type: method,
           requestKind: isQuestion ? 'question' : 'approval',
-          action: String(call['title'] ?? 'The agent asks for permission'),
-          ...(typeof call['toolCallId'] === 'string' ? { callId: call['toolCallId'] } : {}),
+          action: clampChars(String(call['title'] ?? 'The agent asks for permission'), 2_000),
+          ...(typeof call['toolCallId'] === 'string' && call['toolCallId'] !== '' ? { callId: call['toolCallId'].slice(0, 200) } : {}),
           options,
           optionsSource: 'native',
         })
@@ -1828,17 +1874,23 @@ class AcpHost {
       const message = typeof p?.['message'] === 'string' ? p['message'] : 'The agent asks a question'
       const schema = isRec(p?.['requestedSchema']) ? p!['requestedSchema'] : undefined
       const props = isRec(schema?.['properties']) ? schema!['properties'] : {}
-      const questions = Object.entries(props).map(([key, def]) => {
+      const questions = Object.entries(props).slice(0, 50).map(([key, def], idx) => {
         const d = isRec(def) ? def : {}
-        const enumOpts = Array.isArray(d['enum']) ? d['enum'].map((v) => ({ id: String(v), label: String(v) })) : []
+        const enumOpts = Array.isArray(d['enum'])
+          ? d['enum'].slice(0, 100).map((v, oIdx) => {
+              const sVal = String(v)
+              return { id: (sVal || `opt_${oIdx + 1}`).slice(0, 200), label: clampChars(sVal, 2_000) }
+            })
+          : []
+        const rawText = typeof d['description'] === 'string' ? d['description'] : typeof d['title'] === 'string' ? d['title'] : key
         return {
-          id: key,
-          text: typeof d['description'] === 'string' ? d['description'] : typeof d['title'] === 'string' ? d['title'] : key,
+          id: (key || `q_${idx + 1}`).slice(0, 200),
+          text: clampChars(rawText, 10_000),
           options: enumOpts,
           allowOther: enumOpts.length === 0,
         }
       })
-      const finalQuestions = questions.length > 0 ? questions : [{ id: 'answer', text: message, options: [], allowOther: true }]
+      const finalQuestions = questions.length > 0 ? questions : [{ id: 'answer', text: clampChars(message, 10_000), options: [], allowOther: true }]
       return new Promise((resolve) => {
         const onAbort = (): void => {
           if (!s.pending.delete(requestId)) return
@@ -1858,7 +1910,7 @@ class AcpHost {
           requestId,
           type: method,
           requestKind: 'question',
-          action: message,
+          action: clampChars(message, 2_000),
           questions: finalQuestions,
         })
       })
@@ -2305,7 +2357,20 @@ export function createAcpAdapter(spec: LaunchSpec, options: AcpAdapterOptions = 
 
       // Apply requested modeId / planMode, else dialect permission mode (unless resume/load already populated modeId)
       if (opts.modeId) {
-        await host.applyModeId(s, opts.modeId).catch(() => undefined)
+        // A mode id the agent never advertised cannot be forwarded: fall back to the tier's native mode and say so.
+        const advertised = s.availableModes.length > 0 ? s.availableModes.map((m) => m.id) : (host.cachedModes ?? []).map((m) => m.id)
+        const listed = advertised.length > 0 ? advertised : (findOption(s.config, 'mode')?.options ?? []).map((o) => o.value)
+        if (listed.length > 0 && !listed.includes(opts.modeId)) {
+          s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_UNKNOWN', text: `The agent does not advertise mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+          await host.applyPermissionMode(s, s.mode)
+        } else {
+          try {
+            await host.applyModeId(s, opts.modeId)
+          } catch {
+            s.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_ACP_MODE_REJECTED', text: `The agent rejected mode "${opts.modeId}"; the session opens with the "${s.mode}" tier's native mode instead.` })
+            await host.applyPermissionMode(s, s.mode)
+          }
+        }
       } else if (opts.planMode === true) {
         await host.applyModeId(s, host.resolvePlanModeId(s)).catch(() => undefined)
       } else if (opts.planMode === false) {

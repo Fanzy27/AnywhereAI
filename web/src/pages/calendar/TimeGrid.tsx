@@ -45,7 +45,7 @@ export function TimeGrid({ days, items, conflicts, selectedId, onlyPending, phon
   const firstKey = days[0]?.getTime()
   useLayoutEffect(() => {
     const sc = scRef.current, body = bodyRef.current
-    if (sc && body) sc.scrollTop = (body.offsetHeight / 24) * 7
+    if (sc && body) sc.scrollTop = Math.max(0, (body.offsetHeight / 24) * 7 - 12)
   }, [firstKey, days.length, phone])
 
   const allDay = days.map((d) => items.filter((i) => i.allDay && onDay(i, d)))

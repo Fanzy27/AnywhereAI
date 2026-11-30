@@ -48,6 +48,7 @@ import { applyNav, CORE_DIRS, navView, NAV_PATH } from '../../lib/navDoc'
 import { allFileRows, withBodyNodes, withFolderNodes } from '../../lib/allFiles'
 import { CHIEF_SESSION, prefillDraft } from '../../features/chat/prefill'
 import { AllFiles } from './AllFiles'
+import { AllTodosPanel } from './AllTodos'
 import { NAV_ICON_MAP } from './navIcons'
 import { AboutPanel, DocRow, Editor, NotFound, SearchBox, SearchResults, Tree, ZoneMark, agoMin, flatten, isoAgo, typeIcon, typeLabel, type Flat, type Hit } from './parts'
 import { Workbench } from './Workbench'
@@ -139,7 +140,7 @@ function loadSideWidth(): number {
 export default function Page({ param, go }: PageProps) {
   const live = useLiveMode()
   const onActive = useActivePage()          // keep-alive: hidden pages must not react to global keys
-  const { docs: baseDocs, todos, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc } = useStore()
+  const { docs: baseDocs, todos, toggleTodo, toast, documentBodies: edits, folders, redirects, putDocumentBody, createFolder, deleteFolder, moveDoc } = useStore()
   const liveProjects = useLiveProjects({ status: 'active', includeStats: true })
   const liveSessions = useLiveSessions()
   const liveAgents = useLiveAgents()
@@ -1162,6 +1163,7 @@ export default function Page({ param, go }: PageProps) {
           templateBar={templateBarFor(f)}
           onSave={(next) => saveLive(f, next)}
         />
+        {f.node.path === 'inbox/tasks' && <AllTodosPanel todos={todos} ctx={ctx} onToggle={toggleTodo} />}
       </article>
     )
   }

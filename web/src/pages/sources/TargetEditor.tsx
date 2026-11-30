@@ -4,7 +4,7 @@ import { Plus } from '../../ui/icons'
 import { useT } from '../../lib/i18n'
 import { displayLabel } from '../../lib/labels'
 import type { MonitorTarget, SourceKind, SourceSubject, SubjectKind } from '../../lib/api/sources'
-import { Button, cx } from '../../ui'
+import { AutoGrowTextarea, Button, SelectField, cx } from '../../ui'
 
 const SUBJECTS: SubjectKind[] = [
   'person',
@@ -112,8 +112,9 @@ export function TargetEditor({
                 ) : (
                   <label className="sources-target-note-label">
                     {t('sources.targetNote')}
-                    <textarea
+                    <AutoGrowTextarea
                       className="input sources-target-note"
+                      minRows={2}
                       value={v.note}
                       maxLength={2000}
                       onChange={(e) => change(i, { note: e.target.value })}
@@ -134,20 +135,16 @@ export function TargetEditor({
           {show && (
             <div className="sources-manual-target">
               <p>{t('sources.manualTargetHint')}</p>
-              <label>
-                {t('sources.targetType')}
-                <select
-                  className="input"
+              <div className="sources-field">
+                <span>{t('sources.targetType')}</span>
+                <SelectField
                   value={subjectKind}
-                  onChange={(e) => setSubjectKind(e.target.value as SubjectKind)}
-                >
-                  {SUBJECTS.map((k) => (
-                    <option key={k} value={k}>
-                      {t('sources.subject.' + k)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  ariaLabel={t('sources.targetType')}
+                  sheetTitle={t('sources.targetType')}
+                  options={SUBJECTS.map((k) => ({ value: k, label: t('sources.subject.' + k) }))}
+                  onChange={(v) => setSubjectKind(v as SubjectKind)}
+                />
+              </div>
               <label>
                 {t('sources.targetLabel')}
                 <input

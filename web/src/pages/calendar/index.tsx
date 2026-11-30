@@ -211,24 +211,26 @@ export default function Page({ param, go }: PageProps) {
         </div>
         <h2 className="calendar-title clamp-1" aria-live="polite">{title}</h2>
         <div className="calendar-tools">
-          {pendingCount > 0 && (
-            <button className={cx('calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
-              <Dot state="warn" />{t('calendar.pend', { n: pendingCount })}
+          <div className="calendar-quick">
+            {pendingCount > 0 && (
+              <button className={cx('calendar-pend', onlyPending && 'is-on')} aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)} title={t('calendar.pend.hint')}>
+                <Dot state="warn" />{t('calendar.pend', { n: pendingCount })}
+              </button>
+            )}
+            <button
+              type="button"
+              className={cx('calendar-sync-btn', side?.kind === 'sync' && 'is-on')}
+              aria-pressed={side?.kind === 'sync'}
+              onClick={() => setSide((s) => (s?.kind === 'sync' ? null : { kind: 'sync' }))}
+            >
+              <RefreshCw size={14} aria-hidden />
+              <span>{t('calendar.sync.btn')}</span>
+              {syncHasIssue && <Dot state={calSync.conflicts.length > 0 ? 'warn' : 'danger'} />}
             </button>
-          )}
+          </div>
           {phone
             ? <Segmented<PhoneView> label={t('calendar.view')} value={phoneView} onChange={setPhoneView} options={[{ value: 'three', label: t('calendar.v.three') }, { value: 'agenda', label: t('calendar.v.agenda') }]} />
             : <Segmented<DeskView> label={t('calendar.view')} value={deskView} onChange={setDeskView} options={[{ value: 'month', label: t('calendar.v.month') }, { value: 'week', label: t('calendar.v.week') }, { value: 'day', label: t('calendar.v.day') }]} />}
-          <button
-            type="button"
-            className={cx('calendar-sync-btn', side?.kind === 'sync' && 'is-on')}
-            aria-pressed={side?.kind === 'sync'}
-            onClick={() => setSide((s) => (s?.kind === 'sync' ? null : { kind: 'sync' }))}
-          >
-            <RefreshCw size={14} aria-hidden />
-            <span>{t('calendar.sync.btn')}</span>
-            {syncHasIssue && <Dot state={calSync.conflicts.length > 0 ? 'warn' : 'danger'} />}
-          </button>
           {!phone && <Button variant={hasEvents ? 'primary' : 'secondary'} icon={CalendarPlus} onClick={newSlot}>{t('calendar.new')}</Button>}
         </div>
       </header>

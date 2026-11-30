@@ -11,7 +11,7 @@
 ## 1. 状态行（每次提交前更新）
 
 - **最后更新**：2026-11-30
-- **阶段**：持续集成更新：ACP/外部会话同步与 SSH Relay 增强、Monitor 候选与待办详情拆分布局、Protocol 工具语义扩展、Android 3.3 APK 同步。
+- **阶段**：跨端体验与调度稳定性迭代：迁移 `0052_session_last_read.sql` 跨端已读同步、ACP 权限透传目录、Chief `turn_done` 延迟防打断、UI 交互与移动端重构、Android 3.4 同步。
 - **一句话**：功能见 `README.md`；架构与决策见 `docs/backend/architecture.md`。
 
 ## 2. 仓库结构
@@ -136,7 +136,8 @@
 
 | 日期 | 提交 | 摘要 |
 |---|---|---|
-| 2026-11-30 | （本次） | 外部会话轮次原子导入与项目归因修复、ACP 工具路径与子代理语义映射、Monitor 候选与待办详情拆分布局（notes/acceptance）、Hub/Chief/SSH 远程文件系统增强及 Android 3.3（versionCode 24）打包同步。 |
+| 2026-11-30 | （本次） | 迁移 `0052_session_last_read.sql` 支持跨端未读红点同步；新增统一权限模式目录与 ACP 权限透传、Chief `turn_done` 轮次防打断延迟、外部会话实时增量同步与断隙自愈、AllTodos/Pickers 与移动端 UI 增强，以及 Android 3.4（versionCode 25）打包同步。 |
+| 2026-11-30 | 09a65ea | 外部会话轮次原子导入与项目归因修复、ACP 工具路径与子代理语义映射、Monitor 候选与待办详情拆分布局（notes/acceptance）、Hub/Chief/SSH 远程文件系统增强及 Android 3.3（versionCode 24）打包同步。 |
 | 2026-11-30 | 894e04a | 合入近期更新并完成开源前清理：统一原生模式/权限与斜杠命令面板、L1 Digest AI 摘要/向量混合检索迁移 `0051`、MCP 应用与监控抽屉/Projects/SSH Relay/桌面端引导更新、Android 3.2（versionCode 23）构建配置同步，以及去除敏感信息与内部运行报告。 |
 | 2026-11-30 | — | 开源前清理：去除服务器地址、个人路径/主机名与雇主相关内容；内部开发日志、带日期的交付报告与 e2e 运行报告移出公开仓库。 |
 

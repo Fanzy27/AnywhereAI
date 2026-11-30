@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useT } from '../lib/i18n'
 import { useAgentCatalog, effortsOf, modelOf, type AgentCatalog } from '../lib/api/catalog'
+import { SelectField } from '../ui'
 import './model-effort.css'
 
 export interface ModelEffortValue { model?: string; effort?: string }
@@ -48,23 +49,39 @@ export function ModelEffortPicker({ agentId, deviceId, value, onChange, disabled
 
   return (
     <div className="mep">
-      <label className="mep-field" htmlFor={`${idPrefix}-model`}>
-        <span className="mep-label">{t('pick.model')}</span>
-        <select id={`${idPrefix}-model`} className="select mep-select" disabled={disabled} value={value.model ?? ''}
-          onChange={(e) => onChange(e.target.value ? { model: e.target.value } : {})}>
-          <option value="">{t('pick.default')}{defaultModelLabel ? ` · ${defaultModelLabel}` : ''}</option>
-          {data.models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
-        </select>
-      </label>
+      <div className="mep-field">
+        <label className="mep-label" htmlFor={`${idPrefix}-model`}>{t('pick.model')}</label>
+        <SelectField
+          id={`${idPrefix}-model`}
+          className="mep-select"
+          disabled={disabled}
+          value={value.model ?? ''}
+          ariaLabel={t('pick.model')}
+          sheetTitle={t('pick.model')}
+          options={[
+            { value: '', label: `${t('pick.default')}${defaultModelLabel ? ` · ${defaultModelLabel}` : ''}` },
+            ...data.models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+          ]}
+          onChange={(v) => onChange(v ? { model: v } : {})}
+        />
+      </div>
       {efforts.length > 0 && (
-        <label className="mep-field" htmlFor={`${idPrefix}-effort`}>
-          <span className="mep-label">{t('pick.effort')}</span>
-          <select id={`${idPrefix}-effort`} className="select mep-select" disabled={disabled} value={value.effort ?? ''}
-            onChange={(e) => onChange({ ...(value.model !== undefined ? { model: value.model } : {}), ...(e.target.value ? { effort: e.target.value } : {}) })}>
-            <option value="">{t('pick.default')}{shown?.defaultEffort ? ` · ${effortLabel(shown, shown.defaultEffort)}` : ''}</option>
-            {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
-          </select>
-        </label>
+        <div className="mep-field">
+          <label className="mep-label" htmlFor={`${idPrefix}-effort`}>{t('pick.effort')}</label>
+          <SelectField
+            id={`${idPrefix}-effort`}
+            className="mep-select"
+            disabled={disabled}
+            value={value.effort ?? ''}
+            ariaLabel={t('pick.effort')}
+            sheetTitle={t('pick.effort')}
+            options={[
+              { value: '', label: `${t('pick.default')}${shown?.defaultEffort ? ` · ${effortLabel(shown, shown.defaultEffort)}` : ''}` },
+              ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
+            ]}
+            onChange={(v) => onChange({ ...(value.model !== undefined ? { model: value.model } : {}), ...(v ? { effort: v } : {}) })}
+          />
+        </div>
       )}
     </div>
   )

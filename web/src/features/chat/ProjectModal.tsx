@@ -35,11 +35,13 @@ import { errText, isUnsupportedRouteError } from '../live/errors'
 import { getMcpStore, useBotMcpBindings, useMcpServers } from '../mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import {
+  AutoGrowTextarea,
   BotAvatarPicker,
   Button,
   ConfirmDialog,
   Overlay,
   Pill,
+  SelectField,
   Switch,
   cx,
   isQuietCatAgent,
@@ -51,6 +53,7 @@ import {
 } from '../../ui'
 import { collectProjectBotIds, isDeviceExecutionAgent } from './botUi'
 import { DirectoryBrowser } from './DirectoryBrowser'
+import { permissionEngineOf, permissionLabel, permissionView } from './permissionLabel'
 import './chat-ext.css'
 
 type DeviceWorkspaces = { defaultCwd: string; recentProjects: string[]; home?: string }
@@ -686,18 +689,18 @@ export function ProjectModal({
                   </div>
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-default-agent">{t('projects.modal.defaultAgent', { device: deviceName })}</label>
-                    <select
+                    <SelectField
                       id="prj-default-agent"
-                      className="select"
                       value={selectedExecAgent?.id ?? ''}
                       disabled={busy || deviceAgents.length === 0}
-                      onChange={(e) => setDefaultAgentId(e.target.value)}
-                    >
-                      {deviceAgents.length === 0 && <option value="">{t('projects.modal.noDeviceAgents')}</option>}
-                      {deviceAgents.map((a) => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
-                      ))}
-                    </select>
+                      ariaLabel={t('projects.modal.defaultAgent', { device: deviceName })}
+                      sheetTitle={t('projects.modal.defaultAgent', { device: deviceName })}
+                      placeholder={t('projects.modal.noDeviceAgents')}
+                      options={deviceAgents.length === 0
+                        ? [{ value: '', label: t('projects.modal.noDeviceAgents') }]
+                        : deviceAgents.map((a) => ({ value: a.id, label: a.name }))}
+                      onChange={setDefaultAgentId}
+                    />
                   </div>
                 </div>
 
@@ -744,17 +747,15 @@ export function ProjectModal({
 
                   {docMode === 'existing' && (
                     <div className="prj-doc-detail">
-                      <select
-                        className="select prj-mono"
+                      <SelectField
+                        mono
                         value={docPath || docDefault.matchedPath || vaultProjectDocs[0] || ''}
                         disabled={busy}
-                        aria-label={t('projects.modal.docExisting')}
-                        onChange={(e) => setDocPath(e.target.value)}
-                      >
-                        {vaultProjectDocs.map((p) => (
-                          <option key={p} value={p}>{p}.md</option>
-                        ))}
-                      </select>
+                        ariaLabel={t('projects.modal.docExisting')}
+                        sheetTitle={t('projects.modal.docExisting')}
+                        options={vaultProjectDocs.map((p) => ({ value: p, label: `${p}.md` }))}
+                        onChange={setDocPath}
+                      />
                       <span className="prj-doc-badge is-ok">{t('projects.modal.docExistingHint')}</span>
                     </div>
                   )}
@@ -833,21 +834,22 @@ export function ProjectModal({
                 {plainDocOptions.length > 0 && (
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-plain-doc">{t('projects.modal.plainDocOptional')}</label>
-                    <select
+                    <SelectField
                       id="prj-plain-doc"
-                      className="select prj-mono"
+                      mono
                       value={plainDocValue}
                       disabled={busy}
-                      onChange={(e) => {
-                        if (e.target.value) { setDocMode('existing'); setDocPath(e.target.value); setDocModeTouched(true) }
+                      ariaLabel={t('projects.modal.plainDocOptional')}
+                      sheetTitle={t('projects.modal.plainDocOptional')}
+                      options={[
+                        { value: '', label: t('projects.modal.docNone') },
+                        ...plainDocOptions.map((p) => ({ value: p, label: `${p}.md` })),
+                      ]}
+                      onChange={(v) => {
+                        if (v) { setDocMode('existing'); setDocPath(v); setDocModeTouched(true) }
                         else { setDocMode('none'); setDocPath(''); setDocModeTouched(true) }
                       }}
-                    >
-                      <option value="">{t('projects.modal.docNone')}</option>
-                      {plainDocOptions.map((p) => (
-                        <option key={p} value={p}>{p}.md</option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 )}
               </div>
@@ -891,31 +893,32 @@ export function ProjectModal({
                 <div className="prj-modal-grid-2">
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-perm">{t('projects.modal.defaultPerm')}</label>
-                    <select
+                    <SelectField
                       id="prj-perm"
-                      className="select"
                       value={defaultPermission}
                       disabled={busy}
-                      onChange={(e) => setDefaultPermission(e.target.value as ProjectPermission)}
-                    >
-                      {(['write', 'read', 'full'] as const).map((perm) => (
-                        <option key={perm} value={perm}>{t(`cx.perm.${perm}`)}</option>
-                      ))}
-                    </select>
+                      ariaLabel={t('projects.modal.defaultPerm')}
+                      sheetTitle={t('projects.modal.defaultPerm')}
+                      options={(['write', 'read', 'full'] as const).map((perm) => ({ value: perm, label: permissionLabel(permissionView({ engine: permissionEngineOf(selectedExecAgent), tier: perm }), t) }))}
+                      onChange={(v) => setDefaultPermission(v as ProjectPermission)}
+                    />
+                    {defaultPermission === 'full' && <p className="prj-adv-sub" role="note">{t('cx.perm.full.hint')}</p>}
                   </div>
                   {models.length > 0 && (
                     <div className="prj-modal-field">
                       <label className="field-label" htmlFor="prj-model">{t('chat.bot.model')}</label>
-                      <select
+                      <SelectField
                         id="prj-model"
-                        className="select"
                         value={defaultModel}
                         disabled={busy}
-                        onChange={(e) => { setDefaultModel(e.target.value); setDefaultEffort('') }}
-                      >
-                        <option value="">{t('chat.bot.inherit')}</option>
-                        {models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
-                      </select>
+                        ariaLabel={t('chat.bot.model')}
+                        sheetTitle={t('chat.bot.model')}
+                        options={[
+                          { value: '', label: t('chat.bot.inherit') },
+                          ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+                        ]}
+                        onChange={(v) => { setDefaultModel(v); setDefaultEffort('') }}
+                      />
                     </div>
                   )}
                 </div>
@@ -923,25 +926,27 @@ export function ProjectModal({
                 {efforts.length > 0 && (
                   <div className="prj-modal-field">
                     <label className="field-label" htmlFor="prj-effort">{t('chat.bot.effort')}</label>
-                    <select
+                    <SelectField
                       id="prj-effort"
-                      className="select"
                       value={defaultEffort}
                       disabled={busy}
-                      onChange={(e) => setDefaultEffort(e.target.value)}
-                    >
-                      <option value="">{t('chat.bot.inherit')}</option>
-                      {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
-                    </select>
+                      ariaLabel={t('chat.bot.effort')}
+                      sheetTitle={t('chat.bot.effort')}
+                      options={[
+                        { value: '', label: t('chat.bot.inherit') },
+                        ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
+                      ]}
+                      onChange={setDefaultEffort}
+                    />
                   </div>
                 )}
 
                 <div className="prj-modal-field">
                   <label className="field-label" htmlFor="prj-routing-hint">{t('projects.modal.routingHint')}</label>
-                  <textarea
+                  <AutoGrowTextarea
                     id="prj-routing-hint"
                     className="textarea"
-                    rows={2}
+                    minRows={2}
                     maxLength={1000}
                     disabled={busy}
                     placeholder={t('projects.modal.routingHintPh')}

@@ -176,7 +176,7 @@ export async function loadCompressedSessionBriefing(
             COALESCE(h.project_id, s.project_id) AS project_id,
             h.last_turn_at, s.last_at, s.created_at
        FROM session_digest_head h JOIN sessions s ON s.id = h.session_id
-      WHERE s.kind = 'normal' AND s.worker = false
+      WHERE s.kind = 'normal' AND s.worker = false AND s.state <> 'archived'
         AND (
           h.turn_count > 0
           OR EXISTS (

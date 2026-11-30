@@ -10,7 +10,7 @@ import { useStore } from '../../lib/store'
 import { isApiError, type ApiError } from '../../lib/api/client'
 import { relTime } from '../../lib/format'
 import { openExternal } from '../../lib/native'
-import { BrandIcon, Button, Card, ConfirmDialog, Dot, EmptyState, IconButton, Segmented, Switch, cx } from '../../ui'
+import { BrandIcon, Button, Card, ConfirmDialog, Dot, EmptyState, IconButton, Segmented, SelectField, Switch, cx } from '../../ui'
 import { docSync } from '../../features/live/docSync'
 import { errText } from '../../features/live/errors'
 import { sourcesApi, type InfoSource } from '../../lib/api/sources'
@@ -471,19 +471,33 @@ export function CalendarSyncDrawer({
             <>
               <div>
                 <label className="field-label" htmlFor={`${id}-fs-region`}>{t('calendar.sync.region')}</label>
-                <select id={`${id}-fs-region`} className="select" value={region} onChange={(e) => setRegion(e.target.value === 'lark' ? 'lark' : 'feishu')}>
-                  <option value="feishu">{t('calendar.feishu')}</option>
-                  <option value="lark">{t('calendar.lark')}</option>
-                </select>
+                <SelectField
+                  id={`${id}-fs-region`}
+                  value={region}
+                  ariaLabel={t('calendar.sync.region')}
+                  sheetTitle={t('calendar.sync.region')}
+                  options={[
+                    { value: 'feishu', label: t('calendar.feishu') },
+                    { value: 'lark', label: t('calendar.lark') },
+                  ]}
+                  onChange={(v) => setRegion(v === 'lark' ? 'lark' : 'feishu')}
+                />
               </div>
 
               {feishuSources.length > 0 && (
                 <div>
                   <label className="field-label" htmlFor={`${id}-fs-src`}>{t('calendar.sync.reuseSource')}</label>
-                  <select id={`${id}-fs-src`} className="select" value={reuseSourceId} onChange={(e) => { setReuseSourceId(e.target.value); setFormErr(null) }}>
-                    <option value="">{t('calendar.sync.reuseNone')}</option>
-                    {feishuSources.map((s) => <option key={s.id} value={s.id}>{s.name}{s.accountLabel ? ` (${s.accountLabel})` : ''}</option>)}
-                  </select>
+                  <SelectField
+                    id={`${id}-fs-src`}
+                    value={reuseSourceId}
+                    ariaLabel={t('calendar.sync.reuseSource')}
+                    sheetTitle={t('calendar.sync.reuseSource')}
+                    options={[
+                      { value: '', label: t('calendar.sync.reuseNone') },
+                      ...feishuSources.map((s) => ({ value: s.id, label: s.name, hint: s.accountLabel || undefined })),
+                    ]}
+                    onChange={(v) => { setReuseSourceId(v); setFormErr(null) }}
+                  />
                 </div>
               )}
 
@@ -520,20 +534,34 @@ export function CalendarSyncDrawer({
             {tab !== 'ics' && (
               <div>
                 <label className="field-label" htmlFor={`${id}-dir`}>{t('calendar.sync.dir.label')}</label>
-                <select id={`${id}-dir`} className="select" value={direction} onChange={(e) => setDirection(e.target.value === 'pull' ? 'pull' : 'bidirectional')}>
-                  <option value="bidirectional">{t('calendar.sync.dir.bidirectional')}</option>
-                  <option value="pull">{t('calendar.sync.dir.pull')}</option>
-                </select>
+                <SelectField
+                  id={`${id}-dir`}
+                  value={direction}
+                  ariaLabel={t('calendar.sync.dir.label')}
+                  sheetTitle={t('calendar.sync.dir.label')}
+                  options={[
+                    { value: 'bidirectional', label: t('calendar.sync.dir.bidirectional') },
+                    { value: 'pull', label: t('calendar.sync.dir.pull') },
+                  ]}
+                  onChange={(v) => setDirection(v === 'pull' ? 'pull' : 'bidirectional')}
+                />
               </div>
             )}
             <div>
               <label className="field-label" htmlFor={`${id}-int`}>{t('calendar.sync.interval')}</label>
-              <select id={`${id}-int`} className="select" value={String(pollIntervalSec)} onChange={(e) => setPollIntervalSec(Number(e.target.value) || 900)}>
-                <option value="300">{t('calendar.sync.interval.5m')}</option>
-                <option value="900">{t('calendar.sync.interval.15m')}</option>
-                <option value="1800">{t('calendar.sync.interval.30m')}</option>
-                <option value="3600">{t('calendar.sync.interval.1h')}</option>
-              </select>
+              <SelectField
+                id={`${id}-int`}
+                value={String(pollIntervalSec)}
+                ariaLabel={t('calendar.sync.interval')}
+                sheetTitle={t('calendar.sync.interval')}
+                options={[
+                  { value: '300', label: t('calendar.sync.interval.5m') },
+                  { value: '900', label: t('calendar.sync.interval.15m') },
+                  { value: '1800', label: t('calendar.sync.interval.30m') },
+                  { value: '3600', label: t('calendar.sync.interval.1h') },
+                ]}
+                onChange={(v) => setPollIntervalSec(Number(v) || 900)}
+              />
             </div>
           </div>
 

@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CalendarClock, ClipboardPaste } from 'lucide-react'
 import { AiMark, Check, X } from '../../ui/icons'
-import { Button, Pill, ScanCodeButton, Switch, cx } from '../../ui'
+import { AutoGrowTextarea, Button, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import { isScanSupported } from '../../ui/ScanCode'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -235,10 +235,10 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
 
             <label className="agent-setup-field">
               <span className="field-label">{t('mobileSetup.code')}</span>
-              <textarea
+              <AutoGrowTextarea
                 ref={codeRef}
                 className="textarea"
-                rows={2}
+                minRows={2}
                 value={code}
                 disabled={busy}
                 placeholder={t('first.join.placeholder')}
@@ -316,12 +316,11 @@ export function MobileOnboarding({ go, onClose }: { go: (page: 'today') => void;
                   ))}
                 </div>
                 <div className="row gap-2" style={{ alignItems: 'center' }}>
-                  <input
-                    className="input"
-                    type="time"
+                  <TimeField
                     value={dailyTime}
-                    aria-label={t('settings.daily.time')}
-                    onChange={(e) => { if (e.target.value) { setDailyEnabled(true); setDailyTime(e.target.value); setDailyTouched(true) } }}
+                    ariaLabel={t('settings.daily.time')}
+                    sheetTitle={t('settings.daily.time')}
+                    onChange={(v) => { if (v) { setDailyEnabled(true); setDailyTime(v); setDailyTouched(true) } }}
                   />
                   <span className="settings-hint">{dailyTz}</span>
                 </div>

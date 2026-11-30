@@ -110,6 +110,8 @@ export const ExternalSessionItemSchema = looseObject({
   matchedProjectName: z.string().max(200).optional(),
   /** Whether full history import is available (false = metadata attach only). */
   canImportHistory: z.boolean().optional(),
+  /** Live external run state observed from the native store/transcript. */
+  externalState: z.enum(['idle', 'running', 'waiting_user']).optional(),
 })
 export type ExternalSessionItem = z.infer<typeof ExternalSessionItemSchema>
 
@@ -149,6 +151,10 @@ export const SessionImportHistoryResultSchema = looseObject({
   totalMessages: z.number().int().min(0).optional(),
   /** True if the device mirrored the thread into the CLI's active store so native resume works immediately. */
   mirroredForResume: z.boolean().optional(),
+  /** True when the external session currently has an active in-progress turn in its native app/CLI. */
+  inProgress: z.boolean().optional(),
+  /** Live external run state observed from the native store/transcript. */
+  externalState: z.enum(['idle', 'running', 'waiting_user']).optional(),
 })
 
 export const SessionStopParamsSchema = looseObject({ sessionId: Id, dropQueue: z.boolean().default(false), reason: z.string().max(500).optional() })

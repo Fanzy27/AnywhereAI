@@ -8,7 +8,7 @@ import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { NOW } from '../../lib/clock'
 import { useLang, useT, type TFn } from '../../lib/i18n'
 import { relTime } from '../../lib/format'
-import { Button, EmptyState, Kbd, Pill, Segmented, cx } from '../../ui'
+import { Button, EmptyState, Kbd, Pill, Segmented, SelectField, cx } from '../../ui'
 import { Markdown, type MdCtx } from './markdown'
 import type { Revision } from './data'
 import { parseSnippetSegments, type AgentAccess, type DocSearchMode } from '../../lib/api/docBackend'
@@ -648,14 +648,20 @@ export function AboutPanel({ node, body = '', zone, backlinks, revs, access, onA
             <div className="docs-about-b">
               <div className="row gap-2">{zone === 'personal' ? <Lock size={14} aria-hidden /> : zone === 'system' ? <Settings size={14} aria-hidden /> : <Folder size={14} aria-hidden />}<strong>{t(`docs.zone.${zone}`)}</strong></div>
               <p className="muted">{t(`docs.perm.${zone}`)}</p>
-              <label className="stack gap-1 docs-agent-access">
+              <div className="stack gap-1 docs-agent-access">
                 <span className="faint">{t('docs.about.agentAccess')}</span>
-                <select className="select" value={access ?? 'open'} onChange={(e) => onAccessChange?.(e.target.value as AgentAccess)} aria-label={t('docs.about.agentAccess')}>
-                  <option value="open">{t('docs.about.agentAccess.open')}</option>
-                  <option value="read">{t('docs.about.agentAccess.read')}</option>
-                </select>
+                <SelectField
+                  value={access ?? 'open'}
+                  ariaLabel={t('docs.about.agentAccess')}
+                  sheetTitle={t('docs.about.agentAccess')}
+                  options={[
+                    { value: 'open', label: t('docs.about.agentAccess.open') },
+                    { value: 'read', label: t('docs.about.agentAccess.read') },
+                  ]}
+                  onChange={(v) => onAccessChange?.(v as AgentAccess)}
+                />
                 <span className="faint" style={{ fontSize: 'var(--fs-xs)' }}>{t('docs.about.agentAccessHint')}</span>
-              </label>
+              </div>
             </div>
           </section>
           <section aria-label={t('docs.about.authors')}>

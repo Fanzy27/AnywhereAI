@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Cloud, RefreshCw, ShieldCheck } from 'lucide-react'
 import type { PageProps } from '../../App'
-import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, Skeleton, cx } from '../../ui'
+import { Button, Card, ConfirmDialog, DeviceTile, EmptyState, Pill, Progress, SectionHeader, SelectField, Skeleton, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { useLiveMode } from '../../lib/api'
@@ -351,20 +351,18 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                         </Pill>
                       </div>
                     </div>
-                    <label className="row gap-2" style={{ alignItems: 'center' }}>
+                    <div className="row gap-2" style={{ alignItems: 'center' }}>
                       <span className="settings-hint">{t('settings.auto.matrix.defaultTier')}</span>
-                      <select
-                        className="select"
-                        aria-label={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
+                      <SelectField
+                        variant="compact"
+                        ariaLabel={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
+                        sheetTitle={`${dev.name} · ${t('settings.auto.matrix.defaultTier')}`}
                         value={dev.chiefTier}
                         disabled={devBusy}
-                        onChange={(e) => void setDeviceTier(dev.deviceId, e.target.value as PermissionTier)}
-                      >
-                        {TIERS.map((tier) => (
-                          <option key={tier} value={tier}>{t(`settings.auto.matrix.${tier}`)}</option>
-                        ))}
-                      </select>
-                    </label>
+                        options={TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) }))}
+                        onChange={(v) => void setDeviceTier(dev.deviceId, v as PermissionTier)}
+                      />
+                    </div>
                   </div>
 
                   {dev.agents.length === 0 ? (
@@ -386,20 +384,17 @@ export function Autonomy({ go }: { go?: PageProps['go'] }) {
                               </div>
                             </div>
                             <div className="settings-row-ctl">
-                              <select
-                                className="select"
-                                aria-label={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
+                              <SelectField
+                                ariaLabel={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
+                                sheetTitle={t('settings.auto.matrix.agentTier', { agent: ag.name, device: dev.name })}
                                 value={selectVal}
                                 disabled={agBusy}
-                                onChange={(e) => void setAgentTier(dev.deviceId, ag.agentId, e.target.value as PermissionTier | 'inherit')}
-                              >
-                                <option value="inherit">
-                                  {t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) })}
-                                </option>
-                                {TIERS.map((tier) => (
-                                  <option key={tier} value={tier}>{t(`settings.auto.matrix.${tier}`)}</option>
-                                ))}
-                              </select>
+                                options={[
+                                  { value: 'inherit', label: t('settings.auto.matrix.inherit', { tier: t(`settings.auto.matrix.${dev.chiefTier}`) }) },
+                                  ...TIERS.map((tier) => ({ value: tier, label: t(`settings.auto.matrix.${tier}`) })),
+                                ]}
+                                onChange={(v) => void setAgentTier(dev.deviceId, ag.agentId, v as PermissionTier | 'inherit')}
+                              />
                             </div>
                           </li>
                         )

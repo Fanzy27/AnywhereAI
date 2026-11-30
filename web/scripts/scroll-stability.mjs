@@ -26,11 +26,13 @@ const out = await build({
     window.__stable=location.search.includes('stable');const mk=(from,to)=>{const ev=[];for(let i=from;i<to;i++){const b=i*10,k=i-from;ev.push({t:'user',id:'u'+i,text:'question '+i,at:b},{t:'turn.start',turn:k+1,at:b+1},
       {t:'tool.start',callId:'c'+i,name:'Bash',kind:'run',input:{command:'echo '+i},at:b+2},{t:'tool.update',callId:'c'+i,status:'done',output:'out '+i,exitCode:0,at:b+3},
       {t:'text.delta',id:(window.__stable?'m'+b:'m'+(k+1)+'_'+(k+1)),text:'answer '+i+'\\n\\n'+'line '.repeat(60),at:b+4},{t:'turn.end',turn:k+1,reason:'done',at:b+5})}return ev}
+    window.__loadOlderCalls=0;
     function App(){
-      const [state,set]=useState({from:20,tail:'',loadingHistory:false,loading:false});window.setS=set;
-      const ev=[...mk(state.from,40)];if(state.tail)ev.push({t:'user',id:'ux',text:'live',at:9000},{t:'turn.start',turn:99,at:9001},{t:'text.delta',id:'live',text:state.tail,at:9002});
+      const [state,set]=useState({from:20,to:40,tail:'',loadingHistory:false,loading:false});window.setS=set;
+      const ev=[...mk(state.from,state.to)];if(state.tail)ev.push({t:'user',id:'ux',text:'live',at:9000},{t:'turn.start',turn:99,at:9001},{t:'text.delta',id:'live',text:state.tail,at:9002});
       const tr=foldEvents(ev);
-      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={location.search.includes('bot')} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={()=>set(s=>({...s,loadingHistory:true}))} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
+      const onLoadOlder=React.useCallback(()=>{window.__loadOlderCalls++;set(s=>({...s,loadingHistory:true}))},[]);
+      return <div className="page chat" style={{height:'600px'}}><div className="chat-conv" style={{height:'600px',flex:'none'}} id="conv"><Transcript nodes={tr.nodes} turns={tr.turns} running={!!state.tail} chiefSession={location.search.includes('bot')} canResult={false} onResult={()=>{}} go={()=>{}} empty={null} hasMoreHistory={state.from>0} loadingHistory={state.loadingHistory} onLoadOlder={onLoadOlder} loading={state.loading?<div id="skel" style={{height:80}}>…</div>:null}/></div></div>}
     createRoot(document.getElementById('root')).render(<App/>);
   `}, bundle:true, format:'esm', platform:'browser', write:false, outfile:'ui.js', logLevel:'silent', define:{'import.meta.env':'{}'}, jsx:'automatic', loader:{'.woff2':'dataurl','.woff':'dataurl','.ttf':'dataurl','.svg':'dataurl','.png':'dataurl'},
   plugins:[{ name:'ctx',setup(b){
@@ -51,12 +53,33 @@ try{
   const probe=()=>page.evaluate(()=>{const s=document.querySelector('.chat-scroll');const rows=[...s.querySelectorAll('.chat-msg-you')];const vis=rows.find(r=>r.getBoundingClientRect().bottom>s.getBoundingClientRect().top+10);return {top:s.scrollTop,h:s.scrollHeight,anchorText:vis?.textContent,anchorY:vis?Math.round(vis.getBoundingClientRect().top-s.getBoundingClientRect().top):null}})
   const scrollTo=(y)=>page.evaluate((y)=>{const s=document.querySelector('.chat-scroll');s.scrollTop=y;s.dispatchEvent(new Event('scroll'))},y)
   await page.waitForTimeout(300)
-  await check('reaching the top auto-loads older history and shows the spinner until it arrives',async()=>{
-    await page.evaluate(()=>window.setS(s=>({...s,from:20,loadingHistory:false}))); await page.waitForTimeout(200)
+  await check('reaching the top auto-loads older history, anchors the reader in place (no jump to top), and does not chain-trigger',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,to:40,loadingHistory:false}))); await page.waitForTimeout(200)
+    await page.evaluate(()=>{window.__loadOlderCalls=0})
     await scrollTo(0); await page.waitForTimeout(150)
+    const before=await probe()
     assert.ok(await page.locator('.cx-history-loading').isVisible(),'spinner is visible while the older chunk is in flight')
-    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(250)
+    const callsDuring=await page.evaluate(()=>window.__loadOlderCalls)
+    assert.equal(callsDuring,1,'top hit must trigger exactly one load')
+    await page.evaluate(()=>window.setS(s=>({...s,from:10,loadingHistory:false}))); await page.waitForTimeout(750)
     assert.equal(await page.locator('.cx-history-loading').count(),0,'spinner is gone after the chunk arrives')
+    const after=await probe()
+    assert.equal(after.anchorText,before.anchorText,`viewport jumped to top! was "${before.anchorText}", now "${after.anchorText}" (scrollTop=${after.top})`)
+    assert.ok(after.top>100,`scrollTop must shift down past newly prepended history, got ${after.top}`)
+    assert.ok(Math.abs(after.anchorY-before.anchorY)<=4,`anchor moved ${before.anchorY} -> ${after.anchorY}`)
+    assert.equal(await page.evaluate(()=>window.__loadOlderCalls),1,'must NOT chain-trigger a second older load automatically')
+  })
+  await check('virtualized (>160 groups): reaching top and prepending keeps anchor in place without jumping to 0 or chain-loading',async()=>{
+    await page.evaluate(()=>window.setS(s=>({...s,from:40,to:230,loadingHistory:false}))); await page.waitForTimeout(300)
+    await page.evaluate(()=>{window.__loadOlderCalls=0})
+    await scrollTo(0); await page.waitForTimeout(200)
+    const before=await probe()
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,loadingHistory:false}))); await page.waitForTimeout(750)
+    const after=await probe()
+    assert.ok(after.top>100,`virtualized prepend must not leave scrollTop at top, got ${after.top} (anchor=${after.anchorText}, before=${before.anchorText})`)
+    assert.equal(await page.evaluate(()=>window.__loadOlderCalls),1,'virtualized prepend must NOT chain-trigger additional older loads')
+    // Reset back to 20..40 for remaining checks
+    await page.evaluate(()=>window.setS(s=>({...s,from:20,to:40,loadingHistory:false}))); await page.waitForTimeout(200)
   })
   await check('reader mid-history: streaming tail growth does not move the viewport',async()=>{
     await scrollTo(1500);await page.waitForTimeout(100);const a=await probe()

@@ -10,6 +10,12 @@ import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
 import { modeToneOf, resolveModeDesc, resolveModeLabel, type ModeTone } from './modeControl'
 
+/** "Show native mode names" toggle: persisted per browser so the trigger can display e.g. `bypassPermissions` verbatim. */
+const NATIVE_NAMES_KEY = 'anywhereai.chat.nativeModeNames'
+function readNativeNames(): boolean {
+  try { return globalThis.localStorage?.getItem(NATIVE_NAMES_KEY) === '1' } catch { return false }
+}
+
 function ModeIcon({ tone, size = 14 }: { tone: ModeTone; size?: number }) {
   switch (tone) {
     case 'plan':
@@ -38,6 +44,12 @@ export function ModePicker({
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
+  const [nativeNames, setNativeNames] = useState(readNativeNames)
+  const toggleNativeNames = () => {
+    const next = !nativeNames
+    setNativeNames(next)
+    try { globalThis.localStorage?.setItem(NATIVE_NAMES_KEY, next ? '1' : '0') } catch { /* private mode: in-memory only */ }
+  }
 
   const close = useCallback((focus = false) => {
     setOpen(false)
@@ -70,7 +82,9 @@ export function ModePicker({
   const activeMode = modes.find((m) => m.id === activeModeId) ?? modes[0]
   const effectiveId = activeMode?.id ?? activeModeId
   const tone = modeToneOf(effectiveId)
-  const activeLabel = activeMode ? resolveModeLabel(activeMode, t) : t('cx.pref.mode')
+  const friendlyLabel = activeMode ? resolveModeLabel(activeMode, t) : t('cx.pref.mode')
+  // The native id is the truth the CLI runs with; the friendly label is only a translation of it.
+  const activeLabel = nativeNames && effectiveId ? effectiveId : friendlyLabel
   const activeDesc = activeMode ? resolveModeDesc(activeMode, t) : undefined
   const isPlan = tone === 'plan'
 
@@ -88,8 +102,8 @@ export function ModePicker({
         disabled={disabled}
         aria-expanded={open}
         aria-haspopup="listbox"
-        aria-label={`${t('cx.pref.mode')}: ${activeLabel}`}
-        title={activeDesc ? `${activeLabel} — ${activeDesc}` : activeLabel}
+        aria-label={`${t('cx.pref.mode')}: ${friendlyLabel}${effectiveId ? ` (${effectiveId})` : ''}`}
+        title={[friendlyLabel, effectiveId ? t('cx.mode.nativeId', { mode: effectiveId }) : undefined, activeDesc].filter(Boolean).join(' — ')}
         data-mode={effectiveId}
         data-plan-mode={isPlan ? 'true' : undefined}
         onClick={() => {
@@ -147,13 +161,16 @@ export function ModePicker({
               >
                 <ModeIcon tone={itemTone} size={15} />
                 <span className="cx-mode-opt-copy">
-                  <span className="cx-mode-opt-label">{label}</span>
+                  <span className="cx-mode-opt-label">{label}{label !== m.id && <code className="cx-mode-opt-native">{m.id}</code>}</span>
                   {desc && <span className="cx-mode-opt-desc">{desc}</span>}
                 </span>
                 {selected && <Check size={15} strokeWidth={2} className="cx-mode-opt-check" aria-hidden />}
               </button>
             )
           })}
+          <button type="button" className="cx-mode-native-toggle" aria-pressed={nativeNames} onClick={toggleNativeNames}>
+            {nativeNames ? t('cx.mode.showFriendly') : t('cx.mode.showNative')}
+          </button>
         </div>
       )}
     </div>

@@ -18,7 +18,7 @@ import { Bot, FileText, Globe, Search, Terminal } from '../../ui/icons'
 import { StateDot, TerminalBlock, ReadBlock, DiffBlock, JsonTree, diffTotals } from '@deepseek-ai/dsh-client-ui-primitives'
 import { OrcaDisclosureRow } from './OrcaDisclosureRow'
 import { countGroupActions, subagentCallOf, parseAgentStates, countSubagentStatuses, type SubagentRunStatus } from '../../../../packages/protocol/src/tool-semantics.ts'
-import { toolArgsOf, toolField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode } from '../../lib/agentEvents'
+import { toolArgsOf, toolField, toolPartialField, toolHasArgs, toolSemantic, toolDiffs, toolTodos, type AgentGroupNode, type ToolNode, type TNode } from '../../lib/agentEvents'
 import { toolFilePaths, type FileOpenRequest } from '../inspector/model'
 import { useT } from '../../lib/i18n'
 import { cx } from '../../ui'
@@ -133,7 +133,7 @@ export function toolTitle(n: ToolNode, t: ReturnType<typeof useT>): string {
 function toolPreviewTarget(n: ToolNode): string | undefined {
   const sem = toolSemantic(n)
   const kind = sem.category === 'other' ? n.kind : sem.kind
-  const field = (...keys: string[]) => toolField(n, ...keys)
+  const field = (...keys: string[]) => toolField(n, ...keys) ?? toolPartialField(n, ...keys)
   if (kind === 'run') return sem.command ?? field('command', 'cmd') ?? n.title
   if (kind === 'read' || kind === 'edit' || kind === 'search') return sem.target ?? field('path', 'file_path') ?? n.title
   if (sem.category === 'web_search' || sem.category === 'web_fetch') return sem.target
@@ -243,11 +243,14 @@ function ToolDetails({ n, onOpenFile, onOpenSubagent }: { n: ToolNode } & Sideba
   }
 
   if (sem0.category === 'shell' || (sem0.category === 'other' && n.kind === 'run')) {
+    const partialCmd = partial ? toolPartialField(n, 'command', 'cmd') : undefined
+    const partialCwd = partial ? toolPartialField(n, 'cwd', 'workdir') : undefined
+    const command = sem0.command ?? field('command', 'cmd') ?? partialCmd ?? n.title ?? (partial ? view.raw : undefined) ?? n.name
     return (
       <>
         <TerminalBlock
-          command={sem0.command ?? field('command', 'cmd') ?? n.title ?? n.name}
-          cwd={field('cwd', 'workdir')}
+          command={command}
+          cwd={field('cwd', 'workdir') ?? partialCwd}
           output={n.output}
           exitCode={n.exitCode}
           running={n.status === 'running'}
@@ -357,9 +360,9 @@ export const ToolRow = memo(function ToolRow({
           : toolIcon[sem.category === 'other' ? n.kind : sem.kind]
   const field = (...keys: string[]) => toolField(n, ...keys)
   const kind = sem.category === 'other' ? n.kind : sem.kind
-  const command = kind === 'run' ? (sem.command ?? field('command', 'cmd') ?? n.title) : undefined
+  const command = kind === 'run' ? (sem.command ?? field('command', 'cmd') ?? toolPartialField(n, 'command', 'cmd') ?? n.title) : undefined
   const path = kind === 'read' || kind === 'edit' || kind === 'search'
-    ? (sem.target ?? field('path', 'file_path') ?? n.title)
+    ? (sem.target ?? field('path', 'file_path') ?? toolPartialField(n, 'path', 'file_path') ?? n.title)
     : sem.category === 'web_search' || sem.category === 'web_fetch'
       ? sem.target
       : sem.category === 'mcp' && sem.target && sem.target !== sem.mcp?.tool

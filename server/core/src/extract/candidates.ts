@@ -730,7 +730,19 @@ export async function markCandidate(db: Db, id: string, o: { status: string; by:
   if (o.status !== 'pending') {
     await db.query(
       `UPDATE chief_wakes SET status='dropped', last_error='candidate no longer pending', lease_until=NULL
-        WHERE kind='task_candidate' AND status='pending' AND payload->>'candidateId'=$1`,
+        WHERE kind='task_candidate' AND status='pending'
+          AND (
+            (COALESCE(jsonb_typeof(payload->'candidateIds'), '') <> 'array' AND payload->>'candidateId'=$1)
+            OR (
+              jsonb_typeof(payload->'candidateIds') = 'array'
+              AND payload->'candidateIds' ? $1
+              AND NOT EXISTS (
+                SELECT 1 FROM candidates c
+                 WHERE c.status = 'pending'
+                   AND c.id IN (SELECT jsonb_array_elements_text(chief_wakes.payload->'candidateIds'))
+              )
+            )
+          )`,
       [id],
     ).catch(() => undefined)
   }

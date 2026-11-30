@@ -214,6 +214,7 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
   const today = ymd(0), week = ymd(7)
   const scope = kv.scope === 'direct' ? 'direct' : 'subtree'
   const matchesProject = (x: TodoItem, rawTarget: string): boolean => {
+    if (rawTarget === '*') return Boolean(x.projectPath || x.project?.trim())
     const targetPath = rawTarget === 'self' ? ctx?.docPath : (rawTarget.includes('/') ? rawTarget : ctx?.resolve(rawTarget)?.path)
     if (targetPath) {
       if (x.projectPath === targetPath) return true
@@ -224,6 +225,7 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
     return x.project === rawTarget
   }
   let list: TodoItem[] = todos.filter((x) => (kv.project ? matchesProject(x, kv.project) : true))
+  if (kv.exclude === 'self' && ctx?.docPath) list = list.filter((x) => x.doc?.path !== ctx.docPath)
   const done = kv.done ?? 'false'
   if (done !== 'any') list = list.filter((x) => x.done === (done === 'true'))
   if (kv.by) list = list.filter((x) => x.by === kv.by)
@@ -251,6 +253,16 @@ export function QueryBlock({ text, ctx }: { text: string; ctx?: MdCtx }) {
                   return <Fragment key={p}> <button type="button" className="docs-wl docs-todo-link" onClick={() => ctx.open(hit?.path ?? p)}>{hit?.title ?? p}</button></Fragment>
                 })}
               </span>
+              {!kv.project && (x.project || x.projectPath) && (
+                <button
+                  type="button"
+                  className="docs-todo-proj"
+                  onClick={() => { const p = x.projectPath ?? (x.project ? ctx?.resolve(x.project)?.path : undefined) ?? x.doc?.path; if (p && ctx) ctx.open(p) }}
+                  title={x.projectPath ?? x.project}
+                >
+                  <span>{x.project || x.projectPath?.split('/').pop()}</span>
+                </button>
+              )}
               {ctx?.onOpenTodoDetail && (
                 <button type="button" className={cx('docs-todo-detail-btn', hasDetail && 'has-detail')} onClick={() => ctx.onOpenTodoDetail!(x)} aria-label={t('todoDetail.open', { text: x.text })} title={t('todoDetail.title')}>
                   <FileText size={13} aria-hidden />

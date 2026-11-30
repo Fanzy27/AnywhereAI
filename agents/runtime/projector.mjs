@@ -201,6 +201,10 @@ export class DshProjector {
       // DSH's user data IS the UserMessage; assistant/tool data wraps message.
       const message = d.message ?? d
       const source = message.source?.kind
+      const anywhereKind = typeof message.source?.anywhereKind === 'string' ? message.source.anywhereKind : undefined
+      // Hidden Anywhere context/digest injections (even when carried as `source.kind === 'bot'` for ds-bot part-switch safety)
+      // must never appear as user prompts in the transcript.
+      if (anywhereKind === 'anywhere-daily-digest' || anywhereKind === 'anywhere-vault-feedback' || anywhereKind === 'anywhere-digest' || anywhereKind === 'anywhere-vault' || anywhereKind === 'anywhere-time') return
       // Board/time/guide injections are context, never another human prompt.
       if (source !== undefined && source !== 'user' && source !== 'anywhere-event' && source !== 'user-question-reply' && source !== 'bot' && source !== 'agent-message' && source !== 'subagent-settled') return
       const rawInput = textOf(message.content)
@@ -232,7 +236,7 @@ export class DshProjector {
         // Delivery provenance wins (a Chief-sent message carries {kind:'automation',source:'chief'}); otherwise derive it
         // from the engine's own source so hub wake batches and agent-to-agent messages keep their identity.
         const origin = matched && expected?.origin !== undefined ? expected.origin
-          : source === 'anywhere-event' ? { kind: 'automation', source: 'chief-events' }
+          : (anywhereKind === 'anywhere-event' || source === 'anywhere-event') ? { kind: 'automation', source: 'chief-events' }
           : ['bot', 'agent-message', 'subagent-settled'].includes(source) ? { kind: 'automation', source: 'agent:' + String(message.source?.senderName ?? message.source?.senderSessionId ?? source).slice(0, 150) }
           : { kind: 'user' }
         const safeInputId = matched && typeof expected.inputId === 'string' && expected.inputId !== '' ? expected.inputId.slice(0, 200) : undefined

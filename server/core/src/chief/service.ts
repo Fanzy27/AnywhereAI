@@ -82,7 +82,7 @@ export class ChiefService {
     })
     o.hub.digest = this.digest
     this.browser = new BrowserService({ dataDir: o.cfg.AA_DATA_DIR, log: o.log })
-    this.router = new ToolRouter({ hub: o.hub, cfg: o.cfg, digest: this.digest, ledger: this.ledger, tasks: this.tasks, events: this.events, browser: this.browser, now: o.now, ...(o.tokenize ? { tokenize: o.tokenize } : {}) })
+    this.router = new ToolRouter({ hub: o.hub, cfg: o.cfg, digest: this.digest, ledger: this.ledger, tasks: this.tasks, events: this.events, browser: this.browser, now: o.now, ...(o.tokenize ? { tokenize: o.tokenize } : {}), flushWakes: async () => { await Promise.allSettled([...this.wakeJobs]) } })
     this.mcp = new McpServer(this.router)
   }
 
@@ -198,7 +198,7 @@ export class ChiefService {
     try {
       // Presence is persisted by the Hub (`device_presence`) and read on demand; it is deliberately not a Chief wake event.
       if (online) {
-        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false ORDER BY id", [deviceId])).rows
+        const sessions = (await this.hub.db.query<{ id: string }>("SELECT id FROM sessions WHERE device_id=$1 AND kind='normal' AND worker=false AND state <> 'archived' ORDER BY id", [deviceId])).rows
         for (const session of sessions) {
           if (!this.hub.isOnline(deviceId)) break
           try { await this.digest.pullFromDevice(session.id) }

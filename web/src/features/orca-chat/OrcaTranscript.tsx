@@ -54,7 +54,7 @@ import {
 import '../chat/chat-ext.css'
 import './orca-chat.css'
 import { ProcessGroup, SubagentNames, UnknownRow, type ProcNode } from './OrcaToolRun'
-import { AssistantMsg, ChatTimeDivider, DocumentReceipt, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
+import { AssistantMsg, ChatTimeDivider, HubRow, TurnHeader, UserMsg, goalText } from './OrcaMessageRow'
 import { OrcaJumpToLatest } from './OrcaJumpToLatest'
 import { OrcaMessageRail, type RailTurnItem } from './OrcaMessageRail'
 import { ProjectTranscriptContext, type ProjectTranscriptEnv } from './projectReceipts'
@@ -136,8 +136,31 @@ function turnOfBlock(b: Block): number | undefined {
   return n !== undefined && 'turn' in n ? n.turn : undefined
 }
 
-/** O(log N) binary search over direct rendered children to locate the first child intersecting the top of the scrollport. */
-function findTopVisibleChild(sc: HTMLDivElement, inner: HTMLDivElement): { el: Element; y: number } | null {
+interface ScrollAnchor {
+  el: Element | null
+  key: string | null
+  y: number
+  scrollTop: number
+  scrollHeight: number
+  groupIndex: number | null
+}
+
+/** Transient or non-message rows that must NEVER be chosen as a scroll anchor (time dividers unmount on prepend!). */
+function isTransientAnchor(el: Element): boolean {
+  return (
+    el.classList.contains('cx-vspacer')
+    || el.classList.contains('cx-history')
+    || el.classList.contains('chat-time-break')
+  )
+}
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value)
+  return value.replace(/["\\]/g, '\\$&')
+}
+
+/** O(log N) binary search over direct rendered children to locate the first visible message/turn child intersecting the top of the scrollport. */
+function findTopVisibleChild(sc: HTMLDivElement, inner: HTMLDivElement): ScrollAnchor | null {
   const kids = inner.children
   const n = kids.length
   if (n === 0) return null
@@ -148,21 +171,34 @@ function findTopVisibleChild(sc: HTMLDivElement, inner: HTMLDivElement): { el: E
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1
     const el = kids[mid]!
-    if (el.classList.contains('cx-vspacer') || el.classList.contains('cx-history')) {
-      // Skip non-anchor spacer/loading rows linearly forward
+    const r = el.getBoundingClientRect()
+    if (isTransientAnchor(el) || r.height <= 0) {
+      // Skip non-anchor spacer/loading/time-divider/display:none rows linearly forward
       let k = mid + 1
-      while (k <= hi && (kids[k]!.classList.contains('cx-vspacer') || kids[k]!.classList.contains('cx-history'))) k++
+      while (k <= hi) {
+        const cand = kids[k]!
+        if (!isTransientAnchor(cand) && cand.getBoundingClientRect().height > 0) break
+        k++
+      }
       if (k > hi) { hi = mid - 1; continue }
-      const r = kids[k]!.getBoundingClientRect()
-      if (r.bottom > scTop + 1) { hit = k; hi = mid - 1 } else { lo = k + 1 }
+      const rk = kids[k]!.getBoundingClientRect()
+      if (rk.bottom > scTop + 1) { hit = k; hi = mid - 1 } else { lo = k + 1 }
       continue
     }
-    const r = el.getBoundingClientRect()
     if (r.bottom > scTop + 1) { hit = mid; hi = mid - 1 } else { lo = mid + 1 }
   }
   if (hit < 0) return null
   const el = kids[hit]!
-  return { el, y: el.getBoundingClientRect().top - scTop }
+  const gAttr = el.getAttribute('data-orca-gidx')
+  const groupIndex = gAttr !== null && gAttr !== '' && Number.isFinite(Number(gAttr)) ? Number(gAttr) : null
+  return {
+    el,
+    key: el.getAttribute('data-orca-key'),
+    y: el.getBoundingClientRect().top - scTop,
+    scrollTop: sc.scrollTop,
+    scrollHeight: sc.scrollHeight,
+    groupIndex,
+  }
 }
 
 interface RenderBlockProps {
@@ -200,7 +236,7 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
 
   if (b.k === 'proc') {
     return (
-      <div className="cx-process-seat">
+      <div className="cx-process-seat" data-orca-key={b.key}>
         {header}
         {!collapsed && (
           <ProcessGroup
@@ -219,13 +255,21 @@ const RenderBlock = memo(function RenderBlock(p: RenderBlockProps) {
 
   const n = b.n
   switch (n.k) {
-    case 'doc': return <DocumentReceipt n={n} go={go} />
-    case 'hub': return <HubRow n={n} sessions={sessions} go={go} />
-    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} />
+    case 'doc': return null
+    case 'hub':
+      return header ? (
+        <div className="cx-process-seat" data-orca-key={b.key}>
+          {header}
+          <HubRow n={n} sessions={sessions} go={go} />
+        </div>
+      ) : (
+        <HubRow n={n} sessions={sessions} go={go} />
+      )
+    case 'user': return <UserMsg n={n} groupIndex={p.groupIndex} anchorKey={b.key} />
     case 'assistant': {
       const isTail = tailId === n.id
       return (
-        <div className="cx-response-seat">
+        <div className="cx-response-seat" data-orca-key={b.key}>
           {header}
           {(!collapsed || isTail) && (
             <AssistantMsg
@@ -398,7 +442,14 @@ export function OrcaTranscript({
   const [expandedTurns, setExpandedTurns] = useState<Set<number>>(() => new Set())
   const prevCount = useRef(nodes.length)
   const prevFirstId = useRef<string | undefined>(nodes[0]?.id)
+  const prevLastId = useRef<string | undefined>(nodes[nodes.length - 1]?.id)
+  const prevFirstGroupKey = useRef<string | null>(null)
+  const prevLoadingHistory = useRef(loadingHistory)
   const lastOlderLoad = useRef(0)
+  /** Re-arm guard so a single top hit cannot chain-load multiple older blocks without leaving the top or gesturing up again. */
+  const topLoadArmed = useRef(true)
+  const touchActive = useRef(false)
+  const snapBackFrame = useRef(0)
   const resultRef = useRef(onResult); resultRef.current = onResult
   const stableResult = useCallback((id: string, text: string, on: boolean) => resultRef.current(id, text, on), [])
 
@@ -408,6 +459,7 @@ export function OrcaTranscript({
     const raw: Block[] = []
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i]!
+      if (n.k === 'doc') continue
       if (n.k === 'info' && !n.goal) continue
       if (isProcessNode(n)) {
         const last = raw[raw.length - 1]
@@ -465,7 +517,7 @@ export function OrcaTranscript({
 
   const showPendingBubble = Boolean(pendingSend && (pendingSend.showBubble ?? true))
   const showPendingHeader = Boolean(pendingSend && (pendingSend.showHeader ?? !running))
-  const showMessages = nodes.length > 0 || showPendingBubble || showPendingHeader
+  const showMessages = blocks.length > 0 || showPendingBubble || showPendingHeader
 
   const headers = useMemo(() => {
     const map = new Map<Block, number>()
@@ -581,10 +633,13 @@ export function OrcaTranscript({
   }
   const useVirtual = virtualModeRef.current && renderGroups.length > 80
   const virtualizer = useVirtualizer({
+    enabled: useVirtual,
     count: useVirtual ? renderGroups.length : 0,
     getScrollElement: () => scroller.current,
     estimateSize: () => 96,
     overscan: 8,
+    anchorTo: 'end',
+    followOnAppend: false,
     getItemKey: (index) => renderGroups[index]?.[0]?.key ?? index,
   })
   const virtualItems = useVirtual ? virtualizer.getVirtualItems() : []
@@ -593,7 +648,7 @@ export function OrcaTranscript({
     ? Math.max(0, virtualizer.getTotalSize() - virtualItems[virtualItems.length - 1]!.end)
     : 0
 
-  const view = useRef<{ el: Element; y: number } | null>(null)
+  const view = useRef<ScrollAnchor | null>(null)
   const remember = useCallback(() => {
     const sc = scroller.current
     const inn = inner.current
@@ -613,12 +668,14 @@ export function OrcaTranscript({
     stick.current = true
     view.current = null
     prevDistRef.current = 0
+    topLoadArmed.current = true
     setAway(false)
     setFresh(0)
   }, [progMarks])
 
   const loadOlderNow = useCallback(() => {
     lastOlderLoad.current = Date.now()
+    topLoadArmed.current = false
     remember()
     onLoadOlder?.()
   }, [onLoadOlder, remember])
@@ -630,15 +687,26 @@ export function OrcaTranscript({
       stick.current = false
       setAway(true)
     }
-  }, [])
+    if (e.deltaY < 0 && !loadingHistory && Date.now() - lastOlderLoad.current > 600) {
+      topLoadArmed.current = true
+    }
+  }, [loadingHistory])
 
   const onTouchStart = useCallback(() => {
+    touchActive.current = true
     const el = scroller.current
     if (!el) return
     if (stick.current && readerGestureLeavesEnd({ kind: 'touch-drag' }, geometryOf(el))) {
       stick.current = false
       setAway(true)
     }
+    if (!loadingHistory && Date.now() - lastOlderLoad.current > 600) {
+      topLoadArmed.current = true
+    }
+  }, [loadingHistory])
+
+  const onTouchEnd = useCallback(() => {
+    touchActive.current = false
   }, [])
 
   const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -648,7 +716,10 @@ export function OrcaTranscript({
       stick.current = false
       setAway(true)
     }
-  }, [])
+    if ((e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') && !loadingHistory && Date.now() - lastOlderLoad.current > 600) {
+      topLoadArmed.current = true
+    }
+  }, [loadingHistory])
 
   const railItemsRef = useRef(railItems); railItemsRef.current = railItems
 
@@ -676,6 +747,7 @@ export function OrcaTranscript({
     const showJump = shouldShowJumpToLatest(stick.current, geo)
     setAway(showJump)
     if (stick.current) setFresh(0)
+    if (el.scrollTop > 48) topLoadArmed.current = true
     remember()
 
     // Wake right-edge rail briefly on reader scroll (desktop >= 2 turns)
@@ -696,13 +768,16 @@ export function OrcaTranscript({
       }
     }
 
-    if (el.scrollTop <= 32 && !stick.current && hasMoreHistory && !loadingHistory && onLoadOlder !== undefined
-      && Date.now() - lastOlderLoad.current > 450) {
+    if (!programmatic && topLoadArmed.current && el.scrollTop <= 32 && !stick.current && hasMoreHistory && !loadingHistory && onLoadOlder !== undefined
+      && Date.now() - lastOlderLoad.current > 600) {
       loadOlderNow()
     }
   }, [hasMoreHistory, loadingHistory, loadOlderNow, onLoadOlder, progMarks, remember])
 
-  useEffect(() => () => { if (railTimer.current !== null) window.clearTimeout(railTimer.current) }, [])
+  useEffect(() => () => {
+    if (railTimer.current !== null) window.clearTimeout(railTimer.current)
+    if (snapBackFrame.current) cancelAnimationFrame(snapBackFrame.current)
+  }, [])
 
   const onSelectRail = useCallback((item: RailTurnItem) => {
     const sc = scroller.current
@@ -723,19 +798,81 @@ export function OrcaTranscript({
     if (!landed.current && !loading && nodes.length > 0) { landed.current = true; toBottom() }
   }, [loading, nodes.length, toBottom])
 
-  // Anchor compensation ONLY on layout-changing commits (history prepend / loading spinner / nodes change) when detached
+  // Anchor compensation ONLY on layout-changing commits (history prepend / loading spinner / nodes change) when detached.
+  // Uses a 3-tier strategy so prepends NEVER leave the reader stranded at `scrollTop = 0`:
+  //   1) exact remembered DOM node delta (when still mounted and visible),
+  //   2) re-located DOM node via stable `data-orca-key` (when re-folded into a fresh DOM node),
+  //   3) virtualizer offset / `scrollHeight` delta fallback (when mid-turn key merges or virtual overscan unmounted the node).
   useLayoutEffect(() => {
     const sc = scroller.current
+    const inn = inner.current
+    const curFirstKey = renderGroups[0]?.[0]?.key ?? null
+    const oldFirstKey = prevFirstGroupKey.current
+    let prependedCount = 0
+    if (oldFirstKey !== null && curFirstKey !== null && curFirstKey !== oldFirstKey) {
+      const idx = renderGroups.findIndex((g) => g[0]?.key === oldFirstKey)
+      if (idx > 0) prependedCount = idx
+    }
+    const loadJustFinished = prevLoadingHistory.current && !loadingHistory
+    prevFirstGroupKey.current = curFirstKey
+    prevLoadingHistory.current = loadingHistory
+
+    if (prependedCount > 0 || loadJustFinished) {
+      lastOlderLoad.current = Date.now()
+    }
+
     const v = view.current
-    if (!sc || !v || stick.current || !sc.contains(v.el)) return
-    const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
-    if (Math.abs(delta) > 0.5) {
-      const nextTop = sc.scrollTop + delta
+    if (!sc || !inn || !v || stick.current) return
+
+    let nextTop: number | null = null
+    if (v.el && sc.contains(v.el) && v.el.getBoundingClientRect().height > 0) {
+      const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
+      if (Math.abs(delta) > 0.5) nextTop = Math.max(0, sc.scrollTop + delta)
+    } else if (v.key) {
+      const matched = inn.querySelector(`[data-orca-key="${escapeAttrValue(v.key)}"]`)
+      if (matched && matched.getBoundingClientRect().height > 0) {
+        const delta = (matched.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
+        if (Math.abs(delta) > 0.5) nextTop = Math.max(0, sc.scrollTop + delta)
+      }
+    }
+
+    if (nextTop === null && prependedCount > 0) {
+      if (useVirtual) {
+        const targetIdx = (v.groupIndex ?? 0) + prependedCount
+        const offsetInfo = virtualizer.getOffsetForIndex(targetIdx, 'start')
+        const estimated = offsetInfo ? offsetInfo[0] : (prependedCount * 96)
+        nextTop = Math.max(0, estimated - v.y)
+      } else {
+        const heightDelta = sc.scrollHeight - v.scrollHeight
+        if (heightDelta > 0.5) nextTop = Math.max(0, v.scrollTop + heightDelta)
+      }
+    }
+
+    if (nextTop !== null && Math.abs(nextTop - sc.scrollTop) > 0.5) {
       progMarks.mark(nextTop)
       sc.scrollTop = nextTop
+      if (useVirtual) virtualizer.scrollToOffset(nextTop, { align: 'start', behavior: 'auto' })
+      // Mobile WebKit/WKWebView momentum can overwrite a synchronous `scrollTop` write back to `0` on the
+      // next compositor frame right after a top-edge fling; restore once if it snapped back to <= 32.
+      if (prependedCount > 0 && nextTop > 32) {
+        const restoredTop = nextTop
+        if (snapBackFrame.current) cancelAnimationFrame(snapBackFrame.current)
+        snapBackFrame.current = requestAnimationFrame(() => {
+          snapBackFrame.current = 0
+          const el = scroller.current
+          if (!el || stick.current || touchActive.current) return
+          if (el.scrollTop <= 32 && restoredTop - el.scrollTop > 24) {
+            progMarks.mark(restoredTop)
+            el.scrollTop = restoredTop
+            if (useVirtual) virtualizer.scrollToOffset(restoredTop, { align: 'start', behavior: 'auto' })
+            remember()
+          }
+        })
+      }
     }
+    if (sc.scrollTop > 48) topLoadArmed.current = true
     remember()
-  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, progMarks, remember])
+  }, [renderGroups, loadingHistory, collapsedTurns, expandedTurns, progMarks, remember, useVirtual, virtualizer])
 
   // Content height growth (streaming tokens, image load, above-viewport child disclosure toggle)
   useEffect(() => {
@@ -757,7 +894,7 @@ export function OrcaTranscript({
         // Detached reader: if a child disclosure row ABOVE the viewport expanded/collapsed, restore anchor synchronously!
         const sc = scroller.current
         const v = view.current
-        if (sc && v && sc.contains(v.el)) {
+        if (sc && v && v.el && sc.contains(v.el) && v.el.getBoundingClientRect().height > 0) {
           const delta = (v.el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - v.y
           if (Math.abs(delta) > 0.5) {
             const nextTop = sc.scrollTop + delta
@@ -790,17 +927,20 @@ export function OrcaTranscript({
     return () => ro.disconnect()
   }, [progMarks, remember])
 
-  // Track unread tail appends (never count prepended history as unread!)
+  // Track unread tail appends (never count prepended history as unread, and only auto-scroll on a NEW user message!)
   useEffect(() => {
     const firstId = nodes[0]?.id
+    const last = nodes[nodes.length - 1]
+    const lastId = last?.id
     const prepended = firstId !== prevFirstId.current
+    const newTailUser = last?.k === 'user' && last.from === 'you' && lastId !== prevLastId.current
     if (!prepended && nodes.length > prevCount.current && !stick.current) {
       setFresh((f) => f + nodes.length - prevCount.current)
     }
     prevCount.current = nodes.length
     prevFirstId.current = firstId
-    const last = nodes[nodes.length - 1]
-    if (last?.k === 'user' && last.from === 'you') toBottom()
+    prevLastId.current = lastId
+    if (newTailUser) toBottom()
   }, [nodes, toBottom])
 
   useEffect(() => { if (pendingSend) toBottom() }, [pendingSend?.at, toBottom]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -886,7 +1026,7 @@ export function OrcaTranscript({
           items.push(pendingHeaderEl)
           placedPendingHeader = true
           items.push(
-            <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} ref={virtualizer.measureElement} className="cx-vrow">
+            <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
               {card
                 ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
                 : renderGroupContent(group, vi.index)}
@@ -895,7 +1035,7 @@ export function OrcaTranscript({
           continue
         }
         items.push(
-          <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} ref={virtualizer.measureElement} className="cx-vrow">
+          <div key={vi.key} data-index={vi.index} data-orca-gidx={vi.index} data-orca-key={String(vi.key)} ref={virtualizer.measureElement} className="cx-vrow">
             {stamp !== undefined && <ChatTimeDivider at={stamp} />}
             {card
               ? <div className="cx-bot-turn">{renderGroupContent(group, vi.index)}</div>
@@ -916,7 +1056,7 @@ export function OrcaTranscript({
           placedPendingHeader = true
         }
         if (turn !== undefined && chiefSession) {
-          items.push(<div key={`bot:${gKey}`} data-orca-gidx={gi} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>)
+          items.push(<div key={`bot:${gKey}`} data-orca-gidx={gi} data-orca-key={gKey} className="cx-bot-turn">{renderGroupContent(group, gi)}</div>)
         } else {
           items.push(<Fragment key={gKey}>{renderGroupContent(group, gi)}</Fragment>)
         }
@@ -942,6 +1082,8 @@ export function OrcaTranscript({
             onScroll={onScroll}
             onWheel={onWheel}
             onTouchStart={onTouchStart}
+            onTouchEnd={onTouchEnd}
+            onTouchCancel={onTouchEnd}
             onKeyDown={onKeyDown}
             role="log"
             aria-live="off"

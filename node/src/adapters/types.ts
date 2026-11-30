@@ -62,6 +62,8 @@ export interface RemoteSpawnTransport {
   which(command: string, extraDirs?: readonly string[]): Promise<string | undefined>
 }
 
+export type ExternalRunState = 'idle' | 'running' | 'waiting_user'
+
 export interface ImportedHistoryBatch {
   title?: string | undefined
   cwd?: string | undefined
@@ -74,6 +76,8 @@ export interface ImportedHistoryBatch {
   truncated: boolean
   totalMessages?: number | undefined
   mirroredForResume?: boolean | undefined
+  inProgress?: boolean | undefined
+  externalState?: ExternalRunState | undefined
 }
 
 export interface DetectResult {
@@ -129,6 +133,8 @@ export interface EngineSessionMeta {
   sourceLabel?: string | undefined
   filePath?: string | undefined
   canImportHistory?: boolean | undefined
+  /** Live external run state observed from the native store/transcript. */
+  externalState?: ExternalRunState | undefined
 }
 
 export interface OpenOptions {

@@ -34,7 +34,8 @@ import { suggestSlot, toItem } from '../calendar/cal-utils'
 import { ProposalCard } from '../../features/ProposalCard'
 import { CalendarConflictCard } from '../calendar/CalendarConflictCard'
 import { syncProviderName, useCalendarSync, type CalendarSyncConflict } from '../../lib/api/calendarSync'
-import { Button, Card, Check_, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, Skeleton, cx } from '../../ui'
+import { Button, Card, Check_, DateField, EmptyState, IconButton, Kbd, Overlay, Progress, Segmented, SelectField, Skeleton, TimeField, cx } from '../../ui'
+import { permissionEngineOf, permissionLabel, permissionView } from '../../features/chat/permissionLabel'
 import {
   collectBatchChangesets,
   isBatchEligibleCandidate,
@@ -128,6 +129,15 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
   const agentLabel = (i: InboxPending): string => {
     const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
     return agents.data.find((a) => a.id === ui || a.id === i.agentId)?.name ?? i.agentId ?? i.deviceId ?? '—'
+  }
+  /** "Full access · bypassPermissions": the session's real CLI mode, so an approval card shows why it was raised. */
+  const permissionForItem = (i: InboxPending): string | undefined => {
+    const s = liveSessions.data.find((x) => x.id === i.sessionId)
+    if (!s) return undefined
+    const ui = i.deviceId ? `${i.deviceId}:${i.agentId}` : i.agentId
+    const agent = agents.data.find((a) => a.id === ui || a.id === i.agentId)
+    if (agent && agent.kind !== 'cli' && agent.kind !== 'external') return undefined
+    return permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: s.permissionMode, modeId: s.modeId, planMode: s.planMode }), t)
   }
   const projectForSession = (sessionId?: string) => {
     if (!sessionId) return undefined
@@ -486,7 +496,7 @@ function LiveInbox({ param, go }: { param?: string; go: PageProps['go'] }) {
       <DecisionPanel key={inboxItemKey(item)} item={toDecisionItem(item, t)} surface="inbox" handlers={handlers}
         eyebrow={`${t(`inbox.live.kind.${item.kind}`)} · ${t('inbox.live.asked', { when: relTime(new Date(item.askedAt).toISOString(), lang) })}`}
         sessionTitle={item.title?.trim() || t('inbox.live.untitled')}
-        detailLine={proj ? `${proj.name} · ${t('inbox.live.agent', { id: agentLabel(item) })}` : t('inbox.live.agent', { id: agentLabel(item) })}
+        detailLine={[proj?.name, t('inbox.live.agent', { id: agentLabel(item) }), permissionForItem(item)].filter(Boolean).join(' · ')}
         onOpenSession={() => go('chat', item.sessionId)} />
     )
   }
@@ -1142,6 +1152,11 @@ function DemoPage({ param, go }: PageProps) {
 /* ---------- edit / conflict form ---------- */
 const CONFLICT_IDS = ['ev_5', 'ev_p1'] as const
 const toLocalInput = (s: string) => s.slice(0, 16)
+const splitDateTime = (s: string): [string, string] => {
+  const [d = '', tm = ''] = s.split('T')
+  return [d, tm.slice(0, 5)]
+}
+const joinDateTime = (d: string, tm: string): string => (d && tm ? `${d}T${tm}` : '')
 
 function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
   const { events, agents, approve } = useStore()
@@ -1206,27 +1221,72 @@ function EditForm({ item, onClose }: { item: InboxItem; onClose: () => void }) {
       {att.length > 0 && (
         <fieldset className="inbox-fieldset">
           <legend className="field-label">{t('inbox.edit.when')}</legend>
-          {att.map((e) => (
-            <div key={e.id} className="inbox-times">
-              <div>
-                <label className="field-hint" htmlFor={`${uid}-${e.id}-s`}>{t('inbox.edit.start', { title: e.title })}</label>
-                <input id={`${uid}-${e.id}-s`} type="datetime-local" className="input" value={times[e.id]?.s ?? ''} onChange={(ev) => setTimes((p) => ({ ...p, [e.id]: { ...p[e.id], s: ev.target.value } }))} />
+          {att.map((e) => {
+            const [sd, st] = splitDateTime(times[e.id]?.s ?? '')
+            const [ed, et] = splitDateTime(times[e.id]?.e ?? '')
+            const setPart = (key: 's' | 'e', d: string, tm: string) =>
+              setTimes((p) => ({ ...p, [e.id]: { ...p[e.id], [key]: joinDateTime(d, tm) } }))
+            return (
+              <div key={e.id} className="inbox-times">
+                <div>
+                  <label className="field-hint" htmlFor={`${uid}-${e.id}-sd`}>{t('inbox.edit.start', { title: e.title })}</label>
+                  <div className="inbox-dt-pair">
+                    <DateField
+                      id={`${uid}-${e.id}-sd`}
+                      value={sd}
+                      clearable={false}
+                      ariaLabel={t('inbox.edit.start', { title: e.title })}
+                      sheetTitle={t('inbox.edit.start', { title: e.title })}
+                      onChange={(d) => setPart('s', d, st || '09:00')}
+                    />
+                    <TimeField
+                      id={`${uid}-${e.id}-st`}
+                      value={st}
+                      stepMinutes={15}
+                      ariaLabel={t('inbox.edit.start', { title: e.title })}
+                      sheetTitle={t('inbox.edit.start', { title: e.title })}
+                      onChange={(tm) => setPart('s', sd, tm)}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="field-hint" htmlFor={`${uid}-${e.id}-ed`}>{t('inbox.edit.end', { title: e.title })}</label>
+                  <div className="inbox-dt-pair">
+                    <DateField
+                      id={`${uid}-${e.id}-ed`}
+                      value={ed}
+                      clearable={false}
+                      ariaLabel={t('inbox.edit.end', { title: e.title })}
+                      sheetTitle={t('inbox.edit.end', { title: e.title })}
+                      onChange={(d) => setPart('e', d, et || '10:00')}
+                    />
+                    <TimeField
+                      id={`${uid}-${e.id}-et`}
+                      value={et}
+                      stepMinutes={15}
+                      ariaLabel={t('inbox.edit.end', { title: e.title })}
+                      sheetTitle={t('inbox.edit.end', { title: e.title })}
+                      onChange={(tm) => setPart('e', ed, tm)}
+                    />
+                  </div>
+                </div>
               </div>
-              <div>
-                <label className="field-hint" htmlFor={`${uid}-${e.id}-e`}>{t('inbox.edit.end', { title: e.title })}</label>
-                <input id={`${uid}-${e.id}-e`} type="datetime-local" className="input" value={times[e.id]?.e ?? ''} onChange={(ev) => setTimes((p) => ({ ...p, [e.id]: { ...p[e.id], e: ev.target.value } }))} />
-              </div>
-            </div>
-          ))}
+            )
+          })}
           {badTime && <p className="inbox-error" role="alert">{t('inbox.edit.badTime')}</p>}
         </fieldset>
       )}
 
       <div>
         <label className="field-label" htmlFor={`${uid}-exec`}>{t('inbox.edit.executor')}</label>
-        <select id={`${uid}-exec`} className="select" value={exec} onChange={(e) => setExec(e.target.value)}>
-          {agents.filter((a) => a.state !== 'offline').map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-        </select>
+        <SelectField
+          id={`${uid}-exec`}
+          value={exec}
+          ariaLabel={t('inbox.edit.executor')}
+          sheetTitle={t('inbox.edit.executor')}
+          options={agents.filter((a) => a.state !== 'offline').map((a) => ({ value: a.id, label: a.name }))}
+          onChange={setExec}
+        />
       </div>
 
       <div className="inbox-form-actions">

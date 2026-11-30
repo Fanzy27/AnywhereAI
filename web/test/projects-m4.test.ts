@@ -685,10 +685,11 @@ test('Switch inside <form> renders type="button", ProjectModal doc modes switch 
     assert.match(b, /\btype="(button|submit)"/, `rendered button missing type attribute: ${b}`)
   }
 
-  // Edit plain project with empty cached Vault docs preserves project.docPath in <select id="prj-plain-doc">
+  // Edit plain project with empty cached Vault docs preserves project.docPath in SelectField#prj-plain-doc
   const plainEditHtml = mod.renderProjectModalEditPlainUncached()
   assert.match(plainEditHtml, /id="prj-plain-doc"/)
-  assert.match(plainEditHtml, /<option value="projects\/personal-blog" selected="">projects\/personal-blog\.md<\/option>/)
+  assert.match(plainEditHtml, /data-value="projects\/personal-blog"/)
+  assert.match(plainEditHtml, /projects\/personal-blog\.md/)
 
   // Verify closure-guard refs and plain-edit preservation in ProjectModal.tsx source
   const modalSrc = readFileSync(resolve(webRoot, 'src/features/chat/ProjectModal.tsx'), 'utf8')
@@ -1197,14 +1198,26 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
     }) => string
     renderDirectoryBrowser: (opts: {
       minRootPath?: string
-      listing: { path: string; parent?: string; crumbs: Array<{ name: string; path: string }>; entries: Array<{ name: string; path: string }> }
-      selected?: string
+      listing: { path: string; home?: string; parent?: string; crumbs: Array<{ name: string; path: string }>; entries: Array<{ name: string; path: string; hidden?: boolean }> }
+      pathInput?: string | null
     }) => string
+    formatDirInput: (p: string) => string
+    stripTrailingSep: (p: string) => string
+    splitDirInput: (raw: string, home?: string) => { dir: string | null; filter: string; targetPath: string | null }
+    filterDirEntries: <T extends { name: string }>(entries: readonly T[], filter: string) => T[]
   }>(`
     import React from 'react'
     import { renderToStaticMarkup } from 'react-dom/server'
     import { ProjectModal } from './src/features/chat/ProjectModal.tsx'
-    import { DirectoryBrowser, type WorkspaceListing } from './src/features/chat/DirectoryBrowser.tsx'
+    import {
+      DirectoryBrowser,
+      filterDirEntries,
+      formatDirInput,
+      splitDirInput,
+      stripTrailingSep,
+      type WorkspaceListing,
+    } from './src/features/chat/DirectoryBrowser.tsx'
+    export { formatDirInput, stripTrailingSep, splitDirInput, filterDirEntries }
 
     function withMockedStates<T>(
       override: (idx: number, init: unknown) => { hit: true; value: unknown } | { hit: false },
@@ -1261,14 +1274,14 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
     export function renderDirectoryBrowser(opts: {
       minRootPath?: string
       listing: WorkspaceListing
-      selected?: string
+      pathInput?: string | null
     }) {
-      // DirectoryBrowser state index 0 is listing, index 1 is selected
+      // DirectoryBrowser state index 0 is listing, index 1 is pathInput
       const el = withMockedStates(
         (idx) => idx === 0
           ? { hit: true, value: opts.listing }
           : idx === 1
-            ? { hit: true, value: opts.selected }
+            ? { hit: true, value: opts.pathInput ?? null }
             : { hit: false },
         () => DirectoryBrowser({
           open: true,
@@ -1295,6 +1308,26 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
   assert.match(pickButtons[0]!, /\bis-active\b/)
   assert.doesNotMatch(pickButtons[1]!, /\bis-active\b/)
 
+  // Pure path input helpers (POSIX root, top-level dir, filter, tilde, Windows, UNC)
+  assert.equal(uiMod.formatDirInput('/'), '/')
+  assert.equal(uiMod.formatDirInput('/workspace'), '/workspace/')
+  assert.equal(uiMod.formatDirInput('C:\\'), 'C:\\')
+  assert.equal(uiMod.formatDirInput('C:\\Work\\App'), 'C:\\Work\\App\\')
+  assert.equal(uiMod.stripTrailingSep('/'), '/')
+  assert.equal(uiMod.stripTrailingSep('/workspace/'), '/workspace')
+  assert.deepEqual(uiMod.splitDirInput('/', '/Users/alice'), { dir: '/', filter: '', targetPath: '/' })
+  assert.deepEqual(uiMod.splitDirInput('/workspace/', '/Users/alice'), { dir: '/workspace', filter: '', targetPath: '/workspace' })
+  assert.deepEqual(uiMod.splitDirInput('/workspace/An', '/Users/alice'), { dir: '/workspace', filter: 'An', targetPath: '/workspace/An' })
+  assert.deepEqual(uiMod.splitDirInput('/workspace', '/Users/alice'), { dir: '/', filter: 'agentdrive', targetPath: '/workspace' })
+  assert.deepEqual(uiMod.splitDirInput('~/', '/Users/alice'), { dir: '/Users/alice', filter: '', targetPath: '/Users/alice' })
+  assert.deepEqual(uiMod.splitDirInput('C:\\Work\\Ap'), { dir: 'C:\\Work', filter: 'Ap', targetPath: 'C:\\Work\\Ap' })
+  assert.deepEqual(uiMod.splitDirInput('\\\\server\\share'), { dir: '\\\\server\\share', filter: '', targetPath: '\\\\server\\share' })
+  assert.deepEqual(
+    uiMod.filterDirEntries([{ name: 'myAny' }, { name: '.cache' }, { name: 'AnyApp' }], 'any').map((e) => e.name),
+    ['AnyApp', 'myAny'],
+  )
+
+  // Locked Windows minRootPath suppresses `..` parent navigation while displaying subdirectories
   const dirWinHtml = uiMod.renderDirectoryBrowser({
     minRootPath: 'C:\\Work\\App',
     listing: {
@@ -1307,18 +1340,13 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
       ],
       entries: [{ name: 'sub', path: 'c:/work/app/sub' }],
     },
-    selected: 'C:\\Work\\App\\sub',
   })
-  assert.match(dirWinHtml, /<button[^>]*class="aa-dir-up"[^>]*\bdisabled=""/)
-  const winCrumbs = dirWinHtml.match(/<span class="aa-dir-crumb">.*?<\/span>/g) ?? []
-  assert.equal(winCrumbs.length, 3)
-  assert.match(winCrumbs[0]!, /\bdisabled=""/)
-  assert.match(winCrumbs[1]!, /\bdisabled=""/)
-  assert.match(winCrumbs[2]!, /\bdisabled=""/)
-  assert.match(winCrumbs[2]!, /aria-current="page"/)
-  assert.match(dirWinHtml, /class="aa-dir-row is-sel"/)
-  assert.match(dirWinHtml, /class="aa-dir-row-main"[^>]*aria-current="true"/)
+  assert.doesNotMatch(dirWinHtml, /data-dir-parent="true"/, 'locked minRootPath hides parent .. row')
+  assert.match(dirWinHtml, /class="aa-dir-path-input"[^>]*value="c:\/work\/app\/"/)
+  assert.match(dirWinHtml, /class="aa-dir-ok"/)
+  assert.match(dirWinHtml, />sub<\/span>/)
 
+  // Locked UNC minRootPath also suppresses `..` parent navigation
   const dirUncHtml = uiMod.renderDirectoryBrowser({
     minRootPath: '\\\\server\\share',
     listing: {
@@ -1328,8 +1356,38 @@ test('sameWorkspacePath, workspaceRows, filterLockedWorkspaces, resolveDocPathOn
       entries: [],
     },
   })
-  assert.match(dirUncHtml, /<button[^>]*class="aa-dir-up"[^>]*\bdisabled=""/)
-  assert.match(dirUncHtml, /<button[^>]*title="\\\\server\\share\\"[^>]*\bdisabled=""[^>]*aria-current="page"/)
+  assert.doesNotMatch(dirUncHtml, /data-dir-parent="true"/, 'locked UNC minRootPath hides parent .. row')
+
+  // Unlocked top-level POSIX directory shows `..` (pointing to `/`), hidden `.cache`, `AnyApp`, and enabled OK pill
+  const dirPosixHtml = uiMod.renderDirectoryBrowser({
+    listing: {
+      path: '/workspace',
+      parent: '/',
+      crumbs: [{ name: '/', path: '/' }, { name: 'agentdrive', path: '/workspace' }],
+      entries: [
+        { name: '.cache', path: '/workspace/.cache', hidden: true },
+        { name: 'AnyApp', path: '/workspace/AnyApp' },
+      ],
+    },
+  })
+  assert.match(dirPosixHtml, /class="aa-dir-path-input"[^>]*value="\/workspace\/"/)
+  assert.match(dirPosixHtml, /data-dir-parent="true"[^>]*title="\/"/)
+  assert.match(dirPosixHtml, />\.cache<\/span>/)
+  assert.match(dirPosixHtml, />AnyApp<\/span>/)
+  assert.match(dirPosixHtml, /<button[^>]*class="aa-dir-ok"[^>]*>OK<\/button>/)
+  assert.doesNotMatch(dirPosixHtml, /<button[^>]*class="aa-dir-ok"[^>]*\bdisabled=""/)
+
+  // Filesystem root `/` has no `..` parent row and keeps OK enabled
+  const dirRootHtml = uiMod.renderDirectoryBrowser({
+    listing: {
+      path: '/',
+      crumbs: [{ name: '/', path: '/' }],
+      entries: [{ name: 'agentdrive', path: '/workspace' }, { name: 'Users', path: '/Users' }],
+    },
+  })
+  assert.match(dirRootHtml, /class="aa-dir-path-input"[^>]*value="\/"/)
+  assert.doesNotMatch(dirRootHtml, /data-dir-parent="true"/)
+  assert.doesNotMatch(dirRootHtml, /<button[^>]*class="aa-dir-ok"[^>]*\bdisabled=""/)
 })
 
 test('Anywhere 1-hop agent_send & session_open receipt resolves owning plain project and waiting/view actions', async () => {

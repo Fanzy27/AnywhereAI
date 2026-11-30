@@ -300,6 +300,9 @@ if (role === 'agent') {
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_REPORTER_POLICY'}))
       }else if(projectBot){
         await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_PROJECT_BOT_POLICY'}))
+      }else if(bot.id===chief.id||bot.name==='Chief'){
+        // Ensure Chief keeps `mcp__anywhere__*` mounted after DS-Bot rotates to a fresh conversation part.
+        await pinBotTools(bot).catch(()=>emit({type:'status',code:'E_DSH_CHIEF_TOOLS'}))
       }
     }
     await mcpSync.reconcileStateBots(state.bots).catch(()=>undefined)

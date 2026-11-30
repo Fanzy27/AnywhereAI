@@ -863,6 +863,13 @@ button.cx-att-link:hover { border-color: var(--line-strong); background: var(--s
   flex: none; align-self: center; padding-top: 0; font-size: 11px; font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-tertiary, var(--text-3)); pointer-events: none;
 }
+/* Native permission mode badge: only shown for no-approval sessions so it stays a warning, not noise. */
+.chat-session-item .chat-session-perm {
+  flex: none; align-self: center; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 4px; margin-right: 4px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--danger, #b8322b); background: color-mix(in srgb, var(--danger, #b8322b) 10%, transparent);
+}
 .chat-session-actions {
   position: absolute; right: 30px; top: 50%; transform: translateY(-50%); z-index: 2;
   display: flex; align-items: center; gap: 1px;
@@ -1221,13 +1228,23 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
 .cx-terminal-handoff-btn:hover { background: rgba(255,255,255,.16); }
 
 /* Approval reply box (decisionCards ApprovalPrompt) and the reply shown under a resolved approval */
-.cx-decision-reply { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 6px; }
-.cx-decision-reply-label { font-size: var(--fs-xs); color: var(--text-3); }
-.cx-decision-reply-input { width: 100%; min-height: 56px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: var(--r-control); background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm); line-height: 1.45; resize: vertical; }
-.cx-decision-reply-input:focus { outline: none; border-color: var(--accent); }
+.cx-decision-reply { display: flex; flex-direction: column; gap: 5px; margin: 10px 0 8px; }
+.cx-decision-reply-label { font-size: var(--fs-xs); color: var(--text-3); padding-left: 2px; }
+.cx-decision-reply-input {
+  width: 100%; min-height: 60px; padding: 10px 12px;
+  border: 1px solid transparent; border-radius: 12px;
+  background: var(--surface-2); color: var(--text);
+  font: inherit; font-size: var(--fs-sm); line-height: 1.5; resize: none;
+  transition: background var(--t-micro), border-color var(--t-micro), box-shadow var(--t-micro);
+}
+.cx-decision-reply-input::placeholder { color: var(--text-3); }
+.cx-decision-reply-input:focus,
+.cx-decision-reply-input:focus-visible {
+  outline: none; background: var(--surface); border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--surface-3);
+}
 .cx-decision-reply-input:disabled { opacity: .6; }
 .cx-approval-reply { margin: 2px 0 0 22px; font-size: var(--fs-sm); color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-@media (max-width: 719px) { .cx-decision-reply-input { font-size: 16px; min-height: 64px; } }
+@media (max-width: 719px) { .cx-decision-reply-input { font-size: 16px; min-height: 70px; padding: 11px 13px; border-radius: 14px; } }
 
 /* Adaptive slash commands, plan/mode controls & command result feedback */
 .cx-plan-badge { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; font-size: 13px; color: var(--text-2); transition: background-color 140ms ease, color 140ms ease; }
@@ -1366,6 +1383,17 @@ body.is-pane-resizing * { cursor: col-resize !important; user-select: none !impo
   line-height: 1.3;
   color: var(--text);
 }
+/* Native mode id next to the friendly label: what the CLI really runs with (e.g. bypassPermissions). */
+.cx-mode-opt-native {
+  margin-left: 6px; font-size: 10.5px; font-weight: 400; padding: 0 4px; border-radius: 3px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--text-3); background: color-mix(in srgb, var(--text-3) 12%, transparent);
+}
+.cx-mode-native-toggle {
+  display: block; width: 100%; margin-top: 4px; padding: 6px 10px; border: 0; border-top: 1px solid var(--line, rgba(0,0,0,.08));
+  background: none; text-align: left; font-size: 11.5px; color: var(--text-3); cursor: pointer;
+}
+.cx-mode-native-toggle:hover { color: var(--text); }
 .cx-mode-opt-desc {
   font-size: 11.5px;
   font-weight: 400;

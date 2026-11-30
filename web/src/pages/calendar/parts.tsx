@@ -5,7 +5,7 @@ import { AlertTriangle, Check, FileText, AiMark } from '../../ui/icons'
 import type { DocNode } from '../../data/types'
 import { NOW } from '../../data/mock'
 import { useLang, useT } from '../../lib/i18n'
-import { Button, Dot, Kbd, Switch } from '../../ui'
+import { Button, DateField, Dot, Kbd, SelectField, Switch, TimeField } from '../../ui'
 import { addDays, hm, pad, parseNL, startOfDay, ymdStr, type Item } from './cal-utils'
 import { syncProviderName } from '../../lib/api/calendarSync'
 
@@ -151,30 +151,56 @@ export function EventForm({ mode, initial, onSubmit, onBack }: {
       </div>
       <div>
         <label className="field-label" htmlFor={`${id}-d`}>{t('calendar.form.date')}</label>
-        <input id={`${id}-d`} type="date" className="input" value={date} onChange={(e) => { setDate(e.target.value); setError(null) }} />
+        <DateField
+          id={`${id}-d`}
+          value={date}
+          clearable={false}
+          ariaLabel={t('calendar.form.date')}
+          sheetTitle={t('calendar.form.date')}
+          onChange={(v) => { setDate(v); setError(null) }}
+        />
       </div>
       {!allDay && (
         <div className="calendar-timepair">
           <div>
             <label className="field-label" htmlFor={`${id}-s`}>{t('calendar.form.start')}</label>
-            <input id={`${id}-s`} type="time" step={900} className="input" value={startT} onChange={(e) => { setStartT(e.target.value); setError(null); if (!endTouched) setEndT(addMin(e.target.value, 60)) }} />
+            <TimeField
+              id={`${id}-s`}
+              value={startT}
+              stepMinutes={15}
+              ariaLabel={t('calendar.form.start')}
+              sheetTitle={t('calendar.form.start')}
+              onChange={(v) => { setStartT(v); setError(null); if (!endTouched) setEndT(addMin(v, 60)) }}
+            />
           </div>
           <div>
             <label className="field-label" htmlFor={`${id}-e`}>{t('calendar.form.end')}</label>
-            <input id={`${id}-e`} type="time" step={900} className="input" value={endT} onChange={(e) => { setEndT(e.target.value); setEndTouched(true); setError(null) }} />
+            <TimeField
+              id={`${id}-e`}
+              value={endT}
+              stepMinutes={15}
+              ariaLabel={t('calendar.form.end')}
+              sheetTitle={t('calendar.form.end')}
+              onChange={(v) => { setEndT(v); setEndTouched(true); setError(null) }}
+            />
           </div>
         </div>
       )}
       {mode === 'create' && (
         <div>
           <label className="field-label" htmlFor={`${id}-r`}>{t('calendar.form.reminder')}</label>
-          <select id={`${id}-r`} className="select" value={reminder} onChange={(e) => setReminder(e.target.value)}>
-            {['none', 'start', '10m', '1h', '1d'].map((r) => <option key={r} value={r}>{t(`calendar.rem.${r}`)}</option>)}
-          </select>
+          <SelectField
+            id={`${id}-r`}
+            value={reminder}
+            ariaLabel={t('calendar.form.reminder')}
+            sheetTitle={t('calendar.form.reminder')}
+            options={['none', 'start', '10m', '1h', '1d'].map((r) => ({ value: r, label: t(`calendar.rem.${r}`) }))}
+            onChange={setReminder}
+          />
         </div>
       )}
       {error && <div className="calendar-err" role="alert"><AlertTriangle size={14} aria-hidden /> {error}</div>}
-      <div className="calendar-actions">
+      <div className="calendar-actions calendar-form-actions">
         <Button variant="primary" type="submit">{mode === 'create' ? t('calendar.form.create') : t('calendar.form.reschedule')}</Button>
         <Button variant="ghost" type="button" onClick={onBack}>{t('calendar.form.back')}</Button>
       </div>

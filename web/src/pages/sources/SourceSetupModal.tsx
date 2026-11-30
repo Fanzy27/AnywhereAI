@@ -26,7 +26,7 @@ import {
   type SourceProvider,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { Button, Overlay, cx } from '../../ui'
+import { Button, Overlay, SelectField, cx } from '../../ui'
 import { ClawbotQrCard, type ClawbotConfirmedPayload } from './ClawbotQrCard'
 import { OAuthConnectCard, type OAuthCompletedPayload } from './OAuthConnectCard'
 import { TargetEditor, mergeTargets } from './TargetEditor'
@@ -683,20 +683,22 @@ export function SourceSetupModal({
                 return (
                   <div className="sources-provider-panel">
                     {provider === 'feishu_oauth' && (
-                      <label className="sources-field">
-                        {t('sources.feishu.region')}
-                        <select
-                          className="input"
+                      <div className="sources-field">
+                        <span>{t('sources.feishu.region')}</span>
+                        <SelectField
                           value={feishuRegion}
-                          onChange={(e) => {
-                            setFeishuRegion(e.target.value as 'feishu' | 'lark')
+                          ariaLabel={t('sources.feishu.region')}
+                          sheetTitle={t('sources.feishu.region')}
+                          options={[
+                            { value: 'feishu', label: t('sources.feishu.regionCn') },
+                            { value: 'lark', label: t('sources.feishu.regionGlobal') },
+                          ]}
+                          onChange={(v) => {
+                            setFeishuRegion(v as 'feishu' | 'lark')
                             setOAuthClaim(null)
                           }}
-                        >
-                          <option value="feishu">{t('sources.feishu.regionCn')}</option>
-                          <option value="lark">{t('sources.feishu.regionGlobal')}</option>
-                        </select>
-                      </label>
+                        />
+                      </div>
                     )}
                     <OAuthConnectCard
                       provider={activeOAuthProvider}
@@ -776,24 +778,24 @@ export function SourceSetupModal({
                     <li>{t('sources.simple.weflow.s3')}</li>
                   </ol>
 
-                  <label className="sources-field">
-                    {t('sources.weflow.deviceLabel')}
+                  <div className="sources-field">
+                    <span>{t('sources.weflow.deviceLabel')}</span>
                     {devices.length === 0 ? (
                       <p className="sources-warn-note">{t('sources.weflow.noDevice')}</p>
                     ) : (
-                      <select
-                        className="input"
+                      <SelectField
                         value={weflowDeviceId}
-                        onChange={(e) => setWeflowDeviceId(e.target.value)}
-                      >
-                        {devices.map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {d.name} ({t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline')})
-                          </option>
-                        ))}
-                      </select>
+                        ariaLabel={t('sources.weflow.deviceLabel')}
+                        sheetTitle={t('sources.weflow.deviceLabel')}
+                        options={devices.map((d) => ({
+                          value: d.id,
+                          label: d.name,
+                          meta: t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline'),
+                        }))}
+                        onChange={setWeflowDeviceId}
+                      />
                     )}
-                  </label>
+                  </div>
 
                   <p className="sources-calm-note">{t('sources.simple.weflow.offlineTip')}</p>
 
@@ -861,17 +863,19 @@ export function SourceSetupModal({
                   <details className="sources-collapse">
                     <summary>{t('sources.simple.advanced')}</summary>
                     <div className="sources-collapse-body">
-                      <label className="sources-field">
-                        {t('sources.feishu.region')}
-                        <select
-                          className="input"
+                      <div className="sources-field">
+                        <span>{t('sources.feishu.region')}</span>
+                        <SelectField
                           value={feishuRegion}
-                          onChange={(e) => setFeishuRegion(e.target.value as 'feishu' | 'lark')}
-                        >
-                          <option value="feishu">{t('sources.feishu.regionCn')}</option>
-                          <option value="lark">{t('sources.feishu.regionGlobal')}</option>
-                        </select>
-                      </label>
+                          ariaLabel={t('sources.feishu.region')}
+                          sheetTitle={t('sources.feishu.region')}
+                          options={[
+                            { value: 'feishu', label: t('sources.feishu.regionCn') },
+                            { value: 'lark', label: t('sources.feishu.regionGlobal') },
+                          ]}
+                          onChange={(v) => setFeishuRegion(v as 'feishu' | 'lark')}
+                        />
+                      </div>
                       <label className="sources-field">
                         {t('sources.feishu.userToken')}
                         <input

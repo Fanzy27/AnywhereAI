@@ -5,10 +5,10 @@
  */
 import { randomUUID } from 'node:crypto'
 import { join, isAbsolute, dirname, basename } from 'node:path'
-import { existsSync, mkdirSync, readdirSync, statSync, type Dirent } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync, watch, type Dirent, type FSWatcher } from 'node:fs'
 import { z } from 'zod'
 import {
-  ProtocolError, nativeQuestionReply, utf8ByteLength, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
+  ProtocolError, nativeQuestionReply, tierForNativeMode, utf8ByteLength, type NodeHello, type SessionEventDraft, type SessionMeta, type ToolDecl, type AgentDecl, type DeviceInfo,
   type ParamsOf, type ResultOf, type AgentCatalog, type Presence, type SessionQueueState, QUEUE_LIMIT, LIMITS, isKnownErrorCode,
   type SlashCommandDecl, type AgentModeDecl,
   NodeMcpSyncParamsSchema, NodeMcpSyncResultSchema, isSuperAgentEligibleForMcp,
@@ -52,7 +52,7 @@ import {
 import type { DiscoveredSession } from './discovery/types.ts'
 import type { ImportedHistoryBatch } from './adapters/types.ts'
 import { deniedDirs } from './locations/validate.ts'
-import { tildify, real, within } from './locations/paths.ts'
+import { expandTilde, tildify, real, within } from './locations/paths.ts'
 import type { ResolvedLocations } from './locations/resolve.ts'
 import { readJsonFile, writeFileAtomic } from './fsutil.ts'
 import { TerminalRegistry } from './terminal.ts'
@@ -360,6 +360,21 @@ export class DeviceNode {
   private revision = 1
   private leaseTimer: NodeJS.Timeout | undefined
   private scanTimer: NodeJS.Timeout | undefined
+  private activeScanTimer: NodeJS.Timeout | undefined
+  private fsWatchDebounceTimer: NodeJS.Timeout | undefined
+  private readonly storeWatchers = new Map<string, FSWatcher>()
+  private readonly activeFileWatchers = new Map<string, FSWatcher>()
+  private syncDiscoveredRunning = false
+  private syncDiscoveredPending = false
+  /** External sessions currently observed as running/waiting in their native app, for fast incremental tailing & clean idle transition. */
+  private readonly activeExternalSessions = new Map<string, {
+    meta: SessionMeta
+    state: 'running' | 'waiting_user'
+    lastAt: number
+    file?: string | undefined
+    fileSize?: number | undefined
+    fileMtimeMs?: number | undefined
+  }>()
   private offlineSince: number | undefined
   private readonly localId: string
   /** Random per PROCESS: the hub uses it to tell a restarted device runtime from a network blip. */
@@ -377,9 +392,11 @@ export class DeviceNode {
   /** `node.agent.commands` results, cached 60 s and bounded to 500 entries. */
   private readonly commandsCache = new Map<string, { at: number; value: ResultOf<'node.agent.commands'> }>()
   /** Tracks whether an adapter emitted `mode_changed` during an in-flight `configure` or `executeCommand`. */
-  private readonly activeModeWatchers = new Map<string, { sawModeChanged: boolean; planMode?: boolean; modeId?: string }>()
+  private readonly activeModeWatchers = new Map<string, { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' }>()
   /** Tracks early `commands_updated` / `mode_changed` events delivered synchronously on `s.onEvent(...)` attach. */
   private readonly openEventTrackers = new Map<string, { sawCommandsUpdated: boolean; sawCommandsUpdatedWithModes: boolean; sawModeChanged: boolean }>()
+  /** Coalesces concurrent `ensureOpen` calls per session so eager resume never races another open. */
+  private readonly openingSessions = new Map<string, Promise<AdapterSession>>()
   /** Last model/effort an adapter actually applied per agent (the runtime fact shown as "current"). */
   private readonly applied = new Map<string, { model?: string; effort?: string }>()
   private lastPresenceActive: boolean | undefined
@@ -504,7 +521,18 @@ export class DeviceNode {
     return catalog
   }
   private agentDecls: AgentDecl[] = []
-  async refreshAgents(): Promise<void> { this.agentDecls = await this.declareAgents(); this.revision++ }
+  async refreshAgents(): Promise<void> {
+    this.agentDecls = await this.declareAgents()
+    this.revision++
+    // Restore any persisted sessions belonging to newly registered agents (e.g. Project Bots discovered from DS-Bot
+    // runtime-state after DeviceNode construction) and eagerly observe non-worker `eagerResume` sessions.
+    const added = this.restoreSessions()
+    for (const r of added) {
+      if (r.agent.eagerResume && !r.meta.worker) {
+        void this.ensureOpen(r).catch(() => undefined)
+      }
+    }
+  }
 
   private agentActiveUntil = 0
   hasActiveAgentWork(): boolean { return Date.now() < this.agentActiveUntil || [...this.recs.values()].some(r => r.meta.state === 'running' || r.meta.state === 'waiting_user' || r.session?.state() === 'running') }
@@ -627,6 +655,11 @@ export class DeviceNode {
       const mergedCreatedAt = prev.createdAt !== undefined && normalizedItem.createdAt !== undefined
         ? Math.min(prev.createdAt, normalizedItem.createdAt)
         : (prev.createdAt ?? normalizedItem.createdAt)
+      const rankState = (st: 'idle' | 'running' | 'waiting_user' | undefined): number =>
+        st === 'waiting_user' ? 3 : st === 'running' ? 2 : st === 'idle' ? 1 : 0
+      const mergedExternalState = rankState(normalizedItem.externalState) >= rankState(prev.externalState)
+        ? (normalizedItem.externalState ?? prev.externalState)
+        : prev.externalState
       byKey.set(key, {
         ...prev,
         ...normalizedItem,
@@ -635,6 +668,7 @@ export class DeviceNode {
         ...(mergedModel ? { model: mergedModel } : {}),
         ...(mergedCreatedAt !== undefined ? { createdAt: mergedCreatedAt } : {}),
         ...(mergedLastAt !== undefined ? { lastAt: mergedLastAt } : {}),
+        ...(mergedExternalState !== undefined ? { externalState: mergedExternalState } : {}),
         ...(keepPrevSource ? { sourceStore: prev.sourceStore, ...(prev.sourceLabel ? { sourceLabel: prev.sourceLabel } : {}) } : {}),
         canImportHistory: Boolean(prev.canImportHistory || normalizedItem.canImportHistory),
         ...(linked ? { importedSessionId: linked } : {}),
@@ -715,6 +749,7 @@ export class DeviceNode {
                 ...(s.cwd ? { cwd: s.cwd } : {}),
                 ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
                 ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+                ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
                 sourceStore: 'claude-code',
                 sourceLabel: 'Claude Code',
                 canImportHistory: true,
@@ -752,6 +787,7 @@ export class DeviceNode {
                 ...(s.model ? { model: s.model } : {}),
                 ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
                 ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+                ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
                 sourceStore: s.sourceStore ?? store.id,
                 sourceLabel: s.sourceLabel ?? store.label,
                 canImportHistory: s.canImportHistory ?? true,
@@ -775,6 +811,7 @@ export class DeviceNode {
               ...(s.cwd ? { cwd: s.cwd } : {}),
               ...(s.createdAt !== undefined ? { createdAt: s.createdAt } : {}),
               ...(s.lastAt !== undefined ? { lastAt: s.lastAt } : {}),
+              ...(s.externalState !== undefined ? { externalState: s.externalState } : {}),
               ...(s.sourceStore ? { sourceStore: s.sourceStore } : {}),
               ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
               canImportHistory: s.canImportHistory ?? true,
@@ -977,33 +1014,33 @@ export class DeviceNode {
 
   /** Workspace paths are local policy; the server supplies a path, never an executable. */
   private sessionCwd(candidate: string): string {
-    if (!isAbsolute(candidate) || candidate.includes('\0')) throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required')
-    const cwd = real(candidate)
-    if (dirname(cwd) === cwd || deniedDirs(this.o.homeDir).some(d => within(cwd, real(d)))) throw new ProtocolError('E_FORBIDDEN', 'this directory cannot be used as a workspace')
+    if (candidate === '' || candidate.includes('\0')) throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required')
+    const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
+    if (!isAbsolute(expanded)) throw new ProtocolError('E_VALIDATION', 'an absolute working directory is required')
+    const cwd = real(expanded)
     try { if (!statSync(cwd).isDirectory()) throw new Error('not a directory') }
     catch { throw new ProtocolError('E_VALIDATION', 'working directory does not exist') }
     return cwd
   }
 
   /**
-   * The device account's home directory, canonical. It is the browse anchor (crumbs start here when the target lies
-   * inside it) and the reference the denied directories are derived from.
+   * The device account's home directory, canonical.
    */
   private deviceHome(): string { return real(this.o.homeDir) }
 
   /**
-   * Validate one browsable device directory (workspace round §设备节点): absolute, no `..` segment, an existing
-   * directory, neither the filesystem root nor a denied home (`~/.dsh`, `~/.claude`, `~/.codex`). Returns the realpath,
-   * so every path a caller gets back is canonical and a symlink cannot hide nesting.
+   * Validate one browsable device directory: absolute (or `~`/`~/...`), no `..` segment, and an existing directory.
+   * Returns the canonical realpath so symlinks cannot hide nesting. Allows browsing from the filesystem root `/`
+   * (or Windows drive root) down to any readable directory on the device.
    */
   private browseDir(candidate: string): string {
-    if (candidate === '' || candidate.includes('\0') || !isAbsolute(candidate)) throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required')
+    if (candidate === '' || candidate.includes('\0')) throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required')
+    const expanded = candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\') ? expandTilde(candidate, this.o.homeDir) : candidate
+    if (!isAbsolute(expanded)) throw new ProtocolError('E_VALIDATION', 'an absolute directory path is required')
     // POSIX allows a backslash in a name, so `..` is only a segment where the platform actually separates.
-    const segments = process.platform === 'win32' ? candidate.split(/[\\/]+/) : candidate.split('/')
+    const segments = process.platform === 'win32' ? expanded.split(/[\\/]+/) : expanded.split('/')
     if (segments.includes('..')) throw new ProtocolError('E_VALIDATION', "a directory path must not contain '..'")
-    const target = real(candidate)
-    if (dirname(target) === target) throw new ProtocolError('E_FORBIDDEN', 'the filesystem root cannot be used as a workspace')
-    if (deniedDirs(this.o.homeDir).some(d => within(target, real(d)))) throw new ProtocolError('E_FORBIDDEN', 'this directory cannot be used as a workspace')
+    const target = real(expanded)
     let st
     try { st = statSync(target) } catch { throw new ProtocolError('E_VALIDATION', 'directory does not exist') }
     if (!st.isDirectory()) throw new ProtocolError('E_VALIDATION', 'not a directory')
@@ -1012,11 +1049,10 @@ export class DeviceNode {
 
   /**
    * The directories one level below `target`: a workspace is a directory, so files never participate. Dot
-   * directories are hidden unless asked for, denied homes are never offered, symlinks are listed by the directory they
-   * actually open, and the level is name-sorted case-insensitively and bounded (protocol schema bound).
+   * directories are hidden unless asked for, symlinks are listed by the directory they actually open, and the
+   * level is name-sorted case-insensitively and bounded (protocol schema bound).
    */
   private listWorkspaceDirs(target: string, showHidden: boolean): Array<{ name: string; path: string; hidden?: true }> {
-    const denied = deniedDirs(this.o.homeDir).map(d => real(d))
     let entries: Dirent[]
     try { entries = readdirSync(target, { withFileTypes: true }) } catch { throw new ProtocolError('E_FORBIDDEN', 'this directory is not readable') }
     const dirs: Array<{ name: string; path: string; hidden?: true }> = []
@@ -1027,10 +1063,13 @@ export class DeviceNode {
       // Never emit a row the protocol's field bounds would refuse.
       if (e.name.length > 500 || path.length > 4_096) continue
       let isDir = e.isDirectory()
-      if (!isDir && e.isSymbolicLink()) { try { isDir = statSync(path).isDirectory() } catch { continue } } // broken/cyclic link: not enterable
+      if (!isDir && e.isSymbolicLink()) { try { isDir = statSync(path).isDirectory() } catch { continue } } // broken/cyclic/unreadable link: not enterable
       if (!isDir) continue
-      const resolved = e.isSymbolicLink() ? real(path) : path
-      if (denied.some(d => within(resolved, d))) continue
+      let resolved = path
+      if (e.isSymbolicLink()) {
+        try { resolved = real(path) } catch { continue }
+      }
+      if (resolved.length > 4_096) continue
       dirs.push({ name: e.name, path: resolved, ...(hidden ? { hidden: true as const } : {}) })
     }
     dirs.sort((a, b) => {
@@ -1041,16 +1080,13 @@ export class DeviceNode {
     return dirs.slice(0, WORKSPACE_BROWSE_LIMIT)
   }
 
-  /** Breadcrumb chain, anchor inclusive: from the device home when `target` is inside it, else from the filesystem root. */
+  /** Breadcrumb chain from the filesystem root down to `target`. */
   private workspaceCrumbs(target: string): Array<{ name: string; path: string }> {
-    const home = this.deviceHome()
-    const insideHome = within(target, home)
     const crumbs: Array<{ name: string; path: string }> = []
     let at = target
     for (;;) {
       const name = basename(at)
       crumbs.unshift({ name: name === '' ? at : name, path: at }) // a root has no basename: label it by its path
-      if (insideHome && at === home) break
       const up = dirname(at)
       if (up === at) break
       at = up
@@ -1059,12 +1095,11 @@ export class DeviceNode {
   }
 
   /**
-   * The directory one level up, or absent when there is no browsable one: the filesystem root itself is refused as a
-   * workspace, so a first-level directory reports no parent instead of a link the browser could not follow.
+   * The directory one level up, or absent only at a filesystem root (`/` or Windows drive root).
    */
   private workspaceParent(target: string): string | undefined {
     const up = dirname(target)
-    if (up === target || dirname(up) === up) return undefined
+    if (up === target) return undefined
     return up
   }
 
@@ -1077,22 +1112,123 @@ export class DeviceNode {
   }
 
   // ── lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
+  private discoveryIntervalMs(): number {
+    if (this.o.discoveryIntervalMs !== undefined) return this.o.discoveryIntervalMs
+    return this.o.remoteDiscovery ? 30_000 : 10_000
+  }
+
+  private scheduleDebouncedExternalSync(delayMs = 800): void {
+    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.discoveryIntervalMs() <= 0) return
+    if (this.link.state() !== 'online') return
+    if (this.fsWatchDebounceTimer !== undefined) return
+    this.fsWatchDebounceTimer = setTimeout(() => {
+      this.fsWatchDebounceTimer = undefined
+      void this.syncDiscovered()
+    }, delayMs)
+    this.fsWatchDebounceTimer.unref()
+  }
+
+  private startLocalStoreWatchers(): void {
+    if (this.o.remoteDiscovery || this.o.discovery === undefined || this.o.discovery.autoSync === false || this.discoveryIntervalMs() <= 0) return
+    const d = this.o.discovery
+    const home = d.homeDir ?? this.o.homeDir
+    const dirs = new Set<string>()
+    if (home) {
+      dirs.add(join(home, '.gemini', 'antigravity'))
+      dirs.add(join(home, '.gemini', 'antigravity-cli'))
+    }
+    if (d.codex) dirs.add(d.codex)
+    if (d.codexDesktop) dirs.add(d.codexDesktop)
+    for (const dir of dirs) {
+      if (this.storeWatchers.has(dir) || !existsSync(dir)) continue
+      try {
+        const w = watch(dir, { persistent: false }, (_event, filename) => {
+          const name = typeof filename === 'string' ? filename : ''
+          if (!name || name.includes('conversation_summaries.db') || name.includes('state_') || name.endsWith('.jsonl')) {
+            this.scheduleDebouncedExternalSync(800)
+          }
+        })
+        w.on('error', () => {
+          try { w.close() } catch { /* ignore */ }
+          this.storeWatchers.delete(dir)
+        })
+        this.storeWatchers.set(dir, w)
+      } catch { /* best-effort; interval reconciliation remains active */ }
+    }
+  }
+
+  private reconcileActiveExternalWatchers(): void {
+    const timersEnabled = this.o.discovery !== undefined && this.o.discovery.autoSync !== false && this.discoveryIntervalMs() > 0
+    if (!timersEnabled || this.activeExternalSessions.size === 0) {
+      if (this.activeScanTimer !== undefined) {
+        clearInterval(this.activeScanTimer)
+        this.activeScanTimer = undefined
+      }
+      for (const w of this.activeFileWatchers.values()) {
+        try { w.close() } catch { /* ignore */ }
+      }
+      this.activeFileWatchers.clear()
+      return
+    }
+    if (this.activeScanTimer === undefined) {
+      const fastMs = this.o.remoteDiscovery ? 8_000 : 2_500
+      this.activeScanTimer = setInterval(() => { void this.syncDiscovered() }, fastMs)
+      this.activeScanTimer.unref()
+    }
+    if (this.o.remoteDiscovery) return
+    const wantedFiles = new Set<string>()
+    for (const entry of this.activeExternalSessions.values()) {
+      if (entry.file && existsSync(entry.file)) wantedFiles.add(entry.file)
+    }
+    for (const [f, w] of this.activeFileWatchers) {
+      if (!wantedFiles.has(f)) {
+        try { w.close() } catch { /* ignore */ }
+        this.activeFileWatchers.delete(f)
+      }
+    }
+    for (const f of wantedFiles) {
+      if (this.activeFileWatchers.has(f)) continue
+      try {
+        const w = watch(f, { persistent: false }, () => { this.scheduleDebouncedExternalSync(800) })
+        w.on('error', () => {
+          try { w.close() } catch { /* ignore */ }
+          this.activeFileWatchers.delete(f)
+        })
+        this.activeFileWatchers.set(f, w)
+      } catch { /* fallback to fast reconciliation timer */ }
+    }
+  }
+
+  private stopExternalWatchers(): void {
+    clearInterval(this.scanTimer); this.scanTimer = undefined
+    clearInterval(this.activeScanTimer); this.activeScanTimer = undefined
+    clearTimeout(this.fsWatchDebounceTimer); this.fsWatchDebounceTimer = undefined
+    for (const w of this.storeWatchers.values()) { try { w.close() } catch { /* ignore */ } }
+    this.storeWatchers.clear()
+    for (const w of this.activeFileWatchers.values()) { try { w.close() } catch { /* ignore */ } }
+    this.activeFileWatchers.clear()
+    this.activeExternalSessions.clear()
+  }
+
   async start(): Promise<void> {
     // Reap any orphaned provider process groups left behind by a previous crashed boot (Orca ownership journal).
     await this.ownership.recoverOrphans().then(({ swept }) => {
       if (swept > 0) this.o.log?.('warn', 'reaped orphaned provider process groups from previous boot', { swept })
     }).catch(() => undefined)
     await this.refreshAgents()
-    for (const r of this.recs.values()) if (r.agent.eagerResume) await this.ensureOpen(r)
+    for (const r of this.recs.values()) if (r.agent.eagerResume && !r.meta.worker) await this.ensureOpen(r)
     this.link.start()
-    if (this.o.discovery && this.o.discovery.autoSync !== false && (this.o.discoveryIntervalMs ?? 60_000) > 0) {
-      this.scanTimer = setInterval(() => { void this.syncDiscovered() }, this.o.discoveryIntervalMs ?? 60_000)
+    const interval = this.discoveryIntervalMs()
+    if (this.o.discovery && this.o.discovery.autoSync !== false && interval > 0) {
+      this.scanTimer = setInterval(() => { void this.syncDiscovered() }, interval)
       this.scanTimer.unref()
+      this.startLocalStoreWatchers()
     }
   }
 
   async stop(): Promise<void> {
-    clearInterval(this.scanTimer); clearTimeout(this.leaseTimer)
+    this.stopExternalWatchers()
+    clearTimeout(this.leaseTimer)
     this.localSources.stop()
     await this.terminals.closeAll()
     await this.link.stop()
@@ -1150,9 +1286,10 @@ export class DeviceNode {
 
   private metaOfDiscovered(s: DiscoveredSession): SessionMeta {
     const agentId = this.o.agents.find((a) => a.id === s.engine || a.adapter.kind === s.engine || a.adapter.kind === `acp:${s.engine}`)?.id ?? s.engine
+    const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
     return {
       id: `dev:${agentId}:${s.engineRef}`, agentId, deviceId: this.localId, title: s.title, titleSource: 'engine', ...(s.cwd ? { cwd: s.cwd } : {}), engineRef: s.engineRef,
-      state: 'idle', startedBy: 'device', writes: false, ...(s.lastAt ? { lastAt: s.lastAt } : {}), ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+      state, startedBy: 'device', writes: false, ...(s.lastAt ? { lastAt: s.lastAt } : {}), ...(s.createdAt ? { createdAt: s.createdAt } : {}),
       ...(s.parentEngineRef ? { parentSessionId: `dev:${agentId}:${s.parentEngineRef}` } : {}),
     }
   }
@@ -1164,14 +1301,35 @@ export class DeviceNode {
 
   async syncDiscovered(): Promise<number> {
     if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
+    if (this.syncDiscoveredRunning) {
+      this.syncDiscoveredPending = true
+      return 0
+    }
+    this.syncDiscoveredRunning = true
+    let totalSynced = 0
+    try {
+      do {
+        this.syncDiscoveredPending = false
+        totalSynced += await this.runSyncDiscoveredPass()
+      } while (this.syncDiscoveredPending && this.link.state() === 'online')
+    } finally {
+      this.syncDiscoveredRunning = false
+    }
+    return totalSynced
+  }
+
+  private async runSyncDiscoveredPass(): Promise<number> {
+    if (this.o.discovery === undefined || this.o.discovery.autoSync === false || this.link.state() !== 'online') return 0
     const isBaselineInit = this.o.discovery.includePreexisting !== true && !this.discoveryBaseline.isInitialized()
     const allDiscovered: SessionMeta[] = []
-    const seenKeys = new Set<string>()
-    const collect = (m: SessionMeta): void => {
+    const discoveredByKey = new Map<string, SessionMeta>()
+    const fileByKey = new Map<string, string>()
+    const collect = (m: SessionMeta, file?: string): void => {
       if (!m.engineRef) return
       const key = `${m.agentId}\u0000${m.engineRef}`
-      if (seenKeys.has(key)) return
-      seenKeys.add(key)
+      if (discoveredByKey.has(key)) return
+      discoveredByKey.set(key, m)
+      if (file) fileByKey.set(key, file)
       this.discoveredMetaCache.set(m.id, m)
       allDiscovered.push(m)
     }
@@ -1185,6 +1343,7 @@ export class DeviceNode {
         return 0
       }
       for (const s of remote) {
+        const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
         collect({
           id: `dev:${s.agentId}:${s.engineRef}`,
           agentId: s.agentId,
@@ -1194,7 +1353,7 @@ export class DeviceNode {
           ...(s.cwd ? { cwd: s.cwd } : {}),
           ...(s.model ? { model: s.model } : {}),
           engineRef: s.engineRef,
-          state: 'idle',
+          state,
           startedBy: 'device',
           writes: false,
           ...(s.lastAt ? { lastAt: s.lastAt } : {}),
@@ -1211,6 +1370,7 @@ export class DeviceNode {
           const list = await listCodexStoreSessions({ root, sourceStore: 'codex', sourceLabel: 'Codex', limit: codexLimit }).catch(() => [])
           for (const s of list) {
             if (s.parentEngineRef) continue
+            const state = s.externalState === 'running' ? 'running' : s.externalState === 'waiting_user' ? 'waiting_user' : 'idle'
             collect({
               id: `dev:${codexEntry.id}:${s.engineRef}`,
               agentId: codexEntry.id,
@@ -1220,17 +1380,17 @@ export class DeviceNode {
               ...(s.cwd ? { cwd: s.cwd } : {}),
               ...(s.model ? { model: s.model } : {}),
               engineRef: s.engineRef,
-              state: 'idle',
+              state,
               startedBy: 'device',
               writes: false,
               ...(s.lastAt ? { lastAt: s.lastAt } : {}),
               ...(s.createdAt ? { createdAt: s.createdAt } : {}),
-            })
+            }, s.file || undefined)
           }
         }
       }
       const scanned = this.discover(isBaselineInit ? { maxFiles: 1_000, maxPerAgent: 500 } : { maxPerAgent: 60 })
-      for (const s of scanned) collect(this.metaOfDiscovered(s))
+      for (const s of scanned) collect(this.metaOfDiscovered(s), s.file || undefined)
     }
 
     const ownedRefs = new Set<string>()
@@ -1245,17 +1405,26 @@ export class DeviceNode {
       if (m.engineRef && this.lineage.isKnown(m.engineRef)) ownedRefs.add(m.engineRef)
     }
 
-    const byAgent = new Map<string, { sessions: SessionMeta[]; baselineItems: Array<{ agentId: string; engineRef: string; lastAt?: number; createdAt?: number }> }>()
+    const byAgent = new Map<string, {
+      sessions: SessionMeta[]
+      baselineItems: Array<{ agentId: string; engineRef: string; lastAt?: number; createdAt?: number }>
+      queuedKeys: Set<string>
+    }>()
     const queueForSync = (m: SessionMeta, baselineItem: { agentId: string; engineRef: string; lastAt?: number; createdAt?: number }): void => {
-      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [] }
+      const key = `${m.agentId}\u0000${baselineItem.engineRef}`
+      const bucket = byAgent.get(m.agentId) ?? { sessions: [], baselineItems: [], queuedKeys: new Set<string>() }
+      if (bucket.queuedKeys.has(key)) return
+      bucket.queuedKeys.add(key)
       bucket.sessions.push(m)
       bucket.baselineItems.push(baselineItem)
       byAgent.set(m.agentId, bucket)
     }
 
+    const eligibleKeys = new Set<string>()
     if (this.o.discovery.includePreexisting === true) {
       for (const m of allDiscovered) {
         if (!m.engineRef || ownedRefs.has(m.engineRef)) continue
+        eligibleKeys.add(`${m.agentId}\u0000${m.engineRef}`)
         queueForSync(m, { agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt })
       }
     } else {
@@ -1263,18 +1432,26 @@ export class DeviceNode {
         .filter((m): m is SessionMeta & { engineRef: string } => typeof m.engineRef === 'string' && m.engineRef !== '')
         .map((m) => ({ meta: m, agentId: m.agentId, engineRef: m.engineRef, lastAt: m.lastAt, createdAt: m.createdAt }))
       const result = this.discoveryBaseline.evaluate(evalCandidates, ownedRefs)
-      if (result.initialized) return 0
+      if (result.initialized) {
+        this.reconcileActiveExternalWatchers()
+        return 0
+      }
 
       for (const hit of result.toSync) {
+        eligibleKeys.add(`${hit.agentId}\u0000${hit.engineRef}`)
         queueForSync(hit.meta, { agentId: hit.agentId, engineRef: hit.engineRef, lastAt: hit.lastAt, createdAt: hit.createdAt })
       }
 
       // Also sync incremental external turns for already-imported/adopted idle external sessions when their store file advances.
       const defaultSyncCwd = normalizeImportedCwd(this.o.locations.workspace.path)
       for (const m of allDiscovered) {
-        if (!m.engineRef || m.lastAt === undefined) continue
-        const rec = activeRecByRef.get(`${m.agentId}\u0000${m.engineRef}`)
+        if (!m.engineRef) continue
+        const key = `${m.agentId}\u0000${m.engineRef}`
+        if (this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) !== undefined) eligibleKeys.add(key)
+        if (m.lastAt === undefined) continue
+        const rec = activeRecByRef.get(key)
         if (!rec || rec.meta.startedBy !== 'device' || rec.meta.state !== 'idle' || rec.session?.state() === 'running') continue
+        eligibleKeys.add(key)
         const prevTs = Math.max(rec.meta.lastAt ?? 0, this.discoveryBaseline.syncedLastAt(m.agentId, m.engineRef) ?? 0)
         const betterCwd = m.cwd && !isRootLikeCwd(m.cwd)
           && (!rec.meta.cwd || isRootLikeCwd(rec.meta.cwd) || normalizeImportedCwd(rec.meta.cwd) === defaultSyncCwd)
@@ -1284,6 +1461,7 @@ export class DeviceNode {
           queueForSync(
             {
               ...rec.meta,
+              state: m.state,
               ...(betterCwd ? { cwd: betterCwd } : {}),
               lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt),
               ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
@@ -1294,7 +1472,104 @@ export class DeviceNode {
       }
     }
 
+    // Track active (running/waiting_user) external sessions for fast live tailing & immediate running->idle settlement.
+    const nextActiveByAgent = new Map<string, Array<{
+      key: string
+      entry: { meta: SessionMeta; state: 'running' | 'waiting_user'; lastAt: number; file?: string; fileSize?: number; fileMtimeMs?: number } | null
+    }>>()
+    const recordActiveMutation = (
+      agentId: string,
+      key: string,
+      entry: { meta: SessionMeta; state: 'running' | 'waiting_user'; lastAt: number; file?: string; fileSize?: number; fileMtimeMs?: number } | null,
+    ): void => {
+      const list = nextActiveByAgent.get(agentId) ?? []
+      list.push({ key, entry })
+      nextActiveByAgent.set(agentId, list)
+    }
+
+    const statFileMeta = (file: string | undefined): { size?: number; mtimeMs?: number } => {
+      if (!file || this.o.remoteDiscovery) return {}
+      try {
+        const st = statSync(file)
+        return { size: st.size, mtimeMs: st.mtimeMs }
+      } catch {
+        return {}
+      }
+    }
+
+    for (const m of allDiscovered) {
+      if (!m.engineRef) continue
+      const key = `${m.agentId}\u0000${m.engineRef}`
+      const isRunning = m.state === 'running' || m.state === 'waiting_user'
+      if (!isRunning) continue
+      const rec = activeRecByRef.get(key)
+      if (rec && (rec.meta.startedBy !== 'device' || rec.session?.state() === 'running')) continue
+      if (!eligibleKeys.has(key) && !this.activeExternalSessions.has(key)) continue
+      const file = fileByKey.get(key)
+      const st = statFileMeta(file)
+      const targetMeta: SessionMeta = rec
+        ? {
+            ...rec.meta,
+            state: m.state,
+            lastAt: Math.max(rec.meta.lastAt ?? 0, m.lastAt ?? 0) || Date.now(),
+            ...(m.title && rec.meta.titleSource !== 'user' ? { title: m.title } : {}),
+          }
+        : m
+      const nextEntry = {
+        meta: targetMeta,
+        state: m.state as 'running' | 'waiting_user',
+        lastAt: targetMeta.lastAt ?? Date.now(),
+        ...(file ? { file } : {}),
+        ...(st.size !== undefined ? { fileSize: st.size } : {}),
+        ...(st.mtimeMs !== undefined ? { fileMtimeMs: st.mtimeMs } : {}),
+      }
+      const prev = this.activeExternalSessions.get(key)
+      const changed = !prev
+        || prev.state !== nextEntry.state
+        || nextEntry.lastAt > prev.lastAt
+        || (nextEntry.fileSize !== undefined && nextEntry.fileSize !== prev.fileSize)
+        || (nextEntry.fileMtimeMs !== undefined && nextEntry.fileMtimeMs !== prev.fileMtimeMs)
+      if (changed) {
+        queueForSync(targetMeta, { agentId: m.agentId, engineRef: m.engineRef, lastAt: targetMeta.lastAt, createdAt: targetMeta.createdAt })
+      }
+      recordActiveMutation(m.agentId, key, nextEntry)
+    }
+
+    // Any previously active external session that is now idle (or gone) MUST trigger an immediate sync so the Hub closes its open turn cleanly.
+    for (const [key, prev] of this.activeExternalSessions) {
+      const cur = discoveredByKey.get(key)
+      if (cur && (cur.state === 'running' || cur.state === 'waiting_user')) continue
+      const rec = activeRecByRef.get(key)
+      const settledMeta: SessionMeta = rec
+        ? {
+            ...rec.meta,
+            state: 'idle',
+            lastAt: Math.max(rec.meta.lastAt ?? 0, cur?.lastAt ?? prev.lastAt),
+            ...(cur?.title && rec.meta.titleSource !== 'user' ? { title: cur.title } : {}),
+          }
+        : {
+            ...(cur ?? prev.meta),
+            state: 'idle',
+            lastAt: Math.max(cur?.lastAt ?? 0, prev.lastAt),
+          }
+      const engineRef = settledMeta.engineRef ?? prev.meta.engineRef
+      if (engineRef) {
+        queueForSync(settledMeta, { agentId: settledMeta.agentId, engineRef, lastAt: settledMeta.lastAt, createdAt: settledMeta.createdAt })
+      }
+      recordActiveMutation(settledMeta.agentId, key, null)
+    }
+
     let n = 0
+    const applyActiveMutations = (agentId: string): void => {
+      const mutations = nextActiveByAgent.get(agentId)
+      if (!mutations) return
+      for (const mut of mutations) {
+        if (mut.entry === null) this.activeExternalSessions.delete(mut.key)
+        else this.activeExternalSessions.set(mut.key, mut.entry)
+      }
+      nextActiveByAgent.delete(agentId)
+    }
+
     for (const [agentId, bucket] of byAgent) {
       const paired = bucket.sessions
         .map((s, idx) => ({ s, b: bucket.baselineItems[idx]! }))
@@ -1310,22 +1585,33 @@ export class DeviceNode {
         if (this.o.discovery.includePreexisting !== true) {
           this.discoveryBaseline.commitSynced(paired.map((x) => x.b))
         }
+        applyActiveMutations(agentId)
         n += sorted.length
       } catch { /* retried at the next tick */ }
     }
+    // Apply mutations for agents whose active entries didn't change bytes this tick (no RPC needed).
+    for (const agentId of [...nextActiveByAgent.keys()]) {
+      if (!byAgent.has(agentId)) applyActiveMutations(agentId)
+    }
+    this.reconcileActiveExternalWatchers()
     return n
   }
 
   // ── sessions ────────────────────────────────────────────────────────────────────────────────────────────────────
   private persist(): void { writeFileAtomic(this.sessionsFile, JSON.stringify({ version: 1, sessions: [...this.recs.values()].map(persistedShape) })) }
-  private restoreSessions(): void {
+  private restoreSessions(): Rec[] {
     const raw = readJsonFile(this.sessionsFile) as { sessions?: Array<ReturnType<typeof persistedShape>> } | undefined
+    const added: Rec[] = []
     for (const p of raw?.sessions ?? []) {
+      if (this.recs.has(p.id)) continue
       const agent = this.o.agents.find((a) => a.id === p.agentId)
       if (agent === undefined || p.state === 'archived') continue
       if (agent.kind === 'super' && [...this.recs.values()].some(r => r.agent.id === agent.id)) continue
-      this.recs.set(p.id, this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent))
+      const r = this.newRec({ id: p.id, agentId: p.agentId, title: p.title, titleSource: p.titleSource ?? 'default', ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.engineRef ? { engineRef: p.engineRef } : {}), state: 'idle', startedBy: p.startedBy, writes: p.writes, noProject:p.noProject??false, permissionMode: p.permissionMode ?? (p.writes ? 'write' : 'read'), ...(typeof p.planMode === 'boolean' ? { planMode: p.planMode } : {}), ...(cleanModeId(p.modeId) ? { modeId: cleanModeId(p.modeId) } : {}), ...(p.lastAt ? { lastAt: p.lastAt } : {}), ...(p.worker ? { worker: true } : {}) }, agent)
+      this.recs.set(p.id, r)
+      added.push(r)
     }
+    return added
   }
   private newRec(meta: SessionMeta, agent: AgentEntry): Rec {
     return { meta, agent, session: undefined, queue: new SessionQueue(), node: new DraftEmitter(meta.id), capture: undefined, off: undefined }
@@ -1397,7 +1683,18 @@ export class DeviceNode {
     this.maybePresence()
   }
 
-  private async ensureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
+  private ensureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
+    if (r.session !== undefined && r.session.state() !== 'closed') return Promise.resolve(r.session)
+    const inflight = this.openingSessions.get(r.meta.id)
+    if (inflight) return inflight
+    const p = this.doEnsureOpen(r, openMode).finally(() => {
+      if (this.openingSessions.get(r.meta.id) === p) this.openingSessions.delete(r.meta.id)
+    })
+    this.openingSessions.set(r.meta.id, p)
+    return p
+  }
+
+  private async doEnsureOpen(r: Rec, openMode?: 'new' | 'resume' | 'attach'): Promise<AdapterSession> {
     if (r.session !== undefined && r.session.state() !== 'closed') return r.session
     // If resuming a Codex Desktop thread (~/.codex) while the CLI runs on a separate CODEX_HOME (e.g. ~/.codex-gw),
     // ensure the rollout + SQLite row exist in the CLI's home before `thread/resume`.
@@ -1604,6 +1901,7 @@ export class DeviceNode {
           watcher.sawModeChanged = true
           if (planMode !== undefined) watcher.planMode = planMode
           if (mid !== undefined) watcher.modeId = mid
+          if (perm !== undefined) watcher.permissionMode = perm
         }
         let changed = false
         if (planMode !== undefined && r.meta.planMode !== planMode) { r.meta.planMode = planMode; changed = true }
@@ -1931,7 +2229,7 @@ export class DeviceNode {
         if (p.permissionMode !== undefined) cfgOpts.permissionMode = nextPermission
         if (p.planMode !== undefined) cfgOpts.planMode = p.planMode
         if (p.modeId !== undefined) cfgOpts.modeId = p.modeId
-        const watcher: { sawModeChanged: boolean; planMode?: boolean; modeId?: string } = { sawModeChanged: false }
+        const watcher: { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' } = { sawModeChanged: false }
         this.activeModeWatchers.set(r.meta.id, watcher)
         let cfgRes: ConfigureSessionResult | undefined
         try {
@@ -1939,16 +2237,18 @@ export class DeviceNode {
         } finally {
           this.activeModeWatchers.delete(r.meta.id)
         }
-        const permChanged = nextPermission !== oldPermission
-        const acceptedInPlace = cfgRes?.hotSwitched !== false && (!permChanged || cfgRes?.hotSwitched === true)
+        const resolvedPermission = p.permissionMode !== undefined ? nextPermission : (watcher.permissionMode ?? nextPermission)
+        const permChanged = resolvedPermission !== oldPermission
+        const explicitPermChanged = p.permissionMode !== undefined && nextPermission !== oldPermission
+        const acceptedInPlace = cfgRes?.hotSwitched !== false && (!explicitPermChanged || cfgRes?.hotSwitched === true)
         if (acceptedInPlace) {
-          const writes = permChanged ? nextPermission !== 'read' : r.meta.writes
+          const writes = permChanged ? resolvedPermission !== 'read' : r.meta.writes
           if (permChanged) {
             this.leases.releaseBySession(r.meta.id)
             if (writes) this.leases.acquire(nextCwd, r.meta.id)
-            this.rememberWorkspace(nextCwd, nextPermission)
+            if (p.permissionMode !== undefined) this.rememberWorkspace(nextCwd, resolvedPermission)
           }
-          const nextMeta: SessionMeta = { ...r.meta, permissionMode: nextPermission, writes }
+          const nextMeta: SessionMeta = { ...r.meta, permissionMode: resolvedPermission, writes }
           delete nextMeta.model; delete nextMeta.effort; delete nextMeta.planMode; delete nextMeta.modeId
           if (nextModel !== undefined) nextMeta.model = nextModel
           if (nextEffort !== undefined) nextMeta.effort = nextEffort
@@ -1973,22 +2273,26 @@ export class DeviceNode {
               kind: 'mode_changed',
               ...(resolvedPlanMode !== undefined ? { planMode: resolvedPlanMode } : {}),
               ...(resolvedModeId !== undefined ? { modeId: resolvedModeId } : {}),
-              ...(permChanged ? { permissionMode: nextPermission } : {}),
+              ...(permChanged ? { permissionMode: resolvedPermission } : {}),
             })
           }
           return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
         }
       }
       const old = { ...r.meta }
-      const writes = nextPermission !== 'read'
+      const impliedReopenTier = p.permissionMode === undefined && nextPlanMode !== true && nextModeId !== undefined
+        ? (tierForNativeMode(r.agent.kind, nextModeId) ?? tierForNativeMode(r.agent.adapter.kind, nextModeId))
+        : undefined
+      const reopenPermission = impliedReopenTier ?? nextPermission
+      const writes = reopenPermission !== 'read'
       this.leases.releaseBySession(r.meta.id)
       if (writes) this.leases.acquire(nextCwd, r.meta.id)
-      const watcher = { sawModeChanged: false }
+      const watcher: { sawModeChanged: boolean; planMode?: boolean; modeId?: string; permissionMode?: 'read' | 'write' | 'full' } = { sawModeChanged: false }
       this.activeModeWatchers.set(r.meta.id, watcher)
       try {
         r.off?.(); await r.session?.close(); r.session = undefined
         // Clearing a model/effort/mode REMOVES the key: a frame carries JSON, and an explicit `undefined` is not JSON.
-        const nextMeta: SessionMeta = { ...r.meta, permissionMode: nextPermission, writes, cwd: nextCwd, noProject: nextNoProject }
+        const nextMeta: SessionMeta = { ...r.meta, permissionMode: reopenPermission, writes, cwd: nextCwd, noProject: nextNoProject }
         delete nextMeta.model
         delete nextMeta.effort
         delete nextMeta.planMode
@@ -2010,14 +2314,14 @@ export class DeviceNode {
       if (!writes) this.leases.releaseBySession(r.meta.id)
       this.applied.set(r.meta.agentId, { ...(nextModel !== undefined ? { model: nextModel } : {}), ...(nextEffort !== undefined ? { effort: nextEffort } : {}) })
       this.catalogCache.delete(r.meta.agentId)
-      if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, nextPermission)
+      if (p.permissionMode !== undefined || nextCwd !== oldCwd) this.rememberWorkspace(nextCwd, reopenPermission)
       this.persist()
-      if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || nextPermission !== oldPermission)) {
+      if (!watcher.sawModeChanged && (r.meta.planMode !== prevPlanMode || r.meta.modeId !== prevModeId || reopenPermission !== oldPermission)) {
         this.nodeEvent(r, {
           kind: 'mode_changed',
           ...(r.meta.planMode !== undefined ? { planMode: r.meta.planMode } : {}),
           ...(r.meta.modeId !== undefined ? { modeId: r.meta.modeId } : {}),
-          ...(nextPermission !== oldPermission ? { permissionMode: nextPermission } : {}),
+          ...(reopenPermission !== oldPermission ? { permissionMode: reopenPermission } : {}),
         })
       }
       return { session: r.meta, ...(r.meta.engineRef ? { engineRef: r.meta.engineRef } : {}) }
@@ -2153,7 +2457,10 @@ export class DeviceNode {
         if (!within(cwd, parent)) throw new ProtocolError('E_FORBIDDEN', 'the folder must be inside its parent directory')
         if (existsSync(cwd)) {
           if (!statSync(cwd).isDirectory()) throw new ProtocolError('E_VALIDATION', 'a file with that name already exists')
-        } else mkdirSync(cwd, { mode: 0o700 })
+        } else {
+          try { mkdirSync(cwd, { mode: 0o700 }) }
+          catch (err) { throw new ProtocolError('E_FORBIDDEN', err instanceof Error ? err.message : 'cannot create directory') }
+        }
         this.rememberWorkspace(cwd, this.workspace.permissionMode)
         return { cwd }
       }

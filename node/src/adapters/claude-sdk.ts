@@ -34,6 +34,8 @@ import {
   classifyFailure,
   classifyTool,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+  isNativePermissionMode,
+  tierForNativeMode,
   type InputOrigin,
   type SessionEventDraft,
   type SlashCommandDecl,
@@ -47,6 +49,7 @@ import { spawnSupervisedProcess, type SupervisedProcess } from '../runtime/super
 import type { OwnershipHandle, ProviderOwnershipJournal } from '../runtime/ownership-journal.ts'
 import type { AdapterSession, AdapterSessionState, AnswerInput, CommandListResult, ExecuteCommandOptions, ExecuteCommandResult, LaunchSpec, LocalAttachment, ModelInfo, OpenOptions, PermissionTier, SubagentListOutcome } from './types.ts'
 import { stripLocalAttachments } from '../attachments.ts'
+import { clampChars } from '../link/sanitize.ts'
 
 const CLAUDE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
@@ -356,6 +359,10 @@ export class ClaudeSdkSession implements AdapterSession {
         ? (opts.modeId as ClaudePermissionMode)
         : mapPermissionTierToClaudeMode(this.mode)
     this.modeId = permMode
+    if (!this.planMode) {
+      const impliedTier = tierForNativeMode('claude', permMode)
+      if (impliedTier !== undefined) this.mode = impliedTier
+    }
     this.lastNonPlanModeId = permMode !== 'plan'
       ? permMode
       : (this.mode === 'read' ? 'default' : mapPermissionTierToClaudeMode(this.mode))
@@ -403,7 +410,9 @@ export class ClaudeSdkSession implements AdapterSession {
       permissionMode: permMode,
       settingSources: ['user', 'project', 'local'],
       skills: 'all',
-      ...(permMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
+      // Enables `bypassPermissions` as an available target for live `setPermissionMode()` switches
+      // without activating it until `permissionMode` is explicitly `bypassPermissions`.
+      allowDangerouslySkipPermissions: true,
       ...(opts.model && opts.model !== 'default' ? { model: opts.model } : {}),
       ...(opts.effort ? { effort: opts.effort as ClaudeSdkOptions['effort'] } : {}),
       ...(opts.engineRef ? { resume: opts.engineRef } : {}),
@@ -453,27 +462,29 @@ export class ClaudeSdkSession implements AdapterSession {
       }
     }
 
+    const callId = typeof ctx.toolUseID === 'string' && ctx.toolUseID !== '' ? ctx.toolUseID.slice(0, 200) : undefined
     if (isQuestion && parsedQuestions) {
       this.emitter.emit({
         kind: 'app_request',
         requestId,
         type: 'claude/AskUserQuestion',
         requestKind: 'question',
-        callId: ctx.toolUseID,
-        action: parsedQuestions[0]?.text ?? 'AskUserQuestion',
+        ...(callId ? { callId } : {}),
+        action: clampChars(parsedQuestions[0]?.text ?? 'AskUserQuestion', 2_000),
         questions: parsedQuestions,
       }, path)
     } else {
       const hasSuggestions = Array.isArray(ctx.suggestions) && ctx.suggestions.length > 0
       const sem = classifyTool(toolName, input)
-      const detail = ctx.decisionReason ?? sem.target ?? (Object.keys(input).length > 0 ? boundText(JSON.stringify(input), 2_000, { mode: 'head' }).text : undefined)
+      const rawDetail = ctx.decisionReason ?? sem.target ?? (Object.keys(input).length > 0 ? boundText(JSON.stringify(input), 2_000, { mode: 'head' }).text : undefined)
+      const detail = rawDetail ? clampChars(rawDetail, 2_000) : undefined
       this.emitter.emit({
         kind: 'app_request',
         requestId,
         type: 'claude.can_use_tool',
         requestKind: 'approval',
-        callId: ctx.toolUseID,
-        action: toolName,
+        ...(callId ? { callId } : {}),
+        action: clampChars(toolName, 2_000),
         ...(detail ? { detail } : {}),
         optionsSource: 'synthesized',
         options: [
@@ -606,7 +617,9 @@ export class ClaudeSdkSession implements AdapterSession {
           if (perm !== this.modeId || nextPlan !== this.planMode) {
             this.modeId = perm
             this.planMode = nextPlan
-            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+            const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
+            if (tier !== undefined) this.mode = tier
+            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm, ...(tier !== undefined ? { permissionMode: tier } : {}) })
           }
         }
       } else if (sub === 'status') {
@@ -618,7 +631,9 @@ export class ClaudeSdkSession implements AdapterSession {
           if (perm !== this.modeId || nextPlan !== this.planMode) {
             this.modeId = perm
             this.planMode = nextPlan
-            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm })
+            const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
+            if (tier !== undefined) this.mode = tier
+            this.emitter.emit({ kind: 'mode_changed', planMode: nextPlan, modeId: perm, ...(tier !== undefined ? { permissionMode: tier } : {}) })
           }
         }
       } else if (sub === 'local_command_output') {
@@ -637,7 +652,7 @@ export class ClaudeSdkSession implements AdapterSession {
         }
         this.activeTaskIds.add(taskId)
         const toolUseId = typeof msg['tool_use_id'] === 'string' && msg['tool_use_id'] !== '' ? msg['tool_use_id'] : undefined
-        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? msg['description'].trim() : undefined
+        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? clampChars(msg['description'].trim(), 2_000) : undefined
         const childId = classified.isSubagent ? (toolUseId ?? taskId) : undefined
         if (classified.isSubagent && childId !== undefined) {
           const parentOwnerId = path.length > 0 ? path[path.length - 1]! : this.sessionId
@@ -655,7 +670,7 @@ export class ClaudeSdkSession implements AdapterSession {
           kind: 'task_started',
           taskId,
           taskType: classified.taskType,
-          ...(classified.nativeType !== undefined ? { nativeType: classified.nativeType } : {}),
+          ...(classified.nativeType !== undefined ? { nativeType: clampChars(classified.nativeType, 100) } : {}),
           ...(description !== undefined ? { description } : {}),
           ...(toolUseId !== undefined ? { toolCallId: toolUseId } : {}),
           ...(childId !== undefined ? { childSessionId: childId } : {}),
@@ -664,7 +679,7 @@ export class ClaudeSdkSession implements AdapterSession {
       } else if (sub === 'task_progress' && typeof msg['task_id'] === 'string') {
         const taskId = msg['task_id']
         if (this.excludedTaskIds.has(taskId)) return
-        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? msg['description'].trim() : undefined
+        const description = typeof msg['description'] === 'string' && msg['description'].trim() !== '' ? clampChars(msg['description'].trim(), 2_000) : undefined
         this.emitter.emit({
           kind: 'task_updated',
           taskId,
@@ -704,7 +719,7 @@ export class ClaudeSdkSession implements AdapterSession {
         ? { kind: 'completed' as const }
         : aborted
           ? { kind: 'aborted' as const }
-          : { kind: 'failed' as const, failure: classifyFailure(errText), reason: errText || sub || 'Claude turn failed' }
+          : { kind: 'failed' as const, failure: classifyFailure(errText), reason: clampChars(errText || sub || 'Claude turn failed', 8_000) }
       this.running = false
       this.emitter.emit({ kind: 'turn_ended', outcome })
       this.notifyIdle()
@@ -853,26 +868,36 @@ export class ClaudeSdkSession implements AdapterSession {
 
   /** Live permission tier switching without restarting the process. */
   async setPermissionTier(tier: PermissionTier): Promise<void> {
+    const prevMode = this.mode
     this.mode = tier
     if (tier !== 'read') this.lastNonPlanModeId = mapPermissionTierToClaudeMode(tier)
-    if (this.planMode) return
+    if (tier === 'read') {
+      await this.setPlanMode(true)
+      return
+    }
+    // Switching an explicit read-only session to write/full exits plan mode; an already-writable session that was
+    // toggled into plan mode keeps plan mode until explicitly left.
+    if (this.planMode && prevMode !== 'read') return
     const target = mapPermissionTierToClaudeMode(tier)
-    this.modeId = target
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(target)
     }
+    this.planMode = false
+    this.modeId = target
     this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId: target, permissionMode: tier })
   }
 
   /** Live plan mode toggle without dropping the session or write lease. */
   async setPlanMode(enabled: boolean): Promise<void> {
-    this.planMode = enabled
     const target: ClaudePermissionMode = enabled ? 'plan' : this.lastNonPlanModeId
-    this.modeId = target
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(target)
     }
-    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target })
+    this.planMode = enabled
+    this.modeId = target
+    const tier = enabled ? undefined : tierForNativeMode('claude', target)
+    if (tier !== undefined) this.mode = tier
+    this.emitter.emit({ kind: 'mode_changed', planMode: enabled, modeId: target, ...(tier !== undefined ? { permissionMode: tier } : {}) })
   }
 
   /** Live Claude permissionMode switch by mode id (`plan`, `acceptEdits`, `default`, `bypassPermissions`, ...). */
@@ -885,13 +910,19 @@ export class ClaudeSdkSession implements AdapterSession {
       await this.setPlanMode(false)
       return
     }
-    this.planMode = false
-    this.modeId = modeId
-    this.lastNonPlanModeId = modeId as ClaudePermissionMode
+    if (!isNativePermissionMode('claude', modeId) && modeId !== 'dontAsk' && modeId !== 'auto') {
+      this.emitter.emit({ kind: 'notice', tone: 'warn', code: 'E_CLAUDE_MODE_UNKNOWN', text: `Claude Code has no permission mode "${modeId}"; keeping ${this.modeId}.` })
+      return
+    }
     if (this.queryHandle && !this.dead && typeof this.queryHandle.setPermissionMode === 'function') {
       await this.queryHandle.setPermissionMode(modeId as ClaudePermissionMode)
     }
-    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId })
+    this.planMode = false
+    this.modeId = modeId
+    this.lastNonPlanModeId = modeId as ClaudePermissionMode
+    const tier = tierForNativeMode('claude', modeId)
+    if (tier !== undefined) this.mode = tier
+    this.emitter.emit({ kind: 'mode_changed', planMode: false, modeId, ...(tier !== undefined ? { permissionMode: tier } : {}) })
   }
 
   /** Live reasoning effort switch via `applyFlagSettings({ effortLevel })`. */
@@ -946,9 +977,12 @@ export class ClaudeSdkSession implements AdapterSession {
     if (typeof initRes?.current_permission_mode === 'string' && initRes.current_permission_mode !== '') {
       const perm = initRes.current_permission_mode
       const nextPlan = perm === 'plan'
+      if (!nextPlan) this.lastNonPlanModeId = perm as ClaudePermissionMode
       if (perm !== this.modeId || nextPlan !== this.planMode) {
         this.modeId = perm
         this.planMode = nextPlan
+        const tier = nextPlan ? undefined : tierForNativeMode('claude', perm)
+        if (tier !== undefined) this.mode = tier
       }
     }
     this.rebuildCommands(true)
@@ -1086,10 +1120,10 @@ export class ClaudeSdkSession implements AdapterSession {
         kind: 'turn_ended',
         outcome: code === 0
           ? { kind: 'completed' }
-          : { kind: 'failed', failure: 'runtime_exited', reason: reason ?? 'Claude exited' },
+          : { kind: 'failed', failure: 'runtime_exited', reason: clampChars(reason ?? 'Claude exited', 8_000) },
       })
     }
-    this.emitter.emit({ kind: 'exited', code, ...(reason ? { reason } : {}) })
+    this.emitter.emit({ kind: 'exited', code, ...(reason ? { reason: clampChars(reason, 2_000) } : {}) })
     this.ownershipHandle?.remove()
     this.ownershipHandle = undefined
     this.notifyIdle()

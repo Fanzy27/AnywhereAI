@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { boundText, canonicalizeToolStart, classifyFailure, DEFAULT_TOOL_OUTPUT_MAX_BYTES, deriveDiffs, type AgentCapabilities, type AgentModeDecl, type CommandScope, type InputOrigin, type SessionEventDraft, type SlashCommandDecl } from '@anywhereai/protocol'
 import { findExecutable, probeVersion } from './env.ts'
 import { DraftEmitter } from './emitter.ts'
+import { clampChars } from '../link/sanitize.ts'
 import { CodexStreamProjection } from './codex-stream.ts'
 import type { JsonRpcPeer } from './jsonrpc.ts'
 import { CodexSharedServerPool, type PooledCodexServer } from './codex-pool.ts'
@@ -1457,9 +1458,9 @@ class CodexHost {
       if (natives.includes('denied')) t.rejectWithReason.add(requestId)
       t.emit({
         kind: 'app_request', requestId, type: method, requestKind: 'approval',
-        action: String(p?.reason ?? command ?? p?.grantRoot ?? `The agent asks for approval${kind}`).slice(0, 2_000),
-        detail: [command, p?.cwd, p?.reason, p?.grantRoot, method === PERMISSIONS ? JSON.stringify(requested) : undefined, JSON.stringify(p?.changes ?? p?.patch ?? '')].filter((x) => Boolean(x) && x !== '""').join('\n').slice(0, 4_000),
-        ...(callId ? { callId } : {}),
+        action: clampChars(String(p?.reason ?? command ?? p?.grantRoot ?? `The agent asks for approval${kind}`), 2_000),
+        detail: clampChars([command, p?.cwd, p?.reason, p?.grantRoot, method === PERMISSIONS ? JSON.stringify(requested) : undefined, JSON.stringify(p?.changes ?? p?.patch ?? '')].filter((x) => Boolean(x) && x !== '""').join('\n'), 2_000),
+        ...(callId ? { callId: callId.slice(0, 200) } : {}),
         options: natives.map((d) => ({ id: d, kind: kindOfDecision(d), name: d, nativeKind: d })),
         optionsSource: declared !== undefined ? 'native' : 'synthesized',
       })

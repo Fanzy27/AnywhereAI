@@ -889,6 +889,8 @@ export interface SessionGrepOpts {
   excludeAgents?: string[] | undefined
   /** If true, exclude worker sessions even when `session` is explicitly provided. */
   excludeWorkers?: boolean | undefined
+  /** Include archived sessions during cross-session grep (default false: archived sessions are excluded unless `session` is explicitly named). */
+  includeArchived?: boolean | undefined
   /** Byte budget for `matches` array so cursor pagination never skips entries under capResult. */
   pageBudgetBytes?: number | undefined
 }
@@ -996,6 +998,7 @@ export async function sessionGrep(db: Db, opts: SessionGrepOpts): Promise<Record
     if (opts.excludeWorkers === true) where.push(`s.worker = false`)
   } else {
     where.push(`s.worker = false`)
+    if (opts.includeArchived !== true) where.push(`s.state <> 'archived'`)
   }
   if (opts.excludeAgents && opts.excludeAgents.length > 0) {
     args.push(opts.excludeAgents)

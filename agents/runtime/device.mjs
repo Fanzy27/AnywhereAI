@@ -21,11 +21,17 @@ const issuedSecrets = [process.env.AA_MODEL_API_KEY, process.env.DEEPSEEK_API_KE
 // Structured status only: never relay third-party logs containing request bodies or credentials.
 child.stdout.on('data', () => {})
 child.stderr.on('data', bytes => {
-  // The host's own structured error lines (payload-free diagnostics) are forwarded; third-party log bodies stay dropped.
+  // The host's own structured error/warn lines (payload-free diagnostics) are forwarded; third-party log bodies stay dropped.
   for (const line of String(bytes).split('\n')) {
     const text = line.trim()
     if (text === '') continue
-    try { const record = JSON.parse(text); if (record && record.level === 'error' && typeof record.code === 'string') console.log(JSON.stringify(record)) } catch { /* not ours: drop */ }
+    try {
+      const record = JSON.parse(text)
+      if (record && (record.level === 'error' || record.level === 'warn') && typeof record.code === 'string') {
+        const serialized = JSON.stringify(record)
+        if (!issuedSecrets.some(secret => serialized.includes(secret))) console.log(serialized)
+      }
+    } catch { /* not ours: drop */ }
   }
 })
 const provider = providerConfig()
@@ -43,7 +49,9 @@ const observeVault = params => node.link.request('core.vault.observe', params)
 const catalog = { models: (provider.plugin?.config?.models??[{id:model,name:model}]).map(m=>({id:String(m.id),name:String(m.name??m.id)})), model }
 adapter = createDshAdapter({channel,DraftEmitter,model,role:process.env.AA_DSH_ROLE === 'agent' ? 'agent' : 'chief',forkSupported:process.env.AA_DSH_ROLE === 'agent',observeVault,catalog})
 // Every non-Chief Bot is its own DSH agent: one adapter pinned to that Bot id over the same host process.
-const serverBotAgent = ({ id, name, model: botModel }) => ({ id, name, kind: 'server-bot', ...(botModel ? { model: botModel } : {}), adapter: createDshAdapter({ channel, DraftEmitter, model: botModel || model, role: 'chief', fixedBotId: id, forkSupported: false, observeVault, catalog }) })
+// Enable eagerResume so permanent Project Bot sessions restore their event observer on startup and background wakes
+// never overflow the 512-frame `unrouted` buffer before the user opens the session.
+const serverBotAgent = ({ id, name, model: botModel }) => ({ id, name, kind: 'server-bot', eagerResume: true, ...(botModel ? { model: botModel } : {}), adapter: createDshAdapter({ channel, DraftEmitter, model: botModel || model, role: 'chief', fixedBotId: id, forkSupported: false, observeVault, catalog }) })
 // The hub's `node.bot.create` path: DS-Bot creates (and persists) the Bot, the host pins the platform
 // tools on it and answers with its identity; the node declares that identity as a `server-bot` agent.
 // A create in flight is held out of the runtime-state mirror: node.bot.create declares it itself, so

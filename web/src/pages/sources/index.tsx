@@ -17,7 +17,7 @@ import {
   type SourceEvent,
   type SourceSubject,
 } from '../../lib/api/sources'
-import { Button, EmptyState, Overlay, ConfirmDialog, cx } from '../../ui'
+import { AutoGrowTextarea, Button, EmptyState, Overlay, ConfirmDialog, SelectField, cx } from '../../ui'
 import { displayLabel } from '../../lib/labels'
 import { copyText } from '../../lib/clipboard'
 import { SourceAnalysis } from '../../features/extraction/ExtractionAnalysis'
@@ -744,28 +744,29 @@ function SourceDetails({
 
           {placement === 'local_device' && (
             <div className="sources-provider-panel">
-              <label className="sources-field">
-                {t('sources.weflow.deviceLabel')}
-                <select
-                  className="input"
+              <div className="sources-field">
+                <span>{t('sources.weflow.deviceLabel')}</span>
+                <SelectField
                   value={selectedDeviceId}
-                  onChange={(e) => {
-                    const nextDev = e.target.value
+                  ariaLabel={t('sources.weflow.deviceLabel')}
+                  sheetTitle={t('sources.weflow.deviceLabel')}
+                  options={[
+                    { value: '', label: '—' },
+                    ...devices.map((d) => ({
+                      value: d.id,
+                      label: d.name,
+                      meta: t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline'),
+                    })),
+                  ]}
+                  onChange={(nextDev) => {
                     setSelectedDeviceId(nextDev)
                     void run(async () => {
                       await sourcesApi.patch(source.id, { deviceId: nextDev || null })
                       await onChanged()
                     })
                   }}
-                >
-                  <option value="">—</option>
-                  {devices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name} ({t(d.online ? 'sources.weflow.deviceOnline' : 'sources.weflow.deviceOffline')})
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
               <details className="sources-collapse">
                 <summary>{t('sources.weflow.cliFallbackTitle')}</summary>
                 <code className="sources-cmd">{t('sources.weflow.cliFallbackCmd')}</code>
@@ -824,16 +825,17 @@ function SourceDetails({
             <h3>{t('sources.import')}</h3>
             <p>{t('sources.importScopeHint')}</p>
             <div className="sources-file-select">
-              <select
-                className="input"
-                aria-label={t('sources.format')}
+              <SelectField
+                ariaLabel={t('sources.format')}
+                sheetTitle={t('sources.format')}
                 value={format}
-                onChange={(e) => setFormat(e.target.value)}
-              >
-                <option value="chatlab">ChatLab JSON</option>
-                <option value="normalized">{t('sources.normalized')}</option>
-                <option value="text">{t('sources.text')}</option>
-              </select>
+                options={[
+                  { value: 'chatlab', label: 'ChatLab JSON' },
+                  { value: 'normalized', label: t('sources.normalized') },
+                  { value: 'text', label: t('sources.text') },
+                ]}
+                onChange={setFormat}
+              />
               <input
                 type="file"
                 hidden
@@ -860,24 +862,22 @@ function SourceDetails({
               </Button>
             </div>
             {format === 'text' && (
-              <select
-                className="input"
-                aria-label={t('sources.recordTarget')}
+              <SelectField
+                ariaLabel={t('sources.recordTarget')}
+                sheetTitle={t('sources.recordTarget')}
                 value={manualSubject}
-                onChange={(e) => setManualSubject(e.target.value)}
-              >
-                <option value="">{t('sources.chooseTarget')}</option>
-                {targets
-                  .filter((v) => v.enabled)
-                  .map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {displayLabel(v.label)}
-                    </option>
-                  ))}
-              </select>
+                options={[
+                  { value: '', label: t('sources.chooseTarget') },
+                  ...targets
+                    .filter((v) => v.enabled)
+                    .map((v) => ({ value: v.id, label: displayLabel(v.label) })),
+                ]}
+                onChange={setManualSubject}
+              />
             )}
-            <textarea
+            <AutoGrowTextarea
               className="input sources-paste"
+              minRows={3}
               aria-label={t('sources.paste')}
               placeholder={t('sources.paste')}
               value={text}
@@ -944,50 +944,42 @@ function SourceDetails({
               <small>{t('sources.cloudAnalysisHint')}</small>
             </span>
           </label>
-          <label>
-            {t('sources.retention')}
-            <select
-              className="input"
-              value={source.retentionDays}
+          <div className="sources-field">
+            <span>{t('sources.retention')}</span>
+            <SelectField
+              value={String(source.retentionDays)}
               disabled={busy}
-              onChange={(e) =>
+              ariaLabel={t('sources.retention')}
+              sheetTitle={t('sources.retention')}
+              options={[7, 30, 90, 365].map((n) => ({ value: String(n), label: t('sources.days', { n }) }))}
+              onChange={(v) =>
                 void run(async () => {
                   await sourcesApi.patch(source.id, {
-                    retentionDays: Number(e.target.value),
+                    retentionDays: Number(v),
                   })
                   await onChanged()
                 })
               }
-            >
-              {[7, 30, 90, 365].map((n) => (
-                <option key={n} value={n}>
-                  {t('sources.days', { n })}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            {t('sources.silence')}
-            <select
-              className="input"
-              value={source.staleAfterMinutes}
+            />
+          </div>
+          <div className="sources-field">
+            <span>{t('sources.silence')}</span>
+            <SelectField
+              value={String(source.staleAfterMinutes)}
               disabled={busy}
-              onChange={(e) =>
+              ariaLabel={t('sources.silence')}
+              sheetTitle={t('sources.silence')}
+              options={[15, 60, 360, 1440, 10080].map((n) => ({ value: String(n), label: t('sources.minutes', { n }) }))}
+              onChange={(v) =>
                 void run(async () => {
                   await sourcesApi.patch(source.id, {
-                    staleAfterMinutes: Number(e.target.value),
+                    staleAfterMinutes: Number(v),
                   })
                   await onChanged()
                 })
               }
-            >
-              {[15, 60, 360, 1440, 10080].map((n) => (
-                <option key={n} value={n}>
-                  {t('sources.minutes', { n })}
-                </option>
-              ))}
-            </select>
-          </label>
+            />
+          </div>
           <p>{t('sources.retentionHint')}</p>
           <div className="sources-actions">
             <Button

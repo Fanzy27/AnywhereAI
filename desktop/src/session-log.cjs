@@ -47,12 +47,17 @@ function createSessionLog(base) {
         fs.mkdirSync(path.dirname(file), { recursive: true })
         fs.appendFileSync(file, fresh.map((e) => JSON.stringify(e)).join('\n') + '\n', { mode: 0o600 })
       }
-      // Compaction is maintenance, not semantics: keep the newest MAX_LINES lines.
+      // Compaction is maintenance, not semantics: deduplicate and sort by durable `seq` BEFORE keeping the newest
+      // MAX_LINES events so out-of-order backfill/gap-heal appends never evict newer/middle events.
       try {
         const stat = fs.statSync(file)
         if (stat.size > 8 * 1024 * 1024) {
-          const lines = readLines(file)
-          if (lines.length > MAX_LINES) writeAtomic(file, lines.slice(lines.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
+          const bySeq = new Map()
+          for (const e of readLines(file)) bySeq.set(e.seq, e)
+          const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+          if (sorted.length > MAX_LINES) {
+            writeAtomic(file, sorted.slice(sorted.length - MAX_LINES).map((e) => JSON.stringify(e)).join('\n') + '\n')
+          }
         }
       } catch { /* no file yet */ }
       const lastSeq = Math.max(from, ...fresh.map((e) => e.seq))

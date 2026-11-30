@@ -1097,3 +1097,114 @@ test('turn-atomic multi-page import prevents mid-turn running wedge, self-heals 
     dev.handlers.set('node.session.discover', prevDiscover)
   }
 })
+
+test('hub live external session import: preserves running state while inProgress, tails incrementally, and closes cleanly on completion', async () => {
+  const prevImport = dev.handlers.get('node.session.import_history')!
+
+  const liveRef = 'live-app-conv-1'
+  const liveSid = `dev:codex:${liveRef}`
+  const t0 = Date.now() - 5_000
+  let phase: 'running_step1' | 'running_step2' | 'completed_zero_new_lines' | 'turn2_running' = 'running_step1'
+
+  dev.handlers.set('node.session.import_history', (params: Record<string, unknown>) => {
+    const ref = typeof params['engineRef'] === 'string' ? params['engineRef'] : undefined
+    if (ref !== liveRef) return prevImport(params)
+    const sid = typeof params['sessionId'] === 'string' ? params['sessionId'] : liveSid
+    const after = typeof params['afterSourceSeq'] === 'number' ? params['afterSourceSeq'] : -1
+    const all: Array<Record<string, unknown> & { source: { streamId: string; seq: number; index: number } }> = [
+      { kind: 'user_message', input: 'Build mobile layout', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: t0, source: { streamId: `import:${liveRef}`, seq: 0, index: 0 } },
+      { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: t0 + 10, source: { streamId: `import:${liveRef}`, seq: 1, index: 0 } },
+      { kind: 'tool_call_started', callId: 'live-tc-1', tool: 'view_file', toolKind: 'read', sessionId: sid, agentPath: [], receivedAt: t0 + 100, source: { streamId: `import:${liveRef}`, seq: 2, index: 0 } },
+    ]
+    if (phase !== 'running_step1') {
+      all.push(
+        { kind: 'tool_call_ended', callId: 'live-tc-1', result: 'ok', sessionId: sid, agentPath: [], receivedAt: t0 + 500, source: { streamId: `import:${liveRef}`, seq: 3, index: 0 } },
+        { kind: 'text_delta', text: 'Updated layout.', sessionId: sid, agentPath: [], receivedAt: t0 + 900, source: { streamId: `import:${liveRef}`, seq: 4, index: 0 } },
+      )
+    }
+    if (phase === 'completed_zero_new_lines' || phase === 'turn2_running') {
+      all.push(
+        { kind: 'turn_ended', outcome: { kind: 'completed' }, sessionId: sid, agentPath: [], receivedAt: t0 + 900, source: { streamId: `import:${liveRef}`, seq: 4, index: 1 } },
+      )
+    }
+    if (phase === 'turn2_running') {
+      all.push(
+        { kind: 'user_message', input: 'Now polish dark mode', evidence: 'conversation', sessionId: sid, agentPath: [], receivedAt: t0 + 2_000, source: { streamId: `import:${liveRef}`, seq: 5, index: 0 } },
+        { kind: 'turn_started', sessionId: sid, agentPath: [], receivedAt: t0 + 2_010, source: { streamId: `import:${liveRef}`, seq: 6, index: 0 } },
+      )
+    }
+    const filtered = all.filter((e) => e.source.seq > after || (after >= 0 && e.source.seq === after && e.source.index > 0))
+    const inProgress = phase !== 'completed_zero_new_lines'
+    return {
+      title: 'Build mobile layout',
+      cwd: '/tmp/live-proj',
+      events: filtered,
+      nextSourceSeq: filtered.length > 0 ? filtered[filtered.length - 1]!.source.seq : Math.max(0, after),
+      hasMore: false,
+      truncated: false,
+      inProgress,
+      externalState: inProgress ? 'running' : 'idle',
+    }
+  })
+
+  try {
+    // 1. Device auto-sync announces newly created running session -> Hub imports & preserves running state!
+    await dev.rpc('core.sessions.sync', {
+      agentId: 'codex',
+      complete: false,
+      sessions: [{
+        id: liveSid,
+        agentId: 'codex',
+        deviceId: devId,
+        title: 'Build mobile layout',
+        titleSource: 'engine',
+        cwd: '/tmp/live-proj',
+        engineRef: liveRef,
+        state: 'running',
+        startedBy: 'device',
+        writes: false,
+        createdAt: t0,
+        lastAt: t0 + 100,
+      }],
+    })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && ((await env.core.store.getRow(liveSid))?.last_seq ?? 0) < 3) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    const row1 = await env.core.store.getRow(liveSid)
+    assert.equal(row1?.state, 'running', 'actively running external session must show state=running on Hub')
+    assert.equal(row1?.turn_active, true, 'actively running external session must keep turn_active=true')
+    const snap1 = await env.core.store.snapshot(liveSid)
+    assert.equal(snap1.events.some((e) => e.kind === 'turn_ended'), false)
+    assert.equal(snap1.events.some((e) => e.kind === 'tool_call_ended'), false)
+
+    // 2. External app advances mid-turn (still inProgress: true) -> incremental sync appends without closing turn!
+    phase = 'running_step2'
+    const sync2 = await env.core.hub.syncExternalSession(liveSid)
+    assert.equal(sync2.importedEvents, 2)
+    assert.equal(sync2.duplicates, 0)
+    assert.equal(sync2.session.state, 'running')
+    const row2 = await env.core.store.getRow(liveSid)
+    assert.equal(row2?.turn_active, true)
+
+    // 3. External app finishes (inProgress: false, 0 new real lines) -> Hub closes turn & transitions to idle!
+    phase = 'completed_zero_new_lines'
+    const sync3 = await env.core.hub.syncExternalSession(liveSid)
+    assert.equal(sync3.importedEvents, 1)
+    assert.equal(sync3.session.state, 'idle', 'finished external session must transition cleanly to idle')
+    const row3 = await env.core.store.getRow(liveSid)
+    assert.equal(row3?.turn_active, false)
+
+    // 4. Turn 2 starts in external app -> Turn 1's (4, 1) turn_ended is deduped, Turn 2 opens cleanly as running!
+    phase = 'turn2_running'
+    const sync4 = await env.core.hub.syncExternalSession(liveSid)
+    assert.equal(sync4.importedEvents, 2, 'only Turn 2 user_message + turn_started should be accepted')
+    assert.equal(sync4.duplicates, 1, 'Turn 1 synthetic turn_ended at (4, 1) must be deduplicated')
+    assert.equal(sync4.session.state, 'running')
+    const finalSnap = await env.core.store.snapshot(liveSid)
+    assert.equal(finalSnap.events.filter((e) => e.kind === 'turn_started').length, 2)
+    assert.equal(finalSnap.events.filter((e) => e.kind === 'turn_ended').length, 1)
+  } finally {
+    dev.handlers.set('node.session.import_history', prevImport)
+  }
+})

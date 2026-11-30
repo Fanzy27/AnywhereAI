@@ -211,17 +211,70 @@ export function installChrome(): () => void {
   return () => { offFs(); mo.disconnect() }
 }
 
+const backHandlers: Array<() => boolean> = []
+
 /**
- * Android hardware/gesture Back: close an open sheet/dialog first, then go back in history, and only then leave the app.
- * (Without this, Back would exit the app while a bottom sheet is open — breaks "user control and freedom".)
+ * Register a LIFO handler for Android hardware/gesture Back (e.g. phone chat conversation returning to session list).
+ * Return `true` when handled to stop fallback navigation.
+ */
+export function registerBackHandler(handler: () => boolean): () => void {
+  backHandlers.push(handler)
+  return () => {
+    const idx = backHandlers.lastIndexOf(handler)
+    if (idx >= 0) backHandlers.splice(idx, 1)
+  }
+}
+
+/**
+ * Pure structural Back target for phone routes (`null` means we are at the Home root and should minimize the app).
+ * Prevents Android hardware/gesture Back from bouncing back into closed conversations or stale draft URLs via
+ * raw `window.history.back()`.
+ */
+export function resolvePhoneBackHash(hash: string): string | null {
+  const pathOnly = (hash || '').replace(/^#/, '').split('?')[0] ?? ''
+  const segs = pathOnly.split('/').filter(Boolean)
+  const page = segs[0] ?? 'today'
+  const hasSub = segs.length > 1
+  if (page === 'chat') return hasSub ? '#/chat' : '#/today'
+  if (page === 'settings') return hasSub ? '#/settings' : '#/today'
+  if (page === 'calendar' || page === 'sources' || page === 'console') return '#/settings'
+  if (page === 'docs') return hasSub ? '#/docs' : '#/today'
+  if (page === 'inbox') return hasSub ? '#/inbox' : '#/today'
+  if (page === 'today') return null
+  return '#/today'
+}
+
+/** Execute one Android hardware/gesture Back press (dialog -> active screen handler -> structural phone route -> minimize). */
+export function dispatchBackAction(minimize?: () => void): boolean {
+  if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    return true
+  }
+  for (let i = backHandlers.length - 1; i >= 0; i--) {
+    try {
+      if (backHandlers[i]!()) return true
+    } catch { /* isolate handler */ }
+  }
+  if (typeof window !== 'undefined') {
+    const target = resolvePhoneBackHash(window.location.hash)
+    if (target !== null) {
+      window.location.replace(target)
+      return true
+    }
+  }
+  minimize?.()
+  return false
+}
+
+/**
+ * Android hardware/gesture Back: close an open sheet/dialog first, then run the active screen's back action
+ * (e.g. chat conversation -> session list), then structural parent route, and only from Today minimize the app.
  */
 export function installBackButton() {
   const app = cap('App')
   if (!app?.addListener) return
   void app.addListener('backButton', () => {
-    if (document.querySelector('[role="dialog"]')) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); return }
-    if (window.location.hash && !/^#\/(today)?$/.test(window.location.hash) && window.history.length > 1) { window.history.back(); return }
-    void app.minimizeApp?.()
+    dispatchBackAction(() => { void app.minimizeApp?.() })
   })
 }
 

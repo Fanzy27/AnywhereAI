@@ -100,9 +100,19 @@ export function createAgentEventProjector(): AgentEventProjector {
     const L = lane(path)
     const endText = (): void => { if (L.text) { out.push({ t: 'text.end', id: L.text.id, ...base }); L.text = undefined } }
     const settle = (): void => { out.push({ t: 'state', state: pending.size ? 'waiting_user' : running ? 'running' : 'idle', ...base }) }
-    const startTurn = (n?: number): void => {
-      if (running) return
-      turn = n ?? turn + 1; running = true; lanes.clear()
+    const startTurn = (n?: number, explicit = false): void => {
+      if (running) {
+        // `turn_active` is a mid-turn heartbeat and must not double-start; an explicit `turn_started` while
+        // `running === true` indicates a prior `turn_ended` was missing (e.g. crash/gap), so cleanly close the
+        // stale turn before opening the new one instead of dropping `turn_started` and merging hours-apart turns.
+        if (!explicit) return
+        for (const l of lanes.values()) { if (l.text) { out.push({ t: 'text.end', id: l.text.id, ...base }); l.text = undefined } }
+        out.push({ t: 'turn.end', turn, reason: 'done', ...base })
+        running = false
+        lanes.clear()
+      }
+      turn = n !== undefined && n > turn ? n : turn + 1
+      running = true; lanes.clear()
       out.push({ t: 'turn.start', turn, ...base }, { t: 'state', state: 'running', ...base })
     }
 
@@ -118,15 +128,23 @@ export function createAgentEventProjector(): AgentEventProjector {
         out.push({ t: 'user', id: e.inputId ?? e.nativeMessageId ?? `u${String(('seq' in e && e.seq) || e.receivedAt)}`, text: e.input, from, ...(e.origin ? { origin: e.origin } : {}), ...(e.attachments ? { attachments: e.attachments.map((x) => ({ id: x.id, name: x.name, kind: x.kind, ...(x.mediaType !== undefined ? { mediaType: x.mediaType } : {}), ...(x.size !== undefined ? { size: x.size } : {}), ...(x.ref !== undefined ? { ref: x.ref } : {}) })) } : {}), ...base })
         break
       }
-      case 'turn_started': if (root) startTurn(e.turn); break
-      case 'turn_active': if (root) startTurn(); break
+      case 'turn_started': if (root) startTurn(e.turn, true); break
+      case 'turn_active': if (root) startTurn(undefined, false); break
       case 'turn_ended': {
         if (!root) break
         for (const l of lanes.values()) { if (l.text) { out.push({ t: 'text.end', id: l.text.id, ...base }); l.text = undefined } }
         const o = e.outcome
         const reason = o.kind === 'completed' ? 'done' : o.kind === 'aborted' ? 'cancelled' : o.failure === 'input_too_large' ? 'overflow' : 'error'
+        // When `turn_ended` closes an active turn, keep the active turn number so `turn.end.turn === turn.start.turn`
+        // (even if the runtime omitted `turn` on `turn_started` and stamped a higher digest counter on `turn_ended`).
+        // When `turn_ended` arrives orphaned (`!running`), allocate a fresh turn number so it never overwrites a prior
+        // completed turn's timestamp or duration.
+        const endTurn = running
+          ? turn
+          : (e.turn !== undefined && e.turn > turn ? e.turn : turn + 1)
+        if (endTurn > turn) turn = endTurn
         out.push({
-          t: 'turn.end', turn: e.turn ?? turn, reason,
+          t: 'turn.end', turn: endTurn, reason,
           ...(o.kind === 'failed' ? { error: o.reason, failure: { class: o.failure, ...(o.status !== undefined ? { status: o.status } : {}), ...(o.resetsAt ? { resetsAt: o.resetsAt } : {}), ...(o.credential ? { credential: o.credential } : {}) } } : {}),
           ...base,
         })
@@ -188,9 +206,13 @@ export function createAgentEventProjector(): AgentEventProjector {
         const bounded = rawText !== undefined && rawText.length > 131_072 ? boundText(rawText, 131_072, { mode: 'head-tail' }) : undefined
         const text = bounded ? bounded.text : rawText
         const failed = e.result === 'failed' || (e.exitCode !== undefined && e.exitCode !== null && e.exitCode !== 0)
+        const pendingRaw = streamed.get(id)
         streamed.delete(id); outputs.delete(id)
+        const parsedPending = pendingRaw !== undefined ? parseToolInput(pendingRaw) : undefined
         out.push({
-          t: 'tool.update', callId: id, status: failed ? 'failed' : 'done', ...(text !== undefined ? { output: text } : {}),
+          t: 'tool.update', callId: id, status: failed ? 'failed' : 'done',
+          ...(pendingRaw !== undefined ? { inputPartial: false, ...(parsedPending !== undefined ? { input: parsedPending } : {}) } : {}),
+          ...(text !== undefined ? { output: text } : {}),
           ...(bounded?.truncated ? { outputTruncated: true, outputBytes: bounded.originalBytes } : {}),
           ...(e.diff ? { diff: e.diff } : {}), ...(typeof e.exitCode === 'number' ? { exitCode: e.exitCode } : {}), ...base,
         })

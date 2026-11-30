@@ -74,11 +74,15 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
       if (list.length > 0) {
         persistedSeqs.set(keyOf(hub, id), new Set(list.map((e) => e.seq)))
         const m = (meta.value ?? {}) as { lastSeq?: number; beforeSeq?: number | null; hasMoreBefore?: boolean; updatedAt?: number }
+        const clipped = list.length > MAX_CACHED_EVENTS
+        const sliced = clipped ? list.slice(list.length - MAX_CACHED_EVENTS) : list
         return {
-          hub, id, events: list.slice(Math.max(0, list.length - MAX_CACHED_EVENTS)),
-          lastSeq: m.lastSeq ?? (list[list.length - 1]?.seq ?? 0),
-          beforeSeq: m.beforeSeq ?? (list[0]?.seq ?? null),
-          hasMoreBefore: m.hasMoreBefore === true,
+          hub,
+          id,
+          events: sliced,
+          lastSeq: Math.max(m.lastSeq ?? 0, sliced[sliced.length - 1]?.seq ?? 0),
+          beforeSeq: sliced[0]?.seq ?? m.beforeSeq ?? null,
+          hasMoreBefore: m.hasMoreBefore === true || clipped,
           updatedAt: m.updatedAt ?? Date.now(),
         }
       }
@@ -96,6 +100,9 @@ export async function cacheLoad(hub: string, id: string): Promise<CachedSession 
   })
 }
 
+/** Max events per desktop IPC `native.append` batch (must stay <= desktop MAX_EVENTS_PER_CALL=5000). */
+const NATIVE_APPEND_BATCH = 2000
+
 /** Persist the loaded window. Never throws: a cache miss must not break the chat. */
 export async function cacheSave(rec: CachedSession): Promise<void> {
   const native = nativeLog()
@@ -104,9 +111,14 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
       const key = keyOf(rec.hub, rec.id)
       const seen = persistedSeqs.get(key) ?? new Set<number>()
       const fresh = rec.events.filter((e) => !seen.has(e.seq))
-      const appended = fresh.length > 0 ? await native.append(rec.hub, rec.id, fresh) : { ok: true as const, value: { appended: 0, lastSeq: 0 } }
-      if (appended.ok) {
-        for (const e of fresh) seen.add(e.seq)
+      let ok = true
+      for (let i = 0; i < fresh.length; i += NATIVE_APPEND_BATCH) {
+        const batch = fresh.slice(i, i + NATIVE_APPEND_BATCH)
+        const appended = await native.append(rec.hub, rec.id, batch)
+        if (!appended.ok) { ok = false; break }
+        for (const e of batch) seen.add(e.seq)
+      }
+      if (ok) {
         persistedSeqs.set(key, seen)
         await native.setMeta(rec.hub, rec.id, { lastSeq: rec.lastSeq, beforeSeq: rec.beforeSeq, hasMoreBefore: rec.hasMoreBefore, updatedAt: rec.updatedAt })
         memory.set(keyOf(rec.hub, rec.id), rec)
@@ -114,8 +126,14 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
       }
     } catch { /* fall back to IndexedDB */ }
   }
-  const events = rec.events.length > MAX_CACHED_EVENTS ? rec.events.slice(rec.events.length - MAX_CACHED_EVENTS) : rec.events
-  const value: CachedSession = { ...rec, events }
+  const clipped = rec.events.length > MAX_CACHED_EVENTS
+  const events = clipped ? rec.events.slice(rec.events.length - MAX_CACHED_EVENTS) : rec.events
+  const value: CachedSession = {
+    ...rec,
+    events,
+    beforeSeq: events[0]?.seq ?? rec.beforeSeq,
+    hasMoreBefore: rec.hasMoreBefore || clipped,
+  }
   memory.set(keyOf(rec.hub, rec.id), value)
   const db = await open()
   if (!db) return
@@ -127,10 +145,12 @@ export async function cacheSave(rec: CachedSession): Promise<void> {
 }
 
 export async function cacheDrop(hub: string, id: string): Promise<void> {
+  const key = keyOf(hub, id)
+  persistedSeqs.delete(key)
   const native = nativeLog()
   if (native !== undefined) { try { await native.drop(hub, id) } catch { /* best-effort */ } }
-  memory.delete(keyOf(hub, id))
+  memory.delete(key)
   const db = await open()
   if (!db) return
-  try { const tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(keyOf(hub, id)); await txDone(tx) } catch { /* best-effort */ }
+  try { const tx = db.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(key); await txDone(tx) } catch { /* best-effort */ }
 }

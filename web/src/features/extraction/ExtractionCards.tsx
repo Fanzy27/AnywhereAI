@@ -11,7 +11,7 @@ import { ChevronDown } from '../../ui/icons'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
-import { BotAvatar, Button, Card, Check_, Skeleton, cx, isQuietCatAgent } from '../../ui'
+import { AutoGrowTextarea, BotAvatar, Button, Card, Check_, SelectField, Skeleton, cx, isQuietCatAgent } from '../../ui'
 import {
   canAutoAccept, candidateCardsOf, confidenceTier, decideAcceptance, decideCandidate, decideProposal, decideSessionConfirmation,
   diffRows, docPatchPayloadOf, errorCodeOf, failedTaskCandidatesOf, getCandidate, proposalTargetView, retryCandidate, sideEffectTone, shortId, taskCandidatesOf, taskPayloadOf, todoPayloadOf,
@@ -23,6 +23,7 @@ import { isApiError } from '../../lib/api/client'
 import { isPathWithinRoot, normalizeProjectDocPath, pickDeepestProject, tryNormalizeProjectPath } from '../../lib/api/projects'
 import { wireAgentId } from '../../lib/api/mappers'
 import { collectProjectBotIds, isDeviceExecutionAgent } from '../chat/botUi'
+import { permissionEngineOf, permissionView } from '../chat/permissionLabel'
 import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions } from '../live/useLive'
 import { errText } from '../live/errors'
 import { ModelEffortPicker, type ModelEffortValue } from '../ModelEffortPicker'
@@ -313,7 +314,7 @@ export function CandidateCard({ candidate, onChanged, emphasized, selection }: {
       {ignoring ? (
         <div className="ext-ignore">
           <label className="field-label" htmlFor={`ext-reason-${candidate.id}`}>{t('inbox.extract.candidate.ignoreReason')}</label>
-          <textarea id={`ext-reason-${candidate.id}`} className="input ext-reason" rows={2} maxLength={2000}
+          <AutoGrowTextarea id={`ext-reason-${candidate.id}`} className="input ext-reason" minRows={2} maxLength={2000}
             placeholder={t('inbox.extract.candidate.ignoreReasonPlaceholder')}
             value={reason} onChange={(e) => setReason(e.target.value)} />
           <div className="ext-actions">
@@ -396,7 +397,7 @@ export function FailedTaskCandidateCard({ candidate, onChanged, emphasized }: { 
       {ignoring ? (
         <div className="ext-ignore">
           <label className="field-label" htmlFor={`ext-reason-${candidate.id}`}>{t('inbox.extract.candidate.ignoreReason')}</label>
-          <textarea id={`ext-reason-${candidate.id}`} className="input ext-reason" rows={2} maxLength={2000}
+          <AutoGrowTextarea id={`ext-reason-${candidate.id}`} className="input ext-reason" minRows={2} maxLength={2000}
             placeholder={t('inbox.extract.candidate.ignoreReasonPlaceholder')}
             value={reason} onChange={(e) => setReason(e.target.value)} />
           <div className="ext-actions">
@@ -674,14 +675,14 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
               <label className="ext-cli-field">
                 <span className="field-label">{t('projects.inbox.directCliAgent')}</span>
                 {deviceClis.length > 0 ? (
-                  <select
-                    className="select"
+                  <SelectField
                     value={effectiveCliAgentId}
                     disabled={busy !== null}
-                    onChange={(e) => { setOverrideAgentId(e.target.value); setPick({}) }}
-                  >
-                    {deviceClis.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                  </select>
+                    ariaLabel={t('projects.inbox.directCliAgent')}
+                    sheetTitle={t('projects.inbox.directCliAgent')}
+                    options={deviceClis.map((a) => ({ value: a.id, label: a.name }))}
+                    onChange={(v) => { setOverrideAgentId(v); setPick({}) }}
+                  />
                 ) : (
                   <span className="ext-warn" role="status">{t('projects.inbox.noDeviceCli')}</span>
                 )}
@@ -712,7 +713,12 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         )}
         {effectiveMode === 'new' && (view.title || view.permission) && (
           <p className="ext-faint">
-            {view.title ?? ''}{view.title && view.permission ? ' · ' : ''}{view.permission ? t(`inbox.extract.proposal.permission.${view.permission}`) : ''}
+            {view.title ?? ''}{view.title && view.permission ? ' · ' : ''}{view.permission ? (() => {
+              // Same wording as the session list/composer: tier + the native mode the target CLI will run with.
+              const execAgent = liveAgents.data.find((a) => a.id === effectiveAgentForPicker || (effectiveDeviceId && a.id === `${effectiveDeviceId}:${effectiveAgentForPicker}`))
+              const native = permissionView({ engine: permissionEngineOf(execAgent), tier: view.permission }).nativeMode
+              return `${t(`inbox.extract.proposal.permission.${view.permission}`)}${native ? ` · ${native}` : ''}`
+            })() : ''}
           </p>
         )}
         {canPick && !dispatchFail && <ModelEffortPicker idPrefix={`ext-prop-${proposal.id}`} agentId={effectiveAgentForPicker} deviceId={effectiveDeviceId} value={pick} onChange={setPick} disabled={busy !== null} />}
@@ -728,7 +734,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
         </div>
         {showMessage ? (
           <>
-            <textarea className="input ext-message" aria-label={t('inbox.extract.proposal.message')} rows={6} maxLength={8000}
+            <AutoGrowTextarea className="input ext-message" aria-label={t('inbox.extract.proposal.message')} minRows={4} maxLength={8000}
               value={message} onChange={(e) => setMessage(e.target.value)} />
             <p className="ext-faint">{t('inbox.extract.proposal.messageHint')}</p>
             {edited && <p className="ext-warn">{t('inbox.extract.proposal.messageEdited')}</p>}
@@ -783,7 +789,7 @@ export function TaskProposalCard({ proposal, onChanged, onDispatchFailed, emphas
       {!dispatchFail && (
         <div className="ext-note">
           <label className="field-label" htmlFor={`ext-prop-note-${proposal.id}`}>{t(rejecting ? 'inbox.extract.note.rejectLabel' : 'inbox.extract.note.proposalLabel')}</label>
-          <textarea id={`ext-prop-note-${proposal.id}`} className="input ext-reason" rows={2} maxLength={2000}
+          <AutoGrowTextarea id={`ext-prop-note-${proposal.id}`} className="input ext-reason" minRows={2} maxLength={2000}
             placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.proposalPlaceholder')}
             value={note} disabled={busy !== null} onChange={(e) => setNote(e.target.value)} />
         </div>
@@ -861,7 +867,7 @@ export function AcceptanceCard({ acceptance, onChanged, emphasized }: { acceptan
       {error && <p className="ext-error" role="alert">{t('inbox.extract.acceptance.error', { error: errText(t, error) })}</p>}
       <div className="ext-note">
         <label className="field-label" htmlFor={`ext-acc-note-${acceptance.id}`}>{t(rejecting ? 'inbox.extract.acceptance.rejectReason' : 'inbox.extract.note.acceptanceLabel')}</label>
-        <textarea id={`ext-acc-note-${acceptance.id}`} className="input ext-reason" rows={2} maxLength={2000}
+        <AutoGrowTextarea id={`ext-acc-note-${acceptance.id}`} className="input ext-reason" minRows={2} maxLength={2000}
           placeholder={t(rejecting ? 'inbox.extract.note.rejectPlaceholder' : 'inbox.extract.note.acceptancePlaceholder')}
           value={note} disabled={busy !== null} onChange={(e) => setNote(e.target.value)} />
       </div>
@@ -972,10 +978,10 @@ export function SessionConfirmCard({
       {rejecting ? (
         <div className="ext-ignore">
           <label className="field-label" htmlFor={`ext-conf-reason-${confirmation.id}`}>{t('inbox.extract.confirm.rejectReason')}</label>
-          <textarea
+          <AutoGrowTextarea
             id={`ext-conf-reason-${confirmation.id}`}
             className="input ext-reason"
-            rows={2}
+            minRows={2}
             maxLength={500}
             placeholder={t('inbox.extract.confirm.rejectPlaceholder')}
             value={reason}

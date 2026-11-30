@@ -172,3 +172,85 @@ test('CodexSharedServerPool shares one app-server across sessions and reaps afte
 
   await adapter.dispose()
 })
+
+test('ClaudeSdkSession: clamps oversized Bash approval detail, enables allowDangerouslySkipPermissions, and honors modeId with planMode:false', async () => {
+  let capturedOptions: Record<string, unknown> | undefined
+  let capturedCanUseTool: ((toolName: string, input: Record<string, unknown>, ctx: any) => Promise<any>) | undefined
+  const permCalls: string[] = []
+  let endStream!: () => void
+
+  const fakeQueryImpl = (({ prompt, options }: any): ClaudeSdkQuery => {
+    capturedOptions = options
+    capturedCanUseTool = options.canUseTool
+    void (async () => { for await (const _m of prompt) { /* drain */ } })()
+    let waiter: ((r: IteratorResult<SDKMessage>) => void) | undefined
+    let closed = false
+    endStream = () => {
+      closed = true
+      if (waiter) { const w = waiter; waiter = undefined; w({ value: undefined as unknown as SDKMessage, done: true }) }
+    }
+    return {
+      async next() {
+        if (closed) return { value: undefined as unknown as SDKMessage, done: true }
+        return new Promise((resolve) => { waiter = resolve })
+      },
+      async return() { endStream(); return { value: undefined, done: true } },
+      async throw(e: unknown) { endStream(); throw e },
+      [Symbol.asyncIterator]() { return this },
+      interrupt: async () => undefined,
+      setModel: async () => undefined,
+      setPermissionMode: async (m: string) => { permCalls.push(m) },
+      close: () => endStream(),
+    } as unknown as ClaudeSdkQuery
+  }) as any
+
+  const adapter = createClaudeAdapter({ command: 'claude' }, { transport: 'sdk', queryImpl: fakeQueryImpl })
+  try {
+    const session = await adapter.open({ sessionId: 'ses_long_bash', cwd: tmpdir(), mode: 'write' })
+    const events: SessionEventDraft[] = []
+    session.onEvent((e) => events.push(e))
+
+    // Even in mode='write' (acceptEdits), allowDangerouslySkipPermissions must be enabled so live switching works
+    assert.equal(capturedOptions?.['permissionMode'], 'acceptEdits')
+    assert.equal(capturedOptions?.['allowDangerouslySkipPermissions'], true)
+
+    // Long Bash command (> 2,000 chars) must produce a schema-valid app_request AND still deliver full command on allow
+    const longCmd = `node - <<'EOF'\n${'console.log("x");\n'.repeat(200)}EOF`
+    assert.ok(longCmd.length > 2_000)
+    const pendingPromise = capturedCanUseTool!('Bash', { command: longCmd }, { signal: new AbortController().signal, toolUseID: 'tu_long' })
+    const req = events.find((e) => e.kind === 'app_request' && (e as any).callId === 'tu_long') as Extract<SessionEventDraft, { kind: 'app_request' }> | undefined
+    assert.ok(req, 'app_request emitted for long Bash command')
+    assert.equal(SessionEventDraftSchema.safeParse(req).success, true, 'oversized Bash command must not fail ShortText schema')
+    assert.ok((req.detail?.length ?? 0) <= 2_000)
+    assert.ok((req.action?.length ?? 0) <= 2_000)
+
+    await session.answer(req.requestId, { decision: 'allow_once' })
+    const res = await pendingPromise
+    assert.equal(res.behavior, 'allow')
+    assert.equal(res.updatedInput.command, longCmd, 'full un-truncated command returned to SDK')
+
+    // Frontend always sends { modeId, planMode: modeId === 'plan' } -> modeId must take precedence over planMode:false
+    const cfg = (await adapter.configure!({ sessionId: 'ses_long_bash', modeId: 'bypassPermissions', planMode: false })) as { hotSwitched?: boolean; modeId?: string; planMode?: boolean }
+    assert.equal(cfg.hotSwitched, true)
+    assert.equal(cfg.modeId, 'bypassPermissions')
+    assert.equal(cfg.planMode, false)
+    assert.equal(permCalls.at(-1), 'bypassPermissions')
+    const modeEv = [...events].reverse().find((e) => e.kind === 'mode_changed') as Extract<SessionEventDraft, { kind: 'mode_changed' }> | undefined
+    assert.equal(modeEv?.modeId, 'bypassPermissions')
+    assert.equal(modeEv?.permissionMode, 'full')
+
+    // After switching to bypassPermissions, Bash is now auto-approved without emitting app_request
+    const countBefore = events.filter((e) => e.kind === 'app_request').length
+    const autoRes = await capturedCanUseTool!('Bash', { command: 'echo auto-ok' }, { signal: new AbortController().signal, toolUseID: 'tu_auto' })
+    assert.equal(autoRes.behavior, 'allow')
+    assert.equal(events.filter((e) => e.kind === 'app_request').length, countBefore)
+
+    // Opening directly with mode='write', modeId='bypassPermissions' syncs internal tier to 'full'
+    const session2 = await adapter.open({ sessionId: 'ses_start_bypass', cwd: tmpdir(), mode: 'write', modeId: 'bypassPermissions' })
+    const autoRes2 = await capturedCanUseTool!('Bash', { command: 'echo start-bypass' }, { signal: new AbortController().signal, toolUseID: 'tu_start_bypass' })
+    assert.equal(autoRes2.behavior, 'allow')
+    await session2.close()
+  } finally {
+    await adapter.dispose()
+  }
+})

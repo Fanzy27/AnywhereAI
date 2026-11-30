@@ -21,7 +21,8 @@ import { NOW, localIso } from '../../data/mock'
 import { useStore } from '../../lib/store'
 import { useLang, useT } from '../../lib/i18n'
 import { relTime, fullDate } from '../../lib/format'
-import { useBreakpoint } from '../../lib/router'
+import { previousRoute, useBreakpoint } from '../../lib/router'
+import { registerBackHandler } from '../../lib/native'
 import { useActivePage } from '../../lib/active'
 import { WindowBarContent } from '../../shell/WindowBar'
 import { BotAvatar, BrandIcon, Button, ConfirmDialog, Dot, EmptyState, IconButton, Overlay, Skeleton, brandOfAgent, cx, isQuietCatAgent, platformIcon } from '../../ui'
@@ -39,6 +40,8 @@ import { WorkspaceControl } from '../../features/chat/WorkspaceControl'
 import { deepLinkProjectIdOf, draftAgentOf, draftParamOf, draftProjectOf, projectIdOfParam, projectParamOf } from '../../features/chat/workspaces'
 import { isUntitled, sessionTitle } from '../../features/chat/sessionTitle'
 import { computeLivePreviews, isNonNormalPrivacy, stripPreviewText } from '../../features/chat/sessionPreview'
+import { computeLiveUnreadMap, pendingServerReadWatermark } from '../../features/chat/sessionUnread'
+import { permissionEngineOf, permissionLabel, permissionTitle, permissionView } from '../../features/chat/permissionLabel'
 import { BotCreate } from '../../features/chat/BotCreate'
 import { ImportSessionModal } from '../../features/chat/ImportSession'
 import { ProjectModal } from '../../features/chat/ProjectModal'
@@ -63,7 +66,7 @@ import { useLiveMode, hubClient, useHub, hubKey } from '../../lib/api'
 import { toWireAttachments } from '../../lib/api/attachments'
 import { isApiError } from '../../lib/api/client'
 import { clientStream } from '../../lib/api/clientStream'
-import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch } from '../../features/live/useLive'
+import { useLiveAgents, useLiveDevices, useLiveProjects, useLiveSessions, useLiveSession, openLiveSession, useSessionPatch, markLiveSessionRead } from '../../features/live/useLive'
 import { useMonitor } from '../../lib/api/monitor'
 import { ConnBadge } from '../../features/live/ConnBadge'
 import { installLiveIngest } from '../../features/live/liveIngest'
@@ -160,11 +163,21 @@ export default function Page({ param, go }: PageProps) {
   // Pinned conversations: a UI preference (no hub field); DSH-style, pinned rows sort first.
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => { try { const v = JSON.parse(localStorage.getItem('aa.pinned.v1') || '[]'); return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [] } catch { return [] } })
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
-  // Live unread: a session finished since we last looked at it. Chief-assigned sessions count as read.
+  // Live unread: a session finished since we last looked at it (synced via hub `lastReadAt`, with localStorage fallback).
   const [seenAt, setSeenAt] = useState<Record<string, number>>(() => { try { const v = JSON.parse(localStorage.getItem('aa.session-seen.v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} } })
-  const markSeen = useCallback((id: string) => {
+  const syncedReadRef = useRef<Record<string, number>>({})
+  const [docVisible, setDocVisible] = useState(() => (typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'))
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onVis = () => setDocVisible(document.visibilityState !== 'hidden')
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
+  const markSeen = useCallback((id: string, atMs?: number) => {
+    const stamp = Math.max(Date.now(), typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : 0)
     setSeenAt((current) => {
-      const next = { ...current, [id]: Date.now() }
+      if ((current[id] ?? 0) >= stamp) return current
+      const next = { ...current, [id]: stamp }
       try { localStorage.setItem('aa.session-seen.v1', JSON.stringify(next)) } catch { /* storage blocked: the dot reappears next launch */ }
       return next
     })
@@ -180,6 +193,7 @@ export default function Page({ param, go }: PageProps) {
   const [importOpen, setImportOpen] = useState(false)
   const [projectModal, setProjectModal] = useState<{ open: boolean; mode: 'create' | 'edit'; project?: ProjectView }>({ open: false, mode: 'create' })
   const [archiveProjTarget, setArchiveProjTarget] = useState<ProjectView | null>(null)
+  const [convStatus, setConvStatus] = useState<{ sid: string; state: 'running' | 'waiting_user' | 'idle' } | null>(null)
   const archiving = useRef(false)
 
   const syncExternalSession = useCallback(async (sid: string) => {
@@ -345,7 +359,18 @@ export default function Page({ param, go }: PageProps) {
    *  `foldEvents([...chatToEvents(base), ...events])` re-fold the whole transcript on every render. */
   const baseMsgs = useMemo(() => (selected ? base(selected) : []), [base, selected?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   const selectedAgentId = selected?.agentId ?? (agents.some((a) => a.id === param) ? param : undefined)
-  useEffect(() => { if (selected) markSeen(selected.id) }, [selected?.id, selected?.lastAt, markSeen])
+  useEffect(() => {
+    if (!selected || !activePage || !docVisible) return
+    const lastAtMs = new Date(selected.lastAt).getTime()
+    markSeen(selected.id, Number.isFinite(lastAtMs) ? lastAtMs : undefined)
+    if (!liveOn || selected.id === createdPending?.id) return
+    const wm = pendingServerReadWatermark(selected, syncedReadRef.current)
+    if (wm === null) return
+    syncedReadRef.current[selected.id] = wm
+    void markLiveSessionRead(selected.id, wm).then((meta) => {
+      if (!meta && syncedReadRef.current[selected.id] === wm) delete syncedReadRef.current[selected.id]
+    })
+  }, [selected, activePage, docVisible, liveOn, createdPending?.id, markSeen])
   const newSessionAgent = ordered.find((a) => a.id === selectedAgentId) ?? ordered[0]
   /** `#/chat/new~<agent>`: an unsaved composer page; the session exists only after its first message. */
   const draftAgent = useMemo(() => {
@@ -373,6 +398,11 @@ export default function Page({ param, go }: PageProps) {
   // One click = a new session in the agent's device default workspace. Live: no dialog — the agent's blank session is
   // entered instead (DSH parity), otherwise the hub creates one (POST /sessions without a cwd → device default). Demo
   // keeps creating inline.
+  const inPhoneConv = phone && Boolean(param && !deepLinkProjId)
+  const goChatSession = useCallback(
+    (nextParam: string) => go('chat', nextParam, inPhoneConv ? { replace: true } : undefined),
+    [go, inPhoneConv],
+  )
   const quickNew = (a?: Agent) => {
     if (!a || creating) return
     // The unsaved draft page IS the new session: any "new session" request there is a no-op (including a Bot's).
@@ -382,7 +412,7 @@ export default function Page({ param, go }: PageProps) {
       // existing one), never a second thread, never the unsaved draft page.
       if (liveOn) { createLiveSession({ deviceId: a.deviceId ?? undefined, agentId: a.id }, a); return }
       const current = sessions.find((s) => s.agentId === a.id && s.state !== 'archived')
-      if (current) go('chat', current.id); else createSession(a)
+      if (current) goChatSession(current.id); else createSession(a)
       return
     }
     if (liveOn) {
@@ -395,7 +425,7 @@ export default function Page({ param, go }: PageProps) {
       // Live: `+` opens the unsaved composer page. Nothing is created until the first message.
       setUnattachedAgent(null)
       setShowNavigation(false)
-      go('chat', draftParamOf(a.id))
+      goChatSession(draftParamOf(a.id))
       return
     }
     const blank = selected?.agentId === a.id && (runs.data.events[selected.id]?.length ?? 0) === 0 && base(selected).length === 0 && !runs.data.queue[selected.id]?.length
@@ -424,7 +454,7 @@ export default function Page({ param, go }: PageProps) {
     const permissionMode = o.permissionMode
     openLiveSession({ deviceId, agentId: agent.id, ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.noProject ? { noProject: true } : {}), ...(permissionMode ? { permissionMode, writes: permissionMode !== 'read' } : {}), ...(o.title ? { title: o.title } : {}) })
       .then((s) => {
-        void liveSessions.refresh(); setShowNavigation(false); go('chat', s.id)
+        void liveSessions.refresh(); setShowNavigation(false); goChatSession(s.id)
         window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.chat-conv textarea')?.focus(), 250)
       })
       .catch((e) => {
@@ -489,7 +519,7 @@ export default function Page({ param, go }: PageProps) {
     setCreatedPending(optimistic)
     setDraftPendingSend({ sid: sessionId, text: firstMessage, ...(attachments?.length ? { attachments } : {}), at: sentAt })
     setShowNavigation(false)
-    go('chat', sessionId)
+    go('chat', sessionId, phone ? { replace: true } : undefined)
     const fail = (e: unknown) => {
       setCreatedPending((cur) => (cur?.id === sessionId ? null : cur))
       setDraftPendingSend((cur) => (cur?.sid === sessionId ? null : cur))
@@ -505,7 +535,7 @@ export default function Page({ param, go }: PageProps) {
         ...(start.planMode !== undefined ? { planMode: start.planMode } : {}),
         ...(start.modeId ? { modeId: start.modeId } : {}),
       }) // give the message back instead of losing it
-      go('chat', draftParamOf(a.id, start.projectId))
+      go('chat', draftParamOf(a.id, start.projectId), phone ? { replace: true } : undefined)
       toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
     void openLiveSession({
@@ -543,7 +573,7 @@ export default function Page({ param, go }: PageProps) {
     const prior = sessions.filter(s=>s.agentId===a.id).sort((a,b)=>b.lastAt.localeCompare(a.lastAt))[0]
     const mode = permissionMode ?? prior?.permissionMode ?? a.defaultPermission ?? 'write'
     const s: Session = { id: `se_new_${Date.now()}`, agentId: a.id, title: title || t('chat.new.untitled'), cwd: cwd ?? prior?.cwd, state: 'idle', startedBy: 'you', writes: writes ?? mode !== 'read', permissionMode:mode, lastAt: localIso(new Date(previous + 1000)) }
-    setCreated((c) => [...c, s]); setShowNavigation(false); go('chat', s.id)
+    setCreated((c) => [...c, s]); setShowNavigation(false); goChatSession(s.id)
   }
   const togglePin = useCallback((id: string) => {
     setPinnedIds((current) => {
@@ -588,12 +618,12 @@ export default function Page({ param, go }: PageProps) {
       const r = await hubClient.post<{ session: Session }>(`/api/v1/sessions/${encodeURIComponent(target.id)}/fork`, upToAt !== undefined ? { upToAt } : {})
       await liveSessions.refresh()
       toast(t('chat.fork.done'))
-      if (r?.session?.id) go('chat', r.session.id)
+      if (r?.session?.id) goChatSession(r.session.id)
     } catch (e) {
       if (isApiError(e) && e.code === 'E_FORK_UNSUPPORTED') toast(t('chat.fork.unsupported'), { tone: 'danger' })
       else toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' })
     }
-  }, [liveOn, liveSessions, toast, t, go])
+  }, [liveOn, liveSessions, toast, t, goChatSession])
   const archiveSelected = async () => {
     if (!selected || !selAgent || isBot(selAgent) || archiving.current) return
     const next = sessions.filter((s) => s.agentId === selAgent.id && s.id !== selected.id && s.state !== 'archived').sort((a, b) => b.lastAt.localeCompare(a.lastAt))[0]
@@ -602,25 +632,23 @@ export default function Page({ param, go }: PageProps) {
       try {
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(selected.id)}/archive`, {})
         await liveSessions.refresh()
-        toast(t('chat.archived.toast')); go('chat', next?.id ?? selAgent.id)
+        toast(t('chat.archived.toast'))
+        if (phone) convBack()
+        else go('chat', next?.id ?? selAgent.id)
       } catch (e) { toast(errText(t, isApiError(e) ? e.code : 'E_NETWORK'), { tone: 'danger' }) }
       finally { archiving.current = false }
       return
     }
     runs.stop(selected.id); setArchived((x) => [...x, selected.id]); tl.syncSession(selected.id, 'archived')
     toast(t('chat.archived.toast'), { undo: () => { setArchived((x) => x.filter((y) => y !== selected.id)); tl.syncSession(selected.id) } })
-    go('chat', next?.id ?? selAgent.id)
+    if (phone) convBack()
+    else go('chat', next?.id ?? selAgent.id)
   }
 
   const unreadMap = useMemo(() => {
     if (!liveOn) return runs.data.unread
-    const out: Record<string, true> = {}
-    for (const s of sessions) {
-      if (s.startedBy === 'chief' || s.id === selected?.id || s.state === 'running') continue
-      if (new Date(s.lastAt).getTime() > (seenAt[s.id] ?? 0)) out[s.id] = true
-    }
-    return out
-  }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt])
+    return computeLiveUnreadMap(sessions, selected?.id, seenAt, activePage && docVisible)
+  }, [liveOn, runs.data.unread, sessions, selected?.id, seenAt, activePage, docVisible])
 
   /** Phone list: one line of the latest message per session (demo data carries it; live rows use SessionMeta.lastPreview with sessionStore fallback, never for non-normal privacy). */
   const previews = useMemo(() => {
@@ -650,6 +678,39 @@ export default function Page({ param, go }: PageProps) {
     if (!param) returnProjectIdRef.current = null
   }, [param])
 
+  const navigatePhoneBack = useCallback((targetParam?: string) => {
+    const prev = previousRoute()
+    if (prev && prev.page === 'chat' && prev.param === targetParam) {
+      window.history.back()
+      return
+    }
+    go('chat', targetParam, { replace: true })
+  }, [go])
+
+  const convBack = useCallback(() => {
+    const rp = returnProjectIdRef.current
+    returnProjectIdRef.current = null
+    setOpenError(null)
+    navigatePhoneBack(rp ? projectParamOf(rp) : undefined)
+  }, [navigatePhoneBack])
+
+  const projectBack = useCallback(() => {
+    returnProjectIdRef.current = null
+    setOpenError(null)
+    navigatePhoneBack(undefined)
+  }, [navigatePhoneBack])
+
+  // Android hardware/gesture Back inside a phone chat conversation or project detail always returns
+  // cleanly to the session list (or parent project detail) instead of stepping back into an older session.
+  useEffect(() => {
+    if (!phone || !activePage || !param) return
+    return registerBackHandler(() => {
+      if (deepLinkProject) projectBack()
+      else convBack()
+      return true
+    })
+  }, [phone, activePage, param, deepLinkProject, projectBack, convBack])
+
   const openNewProjectSession = useCallback((project: ProjectView) => {
     if (!liveOn) { toast(t('chat.soon')); return }
     const dev = devices.find((d) => d.id === project.deviceId)
@@ -668,8 +729,8 @@ export default function Page({ param, go }: PageProps) {
     }
     setShowNavigation(false)
     setUnattachedAgent(null)
-    go('chat', draftParamOf(target.id, project.id))
-  }, [liveOn, devices, ordered, projectBotIds, go, toast, t])
+    goChatSession(draftParamOf(target.id, project.id))
+  }, [liveOn, devices, ordered, projectBotIds, goChatSession, toast, t])
 
   useEffect(() => {
     if (phone || !liveOn || !activePage || !deepLinkProject || byProjectLink || liveProjects.loading || liveSessions.loading) {
@@ -769,6 +830,7 @@ export default function Page({ param, go }: PageProps) {
           onResult={(id, text, on) => { runs.markResult(selected.id, id, on); storeMarkResult(selected.id, { id, text }, on) }}
           onResizeInspector={panes.startInspectorDrag}
           onForkMessage={(at) => void forkSession(selected, selAgent, at)}
+          onStatusChange={phone ? (state) => setConvStatus((cur) => (cur?.sid === selected.id && cur.state === state ? cur : { sid: selected.id, state })) : undefined}
           onArchive={() => void archiveSelected()} />
   ) : null
   const botCreate = <BotCreate open={botOpen} onClose={() => setBotOpen(false)} go={go}
@@ -825,12 +887,6 @@ export default function Page({ param, go }: PageProps) {
     const orphanParam = Boolean(param && !pushedProject && !pushed)
     const phoneInView = Boolean(pushedProject || pushed || orphanParam)
     const phoneSessions = projectBotIds.size > 0 ? sessions.filter((s) => !projectBotIds.has(s.agentId)) : sessions
-    const convBack = () => {
-      const rp = returnProjectIdRef.current
-      returnProjectIdRef.current = null
-      setOpenError(null)
-      go('chat', rp ? projectParamOf(rp) : undefined)
-    }
     const retryConnection = () => {
       if (liveOn) {
         clientStream().kick()
@@ -869,9 +925,21 @@ export default function Page({ param, go }: PageProps) {
           || (pushedProject.botDeviceId ? a.id === uiAgentId(pushedProject.botDeviceId, pushedProject.botAgentId!) : false),
         )
       : undefined
+    const pushedProjectBotSession = pushedProject?.botSessionId
+      ? sessions.find((s) => s.id === pushedProject.botSessionId)
+      : undefined
     const pushedProjectDeviceOnline = pushedProject
       ? (pushedProject.deviceOnline !== false && devices.find((d) => d.id === pushedProject.deviceId)?.state !== 'offline')
       : true
+    const activePhoneState: 'running' | 'waiting_user' | 'idle' | undefined = !isDraft && selected
+      ? (convStatus?.sid === selected.id
+          ? convStatus.state
+          : (selected.state === 'waiting_user' || (selected.pendingCount ?? 0) > 0)
+            ? 'waiting_user'
+            : (selected.state === 'running' || runs.live.includes(selected.id))
+              ? 'running'
+              : 'idle')
+      : undefined
 
     return (
       <div className={cx('page page-full chat chat-phone', phoneInView && 'chat-in-view')}>
@@ -881,6 +949,7 @@ export default function Page({ param, go }: PageProps) {
           projects={projects}
           projectBotIds={projectBotIds}
           sessions={phoneSessions}
+          allSessions={sessions}
           unread={unreadMap}
           previews={previews}
           liveOn={liveOn}
@@ -921,16 +990,17 @@ export default function Page({ param, go }: PageProps) {
           }}
         />
         {pushedProject ? (
-          <PhonePush pushKey={param ?? ''} onBack={() => { returnProjectIdRef.current = null; go('chat') }}>
+          <PhonePush pushKey={param ?? ''} onBack={projectBack}>
             <PhoneProjectDetail
               project={pushedProject}
               botAgent={pushedProjectBotAgent}
+              botSession={pushedProjectBotSession}
               sessions={projectChildSessions}
               agents={ordered}
               unread={unreadMap}
               previews={previews}
               deviceOnline={pushedProjectDeviceOnline}
-              onBack={() => { returnProjectIdRef.current = null; go('chat') }}
+              onBack={projectBack}
               onPickSession={(sid) => {
                 returnProjectIdRef.current = pushedProject.id
                 go('chat', sid)
@@ -957,6 +1027,7 @@ export default function Page({ param, go }: PageProps) {
             <PhoneConvBar
               title={isDraft ? t('chat.new.button') : selected ? sessionTitle(selected.title, t) : ''}
               agent={isDraft ? draftAgent : selAgent}
+              sessionState={activePhoneState}
               onBack={convBack}
               actions={!isDraft && selected && selAgent ? [
                 ...(activeSessionProject ? [
@@ -1354,6 +1425,9 @@ export function SessionList({
     const sameDeviceProjects = onSetSessionProject
       ? projects.filter((p) => p.status !== 'archived' && p.id !== session.projectId && (agent?.deviceId === p.deviceId || session.agentId.startsWith(p.deviceId + ':')))
       : []
+    const isCliSession = agent?.kind === 'cli' || agent?.kind === 'external'
+    const permView = isCliSession ? permissionView({ engine: permissionEngineOf(agent), tier: session.permissionMode, modeId: session.modeId, planMode: session.planMode }) : undefined
+    const permText = permView ? permissionLabel(permView, t) : undefined
     return <li key={session.id} className={cx('chat-session-item', isPinned && 'is-pinned', grouped && 'is-grouped')} data-session={session.id} data-pinned={isPinned || undefined}
       onPointerEnter={(e) => startMarquee(e.currentTarget)} onPointerLeave={(e) => stopMarquee(e.currentTarget)}>
       {editingId === session.id ? (
@@ -1365,7 +1439,8 @@ export function SessionList({
         </form>
       ) : (
         <button className={cx('chat-session-row', session.id === selectedId && 'is-sel')} aria-current={session.id === selectedId ? 'true' : undefined} onClick={() => onPick(session.id)} onPointerEnter={() => onHoverSession?.(session.id)} onFocus={() => onHoverSession?.(session.id)}
-          title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd].filter(Boolean).join(' · ')}>
+          title={[session.startedBy === 'chief' ? t('chat.by.chief') : session.startedBy === 'device' ? t('chat.by.device') : t('chat.by.you'), session.cwd, permText].filter(Boolean).join(' · ')}
+          data-permission={permView?.tier} data-native-mode={permView?.nativeMode}>
           {/* Left: the state mark (grey dot idle · spinner running · light-blue dot unread · red exclamation on failure). Right: the time, always. */}
           <span className={cx('chat-session-state', `is-${statusKind}`)} data-status={statusKind} title={statusKind === 'running' ? t('chat.s.running') : statusKind === 'interrupted' ? t('chat.interrupted') : statusKind === 'unread' ? t('cx.unread') : undefined}>
             {statusKind === 'running'
@@ -1378,6 +1453,7 @@ export function SessionList({
           </span>
           {session.pendingCount ? <span className="chat-pending" role="status" aria-label={t('chat.pending', { n: session.pendingCount })} title={t('chat.pending', { n: session.pendingCount })}>{session.pendingCount}</span> : null}
           <span className="chat-session-copy"><span className={cx('chat-session-title', isUntitled(session.title) && 'is-untitled', statusKind === 'unread' && 'is-unread')}><span className="chat-session-title-inner">{sessionTitle(session.title, t)}</span></span></span>
+          {permView?.tier === 'full' && <span className="chat-session-perm is-full" title={permissionTitle(permView, t)} aria-label={permText}>{permView.nativeMode ?? t('cx.perm.full')}</span>}
           <time className="chat-session-time" dateTime={session.lastAt} title={fullDate(session.lastAt, lang)}>{relTime(session.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
         </button>
       )}
@@ -1956,13 +2032,15 @@ function usePaneWidths() {
 }
 
 /* ---------------- conversation ---------------- */
-function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, go }: {
+function Conversation({ session, agent, allAgents, sessions, projects, base, runs, loading, phone, initialPendingSend, pendingOpen = false, abortSendAt, onTitle, onNew, onNewProjectSession, onOpenProjectSettings, onCwd, onRename, onSessionsChanged, onStopExternal, onResult, onForkMessage, onArchive, onResizeInspector, onStatusChange, go }: {
   session: Session; agent: Agent; allAgents: Agent[]; sessions: Session[]; projects: ProjectView[]; base: ChatMsg[]; runs: ReturnType<typeof useChatRuns>; loading: boolean; phone: boolean
   onNew: () => void; onNewProjectSession: (project: ProjectView) => void; onOpenProjectSettings: (project: ProjectView) => void; /** switch the session's working directory in place (PATCH /sessions/:id) */ onCwd: (cwd: string) => void
   onRename: (title: string) => void; onSessionsChanged: () => void
   onStopExternal: () => void; onResult: (id: string, text: string, on: boolean) => void; onForkMessage: (at?: number) => void; onArchive: () => void; go: PageProps['go']
   /** Drag handle for the right inspector width (kept on the desktop panes). */
   onResizeInspector?: (e: React.PointerEvent<HTMLDivElement>) => void
+  /** Report live turn/decision state up to mobile navigation chrome. */
+  onStatusChange?: (state: 'running' | 'waiting_user' | 'idle') => void
 ; onTitle?: (title: string) => void
   /** Hand-over from the draft page: its first message is already "sent" optimistically. */ initialPendingSend?: PendingSend
   /** Draft session is still being created on the hub (`POST /sessions` in flight): skip premature `/snapshot` 404s. */ pendingOpen?: boolean
@@ -2236,6 +2314,10 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
     }
   // Folded state is per current request: answering it reveals the next one expanded.
   const decisionHead = pending[0]?.id
+  useEffect(() => {
+    if (!onStatusChange) return
+    onStatusChange(pending.length > 0 ? 'waiting_user' : isBusy ? 'running' : 'idle')
+  }, [onStatusChange, pending.length, isBusy])
   // Phone: the decision starts folded into a banner (tap → bottom sheet); desktop starts expanded in the composer seat.
   const folded = decisionHead !== undefined && (phone ? foldedDecision !== 'open:' + decisionHead : foldedDecision === decisionHead)
 
@@ -2367,7 +2449,8 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
   const composer = (
     <Composer name={isBotAgent ? agent.name : sessionTitle(session.title, t)} agentLabel={agent.name} cli={cli} engineId={engine.id} sessionId={sid} liveUpload={liveOn} draft={draft} onDraft={(d) => runs.setDraft(sid, d)} prefs={prefs}
       // Live sessions use each agent's native permission/mode catalog (Claude, Codex, DSH/Super Agent, ACP) instead of a hardcoded 3-tier selector.
-      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: '', hint: t('cx.model.current') } : undefined}
+      // `permission` only renders when the agent advertised no native modes; it then shows tier + the native mode in use.
+      runtime={liveOn ? { model: liveModelValue ?? agent.model, permission: cli ? permissionLabel(permissionView({ engine: permissionEngineOf(agent), tier: effectiveMeta?.permissionMode ?? session.permissionMode, modeId: liveModeId, planMode: livePlanMode }), t) : '', hint: t('cx.model.current') } : undefined}
       catalog={liveOn && catalog.data ? { ...catalog.data, model: liveModelValue ?? catalog.data.model, effort: liveEffortValue ?? catalog.data.effort, loading: catalog.loading } : undefined}
       catalogNote={catalogNote} onConfigure={configureSession}
       onPrefs={(p) => runs.setPrefs(sid, !!session.writes, p)} busy={isBusy} canSteer={isBusy && cli && (!liveOn || supportsLiveSteer)} canCompact={liveOn ? canLiveCompact : true} disabled={!online} notes={notes}
@@ -2388,6 +2471,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         onChange={(cwd) => onCwd(cwd)} /> : (liveOn && isBotAgent && isMcpEligibleBot({ id: mcpWireAgentId(agent), kind: agent.kind, name: agent.name }) ? <ChatMcpAppsTrigger agentId={mcpWireAgentId(agent)} agentName={agent.name} go={go} /> : undefined)}
       attachDisabled={!online ? t('chat.netOffline', { name: agent.name }) : (liveOn && offline ? t('live.chat.offline', { name: agent.name }) : undefined)} quote={replyTo ? { text: replyTo.text, id: replyTo.id, onClear: () => setReplyTo(null) } : undefined} />
   )
+  const handleLoadOlder = useCallback(() => { void ls.loadOlder() }, [ls.loadOlder])
   const effectiveConn = !online && liveConn === 'live' ? 'offline' : liveConn
   return (
     <>
@@ -2424,7 +2508,7 @@ function Conversation({ session, agent, allAgents, sessions, projects, base, run
         onOpenDiff={inspector.openDiff}
         onOpenTerminal={inspector.openTerminal}
         onOpenUrl={inspector.openUrl}
-        hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? () => void ls.loadOlder() : undefined}
+        hasMoreHistory={liveOn ? ls.hasMoreHistory : false} loadingHistory={liveOn ? ls.loadingOlder : false} onLoadOlder={liveOn ? handleLoadOlder : undefined}
         loading={(liveOn ? ls.loading : loading) ? <div className="chat-msgs stack gap-4"><Skeleton w="60%" h={18} /><Skeleton w="90%" h={40} /><Skeleton w="40%" h={18} /></div> : null}
         empty={<EmptyState icon={CornerDownRight} title={t('chat.empty.title2')} body={t('chat.empty.body2', { name: agent.name })} />} />
       {pending.length > 0 ? (

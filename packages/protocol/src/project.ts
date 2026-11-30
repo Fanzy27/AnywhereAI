@@ -113,6 +113,11 @@ export const PatchProjectInputSchema = looseObject({
   name: z.string().trim().min(1).max(200).optional(),
   description: z.string().max(2_000).optional(),
   status: ProjectStatusSchema.optional(),
+  /**
+   * The project's CODE directory on its device (sessions are confined to it). Independent of `docPath`, which binds
+   * the Vault document. Patchable so a project created with the wrong directory (e.g. the doc folder) can be repaired.
+   */
+  rootPath: z.string().trim().min(1).max(4_096).optional(),
   docPath: z.string().trim().min(1).max(400).nullable().optional(),
   defaultAgentId: Id.nullable().optional(),
   defaultPermission: ProjectPermissionSchema.optional(),

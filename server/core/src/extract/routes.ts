@@ -202,7 +202,7 @@ export async function registerExtractRoutes(app: FastifyInstance, d: ExtractRout
     inboxBus.emit()
     if (updated.kind === 'task' && hub.cfg.AA_MONITOR_ASSESS === 'anywhere' && d.events) {
       const src = (await hub.db.query<{ name: string }>(`SELECT name FROM information_sources WHERE id=$1`, [updated.source_id])).rows[0]
-      emitTaskCandidate(d.events, candidate, src?.name)
+      emitTaskCandidate(d.events, candidate, src?.name, { dedupeKey: `task_candidate:${candidate.id}:retry:${String(Date.now())}` })
     }
     return { ok: true, candidate }
   })

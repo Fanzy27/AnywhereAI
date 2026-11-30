@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Agent, Device, ProjectBoard, ProjectStatus, ProjectView, Session, Source } from '../../data/types'
 import type { InfoSource } from '../../lib/api/sources'
 import type { AgentEvent, Transcript } from '../../lib/agentEvents'
-import { useCached } from '../../lib/cache'
+import { put, snapshot, useCached } from '../../lib/cache'
 import { getHub, hubClient, hubKey, useHub } from '../../lib/api'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { AnswerTracker, IDLE, submitAnswer, type AnswerPayload, type AnswerState } from '../../lib/api/answers'
@@ -53,7 +53,17 @@ function useLiveList<R, T>(name: string, path: string, pick: (r: R) => T[]): Liv
       prev = st
     })
     const offReset = stream.subscribeReset(() => { void c.refresh({ coalesceMs: 2_500 }) })
-    return () => { offState(); offReset() }
+    const onVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void c.refresh({ coalesceMs: 2_500 })
+      }
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      offState()
+      offReset()
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [on, c.refresh])
   const refresh = useCallback((opts?: { coalesceMs?: number }) => c.refresh(opts), [c.refresh])
   return { data: c.data ?? [], loading: on && c.data === undefined && !c.error, refreshing: c.refreshing, error: asErr(c.error), refresh }
@@ -79,6 +89,25 @@ export function useLiveAgents(): LiveList<Agent> {
   }, [hub, l.refresh])
   return { ...l, data: useMemo(() => l.data.map(mapAgent), [l.data]) }
 }
+function patchCachedSessionMeta(hk: string, meta: SessionMeta): boolean {
+  if (!visibleSession(meta)) return false
+  const key = `live:${hk}:sessions`
+  const cur = snapshot<SessionMeta[]>(key)
+  if (!cur) return false
+  const idx = cur.value.findIndex((s) => s.id === meta.id)
+  if (idx < 0) return false
+  const prev = cur.value[idx]!
+  const merged: SessionMeta = {
+    ...prev,
+    ...meta,
+    ...((prev.lastReadAt ?? 0) > (meta.lastReadAt ?? 0) ? { lastReadAt: prev.lastReadAt } : {}),
+  }
+  const next = cur.value.slice()
+  next[idx] = merged
+  put(key, next)
+  return true
+}
+
 export function useLiveSessions(): LiveList<Session> {
   const l = useLiveList<{ sessions: SessionMeta[] }, SessionMeta>('sessions', '/api/v1/sessions?limit=100', (r) => r.sessions.filter(visibleSession))
   const hub = useHub()
@@ -92,7 +121,12 @@ export function useLiveSessions(): LiveList<Session> {
     }
     const offFrames = stream.subscribe((frame) => {
       const m = frame.msg
-      if (m.type !== 'meta' && !(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
+      if (m.type === 'meta') {
+        const patched = patchCachedSessionMeta(hubKey(hub), m.session)
+        if (!patched) schedule()
+        return
+      }
+      if (!(m.type === 'event' && (m.event.kind === 'turn_started' || m.event.kind === 'turn_ended' || m.event.kind === 'app_request' || m.event.kind === 'app_resolved'))) return
       schedule()
     })
     const offProjects = stream.subscribeProjects(schedule)
@@ -307,7 +341,9 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
       // opening them must hit `/snapshot` without `prefetch=1` so the hub lazily imports their full history.
       const isExternal = current?.meta?.startedBy === 'device'
       const needsExternalImport = isExternal && (current?.events.length ?? 0) === 0
-      const revalidateMs = isExternal ? 30_000 : REVALIDATE_MS
+      const revalidateMs = isExternal
+        ? (current?.meta?.state === 'running' ? 5_000 : 30_000)
+        : REVALIDATE_MS
       const warmFresh = current !== undefined
         && !needsExternalImport
         && current.fetchedAt > 0
@@ -341,16 +377,23 @@ export function useLiveSession(id: string | undefined, opts?: { pendingOpen?: bo
     })
   }, [streaming, hk])
 
-  // Stall/watchdog: if the mux has had no incoming bytes/frames for >15s while a session is marked running,
-  // poll one snapshot so a silently wedged stream or missed `turn_ended` recovers cleanly without storming active turns.
+  // Stall/watchdog: while a session is marked running, poll a lightweight snapshot if either:
+  //  (a) the shared SSE mux itself has had no bytes/frames for >15s (transport silent), OR
+  //  (b) this specific session has seen no live frame or snapshot refresh for >30s (even when `: ka`
+  //      keep-alives keep `cs.lastActivityAt` fresh), so a missed `turn_ended` or `app_request` recovers.
   useEffect(() => {
     if (!id || !hk || pendingOpen) return
     if (view?.meta?.state !== 'running') return
+    let lastPollAt = 0
     const timer = window.setInterval(() => {
+      const now = Date.now()
       const cs = clientStream()
       const entry = storeGet(hk, id)
-      const lastAlive = Math.max(cs.lastActivityAt ?? cs.liveAt ?? 0, entry?.lastFrameAt ?? 0)
-      if (Date.now() - lastAlive > 15_000) {
+      const muxSilentMs = now - (cs.lastActivityAt ?? cs.liveAt ?? 0)
+      const sessionSilentMs = now - Math.max(entry?.lastFrameAt ?? 0, entry?.fetchedAt ?? 0)
+      const shouldPoll = (muxSilentMs > 15_000 && now - lastPollAt >= 15_000) || (sessionSilentMs > 30_000 && now - lastPollAt >= 30_000)
+      if (shouldPoll) {
+        lastPollAt = now
         void ensureSnapshot(hk, id, { history: false }).catch(() => { /* next tick retries */ })
       }
     }, 5_000)
@@ -489,7 +532,33 @@ export function useSessionPatch(): (id: string, patch: SessionPatch) => Promise<
   const hub = useHub()
   return useCallback(async (id: string, patch: SessionPatch) => {
     const r = await hubClient.patch<{ session: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(id)}`, patch)
-    if (hub) storeSetMeta(hubKey(hub), id, r.session)
+    if (hub) {
+      const hk = hubKey(hub)
+      storeSetMeta(hk, id, r.session)
+      patchCachedSessionMeta(hk, r.session)
+    }
     return mapSession(r.session)
   }, [hub])
+}
+
+/**
+ * Mark a session read on the hub (`POST /api/v1/sessions/:id/read`) so desktop & mobile unread dots stay in sync.
+ * Best-effort: older hubs without `/read` or transient network failures silently degrade to local read tracking.
+ */
+export async function markLiveSessionRead(id: string, readAt?: number): Promise<SessionMeta | null> {
+  const hub = getHub()
+  if (!hub) return null
+  try {
+    const body = typeof readAt === 'number' && Number.isFinite(readAt) && readAt > 0 ? { readAt: Math.trunc(readAt) } : {}
+    const r = await hubClient.post<{ session?: SessionMeta }>(`/api/v1/sessions/${encodeURIComponent(id)}/read`, body)
+    if (r?.session) {
+      const hk = hubKey(hub)
+      storeSetMeta(hk, id, r.session)
+      patchCachedSessionMeta(hk, r.session)
+      return r.session
+    }
+    return null
+  } catch {
+    return null
+  }
 }

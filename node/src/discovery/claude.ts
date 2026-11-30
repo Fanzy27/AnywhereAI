@@ -10,6 +10,11 @@ import { basename, join } from 'node:path'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
 import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
+import {
+  classifyClaudeAssistantLifecycle,
+  isFreshExternalActivity,
+  TRANSCRIPT_RUNNING_RECENCY_MS,
+} from './transcript-import.ts'
 
 const claudeTranscriptCache = new TranscriptReadCache<FileInfo>(1024)
 
@@ -26,11 +31,16 @@ interface FileInfo {
   sessionId: string | undefined; cwd: string | undefined; title: string | undefined; firstUser: string | undefined
   startedAt: number | undefined; lastAt: number | undefined; parent: string | undefined; sidechain: boolean; agentId: string | undefined
   recent: RecentMessage[]; skipped: number; format: string
+  turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
 }
 
 export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'recentLimit' | 'headBytes' | 'tailBytes'> = {}): FileInfo {
   const w = readJsonlWindow(file, opts.headBytes, opts.tailBytes)
-  const info: FileInfo = { sessionId: undefined, cwd: undefined, title: undefined, firstUser: undefined, startedAt: undefined, lastAt: undefined, parent: undefined, sidechain: false, agentId: undefined, recent: [], skipped: w.skipped, format: 'unknown' }
+  const info: FileInfo = {
+    sessionId: undefined, cwd: undefined, title: undefined, firstUser: undefined,
+    startedAt: undefined, lastAt: undefined, parent: undefined, sidechain: false, agentId: undefined,
+    recent: [], skipped: w.skipped, format: 'unknown', turnLifecycle: undefined,
+  }
   const consider = (rec: unknown, isHead: boolean): void => {
     if (!isObj(rec)) { info.skipped++; return }
     const type = str(rec.type)
@@ -42,8 +52,29 @@ export function parseClaudeTranscript(file: string, opts: Pick<ScanOptions, 'rec
     if (at !== undefined) { info.lastAt = Math.max(info.lastAt ?? 0, at); if (isHead) info.startedAt = Math.min(info.startedAt ?? at, at) }
     if (type === 'summary' && str(rec.summary) !== undefined) info.title ??= str(rec.summary)
     if (type === 'custom-title' || type === 'ai-title') info.title = str(rec.customTitle) ?? str(rec.title) ?? str(rec.aiTitle) ?? info.title
+    if (type === 'api-request') {
+      info.turnLifecycle = 'working'
+      return
+    }
     if (type === 'user' || type === 'assistant') {
       info.format = isObj(rec.message) ? 'v2-message' : info.format === 'unknown' ? 'v1-flat' : info.format
+      if (type === 'user') {
+        const msg = isObj(rec.message) ? rec.message : rec
+        const content = msg.content
+        const hasToolResult = Array.isArray(content) && content.some((item) => isObj(item) && item['type'] === 'tool_result')
+        const rawText = textOfContent(content).trim()
+        if (rawText.startsWith('[Request interrupted')) {
+          info.turnLifecycle = 'interrupted'
+        } else if (hasToolResult) {
+          info.turnLifecycle = 'working'
+        } else if (rawText !== '' && !SYSTEM_PREFIXES.some((p) => rawText.startsWith(p)) && !rawText.startsWith('<bash-input>')) {
+          info.turnLifecycle = 'working'
+        }
+      } else {
+        const msg = isObj(rec.message) ? rec.message : rec
+        const cls = classifyClaudeAssistantLifecycle(msg)
+        if (cls !== undefined) info.turnLifecycle = cls
+      }
       const text = type === 'user' ? userText(rec) : textOfContent(isObj(rec.message) ? rec.message.content : rec.content)
       if (text !== undefined && text !== '') {
         if (type === 'user') info.firstUser ??= text
@@ -80,10 +111,15 @@ export function scanClaudeSessions(opts: ScanOptions): DiscoveredSession[] {
     const isSub = parentRef !== undefined || info.sidechain
     const engineRef = isSub ? (info.agentId !== undefined ? `${info.sessionId ?? parentRef ?? id}:${info.agentId}` : `${id}:${basename(file, '.jsonl')}`) : id
     const parent = parentRef ?? (info.sidechain ? info.sessionId : undefined)
+    const externalState = info.turnLifecycle === 'working'
+      && isFreshExternalActivity(Date.now(), TRANSCRIPT_RUNNING_RECENCY_MS, mtime, info.lastAt)
+      ? 'running' as const
+      : 'idle' as const
     out.push({
       engine: 'claude', engineRef, cwd: info.cwd,
       title: clip((info.title ?? info.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
       lastAt: info.lastAt ?? Math.round(mtime), createdAt: info.startedAt, startedBy: 'device',
+      externalState,
       ...(isSub && parent !== undefined && parent !== engineRef ? { parentEngineRef: parent, agentPath: agentPath ?? [info.agentId ?? basename(file, '.jsonl')] } : {}),
       file, recent: info.recent, skippedLines: info.skipped, format: info.format,
     })

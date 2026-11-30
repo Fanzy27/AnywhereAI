@@ -83,7 +83,8 @@ test('browse defaults to the workspace: directories only, dot-directories hidden
     assert.equal(b.path, d.workspace)
     assert.equal(b.home, d.homeDir)
     assert.equal(b.parent, d.homeDir)
-    assert.deepEqual(b.crumbs, [{ name: 'home', path: d.homeDir }, { name: 'AnywhereAI Workspace', path: d.workspace }])
+    assert.equal(b.crumbs[0]!.path, '/', 'crumbs always reach the filesystem root')
+    assert.deepEqual(b.crumbs.slice(-2), [{ name: 'home', path: d.homeDir }, { name: 'AnywhereAI Workspace', path: d.workspace }])
     assert.deepEqual(b.entries.map((e: { name: string }) => e.name), ['Alpha', 'beta', 'zeta'], 'files are not choices; dot dirs hidden; case-insensitive order')
     assert.deepEqual(b.entries.map((e: { path: string }) => e.path), ['Alpha', 'beta', 'zeta'].map((n) => join(d.workspace, n)))
     assert.ok(b.entries.every((e: { hidden?: boolean }) => e.hidden === undefined))
@@ -102,7 +103,7 @@ test('browse descends into a subdirectory, offers the way up, follows links and 
     const b = await d.call('node.workspace.browse', { path: child })
     assert.equal(b.path, child)
     assert.equal(b.parent, d.workspace)
-    assert.deepEqual(b.crumbs.map((c: { path: string }) => c.path), [d.homeDir, d.workspace, child])
+    assert.deepEqual(b.crumbs.slice(-3).map((c: { path: string }) => c.path), [d.homeDir, d.workspace, child])
     assert.deepEqual(b.entries.map((e: { name: string }) => e.name), ['nested'])
     const up = await d.call('node.workspace.browse', { path: b.parent })
     assert.equal(up.path, d.workspace)
@@ -126,7 +127,7 @@ test('browse shows dot-directories only on request and flags them hidden', async
   } finally { await d.cleanup() }
 })
 
-test('browse refuses relative, missing, file, parent-segment and disk-root paths', async () => {
+test('browse allows reaching the filesystem root, expanding ~, and refuses invalid paths', async () => {
   const d = await device()
   try {
     await rejectsWith(d.call('node.workspace.browse', { path: 'home' }), 'E_VALIDATION')
@@ -135,22 +136,41 @@ test('browse refuses relative, missing, file, parent-segment and disk-root paths
     await rejectsWith(d.call('node.workspace.browse', { path: join(d.workspace, 'notes.txt') }), 'E_VALIDATION')
     // `..` is refused even when the resolved target is a perfectly valid directory (home exists).
     await rejectsWith(d.call('node.workspace.browse', { path: `${d.workspace}/../home` }), 'E_VALIDATION')
-    await rejectsWith(d.call('node.workspace.browse', { path: '/' }), 'E_FORBIDDEN')
     await rejectsWith(d.call('node.workspace.browse', { path: `${d.workspace}\0` }), 'E_VALIDATION')
+
+    // Filesystem root `/` is browsable and has no parent; first-level children report parent `/`.
+    const rootListing = await d.call('node.workspace.browse', { path: '/', showHidden: true })
+    assert.equal(rootListing.path, '/')
+    assert.equal(rootListing.parent, undefined)
+    assert.deepEqual(rootListing.crumbs, [{ name: '/', path: '/' }])
+    assert.ok(rootListing.entries.length > 0, 'root filesystem lists top-level directories')
+    const topDir = rootListing.entries.find((e: { path: string }) => e.path.startsWith('/') && !e.path.slice(1).includes('/'))
+    assert.ok(topDir !== undefined, 'at least one direct top-level directory exists under /')
+    const topListing = await d.call('node.workspace.browse', { path: topDir.path })
+    assert.equal(topListing.parent, '/', 'first-level directories can navigate up to /')
+
+    // `~` expands to device home directory.
+    const tilde = await d.call('node.workspace.browse', { path: '~' })
+    assert.equal(tilde.path, d.homeDir)
   } finally { await d.cleanup() }
 })
 
-test('browse refuses denied homes and never lists them as choices', async () => {
+test('browse and session.configure allow all directories including dotfiles and root', async () => {
   const d = await device()
   try {
-    for (const dir of ['.dsh', '.claude', '.codex']) mkdirSync(join(d.homeDir, dir, 'inside'), { recursive: true })
-    await rejectsWith(d.call('node.workspace.browse', { path: join(d.homeDir, '.claude') }), 'E_FORBIDDEN')
-    await rejectsWith(d.call('node.workspace.browse', { path: join(d.homeDir, '.claude', 'inside') }), 'E_FORBIDDEN')
+    for (const dir of ['.cache', '.dsh', '.claude', '.codex']) mkdirSync(join(d.homeDir, dir, 'inside'), { recursive: true })
+    const claude = await d.call('node.workspace.browse', { path: join(d.homeDir, '.claude') })
+    assert.equal(claude.path, join(d.homeDir, '.claude'))
+    assert.deepEqual(claude.entries.map((e: { name: string }) => e.name), ['inside'])
     const home = await d.call('node.workspace.browse', { path: d.homeDir, showHidden: true })
     assert.equal(home.path, d.homeDir)
-    assert.deepEqual(home.crumbs, [{ name: 'home', path: d.homeDir }], 'inside home the chain starts at home')
-    assert.ok(!home.entries.some((e: { name: string }) => ['.dsh', '.claude', '.codex'].includes(e.name)), 'denied homes are not offered')
-    assert.ok(home.entries.some((e: { name: string }) => e.name === 'AnywhereAI Workspace'))
+    assert.equal(home.crumbs[0]!.path, '/', 'crumbs walk all the way up to /')
+    for (const dir of ['.cache', '.dsh', '.claude', '.codex', 'AnywhereAI Workspace']) {
+      assert.ok(home.entries.some((e: { name: string }) => e.name === dir), `expected ${dir} in home entries`)
+    }
+    // Session cwd can also target the filesystem root or dotfiles.
+    await d.call('node.session.open', { sessionId: 's-root', agentId: 'test', mode: 'new', writes: true, permissionMode: 'write', cwd: '/' })
+    await d.call('node.session.configure', { sessionId: 's-root', cwd: join(d.homeDir, '.claude') })
   } finally { await d.cleanup() }
 })
 
@@ -179,8 +199,6 @@ test('workspace.create with a parent makes one 0700 folder inside it, remembers 
     await rejectsWith(d.call('node.workspace.create', { name: 'x', parent: join(d.workspace, 'missing') }), 'E_VALIDATION')
     writeFileSync(join(d.workspace, 'file.txt'), 'x')
     await rejectsWith(d.call('node.workspace.create', { name: 'x', parent: join(d.workspace, 'file.txt') }), 'E_VALIDATION')
-    mkdirSync(join(d.homeDir, '.codex'), { recursive: true })
-    await rejectsWith(d.call('node.workspace.create', { name: 'x', parent: join(d.homeDir, '.codex') }), 'E_FORBIDDEN')
     await rejectsWith(d.call('node.workspace.create', { name: '..', parent: d.workspace }), 'E_VALIDATION')
     // The target must really land inside the parent: an existing link that escapes it is refused.
     const outside = join(d.root, 'outside'); mkdirSync(outside)

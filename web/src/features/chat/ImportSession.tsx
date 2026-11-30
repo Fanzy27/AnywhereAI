@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Download, RefreshCw, Search, CheckCircle2, Folder, FolderKanban } from 'lucide-react'
-import { Button, EmptyState, Overlay, Pill } from '../../ui'
+import { Button, EmptyState, Overlay, Pill, SelectField } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
@@ -162,30 +162,31 @@ export function ImportSessionModal({
                 />
               </div>
 
-              <select
-                className="select chat-import-select"
-                aria-label={t('chat.import.device')}
+              <SelectField
+                variant="compact"
+                className="chat-import-select"
+                ariaLabel={t('chat.import.device')}
+                sheetTitle={t('chat.import.device')}
                 value={deviceId}
-                onChange={(e) => { setDeviceId(e.target.value); setAgentFilter('') }}
-              >
-                {onlineDevices.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}{d.meta?.transport === 'ssh-relay' ? ' (SSH)' : ''}
-                  </option>
-                ))}
-              </select>
+                options={onlineDevices.map((d) => ({
+                  value: d.id,
+                  label: `${d.name}${d.meta?.transport === 'ssh-relay' ? ' (SSH)' : ''}`,
+                }))}
+                onChange={(v) => { setDeviceId(v); setAgentFilter('') }}
+              />
 
-              <select
-                className="select chat-import-select"
-                aria-label={t('chat.import.agent')}
+              <SelectField
+                variant="compact"
+                className="chat-import-select"
+                ariaLabel={t('chat.import.agent')}
+                sheetTitle={t('chat.import.agent')}
                 value={agentFilter}
-                onChange={(e) => setAgentFilter(e.target.value)}
-              >
-                <option value="">{t('chat.import.allAgents')}</option>
-                {deviceAgents.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name ?? a.id}</option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: t('chat.import.allAgents') },
+                  ...deviceAgents.filter((a) => Boolean(a.id)).map((a) => ({ value: a.id ?? '', label: a.name ?? a.id ?? '' })),
+                ]}
+                onChange={setAgentFilter}
+              />
 
               <Button size="sm" variant="secondary" icon={RefreshCw} disabled={loading} onClick={() => void loadSessions()}>
                 {t('chat.import.refresh')}

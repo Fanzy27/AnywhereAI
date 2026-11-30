@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ClipboardPaste, Link2, Unplug, Wrench } from 'lucide-react'
 import { Check, ChevronDown, Globe, Plug, RefreshCw, AiMark } from '../../ui/icons'
 import { useStore } from '../../lib/store'
-import { Button, Card, Pill, ScanCodeButton, cx } from '../../ui'
+import { AutoGrowTextarea, Button, Card, Pill, ScanCodeButton, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { clearHub, hubClient, normalizeHubUrl, setHub, useHub } from '../../lib/api'
@@ -273,10 +273,10 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
           </div>
           <label className="agent-setup-field">
             <span className="field-label">{t('first.join.label')}</span>
-            <textarea
+            <AutoGrowTextarea
               ref={joinCodeRef}
               className="textarea"
-              rows={2}
+              minRows={2}
               value={joinCode}
               disabled={joinBusy}
               placeholder={t('first.join.placeholder')}
@@ -372,7 +372,7 @@ export function Server({ go }: { go?: (p: PageId, param?: string) => void }) {
               )}
               <label className="agent-setup-field">
                 <span className="field-label">{t('live.server.browser.import')}</span>
-                <textarea className="textarea" rows={3} value={cookieJson} placeholder={t('live.server.browser.importPh')} onChange={(e) => setCookieJson(e.target.value)} />
+                <AutoGrowTextarea className="textarea" minRows={3} value={cookieJson} placeholder={t('live.server.browser.importPh')} onChange={(e) => setCookieJson(e.target.value)} />
               </label>
               <div className="row gap-2" style={{ justifyContent: 'flex-end' }}>
                 <Button variant="ghost" size="sm" onClick={() => void loadBrowser()}>{t('live.server.browser.refresh')}</Button>

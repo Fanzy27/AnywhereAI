@@ -61,6 +61,8 @@ export interface SshRelayManagerOptions {
   getLocalDeviceId: () => string | undefined
   /** Obtain a one-time pairing code from the Hub for pairing a new relayed virtual device. */
   requestPairingCode: (deviceName: string) => Promise<string>
+  /** Optional callback to revoke an orphaned/removed relayed device on the Hub (`POST /api/v1/devices/:id/revoke`). */
+  revokeDevice?: (deviceId: string) => Promise<void>
   /** Optional custom ACP agent definitions available on the desktop. */
   getCustomAcpSpecs?: () => readonly CustomAcpAgentConfig[]
   /** Whether auto-sync of discovered external sessions is enabled for relayed remote hosts. */
@@ -86,6 +88,25 @@ function defaultAgentName(id: string, customSpecs?: readonly CustomAcpAgentConfi
   if (id === 'claude') return 'Claude Code'
   if (id === 'codex') return 'Codex'
   return getAcpAgentSpec(id, customSpecs)?.name ?? id
+}
+
+function sameSshRelayTarget(
+  a: Pick<SshRelayProfile, 'host' | 'user' | 'port' | 'lastProbe'>,
+  b: Pick<SshRelayProfile, 'host' | 'user' | 'port' | 'lastProbe'>,
+): boolean {
+  const aHost = a.lastProbe?.hostname?.trim().toLowerCase()
+  const bHost = b.lastProbe?.hostname?.trim().toLowerCase()
+  const aHome = a.lastProbe?.home?.trim()
+  const bHome = b.lastProbe?.home?.trim()
+  if (aHost && bHost && aHost === bHost && (!aHome || !bHome || aHome === bHome)) {
+    return true
+  }
+  if (a.host.trim().toLowerCase() !== b.host.trim().toLowerCase()) return false
+  if ((a.port ?? 22) !== (b.port ?? 22)) return false
+  const au = a.user?.trim()
+  const bu = b.user?.trim()
+  if (au && bu && au !== bu) return false
+  return true
 }
 
 export class SshRelayManager {
@@ -187,12 +208,12 @@ export class SshRelayManager {
     identityFile?: string
     sshConfigPath?: string
     agents?: string[]
+    replaceAgents?: boolean
     autoConnect?: boolean
     lastProbe?: SshRelayProfile['lastProbe']
   }): SshRelayStatus {
-    const id = `ssh_${randomUUID().slice(0, 8)}`
     const validated = validateSshTarget({
-      id,
+      id: 'validate',
       displayName: input.displayName?.trim() || input.host.trim(),
       host: input.host,
       user: input.user,
@@ -203,6 +224,38 @@ export class SshRelayManager {
     const probedDefaults = Array.isArray(input.lastProbe?.agents)
       ? input.lastProbe.agents.filter((a) => a.installed).map((a) => a.id)
       : []
+    const requestedAgents = Array.isArray(input.agents) && input.agents.length > 0
+      ? [...new Set(input.agents)]
+      : probedDefaults.length > 0
+        ? [...new Set(probedDefaults)]
+        : ['claude', 'codex']
+
+    // Deduplicate by SSH target or probed remote machine identity so adding a new agent to an already-connected
+    // remote host updates the SAME virtual device instead of registering a duplicate device on the Hub.
+    const existing = this.profiles.find((p) =>
+      sameSshRelayTarget(p, {
+        host: validated.host,
+        user: validated.user,
+        port: validated.port,
+        lastProbe: input.lastProbe,
+      }),
+    )
+    if (existing) {
+      existing.displayName = input.displayName?.trim() || existing.displayName || validated.host
+      if (validated.user) existing.user = validated.user
+      if (validated.port !== undefined) existing.port = validated.port
+      if (validated.identityFile) existing.identityFile = validated.identityFile
+      if (validated.sshConfigPath) existing.sshConfigPath = validated.sshConfigPath
+      existing.agents = input.replaceAgents === true
+        ? requestedAgents
+        : [...new Set([...existing.agents, ...requestedAgents])]
+      if (input.autoConnect !== undefined) existing.autoConnect = input.autoConnect
+      if (input.lastProbe) existing.lastProbe = input.lastProbe
+      this.saveProfiles()
+      return this.list().find((x) => x.id === existing.id)!
+    }
+
+    const id = `ssh_${randomUUID().slice(0, 8)}`
     const profile: SshRelayProfile = {
       id,
       displayName: validated.displayName,
@@ -211,11 +264,7 @@ export class SshRelayManager {
       ...(validated.port !== undefined ? { port: validated.port } : {}),
       ...(validated.identityFile ? { identityFile: validated.identityFile } : {}),
       ...(validated.sshConfigPath ? { sshConfigPath: validated.sshConfigPath } : {}),
-      agents: Array.isArray(input.agents) && input.agents.length > 0
-        ? [...new Set(input.agents)]
-        : probedDefaults.length > 0
-          ? [...new Set(probedDefaults)]
-          : ['claude', 'codex'],
+      agents: requestedAgents,
       autoConnect: input.autoConnect !== false,
       ...(input.lastProbe ? { lastProbe: input.lastProbe } : {}),
     }
@@ -272,6 +321,17 @@ export class SshRelayManager {
       agents: probed.agents,
     }
     this.saveProfiles()
+
+    // If probing revealed this target matches an earlier relay profile (e.g. alias vs FQDN),
+    // merge into the primary profile, revoke any duplicate device, and reconnect the canonical one.
+    const dupOf = this.profiles.find((p) => p.id !== profile.id && sameSshRelayTarget(p, profile))
+    if (dupOf) {
+      const mergedId = await this.consolidateDuplicates(profile.id)
+      if (mergedId && mergedId !== profile.id) {
+        await transport.closeControlMaster().catch(() => undefined)
+        return this.connect(mergedId)
+      }
+    }
 
     const installedIds = new Set(probed.agents.filter((a) => a.installed).map((a) => a.id))
     const selectedIds = profile.agents.filter((aid) => installedIds.has(aid))
@@ -380,15 +440,75 @@ export class SshRelayManager {
     await this.disconnect(id)
     const idx = this.profiles.findIndex((p) => p.id === id)
     if (idx < 0) return { removed: false }
-    this.profiles.splice(idx, 1)
+    const [removedProfile] = this.profiles.splice(idx, 1)
+    const savedCreds = this.tokenStoreFor(id).load()
+    const deviceId = removedProfile?.deviceId ?? savedCreds?.deviceId
     this.saveProfiles()
     try { this.tokenStoreFor(id).clear() } catch { /* ignore */ }
     try { rmSync(join(this.o.stateDir, 'hosts', id), { recursive: true, force: true }) } catch { /* ignore */ }
+    if (deviceId && this.o.revokeDevice) {
+      await this.o.revokeDevice(deviceId).catch(() => undefined)
+    }
     return { removed: true }
+  }
+
+  /**
+   * Merge any duplicate SSH relay profiles targeting the same remote machine into a single canonical profile
+   * (preserving the primary paired `deviceId` and unioning all enabled `agents`), disconnect & remove duplicate
+   * entries, and revoke orphaned duplicate devices on the Hub.
+   */
+  async consolidateDuplicates(trackProfileId?: string): Promise<string | undefined> {
+    let trackedId = trackProfileId
+    const kept: SshRelayProfile[] = []
+    const toRemove: Array<{ dup: SshRelayProfile; primaryDeviceId?: string }> = []
+
+    // Prefer keeping profiles that already hold a paired deviceId (in original order) so existing sessions stay attached.
+    const ordered = [...this.profiles].sort((a, b) => {
+      const aHasDev = Boolean(a.deviceId ?? this.tokenStoreFor(a.id).load()?.deviceId) ? 0 : 1
+      const bHasDev = Boolean(b.deviceId ?? this.tokenStoreFor(b.id).load()?.deviceId) ? 0 : 1
+      return aHasDev - bHasDev
+    })
+
+    for (const p of ordered) {
+      const primary = kept.find((k) => sameSshRelayTarget(k, p))
+      if (!primary) {
+        kept.push(p)
+        continue
+      }
+      primary.agents = [...new Set([...primary.agents, ...p.agents])]
+      primary.autoConnect = primary.autoConnect || p.autoConnect
+      if (p.lastProbe && (!primary.lastProbe || p.lastProbe.at > primary.lastProbe.at)) {
+        primary.lastProbe = p.lastProbe
+      }
+      if (!primary.user && p.user) primary.user = p.user
+      if (!primary.identityFile && p.identityFile) primary.identityFile = p.identityFile
+      if (!primary.sshConfigPath && p.sshConfigPath) primary.sshConfigPath = p.sshConfigPath
+      const primaryDeviceId = primary.deviceId ?? this.tokenStoreFor(primary.id).load()?.deviceId
+      toRemove.push({ dup: p, ...(primaryDeviceId ? { primaryDeviceId } : {}) })
+      if (trackedId === p.id) trackedId = primary.id
+    }
+
+    if (toRemove.length === 0) return trackedId
+
+    for (const { dup, primaryDeviceId } of toRemove) {
+      await this.disconnect(dup.id)
+      const dupDeviceId = dup.deviceId ?? this.tokenStoreFor(dup.id).load()?.deviceId
+      try { this.tokenStoreFor(dup.id).clear() } catch { /* ignore */ }
+      try { rmSync(join(this.o.stateDir, 'hosts', dup.id), { recursive: true, force: true }) } catch { /* ignore */ }
+      if (dupDeviceId && dupDeviceId !== primaryDeviceId && this.o.revokeDevice) {
+        await this.o.revokeDevice(dupDeviceId).catch(() => undefined)
+      }
+      this.o.log?.('info', 'consolidated duplicate SSH relay profile', { removedId: dup.id, host: dup.host, dupDeviceId })
+    }
+
+    this.profiles = kept
+    this.saveProfiles()
+    return trackedId
   }
 
   /** Connect all profiles marked `autoConnect: true` in the background (errors logged, never fatal). */
   async connectAuto(): Promise<void> {
+    await this.consolidateDuplicates().catch(() => undefined)
     const toStart = this.profiles.filter((p) => p.autoConnect && !this.active.has(p.id))
     await Promise.allSettled(
       toStart.map((p) =>

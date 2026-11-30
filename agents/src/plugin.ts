@@ -36,13 +36,19 @@ export async function apply(ctx: DshCtx, config: PluginConfig = {}): Promise<voi
   const llm = await import('@deepseek-ai/dsh-llm') as unknown as Parameters<typeof createDshHost>[1]
   const locator: ChiefLocator = resolved.statePath === undefined ? new StaticChiefLocator([]) : new StateJsonLocator(resolved.statePath, resolved.chiefName)
   const logger = ctx.logger
+  const emitWarnDiag = (message: string): void => {
+    logger?.warn(message)
+    if (message.includes('wake')) {
+      try { process.stderr.write(JSON.stringify({ level: 'warn', code: 'E_BRIDGE_WAKE', message: message.slice(0, 240) }) + '\n') } catch { /* ignore */ }
+    }
+  }
   const bridge = new AnywhereBridge({
     config: resolved,
     host: createDshHost(ctx, llm),
     locator,
     log: {
       info: (message) => logger?.info(message),
-      warn: (message) => logger?.warn(message),
+      warn: emitWarnDiag,
     },
   })
   logger?.info(`anywhere-bridge: active (${describeConfig(resolved)})`)

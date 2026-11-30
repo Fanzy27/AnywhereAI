@@ -5,7 +5,14 @@
 .console-sum-stats { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: baseline; min-width: 0; flex: 1 1 280px; margin: 0; font-size: var(--fs-md); color: var(--text-2); }
 .console-stat { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .console-stat b { color: var(--text); font-weight: 400; }
-@media (max-width: 719px) { .console-sum .btn { width: 100%; } }
+@media (max-width: 719px) {
+  .console-sum .btn { width: 100%; border-radius: var(--r-pill); min-height: 44px; }
+  .console-sum .btn-danger { background: var(--danger-soft); border-color: transparent; }
+  .console-split .seg,
+  .console-embedded .seg { display: flex; width: 100%; padding: 3px; border: 0; border-radius: var(--r-pill); background: var(--surface-3); }
+  .console-split .seg button,
+  .console-embedded .seg button { flex: 1 1 0; min-height: 38px; border-radius: var(--r-pill); }
+}
 
 /* list rows (agents, devices, tasks) */
 .console-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
@@ -27,10 +34,14 @@
 .console-row-actions { display: flex; align-items: center; gap: var(--s1); padding: var(--s2) var(--s1) 0 0; flex: none; }
 .console-list-narrow .console-row { flex-wrap: wrap; }
 .console-list-narrow .console-row-actions { padding: 0 0 var(--s2) calc(var(--s2) + 32px); }
+.console-row[data-state="working"] .dot-ok { animation: pulse-dot 2s ease-in-out infinite; }
 @media (max-width: 719px) {
   .console-row { flex-wrap: wrap; }
   .console-row-main { padding: var(--s3) 0; }
-  .console-row-actions { width: 100%; padding: 0 0 var(--s2) 36px; margin-top: calc(var(--s2) * -1); }
+  .console-row-actions { width: 100%; padding: 2px 0 var(--s3) 34px; margin-top: -4px; gap: 8px; }
+  .console-row-actions .icon-btn { width: 36px; height: 36px; border-radius: var(--r-pill); background: var(--surface); border: 1px solid var(--line); color: var(--text-2); }
+  .console-row-actions .icon-btn:disabled { opacity: .42; }
+  .console-row-actions .btn-ghost { min-height: 36px; padding: 0 13px; border-radius: var(--r-pill); background: var(--surface); border: 1px solid var(--line); color: var(--text); font-size: 13.5px; }
 }
 
 /* agent detail */

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { ArrowLeft, Settings } from 'lucide-react'
 import { Check, Plus, Search, X } from '../../ui/icons'
-import { Button, IconButton, Overlay, cx } from '../../ui'
+import { AutoGrowTextarea, Button, IconButton, Overlay, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isApiError } from '../../lib/api/client'
@@ -662,17 +662,19 @@ export function McpAddModal({
             {varPreset.variable.choices ? (
               <div className="mcp-field">
                 <label className="field-label" htmlFor="mcp-var-select">{t(varPreset.variable.labelKey)}</label>
-                <select
+                <SelectField
                   id="mcp-var-select"
-                  className="select"
                   value={varValue}
                   disabled={saving}
-                  onChange={(e) => setVarValue(e.target.value)}
-                >
-                  {varPreset.variable.choices.map((c) => (
-                    <option key={c.value} value={c.value}>{c.name} — {c.place} ({c.value})</option>
-                  ))}
-                </select>
+                  ariaLabel={t(varPreset.variable.labelKey)}
+                  sheetTitle={t(varPreset.variable.labelKey)}
+                  options={varPreset.variable.choices.map((c) => ({
+                    value: c.value,
+                    label: c.name,
+                    hint: `${c.place} (${c.value})`,
+                  }))}
+                  onChange={setVarValue}
+                />
               </div>
             ) : (
               <div className="mcp-field">
@@ -710,10 +712,10 @@ export function McpAddModal({
           <div className={cx('stack gap-4')}>
             <div className="mcp-field">
               <label className="field-label" htmlFor="mcp-smart-paste">{t('mcp.addModal.pasteLabel')}</label>
-              <textarea
+              <AutoGrowTextarea
                 id="mcp-smart-paste"
                 className="textarea"
-                rows={3}
+                minRows={3}
                 value={pasteInput}
                 disabled={parsing || saving}
                 placeholder={t('mcp.addModal.pastePh')}

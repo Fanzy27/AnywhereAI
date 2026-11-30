@@ -13,7 +13,7 @@
  *  - Every revealed/live window is persisted to the device local cache (Desktop JSONL / Web IndexedDB).
  */
 import { getHub, hubClient, stableHubKey } from '../../lib/api'
-import { cacheLoad, cacheSave } from '../../lib/sessionCache'
+import { cacheDrop, cacheLoad, cacheSave } from '../../lib/sessionCache'
 import { ApiError, isApiError } from '../../lib/api/client'
 import { loadProtocol, type Protocol, type SessionEvent, type SessionMeta, type SessionQueueState, type SnapshotResponse, type StreamMsg } from '../../lib/api/protocol'
 import { Timeline, projectAll } from '../../lib/api/timeline'
@@ -151,6 +151,39 @@ export function mergeSessionEvents(cached: readonly SessionEvent[], incoming: re
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
 }
 
+export interface SeqGap {
+  fromExclusive: number
+  toExclusive: number
+}
+
+/** Detect any internal `seq` holes in an ascending event list (e.g. cached 4pm + fresh 7pm with 5pm missing). */
+export function findSeqGaps(events: readonly SessionEvent[]): SeqGap[] {
+  const gaps: SeqGap[] = []
+  for (let i = 1; i < events.length; i++) {
+    const prev = events[i - 1]!.seq
+    const cur = events[i]!.seq
+    if (cur > prev + 1) gaps.push({ fromExclusive: prev, toExclusive: cur })
+  }
+  return gaps
+}
+
+const ROOT_TURN_OPENER_KINDS = new Set(['user_message', 'turn_started', 'turn_active'])
+const ROOT_MID_TURN_KINDS = new Set([
+  'text_delta', 'text_end', 'reasoning', 'tool_call_started', 'tool_call_input_delta',
+  'tool_call_input', 'tool_call_progress', 'tool_call_ended', 'turn_ended',
+])
+
+/** True when a window begins in the middle of a root turn (before its `turn_started` / `user_message`). */
+export function startsMidTurn(events: readonly SessionEvent[]): boolean {
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!
+    if ((e.agentPath?.length ?? 0) > 0) continue
+    if (ROOT_TURN_OPENER_KINDS.has(e.kind)) return false
+    if (ROOT_MID_TURN_KINDS.has(e.kind)) return true
+  }
+  return false
+}
+
 /** Pending requests minus those a later event settled (approval answered / question answered / request cancelled). */
 export function settledPending(pending: readonly PendingRequestSummary[], events: readonly SessionEvent[]): PendingRequestSummary[] {
   if (!pending.length) return pending as PendingRequestSummary[]
@@ -252,6 +285,7 @@ function flushPersist(): void {
     if (!persistTimers.has(key)) continue
     clearTimeout(persistTimers.get(key)!)
     persistTimers.delete(key)
+    if (findSeqGaps(entry.events).length > 0) continue
     void cacheSave({ hub: entry.space, id: entry.id, events: entry.events, lastSeq: entry.lastSeq, beforeSeq: entry.beforeSeq, hasMoreBefore: entry.hasMoreBefore, updatedAt: Date.now() })
   }
 }
@@ -261,18 +295,21 @@ if (typeof window !== 'undefined') {
 }
 
 function schedulePersist(entry: SessionEntry): void {
+  // Never bake an internal seq hole into durable local storage: wait until `healInternalGaps` closes or trims it.
+  if (findSeqGaps(entry.events).length > 0) return
   const key = keyOf(entry.hub, entry.id)
   const prev = persistTimers.get(key)
   if (prev !== undefined) clearTimeout(prev)
   persistTimers.set(key, setTimeout(() => {
     persistTimers.delete(key)
+    if (findSeqGaps(entry.events).length > 0) return
     void cacheSave({ hub: entry.space, id: entry.id, events: entry.events, lastSeq: entry.lastSeq, beforeSeq: entry.beforeSeq, hasMoreBefore: entry.hasMoreBefore, updatedAt: Date.now() })
   }, 800))
 }
 
 function flushEntry(hub: string, sid: string): void {
   const entry = entries.get(keyOf(hub, sid))
-  if (!entry) return
+  if (!entry || findSeqGaps(entry.events).length > 0) return
   const key = keyOf(hub, sid)
   const t = persistTimers.get(key)
   if (t !== undefined) { clearTimeout(t); persistTimers.delete(key) }
@@ -479,7 +516,13 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
   entry.lastFrameAt = Date.now()
   switch (msg.type) {
     case 'event': {
+      const prevTailSeq = entry.events.length ? entry.events[entry.events.length - 1]!.seq : 0
       const changed = applyEvents(entry, [msg.event])
+      // If a live SSE frame jumped ahead of our cached tail (e.g. after sleep/disconnect), immediately heal the
+      // missing middle range instead of letting the gap sit permanently between old cache and live frames.
+      if (changed && prevTailSeq > 0 && msg.event.seq > prevTailSeq + 1) {
+        void healInternalGaps(hub, sid).catch(() => undefined)
+      }
       let metaChanged = false
       if ((msg.event.agentPath?.length ?? 0) === 0) {
         const curMeta = entry.meta ?? entry.pendingMeta
@@ -556,15 +599,24 @@ export function storeApplyFrame(hub: string, sid: string, msg: StreamMsg): boole
 /* ---------------- snapshot / chunked non-disruptive history ---------------- */
 
 const inflight = new Map<string, Promise<void>>()
+const gapHealing = new Map<string, Promise<void>>()
 function asErr(e: unknown): ApiError { return isApiError(e) ? e : new ApiError('E_NETWORK', 'hub unreachable') }
 
 /** One history page. Events come back ascending, all older than `before`. */
 const BLOCK_PAGE = 500
+/** Snapshot tail size: fetch up to a full page so active/recent turns are not sliced mid-sentence. */
+const SNAPSHOT_LIMIT = 500
 /** One revealed history block = 5 completed root turns (matches UX pacing + history-chunk-qa). */
 export const TURNS_PER_BLOCK = 5
 const MAX_BLOCK_PAGES = 6
+/** Max backward history pages fetched to close an internal seq gap (24 * 500 = 12,000 events). */
+const MAX_GAP_PAGES = 24
 
 const isRootTurnEnd = (e: SessionEvent): boolean => e.kind === 'turn_ended' && (e.agentPath?.length ?? 0) === 0
+const isPreTurnMeta = (e: SessionEvent): boolean =>
+  e.kind === 'input_handled' || e.kind === 'input_queued' || e.kind === 'state_changed'
+  || e.kind === 'model' || e.kind === 'effort' || e.kind === 'mode_changed'
+  || e.kind === 'service_tier' || e.kind === 'usage'
 
 /** How many completed root turns an event list ends with (used to cut blocks at turn boundaries). */
 function blockStartIndex(events: readonly SessionEvent[], turns: number): number {
@@ -574,9 +626,12 @@ function blockStartIndex(events: readonly SessionEvent[], turns: number): number
       ends++
       if (ends === turns) {
         let j = i
-        while (j > 0 && events[j]!.kind !== 'turn_started') j--
-        // Include the user message immediately preceding that turn_started if present
-        if (j > 0 && events[j - 1]!.kind === 'user_message') j--
+        while (j > 0 && events[j]!.kind !== 'turn_started' && events[j]!.kind !== 'turn_active') j--
+        // Include the user message immediately preceding that turn_started (skipping intermediate bookkeeping events).
+        let k = j - 1
+        let hops = 0
+        while (k >= 0 && hops < 6 && isPreTurnMeta(events[k]!)) { k--; hops++ }
+        if (k >= 0 && events[k]!.kind === 'user_message') j = k
         return j
       }
     }
@@ -679,12 +734,12 @@ async function fetchPage(sid: string, before: number, limit = BLOCK_PAGE): Promi
 async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
   const entry = storeEnsure(hub, sid)
   if (entry.loadingOlder || !entry.hasMoreBefore || entry.beforeSeq === null) return
-  if (rootTurnEnds(entry.events) >= TURNS_PER_BLOCK) return
+  if (rootTurnEnds(entry.events) >= TURNS_PER_BLOCK && !startsMidTurn(entry.events)) return
   entry.loadingOlder = true
   notify(hub, sid)
   try {
     for (let page = 0; page < 4 && entry.hasMoreBefore && entry.beforeSeq !== null; page++) {
-      if (rootTurnEnds(entry.events) >= TURNS_PER_BLOCK) break
+      if (rootTurnEnds(entry.events) >= TURNS_PER_BLOCK && !startsMidTurn(entry.events)) break
       const older = await fetchPage(sid, entry.beforeSeq)
       if (older.events.length === 0) { entry.hasMoreBefore = false; break }
       const oldest = entry.events[0]?.seq ?? Number.POSITIVE_INFINITY
@@ -704,13 +759,16 @@ async function fillWindowToBlock(hub: string, sid: string): Promise<void> {
 }
 
 /**
- * Guarantee an opened session has at least one block (e.g. a Chief kickoff sitting beyond one 100-event snapshot,
- * or a session that was previously snapshot-only pre-warmed by the sidebar). No-op when we already hold a full block.
+ * Guarantee an opened session has at least one block (e.g. a Chief kickoff sitting beyond one snapshot,
+ * or a session whose opening visible event sits mid-turn). No-op when we already hold a clean block.
  */
 export async function ensureOpeningBlock(hub: string, sid: string): Promise<void> {
   const entry = storeGet(hub, sid)
   if (!entry) return
-  if (rootTurnEnds(entry.events) < TURNS_PER_BLOCK && entry.hasMoreBefore && entry.carry.length === 0) {
+  if (findSeqGaps(entry.events).length > 0) {
+    await healInternalGaps(hub, sid)
+  }
+  if ((rootTurnEnds(entry.events) < TURNS_PER_BLOCK || startsMidTurn(entry.events)) && entry.hasMoreBefore && entry.carry.length === 0) {
     await fillWindowToBlock(hub, sid)
   }
 }
@@ -725,17 +783,16 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
     await running
     if (o.prefetch) return
     const cur = entries.get(key)
-    if (cur && cur.events.length > 0) return
+    if (cur && cur.events.length > 0 && findSeqGaps(cur.events).length === 0) return
   }
   const p = (async () => {
     const entry = storeEnsure(hub, sid)
     try {
       const p2 = await protocol()
       await hydrateFromCache(hub, sid)
-      const cachedLast = entry.lastSeq
       let raw = await hubClient.get<unknown>(
         `/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`,
-        o.prefetch ? { query: { prefetch: '1' } } : undefined,
+        { query: o.prefetch ? { limit: SNAPSHOT_LIMIT, prefetch: '1' } : { limit: SNAPSHOT_LIMIT } },
       )
       let parsed = p2.SnapshotResponseSchema.safeParse(raw)
       if (!parsed.success) throw new ApiError('E_VALIDATION', 'snapshot failed validation')
@@ -751,21 +808,25 @@ export async function ensureSnapshot(hub: string, sid: string, o: { history?: bo
       ) {
         externalSyncTriedAt.set(key, Date.now())
         await hubClient.post(`/api/v1/sessions/${encodeURIComponent(sid)}/sync-external`, {}).catch(() => undefined)
-        raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`)
+        raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/snapshot`, { query: { limit: SNAPSHOT_LIMIT } })
         parsed = p2.SnapshotResponseSchema.safeParse(raw)
         if (parsed.success) snap = parsed.data as SnapshotResponse
       }
       applySnapshot(entry, snap, { authoritative: o.authoritative })
       notify(hub, sid)
-      // Fill any gap between locally cached tail and fresh snapshot
-      if (cachedLast > 0 && snap.asOfSeq > cachedLast) {
-        const firstNew = snap.events[0]?.seq ?? snap.asOfSeq + 1
-        if (firstNew > cachedLast + 1) void fillGap(hub, sid, cachedLast, snap.asOfSeq)
+      // Heal ANY internal seq hole (whether between old local cache and fresh snapshot, from live SSE frames
+      // that raced hydrateFromCache, or from a previously-corrupted disk cache).
+      if (findSeqGaps(entry.events).length > 0) {
+        if (o.prefetch) {
+          void healInternalGaps(hub, sid).catch(() => undefined)
+        } else {
+          await healInternalGaps(hub, sid)
+        }
       }
       // Background sidebar prefetch ONLY warms the snapshot tail — never issue /history calls for unopened sessions!
       if (o.prefetch) return
-      // Guarantee single-long-turn opening prompt (Chief kickoff) is on screen
-      if (rootTurnEnds(entry.events) < TURNS_PER_BLOCK && entry.hasMoreBefore && entry.carry.length === 0) {
+      // Guarantee single-long-turn opening prompt (Chief kickoff) or mid-turn head is on screen
+      if ((rootTurnEnds(entry.events) < TURNS_PER_BLOCK || startsMidTurn(entry.events)) && entry.hasMoreBefore && entry.carry.length === 0) {
         await fillWindowToBlock(hub, sid)
       }
       // Silently prefetch ONE older block into `entry.chunk` (outside rendered DOM) so top-scroll reveal is instant!
@@ -827,7 +888,9 @@ async function collectBlock(sid: string, entry: SessionEntry): Promise<{ chunk: 
     if (!contiguous) { batchFailed = true; break }
     events = dedup
     cursor = events[0]?.seq ?? null
-    hasMore = pages.some((p) => p.hasMore)
+    // `cursors` runs newest-to-oldest (`cursor`, `cursor - BLOCK_PAGE`, ...), so the last page determines whether
+    // even older history remains beyond the batch.
+    hasMore = pages[pages.length - 1]?.hasMore === true
   }
   if (batchFailed) {
     const sequential = await collectSequential(sid, entry)
@@ -911,25 +974,88 @@ export async function revealOlder(hub: string, sid: string): Promise<'revealed' 
   }
 }
 
-/** Fill the gap between the cached tail and a fresh snapshot with the events in between (bounded). */
-async function fillGap(hub: string, sid: string, fromExclusive: number, targetAsOf: number): Promise<void> {
-  const entry = storeEnsure(hub, sid)
-  const p2 = await protocol()
-  let cursor = fromExclusive
-  let pages = 0
-  try {
-    while (cursor < targetAsOf && pages++ < 12) {
-      const raw = await hubClient.get<unknown>(`/api/v1/sessions/${encodeURIComponent(sid)}/events`, { query: { after: `seq:${cursor}`, limit: 500 } })
-      const parsed = p2.EventsAfterResponseSchema.safeParse(raw)
-      if (!parsed.success) return
-      const page = parsed.data
-      if (page.snapshotRequired === true) return
-      const events = page.events as SessionEvent[]
-      if (events.length > 0) { applyEvents(entry, events); cursor = events[events.length - 1]?.seq ?? cursor }
-      if (!page.hasMore) break
+/**
+ * Detect and heal every internal `seq` gap in `entry.events` by paging `/history` backwards from the right edge of
+ * each gap (newest gap first, up to `MAX_GAP_PAGES * BLOCK_PAGE` = 12,000 events).
+ *
+ * Invariant: if a gap exceeds the heal budget or cannot be fetched (network/pruned), we NEVER leave two disconnected
+ * time periods glued together in `entry.events` — we trim the stale pre-gap prefix, preserve the contiguous post-gap
+ * tail, mark `hasMoreBefore = true`, and replace the local cache so scrolling up cleanly loads older history.
+ */
+export async function healInternalGaps(hub: string, sid: string): Promise<void> {
+  const key = keyOf(hub, sid)
+  const existing = gapHealing.get(key)
+  if (existing) return existing
+  const run = (async () => {
+    const entry = storeGet(hub, sid)
+    if (!entry) return
+    const gaps = findSeqGaps(entry.events)
+    if (gaps.length === 0) return
+
+    let trimmedToSeq: number | null = null
+    let pagesUsed = 0
+
+    // Heal from the newest gap backwards so the most recent turns are always restored first.
+    for (let gi = gaps.length - 1; gi >= 0; gi--) {
+      const gap = gaps[gi]!
+      let cursor = gap.toExclusive
+      let closed = false
+      let transientError = false
+      try {
+        while (cursor > gap.fromExclusive + 1 && pagesUsed < MAX_GAP_PAGES) {
+          const page = await fetchPage(sid, cursor, BLOCK_PAGE)
+          pagesUsed++
+          if (page.events.length === 0) break
+          const inGap = page.events.filter((e) => e.seq > gap.fromExclusive && e.seq < gap.toExclusive)
+          if (inGap.length > 0) applyEvents(entry, inGap)
+          const oldestSeq = page.events[0]!.seq
+          if (oldestSeq >= cursor) break
+          cursor = oldestSeq
+          if (cursor <= gap.fromExclusive + 1) {
+            closed = true
+            break
+          }
+          if (!page.hasMore) break
+        }
+      } catch {
+        transientError = true
+      }
+      if (!closed && !transientError && cursor > gap.fromExclusive + 1) {
+        // Confirmed unbridgeable (gap > 12,000 events or pruned on Hub): trim the disconnected stale prefix
+        // so we never keep or persist two disjoint time periods glued together.
+        trimmedToSeq = cursor
+        break
+      }
     }
+
+    if (trimmedToSeq !== null) {
+      const contiguousTail = entry.events.filter((e) => e.seq >= trimmedToSeq)
+      entry.events = contiguousTail
+      entry.beforeSeq = contiguousTail[0]?.seq ?? trimmedToSeq
+      entry.lastSeq = contiguousTail.length ? contiguousTail[contiguousTail.length - 1]!.seq : entry.lastSeq
+      entry.hasMoreBefore = true
+      entry.carry = []
+      entry.carryHasMore = true
+      entry.chunk = null
+      entry.chunkRest = []
+      entry.chunkHasMore = false
+      entry.chunkCursor = null
+      project(entry)
+      notify(hub, sid)
+      await cacheDrop(entry.space, sid)
+      flushEntry(hub, sid)
+      return
+    }
+
     notify(hub, sid)
-  } catch { /* the snapshot tail is still usable */ }
+    if (findSeqGaps(entry.events).length === 0) {
+      flushEntry(hub, sid)
+    }
+  })().finally(() => {
+    if (gapHealing.get(key) === run) gapHealing.delete(key)
+  })
+  gapHealing.set(key, run)
+  return run
 }
 
 /** Background warm-up: make opening this session a local 0ms paint. Safe to call repeatedly (TTL + in-flight dedupe). */
@@ -969,7 +1095,7 @@ export function storeSize(hub?: string): number {
 
 /** Test seam: drop everything (including the lazily loaded protocol). */
 export function __resetStore(): void {
-  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear(); externalSyncTriedAt.clear()
+  entries.clear(); open.clear(); listeners.clear(); notifyQueue.clear(); inflight.clear(); gapHealing.clear(); externalSyncTriedAt.clear()
   if (notifyFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(notifyFrame)
   notifyFrame = null
   proto = null; protoPromise = null

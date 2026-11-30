@@ -158,3 +158,138 @@ test('RC-6 + NR-7 + RC-1 chief-side: quiet-hours urgency inversion fixed, Rule.q
     await stopShared()
   }
 })
+
+test('wake reliability regressions: cross-target cap isolation, per-project escalation cooldown, multi-candidate handoff survival, mid-turn turn_done deferral, newest board notices, and agent proactivity read', async () => {
+  const dayNow = Date.parse('2026-11-30T15:00:00+08:00')
+  const env = await makeEnv({}, { chiefNow: () => dayNow, docNow: () => dayNow })
+  try {
+    const wakes = env.core.chief.wakes
+    const { buildChiefBoard } = await import('../src/chief/board.ts')
+    const { markCandidate } = await import('../src/extract/candidates.ts')
+
+    // 1) Project Bot wakes do NOT count against Chief's maxModelTurnsPerDay/maxWakesPerDay, and hitting
+    //    maxModelTurnsPerDay on routine Chief wakes does NOT starve project_escalation, urgent wakes, or Project Bot wakes.
+    await env.core.chief.proactivity.update({
+      enabled: true, timezone: 'Asia/Shanghai', quietStart: '23:00', quietEnd: '07:30', quietMinPriority: 80,
+      maxWakesPerDay: 2, maxModelTurnsPerDay: 1,
+    })
+    // Ack 2 Project Bot targeted wakes -> Chief's modelTurnsToday must still be 0
+    for (let i = 1; i <= 2; i++) {
+      const id = await wakes.enqueue({ kind: 'turn_done', priority: 80, text: `bot receipt ${i}`, targetAgentId: 'bot_a', dedupeKey: `bot-rcpt-${i}` })
+      assert.ok(id)
+      const claimed = await wakes.claim({ includeAnyTarget: true })
+      assert.equal(claimed?.id, id)
+      await wakes.ack(id!, true)
+    }
+    const proactData = await env.core.chief.proactivity.get()
+    assert.equal(await env.core.chief.proactivity.modelTurnsToday(proactData), 0, 'Project Bot acks must not consume Chief modelTurnsToday')
+    assert.equal(await env.core.chief.proactivity.wakesToday(proactData), 0, 'Project Bot wakes must not consume Chief wakesToday')
+
+    // Now consume Chief's 1 routine turn budget
+    const routine1 = await wakes.enqueue({ kind: 'morning_brief', priority: 65, text: 'brief 1', dedupeKey: 'cap-brief-1' })
+    assert.ok(routine1)
+    assert.equal((await wakes.claim({ includeAnyTarget: true }))?.id, routine1)
+    await wakes.ack(routine1!, true)
+
+    // Another routine low-priority wake is throttled at claim(), while project_escalation + Project Bot wake still claim!
+    const routine2 = await wakes.enqueue({ kind: 'morning_brief', priority: 65, text: 'brief 2', dedupeKey: 'cap-brief-2' })
+    assert.ok(routine2)
+    const escA = await wakes.enqueueWithResult({
+      kind: 'project_escalation', priority: 70, text: 'Proj A asks to change default model',
+      targetAgentId: null, dedupeKey: 'esc-a-1', payload: { projectId: 'prj_a' },
+    })
+    assert.ok(escA.id, 'project_escalation must bypass routine daily cap')
+    // Per-project cooldown: Project B escalating within 60s must NOT be dropped by Project A's escalation!
+    const escB = await wakes.enqueueWithResult({
+      kind: 'project_escalation', priority: 70, text: 'Proj B asks something else',
+      targetAgentId: null, dedupeKey: 'esc-b-1', payload: { projectId: 'prj_b' },
+    })
+    assert.ok(escB.id, 'different projectId must not hit global 60s cooldown')
+    // Same projectId routine escalation within 60s hits cooldown and reports skippedReason explicitly
+    const escADup = await wakes.enqueueWithResult({
+      kind: 'project_escalation', priority: 70, text: 'Proj A repeat',
+      targetAgentId: null, dedupeKey: 'esc-a-2', payload: { projectId: 'prj_a' },
+    })
+    assert.equal(escADup.id, undefined)
+    assert.equal(escADup.skippedReason, 'cooldown')
+    // Urgent escalation on same project bypasses 60s cooldown
+    const escAUrg = await wakes.enqueueWithResult({
+      kind: 'project_escalation', priority: 82, text: 'Proj A urgent blocker',
+      targetAgentId: null, dedupeKey: 'esc-a-urg', payload: { projectId: 'prj_a' },
+    })
+    assert.ok(escAUrg.id, 'urgent escalation (>=80) must bypass cooldown')
+
+    const c1 = await wakes.claim({ includeAnyTarget: true })
+    assert.equal(c1?.id, escAUrg.id)
+    const c2 = await wakes.claim({ includeAnyTarget: true })
+    assert.equal(c2?.id, escA.id)
+    const c3 = await wakes.claim({ includeAnyTarget: true })
+    assert.equal(c3?.id, escB.id)
+    const c4 = await wakes.claim({ includeAnyTarget: true })
+    assert.equal(c4, undefined, 'routine morning_brief stays throttled when Chief modelTurnsToday >= maxModelTurnsPerDay')
+    await wakes.ack(escAUrg.id!, true)
+    await wakes.ack(escA.id!, true)
+    await wakes.ack(escB.id!, true)
+
+    // 2) Multi-candidate handoff wake survives deciding 1 of 4 candidates until ALL 4 are decided
+    await env.core.chief.proactivity.update({ maxWakesPerDay: 60, maxModelTurnsPerDay: 30 })
+    await env.db.query(`INSERT INTO information_sources(id,kind,name,created_at,updated_at) VALUES('src_multi','wechat','WX',$1,$1)`, [dayNow])
+    for (const cid of ['c_m1', 'c_m2', 'c_m3', 'c_m4']) {
+      await env.db.query(
+        `INSERT INTO candidates(id,source_id,kind,title,confidence,payload,evidence,status,created_at) VALUES($1,'src_multi','doc_patch',$1,0.9,'{}'::jsonb,'[]'::jsonb,'pending',$2)`,
+        [cid, dayNow],
+      )
+    }
+    const handoffId = await wakes.enqueue({
+      kind: 'task_candidate', priority: 70, text: '4 candidates ready', dedupeKey: 'doc_patch_handoff:w_multi',
+      payload: { candidateId: 'c_m1', candidateIds: ['c_m1', 'c_m2', 'c_m3', 'c_m4'] },
+    })
+    assert.ok(handoffId)
+    await markCandidate(env.db, 'c_m1', { status: 'rejected', by: 'user' }, dayNow)
+    const afterOne = (await env.db.query<{ status: string }>(`SELECT status FROM chief_wakes WHERE id=$1`, [handoffId])).rows[0]!
+    assert.equal(afterOne.status, 'pending', 'resolving 1 of 4 candidates must NOT drop the multi-candidate wake')
+    // Claim still succeeds because c_m2..c_m4 are pending
+    const claimedMulti = await wakes.claim({ targetAgentId: null })
+    assert.equal(claimedMulti?.id, handoffId)
+    await wakes.ack(handoffId!, true)
+
+    // 3) Mid-turn `turn_done` (priority 80) defers when Project Bot is running so it never interrupts user chat
+    await env.db.query(
+      `INSERT INTO sessions(id,agent_id,state,kind,worker,title,privacy,created_at,last_at) VALUES('ses_pbot_busy','bot_busy','running','normal',false,'Bot','normal',$1,$1)`,
+      [dayNow],
+    )
+    const botTurnDone = await wakes.enqueue({
+      kind: 'turn_done', priority: 80, text: 'child finished', targetAgentId: 'bot_busy', dedupeKey: 'bot-busy-td',
+    })
+    assert.ok(botTurnDone)
+    assert.equal(await wakes.claim({ targetAgentId: 'bot_busy' }), undefined, 'turn_done must defer while Project Bot is running')
+    const deferredRow = (await env.db.query<{ status: string; available_at: number }>(`SELECT status, available_at FROM chief_wakes WHERE id=$1`, [botTurnDone])).rows[0]!
+    assert.equal(deferredRow.status, 'pending')
+    assert.ok(Number(deferredRow.available_at) > dayNow)
+
+    // 4) Chief board shows newest unread notices first (no LIMIT 5 starvation)
+    for (let i = 1; i <= 6; i++) {
+      await env.db.query(
+        `INSERT INTO chief_notices(id,from_agent,kind,subject,text,refs,created_at) VALUES($1,'bot_a','note',$2,'body','[]'::jsonb,$3)`,
+        [`ntc_order_${i}`, `Notice #${i}`, dayNow + i * 1000],
+      )
+    }
+    const board = await buildChiefBoard(env.db, { now: dayNow + 10_000 })
+    assert.match(board.text, /Notice #6/, 'newest escalation notice must appear on Chief board even with >5 unread notices')
+
+    // 5) GET /api/v1/proactivity allows Chief agent token read (fixes AnywhereBridge userTimezone 403)
+    const pCode = await env.auth.createPairingCode({ kind: 'admin' }, { role: 'client', agent: true })
+    const pPair = await env.auth.pair({
+      protocolVersions: ['1.0'],
+      pairingCode: pCode.pairingCode,
+      device: { id: 'chief-tz-host', name: 'chief', platform: 'linux', os: { name: 'linux' }, app: { name: 'test', version: '0' } },
+      client: { kind: 'node', version: '0' },
+    }, '127.0.0.1')
+    const tzResp = await env.http('GET', '/api/v1/proactivity', { token: pPair.deviceToken })
+    assert.equal(tzResp.status, 200)
+    assert.equal(tzResp.body.settings?.timezone, 'Asia/Shanghai')
+  } finally {
+    await env.close()
+    await stopShared()
+  }
+})

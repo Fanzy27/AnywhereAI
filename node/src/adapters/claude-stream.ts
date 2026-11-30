@@ -5,7 +5,14 @@
  * assistant snapshots fill a missing suffix; they never replay streamed text.
  */
 import type { DraftBody } from './emitter.ts'
-import { canonicalizeToolStart } from '@anywhereai/protocol'
+import { boundText, canonicalizeToolStart, utf8ByteLength } from '@anywhereai/protocol'
+
+const MAX_TOOL_INPUT_BYTES = 700 * 1024
+
+function serializeToolInput(raw: unknown): string {
+  const s = JSON.stringify(raw)
+  return utf8ByteLength(s) > MAX_TOOL_INPUT_BYTES ? boundText(s, MAX_TOOL_INPUT_BYTES, { mode: 'head-tail' }).text : s
+}
 
 const record = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
@@ -62,7 +69,7 @@ export class ClaudeStreamProjection {
       if (body === undefined) return
       if (body.type === 'tool_use') {
         output.push(...this.startTool(body))
-        if (typeof body.id === 'string' && body.input !== undefined) output.push({ kind: 'tool_call_input', callId: body.id, input: JSON.stringify(body.input) })
+        if (typeof body.id === 'string' && body.input !== undefined) output.push({ kind: 'tool_call_input', callId: body.id, input: serializeToolInput(body.input) })
         return
       }
       if (body.type === 'redacted_thinking') { output.push({ kind: 'reasoning', content: { kind: 'redacted' }, ...(id ? { messageId: id } : {}) }); return }
@@ -110,7 +117,7 @@ export class ClaudeStreamProjection {
       ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
       ...(canon.server ? { server: canon.server } : {}),
       ...(canon.toolName ? { toolName: canon.toolName } : {}),
-      ...(hasInput ? { input: JSON.stringify(raw) } : {}),
+      ...(hasInput ? { input: serializeToolInput(raw) } : {}),
     }]
   }
 

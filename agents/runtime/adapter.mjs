@@ -122,7 +122,7 @@ export function formatVaultValidationFeedback(results) {
 }
 
 export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',role='chief',observeVault,catalog,fixedBotId,forkSupported=false}) {
-  const sessions=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
+  const sessions=new Map(),opening=new Map(),routes=new Map(),runs=new Set(),unrouted=new Map(),botTasks=new Map()
   // A server Bot's adapter speaks for exactly one Bot: every command pins that Bot id so the host never
   // falls back to the platform session's current binding (a restarted host may not have it yet).
   const botParam=fixedBotId===undefined?{}:{botId:fixedBotId}
@@ -156,11 +156,21 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     if (message.type === 'binding') {
       const s = sessions.get(message.platformSessionId)
       if (s) {
+        const sameRef = s.ref === message.engineRef && s.projectors.has(message.engineRef)
         s.ref = message.engineRef
         routes.set(message.engineRef, { sessionId: s.sessionId, path: [] })
-        s.projector = new DshProjector(s.emitFromProjector)
-        if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
-        s.projectors.set(message.engineRef, s.projector)
+        if (!sameRef) {
+          s.projector = new DshProjector(s.emitFromProjector)
+          if (s.lastProjectedPlanMode !== undefined) s.projector.syncPlanMode?.(s.lastProjectedPlanMode)
+          s.projectors.set(message.engineRef, s.projector)
+        }
+        // Drain any early session-event / assistant-stream frames buffered for the new part before `binding` arrived
+        // so opening `turn/start`, `user/message`, and head `text_delta` frames are never silently discarded.
+        const buffered = unrouted.get(message.engineRef)
+        if (buffered && buffered.length > 0) {
+          unrouted.delete(message.engineRef)
+          for (const pending of buffered) routeMessage(pending)
+        }
       }
       return
     }
@@ -256,10 +266,11 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
     },
     async open(opts){
       await channel.ready
-      if(sessions.has(opts.sessionId))return sessions.get(opts.sessionId)
+      const inflight = opening.get(opts.sessionId)
+      if (inflight) return await inflight
+      if (sessions.has(opts.sessionId)) return sessions.get(opts.sessionId)
       const emitter=new DraftEmitter(opts.sessionId)
       const s={sessionId:opts.sessionId,emitter,projectors:new Map(),pending:new Map(),children:new Set(),answering:new Set(),ref:opts.engineRef,closed:false,observing:false,lastProjectedPlanMode:undefined,lastProjectedModeId:undefined,lastNonPlanModeId:undefined,executingCommandCount:0}
-      sessions.set(s.sessionId,s)
       const emitModeChange=(planMode,rawModeId,reason)=>{
         const nextModeId=cleanModeId(rawModeId)??(typeof planMode==='boolean'?(planMode?'plan':(s.lastNonPlanModeId??'default')):undefined)
         const planChanged=typeof planMode==='boolean'&&planMode!==s.lastProjectedPlanMode
@@ -300,27 +311,29 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
       const projector=new DshProjector(emitFromProjector);s.projector=projector
       // Prevent a newly started native user/message from duplicating the input
       // already acknowledged by the IPC send call. Automation remains visible.
-      let held
-      try {
-        held=await channel.request('open',{
-          platformSessionId:s.sessionId,
-          cwd:opts.cwd,
-          engineRef:opts.engineRef,
-          mode:opts.mode,
-          role,
-          title:opts.title,
-          ...(opts.model?{model:opts.model}:{}),
-          ...(opts.effort?{effort:opts.effort}:{}),
-          ...(opts.worker===true?{worker:true}:{}),
-          ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
-          ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
-          ...botParam,
-        })
-      } catch(error) { sessions.delete(s.sessionId);throw error }
-      if(opts.model)applied.model=opts.model
-      if(opts.effort)applied.effort=opts.effort
-      s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
-      Object.assign(s,{
+      const runOpen=(async()=>{
+        sessions.set(s.sessionId,s)
+        let held
+        try {
+          held=await channel.request('open',{
+            platformSessionId:s.sessionId,
+            cwd:opts.cwd,
+            engineRef:opts.engineRef,
+            mode:opts.mode,
+            role,
+            title:opts.title,
+            ...(opts.model?{model:opts.model}:{}),
+            ...(opts.effort?{effort:opts.effort}:{}),
+            ...(opts.worker===true?{worker:true}:{}),
+            ...(opts.planMode!==undefined?{planMode:opts.planMode}:{}),
+            ...(opts.modeId!==undefined?{modeId:opts.modeId}:{}),
+            ...botParam,
+          })
+        } catch(error) { sessions.delete(s.sessionId);throw error }
+        if(opts.model)applied.model=opts.model
+        if(opts.effort)applied.effort=opts.effort
+        s.ref=held.engineRef;routes.set(s.ref,{sessionId:s.sessionId,path:[]});s.projectors.set(s.ref,projector)
+        Object.assign(s,{
         engineRef:()=>s.ref,whenEngineRef:async()=>s.ref,
         state:()=>s.closed?'closed':[...s.projectors.values()].some(p=>p.running)?'running':'idle',
         canSteer:()=>false,activeTasks:()=>s.children.size,pendingRequests:()=>s.pending.size,
@@ -452,6 +465,9 @@ export function createDshAdapter({channel,DraftEmitter,model='deepseek-flash',ro
         return off
       }
       return s
+      })()
+      opening.set(s.sessionId, runOpen)
+      try { return await runOpen } finally { if (opening.get(s.sessionId) === runOpen) opening.delete(s.sessionId) }
     },
     async configure(opts){
       // Switch the Bot's model / thinking level / plan mode in place: DS-Bot stores it as a Bot setting and the next part uses it.

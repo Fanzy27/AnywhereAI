@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ChevronDown, RefreshCw, Sparkles } from 'lucide-react'
 import { Check } from '../../ui/icons'
-import { Button, Card, Pill, cx } from '../../ui'
+import { Button, Card, Pill, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
@@ -200,12 +200,16 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
             <div className="stack gap-1">
               <span className="field-label">{t('settings.digest.llm.modelLabel')}</span>
               {availableModels.length > 0 && (
-                <select
-                  className="input"
+                <SelectField
                   value={selectValue}
                   disabled={saving}
-                  onChange={(e) => {
-                    const v = e.target.value
+                  ariaLabel={t('settings.digest.llm.modelLabel')}
+                  sheetTitle={t('settings.digest.llm.modelLabel')}
+                  options={[
+                    ...availableModels.map((m) => ({ value: m, label: m })),
+                    { value: CUSTOM_MODEL_SENTINEL, label: t('settings.digest.llm.customOption') },
+                  ]}
+                  onChange={(v) => {
                     if (v === CUSTOM_MODEL_SENTINEL) {
                       setUseCustomModel(true)
                     } else {
@@ -214,12 +218,7 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
                     }
                     setTestInfo({ kind: 'idle' })
                   }}
-                >
-                  {availableModels.map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                  <option value={CUSTOM_MODEL_SENTINEL}>{t('settings.digest.llm.customOption')}</option>
-                </select>
+                />
               )}
               {(availableModels.length === 0 || selectValue === CUSTOM_MODEL_SENTINEL) && (
                 <input
@@ -253,18 +252,20 @@ export function DigestMemoryCard({ refreshKey = 0 }: { refreshKey?: number }) {
               {showGatewayAdvanced && (
                 <div className="settings-collapse-body stack gap-3">
                   <div className="modal-grid-2">
-                    <label className="stack gap-1">
+                    <div className="stack gap-1">
                       <span className="field-label">{t('settings.digest.llm.protocol')}</span>
-                      <select
-                        className="input"
+                      <SelectField
                         value={llmProtocol}
                         disabled={saving}
-                        onChange={(e) => setLlmProtocol(e.target.value === 'anthropic' ? 'anthropic' : 'openai')}
-                      >
-                        <option value="openai">OpenAI</option>
-                        <option value="anthropic">Anthropic</option>
-                      </select>
-                    </label>
+                        ariaLabel={t('settings.digest.llm.protocol')}
+                        sheetTitle={t('settings.digest.llm.protocol')}
+                        options={[
+                          { value: 'openai', label: 'OpenAI' },
+                          { value: 'anthropic', label: 'Anthropic' },
+                        ]}
+                        onChange={(v) => setLlmProtocol(v === 'anthropic' ? 'anthropic' : 'openai')}
+                      />
+                    </div>
                     <label className="stack gap-1">
                       <span className="field-label">{t('settings.prov.url')}</span>
                       <input

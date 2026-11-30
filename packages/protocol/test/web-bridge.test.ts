@@ -183,3 +183,36 @@ test('tool_call_started preserves MCP server & rawTool and doc_written projects 
   assert.equal(docEv.revision, 2)
   assert.equal(docEv.session, 'ui')
 })
+
+test('tool_call_ended clears inputPartial even when tool_call_input never arrived', () => {
+  const p = createAgentEventProjector()
+  p.push(S({ kind: 'tool_call_started', callId: 'c_part', tool: 'Bash' }, 1))
+  const mid = p.push(S({ kind: 'tool_call_input_delta', callId: 'c_part', delta: '{"command":"echo hi' }, 2)).find((e) => e.t === 'tool.update') as any
+  assert.equal(mid.inputPartial, true)
+  const ended = p.push(S({ kind: 'tool_call_ended', callId: 'c_part', result: 'failed', content: [{ type: 'text', text: 'aborted' }] }, 3)).find((e) => e.t === 'tool.update') as any
+  assert.equal(ended.status, 'failed')
+  assert.equal(ended.inputPartial, false)
+
+  // Complete deltas whose tool_call_input was dropped still recover parsed input on tool_call_ended
+  p.push(S({ kind: 'tool_call_started', callId: 'c_full', tool: 'Bash' }, 4))
+  p.push(S({ kind: 'tool_call_input_delta', callId: 'c_full', delta: '{"command":"echo full"}' }, 5))
+  const endedFull = p.push(S({ kind: 'tool_call_ended', callId: 'c_full', result: 'failed', content: [{ type: 'text', text: 'aborted' }] }, 6)).find((e) => e.t === 'tool.update') as any
+  assert.equal(endedFull.inputPartial, false)
+  assert.deepEqual(endedFull.input, { command: 'echo full' })
+})
+
+test('explicit turn_started while running auto-closes stale turn; orphaned turn_ended allocates a fresh turn number', () => {
+  const p = createAgentEventProjector()
+  // Turn 1 starts at t=1000, never receives turn_ended (gap/crash), then Turn 2 explicitly starts hours later!
+  const s1 = p.push(S({ kind: 'turn_started' }, 1))
+  assert.equal((s1.find((e) => e.t === 'turn.start') as any)?.turn, 1)
+  const s2 = p.push(S({ kind: 'turn_started' }, 2))
+  assert.equal((s2.find((e) => e.t === 'turn.end') as any)?.turn, 1, 'stale open turn 1 must close cleanly before turn 2 starts')
+  assert.equal((s2.find((e) => e.t === 'turn.start') as any)?.turn, 2, 'explicit turn_started must NOT be dropped')
+  const e2 = p.push(S({ kind: 'turn_ended', turn: 99, outcome: { kind: 'completed' } }, 3))
+  assert.equal((e2.find((e) => e.t === 'turn.end') as any)?.turn, 2, 'active turn_ended keeps the matching turn.start number')
+
+  // Orphaned turn_ended after turn 2 already ended must NOT reuse turn 2!
+  const orphan = p.push(S({ kind: 'turn_ended', outcome: { kind: 'completed' } }, 4))
+  assert.equal((orphan.find((e) => e.t === 'turn.end') as any)?.turn, 3, 'orphaned turn_ended must allocate a fresh turn slot')
+})

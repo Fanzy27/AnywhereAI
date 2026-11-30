@@ -176,9 +176,12 @@ rl.on('line', (line) => {
     // 4. Open with permission mode + verify replay suppression during session/load resume
     const resumed = await adapter.open({ sessionId: 'ses_live', cwd: dir, engineRef: 'ext-1', mode: 'full' })
     const liveEvents: string[] = []
-    resumed.onEvent((d) => liveEvents.push(d.kind))
-    // Replay during session/load must NOT leak into liveEvents
-    assert.equal(liveEvents.length, 0)
+    const modeEvents: Array<{ modeId?: string; permissionMode?: string }> = []
+    resumed.onEvent((d) => { liveEvents.push(d.kind); if (d.kind === 'mode_changed') modeEvents.push(d) })
+    // Replay during session/load must NOT leak transcript events into liveEvents; the only live event allowed is the
+    // permission-mode report for the tier this open applied (full -> native `fullAccess`).
+    assert.deepEqual(liveEvents.filter((k) => k !== 'mode_changed'), [])
+    assert.deepEqual(modeEvents.map((e) => [e.modeId, e.permissionMode]), [['fullAccess', 'full']])
 
     const turnDone = new Promise<void>((resolve) => {
       resumed.onEvent((d) => { if (d.kind === 'turn_ended') resolve() })

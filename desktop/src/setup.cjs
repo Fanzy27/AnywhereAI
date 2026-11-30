@@ -1323,6 +1323,14 @@ function createSetupRuntime({ app, safeStorage, webIndex, getManager, dev = fals
         if (!r || typeof r.pairingCode !== "string") throw new Error("E_PAIRING_FAILED");
         return r.pairingCode;
       },
+      revokeDevice: async (deviceId) => {
+        if (!deviceId) return;
+        load();
+        const base = target || data.target;
+        const tok = data.adminToken || data.clientToken;
+        if (!base || !tok) return;
+        await request(base, `/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {}, tok).catch(() => undefined);
+      },
       createTokenStore: (relayId) => ({
         load: () => {
           load();

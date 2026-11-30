@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { SessionEventDraft } from '@anywhereai/protocol'
+import { SessionEventDraftSchema, type SessionEventDraft } from '@anywhereai/protocol'
 import { DeviceNode } from '../src/node.ts'
 import { fileTokenStore } from '../src/link/token-store.ts'
 import { Outbox } from '../src/link/outbox.ts'
 import { backoffDelay } from '../src/link/backoff.ts'
+import { sanitizeSessionEventDraft } from '../src/link/sanitize.ts'
 import { resolveLocations } from '../src/locations/resolve.ts'
 import { FakeHub, waitFor } from './helpers/fake-hub.ts'
 
@@ -114,5 +115,115 @@ test('link: request id replay is scoped to socket; explicit idempotency survives
     assert.equal(runs, 3)
     assert.deepEqual(await hub.call('node.tool.call', params(7), 'durable-idem-1', 'h3'), { result: { echoed: 7 } })
     assert.equal(runs, 3)
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('sanitizeSessionEventDraft clamps oversized ShortText/reason fields, drops empty callId, and keeps valid drafts ===', () => {
+  const valid = draft(1)
+  assert.strictEqual(sanitizeSessionEventDraft(valid), valid, 'valid in-bounds draft returns identical reference')
+
+  const oversizedReq = {
+    kind: 'app_request',
+    sessionId: 'S',
+    agentPath: [],
+    receivedAt: 1,
+    source: { streamId: 'st', seq: 1, index: 0 },
+    requestId: 'rq1',
+    type: 'can_use_tool',
+    requestKind: 'approval',
+    action: 'A'.repeat(2_500),
+    detail: 'D'.repeat(3_500),
+    callId: '',
+  } as unknown as SessionEventDraft
+  const cleanReq = sanitizeSessionEventDraft(oversizedReq) as Extract<SessionEventDraft, { kind: 'app_request' }>
+  assert.equal(SessionEventDraftSchema.safeParse(cleanReq).success, true)
+  assert.ok((cleanReq.action?.length ?? 0) <= 2_000)
+  assert.ok((cleanReq.detail?.length ?? 0) <= 2_000)
+  assert.equal(cleanReq.callId, undefined, 'empty callId must be omitted to satisfy Id min(1)')
+
+  const longExit = {
+    kind: 'exited',
+    sessionId: 'S',
+    agentPath: [],
+    receivedAt: 1,
+    source: { streamId: 'st', seq: 2, index: 0 },
+    code: 1,
+    reason: 'E'.repeat(2_500),
+  } as unknown as SessionEventDraft
+  const cleanExit = sanitizeSessionEventDraft(longExit) as Extract<SessionEventDraft, { kind: 'exited' }>
+  assert.equal(SessionEventDraftSchema.safeParse(cleanExit).success, true)
+  assert.ok((cleanExit.reason?.length ?? 0) <= 2_000)
+
+  const longTurnEnd = {
+    kind: 'turn_ended',
+    sessionId: 'S',
+    agentPath: [],
+    receivedAt: 1,
+    source: { streamId: 'st', seq: 3, index: 0 },
+    outcome: { kind: 'failed', failure: 'unknown', reason: 'R'.repeat(9_000) },
+  } as unknown as SessionEventDraft
+  const cleanTurnEnd = sanitizeSessionEventDraft(longTurnEnd) as Extract<SessionEventDraft, { kind: 'turn_ended' }>
+  assert.equal(SessionEventDraftSchema.safeParse(cleanTurnEnd).success, true)
+  assert.ok(((cleanTurnEnd.outcome as { reason?: string }).reason?.length ?? 0) <= 8_000)
+})
+
+test('link: E_VALIDATION bisects batch so one invalid draft never drops valid sibling drafts', async () => {
+  const { hub, node } = await setup()
+  try {
+    // Bypass link.emit() sanitizer by pushing directly to outbox to exercise HubLink.flush() bisection
+    const valid1: SessionEventDraft = {
+      kind: 'tool_call_input',
+      callId: 'tu_1',
+      input: '{"command":"echo sibling-1"}',
+      sessionId: 'S_BISECT',
+      agentPath: [],
+      receivedAt: 1,
+      source: { streamId: 'st', seq: 1, index: 0 },
+    }
+    const invalidPoison = {
+      kind: 'app_request',
+      requestId: 'rq_bad',
+      type: 'can_use_tool',
+      requestKind: 'approval',
+      action: 'Run Bash',
+      detail: 'X'.repeat(3_000), // violates ShortText max(2000)
+      sessionId: 'S_BISECT',
+      agentPath: [],
+      receivedAt: 2,
+      source: { streamId: 'st', seq: 2, index: 0 },
+    } as unknown as SessionEventDraft
+    const valid2: SessionEventDraft = {
+      kind: 'text_delta',
+      text: 'sibling-2',
+      sessionId: 'S_BISECT',
+      agentPath: [],
+      receivedAt: 3,
+      source: { streamId: 'st', seq: 3, index: 0 },
+    }
+    node.link.outbox.add(valid1)
+    node.link.outbox.add(invalidPoison)
+    node.link.outbox.add(valid2)
+    // Emit a 4th valid event to kick flush
+    node.link.emit(draft(4, 'S_BISECT', 'st'))
+
+    await waitFor(() => node.link.outbox.size() === 0, 6000, 'outbox drained after bisection')
+    const stored = hub.eventsOf('S_BISECT')
+    assert.deepEqual(
+      stored.map((e) => e.draft.kind),
+      ['tool_call_input', 'text_delta', 'text_delta'],
+      'only the invalid poison event is dropped; all valid siblings are preserved',
+    )
+    assert.equal((stored[0]!.draft as { input?: string }).input, '{"command":"echo sibling-1"}')
+  } finally { await node.stop(); await hub.close() }
+})
+
+test('link: transient append error retries while online without stalling outbox', async () => {
+  const { hub, node } = await setup()
+  try {
+    hub.failNextAppendWith = 'E_INTERNAL'
+    node.link.emit(draft(1, 'S_RETRY', 'st'))
+    await waitFor(() => hub.eventsOf('S_RETRY').length === 1, 6000, 'retried event accepted')
+    assert.equal(node.link.outbox.size(), 0)
+    assert.equal(hub.hellos.length, 1, 'recovered via scheduled flush retry without needing reconnect')
   } finally { await node.stop(); await hub.close() }
 })

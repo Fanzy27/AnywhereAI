@@ -141,6 +141,7 @@ export async function listCodexStoreSessions(opts: {
   }
 
   // 2. Supplement with on-disk rollout files (in case a fresh session hasn't been indexed or SQLite is absent)
+  //    and propagate live rollout `externalState` + newer `lastAt` onto SQLite rows.
   for (const s of scanCodexSessions({ root: opts.root, maxFiles: opts.limit ?? 300 })) {
     const existing = byId.get(s.engineRef)
     if (!existing) {
@@ -150,10 +151,16 @@ export async function listCodexStoreSessions(opts: {
         sourceLabel: opts.sourceLabel,
         canImportHistory: true,
       })
-    } else if (!existing.file || !existsSync(existing.file)) {
-      existing.file = s.file
-      existing.canImportHistory = true
-      if (!existing.cwd && s.cwd) existing.cwd = s.cwd
+    } else {
+      if (!existing.file || !existsSync(existing.file)) {
+        existing.file = s.file
+        existing.canImportHistory = true
+        if (!existing.cwd && s.cwd) existing.cwd = s.cwd
+      }
+      if (s.externalState !== undefined) existing.externalState = s.externalState
+      if (s.lastAt !== undefined && (existing.lastAt === undefined || s.lastAt > existing.lastAt)) {
+        existing.lastAt = s.lastAt
+      }
     }
   }
 

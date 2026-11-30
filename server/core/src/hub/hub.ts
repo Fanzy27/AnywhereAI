@@ -1531,8 +1531,10 @@ export class Hub {
     const collectedPaths = new Set<string>(firstPagePaths)
     // Turn-boundary-atomic buffer: never commit an unclosed mid-turn slice while more pages are pending,
     // so a transient page failure or slow RPC can never wedge the imported session in `state = 'running'`.
+    // At EOF, if the device reports `inProgress: true`, preserve the open root turn so live running state renders.
     let pending: SessionEventDraft[] = []
     let reachedEof = false
+    let inProgress = false
 
     for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
       if (page.cwd?.trim() && !isRootPathStr(page.cwd)) latestCwd = page.cwd.trim()
@@ -1547,6 +1549,7 @@ export class Hub {
       if (!page.hasMore) {
         truncated = firstPage.truncated && !firstPage.hasMore
         reachedEof = true
+        inProgress = page.inProgress === true
         break
       }
       // Flush only completed turns (up through the latest root `turn_ended`).
@@ -1583,13 +1586,16 @@ export class Hub {
       )
     }
 
+    const keepOpen = reachedEof && inProgress
     if (pending.length > 0) {
-      const finalBatch = this.closeTailImportBuffer(opened.session.id, importStream, pending, Date.now())
+      const finalBatch = keepOpen
+        ? pending
+        : this.closeTailImportBuffer(opened.session.id, importStream, pending, Date.now())
       const appended = await this.appendImportChunks(input.deviceId, opened.session.id, finalBatch)
       importedEvents += appended.accepted
       duplicates += appended.duplicates
     }
-    if (!reachedEof || importedEvents > 0) {
+    if (!keepOpen && (!reachedEof || importedEvents > 0)) {
       importedEvents += await this.healOpenImportTurnIfNeeded(input.deviceId, opened.session.id, importStream)
     }
 
@@ -1606,7 +1612,7 @@ export class Hub {
 
     // Extract complete per-turn digests, rolling summary, topics, and FTS index for Super Agent / Project Board before returning.
     const digest = this.digest?.extractImportedSession
-      ? await this.digest.extractImportedSession(opened.session.id, { truncated })
+      ? await this.digest.extractImportedSession(opened.session.id, { truncated: truncated || keepOpen })
       : undefined
 
     const meta = (await this.store.getMeta(opened.session.id)) ?? currentMeta
@@ -1709,7 +1715,7 @@ export class Hub {
     const now = Date.now()
     const lastTry = this.externalCatchupAt.get(sessionId) ?? 0
     const isEmpty = snap.events.length === 0
-    const cooldownMs = wedged ? 0 : isEmpty ? 3_000 : 30_000
+    const cooldownMs = wedged ? 2_500 : isEmpty ? 3_000 : 30_000
     if (cooldownMs > 0 && now - lastTry < cooldownMs) return snap
 
     if (!isEmpty) {
@@ -1778,6 +1784,8 @@ export class Hub {
     let latestCwd: string | undefined
     const collectedPaths = new Set<string>()
     let pending: SessionEventDraft[] = []
+    let reachedEof = false
+    let inProgress = false
 
     for (let i = 0; i < IMPORT_MAX_PAGES; i++) {
       const page = await this.callDevice(
@@ -1806,6 +1814,8 @@ export class Hub {
       }
       if (!page.hasMore) {
         truncated = page.truncated
+        reachedEof = true
+        inProgress = page.inProgress === true
         break
       }
       // Flush only up through the latest completed root `turn_ended` while more pages remain.
@@ -1828,9 +1838,11 @@ export class Hub {
       afterSourceSeq = page.nextSourceSeq
     }
 
-    // If this session was previously wedged mid-turn (e.g. from an earlier interrupted import or importer switch),
+    const keepOpen = reachedEof && inProgress
+
+    // If this session was previously wedged mid-turn (and is NO LONGER actively running in the external app),
     // close any previously-open DB tool calls that aren't closed by the incoming batch BEFORE appending the rest.
-    if (wedgedPreState && wedgedPreState.openCalls.length > 0 && pending.length > 0) {
+    if (!keepOpen && wedgedPreState && wedgedPreState.openCalls.length > 0 && pending.length > 0) {
       const closedInPending = new Set<string>()
       for (const ev of pending) {
         if (ev.kind === 'tool_call_ended') {
@@ -1857,14 +1869,18 @@ export class Hub {
     }
 
     if (pending.length > 0) {
-      const finalBatch = this.closeTailImportBuffer(sessionId, importStream, pending, s.last_at)
+      const finalBatch = keepOpen
+        ? pending
+        : this.closeTailImportBuffer(sessionId, importStream, pending, s.last_at)
       const appended = await this.appendImportChunks(s.device_id, sessionId, finalBatch)
       importedEvents += appended.accepted
       duplicates += appended.duplicates
     }
 
-    // Guarantee a purely-imported external session can never stay wedged in `state = 'running'` at EOF.
-    importedEvents += await this.healOpenImportTurnIfNeeded(s.device_id, sessionId, importStream)
+    // When the external session is finished/idle (or hit page limit), guarantee it never stays wedged in `running`.
+    if (!keepOpen) {
+      importedEvents += await this.healOpenImportTurnIfNeeded(s.device_id, sessionId, importStream)
+    }
 
     await this.applyImportedMetaAndProject({
       deviceId: s.device_id,
@@ -1878,7 +1894,7 @@ export class Hub {
 
     // Ensure Super Agent digest entries, rolling_summary, topics, and head.project_id are up to date after sync.
     const digest = this.digest?.extractImportedSession
-      ? await this.digest.extractImportedSession(sessionId, { truncated })
+      ? await this.digest.extractImportedSession(sessionId, { truncated: truncated || keepOpen })
       : undefined
 
     const meta = (await this.store.getMeta(sessionId))!

@@ -8,7 +8,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, CalendarClock, Cloud, FolderOpen, Link2, SlidersHorizontal } from 'lucide-react'
 import { AiMark, Check, FileText, Laptop, Plug, RefreshCw, X } from '../../ui/icons'
-import { Button, Pill, ScanCodeButton, Switch, cx } from '../../ui'
+import { AutoGrowTextarea, Button, Pill, ScanCodeButton, Switch, TimeField, cx } from '../../ui'
 import type { PageId } from '../../lib/router'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
@@ -646,10 +646,10 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                           </div>
                           <div>
                             <label className="field-label" htmlFor="setup-join">{t('first.join.label')}</label>
-                            <textarea
+                            <AutoGrowTextarea
                               className="textarea"
                               id="setup-join"
-                              rows={2}
+                              minRows={2}
                               value={joinInput}
                               disabled={busy}
                               placeholder={t('first.join.placeholder')}
@@ -896,13 +896,12 @@ export default function Onboarding({ go, onPause }: { go: (p: PageId, param?: st
                           })}
                         </div>
                         <div className="onb-time-custom">
-                          <input
+                          <TimeField
                             id="setup-daily-time"
-                            className="input"
-                            type="time"
                             value={dailyTime}
-                            aria-label={t('settings.daily.time')}
-                            onChange={(e) => updateDailyTime(e.target.value)}
+                            ariaLabel={t('settings.daily.time')}
+                            sheetTitle={t('settings.daily.time')}
+                            onChange={updateDailyTime}
                           />
                           <span className="settings-hint">{dailyTz}</span>
                         </div>

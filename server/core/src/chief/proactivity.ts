@@ -71,19 +71,25 @@ export class ProactivitySettings {
 
   kindRule(s: ProactivityData, kind: string): KindRule { return { ...(DEFAULT_KINDS[kind] ?? {}), ...(s.kinds[kind] ?? {}) } }
 
-  /** Count wakes created in the current local day. */
+  /** Count Chief-targeted non-dropped wakes created in the current local day (excludes Project Bot internal wakes). */
   async wakesToday(s: ProactivityData): Promise<number> {
     const today = localParts(this.now(), s.timezone).date
     const start = localDayStart(today, s.timezone), end = localDayStart(nextDate(today), s.timezone)
-    const r = await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM chief_wakes WHERE created_at >= $1 AND created_at < $2`, [start, end])
+    const r = await this.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM chief_wakes WHERE target_agent_id IS NULL AND status <> 'dropped' AND created_at >= $1 AND created_at < $2`,
+      [start, end],
+    )
     return Number(r.rows[0]?.n ?? 0)
   }
 
-  /** P2-3: model turns actually handed to the Chief today (acked wakes); the bridge claims at most this many. */
+  /** P2-3: Chief-targeted model turns actually handed to the Chief today (acked Chief wakes, excluding Project Bot wakes). */
   async modelTurnsToday(s: ProactivityData): Promise<number> {
     const today = localParts(this.now(), s.timezone).date
     const start = localDayStart(today, s.timezone), end = localDayStart(nextDate(today), s.timezone)
-    const r = await this.db.query<{ n: string }>(`SELECT count(*)::text AS n FROM chief_wakes WHERE status='acked' AND acked_at >= $1 AND acked_at < $2`, [start, end])
+    const r = await this.db.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM chief_wakes WHERE target_agent_id IS NULL AND status='acked' AND acked_at >= $1 AND acked_at < $2`,
+      [start, end],
+    )
     return Number(r.rows[0]?.n ?? 0)
   }
 

@@ -10,7 +10,7 @@ import { Cloud, Download, PlugZap, Plus, RefreshCw, Server, Trash2, Terminal, Ar
 import { Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import type { Agent } from '../../data/types'
-import { AgentTile, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, cx } from '../../ui'
+import { AgentTile, AutoGrowTextarea, Button, Card, ConfirmDialog, Overlay, Pill, StatusLabel, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
@@ -34,6 +34,7 @@ import { useMcpEligibleAgents, useMcpStore } from '../../features/mcp/mcpStore'
 import { BotMcpBindingPicker } from '../../components/mcp/BotMcpBindingPicker'
 import { ModelConfiguration } from './ModelConfiguration'
 import { DigestMemoryCard } from './DigestMemoryCard'
+import { PermissionModeTable } from './PermissionModeTable'
 
 export function isAgentManageRowMcpEligible(
   a: Pick<Agent, 'id' | 'kind' | 'name' | 'deviceId'>,
@@ -406,6 +407,8 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
         </Card>
       )}
 
+      <PermissionModeTable />
+
       {window.aaSetup?.getInteropPrefs && interop && (
         <Card className="settings-card">
           <div className="row between gap-3 wrap">
@@ -485,7 +488,7 @@ export function Agents({ go }: { go?: PageProps['go'] }) {
           </div>
           <label className="stack">
             <span className="field-label">{t('settings.acp.custom.env')}</span>
-            <textarea className="textarea" rows={2} value={customForm.envText} onChange={(e) => setCustomForm((f) => ({ ...f, envText: e.target.value }))} placeholder="KEY=VALUE" />
+            <AutoGrowTextarea className="textarea" minRows={2} value={customForm.envText} onChange={(e) => setCustomForm((f) => ({ ...f, envText: e.target.value }))} placeholder="KEY=VALUE" />
           </label>
           <label className="stack">
             <span className="field-label">{t('settings.acp.custom.loginHint')}</span>

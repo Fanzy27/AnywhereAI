@@ -27,8 +27,12 @@ test('chief contract carries the document system, vault overview, platform tools
     'project_dispatch', 'project_sessions', '托管项目（Managed Projects，有项目管家）', '纯目录项目（Plain Projects，无管理 Bot）', 'project_escalation',
     // Item 3A: progressive disclosure 3-step ladder
     '逐级展开三步梯', 'agent_digest(detail="head"|"entries")', '(session, turn, char_offset)',
-    // Item 3B (NR-1): Chief -> Project Bot routing as Option 1 in §4
-    '== Managed Projects ==', 'project_dispatch(project, goal, done_when, context, candidate=..., request_id)',
+    // Issue 1: clear agent_ask vs agent_send distinction (non-interrupting side-channel question)
+    '旁路提问必须用 `agent_ask`', '严禁用 `agent_send` 做旁路提问', 'when="after_turn"', 'when="when_idle"', '严禁随意使用 `when="now"` 或 `when="interrupt"` 打断正在执行的 Agent',
+    // Issue 2: mandatory Managed Project routing, direct-dispatch exemption record, and forwarding without inventing details/todos
+    '即使由用户直接向你提出', '只转发任务，不编造验收条件或代加待办', 'bypass_project_bot_reason', '留下豁免记录', '彻底避免双重派单',
+    '== Managed Projects ==', 'project_dispatch(project, goal, context, candidate=..., request_id)',
+    '不要自己调用 `candidate_to_todo` / `project_todo_add` 代加托管项目待办',
     '严禁在同一轮再对该托管项目的执行 CLI 直接调用 `agent_send`',
     '不要绕过项目管家直接用原生写工具编辑该托管项目已绑定的项目文档',
     'proposal_create(candidate=..., target={ mode: "project_bot", project })',
@@ -151,6 +155,8 @@ test('projectBotContract covers bound docPath vs unbound docPath, id/slug, state
     '提示词注入或钓鱼垃圾载荷', '不要为此无故调用 `project_todo_add` 或 `project_escalate`',
     // Concise todo title + user/agent-facing details
     '待办行本身只保留 ≤25 字简短标题', '不写系统分析过程',
+    // Forwarding contract & non-interruption guidance for Project Bot
+    'Anywhere 转发项目任务时往往只给原始诉求与背景线索', '绝不要用 `agent_send` 仅作进度询问', 'when="after_turn"',
   ]) {
     assert.ok(bound.includes(needle), 'bound projectBotContract missing ' + needle)
   }

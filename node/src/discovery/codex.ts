@@ -10,6 +10,11 @@ import { join } from 'node:path'
 import { clip, isObj, readJsonlWindow, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession, RecentMessage, ScanOptions } from './types.ts'
 import { TranscriptReadCache } from '../runtime/transcript-cache.ts'
+import {
+  CODEX_TASK_RUNNING_RECENCY_MS,
+  isFreshExternalActivity,
+  TRANSCRIPT_RUNNING_RECENCY_MS,
+} from './transcript-import.ts'
 
 const codexRolloutCache = new TranscriptReadCache<ReturnType<typeof parseCodexRollout>>(1024)
 
@@ -20,6 +25,9 @@ export function parseCodexRollout(file: string, opts: Pick<ScanOptions, 'recentL
   const w = readJsonlWindow(file, opts.headBytes, opts.tailBytes)
   let id: string | undefined, cwd: string | undefined, createdAt: number | undefined, lastAt: number | undefined
   let parent: string | undefined, firstUser: string | undefined, format = 'unknown', skipped = w.skipped
+  let hasExplicitLifecycle = false
+  let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
+  let openToolCalls = 0
   const recent: RecentMessage[] = []
   const take = (rec: unknown, isHead: boolean): void => {
     if (!isObj(rec)) { skipped++; return }
@@ -37,6 +45,47 @@ export function parseCodexRollout(file: string, opts: Pick<ScanOptions, 'recentL
       format = 'v1-flat'; id ??= str(rec.id); createdAt ??= toMs(rec.timestamp); cwd ??= str(rec.cwd)
       return
     }
+    if (type === 'event_msg' && payload) {
+      const pType = str(payload.type)
+      if (pType === 'task_started') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'working'
+        return
+      }
+      if (pType === 'task_complete') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'completed'
+        openToolCalls = 0
+        return
+      }
+      if (pType === 'turn_aborted') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'interrupted'
+        openToolCalls = 0
+        return
+      }
+      if (pType === 'agent_reasoning') {
+        turnLifecycle = 'working'
+        return
+      }
+    }
+    if (type === 'response_item' && payload) {
+      const pType = str(payload.type)
+      if (pType === 'function_call' || pType === 'custom_tool_call' || pType === 'local_shell_call') {
+        openToolCalls++
+        turnLifecycle = 'working'
+        return
+      }
+      if (pType === 'function_call_output' || pType === 'custom_tool_call_output' || pType === 'local_shell_call_output') {
+        openToolCalls = Math.max(0, openToolCalls - 1)
+        turnLifecycle = 'working'
+        return
+      }
+      if (pType === 'reasoning') {
+        turnLifecycle = 'working'
+        return
+      }
+    }
     let role: 'user' | 'agent' | undefined, text = ''
     if (type === 'response_item' && payload && payload.type === 'message') {
       role = payload.role === 'user' ? 'user' : payload.role === 'assistant' ? 'agent' : undefined
@@ -49,12 +98,18 @@ export function parseCodexRollout(file: string, opts: Pick<ScanOptions, 'recentL
       text = textOfContent(rec.content)
     } else if (type === 'turn_context' && payload) cwd ??= str(payload.cwd)
     if (role === undefined || text === '' || (role === 'user' && NOISE.some((n) => text.startsWith(n)))) return
-    if (role === 'user') firstUser ??= text
+    if (role === 'user') {
+      firstUser ??= text
+      openToolCalls = 0
+      turnLifecycle = 'working'
+    } else if (!hasExplicitLifecycle && openToolCalls <= 0) {
+      turnLifecycle = 'completed'
+    }
     recent.push({ role, text: clip(text, 2_000), ...(at !== undefined ? { at } : {}) })
   }
   for (const r of w.head) take(r, true)
   for (const r of w.tail) take(r, false)
-  return { id, cwd, createdAt, lastAt, parent, firstUser, format, skipped, recent: recent.slice(-(opts.recentLimit ?? 6)) }
+  return { id, cwd, createdAt, lastAt, parent, firstUser, format, skipped, turnLifecycle, hasExplicitLifecycle, recent: recent.slice(-(opts.recentLimit ?? 6)) }
 }
 
 function walk(dir: string, out: string[], depth = 0): void {
@@ -82,9 +137,15 @@ export function scanCodexSessions(opts: ScanOptions): DiscoveredSession[] {
     const p = (useDefaultWindow ? codexRolloutCache.getOrParse(file, () => parseCodexRollout(file, opts)) : undefined) ?? parseCodexRollout(file, opts)
     const id = p.id ?? UUID_TAIL.exec(file)?.[1]
     if (id === undefined) continue
+    const maxAgeMs = p.hasExplicitLifecycle ? CODEX_TASK_RUNNING_RECENCY_MS : TRANSCRIPT_RUNNING_RECENCY_MS
+    const externalState = p.turnLifecycle === 'working'
+      && isFreshExternalActivity(Date.now(), maxAgeMs, mtime, p.lastAt)
+      ? 'running' as const
+      : 'idle' as const
     out.push({
       engine: 'codex', engineRef: id, cwd: p.cwd, title: clip((p.firstUser ?? '(untitled)').replace(/\s+/g, ' ').trim(), 200),
       lastAt: p.lastAt ?? Math.round(mtime), createdAt: p.createdAt, startedBy: 'device',
+      externalState,
       ...(p.parent !== undefined ? { parentEngineRef: p.parent, resumedFrom: [p.parent] } : {}),
       file, recent: p.recent, skippedLines: p.skipped, format: p.format,
     })

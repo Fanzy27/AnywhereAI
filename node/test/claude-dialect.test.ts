@@ -117,3 +117,58 @@ test('claude resumed sessions expose their engineRef before system/init (fork mu
     assert.equal(s.engineRef(), 'resume-1')
   } finally { await a.dispose(); rmSync(d, { recursive: true, force: true }) }
 })
+
+test('claude stream-json: allows bypass switch, clamps oversized approval detail, handles control_cancel_request, and honors modeId with planMode:false', async () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'aa-cld-edge-')))
+  const log = join(d, 'log.jsonl')
+  const script = join(d, 'fake-claude-edge.mjs')
+  writeFileSync(script, `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const log = (kind, v) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({ kind, v }) + '\\n')
+log('argv', process.argv.slice(2))
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = createInterface({ input: process.stdin })
+rl.on('line', (line) => {
+  const m = JSON.parse(line)
+  log('stdin', m)
+  if (m.type === 'user') {
+    out({ type: 'system', subtype: 'init', session_id: 'sess-edge', model: 'm' })
+    const longCmd = 'echo ' + 'Z'.repeat(3000)
+    out({ type: 'control_request', request_id: 'rq-long', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: longCmd }, tool_use_id: 'tu-long' } })
+    setTimeout(() => {
+      out({ type: 'control_cancel_request', request_id: 'rq-long' })
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'done' })
+    }, 60)
+  }
+})
+`)
+  const a = createClaudeAdapter({ command: process.execPath, args: [script] })
+  try {
+    const s = await a.open({ sessionId: 's-edge', cwd: d, mode: 'write' })
+    const evs: SessionEventDraft[] = []
+    s.onEvent((e) => evs.push(e))
+
+    await s.prompt('00000000-0000-4000-8000-0000000000e1', 'run long bash')
+    await waitFor(() => evs.some((e) => e.kind === 'app_request'))
+    const req = evs.find((e) => e.kind === 'app_request') as Extract<SessionEventDraft, { kind: 'app_request' }>
+    assert.equal(SessionEventDraftSchema.safeParse(req).success, true)
+    assert.ok((req.detail?.length ?? 0) <= 2_000, 'detail must be clamped to <= 2000 chars')
+
+    await waitFor(() => evs.some((e) => e.kind === 'app_request_cancelled' && (e as { requestId?: string }).requestId === 'rq-long'))
+    assert.equal(s.pendingRequests(), 0, 'control_cancel_request must clear pending request')
+    await waitFor(() => evs.some((e) => e.kind === 'turn_ended'))
+
+    // configure({ modeId: 'bypassPermissions', planMode: false }) must send set_permission_mode: 'bypassPermissions'
+    await a.configure!({ sessionId: 's-edge', modeId: 'bypassPermissions', planMode: false })
+    await waitFor(() => readFileSync(log, 'utf8').includes('"bypassPermissions"'))
+    const entries = readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { kind: string; v: any })
+    const argv = entries.find((e) => e.kind === 'argv')!.v as string[]
+    assert.ok(argv.includes('--allow-dangerously-skip-permissions'))
+    const modeReq = entries.filter((e) => e.kind === 'stdin').map((e) => e.v).find((v) => v.request?.subtype === 'set_permission_mode')
+    assert.equal(modeReq?.request?.mode, 'bypassPermissions')
+  } finally {
+    await a.dispose()
+    rmSync(d, { recursive: true, force: true })
+  }
+})

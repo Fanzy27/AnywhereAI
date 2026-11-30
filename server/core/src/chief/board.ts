@@ -78,9 +78,13 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
       LIMIT 100`)).rows
   const tasks = (await db.query<{ id: string; title: string; state: string }>(
     `SELECT id, title, state FROM tasks WHERE state NOT IN ('done','cancelled','failed') ORDER BY updated_at DESC, id LIMIT 30`)).rows
-  // Durable delivery summaries survive the in-memory wake feed's restart gap.
+  // Durable delivery summaries survive the in-memory wake feed's restart gap (excluding archived sessions).
   const deliveries = (await db.query<{request_id:string;agent_id:string;session_id:string;completion:{outcome:string;replySummary?:string;privacy?:string}}>(
-    `SELECT request_id,agent_id,session_id,completion FROM agent_dispatch_receipts WHERE completed_at IS NOT NULL AND reply_to='chief' ORDER BY completed_at DESC,request_id LIMIT 4`)).rows
+    `SELECT r.request_id,r.agent_id,r.session_id,r.completion
+       FROM agent_dispatch_receipts r
+       LEFT JOIN sessions s ON s.id = r.session_id
+      WHERE r.completed_at IS NOT NULL AND r.reply_to='chief' AND COALESCE(s.state, 'idle') <> 'archived'
+      ORDER BY r.completed_at DESC,r.request_id LIMIT 4`)).rows
   const devName = new Map(devices.map((d) => [d.id, d.name]))
   // Durable presence: one row per device, read on demand. Never written into a session timeline (bugfix-contract §3.8).
   const presence: BoardPresence[] = (await db.query<{ device_id: string; state: BoardPresence['state']; last_seen_at: number | null; offline_since: number | null; revision: number }>(
@@ -114,9 +118,10 @@ export async function buildChiefBoard(db: Db, o: BoardOpts = {}): Promise<Board>
   }).join(', ')}${approvals.length > 5 ? ' …' : ''}` : 'approvals waiting: none')
   head.push(tasks.length > 0 ? `open tasks(${String(tasks.length)}): ${tasks.slice(0, 8).map((t) => `${t.id} ${t.state} "${truncateText(t.title, 28)}"`).join('; ')}${tasks.length > 8 ? ' …' : ''}` : 'open tasks: none')
   if(deliveries.length) head.push(`recent deliveries: ${deliveries.map(r=>`${r.request_id} ${r.agent_id}→${r.session_id} ${r.completion.outcome}${r.completion.privacy==='normal'&&r.completion.replySummary?' '+truncateText(r.completion.replySummary,60):''}`).join('; ')}`)
-  // Durable one-way notices from the monitor bot (notify_anywhere); the Chief's own board read marks them seen.
+  // Durable one-way notices from the monitor bot and Project Bot escalations; show newest first so
+  // older unread notices can never starve fresh escalations behind LIMIT 5.
   const notices = (await db.query<{ id: string; from_agent: string; kind: string; subject: string; text: string; created_at: number }>(
-    `SELECT id, from_agent, kind, subject, text, created_at FROM chief_notices WHERE read_at IS NULL ORDER BY created_at, id LIMIT 5`)).rows
+    `SELECT id, from_agent, kind, subject, text, created_at FROM chief_notices WHERE read_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 5`)).rows
   if (notices.length > 0) head.push(`notices(${String(notices.length)}): ${notices.map((n) => `${n.from_agent}/${n.kind} ${truncateText(n.subject, 40)}${n.text ? ': ' + truncateText(n.text, 80) : ''}`).join('; ')}`)
   if (o.markRead === true && notices.length > 0) await db.query(`UPDATE chief_notices SET read_at=$1 WHERE id = ANY($2::text[])`, [now, notices.map((n) => n.id)])
   // Extraction pipeline: candidates waiting for Anywhere's decision, and proposals stuck before/after dispatch.

@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import { BookOpen, Package, RotateCcw, Shuffle } from 'lucide-react'
 import { FileText, AiMark } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Check_, Overlay, Pill, SectionHeader } from '../../ui'
+import { Button, Card, Check_, Overlay, Pill, SectionHeader, SelectField } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { widgetSpec, type CardBlock, type HomeCard } from '../../lib/workbench'
@@ -83,9 +83,14 @@ export function Home({ go }: { go: PageProps['go'] }) {
         <div className="settings-action-row">
           <div className="stack"><span className="settings-row-label">{t('settings.pack.switch')}</span><span className="settings-hint">{t('settings.pack.switch.hint')}</span></div>
           <div className="row gap-2 wrap">
-            <select className="select settings-pack-select" aria-label={t('settings.pack.switch')} value={target} onChange={(e) => setTarget(e.target.value as PackId)}>
-              {PACKS.map((k) => <option key={k.id} value={k.id}>{k.name[lang]}</option>)}
-            </select>
+            <SelectField
+              className="settings-pack-select"
+              ariaLabel={t('settings.pack.switch')}
+              sheetTitle={t('settings.pack.switch')}
+              value={target}
+              options={PACKS.map((k) => ({ value: k.id, label: k.name[lang], hint: k.description[lang] }))}
+              onChange={(v) => setTarget(v as PackId)}
+            />
             <Button icon={Shuffle} onClick={() => open({ kind: 'switch', pack: target })}>{t('settings.pack.preview')}</Button>
           </div>
         </div>

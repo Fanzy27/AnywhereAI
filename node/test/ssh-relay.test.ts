@@ -257,10 +257,17 @@ test('SshTransport probes remote host and executes Claude, Codex, ACP turns + re
     const browsed = await fsBridge.browse(env.remoteHome, false)
     assert.ok(browsed.entries.some((e) => e.name === 'repo'))
     assert.ok(!browsed.entries.some((e) => e.name === '.ssh'))
+    const browsedAll = await fsBridge.browse(env.remoteHome, true)
+    assert.ok(browsedAll.entries.some((e) => e.name === '.ssh'))
+    assert.equal(browsedAll.crumbs[0]!.path, '/')
     const created = await fsBridge.create('sub-proj', env.remoteWork)
     assert.ok(created.cwd.endsWith('/sub-proj'))
-    await assert.rejects(() => fsBridge.browse(join(env.remoteHome, '.ssh'), true))
-    await assert.rejects(() => fsBridge.browse('/', false))
+    const rootBrowsed = await fsBridge.browse('/', true)
+    assert.equal(rootBrowsed.path, '/')
+    assert.equal(rootBrowsed.parent, undefined)
+    assert.ok(rootBrowsed.entries.length > 0)
+    assert.equal(await fsBridge.validateCwd('/'), '/')
+    assert.equal((await fsBridge.browse('~', false)).path, browsed.path)
 
     const tools = new Map(buildRemoteDeviceTools(transport, env.remoteHome).map((t) => [t.decl.name, t]))
     const readRes = (await tools.get('fs.read')!.run({ path: join(env.remoteWork, 'hello.txt') })) as { text: string }
@@ -458,6 +465,100 @@ test('Remote SSH attachment staging caches locally in stateDir, stages onto remo
   } finally {
     await hub.close()
     await new Promise<void>((r) => blobSrv.close(() => r()))
+    rmSync(env.base, { recursive: true, force: true })
+  }
+})
+
+test('SshRelayManager deduplicates repeated adds of the same SSH host, merges agents on the same deviceId, consolidates pre-existing duplicates, and revokes removed/duplicate devices', async () => {
+  const env = createFakeSshEnv()
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('PAIR-DEDUP-1')
+  hub.pairCodes.add('PAIR-DEDUP-2')
+  let pairCount = 0
+  const revoked: string[] = []
+  try {
+    const stateDir = join(env.base, 'relay-dedup-state')
+    const mgr = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => {
+        pairCount++
+        return pairCount === 1 ? 'PAIR-DEDUP-1' : 'PAIR-DEDUP-2'
+      },
+      revokeDevice: async (devId) => { revoked.push(devId) },
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    // 1. Add remote-box with claude + codex, connect once
+    const first = mgr.add({ displayName: 'remote-box', host: 'remote-box', agents: ['claude', 'codex'], autoConnect: true })
+    const c1 = await mgr.connect(first.id)
+    assert.equal(c1.state, 'online')
+    assert.equal(pairCount, 1)
+    assert.ok(c1.deviceId)
+
+    // 2. Adding the same host again (even with user/port filled from ~/.ssh/config and only 'opencode' checked)
+    //    must reuse the SAME profile id & deviceId and UNION the agents instead of creating a second device!
+    const second = mgr.add({ displayName: 'remote-box', host: 'remote-box', user: 'root', port: 22, agents: ['opencode'], autoConnect: true })
+    assert.equal(second.id, first.id, 'same SSH host must update existing relay profile instead of minting duplicate')
+    assert.deepEqual(second.agents.sort(), ['claude', 'codex', 'opencode'])
+    assert.equal(mgr.list().length, 1)
+
+    const c2 = await mgr.connect(second.id)
+    assert.equal(c2.deviceId, c1.deviceId, 'reconnecting merged relay must reuse the exact same Hub deviceId')
+    assert.equal(pairCount, 1, 'must NOT pair a second device')
+
+    // Verify latest hello carries all 3 merged agents on the same device
+    const deadline = Date.now() + 5_000
+    while (hub.hellos.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const latestAgents = ((hub.hellos[hub.hellos.length - 1]!['node'] as { agents: Array<{ id: string }> }).agents).map((a) => a.id)
+    assert.ok(latestAgents.includes('claude'))
+    assert.ok(latestAgents.includes('codex'))
+    assert.ok(latestAgents.includes('opencode'))
+
+    await mgr.stopAll()
+
+    // 3. Simulate pre-existing duplicate profiles on disk (two `remote-box` entries from before this fix)
+    writeFileSync(
+      join(stateDir, 'ssh-relays.json'),
+      JSON.stringify({
+        version: 1,
+        relays: [
+          { id: first.id, displayName: 'remote-box', host: 'remote-box', agents: ['claude', 'codex'], autoConnect: true, deviceId: c1.deviceId },
+          { id: 'ssh_dup999', displayName: 'remote-box', host: 'remote-box', user: 'root', agents: ['opencode'], autoConnect: true, deviceId: 'dev_dup_orphan' },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    const mgr2 = new SshRelayManager({
+      stateDir,
+      appVersion: '0.1.0-test',
+      getHubUrl: () => hub.url,
+      getLocalDeviceId: () => 'dev_local_mac',
+      requestPairingCode: async () => 'PAIR-DEDUP-2',
+      revokeDevice: async (devId) => { revoked.push(devId) },
+      sshBinary: env.fakeSsh,
+      disableControlMaster: true,
+    })
+
+    await mgr2.consolidateDuplicates()
+    const afterConsolidate = mgr2.list()
+    assert.equal(afterConsolidate.length, 1, 'consolidateDuplicates must merge pre-existing duplicate host profiles into 1')
+    assert.equal(afterConsolidate[0]!.id, first.id)
+    assert.deepEqual(afterConsolidate[0]!.agents.sort(), ['claude', 'codex', 'opencode'])
+    assert.deepEqual(revoked, ['dev_dup_orphan'], 'duplicate orphaned Hub deviceId must be revoked automatically')
+
+    // 4. Removing the canonical relay also revokes its Hub deviceId cleanly
+    await mgr2.remove(first.id)
+    assert.equal(mgr2.list().length, 0)
+    assert.deepEqual(revoked, ['dev_dup_orphan', c1.deviceId])
+  } finally {
+    await hub.close()
     rmSync(env.base, { recursive: true, force: true })
   }
 })

@@ -60,7 +60,7 @@ import { localDayStart, localParts, nextDate } from '../digest/daily.ts'
 import { isPathWithinRoot, normalizeProjectPath, pickDeepestProject } from '../projects/paths.ts'
 
 import type { BrowserService } from '../browser/service.ts'
-export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined }
+export interface ToolDeps { hub: Hub; cfg: Config; digest: DigestService; ledger: MessageLedger; tasks: TaskService; events: ChiefEvents; browser: BrowserService; now?: () => number; tokenize?: ((t: string) => string) | undefined; flushWakes?: (() => Promise<void>) | undefined }
 export interface ToolInfo { name: string; description: string; inputSchema: Record<string, unknown>; tier: 'none' | 'read' | 'act' }
 export type ToolOutcome = ({ ok: true } & Record<string, unknown>) | AgentToolError
 
@@ -216,6 +216,27 @@ const ModelPick = {
   model: z.string().min(1).max(200).optional().describe("model id from agent_list → models[].id for this agent. Omit to use the agent's default"),
   effort: z.string().min(1).max(100).optional().describe('reasoning effort from agent_list → models[].efforts for the chosen model. Omit to use the default'),
 }
+/**
+ * Permission of the session a dispatch OPENS (ignored for an existing session). `permission` is the platform tier;
+ * `full` means "no approval prompts" (Claude bypassPermissions, Codex danger-full-access, Antigravity launch flag +
+ * platform auto-approve). `mode_id` is an exact native mode (see docs/backend/permission-modes.md); an id the agent
+ * does not advertise falls back to the tier's native mode with a notice in the session timeline.
+ */
+const PermissionPick = {
+  permission: z.enum(['read', 'write', 'full']).optional().describe('platform permission tier for a NEW session: read | write | full (full = no approval prompts). Overrides `writes`.'),
+  mode_id: z.string().min(1).max(120).optional().describe("exact native permission mode for a NEW session (e.g. claude 'bypassPermissions', antigravity 'auto'); unknown ids fall back to the tier default"),
+}
+type PermissionPickArgs = { permission?: 'read' | 'write' | 'full' | undefined; mode_id?: string | undefined; writes?: boolean | undefined }
+/** Resolve the tier a dispatch asks for: explicit `permission` wins; `writes` stays as the legacy shorthand. */
+function requestedTier(a: PermissionPickArgs): 'read' | 'write' | 'full' | undefined {
+  if (a.permission !== undefined) return a.permission
+  if (a.writes === undefined) return undefined
+  return a.writes ? 'write' : 'read'
+}
+const BypassProjectBotPick = {
+  bypass_project_bot_reason: z.string().trim().min(4).max(500).optional()
+    .describe('EXEMPTION ONLY (Chief): required if and only if the user explicitly named an execution CLI/session to bypass a Managed Project Bot; writes a durable exemption record to audit_log & message_ledger. Omit for normal routing (use project_dispatch for Managed Projects).'),
+}
 
 export class ToolRouter {
   private readonly d: ToolDeps
@@ -236,7 +257,7 @@ export class ToolRouter {
         z.object({ kind: z.string().max(40).optional(), ...Opt, project: Id.optional(), state: z.string().max(40).optional(), include_offline: z.boolean().default(true), include_models: z.boolean().default(true).describe('false skips reading the per-agent model catalogue (faster)') }), (c, a) => this.agentList(c, a)),
       t('agent_sessions', `L1 index (summaries): list an agent's sessions (not archived by default, capped at ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions per call) with digest freshness and a concise 1-sentence brief summary (<=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c). For Chief/Monitor, managed project child sessions are folded unless \`project\` (id or slug) or \`include_project_children=true\` is passed.`, 'read',
         z.object({ agent: Id, device: Id.optional(), project: Id.optional(), include_project_children: z.boolean().default(false), active: z.boolean().optional(), cwd: z.string().max(4096).optional(), task: Id.optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS) }), (c, a) => this.agentSessions(c, a), DRILLDOWN_CAP),
-      t('agent_digest', `L1/L2 memory pyramid (Hub DB only, works offline): multi-session listing without \`session\`/\`topic\` enforces L1 index mode (max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, 1-sentence brief summary <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no turn entries); \`topic\` runs hybrid/FTS search (top ${String(SUPER_AGENT_TOPIC_MAX_SESSIONS)} sessions x up to ${String(SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION)} matched entries); passing \`session\` opens L2 single-session memory (full rolling summary + compressedPrefix + up to ${String(SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES)} recent turns; \`detail="full"\` never allowed on private/sensitive sessions). Managed project child sessions are folded unless drilling down via \`session\`, \`project\`, \`task\`, or \`include_project_children=true\`.`, 'read',
+      t('agent_digest', `L1/L2 memory pyramid (Hub DB only, works offline): multi-session listing without \`session\`/\`topic\` enforces L1 index mode (excludes archived sessions by default, max ${String(SUPER_AGENT_MAX_SESSION_DIGESTS)} sessions, 1-sentence brief summary <=${String(SUPER_AGENT_BRIEF_MAX_CHARS)}c, no turn entries); \`topic\` runs hybrid/FTS search across non-archived sessions (top ${String(SUPER_AGENT_TOPIC_MAX_SESSIONS)} sessions x up to ${String(SUPER_AGENT_TOPIC_ENTRIES_PER_SESSION)} matched entries); passing \`session\` opens L2 single-session memory (full rolling summary + compressedPrefix + up to ${String(SUPER_AGENT_SINGLE_SESSION_MAX_ENTRIES)} recent turns; \`detail="full"\` never allowed on private/sensitive sessions). Managed project child sessions are folded unless drilling down via \`session\`, \`project\`, \`task\`, or \`include_project_children=true\`.`, 'read',
         z.object({ session: Id.optional(), ...Opt, project: Id.optional(), include_project_children: z.boolean().default(false), cwd: z.string().max(4096).optional(), task: Id.optional(), topic: z.string().max(200).optional(), state: z.enum(['running', 'waiting_user', 'idle', 'queued', 'archived']).optional(),
           since: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).default(SUPER_AGENT_MAX_SESSION_DIGESTS), detail: z.enum(['head', 'entries', 'full']).optional() }), (c, a) => this.agentDigest(c, a), DRILLDOWN_CAP),
       t('session_outline', 'Step 2 (turn TOC): inspect the turn-by-turn outline of one session from durable session_events — turn number, outcome, short query/reply previews & lengths, tools used, files touched, error flag, and subagents (NO full raw turn/tool payloads). Call after Step 1 summaries and before session_read.', 'read',
@@ -259,7 +280,7 @@ export class ToolRouter {
           include_reasoning: z.boolean().default(false),
           include_subagents: z.boolean().default(false),
         }), (c, a) => this.sessionReadCall(c, a), DRILLDOWN_CAP),
-      t('session_grep', 'Step 3 (targeted raw search): search inside one session, one project (`project` id or slug), or across non-private, non-worker sessions by keyword, safe regex, file path, tool name, or outcome. Returns bounded snippets with (session_id, turn, seq, call_id, char_offset) anchors ready for session_read, with cursor pagination (default limit=15). Prefer Step 1 summaries first.', 'read',
+      t('session_grep', 'Step 3 (targeted raw search): search inside one session, one project (`project` id or slug), or across non-archived, non-private, non-worker sessions by keyword, safe regex, file path, tool name, or outcome. Returns bounded snippets with (session_id, turn, seq, call_id, char_offset) anchors ready for session_read, with cursor pagination (default limit=15). Prefer Step 1 summaries first.', 'read',
         z.object({
           pattern: z.string().max(200).optional().describe('keyword (case-insensitive) or regex when regex=true'),
           regex: z.boolean().default(false),
@@ -278,11 +299,11 @@ export class ToolRouter {
           limit: z.number().int().min(1).max(100).default(15),
           cursor: z.number().int().min(0).optional(),
         }), (c, a) => this.sessionGrepCall(c, a), DRILLDOWN_CAP),
-      t('agent_send', 'Dispatch work to an agent session (async). Idempotent by request_id. Never pre-empts a write lease. The result arrives as a turn_done event. Worker sessions (monitor window conversations) are managed by the monitor worker service and are refused as targets.', 'act',
+      t('agent_send', 'Dispatch actual execution work into an agent session (async; posts a real turn into the live session timeline). NEVER use agent_send for side-channel questions, progress checks, or read-only inquiries on a working agent — use agent_digest/session_outline/session_read first, or agent_ask for non-interrupting side-channel questions. For a busy session, use when="after_turn" or "when_idle" for non-urgent follow-ups (only use when="interrupt" when explicitly aborting/redirecting). For Managed Projects, Chief MUST route via project_dispatch; direct CLI agent_send is blocked unless the user explicitly named the executor and bypass_project_bot_reason is provided. Idempotent by request_id. Never pre-empts a write lease.', 'act',
         z.object({ ...Opt, ...ModelPick, session: z.string().min(1).max(200).optional().describe("session id, or 'new'. model/effort apply only when this call opens a new session"), message: z.string().min(1).max(20_000), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(),
-          writes: z.boolean().default(false), task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now'), reply_to: z.enum(['chief', 'bot', 'user']).optional(),
-          from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), request_id: RequestId }), (c, a) => this.agentSend(c, a)),
-      t('agent_ask', "Ask a question about a session without disturbing it. mode: auto|fork|snapshot|digest. 'digest' returns the retrieved entries for YOU to reason over (no model call). Never writes into the target. Worker sessions (monitor window conversations) are managed by the monitor worker service and are refused.", 'read',
+          writes: z.boolean().default(false), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'), when: z.enum(['now', 'after_turn', 'when_idle', 'interrupt']).default('now').describe('Delivery timing: use after_turn or when_idle for non-urgent follow-up to a running session; interrupt forcibly aborts the current turn'), reply_to: z.enum(['chief', 'bot', 'user']).optional(),
+          from_session: Id.optional().describe('session on whose behalf you send (loop protection)'), ...BypassProjectBotPick, request_id: RequestId }), (c, a) => this.agentSend(c, a)),
+      t('agent_ask', "Read-only side-channel question (旁路提问) about an existing or running session WITHOUT interrupting, queuing into, or disturbing the working agent. Never posts into the live session timeline and never takes a write lease. Always prefer agent_ask over agent_send whenever you only need an answer, explanation, or status check from an active session (and check agent_digest/session_outline/session_read first for recorded history). mode: auto|fork|snapshot|digest ('digest' returns retrieved entries with no model call). Worker sessions are refused.", 'read',
         z.object({ ...Opt, session: Id.optional(), question: z.string().min(1).max(20_000), mode: z.enum(['auto', 'fork', 'snapshot', 'digest', 'readonly_resume']).default('auto'),
           timeout_s: z.number().int().min(1).max(600).default(90), max_reply_chars: z.number().int().min(1).max(20_000).default(2_000), allow_tools: z.boolean().default(false),
           fork_point: z.enum(['last_turn_end', 'now']).default('last_turn_end'), request_id: RequestId.optional() }), (c, a) => this.agentAsk(c, a)),
@@ -291,9 +312,9 @@ export class ToolRouter {
           grep: z.string().max(200).optional(), include_tools: z.boolean().default(false), max_chars: z.number().int().min(200).max(24_000).default(12_000) }), (c, a) => this.agentTranscript(c, a), DRILLDOWN_CAP),
       t('agent_stop', 'Stop the running turn of a session. Sessions started by Chief/worker stop immediately; user-started sessions create a confirmation card in the user inbox.', 'act',
         z.object({ session: Id, reason: z.string().min(1).max(500), drop_queue: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.agentStop(c, a)),
-      t('session_open', 'Open a new or resumed session on a device (writes=true takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models.', 'act',
-        z.object({ ...ModelPick, agent: Id, device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().default(false), task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
-          mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
+      t('session_open', 'Open a new or resumed session on a device (writes=true takes the directory write lease; refused if taken). model/effort (new sessions only) must come from agent_list → models. For Managed Projects, Chief MUST route via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
+        z.object({ ...ModelPick, agent: Id, device: Id.optional(), cwd: z.string().min(1).max(4096).optional(), title: z.string().max(500).optional(), writes: z.boolean().default(false), ...PermissionPick, task: Id.optional().describe('Optional existing Core task ID (starts with tk_, e.g. from Anywhere dispatch or task_create). Omit unless given a real tk_* id; NEVER pass a task name or slug.'),
+          mode: z.enum(['new', 'resume', 'attach']).default('new'), engine_ref: z.string().max(500).optional(), ...BypassProjectBotPick, request_id: RequestId.optional() }), (c, a) => this.sessionOpen(c, a)),
       t('session_resume', 'Resume an existing session through its engine_ref (one controller per engine_ref).', 'act',
         z.object({ session: Id, writes: z.boolean().default(false), request_id: RequestId.optional() }), (c, a) => this.sessionResume(c, a)),
       t('session_archive', 'Archive a session. Sessions started by Chief/worker archive immediately; user-started sessions create a confirmation card in the user inbox.', 'act', z.object({ session: Id, request_id: RequestId.optional() }), (c, a) => this.sessionArchive(c, a)),
@@ -541,13 +562,15 @@ export class ToolRouter {
               })
             }
           }
-          await maybeEmitPendingPatchHandoff(this.hub.db, this.d.events, {
+          const handoffEmitted = await maybeEmitPendingPatchHandoff(this.hub.db, this.d.events, {
             windowId: w.id,
             sourceId: w.source_id,
             ...(src?.name ? { sourceName: src.name } : {}),
             hasTaskCandidate: r.inserted.some((c) => c.kind === 'task'),
             pendingPatches,
           })
+          // Await async wake enqueue jobs triggered via `events.emit()` so wakes are durably persisted before returning.
+          await this.d.flushWakes?.()
           const doneAt = this.now()
           await completeWindow(this.hub.db, w.id, 'done', {}, doneAt)
           this.hub.analytics?.recordWindowOutcome({ windowId: w.id, sourceId: w.source_id, state: 'done', acceptedCandidates: r.inserted.length, autoApplied, at: doneAt })
@@ -557,6 +580,7 @@ export class ToolRouter {
             ...(autoApplySkipped.length > 0 ? { auto_apply_skipped: autoApplySkipped } : {}),
             skipped: r.skipped,
             needs_review: r.needsReview,
+            ...(handoffEmitted ? { chief_wake_emitted: true } : {}),
             ...(r.reasons.length > 0 ? { reasons: r.reasons } : {}),
             candidates: r.inserted.map((c) => ({ id: c.id, kind: c.kind, title: c.title })),
           }
@@ -620,7 +644,7 @@ export class ToolRouter {
           budget: z.object({ tokens: z.number().int().min(0).optional(), minutes: z.number().int().min(0).optional() }).optional(),
           risk: ProposalRisk.optional(),
         }), (c, a) => this.proposalCreate(c, a)),
-      t('candidate_to_todo', 'Turn a task candidate into a todo after inspecting Vault context. Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Keep `text` as a short scannable title (<=25 chars) and put all concrete requirements into `notes` / `done_when` written for the user & executing agents (never internal analysis narration; `reason` is audit-only and is not written to the detail doc). Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
+      t('candidate_to_todo', 'Turn a non-Managed-Project task candidate into a todo after inspecting Vault context (for Managed Projects, forward via project_dispatch instead so the Project Bot adds todos with full project context). Automatically builds and links a companion Markdown detail document (`[[path|详情]]`) from notes / done_when / links / evidence. Keep `text` as a short scannable title (<=25 chars) and put all concrete requirements into `notes` / `done_when` written for the user & executing agents (never internal analysis narration; `reason` is audit-only and is not written to the detail doc). Pass apply=true to commit directly into the Vault (undoable changeset), or leave apply=false to create an Inbox approval card.', 'act',
         z.object({
           candidate: Id,
           reason: z.string().max(2_000).default('').describe('Internal audit/triage rationale only; never written into the user-facing todo detail doc'),
@@ -644,7 +668,25 @@ export class ToolRouter {
             ...(a['path'] !== undefined ? { path: String(a['path']) } : {}),
           })
           if (chosen === undefined) throw new ProtocolError('E_NOT_FOUND', 'no todo document available')
-          const payload = row.payload as { goal?: string; doneWhen?: string[] }
+          const payload = row.payload as { goal?: string; doneWhen?: string[]; project?: string }
+          const managedTodoProj = await this.findManagedProjectForTodoTarget(
+            typeof a['project'] === 'string' ? a['project'] : (typeof payload.project === 'string' ? payload.project : undefined),
+            chosen.path,
+          )
+          if (managedTodoProj) {
+            throw new ProtocolError(
+              'E_FORBIDDEN',
+              `target belongs to Managed Project "${managedTodoProj.name}" (${managedTodoProj.id} / ${managedTodoProj.slug}); forward the candidate via project_dispatch(project="${managedTodoProj.id}", goal=..., context=..., candidate="${row.id}", request_id=...) so its Project Bot can add todos and define details with full project context instead of Chief creating them directly.`,
+              {
+                reason: 'managed_project_requires_project_dispatch',
+                tool: 'candidate_to_todo',
+                projectId: managedTodoProj.id,
+                projectSlug: managedTodoProj.slug,
+                botAgentId: managedTodoProj.bot_agent_id,
+                candidateId: row.id,
+              },
+            )
+          }
           const goalText = typeof payload.goal === 'string' && payload.goal.trim() !== '' && payload.goal.trim() !== row.title ? payload.goal.trim() : ''
           const lineText = typeof a['text'] === 'string' && a['text'].trim() !== '' ? a['text'].trim() : row.title.slice(0, 500)
           const explicitNotes = typeof a['notes'] === 'string' ? a['notes'].trim() : ''
@@ -834,7 +876,7 @@ export class ToolRouter {
         }), (c, a) => this.packResetCall(c, a)),
 
       // ── markdown todo launch & session binding (reading/editing todos uses native Vault file tools) ────────
-      t('todo_launch', 'Launch an agent session for a Markdown todo, deliver its prompt, bind a platform task, and patch the todo line to running.', 'act',
+      t('todo_launch', 'Launch an agent session for a Markdown todo, deliver its prompt, bind a platform task, and patch the todo line to running. For Managed Project todos, Chief MUST forward via project_dispatch unless the user explicitly named the executor and bypass_project_bot_reason is provided.', 'act',
         z.object({
           todo_id: z.string().min(1).max(100),
           doc_path: z.string().max(400).optional(),
@@ -842,10 +884,12 @@ export class ToolRouter {
           device: Id.optional(),
           cwd: z.string().min(1).max(4096).optional(),
           writes: z.boolean().default(true),
+          ...PermissionPick,
           mode: z.enum(['new', 'resume', 'attach']).optional(),
           session: Id.optional(),
           message: z.string().max(20_000).optional(),
           ...ModelPick,
+          ...BypassProjectBotPick,
           request_id: RequestId.optional(),
         }), (c, a) => this.todoLaunchCall(c, a)),
 
@@ -863,7 +907,7 @@ export class ToolRouter {
           blockers: z.array(z.string().max(500)).max(20).optional(),
           next_steps: z.array(z.string().max(500)).max(20).optional(),
         }), (c, a) => this.projectStatusUpdateCall(c, a)),
-      t('project_todo_add', 'Strictly append-only todo creation for a project (never edits or deletes existing items; undoable changeset; 20/day/project cap). Accepts project id or slug; optional for Project Bots. Bound projects append to doc_path ## 待办 (+ optional detail doc); unbound projects append to inbox/tasks with @project(<slug>) (+ optional create-only detail doc under inbox/tasks/<slug>). Keep `text` as a short scannable title and put detailed requirements into `notes` / `acceptance` for the user & executing agents.', 'act',
+      t('project_todo_add', 'Strictly append-only todo creation for a project (never edits or deletes existing items; undoable changeset; 20/day/project cap). Intended for Project Bots (own project) and Plain Projects; for Managed Projects, Chief MUST forward via project_dispatch so the Project Bot creates todos with full project context. Bound projects append to doc_path ## 待办 (+ optional detail doc); unbound projects append to inbox/tasks with @project(<slug>) (+ optional create-only detail doc under inbox/tasks/<slug>). Keep `text` as a short scannable title and put detailed requirements into `notes` / `acceptance` for the user & executing agents.', 'act',
         z.object({
           text: z.string().trim().min(1).max(500).describe('Short scannable todo title (<=25 chars recommended); put detailed specs into notes/acceptance'),
           due: z.string().max(40).optional(),
@@ -887,17 +931,18 @@ export class ToolRouter {
           suggested_action: z.string().max(500).optional(),
           request_id: RequestId.optional(),
         }), (c, a) => this.projectEscalateCall(c, a)),
-      t('project_dispatch', 'Chief-only: dispatch a high-level goal + acceptance criteria to a Managed Project Bot (dispatch_depth=1). Accepts project id or slug. Pass `candidate` (or `candidates`) to atomically resolve pending source candidates (task / doc_patch / todo) upon delivery. Never micro-manage coding steps here.', 'act',
+      t('project_dispatch', 'Chief-only: forward a user request or source candidate to a Managed Project Bot (dispatch_depth=1) for triage, todo creation, doc updates, or execution routing. Accepts project id or slug. Pass `candidate` (or `candidates`) to atomically resolve pending source candidates (task / doc_patch / todo) upon delivery. Only forward the raw user/source intent (`goal`) and background clues (`context`); do NOT invent detailed acceptance criteria (`done_when`) or coding steps that the user did not state — let the Project Bot add todos and flesh out details with full project context.', 'act',
         z.object({
           project: Id.optional(),
           project_id: Id.optional(),
-          goal: z.string().min(1).max(20_000),
-          done_when: z.array(z.string().min(1).max(2_000)).max(50).default([]),
-          context: z.string().max(8_000).optional(),
+          goal: z.string().min(1).max(20_000).describe('Original user request or task intent to forward to the Project Bot (do not fabricate unrequested specs)'),
+          done_when: z.array(z.string().min(1).max(2_000)).max(50).default([]).describe('Optional: ONLY include acceptance criteria explicitly stated by the user or source message; leave empty ([]) otherwise so the Project Bot defines details with full project context'),
+          context: z.string().max(8_000).optional().describe('Optional raw background clues, user quotes, or source evidence for the Project Bot'),
           task: Id.optional(),
           candidate: Id.optional().describe('Optional pending source candidate ID to resolve atomically upon delivery'),
           candidates: z.array(Id).max(10).optional().describe('Optional list of pending source candidate IDs to resolve atomically upon delivery'),
           reply_to: z.enum(['chief', 'user']).default('chief'),
+          ...PermissionPick,
           request_id: RequestId,
         }), (c, a) => this.projectDispatchCall(c, a)),
     ]
@@ -1209,6 +1254,169 @@ export class ToolRouter {
         agentId,
         reason: 'bot_to_bot_forbidden',
       })
+    }
+  }
+
+  /**
+   * Resolve an active Managed Project (`bot_agent_id IS NOT NULL`) that a Chief direct execution call (`agent_send` /
+   * `session_open`) would bypass. Matches existing sessions strictly by `session.project_id` (honoring detached
+   * sessions) and new sessions by deepest project root on `(deviceId, cwd)`. Targeting the Project Bot itself is never
+   * considered a bypass.
+   */
+  private async findManagedProjectForDirectDispatch(opts: {
+    session?: SessionRow | undefined
+    deviceId?: string | null | undefined
+    cwd?: string | null | undefined
+    agentId: string
+    decl?: AgentDecl | undefined
+  }): Promise<{ id: string; name: string; slug: string; bot_agent_id: string; bot_session_id: string | null } | undefined> {
+    if (
+      opts.agentId === 'chief' ||
+      opts.agentId === this.d.cfg.AA_MONITOR_AGENT_ID ||
+      opts.agentId === this.d.cfg.AA_REPORTER_AGENT_ID ||
+      opts.decl?.kind === 'super' ||
+      opts.decl?.kind === 'server-bot'
+    ) {
+      return undefined
+    }
+    if (opts.session) {
+      if (!opts.session.project_id) return undefined
+      const mp = (await this.hub.db.query<{
+        id: string; name: string; slug: string; bot_agent_id: string; bot_session_id: string | null
+      }>(
+        `SELECT id, name, slug, bot_agent_id, bot_session_id
+           FROM projects
+          WHERE id = $1 AND status <> 'archived' AND bot_agent_id IS NOT NULL`,
+        [opts.session.project_id],
+      )).rows[0]
+      if (!mp || opts.agentId === mp.bot_agent_id || opts.session.id === mp.bot_session_id) return undefined
+      return mp
+    }
+    if (!opts.deviceId || !opts.cwd) return undefined
+    const onDev = (await this.hub.db.query<{
+      id: string; name: string; slug: string; root_path: string; bot_agent_id: string | null; bot_session_id: string | null
+    }>(
+      `SELECT id, name, slug, root_path, bot_agent_id, bot_session_id
+         FROM projects
+        WHERE device_id = $1 AND status <> 'archived'
+        ORDER BY id`,
+      [opts.deviceId],
+    )).rows
+    const deepest = pickDeepestProject(onDev, opts.cwd)
+    if (!deepest || !deepest.bot_agent_id || opts.agentId === deepest.bot_agent_id) return undefined
+    return {
+      id: deepest.id,
+      name: deepest.name,
+      slug: deepest.slug,
+      bot_agent_id: deepest.bot_agent_id,
+      bot_session_id: deepest.bot_session_id,
+    }
+  }
+
+  /** Match a todo destination (`project` identifier or Vault `docPath`) to an active Managed Project. */
+  private async findManagedProjectForTodoTarget(
+    projectHint?: string,
+    docPath?: string,
+  ): Promise<{ id: string; name: string; slug: string; bot_agent_id: string; bot_session_id: string | null } | undefined> {
+    const cleanHint = projectHint?.trim()
+    const cleanDoc = docPath?.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '')
+    if (!cleanHint && !cleanDoc) return undefined
+    const rows = (await this.hub.db.query<{
+      id: string; name: string; slug: string; doc_path: string | null; bot_agent_id: string; bot_session_id: string | null
+    }>(
+      `SELECT id, name, slug, doc_path, bot_agent_id, bot_session_id
+         FROM projects
+        WHERE status <> 'archived' AND bot_agent_id IS NOT NULL
+        ORDER BY id`,
+    )).rows
+    if (cleanHint) {
+      const lower = cleanHint.toLowerCase()
+      const byHint = rows.find((p) => p.id === cleanHint || p.slug === cleanHint || p.name.trim().toLowerCase() === lower)
+      if (byHint) return byHint
+    }
+    if (cleanDoc) {
+      const matched = rows
+        .map((p) => ({ p, normP: p.doc_path ? p.doc_path.trim().replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '') : '' }))
+        .filter(({ normP }) => normP !== '' && (cleanDoc === normP || cleanDoc.startsWith(normP + '/')))
+        .sort((a, b) => (b.normP.length - a.normP.length) || a.p.id.localeCompare(b.p.id))[0]?.p
+      if (matched) return matched
+    }
+    return undefined
+  }
+
+  private assertManagedProjectDirectExemption(
+    tool: 'agent_send' | 'session_open' | 'todo_launch',
+    mp: { id: string; name: string; slug: string; bot_agent_id: string; bot_session_id: string | null },
+    rawReason: string | undefined,
+  ): string {
+    const reason = rawReason?.trim() ?? ''
+    if (reason.length < 4) {
+      throw new ProtocolError(
+        'E_FORBIDDEN',
+        `target belongs to Managed Project "${mp.name}" (${mp.id} / ${mp.slug}) managed by Project Bot "${mp.bot_agent_id}". Forward this task via project_dispatch(project="${mp.id}", goal=..., context=..., request_id=...) instead of calling ${tool} directly. Direct CLI dispatch is only permitted when the user explicitly named an execution CLI/session, in which case pass bypass_project_bot_reason so a durable exemption record is logged (and do not also call project_dispatch).`,
+        {
+          reason: 'managed_project_requires_project_dispatch',
+          tool,
+          projectId: mp.id,
+          projectSlug: mp.slug,
+          projectName: mp.name,
+          botAgentId: mp.bot_agent_id,
+          botSessionId: mp.bot_session_id,
+        },
+      )
+    }
+    return reason
+  }
+
+  private async recordManagedProjectBypass(
+    actor: string,
+    mp: { id: string; name: string; slug: string; bot_agent_id: string },
+    details: {
+      tool: 'agent_send' | 'session_open' | 'todo_launch'
+      reason: string
+      sessionId: string
+      agentId: string
+      deviceId: string | null
+      requestId?: string | undefined
+      taskId?: string | undefined
+      todoId?: string | undefined
+      ledgerId?: number | undefined
+    },
+  ): Promise<Record<string, unknown>> {
+    const at = this.now()
+    await this.hub.db.query(
+      `INSERT INTO audit_log(at, actor_kind, actor_id, action, target_kind, target_id, details)
+       VALUES ($1, 'system', $2, 'chief.managed_project_bypass', 'project', $3, $4::jsonb)`,
+      [
+        at,
+        actor,
+        mp.id,
+        JSON.stringify({
+          tool: details.tool,
+          projectId: mp.id,
+          projectSlug: mp.slug,
+          projectName: mp.name,
+          botAgentId: mp.bot_agent_id,
+          sessionId: details.sessionId,
+          agentId: details.agentId,
+          deviceId: details.deviceId,
+          ...(details.requestId ? { requestId: details.requestId } : {}),
+          ...(details.taskId ? { taskId: details.taskId } : {}),
+          ...(details.todoId ? { todoId: details.todoId } : {}),
+          ...(details.ledgerId !== undefined ? { ledgerId: details.ledgerId } : {}),
+          reason: details.reason,
+        }),
+      ],
+    )
+    return {
+      recorded: true,
+      audit_action: 'chief.managed_project_bypass',
+      project_id: mp.id,
+      project_slug: mp.slug,
+      project_name: mp.name,
+      bot_agent_id: mp.bot_agent_id,
+      reason: details.reason,
+      at,
     }
   }
 
@@ -1794,11 +2002,12 @@ export class ToolRouter {
       child_session_ids: string[]
     }> = []
     if (shouldFold && managedRows.length > 0) {
-      const cw = [`s.kind = 'normal'`, `s.worker = false`, `s.project_id = ANY($1::text[])`, `s.state <> 'archived'`]
+      const cw = [`s.kind = 'normal'`, `s.worker = false`, `s.project_id = ANY($1::text[])`]
       const cargs: unknown[] = [managedIds]
       if (a.agent) { cargs.push(a.agent); cw.push(`s.agent_id = $${String(cargs.length)}`) }
       if (a.device) { cargs.push(a.device); cw.push(`s.device_id = $${String(cargs.length)}`) }
       if (a.state) { cargs.push(a.state); cw.push(`s.state = $${String(cargs.length)}`) }
+      else cw.push(`s.state <> 'archived'`)
       if (a.since !== undefined) { cargs.push(a.since); cw.push(`COALESCE(h.last_turn_at, s.last_at) >= $${String(cargs.length)}`) }
       const childRows = (await this.hub.db.query<{ id: string; project_id: string; state: string }>(
         `SELECT s.id, s.project_id, s.state FROM sessions s LEFT JOIN session_digest_head h ON h.session_id = s.id WHERE ${cw.join(' AND ')} ORDER BY s.last_at DESC`,
@@ -2078,7 +2287,9 @@ export class ToolRouter {
   }
 
   // ── agent_send ────────────────────────────────────────────────────────────────────────────────────────────
-  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes: boolean; task?: string; when: DeliverWhen; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; request_id: string }): Promise<Record<string, unknown>> {
+  private async agentSend(c: Ctx, a: { agent?: string; device?: string; model?: string; effort?: string; session?: string; message: string; cwd?: string; title?: string; writes: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; when: DeliverWhen; reply_to?: 'chief' | 'bot' | 'user'; from_session?: string; bypass_project_bot_reason?: string; request_id: string }): Promise<Record<string, unknown>> {
+    // `permission` is the explicit tier; keep `writes` consistent with it so lease/tier checks below stay correct.
+    if (a.permission !== undefined) a = { ...a, writes: a.permission !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
       const replyTo: 'chief' | 'bot' | 'user' = a.reply_to ?? (scope ? 'bot' : 'chief')
@@ -2132,9 +2343,18 @@ export class ToolRouter {
             sessionId: sess.id,
           })
         }
-        if (a.writes && !sess.writes) throw new ProtocolError('E_VALIDATION', 'writes applies when a session is opened; use session_open or session="new"')
         dev = await this.deviceOf(sess.device_id); agentId = sess.agent_id; decl = this.declOf(dev, agentId)
         if (scope) await this.assertNotBotTarget(agentId, decl)
+        if (a.permission !== undefined) {
+          // An explicit tier on an EXISTING session is a live permission switch (the stuck-approval case), not a new-session flag.
+          const current = sess.permission_mode ?? (sess.writes ? 'write' : 'read')
+          if (current !== a.permission) {
+            if (sess.state !== 'idle') throw new ProtocolError('E_CONFLICT', 'finish the active turn before changing permissions; then retry with the same request_id', { sessionId: sess.id, state: sess.state })
+            await this.needEffectiveTier(scope, sess.device_id, a.permission === 'read' ? 'read' : 'act', 'changing the session permission', agentId)
+            await this.hub.configureSession(sess.id, a.permission)
+            sess = await this.hub.store.require(sess.id)
+          }
+        } else if (a.writes && !sess.writes) throw new ProtocolError('E_VALIDATION', 'writes applies when a session is opened; use permission="write" to switch an existing session, or session_open / session="new" to open one')
       } else {
         const targetAgent = a.agent ?? (scope?.defaultAgentId ?? undefined)
         if (!targetAgent) throw new ProtocolError('E_VALIDATION', 'agent is required unless session is an existing session id')
@@ -2177,10 +2397,38 @@ export class ToolRouter {
         const byTask = a.task ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE task_id=$1 AND device_id=$2 AND agent_id=$3${projClause} AND state <> 'archived' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [a.task, dev.id, agentId, scope.projectId] : [a.task, dev.id, agentId])).rows[0] : undefined
         const byCwd = !byTask && targetCwd && !a.writes ? (await this.hub.db.query<{ id: string }>(`SELECT id FROM sessions WHERE cwd=$1 AND device_id=$2 AND agent_id=$3${projClause} AND state='idle' AND kind='normal' AND privacy='normal' AND worker=false ORDER BY last_at DESC LIMIT 1`, scope ? [targetCwd, dev.id, agentId, scope.projectId] : [targetCwd, dev.id, agentId])).rows[0] : undefined
         const hit = byTask ?? byCwd
-        if (hit) sess = await this.session(hit.id)
+        if (hit) {
+          const reused = await this.session(hit.id)
+          // An explicit tier/mode must not be silently dropped by reusing a session that runs with a different one.
+          const reusedTier = reused.permission_mode ?? (reused.writes ? 'write' : 'read')
+          if (a.permission === undefined && a.mode_id === undefined) sess = reused
+          else if ((a.permission === undefined || reusedTier === a.permission) && (a.mode_id === undefined || reused.mode_id === a.mode_id)) sess = reused
+        }
       }
       // 4) worker sessions belong to the monitor worker service: never post into a window conversation
       if (sess) this.rejectWorkerSession(sess, 'agent_send')
+      // 4b) Managed Project routing gate: Chief must route via project_dispatch unless user explicitly named an executor
+      const managedProj = !scope
+        ? await this.findManagedProjectForDirectDispatch({ session: sess, deviceId, cwd: targetCwd, agentId, decl })
+        : undefined
+      const bypassReason = managedProj
+        ? this.assertManagedProjectDirectExemption('agent_send', managedProj, a.bypass_project_bot_reason)
+        : undefined
+      if (managedProj && a.task && managedProj.bot_session_id) {
+        const dup = (await this.hub.db.query<{ request_id: string }>(
+          `SELECT request_id FROM agent_dispatch_receipts
+            WHERE task_id = $1 AND project_id = $2 AND session_id = $3 AND completed_at IS NULL
+            LIMIT 1`,
+          [a.task, managedProj.id, managedProj.bot_session_id],
+        )).rows[0]
+        if (dup) {
+          throw new ProtocolError(
+            'E_CONFLICT',
+            `task ${a.task} already has an active project_dispatch to Managed Project "${managedProj.name}" (${managedProj.id}); do not double-dispatch via agent_send`,
+            { reason: 'double_dispatch_blocked', projectId: managedProj.id, taskId: a.task, botSessionId: managedProj.bot_session_id, activeRequestId: dup.request_id },
+          )
+        }
+      }
       // 5) loop & circuit-breaker protection
       if (sess && fromSession) await this.loopCheck(sess.id, fromSession)
       const dispatchDepth = await this.computeNextDispatchDepth(fromSession, scope)
@@ -2195,9 +2443,24 @@ export class ToolRouter {
         if (!deviceId) throw new ProtocolError('E_NO_AGENT', 'no device for this agent')
         pick = await resolveModelEffort(this.hub, deviceId, agentId, a.model, a.effort)
       }
-      const receiptProjectId = scope?.projectId ?? sess?.project_id ?? null
+      const receiptProjectId = scope?.projectId ?? sess?.project_id ?? managedProj?.id ?? null
       const lc: LedgerCtx = { actor: c.actor, tool: 'agent_send', sessionId: sess?.id, agentId, deviceId: deviceId ?? undefined, requestId: a.request_id, taskId: a.task, fromSession }
-      const intent = await this.d.ledger.intent(lc, a.message, { when: a.when, reply_to: replyTo, new_session: !sess, writes: a.writes, ...(receiptProjectId ? { project_id: receiptProjectId } : {}), dispatch_depth: dispatchDepth })
+      const intent = await this.d.ledger.intent(lc, a.message, {
+        when: a.when,
+        reply_to: replyTo,
+        new_session: !sess,
+        writes: a.writes,
+        ...(receiptProjectId ? { project_id: receiptProjectId } : {}),
+        dispatch_depth: dispatchDepth,
+        ...(managedProj && bypassReason ? {
+          managed_project_bypass: {
+            project_id: managedProj.id,
+            project_slug: managedProj.slug,
+            bot_agent_id: managedProj.bot_agent_id,
+            reason: bypassReason,
+          },
+        } : {}),
+      })
       try {
         if (!sess) {
           if (!deviceId) throw new ProtocolError('E_NO_AGENT', 'no device for this agent')
@@ -2208,6 +2471,8 @@ export class ToolRouter {
             ...(targetCwd ? { cwd: targetCwd } : {}),
             ...(a.title ? { title: a.title } : {}),
             writes: a.writes,
+            ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
+            ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
             ...(a.task ? { taskId: a.task } : {}),
             ...(scope ? { projectId: scope.projectId } : {}),
             ...pick,
@@ -2231,20 +2496,30 @@ export class ToolRouter {
           await this.d.ledger.outcome(lc, 'failed', intent, `rejected: ${res.code ?? ''} ${res.reason ?? ''}`, { code: res.code ?? null })
           throw new ProtocolError('E_INPUT_REJECTED', res.reason ?? 'the runtime refused the input', { code: res.code ?? null, reason: res.reason ?? null })
         }
-        const delivered = await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${res.landed}`, { landed: res.landed, input_id: res.inputId })
+        const delivered = await this.d.ledger.outcome(lc, 'delivered', intent, `landed: ${res.landed}`, {
+          landed: res.landed,
+          input_id: res.inputId,
+          ...(managedProj && bypassReason ? { managed_project_bypass_reason: bypassReason } : {}),
+        })
         if (a.task) await this.d.tasks.bindSession(a.task, sess.id)
+        let exemption: Record<string, unknown> | undefined
         let managedProjectHint: string | undefined
-        if (!scope && finalProjectId) {
-          const mp = (await this.hub.db.query<{ id: string; name: string; slug: string; bot_agent_id: string | null }>(
-            `SELECT id, name, slug, bot_agent_id FROM projects WHERE id = $1 AND status <> 'archived' AND bot_agent_id IS NOT NULL`,
-            [finalProjectId],
-          )).rows[0]
-          if (mp && sess.agent_id !== mp.bot_agent_id) {
-            managedProjectHint = `note: target session belongs to Managed Project "${mp.name}" (${mp.id} / ${mp.slug}); prefer project_dispatch unless the user explicitly requested direct CLI execution.`
-          }
+        if (managedProj && bypassReason) {
+          exemption = await this.recordManagedProjectBypass(c.actor, managedProj, {
+            tool: 'agent_send',
+            reason: bypassReason,
+            sessionId: sess.id,
+            agentId,
+            deviceId: sess.device_id,
+            requestId: a.request_id,
+            taskId: a.task,
+            ledgerId: intent,
+          })
+          managedProjectHint = `exemption recorded for Managed Project "${managedProj.name}" (${managedProj.id} / ${managedProj.slug}); do NOT also call project_dispatch for this request to avoid double-dispatch.`
         }
         return {
           session_id: sess.id, input_id: res.inputId, queued: res.queued, landed: res.landed, ledger_id: intent, delivered_ledger_id: delivered, new_session: created, reply_to: replyTo, dispatch_depth: dispatchDepth, when: a.when,
+          ...(exemption ? { exemption } : {}),
           ...(managedProjectHint ? { hint: managedProjectHint } : {}),
           device: this.receipt(await this.deviceOf(sess.device_id), sess.device_id),
         }
@@ -2431,7 +2706,9 @@ export class ToolRouter {
     })
   }
 
-  private async sessionOpen(c: Ctx, a: { agent: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes: boolean; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; request_id?: string }): Promise<Record<string, unknown>> {
+  private async sessionOpen(c: Ctx, a: { agent: string; device?: string; model?: string; effort?: string; cwd?: string; title?: string; writes: boolean; permission?: 'read' | 'write' | 'full'; mode_id?: string; task?: string; mode: 'new' | 'resume' | 'attach'; engine_ref?: string; bypass_project_bot_reason?: string; request_id?: string }): Promise<Record<string, unknown>> {
+    const tier = requestedTier(a)
+    if (tier !== undefined) a = { ...a, writes: tier !== 'read' }
     return this.idem(c, a.request_id, a, async () => {
       const scope = await this.requireProjectScope(c.principal)
       if (scope && a.device && a.device !== scope.deviceId) {
@@ -2461,6 +2738,12 @@ export class ToolRouter {
         }
       }
       await this.needEffectiveTier(scope, dev.id, 'act', 'opening a session', a.agent)
+      const managedProj = !scope
+        ? await this.findManagedProjectForDirectDispatch({ deviceId: dev.id, cwd: targetCwd, agentId: a.agent, decl })
+        : undefined
+      const bypassReason = managedProj
+        ? this.assertManagedProjectDirectExemption('session_open', managedProj, a.bypass_project_bot_reason)
+        : undefined
       if (decl.state === 'unavailable' || decl.state === 'needs_login') throw new ProtocolError('E_AGENT_UNAVAILABLE', `agent is ${decl.state}`, { state: decl.state })
       if (a.mode !== 'new' && !a.engine_ref) throw new ProtocolError('E_NO_ENGINE_REF', 'resume/attach needs engine_ref')
       if (a.task) {
@@ -2473,7 +2756,18 @@ export class ToolRouter {
       if ((a.model !== undefined || a.effort !== undefined) && a.mode !== 'new') throw new ProtocolError('E_VALIDATION', 'model / effort apply only to mode="new"')
       const pick = await resolveModelEffort(this.hub, dev.id, a.agent, a.model, a.effort)
       const lc: LedgerCtx = { actor: c.actor, tool: 'session_open', agentId: a.agent, deviceId: dev.id, requestId: a.request_id, taskId: a.task }
-      const intent = await this.d.ledger.intent(lc, `open ${a.mode} ${targetCwd ?? ''}`, { writes: a.writes, ...(scope ? { project_id: scope.projectId } : {}) })
+      const intent = await this.d.ledger.intent(lc, `open ${a.mode} ${targetCwd ?? ''}`, {
+        writes: a.writes,
+        ...(scope ? { project_id: scope.projectId } : (managedProj ? { project_id: managedProj.id } : {})),
+        ...(managedProj && bypassReason ? {
+          managed_project_bypass: {
+            project_id: managedProj.id,
+            project_slug: managedProj.slug,
+            bot_agent_id: managedProj.bot_agent_id,
+            reason: bypassReason,
+          },
+        } : {}),
+      })
       try {
         const r = await this.hub.openSession({
           deviceId: dev.id,
@@ -2483,15 +2777,35 @@ export class ToolRouter {
           ...(targetCwd ? { cwd: targetCwd } : {}),
           ...(a.title ? { title: a.title } : {}),
           writes: a.writes,
+          ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
+          ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
           ...(a.task ? { taskId: a.task } : {}),
           ...(scope ? { projectId: scope.projectId } : {}),
           ...(a.engine_ref ? { engineRef: a.engine_ref } : {}),
           startedBy: 'chief',
         })
         lc.sessionId = r.session.id
-        await this.d.ledger.outcome(lc, 'delivered', intent, `opened ${r.session.id}`, {})
+        await this.d.ledger.outcome(lc, 'delivered', intent, `opened ${r.session.id}`, {
+          ...(managedProj && bypassReason ? { managed_project_bypass_reason: bypassReason } : {}),
+        })
         if (a.task) await this.d.tasks.bindSession(a.task, r.session.id)
-        return { session_id: r.session.id, engine_ref: r.session.engineRef ?? null, writes: r.session.writes, ledger_id: intent, device: this.receipt(dev, dev.id) }
+        const exemption = managedProj && bypassReason
+          ? await this.recordManagedProjectBypass(c.actor, managedProj, {
+              tool: 'session_open',
+              reason: bypassReason,
+              sessionId: r.session.id,
+              agentId: a.agent,
+              deviceId: dev.id,
+              requestId: a.request_id,
+              taskId: a.task,
+              ledgerId: intent,
+            })
+          : undefined
+        return {
+          session_id: r.session.id, engine_ref: r.session.engineRef ?? null, writes: r.session.writes, permission: r.session.permissionMode ?? (r.session.writes ? 'write' : 'read'), mode_id: r.session.modeId ?? null, ledger_id: intent,
+          ...(exemption ? { exemption } : {}),
+          device: this.receipt(dev, dev.id),
+        }
       } catch (e) { await this.d.ledger.outcome(lc, 'failed', intent, e instanceof ProtocolError ? `${e.code}: ${e.message}` : 'internal error').catch(() => undefined); throw e }
     })
   }
@@ -2715,11 +3029,14 @@ export class ToolRouter {
     device?: string
     cwd?: string
     writes: boolean
+    permission?: 'read' | 'write' | 'full'
+    mode_id?: string
     mode?: 'new' | 'resume' | 'attach'
     session?: string
     message?: string
     model?: string
     effort?: string
+    bypass_project_bot_reason?: string
     request_id?: string
   }): Promise<Record<string, unknown>> {
     return this.idem(c, a.request_id, a, async () => {
@@ -2745,10 +3062,11 @@ export class ToolRouter {
         root_path: string
         doc_path: string | null
         bot_agent_id: string | null
+        bot_session_id: string | null
         autonomy_mode: 'ask_all' | 'auto_low_risk' | 'auto_all'
         default_agent_id: string | null
       }>(
-        `SELECT id, name, slug, device_id, root_path, doc_path, bot_agent_id, autonomy_mode, default_agent_id
+        `SELECT id, name, slug, device_id, root_path, doc_path, bot_agent_id, bot_session_id, autonomy_mode, default_agent_id
            FROM projects
           WHERE status <> 'archived'`,
       )).rows
@@ -2880,6 +3198,12 @@ export class ToolRouter {
           deviceId: proj.device_id,
         })
       }
+      const managedProj = !scope && proj && proj.bot_agent_id !== null && agentId !== proj.bot_agent_id
+        ? { id: proj.id, name: proj.name, slug: proj.slug, bot_agent_id: proj.bot_agent_id, bot_session_id: proj.bot_session_id }
+        : undefined
+      const bypassReason = managedProj
+        ? this.assertManagedProjectDirectExemption('todo_launch', managedProj, a.bypass_project_bot_reason)
+        : undefined
 
       let pick: { model?: string; effort?: string } = {}
       if (a.model !== undefined || a.effort !== undefined) {
@@ -2898,7 +3222,8 @@ export class ToolRouter {
 
       if (mode !== 'attach') {
         const cwd = lockedCwd
-        const writes = a.writes ?? todo.launch?.writes ?? true
+        const writes = a.permission !== undefined ? a.permission !== 'read' : (a.writes ?? todo.launch?.writes ?? true)
+        if (a.permission === 'full') await this.needEffectiveTier(scope, dev.id, 'act', 'a full-access (no approval prompts) session', agentId)
         const opened = await this.hub.openSession({
           deviceId: dev.id,
           agentId,
@@ -2907,6 +3232,8 @@ export class ToolRouter {
           ...(proj ? { projectId: proj.id } : {}),
           title: `☑ ${todo.text}`.slice(0, 40),
           writes,
+          ...(a.permission !== undefined ? { permissionMode: a.permission } : {}),
+          ...(a.mode_id !== undefined ? { modeId: a.mode_id, ...(a.mode_id === 'plan' ? { planMode: true } : {}) } : {}),
           taskId: task.id,
           ...(resumeEngineRef ? { engineRef: resumeEngineRef } : {}),
           ...pick,
@@ -2963,6 +3290,19 @@ export class ToolRouter {
         throw new ProtocolError(committed.code as ErrorCode, `todo_launch failed to update ${doc.path}: ${committed.code}`, { issues: committed.issues as unknown as JsonValue })
       }
 
+      const exemption = managedProj && bypassReason
+        ? await this.recordManagedProjectBypass(c.actor, managedProj, {
+            tool: 'todo_launch',
+            reason: bypassReason,
+            sessionId,
+            agentId,
+            deviceId: dev.id,
+            requestId: a.request_id,
+            taskId: task.id,
+            todoId: todo.id,
+          })
+        : undefined
+
       return {
         ok: true,
         todo_id: todo.id,
@@ -2971,6 +3311,7 @@ export class ToolRouter {
         task_id: task.id,
         queued: delivered.queued,
         landed: delivered.landed,
+        ...(exemption ? { exemption } : {}),
         ...(committed.changeset_id ? { changeset_id: committed.changeset_id } : {}),
       }
     })
@@ -3343,10 +3684,23 @@ export class ToolRouter {
       }
       const run = async (): Promise<Record<string, unknown>> => {
         const proj = (await this.hub.db.query<{
-          id: string; name: string; slug: string; status: string; doc_path: string | null; bot_session_id: string | null
-        }>(`SELECT id, name, slug, status, doc_path, bot_session_id FROM projects WHERE id = $1`, [projectId])).rows[0]
+          id: string; name: string; slug: string; status: string; doc_path: string | null; bot_agent_id: string | null; bot_session_id: string | null
+        }>(`SELECT id, name, slug, status, doc_path, bot_agent_id, bot_session_id FROM projects WHERE id = $1`, [projectId])).rows[0]
         if (!proj) throw new ProtocolError('E_NOT_FOUND', 'project not found', { projectId })
         if (proj.status === 'archived') throw new ProtocolError('E_CONFLICT', 'archived project cannot add todos', { projectId })
+        if (!scope && proj.bot_agent_id !== null) {
+          throw new ProtocolError(
+            'E_FORBIDDEN',
+            `project "${proj.name}" (${proj.id} / ${proj.slug}) is a Managed Project managed by Project Bot "${proj.bot_agent_id}". Forward the task via project_dispatch(project="${proj.id}", goal=..., context=..., request_id=...) so the Project Bot can add todos and define details with full project context instead of Chief calling project_todo_add directly.`,
+            {
+              reason: 'managed_project_requires_project_dispatch',
+              tool: 'project_todo_add',
+              projectId: proj.id,
+              projectSlug: proj.slug,
+              botAgentId: proj.bot_agent_id,
+            },
+          )
+        }
 
         const nowMs = this.now()
         const proactivity = await this.hub.proactivity?.get().catch(() => undefined)
@@ -3563,25 +3917,34 @@ export class ToolRouter {
       const urgency = a.urgency ?? 'normal'
       const wakePriority = a.kind === 'blocker' || urgency === 'urgent' ? 82 : 70
 
-      const wakeId = await this.hub.wakes?.enqueue({
-        kind: 'project_escalation',
-        priority: wakePriority,
-        dedupeKey: `project_escalation:${scope.projectId}:${a.request_id ?? noticeId}`,
-        text: wakeText,
-        targetAgentId: null,
-        payload: {
-          projectId: scope.projectId,
-          projectSlug: scope.slug,
-          projectName: scope.name,
-          botAgentId: scope.botAgentId,
-          escalationKind: a.kind,
-          urgency,
-          subject: a.subject,
-          noticeId,
-          ...(a.task ? { taskId: a.task } : {}),
-          ...(a.session ? { sessionId: a.session } : {}),
-        },
-      })
+      const wakeResult = this.hub.wakes
+        ? await this.hub.wakes.enqueueWithResult({
+            kind: 'project_escalation',
+            priority: wakePriority,
+            dedupeKey: `project_escalation:${scope.projectId}:${a.request_id ?? noticeId}`,
+            text: wakeText,
+            targetAgentId: null,
+            payload: {
+              projectId: scope.projectId,
+              projectSlug: scope.slug,
+              projectName: scope.name,
+              botAgentId: scope.botAgentId,
+              escalationKind: a.kind,
+              urgency,
+              subject: a.subject,
+              noticeId,
+              ...(a.task ? { taskId: a.task } : {}),
+              ...(a.session ? { sessionId: a.session } : {}),
+            },
+          })
+        : { id: undefined, skippedReason: undefined }
+      const wakeId = wakeResult.id
+      if (wakeId === undefined && this.hub.wakes) {
+        this.hub.log.warn(
+          { projectId: scope.projectId, noticeId, reason: wakeResult.skippedReason ?? 'unknown', urgency, kind: a.kind },
+          'project_escalate wake not enqueued',
+        )
+      }
 
       if (this.hub.rules) {
         const aliases = [scope.projectId, scope.slug, scope.name, ...(scope.docPath ? [scope.docPath, scope.docPath.split('/').pop() ?? ''].filter(Boolean) : [])]
@@ -3604,18 +3967,25 @@ export class ToolRouter {
         taskId: a.task,
       }
       const intent = await this.d.ledger.intent(lc, `${a.kind}: ${a.subject}`, { project_id: scope.projectId, notice_id: noticeId })
-      await this.d.ledger.outcome(lc, 'answered', intent, `escalated: ${noticeId}`, { project_id: scope.projectId, notice_id: noticeId, wake_id: wakeId ?? null })
+      await this.d.ledger.outcome(lc, 'answered', intent, `escalated: ${noticeId}`, {
+        project_id: scope.projectId,
+        notice_id: noticeId,
+        wake_id: wakeId ?? null,
+        ...(wakeResult.skippedReason ? { wake_skipped_reason: wakeResult.skippedReason } : {}),
+      })
 
       return {
         ok: true,
         project_id: scope.projectId,
         notice_id: noticeId,
+        wake_enqueued: wakeId !== undefined,
         ...(wakeId !== undefined ? { wake_id: wakeId } : {}),
+        ...(wakeId === undefined && wakeResult.skippedReason ? { wake_skipped_reason: wakeResult.skippedReason } : {}),
       }
     })
   }
 
-  private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user'; request_id: string }): Promise<Record<string, unknown>> {
+  private async projectDispatchCall(c: Ctx, a: { project?: string; project_id?: string; goal: string; done_when: string[]; context?: string; task?: string; candidate?: string; candidates?: string[]; reply_to: 'chief' | 'user'; permission?: 'read' | 'write' | 'full'; mode_id?: string; request_id: string }): Promise<Record<string, unknown>> {
     this.assertChiefOnly(c.principal, 'project_dispatch')
     return this.idem(c, a.request_id, a, async () => {
       const projectId = await this.resolveTargetProjectId(undefined, a)
@@ -3668,6 +4038,19 @@ export class ToolRouter {
         const task = await this.d.tasks.get(a.task)
         if (!task) throw new ProtocolError('E_NOT_FOUND', 'task not found')
         if (TERMINAL.has(task.state)) throw new ProtocolError('E_TODO_CLOSED', `task is ${task.state}`, { taskId: task.id })
+        const directActive = (await this.hub.db.query<{ request_id: string; session_id: string }>(
+          `SELECT request_id, session_id FROM agent_dispatch_receipts
+            WHERE task_id = $1 AND project_id = $2 AND session_id <> $3 AND completed_at IS NULL
+            LIMIT 1`,
+          [a.task, proj.id, proj.bot_session_id],
+        )).rows[0]
+        if (directActive) {
+          throw new ProtocolError(
+            'E_CONFLICT',
+            `task ${a.task} already has an active direct execution dispatch in Managed Project "${proj.name}" (${proj.id}); do not double-dispatch via project_dispatch`,
+            { reason: 'double_dispatch_blocked', projectId: proj.id, taskId: a.task, activeSessionId: directActive.session_id, activeRequestId: directActive.request_id },
+          )
+        }
       }
 
       if (fromSession) await this.loopCheck(proj.bot_session_id, fromSession)
@@ -3684,12 +4067,17 @@ export class ToolRouter {
       }
 
       const text = [
-        `[Anywhere 全局派单 · ${proj.name} (${proj.id})]`,
+        `[Anywhere 转发任务 · ${proj.name} (${proj.id})]`,
         ...(deviceTier === 'read' ? ['[权限提示] 绑定设备当前为只读（tier=read），仅可查询项目会话、维护项目文档/待办或通过 proposal_create 提交审批提案，不可直接派发执行会话。'] : []),
-        `目标：${a.goal}`,
-        ...(a.done_when.length > 0 ? [`验收标准：\n${a.done_when.map((x) => `- ${x}`).join('\n')}`] : []),
+        `任务内容：${a.goal}`,
+        ...(a.done_when.length > 0
+          ? [`用户/来源明确给出的验收标准：\n${a.done_when.map((x) => `- ${x}`).join('\n')}`]
+          : ['说明：上游仅转发原始任务诉求，未预设验收条件；请结合本项目完整上下文自行判断是否先添加/细化待办，或补充验收标准后路由给执行 Agent。']),
         ...(contextText !== '' ? [`背景线索：\n${contextText}`] : []),
         ...(a.task ? [`关联任务：${a.task}（路由给执行 Agent 时请传入 task="${a.task}"）`] : []),
+        ...(a.permission !== undefined || a.mode_id !== undefined
+          ? [`权限要求：开执行会话时请传入${a.permission !== undefined ? ` permission="${a.permission}"` : ''}${a.mode_id !== undefined ? ` mode_id="${a.mode_id}"` : ''}（full = 免审批；各 Agent 原生模式见 docs/backend/permission-modes.md）。`]
+          : []),
       ].join('\n\n')
 
       const lc: LedgerCtx = {

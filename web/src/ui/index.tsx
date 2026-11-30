@@ -104,13 +104,28 @@ export function SectionHeader({ title, sub, action }: { title: string; sub?: Rea
 }
 
 /* ---------- Overlays ---------- */
+const escStack: Array<() => void> = []
 function useLockAndEsc(onClose: () => void, open: boolean) {
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
   useEffect(() => {
     if (!open) return
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
+    const handler = () => closeRef.current()
+    escStack.push(handler)
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (escStack[escStack.length - 1] !== handler) return
+      e.preventDefault()
+      e.stopPropagation()
+      handler()
+    }
     document.addEventListener('keydown', k)
-    return () => document.removeEventListener('keydown', k)
-  }, [onClose, open])
+    return () => {
+      document.removeEventListener('keydown', k)
+      const idx = escStack.lastIndexOf(handler)
+      if (idx >= 0) escStack.splice(idx, 1)
+    }
+  }, [open])
 }
 function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
   useEffect(() => {
@@ -119,7 +134,7 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
     const focusables = () => Array.from(el.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])')).filter((x) => !x.hasAttribute('disabled'))
     ;(el.querySelector<HTMLElement>('[data-autofocus]') ?? focusables()[0] ?? el).focus()
     const trap = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab') return
+      if (e.key !== 'Tab' || e.defaultPrevented) return
       const f = focusables(); if (!f.length) return
       const first = f[0], last = f[f.length - 1]
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
@@ -131,7 +146,7 @@ function useFocusTrap(ref: React.RefObject<HTMLElement | null>, open: boolean) {
 }
 
 /** Phone → bottom sheet; larger screens → centered modal. */
-export function Overlay({ open, onClose, title, ariaLabel, children, wide, compact, phoneSheet = true }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean }) {
+export function Overlay({ open, onClose, title, ariaLabel, children, wide, compact, phoneSheet = true, className, scrimClassName }: { open: boolean; onClose: () => void; title?: ReactNode; ariaLabel?: string; children: ReactNode; wide?: boolean; compact?: boolean; phoneSheet?: boolean; className?: string; scrimClassName?: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const t = useT()
   // A kept-alive page that is hidden must not keep its sheet on screen over the page now shown (portal → <body>).
@@ -151,8 +166,8 @@ export function Overlay({ open, onClose, title, ariaLabel, children, wide, compa
     : undefined
   return createPortal(
     <>
-      <div className="scrim" onClick={onClose} />
-      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless')} style={desktopStyle}>
+      <div className={cx('scrim', scrimClassName)} onClick={onClose} />
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : ariaLabel} tabIndex={-1} className={cx(useSheet ? 'sheet' : 'modal', title === undefined && 'is-headless', className)} style={desktopStyle}>
         {useSheet && <div className="sheet-grip" />}
         {title !== undefined && (
           <div className="sheet-head"><h3 className="grow clamp-1">{title}</h3><IconButton icon={X} label={t('common.close')} onClick={onClose} /></div>
@@ -192,3 +207,14 @@ export function Toasts({ items, onDismiss }: { items: { id: number; text: string
 }
 export * from './QrCode'
 export * from './ScanCode'
+export {
+  AutoGrowTextarea,
+  DateField,
+  SelectField,
+  TimeField,
+  type AutoGrowTextareaProps,
+  type DateFieldProps,
+  type SelectFieldProps,
+  type SelectOption,
+  type TimeFieldProps,
+} from './Pickers'

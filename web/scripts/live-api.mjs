@@ -515,11 +515,11 @@ await ok('native persistent question survives turn end, cancellation settles; ru
   assert.deepEqual(cancelled.nodes.filter(x=>x.k==='notice').map(x=>x.text),['runtime paused']); assert.equal(cancelled.nodes.find(x=>x.k==='retry').attempt,2)
 })
 
-await ok('durable document write keeps revision and changeset as a transcript receipt',()=>{
+await ok('durable document write stays on timeline events without rendering chat receipt rows',()=>{
  const t=new T.Timeline(proto)
  t.push({...base,seq:1,kind:'doc_written',path:'projects/native-result',revision:3,changesetId:'cs_real',change:'update'})
- const n=F.foldEvents(t.events).nodes[0]
- assert.equal(n.k,'doc');assert.equal(n.path,'projects/native-result');assert.equal(n.revision,3);assert.equal(n.changesetId,'cs_real')
+ assert.equal(t.events.length,1);assert.equal(t.events[0].t,'doc.write');assert.equal(t.events[0].path,'projects/native-result');assert.equal(t.events[0].revision,3);assert.equal(t.events[0].changesetId,'cs_real')
+ assert.deepEqual(F.foldEvents(t.events).nodes.filter((n)=>n.k==='doc'),[])
 })
 
 await ok('background worker is visible before output and after root turn ends',()=>{
@@ -1014,14 +1014,14 @@ await ok('file preview: read-tool envelope + source line numbers are stripped, p
   assert.equal(presented[0].description, '日程规则')
   assert.equal(presented[0].toolId, 'p1')
 })
-await ok('chat receipts: observer-mirrored doc writes are hidden, explicit doc tool receipts stay', () => {
+await ok('chat receipts: all doc_written events are suppressed from chat transcript nodes', () => {
   const tr = F.foldEvents([
     { t: 'turn.start', turn: 1, at: 1 },
     { t: 'doc.write', path: 'notes/observer', revision: 2, changesetId: 'cs_o', change: 'update', session: 'agent:dev_1', at: 2 },
     { t: 'doc.write', path: 'notes/vault-scan', revision: 3, changesetId: 'cs_s', change: 'update', session: 'vault-files', at: 3 },
     { t: 'doc.write', path: 'notes/explicit', revision: 4, changesetId: 'cs_e', change: 'update', session: 'tool:doc_write', at: 4 },
   ])
-  assert.deepEqual(tr.nodes.filter((n) => n.k === 'doc').map((n) => n.path), ['notes/explicit'])
+  assert.deepEqual(tr.nodes.filter((n) => n.k === 'doc'), [])
 })
 await ok('hub-event injections parse into activity items (session, type, payload, model hint)', () => {
   const text = '[Anywhere hub event]\n- turn_done: sessionId=ses_SlCzns3ap2fxcNt2 deviceId=dev_xxxxxxxxxxxxxxxx · Delivery chief-asktest completed (done) · 连通性测试完成\nCheck with agent_digest / agent_list if you need more, then decide what to do. If nothing needs action, say so briefly.'
@@ -2054,6 +2054,15 @@ await ok('Iteration 6: weeklyDigest parsing & computeSilentSources', async () =>
   const wd = await WD.fetchWeeklyDigest({ days: 7 }, c)
   assert.equal(wd.summary.docsTouched, 4)
   assert.equal(WD.computeSilentSources({ live: true, digest: wd })[0]?.entityKind, 'calendar_sync')
+})
+
+await ok('sessionStore: findSeqGaps & startsMidTurn detect middle holes and mid-turn tail cuts', () => {
+  const sid = 's-gap-pure'
+  const mkE = (seq, kind, extra = {}) => ({ sessionId: sid, seq, kind, agentPath: [], receivedAt: 1000 + seq * 10, ...extra })
+  assert.deepEqual(SS.findSeqGaps([mkE(1, 'turn_started'), mkE(2, 'turn_ended'), mkE(10, 'turn_started')]), [{ fromExclusive: 2, toExclusive: 10 }])
+  assert.deepEqual(SS.findSeqGaps([mkE(1, 'turn_started'), mkE(2, 'turn_ended')]), [])
+  assert.equal(SS.startsMidTurn([mkE(10, 'text_delta', { text: '.md 被拒' }), mkE(11, 'turn_ended', { outcome: { kind: 'completed' } })]), true)
+  assert.equal(SS.startsMidTurn([mkE(1, 'user_message', { input: 'hi', evidence: 'conversation' }), mkE(2, 'turn_started')]), false)
 })
 
 console.log(`\n${n} checks passed`)

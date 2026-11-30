@@ -970,3 +970,250 @@ rl.on('line', (line) => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('live external session detection: Antigravity DB status, Claude stop_reason, Codex task_started/task_complete, stale guard, and (seq, index) invariance', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const root = mkdtempSync(join(tmpdir(), 'aa-live-ext-'))
+  try {
+    const now = Date.now()
+    const iso = (deltaMs: number) => new Date(now + deltaMs).toISOString()
+
+    // ── 1. Antigravity Desktop: CASCADE_RUN_STATUS_RUNNING -> incremental step -> IDLE (0 new lines) -> Turn 2 ──
+    const agyStore = join(root, '.gemini', 'antigravity')
+    const convId = 'live-agy-1111'
+    const logsDir = join(agyStore, 'brain', convId, '.system_generated', 'logs')
+    mkdirSync(logsDir, { recursive: true })
+    const dbPath = join(agyStore, 'conversation_summaries.db')
+    const db = new DatabaseSync(dbPath)
+    db.exec(`CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT,
+      workspace_uris TEXT,
+      step_count INTEGER,
+      status TEXT,
+      not_fully_idle INTEGER,
+      killed INTEGER,
+      last_modified_time TEXT
+    )`)
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(convId, 'Live App Session', JSON.stringify(['file:///Users/dev/app']), 3, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, iso(-2_000))
+
+    const tf = join(logsDir, 'transcript_full.jsonl')
+    const turn1Lines = [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(-5_000), content: '<USER_REQUEST>Build feature X</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(-3_000), model: 'gemini-3-pro', content: 'Inspecting files...', tool_calls: [{ id: 'tc-1', name: 'view_file', args: { AbsolutePath: '/Users/dev/app/index.ts' } }] }),
+    ]
+    writeFileSync(tf, turn1Lines.join('\n') + '\n')
+
+    // Discovery must report running state
+    const scanned1 = scanNativeAcpStores(root).filter((s) => s.engineRef === convId)
+    assert.equal(scanned1.length, 1)
+    assert.equal(scanned1[0]!.externalState, 'running')
+
+    // Import page 1 while running: MUST keep turn_started and tc-1 open (inProgress: true)
+    const snap1 = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, now })
+    assert.equal(snap1.inProgress, true)
+    assert.equal(snap1.externalState, 'running')
+    assert.equal(snap1.events.some((e) => e.kind === 'turn_ended'), false, 'running Antigravity turn must NOT be closed at EOF')
+    assert.equal(snap1.events.some((e) => e.kind === 'tool_call_ended'), false, 'in-flight tool call must stay open')
+    const seqAfterSnap1 = snap1.nextSourceSeq
+
+    // Step 2 arrives while still running
+    const step2Line = JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: iso(-1_000), content: 'file contents' })
+    writeFileSync(tf, [...turn1Lines, step2Line].join('\n') + '\n')
+    const snap2 = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, afterSourceSeq: seqAfterSnap1, now })
+    assert.equal(snap2.inProgress, true)
+    assert.equal(snap2.events.length, 1)
+    assert.equal(snap2.events[0]!.kind, 'tool_call_ended')
+    assert.equal(snap2.events[0]!.source?.seq, seqAfterSnap1 + 1)
+    assert.equal(snap2.events[0]!.source?.index, 0)
+    const seqAfterSnap2 = snap2.nextSourceSeq
+
+    // Antigravity finishes (DB flips to CASCADE_RUN_STATUS_IDLE) with ZERO new JSONL lines!
+    db.prepare(`UPDATE conversation_summaries SET status=?, not_fully_idle=? WHERE conversation_id=?`)
+      .run('CASCADE_RUN_STATUS_IDLE', 0, convId)
+    const snap3 = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, afterSourceSeq: seqAfterSnap2, now })
+    assert.equal(snap3.inProgress, false)
+    assert.equal(snap3.externalState, 'idle')
+    assert.equal(snap3.events.length, 1, 'transition to IDLE with 0 new lines must emit synthetic closing turn_ended at (seq, index=1)')
+    assert.equal(snap3.events[0]!.kind, 'turn_ended')
+    assert.equal(snap3.events[0]!.source?.seq, seqAfterSnap2)
+    assert.equal(snap3.events[0]!.source?.index, 1)
+
+    // Turn 2 starts in Antigravity Desktop: MUST emit exact same (seqAfterSnap2, index=1) closing Turn 1 + Turn 2 at seqAfterSnap2 + 1!
+    db.prepare(`UPDATE conversation_summaries SET status=?, not_fully_idle=?, last_modified_time=? WHERE conversation_id=?`)
+      .run('CASCADE_RUN_STATUS_RUNNING', 1, iso(0), convId)
+    const turn2Line = JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: '<USER_REQUEST>Now add tests</USER_REQUEST>' })
+    writeFileSync(tf, [...turn1Lines, step2Line, turn2Line].join('\n') + '\n')
+    const snap4 = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, afterSourceSeq: seqAfterSnap2, now })
+    assert.equal(snap4.inProgress, true)
+    assert.equal(snap4.events.map((e) => `${e.kind}@${e.source?.seq}:${e.source?.index}`).join(','),
+      `turn_ended@${seqAfterSnap2}:1,user_message@${seqAfterSnap2 + 1}:0,turn_started@${seqAfterSnap2 + 2}:0`)
+
+    // Stale crash guard: CASCADE_RUN_STATUS_RUNNING older than 15 minutes MUST close cleanly to idle
+    const staleNow = now + 20 * 60_000
+    const staleSnap = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, now: staleNow })
+    assert.equal(staleSnap.inProgress, false)
+    assert.equal(staleSnap.externalState, 'idle')
+    assert.equal(staleSnap.events[staleSnap.events.length - 1]!.kind, 'turn_ended')
+
+    // Killed guard: killed=1 MUST immediately report idle even if timestamp is fresh
+    db.prepare(`UPDATE conversation_summaries SET killed=1 WHERE conversation_id=?`).run(convId)
+    const killedSnap = importAntigravityTranscript(tf, { sessionId: 'ses_live_agy', engineRef: convId, now })
+    assert.equal(killedSnap.inProgress, false)
+    assert.equal(killedSnap.externalState, 'idle')
+    db.close()
+
+    // ── 2. Claude Code: Orca turn lifecycle (working during user/tool_use, completed on end_turn, stale guard >5m) ──
+    const claudeFile = join(root, 'claude-live.jsonl')
+    const claudeWorking = [
+      JSON.stringify({ type: 'user', cwd: '/Users/dev/app', timestamp: iso(-4_000), message: { role: 'user', content: 'Fix bug' } }),
+      JSON.stringify({ type: 'assistant', timestamp: iso(-2_000), message: { role: 'assistant', model: 'claude-sonnet', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-1', name: 'Read', input: { file_path: '/Users/dev/app/a.ts' } }] } }),
+    ]
+    writeFileSync(claudeFile, claudeWorking.join('\n') + '\n')
+    const claudeLive = importClaudeTranscript(claudeFile, { sessionId: 'ses_cl', engineRef: 'cl-1', now, fileMtimeMs: now - 1_000 })
+    assert.equal(claudeLive.inProgress, true)
+    assert.equal(claudeLive.externalState, 'running')
+    assert.equal(claudeLive.events.some((e) => e.kind === 'turn_ended'), false)
+
+    // Stale >5m Claude transcript MUST NOT stay running
+    const claudeStale = importClaudeTranscript(claudeFile, { sessionId: 'ses_cl', engineRef: 'cl-1', now: now + 6 * 60_000, fileMtimeMs: now - 1_000 })
+    assert.equal(claudeStale.inProgress, false)
+    assert.equal(claudeStale.events[claudeStale.events.length - 1]!.kind, 'turn_ended')
+
+    // Claude finishes with stop_reason: end_turn (including sibling thinking + text lines)
+    const claudeDoneLines = [
+      ...claudeWorking,
+      JSON.stringify({ type: 'user', timestamp: iso(-1_500), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok' }] } }),
+      JSON.stringify({ type: 'assistant', timestamp: iso(-1_000), message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: 'all good' }] } }),
+      JSON.stringify({ type: 'assistant', timestamp: iso(-900), message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Fixed!' }] } }),
+    ]
+    writeFileSync(claudeFile, claudeDoneLines.join('\n') + '\n')
+    const claudeDone = importClaudeTranscript(claudeFile, { sessionId: 'ses_cl', engineRef: 'cl-1', now, fileMtimeMs: now - 500 })
+    assert.equal(claudeDone.inProgress, false)
+    assert.equal(claudeDone.externalState, 'idle')
+    assert.equal(claudeDone.events.filter((e) => e.kind === 'turn_started').length, 1, 'thinking + text end_turn lines must stay inside ONE turn')
+    assert.equal(claudeDone.events.filter((e) => e.kind === 'turn_ended').length, 1)
+
+    // ── 3. Codex: Orca task_started / task_complete / turn_aborted lifecycle ──
+    const codexFile = join(root, 'rollout-live.jsonl')
+    const codexWorking = [
+      JSON.stringify({ type: 'session_meta', timestamp: iso(-5_000), payload: { id: 'cx-live', cwd: '/Users/dev/app' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: iso(-4_000), payload: { type: 'task_started', turn_id: 't1' } }),
+      JSON.stringify({ type: 'response_item', timestamp: iso(-3_000), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Run tests' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: iso(-2_000), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Running tests now...' }] } }),
+    ]
+    writeFileSync(codexFile, codexWorking.join('\n') + '\n')
+    const codexLive = importCodexRollout(codexFile, { sessionId: 'ses_cx', engineRef: 'cx-live', now, fileMtimeMs: now - 1_000 })
+    assert.equal(codexLive.inProgress, true, 'Codex commentary before task_complete must stay running')
+    assert.equal(codexLive.externalState, 'running')
+    assert.equal(codexLive.events.some((e) => e.kind === 'turn_ended'), false)
+
+    // Codex writes task_complete -> immediately idle
+    writeFileSync(codexFile, [...codexWorking, JSON.stringify({ type: 'event_msg', timestamp: iso(-500), payload: { type: 'task_complete', turn_id: 't1' } })].join('\n') + '\n')
+    const codexDone = importCodexRollout(codexFile, { sessionId: 'ses_cx', engineRef: 'cx-live', now, fileMtimeMs: now - 500 })
+    assert.equal(codexDone.inProgress, false)
+    assert.equal(codexDone.externalState, 'idle')
+    assert.equal(codexDone.events[codexDone.events.length - 1]!.kind, 'turn_ended')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DeviceNode.syncDiscovered tracks live running external sessions and pushes immediate running->idle transition', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'aa-node-live-sync-'))
+  const homeDir = join(dir, 'home')
+  const agyStore = join(homeDir, '.gemini', 'antigravity')
+  const convId = 'live-sync-agy-1'
+  const logsDir = join(agyStore, 'brain', convId, '.system_generated', 'logs')
+  mkdirSync(logsDir, { recursive: true })
+  mkdirSync(join(dir, 'work'), { recursive: true })
+
+  const dbPath = join(agyStore, 'conversation_summaries.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT,
+    workspace_uris TEXT,
+    step_count INTEGER,
+    status TEXT,
+    not_fully_idle INTEGER,
+    killed INTEGER,
+    last_modified_time TEXT
+  )`)
+
+  const hub = await FakeHub.start()
+  hub.pairCodes.add('pair-code-live-1')
+
+  const fakeAgy: AgentAdapter = {
+    kind: 'acp:antigravity',
+    detect: async () => ({ found: true, signedIn: 'yes' }),
+    listModels: async () => [],
+    capabilities: () => ({ fork: 'none', ask: [], steer: false, queue: { supported: true, durable: false }, withdraw: false, discover: true, resume: true, transport: 'acp', commands: true }),
+    open: async () => { throw new Error('unused') },
+    dispose: async () => {},
+  }
+
+  const node = new DeviceNode({
+    hubUrl: hub.url,
+    stateDir: join(dir, 'state'),
+    homeDir,
+    locations: {
+      home: { path: homeDir, source: 'default' },
+      vault: { path: join(dir, 'vault'), source: 'default' },
+      workspace: { path: join(dir, 'work'), source: 'default' },
+      shellData: { path: join(dir, 'shell'), source: 'default' },
+    },
+    store: fileTokenStore(join(dir, 'state', 'token.json')),
+    device: { name: 'LiveSyncMac', platform: 'macos', os: { name: 'macOS' }, app: { name: 'test', version: '0.1.0' } },
+    agents: [{ id: 'antigravity', name: 'Antigravity', adapter: fakeAgy }],
+    discovery: { homeDir, autoSync: true },
+    discoveryIntervalMs: 0,
+  })
+
+  try {
+    await node.link.pair('pair-code-live-1')
+    await node.start()
+    await waitFor(() => hub.hellos.length === 1, 4_000, 'hello')
+    // Wait for initial empty baseline init
+    await new Promise((r) => setTimeout(r, 80))
+    hub.synced.length = 0
+
+    // 1. User creates a new running session in Antigravity Desktop
+    const t0 = Date.now() + 2_000
+    const tf = join(logsDir, 'transcript_full.jsonl')
+    writeFileSync(tf, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(t0).toISOString(), content: '<USER_REQUEST>Live task</USER_REQUEST>' }) + '\n')
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(convId, 'Live task', JSON.stringify([`file://${join(dir, 'work')}`]), 1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, new Date(t0).toISOString())
+
+    assert.equal(await node.syncDiscovered(), 1)
+    assert.equal(hub.synced.length, 1)
+    assert.equal((hub.synced[0] as { sessions: Array<{ state: string }> }).sessions[0]!.state, 'running')
+
+    // 2. Unchanged tick while still running: must NOT spam Hub
+    assert.equal(await node.syncDiscovered(), 0)
+
+    // 3. New step appended while still running (even within the same second!) -> file size change triggers sync!
+    writeFileSync(tf, [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: new Date(t0).toISOString(), content: '<USER_REQUEST>Live task</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0).toISOString(), content: 'Working on it...', tool_calls: [{ id: 't1', name: 'run_command', args: { CommandLine: 'ls' } }] }),
+    ].join('\n') + '\n')
+    assert.equal(await node.syncDiscovered(), 1)
+    assert.equal((hub.synced[1] as { sessions: Array<{ state: string }> }).sessions[0]!.state, 'running')
+
+    // 4. Antigravity finishes (DB flips to IDLE) with ZERO new file writes -> MUST push immediate state: 'idle' sync!
+    db.prepare(`UPDATE conversation_summaries SET status=?, not_fully_idle=? WHERE conversation_id=?`)
+      .run('CASCADE_RUN_STATUS_IDLE', 0, convId)
+    assert.equal(await node.syncDiscovered(), 1)
+    assert.equal((hub.synced[2] as { sessions: Array<{ state: string }> }).sessions[0]!.state, 'idle')
+
+    // 5. Subsequent idle tick: quiet (0 synced)
+    assert.equal(await node.syncDiscovered(), 0)
+  } finally {
+    db.close()
+    await node.stop()
+    await hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

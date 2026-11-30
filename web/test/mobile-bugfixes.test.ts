@@ -422,3 +422,240 @@ test('MobileOnboarding: single style bar on connect screen only & inherits deskt
   assert.ok(zhSettings.includes('"mobileSetup.connectedSynced"'), 'zh settings i18n defines mobileSetup.connectedSynced')
   assert.ok(enSettings.includes('"mobileSetup.connectedSynced"'), 'en settings i18n defines mobileSetup.connectedSynced')
 })
+
+test('Mobile UX Polish #1: TodoDetailSheet uses lightweight SelectField/DateField/AutoGrowTextarea and zero raw selects/date inputs', async () => {
+  const todoSrc = readFileSync(resolve(webDir, 'src/features/todo-launch/TodoDetailSheet.tsx'), 'utf8')
+  const phoneCss = readFileSync(resolve(webDir, 'src/styles/phone.css'), 'utf8')
+  const uiCss = readFileSync(resolve(webDir, 'src/styles/ui.css'), 'utf8')
+
+  assert.equal(/<select\b/.test(todoSrc), false, 'TodoDetailSheet must not render raw native <select>')
+  assert.equal(/type=["']date["']/.test(todoSrc), false, 'TodoDetailSheet must not render raw native <input type="date">')
+  assert.equal(/<textarea\b/.test(todoSrc), false, 'TodoDetailSheet must use AutoGrowTextarea instead of scrollable <textarea>')
+  assert.ok(todoSrc.includes('<DateField'), 'TodoDetailSheet renders DateField')
+  assert.ok(todoSrc.includes('<SelectField'), 'TodoDetailSheet renders SelectField')
+  assert.ok(todoSrc.includes('<AutoGrowTextarea'), 'TodoDetailSheet renders AutoGrowTextarea')
+  assert.ok(uiCss.includes('.ui-autogrow') && uiCss.includes('overflow: hidden !important'), 'AutoGrowTextarea disables internal scroll trapping')
+  assert.ok(phoneCss.includes('.sheet {') && phoneCss.includes('background: var(--surface);'), 'mobile sheets use airy var(--surface) background')
+})
+
+test('Mobile UX Polish #2: doc.write events never render inline document-update receipt rows in chat', async () => {
+  const eventsMod = await loadTs<typeof import('../src/lib/agentEvents.ts')>('../src/lib/agentEvents.ts')
+  const tr = eventsMod.foldEvents([
+    { t: 'turn.start', turn: 1, at: 1 },
+    { t: 'doc.write', path: 'projects/anywhereai', revision: 7, changesetId: 'cs_7', change: 'update', session: 'ses_bot', at: 2 },
+    { t: 'doc.write', path: 'projects/anywhereai/todo-1', revision: 1, changesetId: 'cs_8', change: 'create', session: 'tool:project_todo_add', at: 3 },
+    { t: 'text.delta', id: 'm1', text: 'Done.', at: 4 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: 5 },
+  ])
+  assert.deepEqual(tr.nodes.filter((n) => n.k === 'doc'), [], 'foldEvents must not emit doc receipt nodes')
+  assert.ok(tr.nodes.some((n) => n.k === 'assistant' && n.text === 'Done.'), 'assistant reply stays intact')
+
+  const transcriptSrc = readFileSync(resolve(webDir, 'src/features/orca-chat/OrcaTranscript.tsx'), 'utf8')
+  assert.ok(transcriptSrc.includes("if (n.k === 'doc') continue"), 'OrcaTranscript filters out doc nodes before block assembly')
+  assert.ok(transcriptSrc.includes("case 'doc': return null"), 'OrcaTranscript never renders DocumentReceipt')
+})
+
+test('Mobile UX Polish #3: PhoneChatList, PhoneProjectDetail & PhoneConvBar highlight running agents and Project Bots clearly', async () => {
+  const ui = await loadInlineTsx<{
+    renderAll: () => { listHtml: string; detailHtml: string; convBarHtml: string }
+  }>(`
+    import React from 'react'
+    import { renderToStaticMarkup } from 'react-dom/server'
+    import { PhoneChatList, PhoneProjectDetail, PhoneConvBar } from './src/pages/chat/PhoneChat.tsx'
+    import { StoreProvider } from './src/lib/store.tsx'
+    import { I18nProvider } from './src/lib/i18n.tsx'
+
+    const agents = [
+      { id: 'chief', name: 'Anywhere', role: 'Chief', kind: 'super', deviceId: null, state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { id: 'dev_1:claude', name: 'Claude Code', role: 'CLI', kind: 'cli', deviceId: 'dev_1', deviceName: 'remote-box', state: 'idle', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+      { id: 'bot_proj', name: 'AnywhereAI 项目总管', role: 'Keeper', kind: 'server-bot', deviceId: 'dev_1', projectId: 'prj_1', state: 'working', model: 'm', tokensToday: 0, docScope: { read: '*', write: '*' } },
+    ]
+    const projects = [
+      {
+        id: 'prj_1', name: 'AnywhereAI', slug: 'anywhereai', description: '', status: 'active',
+        deviceId: 'dev_1', deviceName: 'remote-box', deviceOnline: true, rootPath: '~/AnywhereAI',
+        docPath: 'projects/anywhereai', botAgentId: 'bot_proj', botDeviceId: 'dev_1', botSessionId: 'ses_bot',
+        defaultAgentId: 'claude', defaultPermission: 'write', defaultModel: null, defaultEffort: null,
+        routingHint: '', autonomyMode: 'auto_low_risk', statusSummary: 'Working', statusMeta: {},
+        createdAt: 1, updatedAt: 100, archivedAt: null, hasBot: true,
+      },
+    ]
+    const allSessions = [
+      { id: 'ses_bot', agentId: 'bot_proj', title: 'AnywhereAI 项目总管', state: 'running', startedBy: 'you', writes: false, lastAt: '2026-11-30T10:05:00Z', projectId: 'prj_1' },
+      { id: 'ses_cli', agentId: 'dev_1:claude', title: 'Fix mobile UI', state: 'running', startedBy: 'you', writes: true, lastAt: '2026-11-30T10:06:00Z' },
+    ]
+    const phoneSessions = allSessions.filter((s) => s.agentId !== 'bot_proj')
+
+    export function renderAll() {
+      const wrap = (node: React.ReactNode) => renderToStaticMarkup(
+        <StoreProvider><I18nProvider lang="zh">{node}</I18nProvider></StoreProvider>
+      )
+      return {
+        listHtml: wrap(
+          <PhoneChatList
+            agents={agents as never}
+            allAgents={agents as never}
+            projects={projects as never}
+            projectBotIds={new Set(['bot_proj'])}
+            sessions={phoneSessions as never}
+            allSessions={allSessions as never}
+            unread={{}}
+            previews={{ ses_cli: 'Updating pickers…' }}
+            onPick={() => {}}
+            onPickAgent={() => {}}
+            onAddBot={() => {}}
+            onPickProject={() => {}}
+          />
+        ),
+        detailHtml: wrap(
+          <PhoneProjectDetail
+            project={projects[0] as never}
+            botAgent={agents[2] as never}
+            botSession={allSessions[0] as never}
+            sessions={[]}
+            agents={agents as never}
+            unread={{}}
+            previews={{}}
+            deviceOnline={true}
+            onBack={() => {}}
+            onPickSession={() => {}}
+            onOpenBot={() => {}}
+            onNewSession={() => {}}
+            onEditProject={() => {}}
+            onArchiveProject={() => {}}
+          />
+        ),
+        convBarHtml: wrap(
+          <PhoneConvBar
+            title="AnywhereAI 项目总管"
+            agent={agents[2] as never}
+            sessionState="running"
+            onBack={() => {}}
+          />
+        ),
+      }
+    }
+  `)
+
+  const { listHtml, detailHtml, convBarHtml } = ui.renderAll()
+  assert.ok(listHtml.includes('ph-running-bar'), 'chat list renders compact running-now jump strip when agents are running')
+  assert.ok(listHtml.includes('data-running-session="ses_bot"'), 'running strip surfaces running Project Bot session')
+  assert.ok(listHtml.includes('data-running-session="ses_cli"'), 'running strip surfaces running CLI session')
+  assert.ok(listHtml.includes('data-running="true"'), 'top agent rail highlights running CLI agent with data-running')
+  assert.ok(listHtml.includes('ph-avatar tone-claude is-running'), 'top agent rail applies live running ring to running CLI avatar')
+  assert.ok(listHtml.includes('ph-agent-live">运行中</span>'), 'top agent rail displays live 运行中 tag under running agent')
+  assert.ok(listHtml.includes('ph-project-row is-running'), 'project row highlights when its Project Bot is running')
+  assert.ok(listHtml.includes('ph-session chat-session-item is-running'), 'running standalone session row carries is-running accent')
+  assert.ok(listHtml.includes('ph-live-pill is-running'), 'running rows display crisp live status pill')
+  assert.ok(detailHtml.includes('ph-proj-bot-card is-running'), 'Project Detail Keeper card highlights when Project Bot is running')
+  assert.ok(convBarHtml.includes('ph-conv-bar is-running'), 'active conversation bar marks running state')
+  assert.ok(convBarHtml.includes('ph-conv-live is-running') && convBarHtml.includes('运行中'), 'active conversation bar shows live 运行中 indicator')
+  assert.ok(convBarHtml.includes('ph-conv-progress'), 'active conversation bar renders animated progress shimmer line')
+})
+
+test('Mobile Chat #4: wide Markdown tables remain horizontally scrollable on touch/hybrid WebViews and PhonePush yields to h-scroll', () => {
+  const orcaCss = readFileSync(resolve(webDir, 'src/features/orca-chat/orca-chat.css'), 'utf8')
+  const phoneChatTsx = readFileSync(resolve(webDir, 'src/pages/chat/PhoneChat.tsx'), 'utf8')
+  const docsCss = readFileSync(resolve(webDir, 'src/pages/docs/docs.css'), 'utf8')
+
+  assert.ok(
+    orcaCss.includes('.page.chat .cx-assistant-body .md-table-wide') && orcaCss.includes('overflow-x: auto !important'),
+    'orca-chat.css overrides DSH hover-media overflow-x: hidden so wide tables always scroll horizontally on mobile WebViews',
+  )
+  assert.ok(
+    orcaCss.includes('touch-action: pan-x pan-y'),
+    'orca-chat.css enables horizontal + vertical touch panning on wide tables/code blocks',
+  )
+  assert.ok(
+    !orcaCss.includes('.page.chat .cx-assistant-body table {\n  border-radius: 8px;\n  overflow: hidden;'),
+    'legacy overflow: hidden on table element is removed so wide tables are never clipped',
+  )
+  assert.ok(
+    phoneChatTsx.includes('isInsideHScroll'),
+    'PhonePush edge-swipe back yields when touch starts inside a horizontally scrollable table/code block',
+  )
+  assert.ok(
+    docsCss.includes('.docs-tablewrap') && docsCss.includes('touch-action: pan-x pan-y'),
+    'docs-tablewrap supports smooth touch horizontal panning',
+  )
+})
+
+test('Mobile Chat #5: cross-device session unread dot syncs via server lastReadAt and avoids redundant read POSTs', async () => {
+  const unread = await loadTs<typeof import('../src/features/chat/sessionUnread.ts')>('../src/features/chat/sessionUnread.ts')
+  const mappers = await loadTs<typeof import('../src/lib/api/mappers.ts')>('../src/lib/api/mappers.ts')
+
+  const mapped = mappers.mapSession({
+    id: 'ses_sync',
+    agentId: 'claude',
+    deviceId: 'dev_mac',
+    title: '交叉实验',
+    state: 'idle',
+    startedBy: 'you',
+    writes: true,
+    createdAt: 1_700_000_000_000,
+    lastAt: 1_700_000_010_000,
+    lastReadAt: 1_700_000_010_000,
+  } as never)
+  assert.equal(mapped.lastReadAt, 1_700_000_010_000, 'mapSession preserves server lastReadAt watermark')
+
+  // Desktop read the session -> server lastReadAt >= lastAt -> Phone clears blue dot even with empty localStorage seenAt
+  assert.equal(
+    unread.isSessionUnread(mapped, undefined, {}, true),
+    false,
+    'session marked read on desktop (server lastReadAt >= lastAt) is not unread on phone',
+  )
+  assert.equal(
+    unread.pendingServerReadWatermark(mapped, {}),
+    null,
+    'already-read session does not trigger redundant POST /read',
+  )
+
+  // New turn arrives later -> lastAt > lastReadAt -> unread blue dot reappears on both desktop & phone
+  const nextTurn = { ...mapped, lastAt: new Date(1_700_000_020_000).toISOString() }
+  assert.equal(
+    unread.isSessionUnread(nextTurn, undefined, { ses_sync: 1_700_000_010_000 }, true),
+    true,
+    'new activity after lastReadAt shows unread blue dot',
+  )
+  assert.equal(
+    unread.pendingServerReadWatermark(nextTurn, {}),
+    1_700_000_020_000,
+    'opening updated session produces exact lastAt watermark to push to hub',
+  )
+  assert.equal(
+    unread.pendingServerReadWatermark(nextTurn, { ses_sync: 1_700_000_020_000 }),
+    null,
+    'in-flight synced watermark deduplicates repeat POST /read calls',
+  )
+
+  // When Chat page is inactive (keep-alive background), selected session still reports unread rather than silently clearing
+  assert.equal(
+    unread.isSessionUnread(nextTurn, 'ses_sync', {}, false),
+    true,
+    'inactive keep-alive chat tab does not silently suppress unread dot',
+  )
+})
+
+test('Mobile Chat #6: phone Back from chat conversation returns to session list instead of previous session', async () => {
+  const native = await loadTs<typeof import('../src/lib/native.ts')>('../src/lib/native.ts')
+
+  assert.equal(native.resolvePhoneBackHash('#/chat/ses_new_2'), '#/chat', 'chat session backs to session list')
+  assert.equal(native.resolvePhoneBackHash('#/chat/new~dev:claude'), '#/chat', 'chat draft backs to session list')
+  assert.equal(native.resolvePhoneBackHash('#/chat/prj~proj_1'), '#/chat', 'project detail backs to session list')
+  assert.equal(native.resolvePhoneBackHash('#/chat'), '#/today', 'chat root backs to Home instead of closed session')
+  assert.equal(native.resolvePhoneBackHash('#/settings/agents'), '#/settings', 'settings subpage backs to settings root')
+  assert.equal(native.resolvePhoneBackHash('#/calendar'), '#/settings', 'calendar backs to More/settings')
+  assert.equal(native.resolvePhoneBackHash('#/today'), null, 'Home root minimizes app')
+
+  // Active screen handler (e.g. Chat convBack) takes precedence over fallback hash resolution
+  let calls = 0
+  const off = native.registerBackHandler(() => { calls++; return true })
+  try {
+    let minimized = false
+    assert.equal(native.dispatchBackAction(() => { minimized = true }), true)
+    assert.equal(calls, 1, 'registered conversation back handler is invoked on Back press')
+    assert.equal(minimized, false, 'app is not minimized when conversation handler handles Back')
+  } finally {
+    off()
+  }
+})

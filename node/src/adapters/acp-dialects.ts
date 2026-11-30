@@ -63,6 +63,12 @@ export interface AcpDialectHooks {
   supportsResume?: boolean
   /** Whether to auto-approve permission requests when `mode === 'full'`. */
   autoApproveInFullMode?: boolean
+  /**
+   * Whether the platform may approve ACP `kind: read|search|think` permission requests without asking.
+   * Defaults to true: a lookup is never worth blocking a turn on; set false for an agent whose "read"
+   * kind can still mutate something.
+   */
+  autoApproveReadTools?: boolean
   /** True when a `session/request_permission` payload is actually a user question (never auto-approve even in full mode). */
   isQuestionPermission?(params: Record<string, unknown>): boolean
   /** Map AnywhereAI permission tiers (`read` / `write` / `full`) to the agent's native ACP mode ids. */
@@ -539,7 +545,10 @@ const ANTIGRAVITY_DIALECT: AcpDialectHooks = {
   clientCapabilities: {
     elicitation: { form: {} },
   },
-  permissionModes: { read: 'default', write: 'accept-edits', full: 'default', fullAtLaunch: true },
+  // Verified against agy 1.5.19 over real ACP: `accept-edits` still asks for EVERY shell command (even `ls`),
+  // `auto` asks for none of the safe ones. A write session must therefore run in `auto`; full adds the launch flag
+  // and platform-side auto-approval (see ANTIGRAVITY_CATALOG.fullMode = client-auto-approve).
+  permissionModes: { read: 'default', write: 'auto', full: 'auto', fullAtLaunch: true },
   defaultModes: [
     { id: 'default', label: 'Default', description: 'Ask before edits and commands, per your permission settings.' },
     { id: 'accept-edits', label: 'Accept edits', description: 'Approve file edits in the workspace without asking.' },

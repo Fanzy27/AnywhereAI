@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { BellRing, Cloud } from 'lucide-react'
 import { Check, RefreshCw, Smartphone, Trash2 } from '../../ui/icons'
 import type { PageProps } from '../../App'
-import { Button, Card, Pill, SectionHeader, Switch, cx } from '../../ui'
+import { Button, Card, Pill, SectionHeader, SelectField, Switch, TimeField, cx } from '../../ui'
 import { useLang, useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { isNativeApp, notifyNow } from '../../lib/native'
@@ -353,9 +353,9 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
             </div>
             <div className="settings-row-ctl">
               <div className="settings-time-range">
-                <input id="pro-q-from" className="input" type="time" aria-label={t('settings.notif.pro.quietFrom')} value={pro.quietStart} onChange={(e) => e.target.value && void patchPro({ quietStart: e.target.value })} />
+                <TimeField id="pro-q-from" ariaLabel={t('settings.notif.pro.quietFrom')} sheetTitle={t('settings.notif.pro.quietFrom')} value={pro.quietStart} onChange={(v) => v && void patchPro({ quietStart: v })} />
                 <span className="muted" aria-hidden>–</span>
-                <input id="pro-q-to" className="input" type="time" aria-label={t('settings.notif.pro.quietTo')} value={pro.quietEnd} onChange={(e) => e.target.value && void patchPro({ quietEnd: e.target.value })} />
+                <TimeField id="pro-q-to" ariaLabel={t('settings.notif.pro.quietTo')} sheetTitle={t('settings.notif.pro.quietTo')} value={pro.quietEnd} onChange={(v) => v && void patchPro({ quietEnd: v })} />
               </div>
             </div>
           </div>
@@ -414,14 +414,13 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: v, time: pro.briefs?.morning?.time ?? '08:30' } } })}
                   label={t('settings.notif.pro.morning')}
                 />
-                <input
+                <TimeField
                   id="pro-morning"
-                  className="input"
-                  type="time"
                   disabled={pro.briefs?.morning?.enabled === false}
                   value={pro.briefs?.morning?.time ?? '08:30'}
-                  aria-label={t('settings.notif.pro.morning')}
-                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: e.target.value } } })}
+                  ariaLabel={t('settings.notif.pro.morning')}
+                  sheetTitle={t('settings.notif.pro.morning')}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), morning: { ...(pro.briefs?.morning ?? {}), enabled: true, time: v } } })}
                 />
               </div>
             </div>
@@ -439,14 +438,13 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: v, time: pro.briefs?.evening?.time ?? '21:30' } } })}
                   label={t('settings.notif.pro.evening')}
                 />
-                <input
+                <TimeField
                   id="pro-evening"
-                  className="input"
-                  type="time"
                   disabled={pro.briefs?.evening?.enabled !== true}
                   value={pro.briefs?.evening?.time ?? '21:30'}
-                  aria-label={t('settings.notif.pro.evening')}
-                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: true, time: e.target.value } } })}
+                  ariaLabel={t('settings.notif.pro.evening')}
+                  sheetTitle={t('settings.notif.pro.evening')}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), evening: { ...(pro.briefs?.evening ?? {}), enabled: true, time: v } } })}
                 />
               </div>
             </div>
@@ -464,23 +462,23 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: v, weekday: pro.briefs?.weekly?.weekday ?? 0, time: pro.briefs?.weekly?.time ?? '20:00' } } })}
                   label={t('settings.notif.pro.weekly')}
                 />
-                <select
-                  className="select settings-weekday-select"
+                <SelectField
+                  variant="compact"
+                  className="settings-weekday-select"
                   disabled={pro.briefs?.weekly?.enabled === false}
-                  value={pro.briefs?.weekly?.weekday ?? 0}
-                  onChange={(e) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, weekday: Number(e.target.value) } } })}
-                  aria-label={t('settings.notif.pro.weekday')}
-                >
-                  {[0, 1, 2, 3, 4, 5, 6].map((d) => <option key={d} value={d}>{t(`settings.notif.pro.weekday.${d}`)}</option>)}
-                </select>
-                <input
+                  value={String(pro.briefs?.weekly?.weekday ?? 0)}
+                  ariaLabel={t('settings.notif.pro.weekday')}
+                  sheetTitle={t('settings.notif.pro.weekday')}
+                  options={[0, 1, 2, 3, 4, 5, 6].map((d) => ({ value: String(d), label: t(`settings.notif.pro.weekday.${d}`) }))}
+                  onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, weekday: Number(v) } } })}
+                />
+                <TimeField
                   id="pro-weekly"
-                  className="input"
-                  type="time"
                   disabled={pro.briefs?.weekly?.enabled === false}
                   value={pro.briefs?.weekly?.time ?? '20:00'}
-                  aria-label={t('settings.notif.pro.weekly')}
-                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: e.target.value } } })}
+                  ariaLabel={t('settings.notif.pro.weekly')}
+                  sheetTitle={t('settings.notif.pro.weekly')}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), weekly: { ...(pro.briefs?.weekly ?? {}), enabled: true, time: v } } })}
                 />
               </div>
             </div>
@@ -498,29 +496,29 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
                   onChange={(v) => void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: v, dayOfMonth: pro.briefs?.monthly?.dayOfMonth ?? 'last', time: pro.briefs?.monthly?.time ?? '20:30' } } })}
                   label={t('settings.notif.pro.monthly')}
                 />
-                <select
-                  className="select settings-weekday-select"
+                <SelectField
+                  variant="compact"
+                  className="settings-weekday-select"
                   disabled={pro.briefs?.monthly?.enabled === false}
                   value={String(pro.briefs?.monthly?.dayOfMonth ?? 'last')}
-                  onChange={(e) => {
-                    const val = e.target.value === 'last' ? 'last' : Number(e.target.value)
+                  ariaLabel={t('settings.notif.pro.monthDay')}
+                  sheetTitle={t('settings.notif.pro.monthDay')}
+                  options={[
+                    { value: 'last', label: t('settings.notif.pro.monthLast') },
+                    ...Array.from({ length: 28 }, (_, i) => i + 1).map((d) => ({ value: String(d), label: t('settings.notif.pro.monthDayNum', { d }) })),
+                  ]}
+                  onChange={(v) => {
+                    const val = v === 'last' ? 'last' : Number(v)
                     void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, dayOfMonth: val } } })
                   }}
-                  aria-label={t('settings.notif.pro.monthDay')}
-                >
-                  <option value="last">{t('settings.notif.pro.monthLast')}</option>
-                  {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
-                    <option key={d} value={String(d)}>{t('settings.notif.pro.monthDayNum', { d })}</option>
-                  ))}
-                </select>
-                <input
+                />
+                <TimeField
                   id="pro-monthly"
-                  className="input"
-                  type="time"
                   disabled={pro.briefs?.monthly?.enabled === false}
                   value={pro.briefs?.monthly?.time ?? '20:30'}
-                  aria-label={t('settings.notif.pro.monthly')}
-                  onChange={(e) => e.target.value && void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, time: e.target.value } } })}
+                  ariaLabel={t('settings.notif.pro.monthly')}
+                  sheetTitle={t('settings.notif.pro.monthly')}
+                  onChange={(v) => v && void patchPro({ briefs: { ...(pro.briefs ?? {}), monthly: { ...(pro.briefs?.monthly ?? {}), enabled: true, time: v } } })}
                 />
               </div>
             </div>
@@ -575,20 +573,43 @@ export function Notifications({ go }: { go?: PageProps['go'] }) {
           <form className="settings-panel stack gap-2" onSubmit={(e) => void addRule(e)}>
             <input className="input" placeholder={t('settings.notif.rules.name')} value={ruleName} onChange={(e) => setRuleName(e.target.value)} />
             <div className="settings-rule-controls">
-              <select className="select" value={ruleKind} onChange={(e) => setRuleKind(e.target.value as typeof ruleKind)} aria-label={t('settings.notif.rules.kind')}>
-                <option value="schedule">{t('settings.notif.rules.kind.schedule')}</option>
-                <option value="event">{t('settings.notif.rules.kind.event')}</option>
-              </select>
-              {ruleKind === 'schedule' && <input className="input" type="time" value={ruleTime} onChange={(e) => e.target.value && setRuleTime(e.target.value)} aria-label={t('settings.daily.time')} />}
-              {ruleKind === 'event' && (
-                <select className="select" value={ruleEvent} onChange={(e) => setRuleEvent(e.target.value)}>
-                  {EVENT_KINDS.map((k) => <option key={k} value={k}>{eventLabel(k)}</option>)}
-                </select>
+              <SelectField
+                value={ruleKind}
+                ariaLabel={t('settings.notif.rules.kind')}
+                sheetTitle={t('settings.notif.rules.kind')}
+                options={[
+                  { value: 'schedule', label: t('settings.notif.rules.kind.schedule') },
+                  { value: 'event', label: t('settings.notif.rules.kind.event') },
+                ]}
+                onChange={(v) => setRuleKind(v as typeof ruleKind)}
+              />
+              {ruleKind === 'schedule' && (
+                <TimeField
+                  value={ruleTime}
+                  ariaLabel={t('settings.daily.time')}
+                  sheetTitle={t('settings.daily.time')}
+                  onChange={(v) => v && setRuleTime(v)}
+                />
               )}
-              <select className="select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as typeof ruleAction)} aria-label={t('settings.notif.rules.action')}>
-                <option value="wake">{t('settings.notif.rules.action.wake')}</option>
-                <option value="ignore">{t('settings.notif.rules.action.ignore')}</option>
-              </select>
+              {ruleKind === 'event' && (
+                <SelectField
+                  value={ruleEvent}
+                  ariaLabel={t('settings.notif.rules.kind.event')}
+                  sheetTitle={t('settings.notif.rules.kind.event')}
+                  options={EVENT_KINDS.map((k) => ({ value: k, label: eventLabel(k) }))}
+                  onChange={setRuleEvent}
+                />
+              )}
+              <SelectField
+                value={ruleAction}
+                ariaLabel={t('settings.notif.rules.action')}
+                sheetTitle={t('settings.notif.rules.action')}
+                options={[
+                  { value: 'wake', label: t('settings.notif.rules.action.wake') },
+                  { value: 'ignore', label: t('settings.notif.rules.action.ignore') },
+                ]}
+                onChange={(v) => setRuleAction(v as typeof ruleAction)}
+              />
             </div>
             <div className="row gap-2 wrap">
               <input className="input grow" placeholder={t('settings.notif.rules.text')} value={ruleText} onChange={(e) => setRuleText(e.target.value)} />

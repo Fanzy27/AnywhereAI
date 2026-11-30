@@ -21,7 +21,7 @@ import { ChevronUp, CircleHelp } from 'lucide-react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight } from '../../ui/icons'
 import type { ApprovalDecision, ApprovalNode, QuestionNode } from '../../lib/agentEvents'
 import { useT } from '../../lib/i18n'
-import { Button, Overlay, cx } from '../../ui'
+import { AutoGrowTextarea, Button, Overlay, cx } from '../../ui'
 import {
   allowsOther, choiceBeatMs, encodeAnswers, freeForm, OTHER_PICK, pickedValues, questionAnswered,
   showsSend, type QuestionOther, type QuestionPicks,
@@ -145,7 +145,7 @@ function ApprovalPrompt({ node, onDecide, disabledReason, ui }: {
       </div>
       <label className="cx-decision-reply">
         <span className="cx-decision-reply-label">{t('cx.approval.reply')}</span>
-        <textarea className="cx-decision-reply-input" rows={2} value={reply} disabled={off} maxLength={8000}
+        <AutoGrowTextarea className="cx-decision-reply-input" minRows={2} value={reply} disabled={off} maxLength={8000}
           placeholder={t('cx.approval.replyPh')} aria-label={t('cx.approval.reply')}
           onChange={(e) => setReply(e.target.value)} />
       </label>

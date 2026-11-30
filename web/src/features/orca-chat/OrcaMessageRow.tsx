@@ -144,14 +144,14 @@ function TranscriptAttachment({ a, onPreview }: { a: UserAttachment; onPreview: 
   )
 }
 
-export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number }) {
+export const UserMsg = memo(function UserMsg({ n, groupIndex, anchorKey }: { n: Extract<TNode, { k: 'user' }>; groupIndex?: number; anchorKey?: string }) {
   const t = useT()
   const projectEnv = useContext(ProjectTranscriptContext)
   const [preview, setPreview] = useState<{ url: string; name: string } | null>(null)
   if (n.from === 'chief') {
     const isBotProject = Boolean(projectEnv?.botProject)
     return (
-      <div className={cx('chat-msg chat-msg-chief', isBotProject && 'is-agent')} data-orca-gidx={groupIndex}>
+      <div className={cx('chat-msg chat-msg-chief', isBotProject && 'is-agent')} data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
         <div className="chat-who">
           <BrandIcon brand="anywhere" size={14} />
           <b>{isBotProject ? t('projects.receipt.anywhereDispatch') : t('chat.from.chief')}</b>
@@ -167,7 +167,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
       : undefined
     const botName = botAgent?.name ?? (owner ? `${owner.name} ${t('projects.modal.keeperSuffix')}` : t('projects.sidebar.keeper'))
     return (
-      <div className="chat-msg chat-msg-chief is-agent" data-orca-gidx={groupIndex}>
+      <div className="chat-msg chat-msg-chief is-agent" data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
         <div className="chat-who">
           <BotAvatar agent={botAgent} size={14} />
           <b>{t('projects.receipt.botDispatch', { name: botName })}</b>
@@ -177,7 +177,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
     )
   }
   return (
-    <div className="chat-msg chat-msg-you" data-orca-gidx={groupIndex}>
+    <div className="chat-msg chat-msg-you" data-orca-gidx={groupIndex} data-orca-key={anchorKey}>
       <UserMessageBubble className="cx-user-bubble">
         {n.attachments?.length ? (
           <div className="cx-att-row">
@@ -193,7 +193,7 @@ export const UserMsg = memo(function UserMsg({ n, groupIndex }: { n: Extract<TNo
       </Overlay>
     </div>
   )
-}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex)
+}, (a, b) => a.n === b.n && a.groupIndex === b.groupIndex && a.anchorKey === b.anchorKey)
 
 export const HubRow = memo(function HubRow({
   n,

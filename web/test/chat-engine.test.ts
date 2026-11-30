@@ -13,7 +13,7 @@ import { advanceText, arriveText, pacedTextEnd } from '../src/features/chat/engi
 import { splitStableMarkdownBlocks } from '../src/features/chat/engine/markdownBlocks.ts'
 import { buildTurnDiffRollup, cachedToolDiffStats, pairToolEvents } from '../src/features/chat/engine/toolEngine.ts'
 import { buildResumeTerminalCommand, shellQuote } from '../src/features/chat/terminalHandoff.ts'
-import { foldEvents, latestDockedTodos, TranscriptFolder, type AgentEvent, type ToolNode } from '../src/lib/agentEvents.ts'
+import { extractPartialJsonStringField, finalAnswerIds, foldEvents, latestDockedTodos, toolField, toolPartialField, TranscriptFolder, type AgentEvent, type ToolNode } from '../src/lib/agentEvents.ts'
 
 test('autoscroll: passive programmatic writes preserve following; wheel up detaches cleanly', () => {
   const atBottom = { scrollTop: 900, scrollHeight: 1500, clientHeight: 600 }
@@ -177,5 +177,79 @@ test('TranscriptFolder: O(1) incremental deltas preserve untouched TNode === ref
   assert.equal(docked.totalCount, 2)
   assert.equal(docked.doneCount, 1)
   assert.equal(docked.activeItem?.text, 'Step 2')
+})
+
+test('extractPartialJsonStringField & toolPartialField: extracts streaming Shell command cleanly without matching nested keys', () => {
+  const streamingRaw = '{"command":"node - <<\'EOF\'\\nconst a = \\"hi\\"\\nconsole.log(a)'
+  assert.equal(
+    extractPartialJsonStringField(streamingRaw, 'command', 'cmd'),
+    "node - <<'EOF'\nconst a = \"hi\"\nconsole.log(a)",
+  )
+
+  // Key mention inside another string value must NOT be mistaken for a top-level field
+  const nestedRaw = '{"description":"run \\"command\\": \\"wrong\\"","command":"echo right'
+  assert.equal(extractPartialJsonStringField(nestedRaw, 'command', 'cmd'), 'echo right')
+
+  const partialTool: ToolNode = {
+    k: 'tool',
+    id: 'tu_stream',
+    name: 'Bash',
+    kind: 'run',
+    input: streamingRaw,
+    inputPartial: true,
+    status: 'running',
+    at: 1,
+    turn: 1,
+  }
+  assert.equal(toolField(partialTool, 'command', 'cmd'), undefined, 'toolField keeps returning undefined while inputPartial is true')
+  assert.equal(
+    toolPartialField(partialTool, 'command', 'cmd'),
+    "node - <<'EOF'\nconst a = \"hi\"\nconsole.log(a)",
+    'toolPartialField surfaces decoded command while streaming',
+  )
+
+  // Once ended (inputPartial: false), even an incomplete/aborted raw JSON string resolves to the extracted command
+  const abortedTool: ToolNode = { ...partialTool, status: 'failed', inputPartial: false }
+  assert.equal(
+    toolField(abortedTool, 'command', 'cmd'),
+    "node - <<'EOF'\nconst a = \"hi\"\nconsole.log(a)",
+  )
+})
+
+test('FlatFolder: post-gap orphaned text_delta + turn.end never corrupts an earlier turn duration or hijacks its finalAnswerId', () => {
+  const t4pm = 1_700_000_000_000
+  const t7pm = t4pm + 145 * 60_000 + 14_000
+  const events: AgentEvent[] = [
+    { t: 'user', id: 'u4pm', text: '那你可以给项目总管发任务吗', at: t4pm },
+    { t: 'turn.start', turn: 1, at: t4pm + 100 },
+    { t: 'text.delta', id: 'm4pm', text: '可以，我可以通过 project_dispatch 转发给项目管家。', at: t4pm + 2_000 },
+    { t: 'turn.end', turn: 1, reason: 'done', at: t4pm + 8_000 },
+    // Simulated post-gap mid-turn tail arriving 145m14s later WITHOUT turn.start!
+    { t: 'text.delta', id: 'm7pm', text: '已记进项目待办：手机端会话列表里“运行中”不明显', at: t7pm - 5_000 },
+    { t: 'turn.end', turn: 42, reason: 'done', at: t7pm },
+  ]
+  const tr = foldEvents(events)
+  // Turn 1 MUST keep its real 8-second duration and its real final answer
+  assert.equal(tr.turns[1]!.startedAt, t4pm + 100)
+  assert.equal(tr.turns[1]!.endedAt, t4pm + 8_000, 'turn 1 endedAt must never be overwritten by a post-gap turn.end hours later')
+  const assistants = tr.nodes.filter((n) => n.k === 'assistant')
+  assert.equal(assistants.length, 2)
+  assert.equal(assistants[0]!.turn, 1)
+  assert.notEqual(assistants[1]!.turn, 1, 'orphaned post-gap reply must be isolated into a separate turn')
+  const orphanMeta = tr.turns[assistants[1]!.turn]!
+  assert.ok(orphanMeta && orphanMeta.endedAt! - orphanMeta.startedAt <= 10_000, 'orphan turn duration must stay bounded to its own timestamps')
+  const tails = finalAnswerIds(tr.nodes, tr.turns)
+  assert.equal(tails.get(1), assistants[0]!.id, 'turn 1 real reply must remain its finalAnswerId')
+  assert.equal(tails.get(assistants[1]!.turn), assistants[1]!.id)
+
+  // Standalone receipt message appended after a completed turn must NOT merge into turn 1 or hide its answer
+  const withReceipt = foldEvents([
+    ...events.slice(0, 4),
+    { t: 'message', id: 'receipt:req_1', role: 'agent', text: 'child session completed', at: t4pm + 60_000 },
+  ])
+  const rAssistants = withReceipt.nodes.filter((n) => n.k === 'assistant')
+  assert.equal(rAssistants[0]!.turn, 1)
+  assert.notEqual(rAssistants[1]!.turn, 1, 'standalone dispatch receipt must not attach to the previous completed turn')
+  assert.equal(finalAnswerIds(withReceipt.nodes, withReceipt.turns).get(1), rAssistants[0]!.id)
 })
 

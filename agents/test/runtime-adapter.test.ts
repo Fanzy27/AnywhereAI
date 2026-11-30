@@ -718,3 +718,89 @@ test('DshAdapter and DshSession enforce @anywhereai/protocol bounds on oversized
   }
   await a.dispose()
 })
+
+test('binding part rotation drains buffered unrouted frames without truncating turn head; same-ref binding preserves projector', async () => {
+  let observer: (m: any) => void = () => {}
+  const channel = {
+    ready: Promise.resolve({}),
+    onMessage(cb: (m: any) => void) { observer = cb; return () => {} },
+    async request(method: string) {
+      if (method === 'open') return { engineRef: 'part-1' }
+      return { questions: {}, work: { approvals: [] } }
+    },
+    async dispose() {},
+  }
+  const a = createDshAdapter({ channel, DraftEmitter, role: 'chief' })
+  const s = await a.open({ sessionId: 'bot-ses', cwd: '/tmp/p' })
+  const drafts: SessionEventDraft[] = []
+  s.onEvent((e: SessionEventDraft) => drafts.push(e))
+
+  // Turn 1 on part-1
+  observer({ type: 'session-event', id: 'part-1', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } })
+  observer({ type: 'assistant-stream', id: 'part-1', frame: { type: 'start', attemptId: 'att-1' } })
+  observer({ type: 'assistant-stream', id: 'part-1', frame: { type: 'chunk', attemptId: 'att-1', index: 0, chunk: { type: 'text-delta', text: 'First half ' } } })
+
+  // Same-ref binding (e.g. model configure) must NOT wipe projector mid-turn!
+  observer({ type: 'binding', platformSessionId: 'bot-ses', engineRef: 'part-1', botId: 'bot-1' })
+  observer({ type: 'assistant-stream', id: 'part-1', frame: { type: 'chunk', attemptId: 'att-1', index: 1, chunk: { type: 'text-delta', text: 'second half' } } })
+  observer({ type: 'session-event', id: 'part-1', event: { type: 'turn/end', seq: 2, data: { reason: { kind: 'completed' } } } })
+
+  const part1Text = drafts.filter((d) => d.kind === 'text_delta').map((d) => (d as { text: string }).text).join('')
+  assert.equal(part1Text, 'First half second half', 'same-ref binding must preserve active stream state')
+
+  // Part rotation to part-2: early turn/start + user/message + opening text_delta arrive BEFORE binding!
+  const beforeCount = drafts.length
+  observer({ type: 'session-event', id: 'part-2', event: { type: 'turn/start', seq: 1, data: { turn: 1 } } })
+  observer({ type: 'session-event', id: 'part-2', event: { type: 'user/message', seq: 2, data: { id: 'u2', content: [{ type: 'text', text: '[turn_done] child done' }], source: { kind: 'bot', role: 'anywhere-wake', anywhereKind: 'anywhere-event' } } } })
+  observer({ type: 'assistant-stream', id: 'part-2', frame: { type: 'start', attemptId: 'att-2' } })
+  observer({ type: 'assistant-stream', id: 'part-2', frame: { type: 'chunk', attemptId: 'att-2', index: 0, chunk: { type: 'text-delta', text: 'Opening sentence of part 2. ' } } })
+
+  // Now binding arrives for part-2, followed by the rest of the reply
+  observer({ type: 'binding', platformSessionId: 'bot-ses', engineRef: 'part-2', botId: 'bot-1' })
+  observer({ type: 'assistant-stream', id: 'part-2', frame: { type: 'chunk', attemptId: 'att-2', index: 1, chunk: { type: 'text-delta', text: 'Closing sentence.' } } })
+  observer({ type: 'session-event', id: 'part-2', event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } } })
+
+  const part2Drafts = drafts.slice(beforeCount)
+  assert.equal(part2Drafts.filter((d) => d.kind === 'turn_started').length, 1, 'part-2 turn_started must be replayed from unrouted')
+  const part2User = part2Drafts.find((d) => d.kind === 'user_message') as any
+  assert.ok(part2User, 'anywhere-wake user_message must be projected cleanly')
+  assert.deepEqual(part2User.origin, { kind: 'automation', source: 'chief-events' })
+  const part2Text = part2Drafts.filter((d) => d.kind === 'text_delta').map((d) => (d as { text: string }).text).join('')
+  assert.equal(part2Text, 'Opening sentence of part 2. Closing sentence.', 'opening text deltas must not be truncated on part rotation')
+
+  // Hidden daily-digest wake wrapped as `kind: 'bot', anywhereKind: 'anywhere-daily-digest'` stays hidden
+  const beforeHidden = drafts.length
+  observer({ type: 'session-event', id: 'part-2', event: { type: 'user/message', seq: 4, data: { id: 'u3', content: [{ type: 'text', text: '[Anywhere daily digest]' }], source: { kind: 'bot', role: 'anywhere-wake', anywhereKind: 'anywhere-daily-digest' } } } })
+  assert.equal(drafts.slice(beforeHidden).filter((d) => d.kind === 'user_message').length, 0)
+
+  await a.dispose()
+})
+
+test('createDshHost wraps wakes with ds-bot part-switch-safe source.kind=bot + anywhereKind and flushes before ack', async () => {
+  const { createDshHost } = await import('../src/dsh-adapter.ts')
+  let flushed: unknown[] = []
+  const fakeSession = { id: 'chief-part-1' }
+  const host = createDshHost(
+    {
+      get(name: string) {
+        if (name === 'sessions') return { async flush(s: unknown) { flushed.push(s) } }
+        return undefined
+      },
+      on() { return () => {} },
+      effect() {},
+    },
+    { createUserMessage: (input) => input },
+  )
+  const wakeMsg = host.makeMessage('[project_escalation] hello', 'anywhere-event') as any
+  assert.equal(wakeMsg.source.kind, 'bot')
+  assert.equal(wakeMsg.source.role, 'anywhere-wake')
+  assert.equal(wakeMsg.source.anywhereKind, 'anywhere-event')
+  assert.equal(wakeMsg.source.handoff, undefined)
+
+  const digestMsg = host.makeMessage('[Anywhere daily digest]', 'anywhere-daily-digest') as any
+  assert.equal(digestMsg.source.kind, 'bot')
+  assert.equal(digestMsg.source.anywhereKind, 'anywhere-daily-digest')
+
+  await host.flushSession?.({ id: 'chief-part-1', followup() {}, session: fakeSession } as any)
+  assert.deepEqual(flushed, [fakeSession])
+})

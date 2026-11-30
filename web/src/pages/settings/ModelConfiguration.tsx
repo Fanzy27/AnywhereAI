@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { CloudDownload, Star } from 'lucide-react'
 import { Check, Plus, Search, X } from '../../ui/icons'
-import { Button, Card, Pill, cx } from '../../ui'
+import { Button, Card, Pill, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import { setupValue, type GatewayModelEntry, type ModelInput } from '../../lib/setup'
 import { errText } from '../../features/live/errors'
@@ -226,16 +226,18 @@ export function ModelApiForm({ idPrefix = 'api', submitVariant = 'primary', onCo
       <div className="model-cfg-grid">
         <div>
           <label className="field-label" htmlFor={`${idPrefix}-protocol`}>{t('first.model.protocol')}</label>
-          <select
+          <SelectField
             id={`${idPrefix}-protocol`}
-            className="select"
             value={protocol}
             disabled={busy}
-            onChange={(e) => switchProtocol(e.target.value as ModelInput['protocol'])}
-          >
-            <option value="anthropic">Anthropic (Claude)</option>
-            <option value="openai">OpenAI (Codex)</option>
-          </select>
+            ariaLabel={t('first.model.protocol')}
+            sheetTitle={t('first.model.protocol')}
+            options={[
+              { value: 'anthropic', label: 'Anthropic (Claude)' },
+              { value: 'openai', label: 'OpenAI (Codex)' },
+            ]}
+            onChange={(v) => switchProtocol(v as ModelInput['protocol'])}
+          />
         </div>
         <div>
           <label className="field-label" htmlFor={`${idPrefix}-url`}>{t('settings.prov.url')}</label>

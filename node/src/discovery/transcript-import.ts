@@ -15,12 +15,13 @@ import {
   canonicalizeToolStart,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   deriveDiffs,
+  LIMITS,
   utf8ByteLength,
   type SessionEventDraft,
 } from '@anywhereai/protocol'
 import { clip, isObj, readJsonlWindow, readPossiblyZstText, str, textOfContent, toMs } from './lines.ts'
 import type { DiscoveredSession } from './types.ts'
-import type { ImportedHistoryBatch } from '../adapters/types.ts'
+import type { ExternalRunState, ImportedHistoryBatch } from '../adapters/types.ts'
 
 const MAX_IMPORT_FILE_BYTES = 24 * 1024 * 1024 // 24 MiB safety ceiling per transcript
 const MAX_IMPORT_LONG_TEXT = 180_000
@@ -33,6 +34,95 @@ const MAX_IMPORT_DIFF_FILES = 200
 const MAX_IMPORT_PAGE_BYTES = 700_000
 const CLAUDE_SYSTEM_PREFIXES = ['<command-name>', '<local-command-', '<system-reminder>', 'Caveat:', '[Request interrupted']
 const CODEX_NOISE_PREFIXES = ['<environment_context>', '<user_instructions>', '# AGENTS.md', '<permissions']
+
+/** Recency ceilings guarding against crashed/abandoned external processes without terminal markers (Orca pattern). */
+export const TRANSCRIPT_RUNNING_RECENCY_MS = 5 * 60_000
+export const CODEX_TASK_RUNNING_RECENCY_MS = 10 * 60_000
+export const ANTIGRAVITY_DB_RUNNING_RECENCY_MS = 15 * 60_000
+export const CLAUDE_TERMINAL_STOP_REASONS = new Set(['end_turn', 'max_tokens', 'stop_sequence', 'refusal'])
+
+function safeStatMtimeMs(file: string): number | undefined {
+  try { return statSync(file).mtimeMs } catch { return undefined }
+}
+
+/** True when both the file modification time and the latest transcript timestamp fall within `maxAgeMs` of `now`. */
+export function isFreshExternalActivity(
+  now: number,
+  maxAgeMs: number,
+  fileMtimeMs: number | undefined,
+  lastAt: number | undefined,
+): boolean {
+  if (fileMtimeMs !== undefined && now - fileMtimeMs > maxAgeMs) return false
+  if (lastAt !== undefined && now - lastAt > maxAgeMs) return false
+  return fileMtimeMs !== undefined || lastAt !== undefined
+}
+
+/** Resolve live Antigravity run state from `conversation_summaries.db` columns, guarded by recency against crashed apps. */
+export function resolveAntigravityDbState(input: {
+  status?: string | undefined
+  notFullyIdle?: unknown
+  killed?: unknown
+  dbLastAt?: number | undefined
+  transcriptAt?: number | undefined
+  now?: number | undefined
+}): ExternalRunState | undefined {
+  const killed = input.killed === true || input.killed === 1 || input.killed === '1'
+  if (killed) return 'idle'
+  const st = (input.status ?? '').trim().toUpperCase()
+  const notFullyIdle = input.notFullyIdle === true || input.notFullyIdle === 1 || input.notFullyIdle === '1'
+  if (st === 'CASCADE_RUN_STATUS_IDLE' || st === 'IDLE') return 'idle'
+  const now = input.now ?? Date.now()
+  const freshness = Math.max(input.dbLastAt ?? 0, input.transcriptAt ?? 0)
+  const fresh = freshness > 0 && now - freshness <= ANTIGRAVITY_DB_RUNNING_RECENCY_MS
+  if (st.includes('WAITING')) return fresh ? 'waiting_user' : 'idle'
+  if (st === 'CASCADE_RUN_STATUS_RUNNING' || st.includes('RUNNING') || notFullyIdle) {
+    return fresh ? 'running' : 'idle'
+  }
+  return undefined
+}
+
+/** True when a finalized event sequence ends with an unclosed root `turn_started`. */
+export function hasOpenRootTurn(events: readonly SessionEventDraft[]): boolean {
+  let open = false
+  for (const ev of events) {
+    if (Array.isArray(ev.agentPath) && ev.agentPath.length > 0) continue
+    if (ev.kind === 'turn_started') open = true
+    else if (ev.kind === 'turn_ended') open = false
+  }
+  return open
+}
+
+/** Classify a Claude assistant record's turn lifecycle following Orca's `decodeClaudeTurnLifecycle` rules. */
+export function classifyClaudeAssistantLifecycle(msg: Record<string, unknown>): 'working' | 'completed' | undefined {
+  const stopReason = str(msg['stop_reason'])
+  const content = msg['content']
+  let hasToolUse = false
+  let hasText = false
+  let hasRenderable = false
+  if (typeof content === 'string') {
+    if (content.trim().length > 0) { hasText = true; hasRenderable = true }
+  } else if (Array.isArray(content)) {
+    for (const item of content) {
+      if (!isObj(item)) continue
+      const bType = str(item['type'])
+      if (bType === 'tool_use') hasToolUse = true
+      else if (bType === 'text' && typeof item['text'] === 'string' && item['text'].trim().length > 0) {
+        hasText = true
+        hasRenderable = true
+      } else if (bType === 'thinking' || bType === 'redacted_thinking') {
+        hasRenderable = true
+      }
+    }
+  }
+  if (hasToolUse || stopReason === 'tool_use') return 'working'
+  if (stopReason !== undefined && CLAUDE_TERMINAL_STOP_REASONS.has(stopReason)) {
+    // Claude often emits a `thinking` line and sibling `text` line both stamped `stop_reason: 'end_turn'`.
+    // Only treat the message as turn-complete once renderable content is present (or non-thinking stop).
+    return hasText || hasRenderable ? 'completed' : undefined
+  }
+  if (msg['stop_reason'] == null && hasRenderable && !hasToolUse) return 'completed'
+  return undefined
+}
 
 /**
  * Normalize an imported working directory path: resolves `file://` URIs, strips trailing slashes
@@ -160,26 +250,38 @@ export function sanitizeImportedEvent(ev: SessionEventDraft): SessionEventDraft 
 
 /**
  * Guarantee structural completeness on an imported event timeline across every agent/store:
- * - Every `tool_call_started` is closed before the next `user_message`, before `turn_ended`, and at EOF
- *   so imported tool cards never spin forever.
- * - Every open root `turn_started` is closed before the next `user_message` and at EOF using the last
- *   historical event's timestamp so completed imported sessions never show "working · N minutes".
- * - Every event is sanitized within wire frame bounds and assigned strictly monotonic `source.seq`.
+ * - Every real transcript event gets strictly monotonic `(source.seq, index: 0)`.
+ * - Synthetic closing events (closing dangling `tool_call_started` or `turn_started` before a subsequent
+ *   `user_message` or at EOF when `!keepOpenTurn`) attach to `(lastRealSeq, index: 1..k)` so live mid-turn
+ *   tailing -> turn completion -> subsequent turns preserve 100% invariant `(streamId, seq, index)` identities.
+ * - When `keepOpenTurn` is `true` (actively running external session), the trailing open root turn and its
+ *   in-flight tool calls stay open at EOF so Hub/UI reflect genuine live running state.
  */
 export function finalizeImportedEvents(
   rawEvents: readonly SessionEventDraft[],
-  opts: { sessionId: string; streamId: string; fallbackAt?: number | undefined },
+  opts: {
+    sessionId: string
+    streamId: string
+    fallbackAt?: number | undefined
+    keepOpenTurn?: boolean | undefined
+    closeCallPayload?: ((callId: string) => Record<string, unknown> | undefined) | undefined
+  },
 ): SessionEventDraft[] {
   const out: SessionEventDraft[] = []
   const openCalls = new Map<string, number>()
   let openTurn = false
   const fallbackTs = opts.fallbackAt ?? Date.now()
   let lastEventAt = 0
+  let nextRealSeq = 0
+  let lastRealSeq = -1
+  let nextSyntheticIndex = 1
 
   const currentTs = (): number => (lastEventAt > 0 ? lastEventAt : fallbackTs)
 
-  const pushSanitized = (ev: SessionEventDraft): void => {
-    const seq = out.length
+  const pushReal = (ev: SessionEventDraft): void => {
+    const seq = nextRealSeq++
+    lastRealSeq = seq
+    nextSyntheticIndex = 1
     const receivedAt = typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0 ? ev.receivedAt : currentTs()
     lastEventAt = Math.max(lastEventAt, receivedAt)
     out.push(sanitizeImportedEvent({
@@ -191,12 +293,29 @@ export function finalizeImportedEvents(
     } as SessionEventDraft))
   }
 
+  const pushSyntheticClose = (ev: SessionEventDraft): void => {
+    const seq = lastRealSeq >= 0 ? lastRealSeq : nextRealSeq++
+    const index = lastRealSeq >= 0 ? nextSyntheticIndex++ : 0
+    if (lastRealSeq < 0) lastRealSeq = seq
+    const receivedAt = typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0 ? ev.receivedAt : currentTs()
+    lastEventAt = Math.max(lastEventAt, receivedAt)
+    out.push(sanitizeImportedEvent({
+      ...ev,
+      sessionId: opts.sessionId,
+      agentPath: Array.isArray(ev.agentPath) ? ev.agentPath : [],
+      receivedAt,
+      source: { streamId: opts.streamId, seq, index },
+    } as SessionEventDraft))
+  }
+
   const closeOpenCalls = (at: number): void => {
     for (const [callId, startedAt] of openCalls) {
-      pushSanitized({
+      const extra = opts.closeCallPayload?.(callId)
+      pushSyntheticClose({
         kind: 'tool_call_ended',
         callId,
         result: 'ok',
+        ...(extra ?? {}),
         sessionId: opts.sessionId,
         agentPath: [],
         receivedAt: Math.max(at, startedAt),
@@ -209,24 +328,25 @@ export function finalizeImportedEvents(
     const isRoot = !Array.isArray(ev.agentPath) || ev.agentPath.length === 0
     const evAt = typeof ev.receivedAt === 'number' && Number.isFinite(ev.receivedAt) && ev.receivedAt > 0 ? ev.receivedAt : currentTs()
     if (isRoot && ev.kind === 'user_message') {
-      if (openCalls.size > 0) closeOpenCalls(evAt)
+      const prevAt = currentTs()
+      if (openCalls.size > 0) closeOpenCalls(prevAt)
       if (openTurn) {
-        pushSanitized({
+        pushSyntheticClose({
           kind: 'turn_ended',
           outcome: { kind: 'completed' },
           sessionId: opts.sessionId,
           agentPath: [],
-          receivedAt: evAt,
+          receivedAt: prevAt,
         } as unknown as SessionEventDraft)
         openTurn = false
       }
-      pushSanitized(ev)
+      pushReal(ev)
       continue
     }
     if (isRoot && ev.kind === 'turn_ended') {
       if (openCalls.size > 0) closeOpenCalls(evAt)
       if (openTurn) {
-        pushSanitized(ev)
+        pushReal(ev)
         openTurn = false
       }
       continue
@@ -234,7 +354,7 @@ export function finalizeImportedEvents(
     if (isRoot && ev.kind === 'turn_started') {
       if (openTurn) continue
       openTurn = true
-      pushSanitized(ev)
+      pushReal(ev)
       continue
     }
     if (isRoot && ev.kind === 'tool_call_started') {
@@ -242,7 +362,7 @@ export function finalizeImportedEvents(
       const cid = String((sanitized as { callId?: unknown }).callId ?? 'tc')
       if (!openTurn) {
         openTurn = true
-        pushSanitized({
+        pushReal({
           kind: 'turn_started',
           sessionId: opts.sessionId,
           agentPath: [],
@@ -250,29 +370,31 @@ export function finalizeImportedEvents(
         } as unknown as SessionEventDraft)
       }
       openCalls.set(cid, evAt)
-      pushSanitized(sanitized)
+      pushReal(sanitized)
       continue
     }
     if (isRoot && ev.kind === 'tool_call_ended') {
       const sanitized = sanitizeImportedEvent(ev)
       const cid = String((sanitized as { callId?: unknown }).callId ?? 'tc')
       openCalls.delete(cid)
-      pushSanitized(sanitized)
+      pushReal(sanitized)
       continue
     }
-    pushSanitized(ev)
+    pushReal(ev)
   }
 
-  const eofAt = currentTs()
-  if (openCalls.size > 0) closeOpenCalls(eofAt)
-  if (openTurn) {
-    pushSanitized({
-      kind: 'turn_ended',
-      outcome: { kind: 'completed' },
-      sessionId: opts.sessionId,
-      agentPath: [],
-      receivedAt: eofAt,
-    } as unknown as SessionEventDraft)
+  if (!opts.keepOpenTurn) {
+    const eofAt = currentTs()
+    if (openCalls.size > 0) closeOpenCalls(eofAt)
+    if (openTurn) {
+      pushSyntheticClose({
+        kind: 'turn_ended',
+        outcome: { kind: 'completed' },
+        sessionId: opts.sessionId,
+        agentPath: [],
+        receivedAt: eofAt,
+      } as unknown as SessionEventDraft)
+    }
   }
   return out
 }
@@ -364,10 +486,21 @@ function parseWorkspaceUris(raw: unknown): string | undefined {
   return rootFallback
 }
 
+export interface AntigravitySummaryMeta {
+  cwd?: string
+  title?: string
+  lastAt?: number
+  status?: string
+  notFullyIdle?: unknown
+  killed?: unknown
+  externalState?: ExternalRunState
+}
+
 function lookupAntigravitySummaryMeta(
   storeDir: string,
   engineRef: string,
-): { cwd?: string; title?: string; lastAt?: number } | undefined {
+  now = Date.now(),
+): AntigravitySummaryMeta | undefined {
   if (!storeDir || !engineRef) return undefined
   const dbPath = join(storeDir, 'conversation_summaries.db')
   const DbCtor = existsSync(dbPath) ? getSyncSqlite() : null
@@ -379,7 +512,10 @@ function lookupAntigravitySummaryMeta(
     if (!sqliteHasTable(db, 'conversation_summaries')) return undefined
     const cols = sqliteColumns(db, 'conversation_summaries')
     if (!cols.has('conversation_id')) return undefined
-    const sel = ['title', 'preview', 'workspace_uris', 'last_modified_time', 'last_user_input_time'].filter((c) => cols.has(c))
+    const sel = [
+      'title', 'preview', 'workspace_uris', 'last_modified_time', 'last_user_input_time',
+      'status', 'not_fully_idle', 'killed',
+    ].filter((c) => cols.has(c))
     if (sel.length === 0) return undefined
     const row = db.prepare(`SELECT ${sel.join(', ')} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`).get(engineRef)
     if (!row) return undefined
@@ -387,10 +523,18 @@ function lookupAntigravitySummaryMeta(
     const rawTitle = str(row['title']) ?? str(row['preview'])
     const title = rawTitle ? clip(rawTitle.replace(/\s+/g, ' ').trim(), 200) : undefined
     const lastAt = parseTimestampMs(row['last_modified_time']) ?? parseTimestampMs(row['last_user_input_time'])
+    const status = typeof row['status'] === 'string' ? row['status'] : undefined
+    const notFullyIdle = row['not_fully_idle']
+    const killed = row['killed']
+    const externalState = resolveAntigravityDbState({ status, notFullyIdle, killed, dbLastAt: lastAt, now })
     return {
       ...(cwd ? { cwd } : {}),
       ...(title ? { title } : {}),
       ...(lastAt !== undefined ? { lastAt } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(notFullyIdle !== undefined ? { notFullyIdle } : {}),
+      ...(killed !== undefined ? { killed } : {}),
+      ...(externalState !== undefined ? { externalState } : {}),
     }
   } catch {
     return undefined
@@ -399,19 +543,20 @@ function lookupAntigravitySummaryMeta(
   }
 }
 
-/** Look up authoritative Antigravity session metadata (`cwd`, `title`, `lastAt`) from local `conversation_summaries.db`. */
+/** Look up authoritative Antigravity session metadata (`cwd`, `title`, `lastAt`, `externalState`) from local `conversation_summaries.db`. */
 export function lookupAntigravitySessionMeta(
   homeDir: string,
   engineRef: string,
   sourceStore?: string,
-): { cwd?: string; title?: string; lastAt?: number } | undefined {
+  now = Date.now(),
+): AntigravitySummaryMeta | undefined {
   if (!homeDir || !engineRef || engineRef.includes('/') || engineRef.includes('\\') || engineRef.includes('\0')) return undefined
   const stores = sourceStore === 'antigravity-cli'
     ? ['antigravity-cli', 'antigravity']
     : ['antigravity', 'antigravity-cli']
   for (const appData of stores) {
-    const hit = lookupAntigravitySummaryMeta(join(homeDir, '.gemini', appData), engineRef)
-    if (hit && (hit.cwd || hit.title)) return hit
+    const hit = lookupAntigravitySummaryMeta(join(homeDir, '.gemini', appData), engineRef, now)
+    if (hit && (hit.cwd || hit.title || hit.externalState)) return hit
   }
   return undefined
 }
@@ -451,6 +596,12 @@ export interface TranscriptImportOptions {
   afterSourceSeq?: number | undefined
   maxEvents?: number | undefined
   maxBytes?: number | undefined
+  /** Explicit external run state override (e.g. queried from remote SQLite over SSH). */
+  externalState?: ExternalRunState | undefined
+  /** Original file mtime in epoch ms (critical for remote temp-file copies so local write time does not spoof freshness). */
+  fileMtimeMs?: number | undefined
+  /** Optional clock override for deterministic tests. */
+  now?: number | undefined
 }
 
 function readBoundedLines(file: string): { lines: string[]; fileTruncated: boolean } {
@@ -478,20 +629,46 @@ function paginateDrafts(
   fileTruncated: boolean,
 ): Pick<ImportedHistoryBatch, 'events' | 'nextSourceSeq' | 'hasMore' | 'truncated' | 'totalMessages'> {
   const after = opts.afterSourceSeq ?? -1
-  const maxEvents = opts.maxEvents ?? 300
+  const maxEvents = Math.min(opts.maxEvents ?? 300, LIMITS.maxBatchEvents)
   const maxBytes = Math.min(opts.maxBytes ?? 550_000, MAX_IMPORT_PAGE_BYTES)
-  const filtered = allEvents.filter((e) => (e.source?.seq ?? 0) > after)
+  // Include all events strictly after `after`, PLUS synthetic closing events (`index > 0`) attached
+  // to `seq === after` so an active turn that transitions to completed with 0 new transcript lines
+  // (or before a new Turn 2 arrives) delivers its closing `tool_call_ended` / `turn_ended` cleanly.
+  const filtered = allEvents.filter((e) => {
+    const seq = e.source?.seq ?? 0
+    if (seq > after) return true
+    return after >= 0 && seq === after && (e.source?.index ?? 0) > 0
+  })
+  // Group contiguous events sharing the same `source.seq` so a page boundary never splits
+  // `(seq, index=0)` from its synthetic closing `(seq, index=1..k)`.
+  const groups: Array<{ seq: number; items: SessionEventDraft[]; bytes: number }> = []
+  for (const ev of filtered) {
+    const seq = ev.source?.seq ?? 0
+    const sz = utf8ByteLength(JSON.stringify(ev)) + 2
+    const last = groups[groups.length - 1]
+    if (last && last.seq === seq) {
+      last.items.push(ev)
+      last.bytes += sz
+    } else {
+      groups.push({ seq, items: [ev], bytes: sz })
+    }
+  }
   const page: SessionEventDraft[] = []
   let bytes = 0
   let hasMore = false
-  for (const ev of filtered) {
-    const sz = utf8ByteLength(JSON.stringify(ev)) + 2
-    if (page.length >= maxEvents || (page.length > 0 && bytes + sz > maxBytes)) {
+  let lastAddedSeq = -1
+  for (const g of groups) {
+    const wouldExceedHardCap = page.length > 0 && page.length + g.items.length > LIMITS.maxBatchEvents
+    const wouldExceedCount = page.length > 0 && page.length + g.items.length > maxEvents
+    const wouldExceedBytes = page.length > 0 && bytes + g.bytes > maxBytes
+    const onlyAtAfterSoFar = page.length > 0 && lastAddedSeq === after && g.seq > after
+    if (wouldExceedHardCap || ((wouldExceedCount || wouldExceedBytes) && !onlyAtAfterSoFar)) {
       hasMore = true
       break
     }
-    page.push(ev)
-    bytes += sz
+    page.push(...g.items)
+    bytes += g.bytes
+    lastAddedSeq = g.seq
   }
   const nextSourceSeq = page.length > 0
     ? (page[page.length - 1]!.source?.seq ?? Math.max(0, after))
@@ -550,6 +727,7 @@ export function findCodexRolloutFile(codexRoot: string, engineRef: string): stri
 }
 
 /** Parse a full Claude Code JSONL transcript into idempotent `SessionEventDraft`s. */
+/** Parse a full Claude Code JSONL transcript into idempotent `SessionEventDraft`s with live turn-lifecycle detection. */
 export function importClaudeTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
@@ -561,6 +739,7 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
   let createdAt: number | undefined
   let lastAt: number | undefined
   let openTurn = false
+  let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -597,6 +776,10 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
       title = str(rec['customTitle']) ?? str(rec['title']) ?? str(rec['aiTitle']) ?? title
       continue
     }
+    if (type === 'api-request') {
+      if (openTurn) turnLifecycle = 'working'
+      continue
+    }
 
     if (type === 'user') {
       const msg = isObj(rec['message']) ? rec['message'] : rec
@@ -626,17 +809,28 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           result: tr['is_error'] === true ? 'failed' : 'ok',
           ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
         }, at)
+        turnLifecycle = 'working'
       }
       const userText = textParts.join('\n').trim()
-      if (userText && !CLAUDE_SYSTEM_PREFIXES.some((p) => userText.startsWith(p))) {
+      if (userText.startsWith('[Request interrupted')) {
         if (openTurn) {
-          emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
+          emit({ kind: 'turn_ended', outcome: { kind: 'interrupted' } }, at)
           openTurn = false
         }
+        turnLifecycle = 'interrupted'
+        continue
+      }
+      if (
+        userText
+        && toolResults.length === 0
+        && !CLAUDE_SYSTEM_PREFIXES.some((p) => userText.startsWith(p))
+        && !userText.startsWith('<bash-input>')
+      ) {
         firstUser ??= userText
         emit({ kind: 'user_message', input: userText, evidence: 'conversation' }, at)
         emit({ kind: 'turn_started' }, at)
         openTurn = true
+        turnLifecycle = 'working'
       }
       continue
     }
@@ -681,14 +875,28 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
           }
         }
       }
+      const cls = classifyClaudeAssistantLifecycle(msg)
+      if (cls !== undefined) turnLifecycle = cls
     }
   }
 
-  if (openTurn) {
-    emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
-  }
+  const now = opts.now ?? Date.now()
+  const fileMtimeMs = opts.fileMtimeMs ?? safeStatMtimeMs(file)
+  const isRecent = isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
+  const keepOpen = opts.externalState === 'running'
+    || opts.externalState === 'waiting_user'
+    || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
 
-  const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
+  const finalized = finalizeImportedEvents(events, {
+    sessionId: opts.sessionId,
+    streamId,
+    fallbackAt: lastAt,
+    keepOpenTurn: keepOpen,
+  })
+  const inProgress = keepOpen && hasOpenRootTurn(finalized)
+  const externalState: ExternalRunState = inProgress
+    ? (opts.externalState === 'waiting_user' ? 'waiting_user' : 'running')
+    : 'idle'
   const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
@@ -698,11 +906,13 @@ export function importClaudeTranscript(file: string, opts: TranscriptImportOptio
     ...(model ? { model } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(lastAt !== undefined ? { lastAt } : {}),
+    inProgress,
+    externalState,
     ...paged,
   }
 }
 
-/** Parse a full Codex rollout JSONL file (v1 flat or v2 envelope) into idempotent `SessionEventDraft`s. */
+/** Parse a full Codex rollout JSONL file (v1 flat or v2 envelope) into idempotent `SessionEventDraft`s with live turn-lifecycle detection. */
 export function importCodexRollout(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
@@ -716,6 +926,9 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
   let openTurn = false
   let lastUserEmitted = ''
   let lastAgentEmitted = ''
+  let hasExplicitLifecycle = false
+  let turnLifecycle: 'working' | 'completed' | 'interrupted' | undefined
+  let openToolCalls = 0
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -732,16 +945,14 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
     const clean = text.trim()
     if (!clean || CODEX_NOISE_PREFIXES.some((n) => clean.startsWith(n))) return
     if (clean === lastUserEmitted && openTurn && lastAgentEmitted === '') return
-    if (openTurn) {
-      emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
-      openTurn = false
-    }
     firstUser ??= clean
     lastUserEmitted = clean
     lastAgentEmitted = ''
+    openToolCalls = 0
     emit({ kind: 'user_message', input: clean, evidence: 'conversation' }, at)
     emit({ kind: 'turn_started' }, at)
     openTurn = true
+    turnLifecycle = 'working'
   }
 
   const emitAgent = (text: string, at?: number): void => {
@@ -753,6 +964,9 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
     }
     lastAgentEmitted = text
     emit({ kind: 'text_delta', text }, at)
+    if (!hasExplicitLifecycle && openToolCalls <= 0) {
+      turnLifecycle = 'completed'
+    }
   }
 
   for (const rawLine of lines) {
@@ -808,9 +1022,12 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
         if (summary) {
           if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
           emit({ kind: 'reasoning', content: { kind: 'text', text: summary } }, at)
+          turnLifecycle = 'working'
         }
       } else if (pType === 'function_call' || pType === 'custom_tool_call' || pType === 'local_shell_call') {
         if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
+        openToolCalls++
+        turnLifecycle = 'working'
         const callId = str(payload['call_id']) ?? str(payload['id']) ?? `cx-${seq}`
         const toolName = str(payload['name']) ?? (pType === 'local_shell_call' ? 'shell' : 'tool')
         const rawArgs = payload['arguments'] ?? payload['input'] ?? payload['action']
@@ -830,6 +1047,8 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
           ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
         }, at)
       } else if (pType === 'function_call_output' || pType === 'custom_tool_call_output' || pType === 'local_shell_call_output') {
+        openToolCalls = Math.max(0, openToolCalls - 1)
+        turnLifecycle = 'working'
         const callId = str(payload['call_id']) ?? str(payload['id']) ?? `cx-${seq}`
         const rawOut = typeof payload['output'] === 'string' ? payload['output'] : JSON.stringify(payload['output'] ?? '')
         const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
@@ -845,13 +1064,39 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
 
     if (type === 'event_msg' && payload) {
       const pType = str(payload['type'])
-      if (pType === 'user_message') emitUser(str(payload['message']) ?? '', at)
+      if (pType === 'task_started') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'working'
+      } else if (pType === 'task_complete') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'completed'
+        if (openTurn) {
+          const err = payload['error']
+          emit({
+            kind: 'turn_ended',
+            outcome: err != null
+              ? { kind: 'failed', message: String(typeof err === 'string' ? err : JSON.stringify(err)).slice(0, 500) }
+              : { kind: 'completed' },
+          }, at)
+          openTurn = false
+          openToolCalls = 0
+        }
+      } else if (pType === 'turn_aborted') {
+        hasExplicitLifecycle = true
+        turnLifecycle = 'interrupted'
+        if (openTurn) {
+          emit({ kind: 'turn_ended', outcome: { kind: 'interrupted' } }, at)
+          openTurn = false
+          openToolCalls = 0
+        }
+      } else if (pType === 'user_message') emitUser(str(payload['message']) ?? '', at)
       else if (pType === 'agent_message') emitAgent(str(payload['message']) ?? '', at)
       else if (pType === 'agent_reasoning') {
         const txt = str(payload['text']) ?? str(payload['message'])
         if (txt) {
           if (!openTurn) { emit({ kind: 'turn_started' }, at); openTurn = true }
           emit({ kind: 'reasoning', content: { kind: 'text', text: txt } }, at)
+          turnLifecycle = 'working'
         }
       }
       continue
@@ -865,11 +1110,24 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
     }
   }
 
-  if (openTurn) {
-    emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
-  }
+  const now = opts.now ?? Date.now()
+  const fileMtimeMs = opts.fileMtimeMs ?? safeStatMtimeMs(file)
+  const maxAgeMs = hasExplicitLifecycle ? CODEX_TASK_RUNNING_RECENCY_MS : TRANSCRIPT_RUNNING_RECENCY_MS
+  const isRecent = isFreshExternalActivity(now, maxAgeMs, fileMtimeMs, lastAt)
+  const keepOpen = opts.externalState === 'running'
+    || opts.externalState === 'waiting_user'
+    || (opts.externalState === undefined && turnLifecycle === 'working' && openTurn && isRecent)
 
-  const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
+  const finalized = finalizeImportedEvents(events, {
+    sessionId: opts.sessionId,
+    streamId,
+    fallbackAt: lastAt,
+    keepOpenTurn: keepOpen,
+  })
+  const inProgress = keepOpen && hasOpenRootTurn(finalized)
+  const externalState: ExternalRunState = inProgress
+    ? (opts.externalState === 'waiting_user' ? 'waiting_user' : 'running')
+    : 'idle'
   const finalTitle = clip((title ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
@@ -879,6 +1137,8 @@ export function importCodexRollout(file: string, opts: TranscriptImportOptions):
     ...(model ? { model } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(lastAt !== undefined ? { lastAt } : {}),
+    inProgress,
+    externalState,
     ...paged,
   }
 }
@@ -912,12 +1172,13 @@ export function findAntigravityTranscriptFile(
   return undefined
 }
 
-/** Parse an Antigravity `transcript.jsonl` / `transcript_full.jsonl` into deterministic `SessionEventDraft`s. */
+/** Parse an Antigravity `transcript.jsonl` / `transcript_full.jsonl` into deterministic `SessionEventDraft`s with live run-state detection. */
 export function importAntigravityTranscript(file: string, opts: TranscriptImportOptions): ImportedHistoryBatch {
   const { lines, fileTruncated } = readBoundedLines(file)
   const streamId = `import:${opts.engineRef}`
+  const now = opts.now ?? Date.now()
   const storeDir = inferAntigravityStoreDir(file)
-  const summaryMeta = storeDir ? lookupAntigravitySummaryMeta(storeDir, opts.engineRef) : undefined
+  const summaryMeta = storeDir ? lookupAntigravitySummaryMeta(storeDir, opts.engineRef, now) : undefined
   let seq = 0
   let firstUser: string | undefined
   let cwd: string | undefined = summaryMeta?.cwd
@@ -925,7 +1186,9 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
   let createdAt: number | undefined
   let lastAt: number | undefined
   let openTurn = false
+  let transcriptWorking = false
   const pendingCalls: Array<{ callId: string; toolName: string; argsObj: unknown }> = []
+  const callMeta = new Map<string, { toolName: string; argsObj: unknown }>()
   const events: SessionEventDraft[] = []
 
   const emit = (body: Record<string, unknown>, at?: number): void => {
@@ -947,6 +1210,7 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
 
     const source = str(rec['source'])
     const type = str(rec['type'])
+    const recStatus = (str(rec['status']) ?? '').toUpperCase()
     const at = parseTimestampMs(rec['created_at'])
     if (at !== undefined) {
       createdAt = createdAt === undefined ? at : Math.min(createdAt, at)
@@ -962,24 +1226,14 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
     if ((source === 'USER_EXPLICIT' || source === 'USER') && (type === 'USER_INPUT' || type === 'REQUEST')) {
       const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
       if (!text) continue
-      while (pendingCalls.length > 0) {
-        const orphan = pendingCalls.shift()!
-        const diffs = deriveDiffs(orphan.toolName, orphan.argsObj)
-        emit({
-          kind: 'tool_call_ended',
-          callId: orphan.callId,
-          result: 'ok',
-          ...(diffs.length > 0 ? { diff: diffs } : {}),
-        }, at)
-      }
-      if (openTurn) {
-        emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, at)
-        openTurn = false
-      }
+      // Drop any unmatched prior-turn pending calls so the new turn's GENERIC steps cannot bind to them;
+      // finalizeImportedEvents closes those prior calls cleanly at `(lastRealSeq, index: 1..k)` with derived diffs.
+      pendingCalls.length = 0
       firstUser ??= text
       emit({ kind: 'user_message', input: text, evidence: 'conversation' }, at)
       emit({ kind: 'turn_started' }, at)
       openTurn = true
+      transcriptWorking = true
       continue
     }
 
@@ -1001,70 +1255,99 @@ export function importAntigravityTranscript(file: string, opts: TranscriptImport
       if (content) {
         emit({ kind: 'text_delta', text: content }, at)
       }
-      if (Array.isArray(rec['tool_calls'])) {
-        for (const rawCall of rec['tool_calls']) {
-          if (!isObj(rawCall)) continue
-          const toolName = str(rawCall['name']) ?? 'tool'
-          const callId = str(rawCall['id']) ?? `agy-${seq}`
-          const argsObj = rawCall['args']
-          const canon = canonicalizeToolStart(toolName, argsObj)
-          const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
-          pendingCalls.push({ callId, toolName, argsObj })
-          emit({
-            kind: 'tool_call_started',
-            callId,
-            tool: toolName,
-            toolKind: canon.toolKind,
-            ...(canon.title ? { title: canon.title } : {}),
-            ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
-            ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
-          }, at)
-        }
+      const toolCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'].filter(isObj) : []
+      for (const rawCall of toolCalls) {
+        const toolName = str(rawCall['name']) ?? 'tool'
+        const callId = str(rawCall['id']) ?? `agy-${seq}`
+        const argsObj = rawCall['args']
+        const canon = canonicalizeToolStart(toolName, argsObj)
+        const inputStr = argsObj !== undefined && argsObj !== null ? JSON.stringify(argsObj) : undefined
+        const meta = { toolName, argsObj }
+        pendingCalls.push({ callId, ...meta })
+        callMeta.set(callId, meta)
+        emit({
+          kind: 'tool_call_started',
+          callId,
+          tool: toolName,
+          toolKind: canon.toolKind,
+          ...(canon.title ? { title: canon.title } : {}),
+          ...(inputStr ? { input: boundText(inputStr, 32_768).text } : {}),
+          ...(canon.locations && canon.locations.length > 0 ? { locations: canon.locations } : {}),
+        }, at)
+      }
+      if (toolCalls.length > 0 || recStatus === 'RUNNING') {
+        transcriptWorking = true
+      } else if (content && content.trim().length > 0 && recStatus !== 'RUNNING') {
+        transcriptWorking = false
       }
       continue
     }
 
-    if (source === 'MODEL' && type === 'GENERIC' && pendingCalls.length > 0) {
-      const pending = pendingCalls.shift()!
-      const rawOut = str(rec['content']) ?? ''
-      const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
-      const diffs = deriveDiffs(pending.toolName, pending.argsObj)
-      emit({
-        kind: 'tool_call_ended',
-        callId: pending.callId,
-        result: str(rec['status']) === 'ERROR' ? 'failed' : 'ok',
-        ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
-        ...(diffs.length > 0 ? { diff: diffs } : {}),
-      }, at)
+    if (source === 'MODEL' && type === 'GENERIC') {
+      transcriptWorking = true
+      if (pendingCalls.length > 0) {
+        const pending = pendingCalls.shift()!
+        callMeta.delete(pending.callId)
+        const rawOut = str(rec['content']) ?? ''
+        const bounded = rawOut ? boundText(rawOut, DEFAULT_TOOL_OUTPUT_MAX_BYTES, { mode: 'head-tail' }).text : ''
+        const diffs = deriveDiffs(pending.toolName, pending.argsObj)
+        emit({
+          kind: 'tool_call_ended',
+          callId: pending.callId,
+          result: recStatus === 'ERROR' ? 'failed' : 'ok',
+          ...(bounded ? { content: [{ type: 'text', text: bounded }] } : {}),
+          ...(diffs.length > 0 ? { diff: diffs } : {}),
+        }, at)
+      }
     }
   }
 
-  while (pendingCalls.length > 0) {
-    const orphan = pendingCalls.shift()!
-    const diffs = deriveDiffs(orphan.toolName, orphan.argsObj)
-    emit({
-      kind: 'tool_call_ended',
-      callId: orphan.callId,
-      result: 'ok',
-      ...(diffs.length > 0 ? { diff: diffs } : {}),
-    }, lastAt)
-  }
+  const fileMtimeMs = opts.fileMtimeMs ?? safeStatMtimeMs(file)
+  const dbState = summaryMeta
+    ? resolveAntigravityDbState({
+        status: summaryMeta.status,
+        notFullyIdle: summaryMeta.notFullyIdle,
+        killed: summaryMeta.killed,
+        dbLastAt: summaryMeta.lastAt,
+        transcriptAt: lastAt ?? fileMtimeMs,
+        now,
+      })
+    : undefined
+  const resolvedState: ExternalRunState = opts.externalState
+    ?? dbState
+    ?? (transcriptWorking && openTurn && isFreshExternalActivity(now, TRANSCRIPT_RUNNING_RECENCY_MS, fileMtimeMs, lastAt)
+      ? 'running'
+      : 'idle')
+  const keepOpen = resolvedState === 'running' || resolvedState === 'waiting_user'
 
-  if (openTurn) {
-    emit({ kind: 'turn_ended', outcome: { kind: 'completed' } }, lastAt)
-  }
-
-  const finalized = finalizeImportedEvents(events, { sessionId: opts.sessionId, streamId, fallbackAt: lastAt })
+  const finalized = finalizeImportedEvents(events, {
+    sessionId: opts.sessionId,
+    streamId,
+    fallbackAt: lastAt,
+    keepOpenTurn: keepOpen,
+    closeCallPayload: (callId) => {
+      const info = callMeta.get(callId)
+      if (!info) return undefined
+      const diffs = deriveDiffs(info.toolName, info.argsObj)
+      return diffs.length > 0 ? { diff: diffs } : undefined
+    },
+  })
+  const inProgress = keepOpen && hasOpenRootTurn(finalized)
+  const externalState: ExternalRunState = inProgress
+    ? (resolvedState === 'waiting_user' ? 'waiting_user' : 'running')
+    : 'idle'
   const finalTitle = clip(((summaryMeta?.title && summaryMeta.title !== '(untitled)' ? summaryMeta.title : undefined) ?? firstUser ?? '').replace(/\s+/g, ' ').trim(), 200) || undefined
   const normCwd = normalizeImportedCwd(cwd)
   const paged = paginateDrafts(finalized, opts, fileTruncated)
-  const effectiveLastAt = lastAt ?? summaryMeta?.lastAt
+  const effectiveLastAt = Math.max(lastAt ?? 0, summaryMeta?.lastAt ?? 0) || undefined
   return {
     ...(finalTitle ? { title: finalTitle } : {}),
     ...(normCwd ? { cwd: normCwd } : {}),
     ...(model ? { model } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(effectiveLastAt !== undefined ? { lastAt: effectiveLastAt } : {}),
+    inProgress,
+    externalState,
     ...paged,
   }
 }
@@ -1509,6 +1792,7 @@ function scanAntigravityAppDataStore(
           const sel = [
             'conversation_id', 'title', 'preview', 'step_count', 'last_modified_time',
             'workspace_uris', 'parent_conversation_id', 'nesting_depth', 'last_user_input_time',
+            'status', 'not_fully_idle', 'killed',
           ].filter((c) => cols.has(c))
           const wheres: string[] = []
           if (cols.has('parent_conversation_id')) wheres.push(`COALESCE(parent_conversation_id, '') = ''`)
@@ -1517,6 +1801,7 @@ function scanAntigravityAppDataStore(
           const whereSql = wheres.length > 0 ? `WHERE ${wheres.join(' AND ')}` : ''
           const orderCol = cols.has('last_modified_time') ? 'last_modified_time' : 'rowid'
           const rows = db.prepare(`SELECT ${sel.join(', ')} FROM conversation_summaries ${whereSql} ORDER BY ${orderCol} DESC LIMIT ?`).all(maxItems * 2)
+          const now = Date.now()
           for (const r of rows) {
             const id = str(r['conversation_id'])
             if (!id) continue
@@ -1526,13 +1811,26 @@ function scanAntigravityAppDataStore(
             if (!local.hasDb && !local.transcriptFile) continue
             const rawTitle = str(r['title']) ?? str(r['preview']) ?? '(untitled)'
             const cwd = parseWorkspaceUris(r['workspace_uris'])
-            const lastAt = parseTimestampMs(r['last_modified_time']) ?? parseTimestampMs(r['last_user_input_time'])
+            const dbLastAt = parseTimestampMs(r['last_modified_time']) ?? parseTimestampMs(r['last_user_input_time'])
+            const tfMtime = local.transcriptFile ? safeStatMtimeMs(local.transcriptFile) : undefined
+            const externalState = resolveAntigravityDbState({
+              status: typeof r['status'] === 'string' ? r['status'] : undefined,
+              notFullyIdle: r['not_fully_idle'],
+              killed: r['killed'],
+              dbLastAt,
+              transcriptAt: tfMtime,
+              now,
+            })
+            const lastAt = (externalState === 'running' || externalState === 'waiting_user')
+              ? (Math.max(dbLastAt ?? 0, tfMtime !== undefined ? Math.round(tfMtime) : 0) || undefined)
+              : (dbLastAt ?? (tfMtime !== undefined ? Math.round(tfMtime) : undefined))
             byId.set(id, {
               engine: 'antigravity',
               engineRef: id,
               ...(cwd ? { cwd } : {}),
               title: clip(rawTitle.replace(/\s+/g, ' ').trim(), 200),
               ...(lastAt !== undefined ? { lastAt } : {}),
+              ...(externalState !== undefined ? { externalState } : {}),
               startedBy: 'device',
               file: local.transcriptFile ?? join(convDir, `${id}.db`),
               recent: [],
@@ -1566,10 +1864,11 @@ function scanAntigravityAppDataStore(
       if (!tf) continue
       try {
         const st = statSync(tf)
-        const w = readJsonlWindow(tf, 32_768, 4_096)
+        const w = readJsonlWindow(tf, 32_768, 8_192)
         let firstUser: string | undefined
         let cwd: string | undefined
-        let lastAt = Math.round(st.mtimeMs)
+        let parsedLastAt: number | undefined
+        let transcriptWorking = false
         for (const rec of w.head) {
           if (!isObj(rec)) continue
           if (!cwd || isRootLikeCwd(cwd)) {
@@ -1579,19 +1878,44 @@ function scanAntigravityAppDataStore(
           }
           const src = str(rec['source'])
           const typ = str(rec['type'])
+          const at = parseTimestampMs(rec['created_at'])
+          if (at !== undefined) parsedLastAt = Math.max(parsedLastAt ?? 0, at)
           if (!firstUser && (src === 'USER_EXPLICIT' || src === 'USER') && (typ === 'USER_INPUT' || typ === 'REQUEST')) {
             const text = extractAntigravityUserRequest(str(rec['content']) ?? '')
             if (text) firstUser = text
           }
-          if (firstUser && cwd) break
+        }
+        for (const rec of (w.tail.length > 0 ? w.tail : w.head)) {
+          if (!isObj(rec)) continue
+          const src = str(rec['source'])
+          const typ = str(rec['type'])
+          const recStatus = (str(rec['status']) ?? '').toUpperCase()
+          const at = parseTimestampMs(rec['created_at'])
+          if (at !== undefined) parsedLastAt = Math.max(parsedLastAt ?? 0, at)
+          if ((src === 'USER_EXPLICIT' || src === 'USER') && (typ === 'USER_INPUT' || typ === 'REQUEST')) {
+            transcriptWorking = true
+          } else if (src === 'MODEL' && typ === 'GENERIC') {
+            transcriptWorking = true
+          } else if (src === 'MODEL' && typ === 'PLANNER_RESPONSE') {
+            const hasTools = Array.isArray(rec['tool_calls']) && rec['tool_calls'].length > 0
+            const hasText = Boolean((str(rec['content']) ?? str(rec['response']) ?? '').trim())
+            if (hasTools || recStatus === 'RUNNING') transcriptWorking = true
+            else if (hasText) transcriptWorking = false
+          }
         }
         if (!firstUser) continue
+        const lastAt = parsedLastAt ?? Math.round(st.mtimeMs)
+        const externalState: ExternalRunState = transcriptWorking
+          && isFreshExternalActivity(Date.now(), TRANSCRIPT_RUNNING_RECENCY_MS, st.mtimeMs, parsedLastAt)
+          ? 'running'
+          : 'idle'
         byId.set(id, {
           engine: 'antigravity',
           engineRef: id,
           ...(cwd ? { cwd } : {}),
           title: clip(firstUser.replace(/\s+/g, ' ').trim(), 200),
           lastAt,
+          externalState,
           startedBy: 'device',
           file: tf,
           recent: [],

@@ -28,6 +28,8 @@ export interface Agent {
   projectId?: string         // non-empty for Managed Project Bots
   state: AgentState
   defaultPermission?: 'read' | 'write' | 'full'
+  /** Engine runtime id from `node.hello` (`claude`, `codex`, `dsh`, `antigravity`, …); keys the native permission-mode table. */
+  runtime?: string
   taskId?: string
   doing?: string             // one-line "what it is doing now"
   model: string
@@ -134,6 +136,8 @@ export interface Session {
   lastPreview?: string
   taskId?: string
   lastAt: string
+  /** Cross-device read watermark from hub (epoch ms); synced across desktop & mobile clients. */
+  lastReadAt?: number
   queued?: number                   // messages waiting for the current turn to finish
   todoIds?: string[]                // todos this session works on (a todo has many sessions over time; a session ≥ 0 todos)
   /** Model / reasoning effort the session runs with (device catalogue; absent = engine default). */

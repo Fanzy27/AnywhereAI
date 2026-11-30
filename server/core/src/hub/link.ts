@@ -201,7 +201,16 @@ export class DeviceLink {
             saved.startedBy === 'device'
             && saved.engineRef
             && saved.state !== 'archived'
-            && (p.complete === false || !prev || prev.last_seq === 0 || hub.isWedgedExternalImportRow(prev) || (s.lastAt !== undefined && s.lastAt > prev.last_at))
+            && (
+              p.complete === false
+              || !prev
+              || prev.last_seq === 0
+              || prev.state === 'running'
+              || s.state === 'running'
+              || s.state === 'waiting_user'
+              || hub.isWedgedExternalImportRow(prev)
+              || (s.lastAt !== undefined && s.lastAt > prev.last_at)
+            )
           ) {
             autoImportIds.push(saved.id)
           }

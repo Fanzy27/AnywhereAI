@@ -49,6 +49,8 @@ export const SessionMetaSchema = looseObject({
   createdAt: EpochMs.optional(),
   /** Last activity (epoch ms); drives ordering. */
   lastAt: EpochMs.optional(),
+  /** Cross-device read watermark (epoch ms); synced across desktop & mobile clients. */
+  lastReadAt: EpochMs.optional(),
   /** Highest durable event seq stored for this session. */
   lastSeq: Seq.optional(),
   /** Number of completed turns. */

@@ -1,0 +1,174 @@
+/**
+ * Native permission modes of every agent engine AnywhereAI drives, and how they map to the platform's
+ * three permission tiers (`read` | `write` | `full`). Own work.
+ *
+ * Why this file exists: the tier labels alone ("read-only / workspace write / full access") say nothing about
+ * what the CLI actually runs with. Every adapter issues a concrete native mode (`--permission-mode
+ * bypassPermissions`, Codex sandbox `danger-full-access`, ACP `session/set_mode auto`, …); the doc table, the
+ * node adapters and the web labels all read this one mapping so they cannot drift apart.
+ *
+ * `fullMode` records how "no approval prompts" is achieved:
+ *  - `native`              the engine has a native no-prompt mode (Claude, Codex, DSH, Gemini, …)
+ *  - `client-auto-approve` the engine only has "safe commands" modes (Antigravity), so the platform must
+ *                          answer `session/request_permission` itself; the launch flag is used when it is known
+ *  - `unsupported`         the engine cannot suppress prompts — the platform shows an explicit warning
+ */
+import type { AgentModeDecl } from './commands.ts'
+
+export type SessionPermissionTier = 'read' | 'write' | 'full'
+
+export const SESSION_PERMISSION_TIERS: readonly SessionPermissionTier[] = ['read', 'write', 'full']
+
+export function isSessionPermissionTier(value: unknown): value is SessionPermissionTier {
+  return value === 'read' || value === 'write' || value === 'full'
+}
+
+export type FullModeMechanism = 'native' | 'client-auto-approve' | 'unsupported'
+
+/** One native mode an engine advertises. `id` is the exact string the CLI/ACP client uses. */
+export interface NativePermissionMode extends AgentModeDecl {
+  /** Coarse tier this mode belongs to, when it is unambiguous. */
+  tier?: SessionPermissionTier | undefined
+}
+
+export interface EnginePermissionCatalog {
+  /** Adapter/engine id (`claude`, `codex`, `dsh`, or an ACP dialect id such as `antigravity`). */
+  engine: string
+  displayName: string
+  /** Native mode id used when a session opens in each platform tier. */
+  tierMode: Record<SessionPermissionTier, string>
+  modes: readonly NativePermissionMode[]
+  fullMode: FullModeMechanism
+  /** Extra CLI flags/material needed to reach the tier (e.g. Antigravity's launch flag). */
+  note?: string
+}
+
+const CLAUDE_CATALOG: EnginePermissionCatalog = {
+  engine: 'claude',
+  displayName: 'Claude Code',
+  tierMode: { read: 'plan', write: 'acceptEdits', full: 'bypassPermissions' },
+  fullMode: 'native',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
+    { id: 'acceptEdits', label: 'Accept Edits', description: 'Auto-approve file edits; commands still ask', tier: 'write' },
+    { id: 'plan', label: 'Plan', description: 'Read-only planning, no file changes', tier: 'read' },
+    { id: 'bypassPermissions', label: 'Bypass Permissions', description: 'No permission prompts (questions still wait for the user)', tier: 'full' },
+  ],
+}
+
+const CODEX_CATALOG: EnginePermissionCatalog = {
+  engine: 'codex',
+  displayName: 'Codex',
+  tierMode: { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' },
+  fullMode: 'native',
+  note: 'Codex pairs the sandbox with an approval policy: read/workspace-write use on-request, danger-full-access uses never.',
+  modes: [
+    { id: 'read-only', label: 'Read Only', description: 'Read-only sandbox; edits and shell mutations blocked', tier: 'read' },
+    { id: 'workspace-write', label: 'Workspace Write', description: 'Write inside the workspace; wider actions ask', tier: 'write' },
+    { id: 'danger-full-access', label: 'Danger Full Access', description: 'Full file access with no approval prompts', tier: 'full' },
+  ],
+}
+
+const DSH_CATALOG: EnginePermissionCatalog = {
+  engine: 'dsh',
+  displayName: 'DSH / Super Agent',
+  tierMode: { read: 'read-only', write: 'workspace-write', full: 'danger-full-access' },
+  fullMode: 'native',
+  note: 'DSH applies these through the runtime sandbox mode (setSandboxMode / config sandbox).',
+  modes: [
+    { id: 'read-only', label: 'Read Only', description: 'Read-only sandbox', tier: 'read' },
+    { id: 'workspace-write', label: 'Workspace Write', description: 'Write inside the workspace only', tier: 'write' },
+    { id: 'danger-full-access', label: 'Danger Full Access', description: 'Full access, no sandbox', tier: 'full' },
+  ],
+}
+
+const ANTIGRAVITY_CATALOG: EnginePermissionCatalog = {
+  engine: 'antigravity',
+  displayName: 'Antigravity',
+  // Verified against agy 1.5.19: `accept-edits` still asks for every shell command (even `ls`); `auto` asks
+  // nothing for safe commands. A write session therefore runs in `auto`, not `accept-edits`.
+  tierMode: { read: 'default', write: 'auto', full: 'auto' },
+  fullMode: 'client-auto-approve',
+  note: 'agy launches with --dangerously-skip-permissions when the session starts in full; a mid-session switch to full is enforced by the platform auto-approving session/request_permission. Question-style interaction_* requests always reach the user.',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
+    { id: 'accept-edits', label: 'Accept Edits', description: 'Approve file edits; every command still asks' },
+    { id: 'auto', label: 'Auto', description: 'Approve edits and safe commands; ask before irreversible actions' },
+    { id: 'plan', label: 'Plan', description: 'Plan carefully before executing', tier: 'read' },
+  ],
+}
+
+const GEMINI_CATALOG: EnginePermissionCatalog = {
+  engine: 'gemini',
+  displayName: 'Gemini CLI',
+  tierMode: { read: 'plan', write: 'autoEdit', full: 'yolo' },
+  fullMode: 'native',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before changes', tier: 'write' },
+    { id: 'autoEdit', label: 'Auto Edit', description: 'Auto-approve edits', tier: 'write' },
+    { id: 'yolo', label: 'YOLO', description: 'No approval prompts', tier: 'full' },
+    { id: 'plan', label: 'Plan', description: 'Read-only planning', tier: 'read' },
+  ],
+}
+
+/** Fallback for ACP dialects without a published mapping: the platform still auto-approves in full mode. */
+const ACP_FALLBACK_CATALOG: EnginePermissionCatalog = {
+  engine: 'acp',
+  displayName: 'ACP agent',
+  tierMode: { read: 'plan', write: 'accept-edits', full: 'auto' },
+  fullMode: 'client-auto-approve',
+  note: 'The native mode ids come from the ACP client’s own mode list; unsupported ids fall back to the session tier default.',
+  modes: [
+    { id: 'default', label: 'Default', description: 'Ask before edits and commands', tier: 'write' },
+    { id: 'accept-edits', label: 'Accept Edits', description: 'Approve edits only', tier: 'write' },
+    { id: 'auto', label: 'Auto', description: 'Approve safe actions' },
+    { id: 'plan', label: 'Plan', description: 'Read-only planning', tier: 'read' },
+  ],
+}
+
+export const ENGINE_PERMISSION_CATALOGS: readonly EnginePermissionCatalog[] = [
+  CLAUDE_CATALOG,
+  CODEX_CATALOG,
+  DSH_CATALOG,
+  ANTIGRAVITY_CATALOG,
+  GEMINI_CATALOG,
+]
+
+const BY_ENGINE: ReadonlyMap<string, EnginePermissionCatalog> = new Map(
+  ENGINE_PERMISSION_CATALOGS.map((c) => [c.engine, c]),
+)
+
+/** Catalog for an engine id; unknown ACP dialects get the generic ACP fallback. */
+export function permissionCatalogFor(engine: string | undefined): EnginePermissionCatalog | undefined {
+  if (!engine) return undefined
+  return BY_ENGINE.get(engine) ?? (engine === 'acp' ? ACP_FALLBACK_CATALOG : undefined)
+}
+
+/** The exact native mode a session gets for a tier (undefined = engine has no such mapping). */
+export function nativeModeForTier(engine: string | undefined, tier: SessionPermissionTier): string | undefined {
+  return permissionCatalogFor(engine)?.tierMode[tier]
+}
+
+/** Coarse tier for a native mode id. Exact tier defaults win; ambiguous modes (e.g. Antigravity `auto`) return undefined. */
+export function tierForNativeMode(engine: string | undefined, modeId: string | undefined): SessionPermissionTier | undefined {
+  const cat = permissionCatalogFor(engine)
+  if (!cat || !modeId) return undefined
+  for (const tier of SESSION_PERMISSION_TIERS) if (cat.tierMode[tier] === modeId) return tier
+  return cat.modes.find((m) => m.id === modeId)?.tier
+}
+
+/** True when the engine's native mode list contains this id (no permissive guessing). */
+export function isNativePermissionMode(engine: string | undefined, modeId: string): boolean {
+  const cat = permissionCatalogFor(engine)
+  return cat?.modes.some((m) => m.id === modeId) ?? false
+}
+
+/** How `full` behaves for an engine — callers use this to warn instead of silently leaving the user stuck. */
+export function fullModeMechanism(engine: string | undefined): FullModeMechanism {
+  return permissionCatalogFor(engine)?.fullMode ?? 'client-auto-approve'
+}
+
+/** One-line explanation of a tier on a specific engine, e.g. `full → auto (client auto-approve)`. */
+export function describeTierMode(engine: string | undefined, tier: SessionPermissionTier): { tier: SessionPermissionTier; nativeMode: string | undefined; fullMode: FullModeMechanism } {
+  return { tier, nativeMode: nativeModeForTier(engine, tier), fullMode: fullModeMechanism(engine) }
+}

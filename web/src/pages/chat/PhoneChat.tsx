@@ -16,7 +16,7 @@ import { useStore } from '../../lib/store'
 import { relTime } from '../../lib/format'
 import { BotAvatar, BrandIcon, Button, Skeleton, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar } from '../../ui'
 import { isBot, isProjectBotAgent } from '../../features/chat/botUi'
-import { agentDeviceLabel, buildPhoneProjectActions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
+import { agentDeviceLabel, buildPhoneProjectActions, collectPhoneRunningSessions, computePhoneChatListModel, sortPhoneRailAgents, type PhoneFilterMode } from '../../features/chat/phoneProjects'
 import { isNonNormalPrivacy } from '../../features/chat/sessionPreview'
 import { sessionTitle } from '../../features/chat/sessionTitle'
 import { uiAgentId, wireAgentId } from '../../lib/api/mappers'
@@ -49,6 +49,7 @@ function AgentGlyph({ agent, size }: { agent?: Agent; size: number }) {
 export function PhoneChatList({
   agents,
   sessions,
+  allSessions,
   unread,
   previews,
   liveOn,
@@ -73,7 +74,7 @@ export function PhoneChatList({
   onCreateProject,
   onPickProject,
 }: {
-  agents: Agent[]; sessions: Session[]; unread: Record<string, boolean>; previews: Record<string, string>
+  agents: Agent[]; sessions: Session[]; allSessions?: readonly Session[]; unread: Record<string, boolean>; previews: Record<string, string>
   liveOn?: boolean; noDeviceAgent?: Agent | null; onDismissNoDevice?: () => void
   onConnectDevices?: () => void; onConnectServer?: () => void
   onPick: (id: string) => void; onPickAgent: (agent: Agent) => void; onAddBot: () => void
@@ -95,6 +96,7 @@ export function PhoneChatList({
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<PhoneFilterMode>('all')
   const active = useMemo(() => sessions.filter((s) => s.state !== 'archived'), [sessions])
+  const allActive = useMemo(() => (allSessions ?? sessions).filter((s) => s.state !== 'archived'), [allSessions, sessions])
   const railAgents = useMemo(() => sortPhoneRailAgents(agents.filter((a) => !isProjectBotAgent(a, projectBotIds))), [agents, projectBotIds])
   const lookupAgents = allAgents ?? agents
   const model = useMemo(
@@ -102,6 +104,7 @@ export function PhoneChatList({
       computePhoneChatListModel({
         projects,
         sessions: active,
+        allSessions: allActive,
         agents: lookupAgents,
         devices,
         filter,
@@ -110,9 +113,21 @@ export function PhoneChatList({
         projectBotIds,
         translateTitle: (raw) => sessionTitle(raw, t),
       }),
-    [projects, active, lookupAgents, devices, filter, q, previews, projectBotIds, t],
+    [projects, active, allActive, lookupAgents, devices, filter, q, previews, projectBotIds, t],
   )
-  const waitingAgent = (a: Agent) => active.some((s) => s.agentId === a.id && (s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0))
+  const runningItems = useMemo(
+    () =>
+      collectPhoneRunningSessions({
+        sessions: allActive,
+        projects,
+        agents: lookupAgents,
+        devices,
+        translateTitle: (raw) => sessionTitle(raw, t),
+      }),
+    [allActive, projects, lookupAgents, devices, t],
+  )
+  const waitingAgent = (a: Agent) => allActive.some((s) => s.agentId === a.id && (s.state === 'waiting_user' || (s.pendingCount ?? 0) > 0))
+  const runningAgent = (a: Agent) => (isBot(a) && a.state === 'working') || allActive.some((s) => s.agentId === a.id && s.state === 'running')
   const deviceOf = (a?: Agent) => (a?.deviceId ? devices.find((d) => d.id === a.deviceId) : undefined) ?? (a ? devices.find((d) => a.id.startsWith(d.id + ':')) : undefined)
   const showSegmented = projects.length > 0 || Boolean(onCreateProject)
   const showSectionHeaders = filter === 'all' && model.projectRows.length > 0 && model.standaloneRows.length > 0 && (model.projectRows.length + model.standaloneRows.length) > 7
@@ -147,15 +162,19 @@ export function PhoneChatList({
           const bot = isBot(a)
           const devLabel = agentDeviceLabel(a, devices)
           const shortName = a.name.split(' · ').pop() || a.name
+          const isRunning = !offline && runningAgent(a)
+          const isWaiting = !offline && waitingAgent(a)
           return (
-            <button key={a.id} type="button" role="listitem" className="ph-agent" onClick={() => onPickAgent(a)}
-              aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${waitingAgent(a) ? ' · ' + t('chat.s.waiting') : ''}`}>
-              <span className={cx('ph-avatar', agentTone(a), waitingAgent(a) && 'is-waiting')}>
+            <button key={a.id} type="button" role="listitem" className="ph-agent" data-running={isRunning ? 'true' : undefined} onClick={() => onPickAgent(a)}
+              aria-label={`${a.name}${devLabel ? ' · ' + devLabel : ''}${!bot ? ' · ' + t(`status.device.${devState}`) : ''}${isRunning ? ' · ' + t('chat.s.running') : ''}${isWaiting ? ' · ' + t('chat.s.waiting') : ''}`}>
+              <span className={cx('ph-avatar', agentTone(a), isRunning && 'is-running', isWaiting && !isRunning && 'is-waiting')}>
                 <AgentGlyph agent={a} size={24} />
-                <span className={cx('ph-presence', offline ? 'is-off' : bot && a.state === 'working' ? 'is-busy' : 'is-on')} />
+                <span className={cx('ph-presence', offline ? 'is-off' : isRunning ? (bot ? 'is-busy is-running' : 'is-running') : isWaiting ? 'is-busy' : 'is-on')} />
               </span>
               <span className="ph-agent-name">{shortName}</span>
-              {devLabel && <span className="ph-agent-device">{devLabel}</span>}
+              {isRunning
+                ? <span className="ph-agent-live">{t('chat.s.running')}</span>
+                : devLabel && <span className="ph-agent-device">{devLabel}</span>}
             </button>
           )
         })}
@@ -164,6 +183,41 @@ export function PhoneChatList({
           <span className="ph-agent-name">{t('chat.ph.new')}</span>
         </button>
       </div>}
+      {!q && runningItems.length > 0 && (
+        <div className="ph-running-bar" role="region" aria-label={t('chat.ph.runningCount', { n: runningItems.length })}>
+          <div className="ph-running-scroll">
+            {runningItems.map((item) => {
+              const sub = [
+                t('chat.s.running'),
+                item.isProjectBot
+                  ? item.projectName
+                  : [item.agent?.name.split(' · ').pop(), item.projectName || item.deviceLabel].filter(Boolean).join(' · '),
+              ].filter(Boolean).join(' · ')
+              return (
+                <button
+                  key={item.sessionId}
+                  type="button"
+                  className="ph-running-chip"
+                  data-running-session={item.sessionId}
+                  onClick={() => onPick(item.sessionId)}
+                >
+                  <span className={cx('ph-running-chip-ic', agentTone(item.agent))} aria-hidden>
+                    <AgentGlyph agent={item.agent} size={15} />
+                    <span className="ph-running-chip-dot" />
+                  </span>
+                  <span className="ph-running-chip-copy">
+                    <b className="clamp-1">{item.title}</b>
+                    <span className="clamp-1">
+                      <Loader2 size={10} className="ph-spin-ok" aria-hidden />
+                      {sub}
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
       {showSegmented && (
         <div className="ph-seg" role="tablist" aria-label={t('projects.sidebar.title')}>
           {([
@@ -231,6 +285,7 @@ export function PhoneChatList({
           <ul className="ph-sessions ph-projects" aria-label={t('projects.sidebar.title')}>
             {model.projectRows.map((row) => {
               const p = row.project
+              const hasRunning = row.activeRunningCount > 0
               const summaryText = p.hasBot
                 ? (p.statusSummary.trim()
                     ? t('projects.phone.managedSub', { n: row.childCount, summary: p.statusSummary.trim() })
@@ -240,11 +295,11 @@ export function PhoneChatList({
                 <li key={p.id}>
                   <button
                     type="button"
-                    className="ph-project-row"
+                    className={cx('ph-project-row', hasRunning && 'is-running')}
                     data-project={p.id}
                     onClick={() => onPickProject?.(p.id)}
                   >
-                    <span className={cx('ph-proj-tile', p.hasBot && row.botAgent && agentTone(row.botAgent))}>
+                    <span className={cx('ph-proj-tile', p.hasBot && row.botAgent && agentTone(row.botAgent), hasRunning && 'is-running')}>
                       {p.hasBot
                         ? <BotAvatar agent={row.botAgent ?? { kind: 'server-bot', name: p.name }} size={22} />
                         : <Folder size={20} strokeWidth={1.75} aria-hidden />}
@@ -253,10 +308,17 @@ export function PhoneChatList({
                           {row.pendingApprovals > 9 ? '9+' : row.pendingApprovals}
                         </span>
                       )}
+                      {hasRunning && <span className="ph-live-corner" aria-hidden />}
                     </span>
                     <span className="ph-proj-copy">
                       <span className="ph-proj-l1">
                         <b>{p.name}</b>
+                        {hasRunning && (
+                          <span className="ph-live-pill is-running">
+                            <Loader2 size={10} className="ph-spin-ok" aria-hidden />
+                            {row.activeRunningCount > 1 ? t('chat.ph.runningCount', { n: row.activeRunningCount }) : t('chat.s.running')}
+                          </span>
+                        )}
                         <span className="ph-proj-dev">
                           {p.deviceOnline === false
                             ? <span className="ph-proj-off-dot" aria-hidden />
@@ -289,17 +351,26 @@ export function PhoneChatList({
           const preview = isNonNormalPrivacy(s.privacy) ? t('inbox.extract.confirm.privateTitle') : (previews[s.id] || '')
           return (
             <li key={s.id}>
-              <button type="button" className="ph-session chat-session-item" data-session={s.id} onClick={() => onPick(s.id)}>
-                <span className={cx('ph-session-icon', agentTone(a))}><AgentGlyph agent={a} size={20} /></span>
+              <button type="button" className={cx('ph-session chat-session-item', running && 'is-running', waiting && !running && 'is-waiting')} data-session={s.id} onClick={() => onPick(s.id)}>
+                <span className={cx('ph-session-icon', agentTone(a), running && 'is-running')}>
+                  <AgentGlyph agent={a} size={20} />
+                  {running && <span className="ph-live-corner" aria-hidden />}
+                </span>
                 <span className="ph-session-copy">
                   <span className="ph-session-l1">
                     <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
+                    {status && (
+                      <span className={cx('ph-live-pill', waiting ? 'is-waiting' : 'is-running')}>
+                        {waiting ? <span className="ph-dot-terra" aria-hidden /> : <Loader2 size={10} className="ph-spin-ok" aria-hidden />}
+                        {status}
+                      </span>
+                    )}
                     <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
                   </span>
                   {metaLabel && <span className="ph-session-meta">{metaLabel}</span>}
-                  {(status || preview || unread[s.id]) && (
+                  {(preview || unread[s.id]) && (
                     <span className="ph-session-l2">
-                      <span className="ph-session-preview">{status && <em className={cx(waiting ? 'is-waiting' : 'is-running')}>{status}</em>}{status && preview && ' · '}{preview}</span>
+                      <span className="ph-session-preview">{preview}</span>
                       {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
                     </span>
                   )}
@@ -343,6 +414,7 @@ export function PhoneChatList({
 export function PhoneProjectDetail({
   project,
   botAgent,
+  botSession,
   sessions,
   agents,
   unread,
@@ -358,6 +430,7 @@ export function PhoneProjectDetail({
 }: {
   project: ProjectView
   botAgent?: Agent
+  botSession?: Session
   sessions: readonly Session[]
   agents: readonly Agent[]
   unread: Record<string, boolean>
@@ -374,6 +447,8 @@ export function PhoneProjectDetail({
   const t = useT()
   const lang = useLang()
   const [sheet, setSheet] = useState(false)
+  const botRunning = botSession?.state === 'running' || botAgent?.state === 'working'
+  const botWaiting = !botRunning && (botSession?.state === 'waiting_user' || (botSession?.pendingCount ?? 0) > 0)
 
   const resolveAgent = (agentId: string) => {
     const dev = project.deviceId
@@ -421,15 +496,27 @@ export function PhoneProjectDetail({
 
       <div className="ph-proj-body">
         {project.hasBot ? (
-          <div className="ph-proj-bot-card" aria-label={t('projects.sidebar.keeper')}>
+          <div className={cx('ph-proj-bot-card', botRunning && 'is-running')} aria-label={t('projects.sidebar.keeper')} onClick={onOpenBot}>
             <div className="ph-proj-bot-head">
               <div className="ph-proj-bot-who">
                 <BotAvatar agent={botAgent ?? { kind: 'server-bot', name: project.name }} size={22} />
                 <strong>{botAgent?.name ?? `${project.name} ${t('projects.modal.keeperSuffix')}`}</strong>
               </div>
-              <span className="ph-proj-cap-tag">
-                {t(project.docPath ? 'projects.phone.capDocWrite' : 'projects.phone.capTodoOnly')}
-              </span>
+              {botRunning ? (
+                <span className="ph-live-pill is-running">
+                  <Loader2 size={10} className="ph-spin-ok" aria-hidden />
+                  {t('chat.s.running')}
+                </span>
+              ) : botWaiting ? (
+                <span className="ph-live-pill is-waiting">
+                  <span className="ph-dot-terra" aria-hidden />
+                  {t('chat.s.waiting')}
+                </span>
+              ) : (
+                <span className="ph-proj-cap-tag">
+                  {t(project.docPath ? 'projects.phone.capDocWrite' : 'projects.phone.capTodoOnly')}
+                </span>
+              )}
             </div>
             <p className="ph-proj-bot-sum">{project.statusSummary.trim() || t('projects.inspector.noSummary')}</p>
           </div>
@@ -449,23 +536,26 @@ export function PhoneProjectDetail({
                 : (previews[s.id] || a?.name || '')
               return (
                 <li key={s.id}>
-                  <button type="button" className="ph-proj-sess-row" onClick={() => onPickSession(s.id)}>
+                  <button type="button" className={cx('ph-proj-sess-row', running && 'is-running')} onClick={() => onPickSession(s.id)}>
                     <span className="ph-proj-sess-dot" aria-hidden>
                       {waiting
                         ? <span className="ph-dot-terra" />
                         : running
-                          ? <Loader2 size={13} className="ph-spin" />
+                          ? <Loader2 size={13} className="ph-spin-ok" />
                           : <span className="ph-dot-idle" />}
                     </span>
                     <span className="ph-session-copy">
                       <span className="ph-session-l1">
                         <b className={cx(unread[s.id] && 'is-unread')}>{sessionTitle(s.title, t)}</b>
+                        {statusText && (
+                          <span className={cx('ph-live-pill', waiting ? 'is-waiting' : 'is-running')}>
+                            {statusText}
+                          </span>
+                        )}
                         <time dateTime={s.lastAt}>{relTime(s.lastAt, lang).replace(/ ?(ago|前)$/, '')}</time>
                       </span>
                       <span className="ph-session-l2">
                         <span className="ph-session-preview">
-                          {statusText && <em className={cx(waiting ? 'is-waiting' : 'is-running')}>{statusText}</em>}
-                          {statusText && ' · '}
                           {a?.name ? `${a.name} · ` : ''}{preview}
                         </span>
                         {unread[s.id] && <span className="ph-unread" role="img" aria-label={t('cx.unread')} />}
@@ -525,9 +615,20 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
       el.style.transform = x > 0 ? `translate3d(${x}px,0,0)` : ''
       el.parentElement?.style.setProperty('--ph-push-progress', String(Math.min(1, x / width())))
     }
+    const isInsideHScroll = (target: EventTarget | null): boolean => {
+      let node = target instanceof HTMLElement ? target : null
+      while (node && node !== el) {
+        if (node.scrollWidth > node.clientWidth + 1) {
+          const ox = window.getComputedStyle(node).overflowX
+          if (ox === 'auto' || ox === 'scroll') return true
+        }
+        node = node.parentElement
+      }
+      return false
+    }
     const start = (e: TouchEvent) => {
       const p = e.touches[0]
-      if (!p || e.touches.length > 1 || p.clientX > 24) return
+      if (!p || e.touches.length > 1 || p.clientX > 24 || isInsideHScroll(e.target)) return
       startX = p.clientX; startY = p.clientY; dx = 0; tracking = true; decided = false
     }
     const move = (e: TouchEvent) => {
@@ -569,25 +670,42 @@ export function PhonePush({ children, onBack, pushKey }: { children: ReactNode; 
 }
 
 /* ---------- conversation navigation bar ---------- */
-export function PhoneConvBar({ title, agent, onBack, actions }: {
-  title: string; agent?: Agent; onBack: () => void
+export function PhoneConvBar({ title, agent, sessionState, onBack, actions }: {
+  title: string; agent?: Agent; sessionState?: 'running' | 'waiting_user' | 'idle'; onBack: () => void
   actions?: { label: string; onClick: () => void; danger?: boolean }[]
 }) {
   const t = useT(); const { devices, online } = useStore()
   const [sheet, setSheet] = useState(false)
   const device = agent ? (agent.deviceId ? devices.find((d) => d.id === agent.deviceId) : undefined) ?? devices.find((d) => agent.id.startsWith(d.id + ':')) : undefined
   const offline = !online || agent?.state === 'offline' || device?.state === 'offline'
+  const isRunning = !offline && sessionState === 'running'
+  const isWaiting = !offline && !isRunning && sessionState === 'waiting_user'
   const sub = agent ? [agent.name, isBot(agent) ? t('chat.bot.badge') : device?.name ?? agent.deviceName].filter(Boolean).join(' · ') : ''
   return (
-    <header className="ph-conv-bar">
+    <header className={cx('ph-conv-bar', isRunning && 'is-running')}>
       <button type="button" className="phone-back" onClick={onBack} aria-label={t('chat.back')}><ChevronLeft size={26} strokeWidth={2.2} aria-hidden /><span>{t('nav.chat')}</span></button>
       <div className="ph-conv-title">
         <b className="clamp-1">{title}</b>
-        {sub && <span className="clamp-1"><span className={cx('ph-status-dot', !offline && 'is-on')} />{sub}</span>}
+        {isRunning ? (
+          <span className="ph-conv-live is-running clamp-1" role="status">
+            <Loader2 size={11} className="ph-spin-ok" aria-hidden />
+            <em>{t('chat.s.running')}</em>
+            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+          </span>
+        ) : isWaiting ? (
+          <span className="ph-conv-live is-waiting clamp-1" role="status">
+            <span className="ph-dot-terra" aria-hidden />
+            <em>{t('chat.s.waiting')}</em>
+            {sub && <span className="ph-conv-live-sub"> · {sub}</span>}
+          </span>
+        ) : sub ? (
+          <span className="clamp-1"><span className={cx('ph-status-dot', !offline && 'is-on')} />{sub}</span>
+        ) : null}
       </div>
       <div className="ph-conv-end">
         {actions && actions.length > 0 && <button type="button" className="ph-icon-btn" aria-label={t('chat.ph.actions')} onClick={() => setSheet(true)}><Ellipsis size={24} strokeWidth={2} aria-hidden /></button>}
       </div>
+      {isRunning && <span className="ph-conv-progress" aria-hidden />}
       {actions && <PhoneActionSheet open={sheet} onClose={() => setSheet(false)} title={title} actions={actions} />}
     </header>
   )

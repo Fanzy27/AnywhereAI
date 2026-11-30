@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ChevronDown, Lock } from '../../ui/icons'
-import { Button, cx } from '../../ui'
+import { AutoGrowTextarea, Button, SelectField, cx } from '../../ui'
 import { useT } from '../../lib/i18n'
 import type { McpAuthType, McpOAuthMode, McpSecretRowView, McpServerView, McpTransport } from '../../data/types'
 import {
@@ -391,42 +391,46 @@ export function McpServerForm({
 
       <div className="mcp-field">
         <label className="field-label" htmlFor={`${idPrefix}-transport`}>{t('mcp.form.transport')}</label>
-        <select
+        <SelectField
           id={`${idPrefix}-transport`}
-          className="select"
           value={draft.transport}
           disabled={disabled}
-          onChange={(e) => {
-            const transport = e.target.value as McpTransport
+          ariaLabel={t('mcp.form.transport')}
+          sheetTitle={t('mcp.form.transport')}
+          options={[
+            { value: 'streamable-http', label: t('mcp.transport.streamable-http') },
+            { value: 'sse', label: t('mcp.transport.sse') },
+            { value: 'stdio', label: t('mcp.transport.stdio') },
+          ]}
+          onChange={(v) => {
+            const transport = v as McpTransport
             onChange({
               ...draft,
               transport,
               ...(transport === 'stdio' ? { authType: 'none' } : {}),
             })
           }}
-        >
-          <option value="streamable-http">{t('mcp.transport.streamable-http')}</option>
-          <option value="sse">{t('mcp.transport.sse')}</option>
-          <option value="stdio">{t('mcp.transport.stdio')}</option>
-        </select>
+        />
       </div>
 
       {draft.transport !== 'stdio' ? (
         <div className="mcp-field">
           <label className="field-label" htmlFor={`${idPrefix}-auth`}>{t('mcp.form.authType')}</label>
-          <select
+          <SelectField
             id={`${idPrefix}-auth`}
-            className="select"
             value={draft.authType}
             disabled={disabled}
-            onChange={(e) => setField('authType', e.target.value as McpAuthType)}
-          >
-            <option value="none">{t('mcp.auth.none')}</option>
-            <option value="oauth2">{t('mcp.auth.oauth2')}</option>
-            <option value="bearer">{t('mcp.auth.bearer')}</option>
-            <option value="api_key">{t('mcp.auth.api_key')}</option>
-            <option value="headers">{t('mcp.auth.headers')}</option>
-          </select>
+            ariaLabel={t('mcp.form.authType')}
+            sheetTitle={t('mcp.form.authType')}
+            options={[
+              { value: 'none', label: t('mcp.auth.none') },
+              { value: 'oauth2', label: t('mcp.auth.oauth2') },
+              { value: 'bearer', label: t('mcp.auth.bearer') },
+              { value: 'api_key', label: t('mcp.auth.api_key') },
+              { value: 'headers', label: t('mcp.auth.headers') },
+            ]}
+            onChange={(v) => setField('authType', v as McpAuthType)}
+          />
         </div>
       ) : (
         <div className="mcp-field">
@@ -477,10 +481,10 @@ export function McpServerForm({
           </div>
           <div className="mcp-field is-wide">
             <label className="field-label" htmlFor={`${idPrefix}-args`}>{t('mcp.form.args')}</label>
-            <textarea
+            <AutoGrowTextarea
               id={`${idPrefix}-args`}
               className="textarea"
-              rows={2}
+              minRows={2}
               value={draft.argsText}
               disabled={disabled}
               placeholder={t('mcp.form.argsPh')}
@@ -635,18 +639,20 @@ export function McpServerForm({
         <>
           <div className="mcp-field is-wide">
             <label className="field-label" htmlFor={`${idPrefix}-oauth-mode`}>{t('mcp.form.oauthMode')}</label>
-            <select
+            <SelectField
               id={`${idPrefix}-oauth-mode`}
-              className="select"
               value={draft.oauthMode}
               disabled={disabled}
-              onChange={(e) => setField('oauthMode', e.target.value as McpOAuthMode)}
-            >
-              <option value="auto">{t('mcp.form.oauthMode.auto')}</option>
-              <option value="dcr">{t('mcp.form.oauthMode.dcr')}</option>
-              <option value="cimd">{t('mcp.form.oauthMode.cimd')}</option>
-              <option value="preconfigured">{t('mcp.form.oauthMode.preconfigured')}</option>
-            </select>
+              ariaLabel={t('mcp.form.oauthMode')}
+              sheetTitle={t('mcp.form.oauthMode')}
+              options={[
+                { value: 'auto', label: t('mcp.form.oauthMode.auto') },
+                { value: 'dcr', label: t('mcp.form.oauthMode.dcr') },
+                { value: 'cimd', label: t('mcp.form.oauthMode.cimd') },
+                { value: 'preconfigured', label: t('mcp.form.oauthMode.preconfigured') },
+              ]}
+              onChange={(v) => setField('oauthMode', v as McpOAuthMode)}
+            />
           </div>
           <div className="settings-collapse is-wide">
             <button

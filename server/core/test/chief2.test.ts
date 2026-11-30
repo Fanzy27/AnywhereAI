@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { makeEnv, TestDevice, ev, sleep, waitFor, type Env } from './helpers.ts'
 import { capResult } from '../src/chief/tools.ts'
 import { buildChiefBoard } from '../src/chief/board.ts'
+import { loadCompressedSessionBriefing } from '../src/digest/daily.ts'
 import { ChiefEvents } from '../src/chief/events.ts'
 import { purgeLedgers } from '../src/maint/timers.ts'
 import type { ToolOutcome } from '../src/chief/tools.ts'
@@ -391,4 +392,132 @@ test('Super Agent memory pyramid (L0=8 warm/hot, L1=10 anti-NxM index, L1 search
   const webBoard = await env.http('GET', `/api/v1/projects/${projId}/board`)
   assert.equal(webBoard.status, 200)
   assert.equal((webBoard.body.sessions as unknown[]).length, 25, 'Web HTTP project board must still show all 25 sessions')
+})
+
+test('archived sessions are excluded from Super Agent session summaries, catalogs, grep, board deliveries, and compressed briefings', async () => {
+  const nowMs = Date.now()
+  const activeSid = await sess('plain', { title: 'Active Catalog Session', cwd: '/w/arch-check' })
+  const archivedSid = await sess('plain', { title: 'Archived Catalog Session', cwd: '/w/arch-check' })
+  await turn(activeSid, 'ActiveNeedleAlpha completed cleanly', 'ActiveNeedleAlpha work')
+  await turn(archivedSid, 'ArchivedNeedleBeta old reply', 'ArchivedNeedleBeta secret old work')
+  await env.core.chief.digest.idle()
+
+  // Seed a completed delivery receipt for the archived session to verify chief_board omits archived deliveries too
+  const delivIntent = await env.core.chief.ledger.intent(
+    { actor: 'chief', tool: 'agent_send', sessionId: archivedSid, agentId: 'plain', deviceId: devId, requestId: 'req_arch_deliv' },
+    'ArchivedNeedleBeta delivery',
+  )
+  await env.db.query(
+    `INSERT INTO agent_dispatch_receipts(actor, request_id, session_id, input_id, reply_to, agent_id, device_id, intent_id, created_at, completed_at, completion)
+     VALUES ('chief', 'req_arch_deliv', $1, '00000000-0000-4000-8000-arch00000001', 'chief', 'plain', $2, $3, $4, $4, '{"outcome":"done","replySummary":"ArchivedNeedleBeta delivery","privacy":"normal"}'::jsonb)`,
+    [archivedSid, devId, delivIntent, nowMs],
+  )
+
+  // Archive archivedSid
+  await env.store.archive(archivedSid)
+  await env.core.chief.digest.idle()
+
+  // 1. L1 agent_digest catalog (multi-session) excludes archived session
+  const l1 = (await call('agent_digest', { device: devId, cwd: '/w/arch-check', limit: 20 })) as any
+  assert.equal(l1.ok, true, JSON.stringify(l1))
+  assert.ok(l1.items.some((it: any) => it.head.session_id === activeSid), 'active session must stay visible in agent_digest')
+  assert.ok(!l1.items.some((it: any) => it.head.session_id === archivedSid), 'archived session must be excluded from agent_digest catalog')
+
+  // 2. agent_digest topic search excludes archived session by default
+  const topicRes = (await call('agent_digest', { device: devId, topic: 'ArchivedNeedleBeta', limit: 10 })) as any
+  assert.equal(topicRes.ok, true, JSON.stringify(topicRes))
+  assert.equal(topicRes.items.length, 0, 'archived session must be excluded from agent_digest topic search by default')
+
+  // 3. Explicit state="archived" or explicit session=<id> still works when specifically requested
+  const explicitArchived = (await call('agent_digest', { device: devId, state: 'archived', topic: 'ArchivedNeedleBeta', limit: 10 })) as any
+  assert.equal(explicitArchived.ok, true, JSON.stringify(explicitArchived))
+  assert.ok(explicitArchived.items.some((it: any) => it.head.session_id === archivedSid), 'explicit state=archived query must still work')
+
+  const explicitSession = (await call('agent_digest', { session: archivedSid })) as any
+  assert.equal(explicitSession.ok, true, JSON.stringify(explicitSession))
+  assert.equal(explicitSession.items.length, 1)
+  assert.equal(explicitSession.items[0].head.session_id, archivedSid)
+
+  // 4. agent_sessions excludes archived session
+  const sessList = (await call('agent_sessions', { agent: 'plain', device: devId, cwd: '/w/arch-check', limit: 20 })) as any
+  assert.equal(sessList.ok, true, JSON.stringify(sessList))
+  assert.ok(sessList.sessions.some((s: any) => s.id === activeSid))
+  assert.ok(!sessList.sessions.some((s: any) => s.id === archivedSid))
+
+  // 5. Cross-session session_grep excludes archived session; explicit session=<id> grep still works
+  const grepAll = (await call('session_grep', { pattern: 'ArchivedNeedleBeta', device: devId })) as any
+  assert.equal(grepAll.ok, true, JSON.stringify(grepAll))
+  assert.equal(grepAll.matches.length, 0, 'cross-session session_grep must exclude archived sessions')
+
+  const grepExplicit = (await call('session_grep', { pattern: 'ArchivedNeedleBeta', session: archivedSid })) as any
+  assert.equal(grepExplicit.ok, true, JSON.stringify(grepExplicit))
+  assert.ok(grepExplicit.matches.length >= 1, 'explicit single-session session_grep must still inspect the named session')
+
+  // 6. chief_board excludes archived sessions AND their completed delivery summaries
+  const board = await buildChiefBoard(env.db, { maxChars: 20_000, now: nowMs + 1_000, isOnline: (id) => env.hub.isOnline(id) })
+  assert.ok(!board.text.includes(archivedSid), `archived session leaked into chief_board:\n${board.text}`)
+  assert.ok(!board.text.includes('req_arch_deliv'), `archived session delivery leaked into chief_board:\n${board.text}`)
+
+  // 7. loadCompressedSessionBriefing (daily/weekly/report session summary) excludes archived sessions
+  const briefing = await loadCompressedSessionBriefing(env.db, {
+    startMs: 0,
+    endMs: nowMs + 3_600_000,
+    timeZone: 'UTC',
+    maxChars: 32_000,
+  })
+  assert.ok(briefing.text.includes(activeSid), 'active session must appear in compressed session briefing')
+  assert.ok(!briefing.text.includes(archivedSid), `archived session leaked into compressed session briefing:\n${briefing.text}`)
+  assert.ok(!briefing.text.includes('ArchivedNeedleBeta'), `archived session text leaked into compressed session briefing:\n${briefing.text}`)
+
+  // 8. MCP tool descriptions clearly separate agent_ask (side-channel) vs agent_send (execution) and project_dispatch forwarding
+  const tools = env.core.chief.router.list()
+  const askTool = tools.find((x) => x.name === 'agent_ask')
+  const sendTool = tools.find((x) => x.name === 'agent_send')
+  const pdTool = tools.find((x) => x.name === 'project_dispatch')
+  assert.match(askTool?.description ?? '', /side-channel/i)
+  assert.match(sendTool?.description ?? '', /NEVER use agent_send for side-channel questions/i)
+  assert.match(pdTool?.description ?? '', /do NOT invent detailed acceptance criteria/i)
+})
+
+// ── dispatch permission passthrough (待办「ACP 接入未透传免审批权限」) ──────────────────────────────────────────
+test('dispatch permission: session_open / agent_send forward permission + mode_id; an existing session switches live', async () => {
+  const opened: any[] = []
+  handlers['node.session.open'] = (p) => { opened.push(p); return { session: { id: p.sessionId, agentId: p.agentId, title: 't', state: 'idle', startedBy: 'chief', writes: p.writes, cwd: p.cwd, permissionMode: p.permissionMode, ...(p.modeId ? { modeId: p.modeId } : {}) } } }
+  handlers['node.session.send'] = (p) => ({ sessionId: p.sessionId, inputId: p.inputId, landed: 'prompt', queued: false })
+  // full/write sessions take the directory lease first; answer it like a real device would
+  handlers['node.lease.acquire'] = (q) => ({ lease: { leaseId: 'ls_' + q.sessionId, deviceId: devId, cwd: q.cwd, sessionId: q.sessionId, acquiredAt: 1 } })
+  handlers['node.lease.release'] = () => ({ released: true })
+  // 1) session_open: explicit no-approval tier + native mode reach the device; full implies a write lease
+  const o = await call('session_open', { agent: 'plain', device: devId, cwd: '/w/perm-a', permission: 'full', mode_id: 'bypassPermissions', request_id: 'perm-open-1' })
+  assert.equal(o.ok, true, JSON.stringify(o))
+  assert.equal(o.permission, 'full'); assert.equal(o.mode_id, 'bypassPermissions')
+  assert.equal(opened.at(-1).permissionMode, 'full'); assert.equal(opened.at(-1).modeId, 'bypassPermissions'); assert.equal(opened.at(-1).writes, true)
+  assert.equal((await env.db.query(`SELECT permission_mode FROM sessions WHERE id=$1`, [o.session_id])).rows[0]!.permission_mode, 'full')
+
+  // 2) agent_send opening a NEW session: `permission` wins over the legacy writes=false
+  const s = await call('agent_send', { agent: 'plain', device: devId, session: 'new', cwd: '/w/perm-b', message: 'go', permission: 'full', writes: false, request_id: 'perm-send-1' })
+  assert.equal(s.ok, true, JSON.stringify(s))
+  assert.equal(opened.at(-1).permissionMode, 'full'); assert.equal(opened.at(-1).writes, true)
+
+  // 3) agent_send to an EXISTING idle session with a different tier -> live node.session.configure, then delivery
+  const cfg: any[] = []
+  dev.handlers.set('node.session.configure', (p: any) => { cfg.push(p); return { session: { id: p.sessionId, agentId: 'plain', title: 't', state: 'idle', startedBy: 'device', writes: true, permissionMode: p.permissionMode } } })
+  const stuck = await sess('plain', { writes: true, permissionMode: 'write', cwd: '/w/perm-c' })
+  const sw = await call('agent_send', { session: stuck, message: 'continue', permission: 'full', request_id: 'perm-send-2' })
+  assert.equal(sw.ok, true, JSON.stringify(sw))
+  assert.deepEqual(cfg.map((c) => c.permissionMode), ['full'])
+  assert.equal((await env.db.query(`SELECT permission_mode FROM sessions WHERE id=$1`, [stuck])).rows[0]!.permission_mode, 'full')
+
+  // 4) legacy callers (no `permission`) unchanged: writes=true on an existing read session is still refused
+  const ro = await sess('plain', { writes: false, permissionMode: 'read' })
+  const legacy = await call('agent_send', { session: ro, message: 'x', writes: true, request_id: 'perm-send-3' })
+  assert.equal(legacy.ok, false); assert.equal(legacy.code, 'E_VALIDATION')
+
+  // 5) tool schema advertises the new fields so the Chief/Project Bot can actually use them
+  const list = await env.http('POST', '/api/v1/mcp', { token: tok, body: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} } })
+  for (const name of ['agent_send', 'session_open', 'todo_launch', 'project_dispatch']) {
+    const tool = list.body.result.tools.find((x: any) => x.name === name)
+    assert.ok(tool?.inputSchema?.properties?.permission, `${name} exposes permission`)
+    assert.ok(tool?.inputSchema?.properties?.mode_id, `${name} exposes mode_id`)
+  }
 })

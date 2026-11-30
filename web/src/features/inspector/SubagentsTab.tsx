@@ -17,7 +17,7 @@ import { useT } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
-import { cx, Skeleton } from '../../ui'
+import { AutoGrowTextarea, cx, Skeleton } from '../../ui'
 import { errText } from '../live/errors'
 import { Transcript } from '../chat/Transcript'
 import { entryStatus, laneTranscript, shortId, type SubagentEntry } from './model'
@@ -354,9 +354,9 @@ function SubagentComposer({ entry, sessionId, store }: { entry: SubagentEntry; s
     <div className="cx-sub-composer orca-sub-composer">
       {error !== null && <div className="cx-sub-composer-error" role="alert">{error}</div>}
       <div className="orca-sub-composer-box">
-        <textarea
+        <AutoGrowTextarea
           className="cx-sub-input orca-sub-input"
-          rows={2}
+          minRows={2}
           value={text}
           aria-label={t('insp.sub.composer.label')}
           placeholder={t('insp.sub.composer.ph')}

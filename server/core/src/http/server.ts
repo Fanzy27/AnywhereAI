@@ -353,7 +353,10 @@ export async function buildServer({ hub, log, cfg, tokenize, docNow, chief, moni
 
   // ── proactive wake policy (P0-2/P0-3) ───────────────────────────────────────────────────────────────────
   app.get('/api/v1/proactivity', async (req) => {
-    await clientAuth(req)
+    rest.hit(req.ip)
+    const p = await hub.auth.authenticate(bearerOf(req), req.ip, { allowAgent: true })
+    if (p.kind === 'token' && p.role !== 'client') throw new ProtocolError('E_FORBIDDEN', 'a client, agent, or admin token is required')
+    principalOf.set(req, p)
     if (!hub.proactivity) return { settings: null }
     return { settings: await hub.proactivity.get() }
   })
@@ -522,6 +525,14 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     return hub.store.list({ deviceId: q.deviceId, agentId: q.agentId, projectId: q.projectId, state: q.state, limit: q.limit, before: q.before, includeHidden: q.hidden === 'true' })
   })
   app.get('/api/v1/sessions/:id', async (req) => { await clientAuth(req); return { session: await hub.store.require(parse(IdParam, req.params).id).then((r) => hub.store.getMeta(r.id)) } })
+  /** Mark a session read across devices: persists `last_read_at` and fans out `meta` over SSE. */
+  app.post('/api/v1/sessions/:id/read', async (req) => {
+    await clientAuth(req, 'write')
+    const { id } = parse(IdParam, req.params)
+    const b = parse(z.object({ readAt: z.number().int().min(0).optional() }), req.body ?? {})
+    const session = await hub.store.markRead(id, b.readAt)
+    return { session }
+  })
   /** Rename / switch model, effort, permission or project in place (bugfix-contract §3.2). */
   app.patch('/api/v1/sessions/:id', async (req) => {
     const p = await clientAuth(req, 'write')
@@ -848,11 +859,18 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
     clientStreams.add(cleanup)
     const keepalive = setInterval(() => { try { raw.write(': ka\n\n') } catch { cleanup('gone') } }, 15_000)
     keepalive.unref()
-    const writeClientFrame = (wire: StreamMsg, replayId?: number): void => {
+    const drainClient = async (): Promise<void> => {
+      if (closed || !raw.writableNeedDrain) return
+      await new Promise<void>((resolve) => {
+        const done = () => { raw.off('drain', done); raw.off('close', done); raw.off('error', done); resolve() }
+        raw.once('drain', done); raw.once('close', done); raw.once('error', done)
+      })
+    }
+    const writeClientFrame = (wire: StreamMsg, replayId?: number, opts: { checkBacklog?: boolean } = {}): void => {
       if (closed) return
       try {
         raw.write(clientFrameOf(wire, replayId))
-        if (raw.writableLength > maxBacklog) cleanup('slow_consumer')
+        if (opts.checkBacklog !== false && raw.writableLength > maxBacklog) cleanup('slow_consumer')
       } catch { cleanup('gone') }
     }
     detach = hub.fanout.attachAll((sessionId, msg, replayId) => {
@@ -884,7 +902,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
           }
           for (const row of page.events) {
             if (closed) return
-            writeClientFrame(row.payload, row.id)
+            writeClientFrame(row.payload, row.id, { checkBacklog: false })
+            if (raw.writableNeedDrain) await drainClient()
             replayCursor = row.id
           }
           if (!page.hasMore) break
@@ -895,7 +914,8 @@ const CatalogQuery = z.object({ deviceId: Id.optional() })
       for (const item of held) {
         if (closed) return
         if (cursor !== undefined && item.replayId !== undefined && item.replayId <= cursor) continue
-        writeClientFrame(item.wire, item.replayId)
+        writeClientFrame(item.wire, item.replayId, { checkBacklog: false })
+        if (raw.writableNeedDrain) await drainClient()
       }
       held.length = 0
     } catch (err) {

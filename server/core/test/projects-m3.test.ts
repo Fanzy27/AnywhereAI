@@ -1402,20 +1402,43 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(tlBadCwd.ok, false)
       assert.equal(tlBadCwd.code, 'E_FORBIDDEN')
 
-      // Valid bound launch (both doc-bound and @project-tagged) succeeds with projectId attached
+      // Managed Project todo_launch without bypass_project_bot_reason is blocked with E_FORBIDDEN
+      const tlManagedBlocked = await mcpCall(env, chiefToken, 'todo_launch', {
+        todo_id: 'td_r3_proj',
+        doc_path: 'projects/m1proj',
+        agent: 'claude',
+        device: p1.deviceId,
+        cwd: '/work/r3-m1/sub',
+        request_id: 'r3_tl_proj_blocked',
+      })
+      assert.equal(tlManagedBlocked.ok, false)
+      assert.equal(tlManagedBlocked.code, 'E_FORBIDDEN')
+      assert.match(String(tlManagedBlocked.message), /project_dispatch/)
+
+      // Valid bound launch with explicit user-named executor exemption succeeds, attaches projectId, and records audit_log exemption
       const tlOkProj = await mcpCall(env, chiefToken, 'todo_launch', {
         todo_id: 'td_r3_proj',
         doc_path: 'projects/m1proj',
         agent: 'claude',
         device: p1.deviceId,
         cwd: '/work/r3-m1/sub',
+        bypass_project_bot_reason: 'User explicitly requested direct Claude Code execution for this todo',
         request_id: 'r3_tl_proj_ok',
       })
       assert.equal(tlOkProj.ok, true, JSON.stringify(tlOkProj))
+      assert.equal(tlOkProj.exemption?.recorded, true)
+      assert.equal(tlOkProj.exemption?.audit_action, 'chief.managed_project_bypass')
       const sesProj = (await env.http('GET', `/api/v1/sessions/${tlOkProj.session_id}`)).body.session
       assert.equal(sesProj.projectId, m1.id)
       assert.equal(sesProj.deviceId, p1.deviceId)
       assert.equal(sesProj.cwd, '/work/r3-m1/sub')
+      const tlAudit = (await env.db.query<{ action: string; target_id: string; details: any }>(
+        `SELECT action, target_id, details FROM audit_log WHERE action='chief.managed_project_bypass' AND target_id=$1 ORDER BY at DESC LIMIT 1`,
+        [m1.id],
+      )).rows[0]
+      assert.equal(tlAudit?.action, 'chief.managed_project_bypass')
+      assert.equal(tlAudit?.details?.tool, 'todo_launch')
+      assert.match(String(tlAudit?.details?.reason), /Claude Code/)
 
       // Name-based @project(<name>) on an unbound project + launch.cwd fallback + stale launch.cwd clamping
       const unboundCreate = await env.http('POST', '/api/v1/projects', {
@@ -1625,10 +1648,115 @@ describe('projects M3: core MCP tools, folding, circuit breakers & ecosystem bac
       assert.equal(pdDup.ok, false)
       assert.equal(pdDup.code, 'E_CANDIDATE_DECIDED')
 
-      // Direct Chief agent_send on Managed Project session returns non-blocking hint
-      const directChief = await mcpCall(env, chiefToken, 'agent_send', { session: 'ses_r4_norm', message: 'direct ping', request_id: 'r4_direct_hint' })
+      // 4b) Managed Project routing gate: Chief direct agent_send / session_open / project_todo_add / candidate_to_todo blocked without exemption;
+      // explicit user-named bypass_project_bot_reason succeeds with durable audit_log + message_ledger exemption; same-task double-dispatch blocked.
+      const sendsBeforeBlock = dev1Hooks.sends.length
+      const blockedExisting = await mcpCall(env, chiefToken, 'agent_send', { session: 'ses_r4_norm', message: 'bypass attempt', request_id: 'r4_direct_blocked_1' })
+      assert.equal(blockedExisting.ok, false)
+      assert.equal(blockedExisting.code, 'E_FORBIDDEN')
+      assert.match(String(blockedExisting.message), /project_dispatch/)
+      assert.match(String(blockedExisting.message), /bypass_project_bot_reason/)
+
+      const blockedNewCwd = await mcpCall(env, chiefToken, 'agent_send', { agent: 'claude', device: p1.deviceId, session: 'new', cwd: '/work/r4-alpha/sub', message: 'new bypass attempt', request_id: 'r4_direct_blocked_2' })
+      assert.equal(blockedNewCwd.ok, false)
+      assert.equal(blockedNewCwd.code, 'E_FORBIDDEN')
+
+      const blockedOpen = await mcpCall(env, chiefToken, 'session_open', { agent: 'claude', device: p1.deviceId, cwd: '/work/r4-alpha/sub', request_id: 'r4_open_blocked' })
+      assert.equal(blockedOpen.ok, false)
+      assert.equal(blockedOpen.code, 'E_FORBIDDEN')
+      assert.equal(dev1Hooks.sends.length, sendsBeforeBlock, 'blocked bypasses must deliver 0 messages')
+
+      // Chief must forward Managed Project todo creation to Project Bot instead of calling project_todo_add / candidate_to_todo directly
+      const blockedChiefTodo = await mcpCall(env, chiefToken, 'project_todo_add', { project: 'alpha-app', text: 'Chief direct todo', request_id: 'r4_chief_todo_blocked' })
+      assert.equal(blockedChiefTodo.ok, false)
+      assert.equal(blockedChiefTodo.code, 'E_FORBIDDEN')
+      assert.match(String(blockedChiefTodo.message), /project_dispatch/)
+
+      await env.db.query(
+        `INSERT INTO candidates(id, source_id, kind, title, confidence, evidence, payload, status, created_at) VALUES
+         ('cnd_r4_todo_gate', $1, 'task', 'Add Alpha retry', 0.9, '[{"sourceId":"s","externalId":"e3","quote":"add retry"}]'::jsonb, '{"goal":"add retry","project":"alpha-app"}'::jsonb, 'pending', $2)`,
+        [sid, now],
+      )
+      const blockedCandToTodo = await mcpCall(env, chiefToken, 'candidate_to_todo', {
+        candidate: 'cnd_r4_todo_gate',
+        project: 'alpha-app',
+        text: 'Add Alpha retry',
+        apply: true,
+      })
+      assert.equal(blockedCandToTodo.ok, false)
+      assert.equal(blockedCandToTodo.code, 'E_FORBIDDEN')
+      assert.match(String(blockedCandToTodo.message), /project_dispatch/)
+
+      // Forwarding without done_when delivers clean forwarding note to Project Bot
+      const fwdSendCountBefore = dev1Hooks.sends.length
+      const pdFwd = await mcpCall(env, chiefToken, 'project_dispatch', {
+        project: 'alpha-app',
+        goal: '用户反馈登录偶尔超时，请排查并决定是否建待办',
+        candidate: 'cnd_r4_todo_gate',
+        request_id: 'r4_pd_fwd_nodone',
+      })
+      assert.equal(pdFwd.ok, true, JSON.stringify(pdFwd))
+      const fwdMsg = dev1Hooks.sends[fwdSendCountBefore]?.text ?? ''
+      assert.match(fwdMsg, /\[Anywhere 转发任务/)
+      assert.match(fwdMsg, /未预设验收条件/)
+
+      // Explicit user-named executor exemption succeeds and writes audit_log + message_ledger exemption record
+      const directChief = await mcpCall(env, chiefToken, 'agent_send', {
+        session: 'ses_r4_norm',
+        message: 'direct ping',
+        bypass_project_bot_reason: 'User explicitly asked to send directly to Claude session ses_r4_norm',
+        request_id: 'r4_direct_exempt',
+      })
       assert.equal(directChief.ok, true, JSON.stringify(directChief))
-      assert.match(String(directChief.hint ?? ''), /project_dispatch/)
+      assert.equal(directChief.exemption?.recorded, true)
+      assert.equal(directChief.exemption?.audit_action, 'chief.managed_project_bypass')
+      assert.equal(directChief.exemption?.project_id, prj1.id)
+      assert.match(String(directChief.hint ?? ''), /double-dispatch/)
+      const bypassAudit = (await env.db.query<{ action: string; target_id: string; details: any }>(
+        `SELECT action, target_id, details FROM audit_log WHERE action='chief.managed_project_bypass' AND target_id=$1 AND details->>'requestId'='r4_direct_exempt'`,
+        [prj1.id],
+      )).rows[0]
+      assert.ok(bypassAudit, 'direct CLI bypass must write durable audit_log exemption record')
+      assert.equal(bypassAudit.details?.tool, 'agent_send')
+      assert.equal(bypassAudit.details?.sessionId, 'ses_r4_norm')
+      const bypassLedger = (await env.db.query<{ details: any }>(
+        `SELECT details FROM message_ledger WHERE id=$1`,
+        [directChief.ledger_id],
+      )).rows[0]
+      assert.equal(bypassLedger?.details?.managed_project_bypass?.project_id, prj1.id)
+      assert.match(String(bypassLedger?.details?.managed_project_bypass?.reason), /ses_r4_norm/)
+
+      // Explicit exemption on session_open also works and records audit_log exemption
+      const exemptOpen = await mcpCall(env, chiefToken, 'session_open', {
+        agent: 'claude',
+        device: p1.deviceId,
+        cwd: '/work/r4-alpha/sub',
+        bypass_project_bot_reason: 'User explicitly asked to open a fresh Claude session in alpha-app',
+        request_id: 'r4_open_exempt',
+      })
+      assert.equal(exemptOpen.ok, true, JSON.stringify(exemptOpen))
+      assert.equal(exemptOpen.exemption?.recorded, true)
+
+      // Same-task double-dispatch protection: project_dispatch(task) blocks concurrent direct agent_send(task)
+      const ddTask = await mcpCall(env, chiefToken, 'task_create', { title: 'No double dispatch', goal: 'Single route only' })
+      assert.equal(ddTask.ok, true, JSON.stringify(ddTask))
+      const pdTask = await mcpCall(env, chiefToken, 'project_dispatch', {
+        project: 'alpha-app',
+        goal: 'Handle single-route task',
+        task: ddTask.task.id,
+        request_id: 'r4_dd_pd',
+      })
+      assert.equal(pdTask.ok, true, JSON.stringify(pdTask))
+      const ddSend = await mcpCall(env, chiefToken, 'agent_send', {
+        session: 'ses_r4_norm',
+        task: ddTask.task.id,
+        message: 'duplicate direct dispatch',
+        bypass_project_bot_reason: 'User mentioned claude earlier',
+        request_id: 'r4_dd_direct',
+      })
+      assert.equal(ddSend.ok, false)
+      assert.equal(ddSend.code, 'E_CONFLICT')
+      assert.match(String(ddSend.message), /double-dispatch/)
 
       // 5) NR-2: Project Bot proposal_create stamps botAgentId -> user approval dispatches with origin='bot' + reply_to='bot' receipt -> quiet bot wake + Gate 2 acceptance, 0 Chief wakes
       const botPropRes = await mcpCall(env, botToken1, 'proposal_create', {

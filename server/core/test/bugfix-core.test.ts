@@ -312,3 +312,4 @@ test('session open: client-minted ids are validated, idempotent for the same own
   assert.equal(collision.status, 409, JSON.stringify(collision.body)); assert.equal(collision.body.error.code, 'E_CONFLICT')
   assert.equal(opens.length, before + 1)
 })
+

@@ -33,7 +33,7 @@ import type { AgentModeDecl, SlashCommandDecl } from '../../lib/api/protocol'
 import { ATTACHMENT_LIMITS } from '../../../../packages/protocol/src/limits.ts'
 import { errText } from '../live/errors'
 import type { UserAttachment } from '../../lib/agentEvents'
-import { Button, IconButton, Overlay, cx } from '../../ui'
+import { Button, IconButton, Overlay, SelectField, cx } from '../../ui'
 import type { Draft, SessionPrefs } from './useChatRuns'
 import { deleteDraftBlob, loadDraftBlob, saveDraftBlob } from './draftBlobStore'
 import { buildSlashEntries, parseSlashInvocation, type SlashEntryDesc } from './slashCommands'
@@ -638,23 +638,70 @@ export function Composer({ name, agentLabel, cli, engineId, sessionId, liveUploa
   const canSwitch = catalog?.canSwitch ?? true
   const effortLabel = (x: { id: string; name?: string }) => x.name ?? ((EFFORTS as string[]).includes(x.id) ? t(`cx.effort.${x.id}`) : x.id)
   const modelSelect = runtime && catalog && catalog.models.length > 0 ? (
-    <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={liveModel ?? ''} disabled={disabled || !canSwitch}
-      title={canSwitch ? t('cx.pref.model') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ model: e.target.value })}>
-      {liveModel && !catalog.models.some((m) => m.id === liveModel) ? <option value={liveModel}>{liveModel}</option> : null}
-      {catalog.models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
-    </select>
+    <SelectField
+      variant="inline"
+      ariaLabel={t('cx.pref.model')}
+      sheetTitle={t('cx.pref.model')}
+      title={canSwitch ? t('cx.pref.model') : t('cx.model.nextSession')}
+      value={liveModel ?? ''}
+      disabled={disabled || !canSwitch}
+      options={[
+        ...(liveModel && !catalog.models.some((m) => m.id === liveModel) ? [{ value: liveModel, label: liveModel }] : []),
+        ...catalog.models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+      ]}
+      onChange={(v) => onConfigure?.({ model: v })}
+    />
   ) : null
   const effortSelect = runtime && catalog && catalog.models.length > 0 && efforts.length > 0 ? (
-    <select className="cx-select" aria-label={t('cx.pref.effort')} value={effortValue ?? ''} disabled={disabled || !canSwitch}
-      title={canSwitch ? t('cx.pref.effort') : t('cx.model.nextSession')} onChange={(e) => onConfigure?.({ effort: e.target.value })}>
-      {catalog.effort && !efforts.some((x) => x.id === catalog.effort) ? <option value={catalog.effort}>{catalog.effort}</option> : null}
-      {efforts.map((x) => <option key={x.id} value={x.id}>{effortLabel(x)}</option>)}
-    </select>
+    <SelectField
+      variant="inline"
+      ariaLabel={t('cx.pref.effort')}
+      sheetTitle={t('cx.pref.effort')}
+      title={canSwitch ? t('cx.pref.effort') : t('cx.model.nextSession')}
+      value={effortValue ?? ''}
+      disabled={disabled || !canSwitch}
+      options={[
+        ...(catalog.effort && !efforts.some((x) => x.id === catalog.effort) ? [{ value: catalog.effort, label: catalog.effort }] : []),
+        ...efforts.map((x) => ({ value: x.id, label: effortLabel(x) })),
+      ]}
+      onChange={(v) => onConfigure?.({ effort: v })}
+    />
   ) : null
   // Demo (no hub) seats: the engine's static model / effort / permission choices.
-  const demoModel = <select className="cx-select cx-select-model" aria-label={t('cx.pref.model')} value={prefs.model ?? engine.models[0].id} onChange={(e) => onPrefs({ model: e.target.value })}>{engine.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
-  const demoEffort = engine.efforts ? <select className="cx-select" aria-label={t('cx.pref.effort')} value={prefs.effort} onChange={(e) => onPrefs({ effort: e.target.value as Effort })}>{EFFORTS.map((x) => <option key={x} value={x}>{t(`cx.effort.${x}`)}</option>)}</select> : null
-  const demoPermission = <select className="cx-select" aria-label={t('cx.pref.permission')} value={prefs.permission} onChange={(e) => { const v = e.target.value as PermissionMode; if (v === 'full' && prefs.permission !== 'full') setConfirmFull(true); else onPrefs({ permission: v }) }}>{PERMISSIONS.map((x) => <option key={x} value={x}>{t(`cx.perm.${x}`)}</option>)}</select>
+  const demoModel = (
+    <SelectField
+      variant="inline"
+      ariaLabel={t('cx.pref.model')}
+      sheetTitle={t('cx.pref.model')}
+      value={prefs.model ?? engine.models[0].id}
+      options={engine.models.map((m) => ({ value: m.id, label: m.name }))}
+      onChange={(v) => onPrefs({ model: v })}
+    />
+  )
+  const demoEffort = engine.efforts ? (
+    <SelectField
+      variant="inline"
+      ariaLabel={t('cx.pref.effort')}
+      sheetTitle={t('cx.pref.effort')}
+      value={prefs.effort}
+      options={EFFORTS.map((x) => ({ value: x, label: t(`cx.effort.${x}`) }))}
+      onChange={(v) => onPrefs({ effort: v as Effort })}
+    />
+  ) : null
+  const demoPermission = (
+    <SelectField
+      variant={phone ? 'inline' : 'compact'}
+      ariaLabel={t('cx.pref.permission')}
+      sheetTitle={t('cx.pref.permission')}
+      value={prefs.permission}
+      options={PERMISSIONS.map((x) => ({ value: x, label: t(`cx.perm.${x}`) }))}
+      onChange={(v) => {
+        const next = v as PermissionMode
+        if (next === 'full' && prefs.permission !== 'full') setConfirmFull(true)
+        else onPrefs({ permission: next })
+      }}
+    />
+  )
   const demoPlan = <button type="button" className={cx('cx-toggle', prefs.plan && 'is-on')} aria-pressed={prefs.plan} onClick={() => onPrefs({ plan: !prefs.plan })}>{t('cx.pref.plan')}</button>
   const planToggle = (
     <button

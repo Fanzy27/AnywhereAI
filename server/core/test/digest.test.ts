@@ -642,6 +642,17 @@ test('configurable async LLM rolling summarizer (OpenAI + Anthropic gateways), g
     assert.equal(head2.summary_model, 'claude-haiku-4-5')
     assert.ok(calls.some((c) => c.url === 'https://anthropic-gw.example.test/v1/messages' && c.headers['x-api-key'] === 'anth-key-secret-12345678'))
 
+    // 5b. Archived sessions must NOT trigger LLM summarization and must be excluded from default digest catalog
+    const callsBeforeArch = calls.length
+    const archSid = aiEnv.store.newId('ses')
+    await dv.upsertSession(archSid, { title: 'Already Archived' })
+    await aiEnv.store.archive(archSid)
+    await dv.append(archSid, turnEvents(archSid, { query: '归档后的迟到消息', final: '不应触发 LLM 摘要' }))
+    await aiEnv.core.chief.digest.flushAi()
+    assert.equal(calls.length, callsBeforeArch, 'archived session must never trigger LLM summary calls')
+    const catalog = await aiEnv.core.chief.digest.query({ limit: 20, detail: 'head' })
+    assert.ok(!catalog.items.some((it) => it.head.sessionId === archSid), 'archived session must be excluded from default digest catalog')
+
     // 6. User turns LLM OFF via PUT -> subsequent gateway-sync MUST respect OFF and NOT re-enable or override model!
     const putOff = await aiEnv.http('PUT', '/api/v1/digest/settings', { body: { llmEnabled: false } })
     assert.equal(putOff.status, 200)
@@ -741,11 +752,19 @@ test('hybrid vector + FTS RRF search recalls semantically similar sessions with 
     const afterRes = await hybEnv.core.chief.digest.query({ q: '数据库 慢查询', limit: 5, detail: 'entries' })
     assert.equal(afterRes.items.length, 0)
 
-    // Disabling embeddingEnabled cleanly degrades to FTS / substring
+    // Archiving uiSid immediately excludes it from hybrid vector search and default catalog
+    await hybEnv.store.archive(uiSid)
+    await hybEnv.core.chief.digest.idle()
+    const hybridArch = await hybEnv.core.chief.digest.query({ q: '深色 主题', limit: 5, detail: 'entries' })
+    assert.equal(hybridArch.items.length, 0, 'archived session must be excluded from hybrid vector search')
+
+    // Disabling embeddingEnabled cleanly degrades to FTS / substring (explicit state=archived still finds uiSid)
     await hybEnv.http('PUT', '/api/v1/digest/settings', { body: { embeddingEnabled: false } })
-    const ftsRes = await hybEnv.core.chief.digest.query({ q: 'palette', limit: 5, detail: 'entries' })
-    assert.notEqual(ftsRes.mode, 'hybrid')
-    assert.equal(ftsRes.items[0]?.head.sessionId, uiSid)
+    const ftsDefault = await hybEnv.core.chief.digest.query({ q: 'palette', limit: 5, detail: 'entries' })
+    assert.notEqual(ftsDefault.mode, 'hybrid')
+    assert.equal(ftsDefault.items.length, 0, 'archived session must stay excluded from FTS fallback by default')
+    const ftsArchived = await hybEnv.core.chief.digest.query({ q: 'palette', state: 'archived', limit: 5, detail: 'entries' })
+    assert.equal(ftsArchived.items[0]?.head.sessionId, uiSid)
 
     dv.close()
   } finally {

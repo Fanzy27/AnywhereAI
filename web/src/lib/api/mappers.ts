@@ -34,7 +34,7 @@ export interface HubDevice { id: string; name: string; platform: string; created
 
 /** Session fields the hub owns that are not part of the demo `Session` shape (data/types.ts belongs to the chat track). */
 export type SessionTitleSource = 'default' | 'auto' | 'user' | 'engine'
-export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin }
+export interface SessionExtras { model?: string; effort?: string; titleSource?: SessionTitleSource; pendingCount?: number; lastReadAt?: number; lastTurnReason?: 'done' | 'cancelled' | 'error' | 'overflow'; planMode?: boolean; modeId?: string; availableModes?: AgentModeDecl[]; commands?: SlashCommandDecl[]; projectId?: string | null; projectPin?: ProjectPin }
 export type MappedSession = Session & SessionExtras
 
 /** Declared tools as the UI `Device` can hold them (`{name, tier}`); unknown/blank entries are dropped. */
@@ -87,6 +87,8 @@ export function mapAgent(a: HubAgent): Agent {
     // Older/partial `/agents` payloads omit deviceOnline; only an explicit false means offline.
     state: a.deviceOnline === false ? 'offline' : (READINESS[a.state] ?? 'idle'),
     ...(a.defaultPermission ? { defaultPermission: a.defaultPermission } : {}),
+    // Engine id (`claude`, `codex`, `dsh`, `antigravity`, …): the key into the native permission-mode table.
+    ...(a.engine?.runtime ? { runtime: a.engine.runtime } : {}),
     // Display-only: the model the device says the agent currently runs. The *switchable* choices come from
     // `useAgentCatalog` (GET /agents/:id/catalog), never from this field.
     model: a.engine?.model ?? rt, tokensToday: 0, docScope: { read: '*', write: '' },
@@ -107,7 +109,9 @@ export function mapSession(s: SessionMeta): MappedSession {
     ...(s.projectId !== undefined ? { projectId: s.projectId } : {}),
     ...(s.projectPin ? { projectPin: s.projectPin } : {}),
     state: s.state, startedBy: s.startedBy, writes: s.writes, permissionMode: s.permissionMode ?? (s.writes ? 'write' : 'read'), ...(s.taskId ? { taskId: s.taskId } : {}),
-    lastAt: iso(s.lastAt ?? s.createdAt), ...(s.queued ? { queued: s.queued } : {}),
+    lastAt: iso(s.lastAt ?? s.createdAt),
+    ...(typeof s.lastReadAt === 'number' && s.lastReadAt > 0 ? { lastReadAt: s.lastReadAt } : {}),
+    ...(s.queued ? { queued: s.queued } : {}),
     ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}),
     ...(s.titleSource ? { titleSource: s.titleSource } : {}), ...(typeof s.pendingCount === 'number' ? { pendingCount: s.pendingCount } : {}), ...(s.lastTurnReason ? { lastTurnReason: s.lastTurnReason } : {}),
     ...(s.privacy ? { privacy: s.privacy } : {}),

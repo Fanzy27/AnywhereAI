@@ -20,7 +20,7 @@ import { useStore } from '../../lib/store'
 import { hubClient } from '../../lib/api'
 import { isApiError } from '../../lib/api/client'
 import { effortsOf, useAgentCatalog } from '../../lib/api/catalog'
-import { BotAvatarPicker, BrandIcon, Button, Overlay, Pill, Segmented, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
+import { AutoGrowTextarea, BotAvatarPicker, BrandIcon, Button, Overlay, Pill, Segmented, SelectField, brandOfAgent, cx, isQuietCatAgent, resolveBotAvatar, saveBotAvatar, suggestBotAvatar, toneHex, type BotAvatarSpec } from '../../ui'
 import { ChevronDown, Plug } from '../../ui/icons'
 import type { PageProps } from '../../App'
 import { useLiveAgents, useLiveDevices } from '../live/useLive'
@@ -181,7 +181,7 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
             </div>
             <div className="chat-bot-field">
               <label className="field-label" htmlFor="chat-bot-role">{t('chat.bot.role')}</label>
-              <textarea id="chat-bot-role" className="textarea" rows={3} value={role} maxLength={200} disabled={busy}
+              <AutoGrowTextarea id="chat-bot-role" className="textarea" minRows={3} value={role} maxLength={200} disabled={busy}
                 placeholder={t('chat.bot.rolePh')} onChange={(e) => setRole(e.target.value)} />
             </div>
             <div className="chat-bot-field">
@@ -193,19 +193,34 @@ export function BotCreate({ open, onClose, go, onCreated, onImportSessions }: {
               <div className="chat-bot-row">
                 <div className="chat-bot-field">
                   <label className="field-label" htmlFor="chat-bot-model">{t('chat.bot.model')}</label>
-                  <select id="chat-bot-model" className="select" value={model} disabled={busy}
-                    onChange={(e) => { setModel(e.target.value); setEffort('') }}>
-                    <option value="">{t('chat.bot.inherit')}</option>
-                    {models.map((m) => <option key={m.id} value={m.id}>{m.name ?? m.id}</option>)}
-                  </select>
+                  <SelectField
+                    id="chat-bot-model"
+                    value={model}
+                    disabled={busy}
+                    ariaLabel={t('chat.bot.model')}
+                    sheetTitle={t('chat.bot.model')}
+                    options={[
+                      { value: '', label: t('chat.bot.inherit') },
+                      ...models.map((m) => ({ value: m.id, label: m.name ?? m.id })),
+                    ]}
+                    onChange={(v) => { setModel(v); setEffort('') }}
+                  />
                 </div>
                 {efforts.length > 0 && (
                   <div className="chat-bot-field">
                     <label className="field-label" htmlFor="chat-bot-effort">{t('chat.bot.effort')}</label>
-                    <select id="chat-bot-effort" className="select" value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
-                      <option value="">{t('chat.bot.inherit')}</option>
-                      {efforts.map((x) => <option key={x.id} value={x.id}>{x.name ?? x.id}</option>)}
-                    </select>
+                    <SelectField
+                      id="chat-bot-effort"
+                      value={effort}
+                      disabled={busy}
+                      ariaLabel={t('chat.bot.effort')}
+                      sheetTitle={t('chat.bot.effort')}
+                      options={[
+                        { value: '', label: t('chat.bot.inherit') },
+                        ...efforts.map((x) => ({ value: x.id, label: x.name ?? x.id })),
+                      ]}
+                      onChange={setEffort}
+                    />
                   </div>
                 )}
               </div>

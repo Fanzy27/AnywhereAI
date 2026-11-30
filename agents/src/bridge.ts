@@ -27,6 +27,8 @@ export interface BridgeHost {
   mountMcp(agent: AgentLike, server: ReturnType<typeof mcpServerConfig>): Promise<void>
   /** The Agent of a session (dsh: sessionController.resolveAgent), loading it when it is not live. */
   agentOf(sessionId: string): Promise<AgentLike | undefined>
+  /** Optional durable flush after enqueuing a wake into the runtime inbox (dsh: sessions.flush). */
+  flushSession?(agent: AgentLike): Promise<void>
 }
 
 export interface Logger {
@@ -358,6 +360,11 @@ export class AnywhereBridge {
             const agent = await this.host.agentOf(sessionId)
             if (agent === undefined) continue
             agent.followup(this.host.makeMessage(text, kind))
+            if (typeof this.host.flushSession === 'function') {
+              await this.host.flushSession(agent).catch((error: unknown) => {
+                this.log.warn(`anywhere-bridge: session flush after wake failed for ${target || 'chief'}: ${error instanceof Error ? error.message : 'error'}`)
+              })
+            }
             delivered = true
             break
           } catch (error) {
